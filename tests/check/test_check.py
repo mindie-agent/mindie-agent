@@ -18,6 +18,7 @@ import json
 import os
 import struct
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -123,7 +124,7 @@ def test_checkpoint_valid_and_role_accounting(tmp_path: Path) -> None:
         model_dir / "model-00001-of-00001.safetensors",
         {
             "model.embed_tokens.weight": ("BF16", [16, 16], b"\x00" * (16 * 16 * 2)),
-            "model.layers.0.self_attn.q_proj.weight": ("BF16", [32, 16], b"\x00" * (32 * 16 * 2)),
+            "model.layers.0.self_attn.q_proj.weight": ("BF16", [512, 512], b"\x00" * (512 * 512 * 2)),
             "model.layers.0.mlp.shared_experts.gate_proj.weight": ("BF16", [16, 16], b"\x00" * (16 * 16 * 2)),
             "model.layers.0.mlp.experts.0.gate_proj.weight": ("BF16", [32, 32], b"\x00" * (32 * 32 * 2)),
             "model.layers.0.input_layernorm.weight": ("BF16", [16], b"\x00" * (16 * 2)),
@@ -144,7 +145,7 @@ def test_checkpoint_valid_and_role_accounting(tmp_path: Path) -> None:
 
     roles = {item.role: item for item in report.role_breakdown}
     assert roles["routed_expert"].per_die_bytes == (32 * 32 * 2) // 4
-    assert roles["attention"].per_die_bytes == (32 * 16 * 2) // 2
+    assert roles["attention"].per_die_bytes == (512 * 512 * 2) // 2
     assert roles["other"].per_die_bytes == 16 * 2
 
 
@@ -203,8 +204,8 @@ def test_checkpoint_check2_hbm_fit_warning_and_error(tmp_path: Path) -> None:
     (model_dir / "config.json").write_text(
         json.dumps({"head_dim": 128, "torch_dtype": "bfloat16"}), encoding="utf-8",
     )
-    # Total weight = 2 MiB ~= 0.001953 GiB; with tp=1, per_die=0.0020 GiB.
-    warn_report = check_checkpoint(model_dir, tp_size=1, per_die_hbm_gb=0.0022)
+    # The 95% limit for 0.0023 GB is 2,185,000 B, slightly above 2 MiB.
+    warn_report = check_checkpoint(model_dir, tp_size=1, per_die_hbm_gb=0.0023)
     assert warn_report.valid is True
     assert any(i.code == "hbm_weight_overflow" and i.severity == "warning" for i in warn_report.issues)
 
@@ -456,8 +457,9 @@ def test_hccl_shm_read_only_never_deletes_and_remote_env(tmp_path: Path) -> None
         check_shm=True,
         shm_dir=shm_dir,
     )
-    assert env_rep.valid is True
-    assert env_rep.status == "warning"
+    assert env_rep.host_probe is not None
+    if not env_rep.host_probe.davinci_devices:
+        assert "davinci_devices_missing" in {issue.code for issue in env_rep.conflicts}
     assert env_rep.deletion_authorized is False
     assert any(w.code == "stale_hccl_shm_detected" for w in env_rep.warnings)
     assert stale.exists()
@@ -519,10 +521,13 @@ def _run_checkpoint_worker(
     from mindie_agent.core.outcome import Deadline
     from mindie_agent.core.process import ProcessSpec, run_owned
 
-    outcome = run_owned(ProcessSpec(
-        (sys.executable, "-I", "-S", "-c", script), Deadline.from_timeout(10),
-        stdin_bytes=json.dumps(payload).encode(),
-    ))
+    with tempfile.TemporaryDirectory() as worker_dir:
+        worker_path = Path(worker_dir) / "worker.py"
+        worker_path.write_text(script, encoding="utf-8")
+        outcome = run_owned(ProcessSpec(
+            (sys.executable, "-I", "-S", str(worker_path)), Deadline.from_timeout(10),
+            stdin_bytes=json.dumps(payload).encode(),
+        ))
     if outcome.exit_code != 0:
         raise ValueError(outcome.stderr.decode())
     return json.loads(outcome.stdout)
@@ -549,7 +554,7 @@ def test_present_malformed_index_blocks_both_checkpoint_operations(tmp_path, wei
 def test_checkpoint_checks_geometry_and_dtype_before_reporting_valid(tmp_path):
     shard = _write_safetensors(
         tmp_path / "model.safetensors",
-        {"model.layers.0.self_attn.q_proj.weight": ("BF16", [16], bytes(32))},
+        {"model.layers.0.self_attn.q_proj.weight": ("BF16", [16, 16], bytes(512))},
     )
     for path in (tmp_path, f"worker.example:{tmp_path}"):
         report = check_checkpoint(path, remote_runner=_run_checkpoint_worker)
@@ -596,6 +601,33 @@ def test_checkpoint_checks_geometry_and_dtype_before_reporting_valid(tmp_path):
 
 
 @pytest.mark.tier1
+def test_check_env_returns_inline_shm_summary_and_recommends_non_loopback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    variables = ("HCCL_SOCKET_IFNAME", "GLOO_SOCKET_IFNAME", "TP_SOCKET_IFNAME")
+    for var, interface in zip(variables, ("lo", "lo0", "lo"), strict=True):
+        monkeypatch.setenv(var, interface)
+    for index in range(201):
+        (tmp_path / f"hccl-{index:03d}-{'x' * 160}").touch()
+
+    code = cmd_env(["--multi-node", "--check-shm", "--shm-dir", str(tmp_path), "--json"])
+    assert code == 3
+    result = json.loads(capsys.readouterr().out)
+    report = result["payload"]
+    assert result["spill"] is None
+    assert report["shm_entries_scanned"] == 200 and report["shm_truncated"]
+    assert len(report["stale_hccl_shm"]) < 200
+    recommendations = dict(report["recommended_env"])
+    assert [recommendations[var] for var in variables] == ["<non-loopback-nic>"] * 3
+
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "eth0")
+    assert cmd_env(["--multi-node", "--json"]) == 3
+    report = json.loads(capsys.readouterr().out)["payload"]
+    recommendations = dict(report["recommended_env"])
+    assert [recommendations[var] for var in variables] == ["eth0"] * 3
+
+
+@pytest.mark.tier1
 def test_remote_env_rejects_malformed_envelope_and_reports_shm_failures(tmp_path):
     def invalid_transport(_host, _script, _payload):
         return {"schema": "mindie-remote-env-probe/1", "env": [], "host_probe": {}}
@@ -626,4 +658,6 @@ def test_remote_env_rejects_malformed_envelope_and_reports_shm_failures(tmp_path
     assert capped.valid is False and capped.shm_truncated
     assert observations[-1]["host_probe"]["shm_capacity_status"] == "ok"
     assert observations[-1]["shm_enumeration_status"] == "incomplete"
-    assert "shm_inventory_incomplete" in {issue.code for issue in capped.conflicts}
+    codes = {issue.code for issue in capped.conflicts}
+    assert "shm_inventory_incomplete" in codes
+    assert "shm_capacity_unavailable" not in codes

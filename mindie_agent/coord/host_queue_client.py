@@ -24,18 +24,22 @@ return honest submission_state='uncertain' with allow_blind_resubmit=False.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import json
 import math
 import os
+import re
 import shlex
 import struct
+import sys
 import time
+import tokenize
 import uuid
 import zipfile
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -50,6 +54,7 @@ from mindie_agent.coord.api import (
     STOP_DRAIN_S,
     STOP_GRACE_S,
     CompileBudget,
+    LeaseBusyEvidence,
     LeaseMode,
     LeaseNodeReceipt,
     LeaseReceipt,
@@ -65,6 +70,7 @@ from mindie_agent.coord.continuation import project_continuation, record_coord_e
 from mindie_agent.coord.identity import resolve_owner
 from mindie_agent.coord.lease_index import (
     LeaseIndexEntry,
+    lookup_lease_entry,
     mark_lease_released,
     update_lease_expiry,
     upsert_lease_entry,
@@ -93,7 +99,7 @@ from mindie_agent.remote.api import (
     SubreaperStartSpec,
     TargetSpec,
 )
-from mindie_agent.remote.ssh_pool import run_machine_ssh_command
+from mindie_agent.remote.ssh_pool import classify_connect_failure, run_machine_ssh_command
 
 __all__ = (
     "DispatchedLeaseResult",
@@ -146,6 +152,9 @@ class HostQueuePayload:
     source_bytes: bytes
     sha256: str
     size_bytes: int
+
+    def __len__(self) -> int:
+        return self.size_bytes
 
     @property
     def sha256_short(self) -> str:
@@ -235,6 +244,55 @@ _REMOTE_MODULES = (
 )
 
 
+_CODING_COOKIE_RE = re.compile(r"^[ \t\f]*#.*?coding[:=][ \t]*[-_.a-zA-Z0-9]+")
+
+
+def _compact_python_source(raw_bytes: bytes) -> bytes:
+    """Remove docstrings, comments and blank lines without rewriting string literals."""
+    encoding, _ = tokenize.detect_encoding(io.BytesIO(raw_bytes).readline)
+    source = io.StringIO(raw_bytes.decode(encoding), newline=None).getvalue()
+    text_lines = io.StringIO(source).readlines()
+    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+        row, col = tok.start
+        if tok.type == tokenize.COMMENT:
+            if row <= 2 and _CODING_COOKIE_RE.match(tok.string):
+                continue
+            line = text_lines[row - 1]
+            ending = "\n" if line.endswith("\n") else ""
+            text_lines[row - 1] = line[:col].rstrip(" \t") + ending
+        elif tok.type == tokenize.NL and not text_lines[row - 1].strip():
+            text_lines[row - 1] = ""
+
+    # AST columns count UTF-8 bytes, whereas tokenize columns count characters.
+    source = "".join(text_lines)
+    lines = [line.encode("utf-8") for line in text_lines if line]
+    edits: list[tuple[int, int, bytes]] = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if ast.get_docstring(node, clean=False) is None:
+            continue
+        doc = node.body[0]
+        first, last = doc.lineno - 1, doc.end_lineno - 1
+        prefix = lines[first][:doc.col_offset]
+        suffix = lines[last][doc.end_col_offset:]
+        following = node.body[1] if len(node.body) > 1 else None
+        # A pass keeps an empty suite valid, preserves an inline suite, and
+        # prevents a second string expression from becoming the new docstring.
+        if prefix.strip() or following is None or (
+            isinstance(following, ast.Expr)
+            and isinstance(following.value, ast.Constant)
+            and isinstance(following.value.value, str)
+        ):
+            replacement = prefix + b"pass" + suffix
+        else:
+            replacement = prefix + suffix.lstrip(b" \t").removeprefix(b";").lstrip(b" \t")
+        edits.append((first, last, replacement))
+    for first, last, replacement in sorted(edits, reverse=True):
+        lines[first:last + 1] = [replacement] if replacement.strip() else []
+    return b"".join(lines).decode("utf-8").encode(encoding)
+
+
 def load_host_queue_payload() -> HostQueuePayload:
     """Build and cache the deterministic, self-contained HostQueue zipapp."""
     global _CACHED_PAYLOAD
@@ -249,22 +307,43 @@ def load_host_queue_payload() -> HostQueuePayload:
         bundle.writestr(
             zipfile.ZipInfo("__main__.py"),
             license_header
-            + b"from mindie_agent.coord.host_queue_remote import main\nraise SystemExit(main())\n",
+            + b"import sys\n"
+            b"from mindie_agent.coord.host_queue_remote import main\n"
+            b"if sys.argv[1:] == ['--help']:\n"
+            b"    print('HostQueue reads a JSON request from stdin and writes a JSON reply to stdout.')\n"
+            b"    raise SystemExit(0)\n"
+            b"raise SystemExit(main())\n",
             compress_type=zipfile.ZIP_DEFLATED,
             compresslevel=9,
         )
         for package in ("mindie_agent", "mindie_agent/contracts", "mindie_agent/coord", "mindie_agent/core"):
             bundle.writestr(
                 zipfile.ZipInfo(f"{package}/__init__.py"),
-                license_header,
+                license_header if package == "mindie_agent" else b"",
                 compress_type=zipfile.ZIP_DEFLATED,
                 compresslevel=9,
             )
         for module in _REMOTE_MODULES:
             name = f"{module}.py"
+            raw_bytes = (package_root / name).read_bytes()
+            if module == "core/redact":
+                # HostQueue only imports the IP validator from this module.
+                source_text = raw_bytes.decode("utf-8")
+                validator = next(
+                    node for node in ast.parse(source_text).body
+                    if isinstance(node, ast.FunctionDef) and node.name == "is_ip_literal"
+                )
+                raw_bytes = (
+                    "from __future__ import annotations\n"
+                    "import ipaddress\n"
+                    f"{ast.get_source_segment(source_text, validator)}\n"
+                ).encode()
+            if module not in ("coord/host_queue_remote", "coord/npu_smi_parser", "coord/python_selector"):
+                raw_bytes = _compact_python_source(raw_bytes)
+                raw_bytes = raw_bytes.replace(b"@dataclass(frozen=True, slots=True)", b"@dataclass(frozen=True)")
             bundle.writestr(
                 zipfile.ZipInfo(f"mindie_agent/{name}"),
-                (package_root / name).read_bytes(),
+                raw_bytes,
                 compress_type=zipfile.ZIP_DEFLATED,
                 compresslevel=9,
             )
@@ -301,6 +380,7 @@ def build_lease_attachment(
     receipt: LeaseReceipt,
     *,
     host_state_dir: str = DEFAULT_HOST_STATE_DIR,
+    heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
     allow_external_busy: bool = False,
     payload: HostQueuePayload | None = None,
 ) -> LeaseAttachment:
@@ -316,7 +396,7 @@ def build_lease_attachment(
         coordination_epoch=receipt.coordination_epoch,
         fence_token=receipt.fence_token,
         protocol_version=HOST_QUEUE_PROTOCOL_VERSION,
-        heartbeat_interval_s=int(DEFAULT_HEARTBEAT_INTERVAL_S),
+        heartbeat_interval_s=heartbeat_interval_s,
         service_ports=receipt.service_ports,
         allow_external_busy=allow_external_busy or (receipt.mode == "shared"),
         stop_grace_s=STOP_GRACE_S,
@@ -358,6 +438,7 @@ def build_subreaper_start_spec(
     timeout_ms: int | None = None,
     gated: bool = False,
     host_state_dir: str = DEFAULT_HOST_STATE_DIR,
+    heartbeat_interval_s: float = DEFAULT_HEARTBEAT_INTERVAL_S,
     allow_external_busy: bool = False,
     description: str | None = None,
     payload: HostQueuePayload | None = None,
@@ -383,6 +464,7 @@ def build_subreaper_start_spec(
         receipt,
         host_state_dir=host_state_dir,
         allow_external_busy=allow_external_busy,
+        heartbeat_interval_s=heartbeat_interval_s,
         payload=payload,
     )
     hook = build_subreaper_exit_hook(
@@ -476,7 +558,7 @@ class LocalHostQueueTransport:
             wire_req.update(self._test_hooks)
             env_overrides.append(("MINDIE_HQ_TEST_HOOKS", "1"))
 
-        py_bin = self._python or str(which_native("python3") or "python3")
+        py_bin = self._python or sys.executable or str(which_native("python3") or "python3")
         outcome = run_owned(
             ProcessSpec(
                 argv=(py_bin, "-I", str(target_script)),
@@ -668,7 +750,46 @@ class SshHostQueueTransport:
         if not raw_out:
             err_clean = stderr.strip()
             err_low = err_clean.lower()
-            if (
+            if rc == 255 and (
+                "permission denied" in err_low
+                or "publickey" in err_low
+                or "authentication failed" in err_low
+                or "host key verification failed" in err_low
+                or "too many authentication failures" in err_low
+            ):
+                raise HostQueueError(
+                    "ssh_auth_failed",
+                    f"SSH authentication failed connecting to {machine.alias}: {err_clean}",
+                    remediation=(
+                        f"Verify SSH key access (`ssh {machine.alias}`) or run "
+                        f"`mindie host auth {machine.alias}` to configure credentials."
+                    ),
+                    exit_code=ExitCode.PRECONDITION_DENIED,
+                )
+            connect_failure = classify_connect_failure(
+                exit_code=rc, stdout_bytes=len(stdout), ready_received=False, stderr_text=err_clean,
+                repair_allowed_flag=False, has_fallback_cred=False,
+            )
+            if connect_failure.error_code is not None:
+                remediation = f"Verify SSH connectivity to {machine.alias}, then retry the lease command."
+                continuation = project_continuation(
+                    error_code=connect_failure.error_code,
+                    submission_state="not_sent",
+                    resources_released=True if request["action"] == "submit-acquire" else None,
+                    host=machine.ssh_host,
+                    port=machine.ssh_port,
+                    user=machine.ssh_user,
+                    host_state_dir=host_state_dir,
+                    remediation=remediation,
+                )
+                raise HostQueueError(
+                    connect_failure.error_code,
+                    f"SSH could not connect to {machine.alias}: {err_clean}",
+                    remediation,
+                    exit_code=ExitCode.PRECONDITION_DENIED,
+                    details={"submission_state": "not_sent", "next": asdict(continuation)},
+                )
+            if rc != 255 and (
                 "permissionerror" in err_low
                 or "permission denied" in err_low
                 or "operation not permitted" in err_low
@@ -703,7 +824,7 @@ class SshHostQueueTransport:
 def _iso_from_epoch(ts: float | None) -> str:
     if ts is None:
         return ""
-    return datetime.fromtimestamp(float(ts), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.fromtimestamp(float(ts), tz=UTC).isoformat().replace("+00:00", "Z")
 
 
 def _receipt_from_wire(
@@ -828,6 +949,15 @@ def _receipt_from_wire(
             container_name=lease.get("container_name"),
             host_state_dir=host_state_dir,
         )
+    heartbeat = lease.get("last_heartbeat_at")
+    if heartbeat is not None and (type(heartbeat) not in (float, int) or not math.isfinite(heartbeat)):
+        raise invalid("last_heartbeat_at")
+    evidence = lease.get("busy_evidence")
+    busy_evidence = None
+    if evidence is not None:
+        if not isinstance(evidence, dict) or any(type(evidence.get(k)) is not bool for k in ("ports", "anchor", "hw")):
+            raise invalid("busy_evidence")
+        busy_evidence = LeaseBusyEvidence(evidence["ports"], evidence["anchor"], evidence["hw"])
     return LeaseReceipt(
         schema_version=LEASE_RECEIPT_SCHEMA_VERSION,
         lease_id=str(lease["lease_id"]),
@@ -854,6 +984,13 @@ def _receipt_from_wire(
         submission_state=submission_state,
         resources_released=released,
         next=continuation,
+        busy_evidence=busy_evidence,
+        last_heartbeat_at=heartbeat,
+        health_warnings=(
+            tuple(str(w) for w in lease["health_warnings"] if isinstance(w, str) and w.strip())
+            if isinstance(lease.get("health_warnings"), list)
+            else ()
+        ),
     )
 
 
@@ -891,7 +1028,7 @@ class HostQueueClient:
         return replace(receipt, receipt_unconfirmed=True, receipt_warning=warning)
 
     def _record_index_acquired(self, receipt: LeaseReceipt) -> LeaseReceipt:
-        if not receipt.lease_id:
+        if not receipt.lease_id or receipt.state in ("released", "expired"):
             return receipt
         try:
             upsert_lease_entry(
@@ -905,7 +1042,8 @@ class HostQueueClient:
                     gang_members=tuple(n.host_alias for n in receipt.nodes) if len(receipt.nodes) > 1 else (),
                     acquired_at=_iso_from_epoch(time.time()),
                     expires_at=receipt.expires_at,
-                    released_at=None,
+                    state=receipt.state,
+                    last_heartbeat_at=receipt.last_heartbeat_at,
                 ),
                 data_home=self._data_home,
             )
@@ -930,6 +1068,12 @@ class HostQueueClient:
                 receipt.lease_id,
                 expires_at=receipt.expires_at,
                 fence_token=receipt.fence_token,
+                coordination_epoch=receipt.coordination_epoch,
+                host_alias=receipt.host_alias,
+                host_state_dir=self._host_state_dir,
+                state=receipt.state,
+                last_heartbeat_at=receipt.last_heartbeat_at,
+                npu_ids=receipt.allowed_phy_ids,
                 data_home=self._data_home,
             )
             self.last_index_warning = None
@@ -949,7 +1093,11 @@ class HostQueueClient:
         if not receipt.lease_id:
             return receipt
         try:
-            mark_lease_released(receipt.lease_id, data_home=self._data_home)
+            mark_lease_released(
+                receipt.lease_id, coordination_epoch=receipt.coordination_epoch, fence_token=receipt.fence_token,
+                host_alias=receipt.host_alias, host_state_dir=self._host_state_dir, state=receipt.state,
+                data_home=self._data_home,
+            )
             self.last_index_warning = None
             return receipt
         except TimeoutError:
@@ -1048,7 +1196,64 @@ class HostQueueClient:
         body: dict[str, Any] = {}
         if lease_id is not None:
             body["lease_id"] = lease_id
-        return self._rpc(machine, "status", body, timeout_s=timeout_s)
+        status = self._rpc(machine, "status", body, timeout_s=timeout_s)
+        self._verify_queue_directory(status)
+        if status["ok"]:
+            rows = status.get("leases")
+            if not isinstance(rows, list) or any(not isinstance(item, dict) for item in rows):
+                raise HostQueueError("host_queue_invalid_response", "Lease status requires a list of queue rows")
+        return status
+
+    def _verify_queue_directory(self, response: Mapping[str, Any]) -> None:
+        if response.get("host_state_dir", self._host_state_dir) != self._host_state_dir:
+            raise HostQueueError("host_queue_identity_mismatch", "HostQueue returned a different state directory")
+
+    def observe_lease(
+        self, host: str | MachineRecord, *, lease_id: str, coordination_epoch: str,
+        fence_token: int, timeout_s: float = 10.0, require_unelapsed: bool = False,
+    ) -> LeaseReceipt:
+        """Read one exact queue generation without mutating the remote queue."""
+        rec = self._resolve_machine(host)
+        result = self.status(rec, lease_id=lease_id, timeout_s=timeout_s)
+        rows = result.get("leases")
+        if (
+            result.get("ok") is not True or result.get("host_state_dir") != self._host_state_dir
+            or not isinstance(rows, list) or len(rows) != 1
+        ):
+            raise HostQueueError("lease_observation_unconfirmed", f"Queue did not return one row for {lease_id}")
+        receipt = _receipt_from_wire(
+            rec, result.get("coordination_epoch"), rows[0], host_state_dir=self._host_state_dir,
+        )
+        self._match_disposition(receipt, lease_id, coordination_epoch, fence_token)
+        if require_unelapsed and rows[0].get("ttl_elapsed") is not False:
+            raise HostQueueError("lease_expired", f"Lease {lease_id} has no unelapsed TTL on the queue")
+        return receipt
+
+    def _match_disposition(
+        self, receipt: LeaseReceipt, lease_id: str, epoch: str, fence: int | None,
+    ) -> LeaseReceipt:
+        if receipt.lease_id != lease_id or receipt.coordination_epoch != epoch or (
+            receipt.fence_token != (fence or 0)
+        ):
+            raise HostQueueError("host_queue_identity_mismatch", f"Queue disposition does not match lease {lease_id}")
+        return receipt
+
+    def record_observed_disposition(self, receipt: LeaseReceipt) -> LeaseReceipt:
+        if receipt.resources_released:
+            return self._record_index_released(receipt)
+        if receipt.state in ("active", "orphaned_busy"):
+            return self._record_index_expiry(receipt)
+        return receipt
+
+    def project_status(self, host: str, response: Mapping[str, Any]) -> None:
+        """Project the observed queue state for locally indexed leases."""
+        rec = self._resolve_machine(host)
+        for item in response["leases"]:
+            if item.get("state") in ("active", "orphaned_busy", "released", "expired"):
+                receipt = _receipt_from_wire(
+                    rec, response.get("coordination_epoch"), item, host_state_dir=self._host_state_dir,
+                )
+                self.record_observed_disposition(receipt)
 
     def ensure_helper_deployed(
         self,
@@ -1098,6 +1303,7 @@ class HostQueueClient:
             "heartbeat_ttl_s": request.heartbeat_ttl_s,
             "estimated_duration_s": request.estimated_duration_s,
             "expected_epoch": request.expected_epoch,
+            "allow_queue": request.allow_queue,
             "container_name": request.container_name,
             "gang_id": request.gang_id,
         }
@@ -1215,7 +1421,61 @@ class HostQueueClient:
                         submission_state="confirmed",
                         host_state_dir=self._host_state_dir,
                     )
+            if receipt.state == "queued" and receipt.lease_id:
+                return self._cancel_unwanted_queued_receipt(rec, receipt, timeout_s=timeout_s)
+        elif receipt.state == "queued" and not request.allow_queue and receipt.lease_id:
+            return self._cancel_unwanted_queued_receipt(rec, receipt, timeout_s=timeout_s)
         return self._record_index_acquired(receipt)
+
+    def _cancel_unwanted_queued_receipt(
+        self,
+        rec: MachineRecord,
+        receipt: LeaseReceipt,
+        *,
+        timeout_s: float,
+    ) -> LeaseReceipt:
+        cancel_timeout = min(timeout_s, 15.0)
+        try:
+            return self.release(
+                rec,
+                lease_id=receipt.lease_id,
+                coordination_epoch=receipt.coordination_epoch,
+                quiet=False,
+                timeout_s=cancel_timeout,
+            )
+        except TimeoutError as exc:
+            record_degraded(
+                "host_queue_wait_cancel_timeout",
+                f"host={rec.alias} lease_id={receipt.lease_id}: {exc}",
+            )
+            raise
+        except HostQueueError as exc:
+            if exc.error_code == "fence_mismatch":
+                st = self.status(rec, lease_id=receipt.lease_id, timeout_s=cancel_timeout)
+                if st.get("ok") and st.get("leases"):
+                    fresh = _receipt_from_wire(
+                        rec,
+                        st.get("coordination_epoch"),
+                        st["leases"][0],
+                        submission_state="confirmed",
+                        host_state_dir=self._host_state_dir,
+                    )
+                    if fresh.state == "active" and fresh.fence_token > 0:
+                        return self.release(
+                            rec,
+                            lease_id=fresh.lease_id,
+                            coordination_epoch=fresh.coordination_epoch,
+                            fence_token=fresh.fence_token,
+                            quiet=False,
+                            timeout_s=cancel_timeout,
+                        )
+                    return fresh
+                raise
+            record_degraded(
+                "host_queue_wait_cancel_failed",
+                f"host={rec.alias} lease_id={receipt.lease_id}: {exc}",
+            )
+            raise
 
     def heartbeat(
         self,
@@ -1224,10 +1484,13 @@ class HostQueueClient:
         lease_id: str,
         coordination_epoch: str,
         fence_token: int,
+        ttl_s: float | None = None,
         timeout_s: float = 15.0,
     ) -> LeaseReceipt:
         """Renew an active lease TTL using its epoch and monotonic fence_token."""
         rec = self._resolve_machine(host)
+        if ttl_s is not None and (not math.isfinite(ttl_s) or ttl_s <= 0):
+            raise ValueError("Heartbeat TTL must be finite and positive")
         resp = self._rpc(
             rec,
             "heartbeat",
@@ -1235,6 +1498,7 @@ class HostQueueClient:
                 "lease_id": lease_id,
                 "expected_epoch": coordination_epoch,
                 "fence_token": fence_token,
+                "heartbeat_ttl_s": ttl_s,
             },
             timeout_s=timeout_s,
         )
@@ -1250,6 +1514,8 @@ class HostQueueClient:
             resp.get("lease"),
             host_state_dir=self._host_state_dir,
         )
+        self._verify_queue_directory(resp)
+        self._match_disposition(receipt, lease_id, coordination_epoch, fence_token)
         return self._record_index_expiry(receipt)
 
     def anchor(
@@ -1307,6 +1573,12 @@ class HostQueueClient:
     ) -> LeaseReceipt:
         """Release a lease; fixes the 0.0 interval bug and uses 0s wait when quiet=True."""
         rec = self._resolve_machine(host)
+        if fence_token is None:
+            indexed = lookup_lease_entry(lease_id, data_home=self._data_home)
+            if indexed is not None and (
+                indexed.host_alias, indexed.host_state_dir, indexed.coordination_epoch
+            ) == (rec.alias, self._host_state_dir, coordination_epoch):
+                fence_token = indexed.fence_token or None
         interval_s = 2.0 if interval is None else float(interval)
         body: dict[str, Any] = {
             "lease_id": lease_id,
@@ -1329,23 +1601,24 @@ class HostQueueClient:
             resp.get("lease"),
             host_state_dir=self._host_state_dir,
         )
-        # Optional 2-sample settle verification only when explicitly requested with --settle.
-        if not quiet and settle and receipt.state == "orphaned_busy":
+        self._verify_queue_directory(resp)
+        self._match_disposition(receipt, lease_id, coordination_epoch, fence_token)
+        if receipt.state not in ("released", "expired", "orphaned_busy") or (
+            receipt.resources_released and not receipt.owner
+        ):
+            raise HostQueueError("lease_release_unconfirmed", f"Queue did not confirm release of {lease_id}")
+        if settle and receipt.state == "orphaned_busy":
             if interval_s > 0.0:
                 time.sleep(interval_s)
             hk = self._rpc(rec, "housekeep", {}, timeout_s=timeout_s)
-            if hk.get("ok"):
-                st = self.status(rec, lease_id=lease_id, timeout_s=timeout_s)
-                if st.get("ok") and st.get("leases"):
-                    receipt = _receipt_from_wire(
-                        rec,
-                        st.get("coordination_epoch"),
-                        st["leases"][0],
-                        host_state_dir=self._host_state_dir,
-                    )
-        if receipt.state in ("released", "reclaimed", "cancelled", "expired"):
-            receipt = self._record_index_released(receipt)
-        return receipt
+            if not hk.get("ok"):
+                self.record_observed_disposition(receipt)
+                raise HostQueueError(str(hk.get("error_code", "housekeep_failed")), "Release settle failed", details=hk)
+            receipt = self.observe_lease(
+                rec, lease_id=lease_id, coordination_epoch=coordination_epoch,
+                fence_token=receipt.fence_token, timeout_s=timeout_s,
+            )
+        return self.record_observed_disposition(receipt)
 
     def reclaim(
         self,

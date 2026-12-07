@@ -30,9 +30,10 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import Any
 
+from mindie_agent.contracts.ir.types import Phase as PhaseKind
 from mindie_agent.sim.catalog.cache import DEFAULT_CACHE_BLOCK_SIZE, layer_cache_components
+from mindie_agent.sim.catalog.config import entry_value, replace_declarations, sorted_declarations
 from mindie_agent.sim.catalog.draft_weights import require_model_quant
 from mindie_agent.sim.catalog.npu_checkpoints import (
     NpuCheckpointSpec,
@@ -41,20 +42,21 @@ from mindie_agent.sim.catalog.npu_checkpoints import (
     resolve_default_checkpoint,
     validate_quant_for_hardware,
 )
+from mindie_agent.sim.catalog.projection_roles import ROLE_ATTENTION_OUTPUT, role_width
 from mindie_agent.sim.catalog.quant import quant_preset
 from mindie_agent.sim.catalog.weight_terms import (
     WeightTerm,
-    _sharded_shape,
-    term_bytes,
-    term_payload_bytes,
 )
-from mindie_agent.sim.catalog.weights import _expand_resident_terms, stage_weight_terms
-from mindie_agent.sim.prediction.capacity import Memory, prepared_weight_bytes
+from mindie_agent.sim.ir.memory_ledger import DieResidentMemoryLedger, ResidentMemoryLedger
+from mindie_agent.sim.ir.origin_receipt import MemoryCapacityReceipt
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.capacity.residency import resolve_ledger_workspace_tokens
-from mindie_agent.sim.prediction.operators.sparse_indexer.sparse_kv_offload import HOST_BUFFER_POOLS
-from mindie_agent.sim.schema.bench_matrix import HbmAdmissibilityReceipt, PhaseKind
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.prediction.operators.sparse_indexer.leaf import sparse_kv_host_capacity_bytes
+from mindie_agent.sim.schema.bench_matrix import HbmAdmissibilityReceipt
+from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import wire_integer
 from mindie_agent.sim.schema.memory import (
     _PREPARED_WEIGHT_GROUP,
     BF16_BYTES,
@@ -65,10 +67,12 @@ from mindie_agent.sim.schema.memory import (
     CacheLedgerProjection,
     CacheLedgerRow,
     MemoryCalculatorLedger,
+    ResidentMemoryReceipt,
     StageBudgetRow,
     WeightLedgerRow,
     _weight_format_storage_spec,
 )
+from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.schema.stack import PreparedWeightSpec
 
@@ -88,12 +92,12 @@ MXFP8_CACHE_WIDTH_BYTES = 1.0 + 1.0 / float(MXFP_GROUP_SIZE)
 
 #: Cache components whose byte width responds to target KV cache dtype overrides.
 _GQA_CACHE_COMPONENTS = frozenset({"gqa_kv", "window"})
-_FIXED_PER_DIE_COMPONENTS = frozenset({"c8_static_channel_scale"})
+_FIXED_PER_DIE_COMPONENTS = frozenset({"c8_static_channel_scale", "recurrent_snapshot"})
 _NON_TOKEN_SCALED_COMPONENTS = frozenset({
     "window", "recurrent_state", "conv_state", "ple_conv_state", "replay_records",
     "state_transient", "compressor_state", "index_compressor_state",
     "index_pool_tail", "draft_state", "page_group_reserve", "page_metadata",
-    "c8_static_channel_scale",
+    "c8_static_channel_scale", "recurrent_snapshot",
 })
 _COMPONENT_DISPLAY_ORDER = (
     "gqa_kv", "mla_kv", "window", "compressed_kv",
@@ -103,7 +107,7 @@ _COMPONENT_DISPLAY_ORDER = (
     "draft_kv", "draft_state",
     "dcp_dp_cohort_kv", "dcp_dp_cohort_index", "dcp_dp_cohort_draft",
     "page_group_reserve", "page_group_reserve_seq", "page_metadata",
-    "c8_static_channel_scale",
+    "c8_static_channel_scale", "recurrent_snapshot",
 )
 _ENGRAM_CATEGORIES = frozenset({"engram_table", "ple_table"})
 _VISION_CATEGORIES = frozenset({"vision", "projector", "vision_pos", "image_token"})
@@ -177,7 +181,6 @@ _W4A16_SCALE_BYTES = 2 * BF16_BYTES
 _HW_FAMILY_A5 = "a5"
 _HW_FAMILY_A23 = frozenset({"a2", "a3"})
 _DEFAULT_CONCURRENCY = 1
-_MAX_HBM_CONCURRENCY_SEARCH_CAP = 1_000_000
 
 
 def _is_ple_category(cat: str) -> bool:
@@ -248,7 +251,7 @@ def _normalize_quant_preset(quant: QuantSpec | None, fallback: str = "BF16") -> 
     w_fmt = str(quant.weight_format or "").strip().lower()
     act_fmt = str(quant.activation_format or "").strip().lower()
     scale_fmt = str(quant.scale_format or "").strip().lower()
-    block = tuple(quant.weight_block or ())
+    block = quant.weight_block
     if "w4a16" in name or (exp_fmt == "int4" and act_fmt in _FLOAT16_FORMATS) or (
         w_fmt == "int4" and act_fmt in _FLOAT16_FORMATS
     ):
@@ -266,25 +269,19 @@ def _normalize_quant_preset(quant: QuantSpec | None, fallback: str = "BF16") -> 
     return _canonicalize_weight_quant_override(w_fmt or fallback)
 
 
-def _normalize_cache_dtype(model: Any) -> str:
-    meta = dict(getattr(model, "metadata", ()) or ())
-    tag = str(meta.get("kv_cache_tag") or "").strip().lower()
+def _normalize_cache_dtype(model: ModelSpec) -> str:
+    tag = str(entry_value(model.metadata, "kv_cache_tag").value_or("")).strip().lower()
     if "mxfp8" in tag:
         return "MXFP8"
-    quant = getattr(model, "quant", None)
-    raw = str(
-        (getattr(quant, "kv_dtype", "") if quant is not None else "")
-        or getattr(model, "kv_dtype", "")
-        or "bf16"
-    ).strip().lower()
+    quant_dtype = model.quant.value.kv_dtype if model.quant.present else ""
+    raw = str(quant_dtype or model.kv_dtype).strip().lower()
+    if not raw:
+        raise ModelingError("cache_kv_dtype_required")
     return _canonicalize_cache_dtype_override(raw)
 
 
-def _model_has_mla(model: Any) -> bool:
-    return any(
-        getattr(lp, "attention", "") == "mla"
-        for lp in getattr(model, "layer_plans", ())
-    )
+def _model_has_mla(model: ModelSpec) -> bool:
+    return any(plan.attention == "mla" for plan in model.layer_plans)
 
 
 def _cache_dtype_width_bytes(dtype: str, *, is_gqa: bool) -> float:
@@ -299,7 +296,7 @@ def _cache_dtype_width_bytes(dtype: str, *, is_gqa: bool) -> float:
 
 
 def _cache_dtype_override_ratio(
-    model: Any, target_dtype: str, *, component: str = "",
+    model: ModelSpec, target_dtype: str, *, component: str = "",
 ) -> float:
     base_dtype = _normalize_cache_dtype(model)
     is_gqa = (
@@ -313,7 +310,7 @@ def _cache_dtype_override_ratio(
 
 def stage_layer_counts(case: Case) -> tuple[int, ...]:
     p = case.runtime.parallel
-    part = case.runtime.pp_layer_partition
+    part = case.runtime.pp_layer_partition.value_or(())
     if part:
         return tuple(int(v) for v in part)
     total = int(case.model.layers)
@@ -364,7 +361,7 @@ def _case_with_weight_quant(
         )
     else:
         return case
-    return replace(case, model=replace(case.model, quant=new_q))
+    return replace(case, model=replace(case.model, quant=Slot.of(new_q)))
 
 
 def _case_with_cache_dtype(case: Case, target_dtype: str) -> Case:
@@ -373,25 +370,24 @@ def _case_with_cache_dtype(case: Case, target_dtype: str) -> Case:
     kv_dt = _CANONICAL_CACHE_TO_KV_DTYPE.get(canon, "bf16")
     base_q = require_model_quant(case.model)
     new_q = replace(base_q, kv_dtype=kv_dt)
-    meta = dict(case.model.metadata)
-    if canon == "MXFP8":
-        meta["kv_cache_tag"] = _MXFP8_KV_TAG
-    else:
-        meta.pop("kv_cache_tag", None)
+    removed_keys = {"kv_cache_tag"}
     if canon != _normalize_cache_dtype(case.model):
         # Clear pinned static row-width overrides that belong only to the original dtype.
-        meta.pop("cache_representations", None)
+        removed_keys.add("cache_representations")
+    declarations = tuple((key, value) for key, value in case.model.metadata if key not in removed_keys)
+    if canon == "MXFP8":
+        declarations = replace_declarations(declarations, {"kv_cache_tag": _MXFP8_KV_TAG})
     new_model = replace(
         case.model,
-        quant=new_q,
+        quant=Slot.of(new_q),
         kv_dtype=kv_dt,
-        metadata=tuple(sorted(meta.items())),
+        metadata=sorted_declarations(declarations),
     )
     return replace(case, model=new_model)
 
 
 def _hw_cache_dtype_candidates(case: Case, active_dtype: str) -> tuple[str, ...]:
-    hw_family = normalize_hw_family(str(getattr(case.machine, "sku", "") or getattr(case.machine, "arch_family", "")))
+    hw_family = normalize_hw_family(str(case.machine.sku or case.machine.arch_family))
     if hw_family in _HW_FAMILY_A23:
         base = ["BF16", "C8"]
     elif hw_family == _HW_FAMILY_A5:
@@ -405,13 +401,11 @@ def _hw_cache_dtype_candidates(case: Case, active_dtype: str) -> tuple[str, ...]
 
 def _resolve_shard_axis_and_rule(
     term: WeightTerm,
-    placed_parallel: Any,
     global_rows: int,
     global_cols: int,
     local_rows: int,
     local_cols: int,
 ) -> tuple[int, str]:
-    del placed_parallel
     shard = str(term.shard or "replicated")
     if local_rows < global_rows and local_cols == global_cols:
         return 0, f"{shard} (row/{max(1, global_rows // max(1, local_rows))})"
@@ -458,7 +452,7 @@ def _classify_term_format_and_rule(
 ) -> tuple[str, str, bool, str]:
     """Return ``(quant_format, quant_rule, is_excluded, note)`` for one term."""
     cat = str(term.category or "").lower()
-    eff_quant = term.runtime_quant or term.quant or quant
+    eff_quant = term.runtime_quant.value_or(term.quant.value_or(quant))
     linear_rule = (
         QUANT_RULE_PRESET_LINEAR_W8A8
         if hw_family in _HW_FAMILY_A23 else QUANT_RULE_PRESET_LINEAR_FP8
@@ -475,7 +469,7 @@ def _classify_term_format_and_rule(
     )
     if checkpoint is not None and not apply_preset_to_ignored:
         ckpt_cls = classify_weight_tensor_quant(term.category, checkpoint)
-        if str(getattr(ckpt_cls, "weight_format", "") or "").lower() in _FLOAT16_FORMATS and raw_fmt in _FLOAT16_FORMATS:
+        if str(ckpt_cls.weight_format or "").lower() in _FLOAT16_FORMATS and raw_fmt in _FLOAT16_FORMATS:
             is_excluded = True
 
     if raw_fmt in _FLOAT16_FORMATS:
@@ -493,7 +487,7 @@ def _classify_term_format_and_rule(
         rule = QUANT_RULE_FOLLOW_PRESET if cat in _EXPERT_CATEGORIES else linear_rule
         return "W8A8", rule, is_excluded, ""
     if raw_fmt.startswith("fp8"):
-        is_mx = str(eff_quant.scale_format or "").lower() == "fp8_e8m0" and tuple(eff_quant.weight_block or ()) == (1, MXFP_GROUP_SIZE)
+        is_mx = str(eff_quant.scale_format or "").lower() == "fp8_e8m0" and eff_quant.weight_block == (1, MXFP_GROUP_SIZE)
         fmt = "MXFP8" if is_mx else "FP8"
         rule = QUANT_RULE_FOLLOW_PRESET if cat in _EXPERT_CATEGORIES else linear_rule
         return fmt, rule, is_excluded, ""
@@ -528,277 +522,67 @@ def _describe_quant_display(
     return resolved_wq
 
 
-def _append_prepared_weight_entries(
-    grouped: dict[tuple[Any, ...], dict[str, Any]],
-    order: list[tuple[Any, ...]],
-    mem: Memory,
-    prepared_weights: Sequence[PreparedWeightSpec],
-    pp: int,
-) -> None:
-    """Append deduplicated persistent ``PreparedWeightSpec`` entries into weight table."""
-    seen_backings: set[tuple[int, str]] = set()
-    for spec_p in prepared_weights:
-        if not isinstance(spec_p, PreparedWeightSpec):
-            continue
-        if spec_p.alias_of or spec_p.lifetime == "load_peak_only":
-            continue
-        raw_b = prepared_weight_bytes(spec_p)
-        target_stages = (
-            [mem.layer_stage[i] if 0 <= i < len(mem.layer_stage) else pp - 1 for i in spec_p.layer_indices]
-            if spec_p.layer_indices else [pp - 1 if spec_p.scope == "draft" else 0]
-        )
-        st_reps = [0] * pp
-        for idx, st in enumerate(target_stages):
-            backing = f"{spec_p.allocation_id}:s{st}:i{idx}"
-            if (st, backing) in seen_backings:
-                continue
-            seen_backings.add((st, backing))
-            st_reps[st] += 1
-        if sum(st_reps) <= 0:
-            continue
-        l_rows = int(spec_p.local_shape[0]) if spec_p.local_shape else 1
-        l_cols = int(math.prod(spec_p.local_shape[1:])) if len(spec_p.local_shape) > 1 else 1
-        fmt_p = _canonicalize_weight_quant_override(spec_p.dtype)
-        key_p = (_PREPARED_WEIGHT_GROUP, spec_p.allocation_id, "prepared_weight", l_rows, l_cols, fmt_p)
-        grouped[key_p] = {
-            "group": _PREPARED_WEIGHT_GROUP, "name": spec_p.allocation_id,
-            "category": "prepared_weight", "g_rows": l_rows, "g_cols": l_cols,
-            "rule": f"prepared({spec_p.layout})", "axis": -1, "l_rows": l_rows, "l_cols": l_cols,
-            "q_fmt": fmt_p, "q_rule": QUANT_RULE_FIXED_BF16,
-            "is_excl": False, "q_note": spec_p.transform,
-            "is_engram": False, "is_vis": False,
-            "unit_p": raw_b, "unit_s": 0, "unit_a": 0, "unit_bf16": raw_b,
-            "stage_reps": st_reps,
-        }
-        order.append(key_p)
-
-
-def _finalize_weight_ledger_rows(
-    grouped: Mapping[tuple[Any, ...], Mapping[str, Any]],
-    order: Sequence[tuple[Any, ...]],
-    mem: Memory,
-    pp: int,
-    *,
-    peak_stage_override: int | None = None,
-) -> tuple[tuple[WeightLedgerRow, ...], list[int], list[int], list[int], int]:
-    """Materialize ``WeightLedgerRow`` tuples and per-stage payload/scale/engram sums."""
-    peak_stage = (
-        int(peak_stage_override)
-        if peak_stage_override is not None and 0 <= int(peak_stage_override) < pp
-        else max(range(pp), key=lambda st: float(mem.weights[st]))
-    )
-    stage_payload = [0] * pp
-    stage_scale_aux = [0] * pp
-    stage_engram_raw = [0] * pp
-    rows_out: list[WeightLedgerRow] = []
-    include_vit = mem.vision_accounting == "full_checkpoint"
-
-    for key in order:
-        rec = grouped[key]
-        reps = tuple(int(v) for v in rec["stage_reps"])
-        pk_rep = reps[peak_stage]
-        p_b = int(rec["unit_p"]) * pk_rep
-        s_b = int(rec["unit_s"]) * pk_rep
-        a_b = int(rec["unit_a"]) * pk_rep
-        rows_out.append(WeightLedgerRow(
-            group=rec["group"], name=rec["name"], category=rec["category"],
-            global_rows=rec["g_rows"], global_cols=rec["g_cols"],
-            shard_rule=rec["rule"], shard_axis=rec["axis"],
-            local_rows=rec["l_rows"], local_cols=rec["l_cols"],
-            stage_repeats=reps, max_stage_repeats=max(reps, default=0),
-            quant_format=rec["q_fmt"],
-            payload_bytes=p_b, scale_bytes=s_b, aux_bytes=a_b,
-            per_die_bytes=p_b + s_b + a_b,
-            is_engram_or_ple=rec["is_engram"],
-            is_quant_excluded=rec["is_excl"],
-            quant_note=rec["q_note"],
-            native_bf16_bytes=int(rec["unit_bf16"]) * pk_rep,
-            quant_rule=rec["q_rule"],
-            is_vision=rec["is_vis"],
-            peak_stage_repeats=pk_rep,
-        ))
-        for st in range(pp):
-            st_r = reps[st]
-            if st_r <= 0 or (rec["is_vis"] and not include_vit):
-                continue
-            if rec["is_engram"]:
-                stage_engram_raw[st] += (int(rec["unit_p"]) + int(rec["unit_s"]) + int(rec["unit_a"])) * st_r
-                continue
-            stage_payload[st] += int(rec["unit_p"]) * st_r
-            stage_scale_aux[st] += (int(rec["unit_s"]) + int(rec["unit_a"])) * st_r
-
-    for st in range(pp):
-        off_tot = float(mem.expert_hbm_saved[st]) if st < len(mem.expert_hbm_saved) else 0.0
-        if off_tot > 0.0:
-            off_pay = float(
-                mem.expert_payload_hbm_saved[st]
-                if st < len(mem.expert_payload_hbm_saved) else off_tot
-            )
-            off_tot_i = int(round(off_tot))
-            off_pay_i = min(off_tot_i, max(0, int(round(off_pay))))
-            off_meta_i = max(0, off_tot_i - off_pay_i)
-            stage_payload[st] = max(0, stage_payload[st] - off_pay_i)
-            stage_scale_aux[st] = max(0, stage_scale_aux[st] - off_meta_i)
-
-    return tuple(rows_out), stage_payload, stage_scale_aux, stage_engram_raw, peak_stage
-
-
-def _split_mixed_quant_expert_term(
-    term: WeightTerm,
-    quant: QuantSpec,
-) -> tuple[WeightTerm, ...]:
-    """Split heterogeneous mixed-quant routed-expert banks into exact uniform-quant buckets."""
-    if not term.expert_ids:
-        return (term,)
-    cat_head = str(term.category or "").split(".", 1)[0]
-    if cat_head not in _EXPERT_CATEGORIES:
-        return (term,)
-    eff_quant = term.runtime_quant or term.quant or quant
-    cat_quant = eff_quant.for_category(term.category)
-    if not getattr(cat_quant, "expert_quant_overrides", ()):
-        return (term,)
-    buckets: dict[QuantSpec, list[int]] = {}
-    for eid in term.expert_ids:
-        ex_q = cat_quant.for_expert(int(eid))
-        buckets.setdefault(ex_q, []).append(int(eid))
-    if len(buckets) <= 1:
-        only_q = next(iter(buckets))
-        return (replace(
-            term,
-            quant=only_q,
-            runtime_quant=(only_q if term.runtime_quant is not None else None),
-        ),)
-    out: list[WeightTerm] = []
-    for ex_q, bucket_ids in buckets.items():
-        ids_tuple = tuple(bucket_ids)
-        out.append(replace(
-            term,
-            count=len(ids_tuple),
-            resident_count=len(ids_tuple),
-            expert_ids=ids_tuple,
-            quant=ex_q,
-            runtime_quant=(ex_q if term.runtime_quant is not None else None),
-        ))
-    return tuple(out)
-
-
-def _collect_weight_ledger_entries(
-    case: Case,
-    mem: Memory,
-    *,
-    resolved_wq: str,
-    hw_family: str,
-    apply_preset_to_ignored: bool,
-    prepared_weights: Sequence[PreparedWeightSpec],
-) -> tuple[dict[tuple[Any, ...], dict[str, Any]], list[tuple[Any, ...]]]:
-    """Collect deduplicated canonical weight terms and persistent prepared entries."""
-    model = case.model
-    p = case.runtime.parallel
-    pp = max(1, int(p.pp))
+def _placed_weight_rows(
+    mem: Memory, stage_dies: Sequence[DieResidentMemoryLedger], peak_stage: int,
+    *, resolved_wq: str, hw_family: str, apply_preset_to_ignored: bool, vision_scope: str,
+) -> tuple[WeightLedgerRow, ...]:
+    """Project the placed backings on the selected die of each PP stage."""
+    model = mem.case.model
     quant = require_model_quant(model)
-    checkpoint = resolve_default_checkpoint(model.name, hw_family=hw_family)
-    bottleneck_eps = tuple(getattr(mem, "bottleneck_ep_rank_by_stage", ()) or ())
-    if mem.slot_plans is not None and len(bottleneck_eps) == pp and len(set(bottleneck_eps)) > 1:
-        all_stage_terms = [
-            stage_weight_terms(
-                model, p,
-                include_draft=bool(mem.draft_kind),
-                draft_kind=mem.draft_kind or None,
-                include_engram_tables=True,
-                include_vision=True,
-                layer_partition=mem.layers,
-                slot_plans=mem.slot_plans,
-                ep_rank=int(bottleneck_eps[st]),
-                runtime=case.runtime,
-            )[st]
-            for st in range(pp)
-        ]
-    else:
-        ep_rank = int(bottleneck_eps[0]) if (mem.slot_plans is not None and bottleneck_eps) else None
-        all_stage_terms = stage_weight_terms(
-            model, p,
-            include_draft=bool(mem.draft_kind),
-            draft_kind=mem.draft_kind or None,
-            include_engram_tables=True,
-            include_vision=True,
-            layer_partition=mem.layers,
-            slot_plans=mem.slot_plans,
-            ep_rank=ep_rank,
-            runtime=case.runtime,
-        )
-    shared_dp = bool(getattr(mem, "enable_shared_expert_dp", False))
-    pcp_o_proj = bool(getattr(mem, "enable_pcp_o_proj_weight_sharding", False))
-    dcp_q_rep = bool(getattr(mem, "dcp_q_replicate", False))
-    node_ranks = int(case.machine.ranks_per_node)
-
-    grouped: dict[tuple[Any, ...], dict[str, Any]] = {}
-    order: list[tuple[Any, ...]] = []
-    for st in range(pp):
-        for term in all_stage_terms[st]:
-            if not term.runtime_owned:
-                continue
-            expanded = _expand_resident_terms(
-                term, p, shared_dp,
-                pcp_o_proj_weight_sharding=pcp_o_proj,
-                dcp_q_replicate=dcp_q_rep,
-                model=model,
+    checkpoint_slot = resolve_default_checkpoint(model.name, hw_family=hw_family)
+    checkpoint = checkpoint_slot.value if checkpoint_slot.present else None
+    groups: dict[WeightLedgerRow, list[int]] = {}
+    pp = len(stage_dies)
+    for die in stage_dies:
+        placement = mem._weights_on_die(die.replica, die.stage, die.rank, include_vision=vision_scope == "full_checkpoint")
+        prepared = die.weights.prepared_weight_bytes
+        for weight in placement.allocations:
+            term, entry = weight.term, weight.entry
+            fmt, rule, excluded, note = _classify_term_format_and_rule(
+                term, quant, resolved_wq, hw_family, checkpoint, apply_preset_to_ignored,
             )
-            for t_expanded, placed in expanded:
-                if not t_expanded.runtime_owned:
-                    continue
-                for t_sub in _split_mixed_quant_expert_term(t_expanded, quant):
-                    g_rows, g_cols = int(t_sub.rows), int(t_sub.cols)
-                    l_rows, l_cols, l_count = _sharded_shape(t_sub, placed, node_ranks)
-                    if l_count <= 0:
-                        continue
-                    q_fmt, q_rule, is_excl, q_note = _classify_term_format_and_rule(
-                        t_sub, quant, resolved_wq, hw_family, checkpoint, apply_preset_to_ignored,
-                    )
-                    tot_b = int(round(term_bytes(t_sub, quant, placed, node_ranks)))
-                    pay_b = int(round(term_payload_bytes(t_sub, quant, placed, node_ranks)))
-                    if l_count > 1 and (tot_b % l_count != 0 or pay_b % l_count != 0):
-                        rep_inc = 1
-                        unit_total = tot_b
-                        unit_payload = pay_b
-                        unit_bf16 = l_rows * l_cols * BF16_BYTES * l_count
-                    else:
-                        rep_inc = int(l_count)
-                        unit_total = tot_b // l_count
-                        unit_payload = pay_b // l_count
-                        unit_bf16 = l_rows * l_cols * BF16_BYTES
-                    unit_meta = max(0, unit_total - unit_payload)
-                    spec = WEIGHT_QUANT_FORMATS.get(q_fmt, WEIGHT_QUANT_FORMATS["BF16"])
-                    unit_scale, unit_aux = (unit_meta, 0) if int(spec["group"]) > 0 else (0, unit_meta)
-                    axis, rule_str = _resolve_shard_axis_and_rule(
-                        t_sub, placed, g_rows, g_cols, l_rows, l_cols,
-                    )
-                    is_engram = str(t_sub.category or "").lower() in _ENGRAM_CATEGORIES
-                    is_vis = _is_vision_term(t_sub)
-                    key = (
-                        _weight_group_label(t_sub.category, t_sub.name),
-                        str(t_sub.name), str(t_sub.category),
-                        g_rows, g_cols, rule_str, axis, l_rows, l_cols,
-                        q_fmt, q_rule, is_engram, is_vis, unit_payload, unit_scale, unit_aux,
-                    )
-                    rec = grouped.get(key)
-                    if rec is None:
-                        rec = {
-                            "group": key[0], "name": key[1], "category": key[2],
-                            "g_rows": g_rows, "g_cols": g_cols, "rule": rule_str,
-                            "axis": axis, "l_rows": l_rows, "l_cols": l_cols,
-                            "q_fmt": q_fmt, "q_rule": q_rule,
-                            "is_excl": is_excl, "q_note": q_note,
-                            "is_engram": is_engram, "is_vis": is_vis,
-                            "unit_p": unit_payload, "unit_s": unit_scale, "unit_a": unit_aux,
-                            "unit_bf16": unit_bf16,
-                            "stage_reps": [0] * pp,
-                        }
-                        grouped[key] = rec
-                        order.append(key)
-                    rec["stage_reps"][st] += rep_inc
+            if term.quant_format.present or (mem.sharding_policy is not None
+                    and mem.sharding_policy.resolve_rule(term.parameter_selector).found):
+                fmt = entry.quant_format.format_id
+            local_rows, local_cols = entry.physical_shape[-2:]
+            count = entry.physical_shape[0] if len(entry.physical_shape) == 3 else 1
+            axis, shard_rule = _resolve_shard_axis_and_rule(term, term.rows, term.cols, local_rows, local_cols)
+            total = weight.hbm_bytes + weight.host_bytes
+            aux = total - entry.storage_bytes - entry.scale_bytes
+            row = WeightLedgerRow(
+                group=_weight_group_label(term.category, term.name), name=term.name, category=term.category,
+                global_rows=term.rows, global_cols=term.cols, shard_rule=shard_rule, shard_axis=axis,
+                local_rows=local_rows, local_cols=local_cols, stage_repeats=(), max_stage_repeats=0,
+                quant_format=fmt, payload_bytes=entry.storage_bytes, scale_bytes=entry.scale_bytes,
+                aux_bytes=aux, per_die_bytes=total, is_engram_or_ple=term.category in _ENGRAM_CATEGORIES,
+                is_quant_excluded=excluded, quant_note=note, native_bf16_bytes=local_rows * local_cols * count * BF16_BYTES,
+                quant_rule=rule, is_vision=weight.is_vision,
+                hbm_resident_bytes=weight.hbm_bytes, host_offload_bytes=weight.host_bytes,
+            )
+            groups.setdefault(row, [0] * pp)[die.stage] += 1
+            if not term.source_owned and not weight.is_vision:
+                prepared -= weight.hbm_bytes
+        if prepared > 0:
+            row = WeightLedgerRow(
+                group=_PREPARED_WEIGHT_GROUP, name="prepared_runtime_weights", category="prepared_weight",
+                global_rows=0, global_cols=0, shard_rule="prepared", shard_axis=-1, local_rows=0, local_cols=0,
+                stage_repeats=(), max_stage_repeats=0, quant_format="Physical", payload_bytes=prepared,
+                scale_bytes=0, aux_bytes=0, per_die_bytes=prepared, is_engram_or_ple=False,
+                native_bf16_bytes=prepared, hbm_resident_bytes=prepared,
+            )
+            groups.setdefault(row, [0] * pp)[die.stage] += 1
 
-    _append_prepared_weight_entries(grouped, order, mem, prepared_weights, pp)
-    return grouped, order
+    result = []
+    for row, repeats in groups.items():
+        count = repeats[peak_stage]
+        result.append(replace(
+            row, stage_repeats=tuple(repeats), max_stage_repeats=max(repeats), peak_stage_repeats=count,
+            payload_bytes=row.payload_bytes * count, scale_bytes=row.scale_bytes * count,
+            aux_bytes=row.aux_bytes * count, per_die_bytes=row.per_die_bytes * count,
+            native_bf16_bytes=row.native_bf16_bytes * count,
+            hbm_resident_bytes=row.hbm_resident_bytes * count, host_offload_bytes=row.host_offload_bytes * count,
+        ))
+    return tuple(result)
 
 
 def _project_cache_ledger_rows(
@@ -828,7 +612,7 @@ def _project_cache_ledger_rows(
 
     # Select bottleneck cache stage on active projection.
     stage_totals = [sum(st_map.values()) for st_map in active_proj.per_stage_component_batch_bytes]
-    peak_cache_stage = max(range(pp), key=lambda st: stage_totals[st]) if stage_totals else 0
+    peak_cache_stage = max(range(pp), key=stage_totals.__getitem__) if stage_totals else 0
 
     rows: list[CacheLedgerRow] = []
     for comp in ordered_comps:
@@ -896,229 +680,33 @@ def _project_cache_ledger_rows(
     return tuple(rows)
 
 
-def _bottleneck_die_for_stage(receipt: Any, stage: int, fallback_rank: int = 0) -> Any:
-    """Select bottleneck die across all replicas and ranks for ``stage`` by headroom then peak HBM."""
-    dies_list = tuple(getattr(receipt, "dies", ()) or ())
-    st_dies = [d for d in dies_list if int(getattr(d, "stage", -1)) == int(stage)]
-    if st_dies:
-        return max(
-            st_dies,
-            key=lambda d: (
-                -int(getattr(d, "free_hbm_headroom_bytes", 0) or 0),
-                int(getattr(d, "simultaneous_peak_hbm_bytes", 0) or 0),
-                int(getattr(d, "simultaneous_live_hbm_bytes", 0) or 0),
-            ),
-        )
-    return receipt.die_receipt(0, stage, fallback_rank)
-
-
-def _build_stage_budgets_from_receipt(
-    case: Case,
-    mem: Memory,
-    proj: CacheLedgerProjection,
-    *,
-    stage_payload: Sequence[int],
-    stage_scale_aux: Sequence[int],
-    stage_engram_raw: Sequence[int],
+def _stage_budget_rows(
+    stage_dies: Sequence[DieResidentMemoryLedger], layer_counts: Sequence[int], proj: CacheLedgerProjection,
 ) -> tuple[StageBudgetRow, ...]:
-    """Project exact per-PP-stage ``StageBudgetRow`` with 0 B multi-key bijection to ``DieResidentReceipt``."""
-    p = case.runtime.parallel
-    pp = max(1, int(p.pp))
-    layer_counts = stage_layer_counts(case)
-    offload_engram = bool(case.runtime.engram_cpu_offload)
-    budgets: list[StageBudgetRow] = []
-
-    for st in range(pp):
-        rk = proj.bottleneck_rank_by_stage[st]
-        die = _bottleneck_die_for_stage(proj.receipt, st, rk)
-        receipt_weight_hbm = int(
-            die.checkpoint_weight_bytes + die.prepared_weight_bytes + die.vision_weight_bytes
-        )
-        engram_raw = int(stage_engram_raw[st])
-        engram_hbm = 0 if offload_engram else engram_raw
-        engram_host = int(round(mem.engram_host_dram_bytes[st])) if offload_engram else 0
-        non_engram_hbm = max(0, receipt_weight_hbm - engram_hbm)
-        w_scale = min(int(stage_scale_aux[st]), non_engram_hbm)
-        w_payload = non_engram_hbm - w_scale
-        if int(stage_payload[st]) + int(stage_scale_aux[st]) == non_engram_hbm:
-            w_payload = int(stage_payload[st])
-            w_scale = int(stage_scale_aux[st])
-        cache_b = int(
-            die.kv_cache_allocated_bytes
-            + die.index_cache_allocated_bytes
-            + die.recurrent_state_bytes
-            + die.draft_cache_bytes
-        )
-        ws_b = int(die.workspace_bytes)
-        total_hbm = int(die.simultaneous_peak_hbm_bytes)
-        usable_b = int(die.usable_hbm_bytes)
-        headroom_b = int(die.free_hbm_headroom_bytes)
-        res_b = max(0, total_hbm - receipt_weight_hbm - cache_b - ws_b)
-        per_req_cache = float(sum(
-            v for k, v in proj.per_stage_component_per_req_bytes[st].items()
-            if k not in _FIXED_PER_DIE_COMPONENTS
-        ))
+    """Project the typed per-die ledger onto the HBM bottleneck of each stage."""
+    budgets = []
+    for die in stage_dies:
+        weights, state = die.weights, die.state_planes
+        buffers = die.persistent_buffers
+        snapshots = sum(p.allocated_hbm_bytes - p.valid_hbm_bytes for p in state.planes if p.plane == "ssm_state")
+        scale_aux = weights.fractal_nz_pad_bytes + weights.quant_aux_scale_bytes
         budgets.append(StageBudgetRow(
-            stage=st,
-            owned_layers=int(layer_counts[st]),
-            weight_payload_bytes=float(w_payload),
-            weight_scale_aux_bytes=float(w_scale),
-            engram_ple_hbm_bytes=float(engram_hbm),
-            engram_ple_host_bytes=float(engram_host),
-            cache_bytes=float(cache_b),
-            workspace_peak_bytes=float(ws_b),
-            reserve_bytes=float(res_b),
-            total_hbm_bytes=float(total_hbm),
-            usable_hbm_budget_bytes=float(usable_b),
-            headroom_bytes=float(headroom_b),
-            fits_hbm=bool(total_hbm <= usable_b),
-            per_request_cache_bytes=per_req_cache,
+            stage=die.stage, owned_layers=layer_counts[die.stage],
+            weight_payload_bytes=weights.resident_hbm_total_bytes - weights.engram_weight_hbm_bytes - scale_aux,
+            weight_scale_aux_bytes=scale_aux, engram_ple_hbm_bytes=weights.engram_weight_hbm_bytes,
+            engram_ple_host_bytes=weights.engram_weight_host_bytes, cache_bytes=state.total_hbm_allocated_bytes,
+            workspace_peak_bytes=die.transient_workspace.peak_hbm_bytes,
+            reserve_bytes=buffers.total_bytes + state.total_hbm_staging_bytes,
+            total_hbm_bytes=die.total_used_bytes, usable_hbm_budget_bytes=die.usable_hbm_budget_bytes,
+            headroom_bytes=die.headroom_bytes, fits_hbm=die.fits_hbm,
+            per_request_cache_bytes=sum(v for k, v in proj.per_stage_component_per_req_bytes[die.stage].items()
+                                        if k not in _FIXED_PER_DIE_COMPONENTS),
+            comm_buffer_bytes=buffers.hccl_comm_buffer_bytes,
+            allocator_fragmentation_bytes=buffers.allocator_fragmentation_bytes,
+            load_peak_hbm_bytes=die.load_peak_bytes, offload_ssd_bytes=state.total_ssd_bytes,
+            recurrent_snapshot_hbm_bytes=snapshots,
         ))
     return tuple(budgets)
-
-
-def _binary_search_concurrency(
-    fits_fn: Any,
-    *,
-    lo: int,
-    hi: int,
-) -> int:
-    """Exact integer binary search for max ``b`` in ``[lo, hi]`` satisfying ``fits_fn(b)``."""
-    low, high = int(lo), int(hi)
-    while low + 1 < high:
-        mid = (low + high) // 2
-        if fits_fn(mid):
-            low = mid
-        else:
-            high = mid
-    return low
-
-
-def _anchored_die_headrooms(
-    ref_dies: Sequence[Any],
-    base_ref_by_key: Mapping[tuple[int, int, int], Any],
-    base_cand_by_key: Mapping[tuple[int, int, int], Any],
-) -> list[int]:
-    """Project caller-anchored per-die headroom at a candidate batch using canonical receipt deltas."""
-    headrooms: list[int] = []
-    for d_ref in ref_dies:
-        key = (int(d_ref.replica), int(d_ref.stage), int(d_ref.rank))
-        b_ref = base_ref_by_key.get(key)
-        b_cand = base_cand_by_key.get(key)
-        if b_ref is None or b_cand is None:
-            headrooms.append(int(d_ref.free_hbm_headroom_bytes))
-            continue
-        ref_non_ws = int(b_ref.simultaneous_peak_hbm_bytes) - int(b_ref.workspace_bytes)
-        cand_non_ws = int(b_cand.simultaneous_peak_hbm_bytes) - int(b_cand.workspace_bytes)
-        delta_non_ws = cand_non_ws - ref_non_ws
-        d_ws = int(d_ref.workspace_bytes)
-        b_ref_ws = int(b_ref.workspace_bytes)
-        b_cand_ws = int(b_cand.workspace_bytes)
-        if d_ws == 0 and b_ref_ws > 0:
-            delta_ws = 0
-        elif d_ws > b_ref_ws:
-            delta_ws = max(0, b_cand_ws - d_ws)
-        else:
-            delta_ws = max(-d_ws, b_cand_ws - b_ref_ws)
-        headrooms.append(int(d_ref.free_hbm_headroom_bytes) - delta_non_ws - delta_ws)
-    return headrooms
-
-
-def _compute_max_hbm_concurrency(
-    case: Case,
-    stage_budgets: Sequence[StageBudgetRow],
-    stage_per_req_cache: Sequence[float] | None = None,
-    fallback_conc: int = 0,
-    *,
-    phase: str = "decode",
-    resolved_seq: int = 0,
-    proj: CacheLedgerProjection | None = None,
-    prepared_weights: Sequence[PreparedWeightSpec] = (),
-    caller_anchored: bool = False,
-    caller_receipt: Any = None,
-) -> int:
-    """Solve exact per-DP HBM concurrency via ``Memory.resident_memory_receipt``."""
-    del proj
-    if not stage_budgets or int(resolved_seq) <= 0:
-        return 0
-    seq_i = int(resolved_seq)
-    phase_s = str(phase)
-    mem_cache: dict[int, Memory] = {}
-
-    def _receipt_at(cand_b: int) -> Any:
-        ws_tok = resolve_ledger_workspace_tokens(
-            case, phase=phase_s, resolved_seq=seq_i, resolved_conc=cand_b,
-        )
-        cand_mem = mem_cache.get(ws_tok)
-        if cand_mem is None:
-            cand_mem = Memory(case, workspace_tokens=ws_tok)
-            if prepared_weights:
-                cand_mem.register_prepared_weights(prepared_weights)
-            if len(mem_cache) < 2:
-                mem_cache[ws_tok] = cand_mem
-        return cand_mem.resident_memory_receipt(
-            phase=phase_s,
-            sequence_tokens=seq_i,
-            batch_per_dp=int(cand_b),
-            vision_accounting=cand_mem.vision_accounting,
-            prepared_weights=prepared_weights,
-        )
-
-    ref_dies = tuple(getattr(caller_receipt, "dies", ()) or ()) if caller_anchored and caller_receipt is not None else ()
-    base_ref_by_key: dict[tuple[int, int, int], Any] = {}
-    if ref_dies:
-        ref_conc = max(1, int(fallback_conc))
-        base_ref = _receipt_at(ref_conc)
-        base_ref_by_key = {(int(d.replica), int(d.stage), int(d.rank)): d for d in base_ref.dies}
-
-    def _headrooms(cand_b: int) -> list[int]:
-        rec = _receipt_at(cand_b)
-        if not ref_dies:
-            return [int(d.free_hbm_headroom_bytes) for d in rec.dies]
-        cand_by_key = {(int(d.replica), int(d.stage), int(d.rank)): d for d in rec.dies}
-        return _anchored_die_headrooms(ref_dies, base_ref_by_key, cand_by_key)
-
-    def _fits(cand_b: int) -> bool:
-        return all(h >= 0 for h in _headrooms(cand_b))
-
-    h1 = _headrooms(1)
-    if any(h < 0 for h in h1):
-        return 0
-    h2 = _headrooms(2)
-    if any(h < 0 for h in h2):
-        return 1
-    est_limits: list[int] = []
-    for free1, free2 in zip(h1, h2, strict=False):
-        delta = max(0, free1 - free2)
-        if delta > 0:
-            est_limits.append(1 + (free1 // delta))
-    if not est_limits:
-        # Handle slab/pool quantization where b=1->2 did not cross a slab boundary.
-        per_req_vals = [
-            float(stage_per_req_cache[i])
-            if stage_per_req_cache is not None and i < len(stage_per_req_cache)
-            else float(st.per_request_cache_bytes)
-            for i, st in enumerate(stage_budgets)
-        ]
-        if not any(v > MIN_DENOM_EPS for v in per_req_vals):
-            return 0
-        lo = 2
-        hi = lo * 2
-        while hi < _MAX_HBM_CONCURRENCY_SEARCH_CAP and _fits(hi):
-            lo = hi
-            hi = min(_MAX_HBM_CONCURRENCY_SEARCH_CAP, hi * 2)
-        return hi if _fits(hi) else _binary_search_concurrency(_fits, lo=lo, hi=hi)
-    b_est = min(_MAX_HBM_CONCURRENCY_SEARCH_CAP, max(2, min(est_limits)))
-    if _fits(b_est):
-        if b_est >= _MAX_HBM_CONCURRENCY_SEARCH_CAP or not _fits(b_est + 1):
-            return b_est
-        lo = b_est + 1
-        hi = min(_MAX_HBM_CONCURRENCY_SEARCH_CAP, lo * 2)
-        while hi < _MAX_HBM_CONCURRENCY_SEARCH_CAP and _fits(hi):
-            lo = hi
-            hi = min(_MAX_HBM_CONCURRENCY_SEARCH_CAP, hi * 2)
-        return hi if _fits(hi) else _binary_search_concurrency(_fits, lo=lo, hi=hi)
-    return _binary_search_concurrency(_fits, lo=2, hi=b_est)
 
 
 def _resolve_case_overrides(
@@ -1140,7 +728,7 @@ def _resolve_case_overrides(
             resolved, canon_wq, apply_preset_to_ignored=apply_preset_to_ignored,
         )
     elif apply_preset_to_ignored:
-        canon_wq = _normalize_quant_preset(resolved.model.quant)
+        canon_wq = _normalize_quant_preset(resolved.model.quant.value if resolved.model.quant.present else None)
         resolved = _case_with_weight_quant(
             resolved, canon_wq, apply_preset_to_ignored=True,
         )
@@ -1159,12 +747,12 @@ def _resolve_case_overrides(
         )
     if include_vision_tower is not None:
         vis_scope = "full_checkpoint" if bool(include_vision_tower) else "text_backbone"
-        rt_meta = {**dict(resolved.runtime.metadata), "vision_accounting": vis_scope}
+        declarations = replace_declarations(resolved.runtime.metadata, {"vision_accounting": vis_scope})
         resolved = replace(
             resolved,
-            runtime=replace(resolved.runtime, metadata=tuple(sorted(rt_meta.items()))),
+            runtime=replace(resolved.runtime, metadata=sorted_declarations(declarations)),
         )
-    resolved_wq = _normalize_quant_preset(resolved.model.quant)
+    resolved_wq = _normalize_quant_preset(resolved.model.quant.value if resolved.model.quant.present else None)
     resolved_cd = _normalize_cache_dtype(resolved.model)
     validate_quant_for_hardware(
         resolved_wq, hw_family,
@@ -1207,9 +795,10 @@ def _split_saturated_swa_gqa(
             rk = proj.bottleneck_rank_by_stage[st] if (mem.rank_token_owners is not None or int(p.cp) > 1) else None
             comps = layer_cache_components(
                 model, lp, p, resolved_seq, capacity_padded=True,
-                interleave=block, block_size=block, rank=rk,
-                owner_spans=mem.rank_token_owners if rk is not None else None,
-                runtime=case.runtime, query_tokens=mem.query_tokens, phase=phase,
+                interleave=block, block_size=Slot.of(block) if block is not None else EMPTY_SLOT, rank=Slot.of(rk) if rk is not None else EMPTY_SLOT,
+                owner_spans=Slot.of(mem.rank_token_owners)
+                if rk is not None and mem.rank_token_owners is not None else EMPTY_SLOT,
+                runtime=Slot.of(case.runtime), query_tokens=Slot.of(mem.query_tokens) if mem.query_tokens is not None else EMPTY_SLOT, phase=phase,
             )
             swa_req_by_st[st] += float(comps.get("gqa_kv", 0.0)) * hbm_ratio
         else:
@@ -1264,12 +853,12 @@ def _split_hybrid_reserve_seq_vs_fixed(
     resolved_conc: int,
 ) -> CacheLedgerProjection:
     """Split hybrid ``page_group_reserve`` into fixed + token-scaled ``page_group_reserve_seq``."""
-    if proj.hybrid_pool_receipt is None or resolved_seq <= 0:
+    if not proj.uses_hybrid_pool or resolved_seq <= 0:
         return proj
     p = case.runtime.parallel
     pp = max(1, int(p.pp))
     block = int(proj.normalized_block_size)
-    cp_deg = max(1, int(getattr(p, "cp", 1) or 1))
+    cp_deg = max(1, int(p.cp or 1))
     local_tok = int(math.ceil(resolved_seq / float(max(1, block * cp_deg)))) * block
     if local_tok <= 0:
         return proj
@@ -1352,224 +941,82 @@ def _probe_legal_cache_projections(
     ws_tok: int,
     prepared_weights: Sequence[PreparedWeightSpec],
 ) -> dict[str, CacheLedgerProjection]:
-    """Project all hardware-legal alternate cache dtypes via canonical ``Memory``."""
+    """Project alternate cache dtypes that fit the case's fixed page geometry."""
+    from mindie_agent.sim.catalog.paired_sfa import minimum_block_size
+    from mindie_agent.sim.catalog.speculative_state import resolve_speculative_proposals
+
+    runtime = resolved_case.runtime
+    declared_proposals = entry_value(runtime.metadata, "num_speculative_state_blocks")
+    proposals = (
+        wire_integer(declared_proposals.value, "num_speculative_state_blocks")
+        if declared_proposals.present else resolve_speculative_proposals(runtime)
+    )
+    kda_axis = str(entry_value(runtime.metadata, "kda_parallel_axis").value_or(""))
     alt_projections: dict[str, CacheLedgerProjection] = {}
     for cand_dt in _hw_cache_dtype_candidates(resolved_case, resolved_cd):
         if cand_dt == resolved_cd:
             continue
-        try:
-            validate_quant_for_hardware(
-                resolved_wq, hw_family,
-                kv_cache_dtype=_CANONICAL_CACHE_TO_KV_DTYPE.get(cand_dt, "bf16"),
-                strict=True,
-            )
-            alt_case = _case_with_cache_dtype(resolved_case, cand_dt)
-            alt_mem = Memory(alt_case, workspace_tokens=ws_tok)
-            if prepared_weights:
-                alt_mem.register_prepared_weights(prepared_weights)
-            raw_alt = alt_mem.cache_ledger_projection(
-                scenario=str(alt_case.model.name),
-                phase=str(phase),
-                sequence_tokens=resolved_seq,
-                batch_per_dp=resolved_conc,
-                vision_accounting=alt_mem.vision_accounting,
-                prepared_weights=prepared_weights,
-            )
-            alt_projections[cand_dt] = _refine_projection_for_ledger(
-                alt_case, alt_mem, raw_alt,
-                phase=str(phase), resolved_seq=resolved_seq, resolved_conc=resolved_conc,
-            )
-        except ModelingError:
+        validate_quant_for_hardware(
+            resolved_wq, hw_family,
+            kv_cache_dtype=_CANONICAL_CACHE_TO_KV_DTYPE[cand_dt],
+            strict=True,
+        )
+        alt_case = _case_with_cache_dtype(resolved_case, cand_dt)
+        # The paired allocator overlays a recurrent checkpoint on one MLA
+        # page. A narrower alternate dtype may require a larger manager block.
+        if minimum_block_size(
+            alt_case.model, tp=runtime.parallel.tp, pcp=runtime.parallel.pcp,
+            proposals=proposals, kda_parallel_axis=kda_axis,
+        ) > runtime.kv_block_size:
             continue
+        alt_mem = Memory(alt_case, workspace_tokens=ws_tok)
+        if prepared_weights:
+            alt_mem.register_prepared_weights(prepared_weights)
+        raw_alt = alt_mem.cache_ledger_projection(
+            scenario=str(alt_case.model.name),
+            phase=str(phase),
+            sequence_tokens=resolved_seq,
+            batch_per_dp=resolved_conc,
+            vision_accounting=alt_mem.vision_accounting,
+            prepared_weights=prepared_weights,
+        )
+        alt_projections[cand_dt] = _refine_projection_for_ledger(
+            alt_case, alt_mem, raw_alt,
+            phase=str(phase), resolved_seq=resolved_seq, resolved_conc=resolved_conc,
+        )
     return alt_projections
 
 
-def _component_receipt_pool(name: str) -> str:
-    from mindie_agent.sim.prediction.capacity.cache import _COMPONENT_POOL_MAP
-
-    mapped = _COMPONENT_POOL_MAP.get(name, "")
-    if mapped == "indexer_k_bytes":
-        return "idx"
-    if mapped == "recurrent_state_bytes":
-        return "rec"
-    if mapped in {"draft_kv_bytes", "draft_state_bytes"}:
-        return "drf"
-    return "kv"
-
-
-def _reconcile_stage_components_to_die(
-    st_batch: Mapping[str, int],
-    st_req: Mapping[str, float],
-    die: Any,
-    *,
-    concurrency: int,
-    has_mla: bool,
-) -> tuple[dict[str, int], dict[str, float], dict[str, float]]:
-    """Scale per-stage cache components to match ``die`` pool totals to exact 0 B."""
-    conc = max(1, int(concurrency))
-    targets = {
-        "kv": int(die.kv_cache_allocated_bytes),
-        "idx": int(die.index_cache_allocated_bytes),
-        "rec": int(die.recurrent_state_bytes),
-        "drf": int(die.draft_cache_bytes),
-    }
-    defaults = {
-        "kv": "mla_kv" if has_mla else "gqa_kv",
-        "idx": "index_k",
-        "rec": "recurrent_state",
-        "drf": "draft_kv",
-    }
-    new_b = {k: int(v) for k, v in st_batch.items() if int(v) > 0}
-    new_r = {k: float(v) for k, v in st_req.items() if float(v) > 0.0 or k in _FIXED_PER_DIE_COMPONENTS}
-    ratios: dict[str, float] = {}
-    for pool_k, target_b in targets.items():
-        members = [c for c in new_b if _component_receipt_pool(c) == pool_k]
-        fixed_b = sum(new_b[c] for c in members if c in _FIXED_PER_DIE_COMPONENTS)
-        var_members = [c for c in members if c not in _FIXED_PER_DIE_COMPONENTS]
-        cur_var = sum(new_b[c] for c in var_members)
-        var_target = max(0, target_b - fixed_b)
-        if cur_var == var_target:
-            ratios[pool_k] = 1.0
-            continue
-        if var_target <= 0:
-            for c in var_members:
-                new_b.pop(c, None)
-                new_r.pop(c, None)
-            ratios[pool_k] = 0.0
-            continue
-        if cur_var <= 0:
-            cname = defaults[pool_k]
-            new_b[cname] = var_target
-            new_r[cname] = float(var_target) / float(conc)
-            ratios[pool_k] = 1.0
-            continue
-        ratio = float(var_target) / float(cur_var)
-        ratios[pool_k] = ratio
-        running = 0
-        for c in var_members:
-            scaled = int(round(new_b[c] * ratio))
-            new_b[c] = scaled
-            new_r[c] = float(new_r.get(c, float(scaled) / float(conc))) * ratio
-            running += scaled
-        rem = var_target - running
-        if rem != 0:
-            lead = max(var_members, key=lambda c: new_b[c])
-            new_b[lead] = max(0, new_b[lead] + rem)
-            new_r[lead] = max(0.0, float(new_r.get(lead, 0.0)) + float(rem) / float(conc))
-        for c in list(var_members):
-            if new_b.get(c, 0) <= 0:
-                new_b.pop(c, None)
-                new_r.pop(c, None)
-    return new_b, new_r, ratios
-
-
-def _scale_alt_projections_by_ratios(
-    alt_projections: Mapping[str, CacheLedgerProjection],
-    stage_ratios: Sequence[Mapping[str, float]],
-) -> dict[str, CacheLedgerProjection]:
-    """Scale alternate-dtype cache projections consistently with caller-receipt ownership."""
-    if all(all(abs(r - 1.0) <= MIN_DENOM_EPS for r in st_r.values()) for st_r in stage_ratios):
-        return dict(alt_projections)
-    scaled_out: dict[str, CacheLedgerProjection] = {}
-    for dt, alt_p in alt_projections.items():
-        b_list: list[dict[str, int]] = []
-        r_list: list[dict[str, float]] = []
-        for st, st_r in enumerate(stage_ratios):
-            b_map = dict(alt_p.per_stage_component_batch_bytes[st])
-            r_map = dict(alt_p.per_stage_component_per_req_bytes[st])
-            for c in list(b_map):
-                if c in _FIXED_PER_DIE_COMPONENTS:
-                    continue
-                ratio = float(st_r.get(_component_receipt_pool(c), 1.0))
-                b_map[c] = int(round(b_map[c] * ratio))
-                if c in r_map:
-                    r_map[c] = float(r_map[c]) * ratio
-            b_list.append({k: v for k, v in b_map.items() if v > 0})
-            r_list.append(r_map)
-        scaled_out[dt] = replace(
-            alt_p,
-            per_stage_component_batch_bytes=tuple(b_list),
-            per_stage_component_per_req_bytes=tuple(r_list),
-        )
-    return scaled_out
-
-
-def _anchor_projection_to_caller_receipt(
-    case: Case,
-    proj: CacheLedgerProjection,
-    alt_projections: Mapping[str, CacheLedgerProjection],
-    caller_receipt: Any,
-    *,
-    pp: int,
-    concurrency: int,
-    grouped: dict[tuple[Any, ...], dict[str, Any]],
-    order: list[tuple[Any, ...]],
-    prepared_weights: Sequence[PreparedWeightSpec],
-) -> tuple[CacheLedgerProjection, dict[str, CacheLedgerProjection], int | None]:
-    """Anchor projection, cache components, and peak weight stage to ``caller_receipt``."""
-    dies_list = tuple(getattr(caller_receipt, "dies", ()) or ())
-    if not dies_list or not hasattr(caller_receipt, "die_receipt"):
-        return proj, dict(alt_projections), None
-    bottleneck_ranks: list[int] = []
-    stage_weight_totals: list[int] = []
-    new_batch: list[dict[str, int]] = []
-    new_req: list[dict[str, float]] = []
-    stage_ratios: list[dict[str, float]] = []
-    has_mla = _model_has_mla(case.model)
-
-    for st in range(pp):
-        st_dies = [d for d in dies_list if int(getattr(d, "stage", -1)) == st]
-        if not st_dies:
-            return proj, dict(alt_projections), None
-        best_die = _bottleneck_die_for_stage(caller_receipt, st)
-        bottleneck_ranks.append(int(best_die.rank))
-        stage_weight_totals.append(int(
-            best_die.checkpoint_weight_bytes
-            + best_die.prepared_weight_bytes
-            + best_die.vision_weight_bytes
-        ))
-        b_map, r_map, ratios = _reconcile_stage_components_to_die(
-            proj.per_stage_component_batch_bytes[st],
-            proj.per_stage_component_per_req_bytes[st],
-            best_die, concurrency=concurrency, has_mla=has_mla,
-        )
-        new_batch.append(b_map)
-        new_req.append(r_map)
-        stage_ratios.append(ratios)
-        if not prepared_weights:
-            for grant in getattr(best_die, "grants", ()) or ():
-                gid = str(getattr(grant, "grant_id", ""))
-                gbytes = int(getattr(grant, "billed_once_bytes", 0) or 0)
-                if gid.startswith("prepared:") and gbytes > 0 and getattr(grant, "lifetime", "") != "load_peak_only":
-                    name = gid.removeprefix("prepared:")
-                    cols = max(1, gbytes // BF16_BYTES)
-                    key_p = (_PREPARED_WEIGHT_GROUP, name, "prepared_weight", 1, cols, "BF16")
-                    rec = grouped.get(key_p)
-                    if rec is None:
-                        rec = {
-                            "group": _PREPARED_WEIGHT_GROUP, "name": name,
-                            "category": "prepared_weight", "g_rows": 1, "g_cols": cols,
-                            "rule": "prepared", "axis": -1, "l_rows": 1, "l_cols": cols,
-                            "q_fmt": "BF16", "q_rule": QUANT_RULE_FIXED_BF16,
-                            "is_excl": False, "q_note": "caller_receipt_prepared",
-                            "is_engram": False, "is_vis": False,
-                            "unit_p": gbytes, "unit_s": 0, "unit_a": 0, "unit_bf16": gbytes,
-                            "stage_reps": [0] * pp,
-                        }
-                        grouped[key_p] = rec
-                        order.append(key_p)
-                    rec["stage_reps"][st] += 1
-
-    anchored = replace(
-        proj,
-        receipt=caller_receipt,
-        bottleneck_rank_by_stage=tuple(bottleneck_ranks),
-        per_stage_component_batch_bytes=tuple(new_batch),
-        per_stage_component_per_req_bytes=tuple(new_req),
+def _project_resident_cache_components(
+    projection: CacheLedgerProjection, dies: Sequence[DieResidentMemoryLedger], concurrency: int,
+) -> CacheLedgerProjection:
+    """Report physical plane totals for a caller-supplied capacity ledger."""
+    component = {"gqa_kv": "gqa_kv", "mla_latent": "mla_kv", "index_k": "index_k", "ssm_state": "recurrent_state",
+                 "conv_state": "conv_state", "engram": "ple_conv_state"}
+    stage_bytes = []
+    per_request = []
+    for die in dies:
+        values = {component[plane.plane]: plane.allocated_hbm_bytes for plane in die.state_planes.planes
+                  if plane.allocated_hbm_bytes}
+        if draft := die.state_planes.draft_state_hbm_bytes:
+            values["draft_state"] = draft
+        snapshots = sum(plane.allocated_hbm_bytes - plane.valid_hbm_bytes
+                        for plane in die.state_planes.planes if plane.plane == "ssm_state")
+        if snapshots:
+            values["recurrent_state"] -= snapshots
+        request_bytes = {name: size / concurrency for name, size in values.items()}
+        if snapshots:
+            values["recurrent_snapshot"] = snapshots
+            request_bytes["recurrent_snapshot"] = 0.0
+        if scales := die.persistent_buffers.static_kv_scale_bytes:
+            values["c8_static_channel_scale"] = scales
+            request_bytes["c8_static_channel_scale"] = 0.0
+        stage_bytes.append(values)
+        per_request.append(request_bytes)
+    return replace(
+        projection, bottleneck_rank_by_stage=tuple(die.rank for die in dies),
+        per_stage_component_batch_bytes=tuple(stage_bytes), per_stage_component_per_req_bytes=tuple(per_request),
     )
-    peak_w = max(range(pp), key=lambda st: stage_weight_totals[st]) if stage_weight_totals else None
-    scaled_alts = _scale_alt_projections_by_ratios(alt_projections, stage_ratios)
-    return anchored, scaled_alts, peak_w
 
 
 def compute_memory_quant_ledger(
@@ -1584,11 +1031,11 @@ def compute_memory_quant_ledger(
     include_vision_tower: bool | None = None,
     apply_preset_to_ignored: bool = False,
     prepared_weights: Sequence[PreparedWeightSpec] = (),
-    memory_receipt: Any = None,
+    memory_receipt: ResidentMemoryLedger | ResidentMemoryReceipt | MemoryCapacityReceipt | None = None,
 ) -> MemoryCalculatorLedger:
     """[Cohesive-Pipeline] Project canonical ``Memory`` / ``DieResidentReceipt`` into ``MemoryCalculatorLedger``."""
-    hw_sku = str(getattr(case.machine, "sku", "") or getattr(case.machine, "name", ""))
-    hw_family = normalize_hw_family(hw_sku or str(getattr(case.machine, "arch_family", "")))
+    hw_sku = str(case.machine.sku or case.machine.name)
+    hw_family = normalize_hw_family(hw_sku or str(case.machine.arch_family))
     has_case_override = any((
         weight_quant is not None, cache_dtype is not None, engram_host_offload is not None,
         include_vision_tower is not None, bool(apply_preset_to_ignored),
@@ -1634,78 +1081,79 @@ def compute_memory_quant_ledger(
         phase=str(phase), resolved_seq=resolved_seq, resolved_conc=resolved_conc,
         ws_tok=ws_tok, prepared_weights=prepared_weights,
     )
-    grouped, order = _collect_weight_ledger_entries(
-        resolved_case, mem,
-        resolved_wq=resolved_wq, hw_family=hw_family,
-        apply_preset_to_ignored=apply_preset_to_ignored,
-        prepared_weights=prepared_weights,
+    caller_ledger = None if has_case_override else memory_receipt
+    if isinstance(caller_ledger, MemoryCapacityReceipt):
+        caller_ledger = caller_ledger.ledger.value if caller_ledger.ledger.present else None
+    if isinstance(caller_ledger, ResidentMemoryReceipt):
+        vision_scope = caller_ledger.vision_accounting
+        resident = mem.ledger_from_receipt(caller_ledger)
+    else:
+        vision_scope = mem.vision_accounting
+        resident = caller_ledger if caller_ledger is not None else mem.ledger_from_receipt(proj.receipt)
+    def remaining_hbm(die: DieResidentMemoryLedger) -> int:
+        return die.usable_hbm_budget_bytes - max(die.total_used_bytes, die.load_peak_bytes)
+
+    stage_dies = tuple(
+        min((die for die in resident.dies if die.stage == stage), key=remaining_hbm)
+        for stage in range(p.pp)
     )
-    peak_w_override: int | None = None
-    caller_anchored = bool(memory_receipt is not None and not has_case_override)
-    if caller_anchored:
-        proj, alt_projections, peak_w_override = _anchor_projection_to_caller_receipt(
-            resolved_case, proj, alt_projections, memory_receipt,
-            pp=int(p.pp), concurrency=resolved_conc,
-            grouped=grouped, order=order, prepared_weights=prepared_weights,
-        )
-    weight_rows, st_payload, st_scale, st_engram, peak_w_stage = _finalize_weight_ledger_rows(
-        grouped, order, mem, int(p.pp), peak_stage_override=peak_w_override,
+    stage_weight_bytes = tuple(die.weights.resident_hbm_total_bytes for die in stage_dies)
+    peak_w_stage = max(range(p.pp), key=stage_weight_bytes.__getitem__)
+    weight_rows = _placed_weight_rows(
+        mem, stage_dies, peak_w_stage, resolved_wq=resolved_wq, hw_family=hw_family,
+        apply_preset_to_ignored=apply_preset_to_ignored, vision_scope=vision_scope,
     )
-    block_size = int(proj.normalized_block_size)
-    cp_deg = max(1, int(getattr(p, "cp", 1) or 1))
-    local_tok = int(math.ceil(resolved_seq / float(max(1, block_size * cp_deg)))) * block_size if resolved_seq > 0 else 0
+    block_size = proj.normalized_block_size
+    local_tok = math.ceil(resolved_seq / max(1, block_size * p.cp)) * block_size if resolved_seq > 0 else 0
+    if caller_ledger is not None or any(
+        sum(proj.per_stage_component_batch_bytes[die.stage].values())
+        != die.state_planes.total_hbm_allocated_bytes + die.persistent_buffers.static_kv_scale_bytes
+        or die.rank != proj.bottleneck_rank_by_stage[die.stage] for die in stage_dies
+    ):
+        proj = _project_resident_cache_components(proj, stage_dies, resolved_conc)
     cache_rows = _project_cache_ledger_rows(
         resolved_case, proj, alt_projections,
         active_dtype=resolved_cd, local_tokens=local_tok, concurrency=resolved_conc,
     )
-    stage_budgets = _build_stage_budgets_from_receipt(
-        resolved_case, mem, proj,
-        stage_payload=st_payload, stage_scale_aux=st_scale, stage_engram_raw=st_engram,
-    )
-    die0 = _bottleneck_die_for_stage(proj.receipt, 0, proj.bottleneck_rank_by_stage[0])
-    die_hbm = float(resolved_case.machine.dies[0].hbm_bytes)
-    include_vit = mem.vision_accounting == "full_checkpoint"
-    offload_engram = bool(rt.engram_cpu_offload)
-    hbm_w_rows = [
-        r for r in weight_rows
-        if not (r.is_engram_or_ple and offload_engram) and not (r.is_vision and not include_vit)
-    ]
-    expert_offload_b = float(
-        mem.expert_hbm_saved[peak_w_stage] if 0 <= peak_w_stage < len(mem.expert_hbm_saved) else 0.0
-    )
-    w_footprint = max(0.0, float(sum(r.per_die_bytes for r in hbm_w_rows)) - expert_offload_b)
-    native_bf16_w = float(sum(r.native_bf16_bytes for r in hbm_w_rows))
-    vis_w = float(sum(r.per_die_bytes for r in weight_rows if r.is_vision)) if include_vit else 0.0
-    pcp_deg = max(1, int(getattr(p, "pcp", 1) or 1))
-    max_conc = _compute_max_hbm_concurrency(
-        resolved_case, stage_budgets, None, resolved_conc, phase=str(phase), resolved_seq=resolved_seq,
-        proj=proj, prepared_weights=prepared_weights, caller_anchored=caller_anchored,
-        caller_receipt=memory_receipt if caller_anchored else None,
-    )
+    stage_budgets = _stage_budget_rows(stage_dies, stage_layer_counts(resolved_case), proj)
+    peak_weights = stage_dies[peak_w_stage].weights
+    w_footprint = peak_weights.resident_hbm_total_bytes
+    native_bf16_w = sum(row.native_bf16_bytes for row in weight_rows if row.hbm_resident_bytes)
+    pcp_deg = p.pcp
+    usable_budget = float(resident.bottleneck_die.usable_hbm_budget_bytes)
+    stage_caps: list[int] = []
+    for sb in stage_budgets:
+        fixed_bytes = float(sb.total_hbm_bytes) - float(sb.cache_bytes)
+        avail = usable_budget - fixed_bytes
+        if avail < 0.0:
+            stage_caps.append(0)
+        elif sb.per_request_cache_bytes > MIN_DENOM_EPS:
+            stage_caps.append(max(0, int(avail // float(sb.per_request_cache_bytes))))
+    max_hbm_conc = min(stage_caps) if stage_caps else (resolved_conc if resident.fits_hbm else 0)
     return MemoryCalculatorLedger(
         model_name=str(resolved_case.model.name),
         hardware_sku=hw_sku,
         phase=str(phase),
         weight_quant=resolved_wq,
         cache_dtype=resolved_cd,
-        engram_host_offload=offload_engram,
+        engram_host_offload=resident.offload_policy.engram_cpu_offload,
         dp=int(p.dp), tp=int(p.tp), ep=int(p.ep), pp=int(p.pp),
-        dcp=max(1, int(getattr(p, "dcp", p.cp) or 1)), pcp=pcp_deg,
-        local_tp=int(getattr(p, "o_proj_tp", 0) or getattr(p, "local_tp", 0) or p.tp),
-        shared_tp=1 if bool(getattr(mem, "enable_shared_expert_dp", False)) else int(p.tp),
+        dcp=max(1, int(p.dcp or 1)), pcp=pcp_deg,
+        local_tp=max(p.tp, role_width(ROLE_ATTENTION_OUTPUT, p)),
+        shared_tp=1 if mem.enable_shared_expert_dp else int(p.tp),
         total_dies=int(p.dp * p.tp * p.pp * pcp_deg),
         seq_len=resolved_seq, concurrency=resolved_conc,
         block_size=block_size, spec_tokens=max(0, int(mem.query_tokens) - 1),
         local_cache_tokens=local_tok,
-        die_hbm_capacity_bytes=die_hbm,
+        die_hbm_capacity_bytes=resident.bottleneck_die.installed_hbm_bytes,
         gpu_memory_utilization=float(rt.gpu_memory_utilization),
-        usable_hbm_bytes=float(die0.usable_hbm_bytes),
+        usable_hbm_bytes=resident.bottleneck_die.usable_hbm_budget_bytes,
         weight_rows=weight_rows,
         cache_rows=cache_rows,
         stage_budgets=stage_budgets,
         max_stage_hbm_bytes=max((sb.total_hbm_bytes for sb in stage_budgets), default=0.0),
-        max_stage_host_offload_bytes=max((sb.engram_ple_host_bytes for sb in stage_budgets), default=0.0),
-        fits_hbm=all(sb.fits_hbm for sb in stage_budgets),
+        max_stage_host_offload_bytes=max(die.total_host_dram_bytes for die in resident.dies),
+        fits_hbm=resident.fits_hbm,
         sim_memory_weight_bytes_by_stage=tuple(
             float(sb.weight_payload_bytes + sb.weight_scale_aux_bytes + sb.engram_ple_hbm_bytes)
             for sb in stage_budgets
@@ -1715,13 +1163,13 @@ def compute_memory_quant_ledger(
         quant_exclusions=tuple(sorted(set(require_model_quant(resolved_case.model).exclusions))),
         weight_footprint_per_die_bytes=w_footprint,
         per_request_cache_bytes_max_stage=max((sb.per_request_cache_bytes for sb in stage_budgets), default=0.0),
-        max_hbm_concurrency_per_dp=max_conc,
-        include_vision_tower=include_vit,
+        include_vision_tower=vision_scope == "full_checkpoint",
         apply_preset_to_ignored=bool(apply_preset_to_ignored),
         native_bf16_weight_footprint_per_die_bytes=native_bf16_w,
-        vision_weight_bytes_per_die=vis_w,
+        vision_weight_bytes_per_die=peak_weights.vision_weight_bytes,
         weight_compression_ratio=(native_bf16_w / w_footprint) if w_footprint > MIN_DENOM_EPS else 1.0,
         peak_weight_stage=peak_w_stage,
+        max_hbm_concurrency_per_dp=max_hbm_conc,
     )
 
 
@@ -1751,59 +1199,42 @@ def evaluate_hbm_admissibility(
 ) -> tuple[HbmAdmissibilityReceipt, MemoryCalculatorLedger]:
     """Check BOTH ``runtime_peak_hbm`` AND ``load_peak_hbm`` per die plus HiSparse usable host DDR."""
     base_seq = max(1, int(seq_len))
-    declared_out = (
-        max((int(getattr(req, "output_tokens", 0) or 0) for req in parsed_case.workload.requests), default=0)
-        if parsed_case.workload.requests else 0
-    )
+    declared_out = max((int(req.output_tokens or 0) for req in parsed_case.workload.requests), default=0)
     resolved_seq = max(base_seq + declared_out, base_seq) if str(phase) == "decode" else base_seq
     resolved_conc = max(1, int(concurrency))
     ws_tok = resolve_ledger_workspace_tokens(
         parsed_case, phase=str(phase), resolved_seq=resolved_seq, resolved_conc=resolved_conc,
     )
     mem = Memory(parsed_case, workspace_tokens=ws_tok)
-    proj = mem.cache_ledger_projection(
-        scenario=str(parsed_case.model.name),
-        phase=str(phase),
-        sequence_tokens=resolved_seq,
-        batch_per_dp=resolved_conc,
-        vision_accounting=mem.vision_accounting,
-    )
+    resident = mem.ledger_from_receipt(mem.resident_memory_receipt(
+        phase=str(phase), sequence_tokens=resolved_seq, batch_per_dp=resolved_conc,
+    ))
     ledger = compute_memory_quant_ledger(
-        parsed_case,
-        phase=str(phase),
-        seq_len=resolved_seq,
-        concurrency=resolved_conc,
-        memory_receipt=proj.receipt,
+        parsed_case, phase=str(phase), seq_len=resolved_seq, concurrency=resolved_conc,
+        memory_receipt=resident,
     )
-    dies = proj.receipt.dies
-    if dies:
-        usable_by_die = tuple(max(1, int(d.usable_hbm_bytes)) for d in dies)
-        rt_peaks = tuple(int(d.simultaneous_peak_hbm_bytes) for d in dies)
-        ld_peaks = tuple(int(d.load_peak_hbm_bytes) for d in dies)
-        host_ddr_bytes = max(int(d.host_dram_bytes) for d in dies)
-    else:
-        usable_by_die = (max(1, int(ledger.usable_hbm_bytes)),)
-        rt_peaks = (int(ledger.max_stage_hbm_bytes),)
-        ld_peaks = (int(ledger.max_stage_hbm_bytes),)
-        host_ddr_bytes = int(ledger.max_stage_host_offload_bytes)
+    usable_by_die = tuple(die.usable_hbm_budget_bytes for die in resident.dies)
+    rt_peaks = tuple(die.total_used_bytes for die in resident.dies)
+    ld_peaks = tuple(die.load_peak_bytes for die in resident.dies)
+    host_ddr_bytes = max(die.total_host_dram_bytes for die in resident.dies)
 
     eff_host_cap = usable_host_ddr_bytes
     if eff_host_cap is None:
-        sparse_cfg = (parsed_case.runtime.kernels.get("lowerings") or {}).get("sparse_kv_offload")
-        if isinstance(sparse_cfg, Mapping):
-            opts = sparse_cfg.get("options") if isinstance(sparse_cfg.get("options"), Mapping) else {}
-            dram_gb = opts.get("dram_size_per_dp_gb")
+        lowerings = parsed_case.runtime.kernels.get("lowerings")
+        sparse_cfg = lowerings.get("sparse_kv_offload") if isinstance(lowerings, dict) else None
+        if isinstance(sparse_cfg, dict):
+            options = sparse_cfg.get("options")
+            dram_gb = options.get("dram_size_per_dp_gb") if isinstance(options, dict) else None
             if isinstance(dram_gb, (int, float)) and not isinstance(dram_gb, bool) and dram_gb > 0:
                 offload_layers = [
                     lp for lp in (parsed_case.model.layer_plans or ())
-                    if bool(getattr(lp, "indexer", False)) or int(getattr(lp, "index_topk", 0) or 0) > 0
+                    if lp.indexer or lp.index_topk > 0
                 ]
                 n_off = len(offload_layers) or max(1, int(parsed_case.model.layers or 1))
-                reserve_b = n_off * HOST_BUFFER_POOLS * HOST_ALIGNMENT_SLAB_BYTES
-                eff_host_cap = max(0, int(float(dram_gb) * float(GIB_BYTES)) - reserve_b)
+                eff_host_cap = sparse_kv_host_capacity_bytes(int(float(dram_gb) * float(GIB_BYTES)), n_off)
 
-    rt_fail_caps = [u for p, u in zip(rt_peaks, usable_by_die, strict=False) if p > u]
-    ld_fail_caps = [u for p, u in zip(ld_peaks, usable_by_die, strict=False) if p > u]
+    rt_fail_caps = [u for p, u in zip(rt_peaks, usable_by_die, strict=True) if p > u]
+    ld_fail_caps = [u for p, u in zip(ld_peaks, usable_by_die, strict=True) if p > u]
     rt_exceed = bool(rt_fail_caps)
     ld_exceed = bool(ld_fail_caps)
     host_exceed = eff_host_cap is not None and host_ddr_bytes > eff_host_cap
@@ -1824,22 +1255,35 @@ def evaluate_hbm_admissibility(
         else min(rt_fail_caps + ld_fail_caps) if (rt_fail_caps or ld_fail_caps)
         else min(usable_by_die)
     )
-    max_conc = 0 if ld_exceed or host_exceed else max(0, int(ledger.max_hbm_concurrency_per_dp))
-    receipt = HbmAdmissibilityReceipt(
+    receipt = HbmAdmissibilityReceipt.create(
         admissible=admissible,
         reason=reason,
         usable_hbm_bytes_per_die=usable_scalar,
         runtime_peak_hbm_bytes_by_die=rt_peaks,
         load_peak_hbm_bytes_by_die=ld_peaks,
         host_ddr_bytes=host_ddr_bytes,
-        usable_host_ddr_bytes=eff_host_cap,
-        max_admissible_concurrency=max_conc,
+        usable_host_ddr_bytes=Slot.of(eff_host_cap) if eff_host_cap is not None else EMPTY_SLOT,
+        max_admissible_concurrency=ledger.max_hbm_concurrency_per_dp,
         evaluated_concurrency=resolved_conc,
         cell_id=cell_id,
     )
     return receipt, ledger
 
 
-MIB_BYTES = 1024 ** 2
-HOST_ALIGNMENT_SLAB_BYTES = 2 * MIB_BYTES
 GIB_BYTES = 1024 ** 3
+
+
+def strip_sparse_kv_offload_case(model: ModelSpec, runtime: Software) -> tuple[ModelSpec, Software]:
+    """Restore the cache-page declaration when derived sparse offload is removed."""
+    base_key = "sparse_kv_offload_base_page_groups"
+    offload_key = "sparse_kv_offload"
+    memory = dict(runtime.memory)
+    for key, value in runtime.metadata:
+        if key == base_key:
+            memory["cache_page_groups"] = value
+    return (
+        replace(model, metadata=tuple((key, val) for key, val in model.metadata if key != offload_key)),
+        replace(runtime, memory=memory, metadata=tuple(
+            (key, val) for key, val in runtime.metadata if key not in {offload_key, base_key}
+        )),
+    )

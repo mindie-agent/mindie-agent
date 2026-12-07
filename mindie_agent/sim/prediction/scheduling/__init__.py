@@ -29,18 +29,61 @@ from __future__ import annotations
 import math
 from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
+from collections.abc import Mapping as _AbcMapping  # noqa: F401 - historical package attribute
 from collections.abc import Sequence as _AbcSequence  # noqa: F401 - historical package attribute
 from dataclasses import dataclass, replace
-from importlib import import_module
-from typing import Any
 
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.operators import AllocationEffect, ProgramFragment, StateEffect
 
+from ..engine import Allocation, Engine, Event
+from .allocations import _AllocationPlan as _AllocationPlan
+from .allocations import _PlannedAllocation as _PlannedAllocation
+from .conductor import FragmentConductor
+from .state import (
+    _STATE_ACTIONS_WRITE as _STATE_ACTIONS_WRITE,
+)
+from .state import (
+    FragmentContractError,
+    RestartCheckpoint,
+    StateLedger,
+    UnsupportedFragmentSemantics,
+)
+from .state import (
+    _nonnegative_int as _nonnegative_int,
+)
+from .state import (
+    _version as _version,
+)
+from .submission import (
+    FragmentHandle,
+    RestartBindings,
+    RestartEvent,
+    RestartFragment,
+    RestartRun,
+    RestartSeed,
+    RestartTemplate,
+)
+from .submission import _LiveRecord as _LiveRecord
+from .templates import (
+    _drop_periodic_run as _drop_periodic_run,
+)
+from .templates import (
+    _indexed_scoped_allocations as _indexed_scoped_allocations,
+)
+from .templates import (
+    _pipeline_scope as _pipeline_scope,
+)
+from .templates import (
+    _scoped_allocations as _scoped_allocations,
+)
+from .templates import (
+    start_pipeline_template,
+)
+
 __all__ = [
     'Allocation',
     'AllocationEffect',
-    'Any',
     'Engine',
     'Event',
     'FragmentConductor',
@@ -50,6 +93,13 @@ __all__ = [
     'ModelingError',
     'OrderedDict',
     'ProgramFragment',
+    'RestartBindings',
+    'RestartCheckpoint',
+    'RestartEvent',
+    'RestartFragment',
+    'RestartRun',
+    'RestartSeed',
+    'RestartTemplate',
     'Sequence',
     'StateEffect',
     'StateLedger',
@@ -61,37 +111,3 @@ __all__ = [
     'replace',
     'start_pipeline_template',
 ]
-
-_EXPORT_LOADERS = {
-    'Allocation': lambda: import_module('..engine', __name__).Allocation,
-    'Engine': lambda: import_module('..engine', __name__).Engine,
-    'Event': lambda: import_module('..engine', __name__).Event,
-    'FragmentConductor': lambda: import_module('.conductor', __name__).FragmentConductor,
-    'FragmentContractError': lambda: import_module('.state', __name__).FragmentContractError,
-    'StateLedger': lambda: import_module('.state', __name__).StateLedger,
-    'UnsupportedFragmentSemantics': lambda: import_module('.state', __name__).UnsupportedFragmentSemantics,
-    '_MISSING': lambda: import_module('.state', __name__)._MISSING,
-    '_STATE_ACTIONS_WRITE': lambda: import_module('.state', __name__)._STATE_ACTIONS_WRITE,
-    '_nonnegative_int': lambda: import_module('.state', __name__)._nonnegative_int,
-    '_version': lambda: import_module('.state', __name__)._version,
-    'FragmentHandle': lambda: import_module('.submission', __name__).FragmentHandle,
-    '_LiveRecord': lambda: import_module('.submission', __name__)._LiveRecord,
-    '_AbcMapping': lambda: import_module('.templates', __name__)._AbcMapping,
-    '_drop_periodic_run': lambda: import_module('.templates', __name__)._drop_periodic_run,
-    '_indexed_scoped_allocations': lambda: import_module('.templates', __name__)._indexed_scoped_allocations,
-    '_pipeline_scope': lambda: import_module('.templates', __name__)._pipeline_scope,
-    '_scoped_allocations': lambda: import_module('.templates', __name__)._scoped_allocations,
-    'start_pipeline_template': lambda: import_module('.templates', __name__).start_pipeline_template,
-    '_AllocationPlan': lambda: import_module('.allocations', __name__)._AllocationPlan,
-    '_PlannedAllocation': lambda: import_module('.allocations', __name__)._PlannedAllocation,
-}
-
-
-def __getattr__(name: str):
-    try:
-        load = _EXPORT_LOADERS[name]
-    except KeyError:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
-    value = load()
-    globals()[name] = value
-    return value

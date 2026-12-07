@@ -33,27 +33,35 @@ from typing import Any
 
 from mindie_agent.sim import target_graphs
 from mindie_agent.sim.catalog.quant import quant_preset
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.leaf_specs import KdaParams, RecurrentKernelSpec
+from mindie_agent.sim.ir.op_execution_contracts import (
+    OpAttentionContract,
+    OpExecutionContract,
+    OpRecurrentContract,
+    OpTokenWorkContract,
+)
+from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.model_catalog import load_model
 from mindie_agent.sim.prediction.engine import Engine, Resource
-from mindie_agent.sim.prediction.execution.runner import Execution
 from mindie_agent.sim.prediction.frontend.driver import Frontend
-from mindie_agent.sim.prediction.mechanism import Geometry
-from mindie_agent.sim.prediction.network.cost import CostModel
-from mindie_agent.sim.prediction.operators.attention.attention import AttentionPolicy
-from mindie_agent.sim.prediction.operators.contracts import OperatorPlanningContext
-from mindie_agent.sim.prediction.operators.kda.family_kda_recurrent import (
-    IMPLEMENTATION as KDA_REC_IMPL,
+from mindie_agent.sim.prediction.frontend.recurrent_linear_builders import linear
+from mindie_agent.sim.prediction.frontend.recurrent_linear_geometry import CONV, GATING
+from mindie_agent.sim.prediction.frontend.recurrent_linear_geometry import (
+    KDA_RECURRENT_ARCH35 as KDA_REC_IMPL,
 )
-from mindie_agent.sim.prediction.operators.linear_attention._gdn_decode_programs import CONV, GATING
-from mindie_agent.sim.prediction.operators.recurrent.recurrent import linear
-from mindie_agent.sim.prediction.program import RecipeContext, Stage
+from mindie_agent.sim.prediction.graph_analysis import DeclaredGraphReplay
+from mindie_agent.sim.prediction.mechanism import Geometry
+from mindie_agent.sim.prediction.operators.attention.leaf import AttentionPolicy
+from mindie_agent.sim.prediction.program import Stage
+from mindie_agent.sim.prediction.program.binding import RecipeContext
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.compute_arch import NativeComputeMode, RepresentationCapability
 from mindie_agent.sim.schema.datapath import datapath_for_die
 from mindie_agent.sim.schema.operators import IterationWork, OpSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.step import OpOccurrence
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 from mindie_agent.sim.templates import (
     EdgeRouteBinding,
@@ -178,7 +186,7 @@ def _base_recurrent_case():
     return replace(
         parsed,
         model=replace(parsed.model, layers=1, layer_plans=(layer,)),
-        runtime=replace(parsed.runtime, pp_layer_partition=(1,)),
+        runtime=replace(parsed.runtime, pp_layer_partition=Slot.of((1,))),
     )
 
 
@@ -201,7 +209,7 @@ def gdn_decode_source_case(
         linear_head_dim=128,
         conv_kernel=4,
     )
-    kernels: dict[str, Any] = {"lowerings": {"gdn_decode": "vllm_ascend_gdn_decode"}}
+    kernels: dict[str, Any] = {"lowerings": {"gdn_decode": "ascend_gdn_decode"}}
     rates = {
         "hbm": 4e12,
         "vector": 1e13,
@@ -213,7 +221,7 @@ def gdn_decode_source_case(
     if queue:
         rates["scalar_store_issue"] = 6.4e9
         kernels["lowerings"]["gdn_decode"] = {
-            "implementation": "vllm_ascend_gdn_decode",
+            "implementation": "ascend_gdn_decode",
             "options": {
                 "gating_beta_store": {
                     "resource": "scalar_store_issue",
@@ -238,7 +246,7 @@ def gdn_decode_source_case(
         machine=replace(parsed.machine, dies=(device,)),
     )
     views = tuple(
-        RequestView(str(i), q, 4096, False, "decode")
+        RequestView.create(str(i), q, 4096, False, "decode")
         for i, q in enumerate(lengths)
     )
     ops, _ = Frontend().body(parsed.model, parsed.runtime, views, mode="decode", machine=parsed.machine)
@@ -247,16 +255,15 @@ def gdn_decode_source_case(
 
 def execute_one(parsed, views, op):
     """Execute one op behind a delayed ready event and assert zero leaks."""
-    from mindie_agent.sim.prediction.operators.recipe_book import recipe_book_from_mapping
     op = replace(op, deps=("ready",))
-    execution = Execution(
-        parsed, CostModel(parsed),
-        recipes=recipe_book_from_mapping(parsed.runtime.kernels),
+    context = CanonicalOriginSpine.replay_context(parsed, primitive_table=Slot.of(False))
+    execution = DeclaredGraphReplay(
+        parsed, context.cost, bindings=context.bindings,
         include_submission=False, trace_limit=10000,
     )
     ready = execution.engine.submit("ready", release=2)
     complete = execution.add(
-        IterationWork((op,), IterationPlan(views), 1, 0, 0, None, "body", "test"),
+        IterationWork((op,), IterationPlan(views), 1, 0, 0, Slot(), "body", "test"),
         0,
         0,
         external_inputs={"ready": ready},
@@ -292,7 +299,7 @@ def caller(
         layers=1,
         hidden_size=512,
         layer_plans=(plan,),
-        quant=quant_preset("bf16"),
+        quant=Slot.of(quant_preset("bf16")),
     )
     runtime = Software.from_mapping({
         "kernels": {
@@ -305,7 +312,7 @@ def caller(
         },
     })
     views = tuple(
-        RequestView(str(i), q, 2048, False, phase)
+        RequestView.create(str(i), q, 2048, False, phase)
         for i, q in enumerate(lengths)
     )
     ops = linear(
@@ -316,7 +323,7 @@ def caller(
         deps="input",
         model=model,
         parallel=ParallelSpec(),
-        quant=model.quant,
+        quant=model.quant.value,
         mode=phase,
         padded_tokens=padded or sum(lengths),
         policy=AttentionPolicy(),
@@ -343,8 +350,8 @@ def packed_roles(ops):
     """Return packed KDA input projection op and its declared role slices."""
     packed = next(op for op in ops if op.recipe == "linear_qkvbfg_a")
     slices = {
-        row["role"]: row["shape"]
-        for row in dict(packed.metadata)["packed_projection_slices"]
+        row.port.value: (row.rows.stop - row.rows.start, row.columns.stop - row.columns.start)
+        for row in packed.ports.packed_projection_slices
     }
     return packed, slices
 
@@ -371,24 +378,6 @@ def conv_graph(raw: Any, batch: int):
     )[0]
 
 
-def sku_planning_context(
-    sku: str,
-    op_id: str = "op0",
-    *,
-    requested_abi: str | None = None,
-) -> tuple[Geometry, OperatorPlanningContext]:
-    """Build a real Geometry and OperatorPlanningContext from a packaged SKU."""
-    geom = Geometry.from_devices(machine(sku).dies)
-    dp = geom.datapath
-    ctx = OperatorPlanningContext(
-        occurrence=OpOccurrence(replica=0, stage=0, rank=0, op_id=op_id),
-        geometry=geom,
-        datapath=dp,
-        requested_abi=requested_abi,
-    )
-    return geom, ctx
-
-
 def recipe_context(geometry: Geometry, op) -> RecipeContext:
     """Bind an isolated program to the real geometry with readable resource names."""
     rates = {**geometry.rates, "cube": 1000}
@@ -411,7 +400,6 @@ __all__ = [
     "kda_hardware_case",
     "packed_roles",
     "recipe_context",
-    "sku_planning_context",
 ]
 
 
@@ -434,7 +422,7 @@ def run_template(dp, context, result, *, trace_limit=0):
     resources = [Resource(role, context.rates[role], units=units)
                  for role, units in context.resource_units.items() if role != "hbm"]
     pools = dict(dp.buffers)
-    engine = Engine(resources, pools=pools, backend="python", trace_limit=trace_limit, pool_units={
+    engine = Engine(resources, pools=pools, backend=Slot.of("python"), trace_limit=trace_limit, pool_units={
         pool: 1 if pool == "l2" else dp.aiv_count if pool == "ub" else dp.aic_count for pool in pools
     })
     done = result.program.start(engine, "matrix", engine.submit("ready", release=1))
@@ -490,7 +478,7 @@ def verify_template_declaration(audit, root, ref, repo=None):
 
 def enumerate_matrix(name, p, dp, *, tile=(32, 32, 32), **options):
     return enumerate_catlass_specs(p, dp, template_ids=("catlass." + name,), l1_tiles=(tile,),
-                                   **{"aic_budget": 4, "aiv_budget": 8, **options})
+                                   **{"aic_budget": Slot.of(4), "aiv_budget": Slot.of(8), **options})
 
 
 def with_mx_modes(direct):
@@ -503,14 +491,14 @@ def with_mx_modes(direct):
 
 
 def visitor_graph():
-    roots = (EvgVisitorNode("acc", "acc_load", "fp32"), *(EvgVisitorNode(kind, kind, "bf16", aux_tensor_id=kind)
+    roots = (EvgVisitorNode("acc", "acc_load", "fp32"), *(EvgVisitorNode(kind, kind, "bf16", aux_tensor_id=Slot.of(kind))
               for kind in ("aux_load", "row_broadcast", "col_broadcast")))
     unary = ("exp", "relu", "sqrt", "rsqrt_fast", "leaky_relu", "silu", "cast", "muls")
-    chain = tuple(EvgVisitorNode(kind, kind, "fp32", inputs=(parent,), scalar_param=0.25)
-                  for kind, parent in zip(unary, ("acc", *unary), strict=False))
+    chain = tuple(EvgVisitorNode(kind, kind, "fp32", inputs=(parent,), scalar_param=Slot.of(0.25))
+                  for kind, parent in zip(unary, ("acc", *unary[:-1]), strict=True))
     tree = (*roots, *chain, EvgVisitorNode("mul", "mul", "fp32", inputs=("muls", "row_broadcast")),
             EvgVisitorNode("add", "add", "fp32", inputs=("mul", "col_broadcast")),
-            EvgVisitorNode("store", "aux_store", "bf16", inputs=("add",), aux_tensor_id="aux_output"))
+            EvgVisitorNode("store", "aux_store", "bf16", inputs=("add",), aux_tensor_id=Slot.of("aux_output")))
     return tree, chain[0]
 
 
@@ -521,11 +509,17 @@ def serpentine(major, minor):
 
 
 def flash_kda_op(problem):
-    metadata = dict(lengths=problem.lengths, hv=problem.value_heads, hq=problem.query_heads,
-                    device_name=problem.device_name, has_initial_state=problem.has_initial_state,
-                    return_final_state=problem.return_final_state, save_chunk_states=problem.save_chunk_states)
-    return OpSpec("kda", "kda_prefill", "prefill", 0, 0, (), (), (), (), (), dtype="bf16", layout="BNSD",
-                  recipe="kda_prefill", metadata=tuple(metadata.items()))
+    kernel = RecurrentKernelSpec(
+        variant="kda_chunk_prefill", lengths=problem.lengths, dtype="bf16",
+        has_initial_state=(problem.has_initial_state,) * len(problem.lengths),
+        kda=Slot.of(KdaParams(problem.value_heads, problem.query_heads, 128, 128)),
+    )
+    return OpSpec(
+        "kda", "kda_prefill", "prefill", 0, 0, (), (), (), (), (), dtype="bf16", layout="BNSD",
+        recipe="kda_prefill", execution=OpExecutionContract(
+            kernels=Slot.of(KernelExecutionDeclarations(recurrent=Slot.of(kernel))),
+        ),
+    )
 
 
 def template_datapath(sku):
@@ -541,9 +535,13 @@ def mounted_catalog_sources(root, refs):
 def recurrent_scan_context(tokens=10, chunk=4, *, setup=0, minimum=0):
     chunks = (tokens + chunk - 1) // chunk
     op = OpSpec("scan", "recurrent_scan", "prefill", 0, 0, (), (tokens,),
-                (tokens,), (tokens,), (tokens,), metadata=(
-                    ("chunks", chunks), ("chunk", chunk), ("tokens", tokens),
-                    ("heads", 4), ("chunk_vector_ops", 100.0)))
+                (tokens,), (tokens,), (tokens,), execution=OpExecutionContract(
+                    recurrent=OpRecurrentContract(
+                        chunks=Slot.of(chunks), chunk=Slot.of(chunk), chunk_vector_ops=Slot.of(100.0),
+                    ),
+                    attention=OpAttentionContract(heads=Slot.of(4)),
+                    token_work=OpTokenWorkContract(tokens=Slot.of(tokens)),
+                ))
     return SimpleNamespace(
         op=op, work={"cube": 1000.0, "vector": 500.0, "hbm": 300.0},
         resource_names={"cube": "cube", "vector": "vector"},

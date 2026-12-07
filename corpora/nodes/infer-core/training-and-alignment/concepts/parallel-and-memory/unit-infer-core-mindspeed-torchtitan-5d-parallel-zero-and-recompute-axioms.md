@@ -6,7 +6,6 @@ conditions:
   - Atlas_A2
   - Atlas_A3
   - Ascend_950
-  - Ascend_310P
 domain_path: infer-core/training-and-alignment/concepts/parallel-and-memory
 evidence_strength: software_contract
 id: unit-infer-core-mindspeed-torchtitan-5d-parallel-zero-and-recompute-axioms
@@ -30,7 +29,7 @@ provenance:
   source_locator: cann/cannbot-knowledge@be5882ef29fa9943305085652d2025a038ba491c:knowledge/model/training/concepts/parallelism/torchtitan_5d_parallel.md
   source_type: cannbot_training_distillation
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L1
 title: 'Ascend LLM/MoE training invariants: MindSpeed & TorchTitan 5D Parallelism,

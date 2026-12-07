@@ -26,7 +26,7 @@ provenance:
   source_locator: cann/cannbot-knowledge@be5882ef29fa9943305085652d2025a038ba491c:knowledge/model/inference/optimizations/experience/rules/hybrid_kv_cache_context_parallel_block_size_alignment.md
   source_type: cannbot_optimization_rule_distillation
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L2
 title: 'Inference optimization rules Part 2A (Paged KV & CP Memory): Stage-specific
@@ -56,8 +56,8 @@ Use this SOP when implementing or optimizing Paged Attention KV cache writes, hy
 ## Procedure
 
 1. **Select stage-optimal KV scatter operators and guard in-place graph updates (`ascend_paged_attention_kv_cache.md`, `paged_kv_cache_write_scatter_update_vs_scatter_nd.md`, `graph_mode_kvcache_inplace_mla_prolog_adaptation.md`).**
-   - **Prefill (contiguous slot ranges):** Use `torch_npu.scatter_update_` (or fused `reshape_and_cache` / `npu_mla_prolog` contiguous block write) to burst-write contiguous token segments into paged blocks.
-   - **Decode (single-token scattered slots across batch $B$):** Use `torch_npu.npu_scatter_nd_update_(kv_cache_view, slot_mapping.view(-1, 1), new_kv)` (or in-place `npu_mla_prolog` with `slot_mapping`), which is optimized for 1-token-per-request random page updates.
+   - **Paged slot-mapped writes (vLLM-Ascend `DeviceOperator.reshape_and_cache`):** On Atlas A2/A3/Ascend 950 standard layouts, `DeviceOperator.reshape_and_cache` dispatches to `torch_npu.npu_scatter_pa_kv_cache` (`aclnnScatterPaKvCache`, with BNSD handled by the device adaptor). Use `torch_npu.scatter_update_` only for contiguous axis-indexed caches, or `npu_mla_prolog` for fused MLA KV writes.
+   - **Row-indexed updates (`DeviceOperator.scatter_cache`):** Use `DeviceOperator.scatter_cache` (selecting `torch.ops._C_ascend.npu_scatter_nd_update_sk` on eligible A2/A3 rows, `torch_npu.npu_scatter_pa_cache` on eligible A5 rows, or `torch_npu.npu_scatter_nd_update_(kv_cache_view, slot_mapping.view(-1, 1), new_kv)` as the generic fallback) for scattered single-token/row updates across batch $B$.
    - **Graph-Mode In-Place Guard:** In `torchair` GE graph mode, any custom operator that mutates `kv_cache` in place without returning a new tensor handle can be dead-code-eliminated or reordered before downstream attention; anchor the data dependency via `kv_cache = torch.add(kv_cache, 0)` (or `auto_functionalized` mutation registration).
 
 2. **Align Hybrid KV Cache block sizes with Context Parallelism via LCM arithmetic (`hybrid_kv_cache_context_parallel_block_size_alignment.md`).**

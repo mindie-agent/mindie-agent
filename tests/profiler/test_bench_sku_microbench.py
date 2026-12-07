@@ -31,13 +31,13 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
+import sys
 
 import pytest
-from tests.profiler.test_bench_operators import FakeBackend
-
-from mindie_agent.profiler.bench import campaign_runner, env_fingerprint, l0_presets
-from mindie_agent.profiler.bench.campaign_store import PLAN_V2_SCHEMA, verify_seal
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, run_owned
+from mindie_agent.profiler.bench import campaign_runner, env_fingerprint, l0_presets, timing
+from mindie_agent.profiler.bench.campaign_store import PLAN_V2_SCHEMA, CampaignStore, verify_seal
 from mindie_agent.profiler.bench.observations import (
     IDENTITY_FIELDS,
     ObservationJournal,
@@ -46,39 +46,7 @@ from mindie_agent.profiler.bench.observations import (
 )
 from mindie_agent.profiler.bench.subgraph_runtime import OperatorExecutor
 from mindie_agent.profiler.sources.events import ProfilerUsageError
-
-
-class _FixedProtocol:
-    repeats = 2
-
-    def __init__(self) -> None:
-        self.calls: list[str] = []
-
-    def run(self, enqueue, *, case_id, **_kwargs):
-        self.calls.append(case_id)
-        enqueue()
-        return {
-            "schema": "mindie-bench-timing/1",
-            "case_id": case_id,
-            "protocol": "warmups + trials x repeats device events",
-            "timer_source": "torch.npu.Event(enable_timing=True)",
-            "minimum_ms": 0.001,
-            "startup_ms": 0.0,
-            "qualified": True,
-            "modes": {
-                "eager": {
-                    "qualified": True,
-                    "median_us": 1.0,
-                    "p50_us": 1.0,
-                    "p90_us": 1.2,
-                    "p99_us": 1.3,
-                    "min_us": 0.9,
-                    "iqr_us": 0.1,
-                    "cv_pct": 1.0,
-                    "trials": [{"trial": 0, "repeats_us": [1.0, 1.2]}],
-                },
-            },
-        }
+from tests.profiler.live_npu_bench_support import seal_raw_bench_plan
 
 
 def test_l0_plan_covers_all_l0_domains_with_unique_ids_and_valid_seal():
@@ -152,17 +120,9 @@ def test_cli_sku_dry_run_emits_portable_plan_without_torch(capsys):
 
 def test_over_budget_and_unavailable_builder_never_fabricate_durations(tmp_path):
     plan = l0_presets.build_l0_plan(sku=l0_presets.DAV_2201, domains=[2], dtypes=["bf16"])
-    one_case_plan = {
-        **plan,
-        "cases": [plan["cases"][0]],
-    }
-    one_case_plan.pop("plan_sha256", None)
-
-    class FailIfRun:
-        def run(self, *_args, **_kwargs):
-            raise AssertionError("over-budget case was executed")
-
-    backend = FakeBackend()
+    one_case_plan = seal_raw_bench_plan({**plan, "cases": [plan["cases"][0]], "reverse_index": {}})
+    executor = OperatorExecutor(None, {"budget": {"cap_bytes": 1024}})
+    protocol = timing.MeasurementProtocol(timing.TorchTimingRuntime(None), warmups=0, trials=1, repeats=1)
     env_fp = env_fingerprint.probe_env_fingerprint(
         sku=l0_presets.DAV_2201, soc_arch="A2", observed_clock_mhz=1650.0, clock_source="test",
     )
@@ -170,8 +130,7 @@ def test_over_budget_and_unavailable_builder_never_fabricate_durations(tmp_path)
         one_case_plan,
         campaign_dir=tmp_path / "budget-camp",
         env_fingerprint=env_fp,
-        executor=OperatorExecutor(backend.torch, backend.context(budget={"cap_bytes": 1024})),
-        protocol=FailIfRun(),
+        executor=executor, protocol=protocol,
     )
     assert manifest["cases"] == []
     assert len(manifest["blocked_cases"]) == 1
@@ -182,38 +141,36 @@ def test_over_budget_and_unavailable_builder_never_fabricate_durations(tmp_path)
 
 def test_campaign_runner_incremental_resume_skips_completed_cases(tmp_path):
     plan = l0_presets.build_l0_plan(sku=l0_presets.DAV_2201, domains=[1], dtypes=["bf16"])
-    subset = {**plan, "cases": [c for c in plan["cases"] if c["canonical_key"]["bench_builder"] == "rms_norm"][:1]}
-    subset.pop("plan_sha256", None)
-    backend = FakeBackend()
-    protocol = _FixedProtocol()
+    case = next(c for c in plan["cases"] if c["canonical_key"]["bench_builder"] == "rms_norm")
+    subset = seal_raw_bench_plan({**plan, "cases": [case], "reverse_index": {}})
+    normalized = campaign_runner.normalize_plan(subset)
+    [execution] = campaign_runner._compile_campaign(normalized, "s0_local", 1).case_plans
+    leaf = campaign_runner.timed_leaf_for_rank(execution, 0)
     env_fp = env_fingerprint.probe_env_fingerprint(
         sku=l0_presets.DAV_2201, soc_arch="A2", observed_clock_mhz=1650.0, clock_source="test",
     )
     camp_dir = tmp_path / "inc-camp"
-    first = campaign_runner.run_campaign(
-        subset,
-        campaign_dir=camp_dir,
-        env_fingerprint=env_fp,
-        executor=OperatorExecutor(backend.torch, backend.context()),
-        protocol=protocol,
-        l2_bytes=1024,
-        run_id="run-1",
-    )
-    assert first["executed_case_count"] == 1 and first["cache_hit_count"] == 0
-    assert first["cases"][0]["qualified"] is True
+    store = CampaignStore(camp_dir)
+    entry = {
+        "case_id": case["case_id"], "acquisition_uid": case["acquisition_uid"],
+        "canonical_key_digest": case["canonical_key_digest"],
+        "capture_mode": case["canonical_key"]["capture_mode"],
+        "residency": case["canonical_key"]["residency"],
+        "status": "ok", "qualified": True, "observed_clock_mhz": 1650.0,
+        "measured_in_run_id": "run-1", "leaf_id": leaf.id,
+        "participating_ranks": list(leaf.member_ranks),
+        "execution_sha256": campaign_runner.CODEC.digest("profiler-execution-plan", execution),
+    }
+    first = store.commit_run(env_fp, run_id="run-1", observation_rows=[entry], case_entries=[entry])
+    assert first["record_count"] == 1 and first["run_id"] == "run-1"
+    assert store.load_index(first["env_fingerprint_id"])["entries"].popitem()[1]["qualified"] is True
     second = campaign_runner.run_campaign(
-        subset,
-        campaign_dir=camp_dir,
-        env_fingerprint=env_fp,
-        executor=OperatorExecutor(backend.torch, backend.context()),
-        protocol=protocol,
-        l2_bytes=1024,
-        run_id="run-2",
+        subset, campaign_dir=camp_dir, env_fingerprint=env_fp, run_id="run-2",
     )
     assert second["executed_case_count"] == 0 and second["cache_hit_count"] == 1
     assert second["cases"][0]["cache_status"] == "hit"
     assert second["cases"][0]["measured_in_run_id"] == "run-1"
-    assert len(protocol.calls) == 1
+    assert second["run_shards"] == first["run_shards"]
 
 
 def test_observation_row_applies_plan_identities_and_execution_mode():
@@ -254,7 +211,8 @@ def test_observation_journal_repairs_a_torn_tail_before_appending(tmp_path):
     assert journal.repair() == 0
 
 
-def test_observation_journal_tail_repair_is_bounded_on_a_valid_file(tmp_path, monkeypatch):
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux RLIMIT_AS")
+def test_observation_journal_tail_repair_is_bounded_on_a_valid_file(tmp_path):
     path = tmp_path / "journal.jsonl"
     journal = ObservationJournal(path)
     evidence = {"plan_key": {"builder": "matmul"}, "requested_shape": {"m": 4}}
@@ -263,14 +221,32 @@ def test_observation_journal_tail_repair_is_bounded_on_a_valid_file(tmp_path, mo
         "summary": evidence,
     })
     assert journal.completed_keys() == {physical_case_key(None, evidence)}
+    # Repeat a valid JSONL row until reading the entire journal exceeds the child memory budget.
+    block = b'{"record_type":"observation","case_id":"a","run_id":"r"}\n' * 20_000
+    with path.open("ab") as handle:
+        for _ in range(100):
+            handle.write(block)
+    size = path.stat().st_size
+    child = """
+import resource
+import sys
+from pathlib import Path
+from mindie_agent.profiler.bench.observations import ObservationJournal
 
-    def forbidden(self):
-        raise AssertionError("tail repair read the whole journal")
-
-    monkeypatch.setattr(Path, "read_bytes", forbidden)
-    assert journal.repair() == 0
-    journal.append({"record_type": "observation", "case_id": "b", "run_id": "r"})
-    assert [json.loads(line)["case_id"] for line in path.read_text().splitlines()] == ["a", "b"]
+cap = 96 * 1024 ** 2
+resource.setrlimit(resource.RLIMIT_AS, (cap, cap))
+journal = ObservationJournal(Path(sys.argv[1]))
+print(journal.repair())
+journal.append({"record_type": "observation", "case_id": "b", "run_id": "r"})
+"""
+    result = run_owned(ProcessSpec(
+        argv=(sys.executable, "-c", child, str(path)), deadline=Deadline.from_timeout(5),
+    ))
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout.strip() == b"0"
+    with path.open("rb") as handle:
+        handle.seek(size)
+        assert json.loads(handle.readline())["case_id"] == "b"
 
 
 def test_purge_incomplete_cases_drops_only_uncommitted_rows(tmp_path):

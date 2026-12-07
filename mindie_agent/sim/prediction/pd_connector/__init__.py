@@ -13,7 +13,7 @@
 [Role] Bind declared connector framing, propagation and capacity to topology.
 [Invariants] Endpoints 0/1 denote prefill/decode pools, not inferred model ranks.
   One handoff is one logical message; wire bytes exclude duplicated capacity
-  demands. HBM work is supplied separately by each pool's representative shard.
+  demands. HBM work follows each transfer's physical source and destination dies.
   Optional chunk/credit/startup fields are explicit already-normalized T06
   services; absent fields keep the legacy whole-message path. A finite receiver
   credit is an Engine transport pool shared by plans on the same Engine, never
@@ -34,10 +34,9 @@ from mindie_agent.sim.schema.hardware_links import MessageFlow
 
 from ..topology import Topology, TransportOptions
 from .connector import PDConnector
-from .handoff import PDHandoff, PDTransfer
+from .handoff import PDHandoff, PDLayerHandoff, PDPortWork, PDTransfer, circular_kv_transfers
 from .handoff import _non_negative_number as _non_negative_number
 from .handoff import _normalize_releases as _normalize_releases
-from .transport import _AliasedTopology as _AliasedTopology
 
 __all__ = [
     "Hardware",
@@ -47,9 +46,12 @@ __all__ = [
     "ModelingError",
     "PDConnector",
     "PDHandoff",
+    "PDLayerHandoff",
+    "PDPortWork",
     "PDTransfer",
     "Topology",
     "TransportOptions",
+    "circular_kv_transfers",
     "dataclass",
     "defaultdict",
     "math",

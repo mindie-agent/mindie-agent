@@ -44,11 +44,17 @@ import hashlib
 import math
 import re
 import time
+from bisect import bisect_right
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from decimal import Decimal, DecimalException, InvalidOperation
+from functools import lru_cache
+from itertools import pairwise
+from operator import itemgetter
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
+from . import _dfx_trace
 from .events import (
     ClockDomain,
     Event,
@@ -187,14 +193,12 @@ def _open_csv_text(path: Path):
 
 
 def _source_id_for(path: Path, size_bytes: int) -> str:
-    digest = hashlib.sha256(f"{path.resolve()}\x1f{size_bytes}".encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(f"{path.resolve()}\x1f{size_bytes}".encode()).hexdigest()
     return f"SRC-{digest[:16].upper()}"
 
 
 def _capture_id_for(path: Path) -> str:
-    if path.parent.name == MINDSTUDIO_OUTPUT_DIR:
-        capture_root = path.parent.parent
-    elif path.parent.name == "ASCEND_PROFILER_OUTPUT":
+    if path.parent.name == MINDSTUDIO_OUTPUT_DIR or path.parent.name == "ASCEND_PROFILER_OUTPUT":
         capture_root = path.parent.parent
     else:
         capture_root = path.parent
@@ -235,6 +239,13 @@ def probe_csv(path: str | Path, *, mapping: Mapping[str, Any] | None = None) -> 
         raise ProfilerSchemaError(f"{csv_path.name}: unknown CSV schema, missing {', '.join(missing)}")
     for logical, alias_list in aliases.items():
         index = _resolve(list(header), alias_list)
+        if index is not None:
+            columns[logical] = index
+    for logical, candidates in {
+        "type": ["Type", "OP Type", "op_type"],
+        "model_id": ["Model ID", "Graph ID"],
+    }.items():
+        index = _resolve(list(header), candidates)
         if index is not None:
             columns[logical] = index
     type_index = columns.get("type")
@@ -329,12 +340,6 @@ def select_mindstudio_csv(root: str | Path) -> tuple[Path | None, str | None]:
     return None, None
 
 
-def _cell(row: list[str], index: int | None) -> str:
-    if index is None or index >= len(row):
-        return ""
-    return str(row[index]).strip()
-
-
 def _number(text: str) -> Decimal | None:
     if not text:
         return None
@@ -356,6 +361,11 @@ def _fast_us_to_ns(text: str) -> tuple[int, bool] | None:
     """Convert microsecond decimal string to (ns, is_zero) without Decimal allocation on common inputs."""
     if not text:
         return None
+    if len(text) > 4 and text[-4] == ".":
+        digits = text.replace(".", "", 1)
+        if digits.isascii() and digits.isdigit():
+            ns = int(digits)
+            return ns, ns == 0
     if "e" in text or "E" in text or text.startswith("-"):
         if _DECIMAL_TICK.fullmatch(text) is None:
             return None
@@ -366,19 +376,21 @@ def _fast_us_to_ns(text: str) -> tuple[int, bool] | None:
     raw = text.removeprefix("+")
     if not raw:
         return None
-    if "." not in raw:
-        if not (raw.isascii() and raw.isdigit()):
+    whole_s, dot, frac_s = raw.partition(".")
+    if not dot:
+        if not (whole_s.isascii() and whole_s.isdigit()):
             return None
-        whole = int(raw)
+        whole = int(whole_s)
         return whole * 1000, whole == 0
-    whole_s, frac_s = raw.split(".", 1)
     if (not whole_s and not frac_s) or (whole_s and not (whole_s.isascii() and whole_s.isdigit())) or (
         frac_s and not (frac_s.isascii() and frac_s.isdigit())
     ):
         return None
     whole = int(whole_s) if whole_s else 0
+    if len(frac_s) > 3 and len(whole_s) <= 19:
+        frac_s = frac_s.rstrip("0")
     if len(frac_s) <= 3:
-        frac_ns = int((frac_s + "000")[:3])
+        frac_ns = int(frac_s) if len(frac_s) == 3 else int((frac_s + "000")[:3])
         ns = whole * 1000 + frac_ns
         return ns, ns == 0
     # Preserve exact half-even rounding via Decimal when >3 fractional digits are present.
@@ -388,11 +400,67 @@ def _fast_us_to_ns(text: str) -> tuple[int, bool] | None:
     return _us_to_ns(val), val == 0
 
 
-def _fast_pmu_float(text: str, scale: float) -> tuple[float, float] | None:
-    val = _number(text)
-    if val is None or not val.is_finite():
+_duration_ns = lru_cache(maxsize=4096)(_fast_us_to_ns)
+_UNSIGNED_WAIT = re.compile(r"[0-9]{1,19}(?:\.[0-9]{1,9})?")
+
+
+def _csv_wait(tick: str, retain_evidence: bool) -> tuple[int | None, str]:
+    if not tick:
+        return None, "absent"
+    if not retain_evidence and _UNSIGNED_WAIT.fullmatch(tick):
+        return None, "bound"
+    if (parsed := _duration_ns(tick)) is not None:
+        return parsed[0], "bound"
+    wait_us = _number(tick)
+    if wait_us is None:
+        return None, "absent"
+    if wait_us < 0:
+        return None, "invalid_value"
+    return _us_to_ns(wait_us), "bound"
+
+
+@lru_cache(maxsize=8192)
+def _fast_pmu_float(text: str) -> tuple[float, float] | None:
+    if "e" in text or "E" in text:
+        val = _number(text)
+        if val is None or not val.is_finite():
+            return None
+        return float(val), float(Decimal(1).scaleb(val.as_tuple().exponent))
+    try:
+        value = float(text)
+    except ValueError as exc:
+        _dfx_trace.record_degraded("csv_pmu_invalid", str(exc))
         return None
-    return float(val) * scale, float(Decimal(1).scaleb(val.as_tuple().exponent)) * scale
+    if not math.isfinite(value):
+        return None
+    dot = text.find(".")
+    if dot < 0:
+        return value, 1.0
+    places = len(text) - dot - 1
+    return value, _POW10_NEG[places] if places < len(_POW10_NEG) else 10.0 ** -places
+
+
+@lru_cache(maxsize=256)
+def _pmu_measurements(
+    columns: tuple[tuple[str, int, float], ...], values: tuple[str, ...],
+) -> tuple[tuple[tuple[str, float], ...], tuple[tuple[str, float], ...]]:
+    pairs, resolutions = [], []
+    for (canonical, _, scale), raw in zip(columns, values, strict=True):
+        if (text := raw.strip()) and (parsed := _fast_pmu_float(text)) is not None:
+            value, resolution = parsed
+            pairs.append((canonical, value * scale))
+            resolutions.append((canonical, resolution * scale))
+    return tuple(pairs), tuple(resolutions)
+
+
+@lru_cache(maxsize=8192)
+def _pmu_bound(raw: str) -> bool:
+    text = raw.strip()
+    return bool(text) and _fast_pmu_float(text) is not None
+
+
+def _export_id(text: str) -> str | None:
+    return None if text.casefold() in {"", "-1", "4294967295", "n/a"} else text
 
 
 def _optional_int(text: str) -> int | None:
@@ -441,33 +509,42 @@ def _compiled_schema_plan(schema: CsvSchema) -> tuple[Any, ...]:
     if cached is not None and cached[0] is schema:
         return cached[1]
     cols = schema.columns
+    pmu_items = tuple((c, idx, schema.pmu_scales[c]) for c, idx in sorted(schema.pmu_columns.items()))
+    get_pmu_values = itemgetter(*(idx for _, idx, _ in pmu_items)) if len(pmu_items) > 1 else None
+    field_indices = tuple(cols.get(key) for key in (
+        "name", "core", "type", "stream_id", "task_id", "device_id",
+        "input_shapes", "input_dtypes", "input_formats", "output_shapes", "output_dtypes", "output_formats",
+        "block_dim", "mix_block_dim", "op_state", "model_id",
+    ))
+    if None not in field_indices:
+        get_fields = itemgetter(*field_indices)
+    else:
+        def get_fields(row):
+            return (row[index] if index is not None else "" for index in field_indices)
     plan = (
         len(schema.header),
         cols.get("start_us"),
         cols.get("duration_us"),
         cols.get("end_us"),
-        cols.get("name"),
-        cols.get("core"),
-        cols.get("type"),
         cols.get("wait_us"),
-        cols.get("stream_id"),
-        cols.get("task_id"),
-        cols.get("device_id"),
-        cols.get("input_shapes"),
-        cols.get("input_dtypes"),
-        cols.get("input_formats"),
-        cols.get("output_shapes"),
-        cols.get("output_dtypes"),
-        cols.get("output_formats"),
-        cols.get("block_dim"),
-        cols.get("mix_block_dim"),
-        cols.get("op_state"),
-        tuple((c, idx, schema.pmu_scales[c]) for c, idx in sorted(schema.pmu_columns.items())),
+        get_fields,
+        pmu_items, get_pmu_values,
     )
     if len(_SCHEMA_PLAN_CACHE) > 32:
         _SCHEMA_PLAN_CACHE.clear()
     _SCHEMA_PLAN_CACHE[key] = (schema, plan)
     return plan
+
+
+def _invalid_csv_timing(
+    schema: CsvSchema, row_index: int, stats: QueryStats, strict: bool,
+    start_tick: str | None, raw_duration: str | None, end_tick: str | None,
+) -> None:
+    stats.bad_rows += 1
+    if strict:
+        raise ProfilerSchemaError(
+            f"{schema.path}: CSV line {row_index + 2} has invalid timing "
+            f"(start={start_tick!r}, duration={raw_duration!r}, end={end_tick!r})")
 
 
 def _decode_csv_span(
@@ -484,28 +561,19 @@ def _decode_csv_span(
                 f"{schema.path}: CSV line {row_index + 2} is truncated ({row_len}/{n_hdr} columns)")
         return None
 
+    start_tick = (row[i_start].strip() or None) if i_start is not None else None
     raw_duration = row[i_dur] if i_dur is not None else None
-
-    def invalid_timing() -> None:
-        stats.bad_rows += 1
-        if strict:
-            raise ProfilerSchemaError(
-                f"{schema.path}: CSV line {row_index + 2} has invalid timing "
-                f"(start={start_tick!r}, duration={raw_duration!r}, end={end_tick!r})")
-        return None
-
-    start_tick = _cell(row, i_start) or None
-    duration_tick = _cell(row, i_dur) or None
-    end_tick = _cell(row, i_end) or None
+    duration_tick = (raw_duration.strip() or None) if raw_duration else None
+    end_tick = (row[i_end].strip() or None) if i_end is not None else None
     try:
         parsed_start = _fast_us_to_ns(start_tick) if start_tick is not None else None
         # The mapped end column permits timing with an absent duration.
-        span_tick = duration_tick if duration_tick is not None else end_tick
-        parsed_span = _fast_us_to_ns(span_tick) if span_tick is not None else None
+        parsed_span = (_duration_ns(duration_tick) if duration_tick is not None else
+                       _fast_us_to_ns(end_tick) if end_tick is not None else None)
     except (DecimalException, ValueError):
-        return invalid_timing()
+        return _invalid_csv_timing(schema, row_index, stats, strict, start_tick, raw_duration, end_tick)
     if parsed_start is None or parsed_span is None:
-        return invalid_timing()
+        return _invalid_csv_timing(schema, row_index, stats, strict, start_tick, raw_duration, end_tick)
     start_ns, _ = parsed_start
     if duration_tick is not None:
         duration_ns, exact_zero = parsed_span
@@ -516,23 +584,95 @@ def _decode_csv_span(
     if exact_zero and not include_zero_duration:
         return None
     if end_ns <= start_ns and not exact_zero:
-        return invalid_timing()
+        return _invalid_csv_timing(schema, row_index, stats, strict, start_tick, raw_duration, end_tick)
     return start_ns, end_ns, start_tick, duration_tick, end_tick
+
+
+class _WindowIndex:
+    """Interval tree for immutable query windows, independent of CSV row order."""
+
+    def __init__(self, ordered: list[tuple[int, int, int]]) -> None:
+        self.center = ordered[len(ordered) // 2][0]
+        left, right, crossing = [], [], []
+        for bounds in ordered:
+            start, end, _ = bounds
+            if end <= self.center:
+                left.append(bounds)
+            elif start > self.center:
+                right.append(bounds)
+            else:
+                crossing.append(bounds)
+        self.by_start = crossing
+        self.by_end = sorted(crossing, key=lambda item: item[1], reverse=True)
+        self.left = _WindowIndex(left) if left else None
+        self.right = _WindowIndex(right) if right else None
+
+    def overlaps(self, start: int, end: int) -> bool:
+        return next(self.matching(start, end), None) is not None
+
+    def matching(self, start: int, end: int) -> Iterator[int]:
+        if end <= self.center:
+            for lower, _, index in self.by_start:
+                if lower >= end:
+                    break
+                yield index
+        elif start >= self.center:
+            for _, upper, index in self.by_end:
+                if upper <= start:
+                    break
+                yield index
+        else:
+            for _, _, index in self.by_start:
+                yield index
+        if start < self.center and self.left is not None:
+            yield from self.left.matching(start, end)
+        if end > self.center and self.right is not None:
+            yield from self.right.matching(start, end)
+
+
+class _DisjointWindows:
+    def __init__(self, ordered: list[tuple[int, int, int]]) -> None:
+        self.bounds = ordered
+        self.ends = [end for _, end, _ in ordered]
+
+    def overlaps(self, start: int, end: int) -> bool:
+        index = bisect_right(self.ends, start)
+        return index < len(self.bounds) and self.bounds[index][0] < end
+
+    def matching(self, start: int, end: int) -> Iterator[int]:
+        for index in range(bisect_right(self.ends, start), len(self.bounds)):
+            lower, _, original = self.bounds[index]
+            if lower >= end:
+                break
+            yield original
+
+
+def _index_windows(windows: list[Window] | None) -> _WindowIndex | _DisjointWindows | None:
+    if not windows:
+        return None
+    ordered = sorted((w.start_ns, w.end_ns, i) for i, w in enumerate(windows))
+    if all(left[1] <= right[0] for left, right in pairwise(ordered)):
+        return _DisjointWindows(ordered)
+    return _WindowIndex(ordered)
+
+
+@lru_cache(maxsize=128)
+def _csv_core(core: str) -> tuple[str, bool]:
+    key = core.upper().replace(" ", "_")
+    return key, not any(token in key for token in ("AI_CPU", "AICPU", "COMMUNICATION", "HCCL"))
 
 
 def decode_csv_row(row: list[str], row_index: int, schema: CsvSchema, *,
                    rank_id: str, rank_index: int | None, stats: QueryStats,
                    strict: bool = False, include_zero_duration: bool = False,
                    windows: list[Window] | None = None,
-                   _plan: tuple[Any, ...] | None = None) -> Event | None:
+                   retain_evidence: bool = True,
+                   _plan: tuple[Any, ...] | None = None,
+                   _window_index: _WindowIndex | _DisjointWindows | None = None) -> Event | None:
     """Decode one exporter row; analysis counts malformed times, raw reads fail."""
     if _plan is None:
         _plan = _compiled_schema_plan(schema)
-    (
-        n_hdr, i_start, i_dur, i_end, i_name, i_core, i_type, i_wait,
-        i_stream, i_task, i_dev, i_in_sh, i_in_dt, i_in_fm,
-        i_out_sh, i_out_dt, i_out_fm, i_blk, i_mix, i_state, pmu_items,
-    ) = _plan
+    n_hdr, i_start, i_dur, i_end, i_wait, get_fields, pmu_items, get_pmu_values = _plan
     span = _decode_csv_span(
         row, row_index, schema, stats, strict=strict, include_zero_duration=include_zero_duration,
         n_hdr=n_hdr, i_start=i_start, i_dur=i_dur, i_end=i_end,
@@ -540,165 +680,80 @@ def decode_csv_row(row: list[str], row_index: int, schema: CsvSchema, *,
     if span is None:
         return None
     start_ns, end_ns, start_tick, duration_tick, end_tick = span
-    row_len = len(row)
-    if windows is not None and not any(start_ns < w.end_ns and end_ns > w.start_ns for w in windows):
+    if _window_index is not None:
+        if not _window_index.overlaps(start_ns, end_ns):
+            return None
+    elif windows is not None and not any(start_ns < w.end_ns and end_ns > w.start_ns for w in windows):
         return None
-    name = row[i_name].strip() if i_name is not None and i_name < row_len else ""
-    core = row[i_core].strip() if i_core is not None and i_core < row_len else ""
-    op_type = _cell(row, i_type)
-    if schema.wait_column is None:
+    (name, core, op_type, stream_id, task_id, device_id, in_sh, in_dt, in_fm, out_sh, out_dt,
+     out_fm, blk_raw, mix_raw, op_state, model_id) = map(str.strip, get_fields(row))
+    if i_wait is None:
         wait_ns, wait_status = None, "not_available"
     else:
-        wait_tick = row[i_wait].strip() if i_wait is not None and i_wait < row_len else ""
-        if not wait_tick:
-            wait_ns, wait_status = None, "absent"
-        else:
-            parsed_wait = _fast_us_to_ns(wait_tick)
-            if parsed_wait is not None:
-                wait_ns, wait_status = parsed_wait[0], "bound"
-            else:
-                wait_us = _number(wait_tick)
-                if wait_us is None:
-                    wait_ns, wait_status = None, "absent"
-                elif wait_us < 0:
-                    wait_ns, wait_status = None, "invalid_value"
-                else:
-                    wait_ns, wait_status = _us_to_ns(wait_us), "bound"
-    core_key = core.upper().replace(" ", "_")
+        wait_ns, wait_status = _csv_wait(row[i_wait].strip(), retain_evidence)
+    core_key, pmu_applicable = _csv_core(core)
     if schema.layout == "task_time" and core_key in _TASK_TIME_MARKER_TYPES:
         return None
-    pmu_applicable = not (
-        "AI_CPU" in core_key
-        or "AICPU" in core_key
-        or "COMMUNICATION" in core_key
-        or "HCCL" in core_key
-    )
-    pmu_pairs: list[tuple[str, float]] = []
-    pmu_resolution: dict[str, float] = {}
+    pmu_pairs, pmu_resolution, pmu_count = (), (), 0
     if pmu_applicable and pmu_items:
-        pow10 = _POW10_NEG
-        for canonical, index, scale in pmu_items:
-            if index >= row_len:
-                continue
-            cell_val = row[index].strip()
-            if not cell_val:
-                continue
-            if "e" not in cell_val and "E" not in cell_val:
-                try:
-                    fval = float(cell_val)
-                except ValueError:
-                    continue
-                if not math.isfinite(fval):
-                    continue
-                dot = cell_val.find(".")
-                if dot >= 0:
-                    flen = len(cell_val) - dot - 1
-                    res = (pow10[flen] if flen < 11 else 10.0 ** -flen) * scale
-                else:
-                    res = float(scale)
-                pmu_pairs.append((canonical, fval * scale))
-                pmu_resolution[canonical] = res
-            else:
-                parsed = _fast_pmu_float(cell_val, scale)
-                if parsed is not None:
-                    pmu_pairs.append((canonical, parsed[0]))
-                    pmu_resolution[canonical] = parsed[1]
+        values = get_pmu_values(row) if get_pmu_values is not None else (row[pmu_items[0][1]],)
+        if retain_evidence:
+            pmu_pairs, pmu_resolution = _pmu_measurements(pmu_items, values)
+            pmu_count = len(pmu_pairs)
+        else:
+            pmu_count = sum(map(_pmu_bound, values))
     if not pmu_items:
         pmu_status = "not_available"
     elif not pmu_applicable:
         pmu_status = "not_applicable"
-    elif not pmu_pairs:
+    elif not pmu_count:
         pmu_status = "absent"
     else:
         pmu_status = "bound"
-    stream_id = row[i_stream].strip() if i_stream is not None and i_stream < row_len else ""
-    task_id = row[i_task].strip() if i_task is not None and i_task < row_len else ""
-    device_id = row[i_dev].strip() if i_dev is not None and i_dev < row_len else ""
-    in_sh = row[i_in_sh].strip() if i_in_sh is not None and i_in_sh < row_len else ""
-    in_dt = row[i_in_dt].strip() if i_in_dt is not None and i_in_dt < row_len else ""
-    in_fm = row[i_in_fm].strip() if i_in_fm is not None and i_in_fm < row_len else ""
-    out_sh = row[i_out_sh].strip() if i_out_sh is not None and i_out_sh < row_len else ""
-    out_dt = row[i_out_dt].strip() if i_out_dt is not None and i_out_dt < row_len else ""
-    out_fm = row[i_out_fm].strip() if i_out_fm is not None and i_out_fm < row_len else ""
-    blk_raw = row[i_blk].strip() if i_blk is not None and i_blk < row_len else ""
-    mix_raw = row[i_mix].strip() if i_mix is not None and i_mix < row_len else ""
-    op_state = row[i_state].strip() if i_state is not None and i_state < row_len else ""
-    block_dim = int(blk_raw) if (blk_raw.isascii() and blk_raw.isdigit()) else (_optional_int(blk_raw) if blk_raw else None)
-    mix_block_dim = int(mix_raw) if (mix_raw.isascii() and mix_raw.isdigit()) else (_optional_int(mix_raw) if mix_raw else None)
-    pmu_count = len(pmu_pairs)
-    locator: dict[str, Any] = {
-        "source": schema.path,
-        "table": schema.table_name,
-        "row_index": row_index,
-        "csv_line": row_index + 2,
-        "task_id": task_id,
-        "stream_id": stream_id,
-        "device_id": device_id,
-    }
-    if schema.layout != "kernel_details":
-        locator["layout"] = schema.layout
-    return Event(
-        rank_id=rank_id,
-        rank_index=rank_index,
-        name=name,
-        op_type=op_type,
-        task_type=core,
-        core=core,
-        stream_id=stream_id,
-        task_id=task_id,
-        device_id=device_id,
-        start_ns=start_ns,
-        end_ns=end_ns,
-        source_kind=schema.source_kind,
-        table=schema.table_name,
-        clock=schema.clock,
-        clock_start_tick=start_tick,
-        clock_duration_tick=duration_tick,
-        clock_end_tick=end_tick,
-        source_id=schema.source_id,
-        capture_id=schema.capture_id,
-        table_kind=schema.table_kind,
-        field_presence={
+    event = Event(
+        rank_id, rank_index, name, op_type, core, core, stream_id, task_id, device_id,
+        start_ns, end_ns, schema.source_kind, schema.table_name,
+        clock=schema.clock, source_row=row_index + 1, csv_source=schema.path, csv_layout=schema.layout,
+    )
+    event.input_shapes, event.input_dtypes, event.input_formats = in_sh, in_dt, in_fm
+    event.output_shapes, event.output_dtypes, event.output_formats = out_sh, out_dt, out_fm
+    event.model_id = _export_id(model_id)
+    event.wait_status = wait_status
+    event.pmu_status = pmu_status
+    if retain_evidence:
+        event.clock_start_tick, event.clock_duration_tick, event.clock_end_tick = start_tick, duration_tick, end_tick
+        event.source_id, event.capture_id, event.table_kind = schema.source_id, schema.capture_id, schema.table_kind
+        event.field_presence = {
             "clock": True,
             "op_type": bool(op_type),
             "abi": bool(in_sh or out_sh),
             "step": False,
             "state": bool(op_state),
-        },
-        input_shapes=in_sh,
-        input_dtypes=in_dt,
-        input_formats=in_fm,
-        output_shapes=out_sh,
-        output_dtypes=out_dt,
-        output_formats=out_fm,
-        block_dim=block_dim,
-        mix_block_dim=mix_block_dim,
-        op_state=op_state,
-        wait_ns=wait_ns,
-        wait_status=wait_status,
-        wait_source=(schema.wait_column if schema.wait_column else None),
-        wait_provenance={
+        }
+        event.block_dim, event.mix_block_dim = _optional_int(blk_raw), _optional_int(mix_raw)
+        event.op_state = op_state
+        event.wait_ns, event.wait_source = wait_ns, schema.wait_column
+        event.wait_provenance = {
             "table": schema.table_name,
             "column": schema.wait_column,
             "row_index": row_index,
             "status": wait_status,
             "raw_wait_ns": wait_ns,
-        },
-        pmu=tuple(pmu_pairs),
-        pmu_status=pmu_status,
-        pmu_source=schema.table_name,
-        pmu_kind="aicore" if pmu_applicable else "not_applicable",
-        pmu_provenance={
+        }
+        event.pmu, event.pmu_source = pmu_pairs, schema.table_name
+        event.pmu_kind = "aicore" if pmu_applicable else "not_applicable"
+        event.pmu_provenance = {
             "table": schema.table_name,
             "row_index": row_index,
             "status": pmu_status,
             "raw_rows": pmu_count,
             "metric_count": pmu_count,
             "binding": "per_row",
-            "export_resolution": pmu_resolution,
-        },
-        locator=locator,
-    )
+            "export_resolution": dict(pmu_resolution),
+        }
+    else:
+        event.pmu_provenance["metric_count"] = pmu_count
+    return event
 
 
 class CsvSource:
@@ -713,6 +768,8 @@ class CsvSource:
         self, *, max_rows: int = 5_000_000, timeout_s: float = 30.0,
         stats: QueryStats | None = None, strict: bool = False,
         include_zero_duration: bool = False, windows: list[Window] | None = None,
+        _window_index: _WindowIndex | _DisjointWindows | None = None,
+        _retain_evidence: Callable[[], bool] | None = None,
     ):
         """Stream normalized events without retaining the full capture."""
         if stats is None:
@@ -723,6 +780,7 @@ class CsvSource:
         schema = self.schema
         rank_id = self.rank_id
         rank_index = self.rank_index
+        index = _window_index or _index_windows(windows)
         with _open_csv_text(path) as handle:
             reader = csv.reader(handle)
             next(reader, None)
@@ -737,23 +795,37 @@ class CsvSource:
                 event = decode_csv_row(
                     row, row_index, schema, rank_id=rank_id,
                     rank_index=rank_index, stats=stats, strict=strict,
-                    include_zero_duration=include_zero_duration, windows=windows, _plan=plan)
+                    include_zero_duration=include_zero_duration, windows=windows, _plan=plan, _window_index=index,
+                    retain_evidence=_retain_evidence is None or _retain_evidence())
                 if event is not None:
                     yield event
 
-    def scan_windows(self, windows, consume, *, max_rows: int, timeout_s: float, transform=iter):
-        """Scan a capture once and send each decoded row to its selected windows."""
+    def scan_windows(self, windows, consume, *, max_rows: int, timeout_s: float, transform=iter,
+                     retain_evidence: Callable[[], bool] | None = None):
+        """Scan selected windows, counting bound PMU even when its values are no longer needed."""
         started = time.perf_counter()
         scan_stats = QueryStats(rank_id=self.rank_id, window_label="csv_scan", budget=max_rows)
         window_stats = [
-            QueryStats(rank_id=self.rank_id, window_label=window.label or str(window.step), budget=max_rows)
+            QueryStats(rank_id=self.rank_id, window_label=window.label or str(window.step),
+                       budget=max_rows, shared_scan=True)
             for window in windows
         ]
-        events = self.iter_events(max_rows=max_rows, timeout_s=timeout_s, stats=scan_stats, windows=windows)
+        window_index = _index_windows(windows)
+        if window_index is None:
+            return window_stats
+        events = self.iter_events(
+            max_rows=max_rows, timeout_s=timeout_s, stats=scan_stats,
+            _window_index=window_index, _retain_evidence=retain_evidence,
+        )
+        single = windows[0] if len(windows) == 1 else None
         for event in transform(events):
-            for index, window in enumerate(windows):
-                if event.start_ns >= window.end_ns or event.end_ns <= window.start_ns:
-                    continue
+            if single is None:
+                indices = sorted(window_index.matching(event.start_ns, event.end_ns))
+            elif event.start_ns < single.end_ns and event.end_ns > single.start_ns:
+                indices = (0,)
+            else:
+                continue
+            for index in indices:
                 consume(index, event)
                 stats = window_stats[index]
                 stats.rows_selected += 1
@@ -761,7 +833,7 @@ class CsvSource:
                 stats.wait_bound_rows += event.wait_status == "bound"
                 if event.pmu_status == "bound":
                     stats.pmu_bound_rows += 1
-                    stats.pmu_rows += len(event.pmu)
+                    stats.pmu_rows += event.pmu_provenance["metric_count"]
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 6)
         for stats in window_stats:
             stats.rows_read = scan_stats.rows_read

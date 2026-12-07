@@ -406,7 +406,10 @@ def _validate_core_fields(
             f"allowed: {sorted(L1_ALLOWED_STRENGTHS)}"
         )
 
-    status = parse_unit_status(raw_meta.get("status", "active"))
+    raw_status = raw_meta.get("status")
+    if not isinstance(raw_status, str) or not raw_status.strip():
+        raise UnitValidationError("Field 'status' is required")
+    status = parse_unit_status(raw_status)
 
     title = raw_meta.get("title")
     if not isinstance(title, str) or not title.strip():
@@ -477,6 +480,11 @@ def parse_unit_text(
     if not isinstance(raw_meta, Mapping):
         raise UnitValidationError("YAML frontmatter must be a mapping")
 
+    validation_meta = raw_meta
+    # Apply the v1 migration for validation while preserving the source frontmatter.
+    if raw_meta.get("schema") == "mindie-graded-unit/1" and "status" not in raw_meta:
+        validation_meta = {**raw_meta, "status": "active"}
+
     (
         unit_id,
         revision,
@@ -487,7 +495,7 @@ def parse_unit_text(
         title,
         summary,
         conditions,
-    ) = _validate_core_fields(raw_meta, node_path=node_path)
+    ) = _validate_core_fields(validation_meta, node_path=node_path)
 
     inherits_from = _as_unique_unit_id_tuple(
         raw_meta.get("inherits_from"),

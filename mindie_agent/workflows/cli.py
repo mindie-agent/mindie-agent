@@ -29,15 +29,16 @@ and standard structured exit codes `{0, 1, 2, 3, 4, 10, 11, 130}`.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import math
 import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, TextIO
+from typing import Any, Literal, TextIO
 
 from mindie_agent.core.cli_kit import (
     EXIT_USAGE_ERROR,
@@ -51,7 +52,6 @@ from mindie_agent.core.cli_kit import (
     scan_cli_modes,
     write_parser_schema,
 )
-from mindie_agent.core.io import atomic_write_text
 from mindie_agent.core.observability import generate_op_id
 from mindie_agent.core.outcome import (
     EffectState,
@@ -62,34 +62,29 @@ from mindie_agent.core.outcome import (
     SubmissionState,
 )
 from mindie_agent.core.result import InputRepairHint, ToolResult
+from mindie_agent.integrations.api import DEFAULT_SERVING_STACK, SUPPORTED_SERVING_STACKS
 from mindie_agent.workflows.api import (
     DEFAULT_WORKFLOW_REGISTRY,
     SUMMARY_MAX_BYTES,
+    CampaignError,
     CampaignNotFoundError,
     CampaignReconcileRequiredError,
-    CampaignSpec,
     CampaignSpecMismatchError,
     CampaignState,
     CampaignSummary,
+    ModelCeilingOptions,
     ReconcileResult,
-    StageSpec,
-    UnitContext,
-    UnitExecutionResult,
     UnitState,
     WorkflowRunOptions,
     WorkflowType,
-    WorkUnitSpec,
 )
 from mindie_agent.workflows.kernel import (
-    CampaignKernel,
-    ValidatedModelTarget,
     abort_campaign,
     inspect_campaign,
     list_campaigns,
     reconcile_unit,
     resolve_campaigns_root,
     status_campaign,
-    validate_workflow_model_target,
 )
 
 __all__ = (
@@ -130,8 +125,7 @@ _CEILING_DEPLOYMENT_MODES: tuple[str, ...] = (
     "pd_decode",
     "compare_colocated_vs_pd",
 )
-_CEILING_STACKS: tuple[str, ...] = ("vllm-ascend", "mindie-llm", "sglang", "ideal-target")
-_CEILING_SOLVE_MODES: tuple[str, ...] = ("analytical", "modeling", "simulation")
+_CEILING_SOLVE_MODES: tuple[str, ...] = ("modeling", "simulation", "analytical")
 _WORKFLOW_TYPE_CHOICES: tuple[str, ...] = tuple(item.value for item in WorkflowType)
 _CAMPAIGN_STATE_CHOICES: tuple[str, ...] = tuple(item.value for item in CampaignState)
 _RESOLVED_STATE_MAP: Mapping[str, UnitState] = {
@@ -141,11 +135,7 @@ _RESOLVED_STATE_MAP: Mapping[str, UnitState] = {
     "terminal": UnitState.FAILED_TERMINAL,
     "failed_terminal": UnitState.FAILED_TERMINAL,
 }
-_SIM_UNAVAILABLE_REMEDIATION = (
-    "Causal simulation engine (mindie_sim) is unavailable in this environment. "
-    "Run `mindie workflow model-advisor` for analytical HBM/parallelism sizing, "
-    "or pass explicit `--analytical-preview` / `--analytical-only` for standalone pure-CPU roofline lower bounds."
-)
+_SIM_UNAVAILABLE_REMEDIATION = "Verify the simulation installation with `mindie doctor`."
 _ROOT_USAGE = (
     "usage: mindie-agent workflow <subcommand> [options]\n\n"
     "Resumable Ascend NPU engineering workflows.\n\n"
@@ -268,6 +258,19 @@ def _resolve_resume_option(
             )
         return True, resume_id
     return bool(raw_resume), resolved_id
+
+
+def _parse_workers_arg(raw: str) -> int | Literal["auto"]:
+    if raw == "auto":
+        return raw
+    error = "workers must be 'auto' or an integer in 1..32"
+    try:
+        workers = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(error) from exc
+    if not 1 <= workers <= 32:
+        raise argparse.ArgumentTypeError(error)
+    return workers
 
 
 def _parse_shapes_arg(raw_shapes: str) -> list[dict[str, Any]]:
@@ -402,7 +405,7 @@ def _build_calibrate_stack_parser(
         stdout=stdout,
         stderr=stderr,
     )
-    p.add_argument("--framework", default="vllm-ascend", help="Target inference framework (e.g. vllm-ascend@0.11).")
+    p.add_argument("--framework", default=DEFAULT_SERVING_STACK, help=f"Target inference framework (e.g. {DEFAULT_SERVING_STACK}@0.11).")
     p.add_argument("--cann", default="auto", help="CANN version tag or 'auto'.")
     p.add_argument("--sku", "--skus", dest="sku", default="auto", help="Target Ascend chip SKU or 'auto'.")
     p.add_argument("--host", "--target", dest="host", default="local", help="Target Ascend host alias or 'local'.")
@@ -448,6 +451,9 @@ def _build_calibrate_stack_parser(
     p.add_argument("--max-failures", type=int, default=None, help="Circuit-breaker max failed units (>=1).")
     p.add_argument("--from-stage", default=None, help="Invalidate and re-run from the named stage ID.")
     p.add_argument("--dry-run", action="store_true", help="Validate calibration plan with 0 disk/NPU writes.")
+    p.add_argument("--offline", action="store_true", help="Fit archived primitive measurements without live NPU probes.")
+    p.add_argument("--fit-capture", type=Path, action="append", default=[], help="Qualified primitive capture archive file (repeatable).")
+    p.add_argument("--model", help="Model configuration or catalog ID for Stage 4 comparison.")
     _add_common_output_flags(p)
     return p
 
@@ -488,6 +494,10 @@ def _build_model_advisor_parser(
     p.add_argument("--num-nodes", type=int, default=1, help="Number of nodes (>=1).")
     p.add_argument("--max-model-len", type=int, default=4096, help="Maximum context length in tokens (>=1).")
     p.add_argument("--max-num-seqs", type=int, default=64, help="Maximum concurrent sequences (>=1).")
+    p.add_argument("--prompt-tokens", type=int, help="Prompt tokens per request.")
+    p.add_argument("--output-tokens", type=int, help="Generated tokens per request.")
+    p.add_argument("--ttft-slo-ms", type=float, help="Time-to-first-token objective in milliseconds.")
+    p.add_argument("--tpot-slo-ms", type=float, help="Time-per-output-token objective in milliseconds.")
     p.add_argument("--dtype", default="auto", help="Weight/activation dtype or 'auto'.")
     p.add_argument("--quant", default="auto", help="Quantization recipe override or 'auto'.")
     p.add_argument(
@@ -497,7 +507,7 @@ def _build_model_advisor_parser(
         default="auto",
         help="KV-cache dtype override or 'auto'.",
     )
-    p.add_argument("--stack", default="vllm-ascend", help="Target serving stack (vllm-ascend, mindie-llm, sglang).")
+    p.add_argument("--stack", default=DEFAULT_SERVING_STACK, help=f"Target serving stack ({', '.join(SUPPORTED_SERVING_STACKS[:3])}).")
     p.add_argument(
         "--calibration-bundle",
         type=Path,
@@ -524,7 +534,7 @@ def _build_model_advisor_parser(
         "--analytical-preview",
         dest="analytical_only",
         action="store_true",
-        help="Force fast analytical HBM/roofline ranking without running causal simulation.",
+        help="Compatibility alias for canonical solver modeling mode.",
     )
     p.add_argument(
         "--allow-unverified-model",
@@ -543,6 +553,10 @@ def _build_model_advisor_parser(
     p.add_argument("--campaign-id", "--campaign", dest="campaign_id", default=None, help="Explicit campaign identifier.")
     p.add_argument("--resume", nargs="?", const=True, default=False, help="Resume existing campaign.")
     p.add_argument("--dry-run", action="store_true", help="Validate plan with 0 disk/NPU writes.")
+    p.add_argument("--workers", type=int, choices=range(1, 33), default=1, metavar="1..32",
+                   help="Maximum simulator workers.")
+    p.add_argument("--budget-s", type=float, help="Time budget in seconds for advisor simulation.")
+    p.add_argument("--retry-failed", action="store_true", help="Re-queue retryable ranking on resume.")
     _add_common_output_flags(p)
     return p
 
@@ -573,6 +587,8 @@ def _build_model_ceiling_parser(
         action="store_true",
         help="Override heavy local workload guard and run multi-cell search locally (RAM/swap breaker still enforced).",
     )
+    p.add_argument("--budget-s", type=float, help="Time budget in seconds for the whole ceiling sweep.")
+    p.add_argument("--allow-slow-local", action="store_true", help="Admit a slow local ceiling sweep.")
     p.add_argument(
         "--deployment-mode",
         default="colocated",
@@ -585,6 +601,7 @@ def _build_model_ceiling_parser(
         default="8",
         help="Comma-separated positive Ascend die counts (default: '8').",
     )
+    p.add_argument("--max-model-len", type=int, help="Maximum prompt plus output length in tokens.")
     p.add_argument("--contexts", default=None, help="Comma-separated 'PROMPT:OUTPUT' pairs (e.g. '4096:1024,32768:2048').")
     p.add_argument("--ttft-sla-ms", default=None, help="Comma-separated TTFT SLA targets in ms.")
     p.add_argument("--tpot-sla-ms", default=None, help="Comma-separated TPOT SLA targets in ms.")
@@ -596,12 +613,12 @@ def _build_model_ceiling_parser(
         default="auto",
         help="KV-cache dtype override or 'auto'.",
     )
-    p.add_argument("--stack", choices=_CEILING_STACKS, default="vllm-ascend", help="Target serving stack.")
+    p.add_argument("--stack", choices=SUPPORTED_SERVING_STACKS, default=DEFAULT_SERVING_STACK, help="Target serving stack.")
     p.add_argument(
         "--solve-mode",
         choices=_CEILING_SOLVE_MODES,
         default="modeling",
-        help="Ceiling solver mode: analytical, modeling (default), or simulation.",
+        help="Ceiling solver mode: modeling (default), simulation, or analytical (alias for modeling).",
     )
     p.add_argument(
         "--calibration-bundle",
@@ -622,9 +639,10 @@ def _build_model_ceiling_parser(
     p.add_argument(
         "--analytical-preview",
         "--analytical-only",
-        dest="analytical_preview",
-        action="store_true",
-        help="Explicit opt-in for pure-CPU analytical roofline lower bounds (skips causal simulation).",
+        dest="solve_mode",
+        action="store_const",
+        const="analytical_preview",
+        help="Report the analytical ceiling without running the causal sweep.",
     )
     p.add_argument(
         "--allow-unverified-model",
@@ -645,6 +663,8 @@ def _build_model_ceiling_parser(
     p.add_argument("--retry-failed", action="store_true", help="Re-queue FAILED_RETRYABLE cells when resuming.")
     p.add_argument("--max-failures", type=int, default=None, help="Circuit-breaker max failed cells (>=1).")
     p.add_argument("--dry-run", action="store_true", help="Compute preview with 0 disk writes.")
+    p.add_argument("--workers", type=_parse_workers_arg, default=None, metavar="auto|1..32",
+                   help="Maximum simulator workers (default: auto for model-ceiling).")
     _add_common_output_flags(p)
     return p
 
@@ -732,6 +752,10 @@ def _build_resume_parser(
         action="store_true",
         help="Override persisted placement to run locally on resume (model-advisor/model-ceiling).",
     )
+    p.add_argument("--workers", type=_parse_workers_arg, default=None, metavar="auto|1..32",
+                   help="Maximum simulator workers (default: auto for model-ceiling).")
+    p.add_argument("--dry-run", action="store_true", help="Preview persisted cache and retry eligibility.")
+    p.add_argument("--budget-s", type=float, help="New simulation campaign budget in seconds.")
     _add_common_output_flags(p)
     return p
 
@@ -792,6 +816,8 @@ def build_root_parser(
 
 def _summary_to_tool_result(summary: CampaignSummary, *, op_id: str) -> ToolResult[dict[str, Any]]:
     payload = summary.to_dict()
+    if summary.workflow_type is WorkflowType.MODEL_CEILING and summary.domain_verdict is not None:
+        payload["domain_outcome"] = summary.domain_verdict.value
     code = ExitCode(normalize_exit_code(summary.exit_code))
     if code is ExitCode.OK:
         return ToolResult(
@@ -883,6 +909,27 @@ def _summary_to_tool_result(summary: CampaignSummary, *, op_id: str) -> ToolResu
     )
 
 
+def _advisor_tool_result(summary: CampaignSummary, *, op_id: str) -> ToolResult[dict[str, Any]]:
+    result = _summary_to_tool_result(summary, op_id=op_id)
+    if result.payload is None:
+        return result
+    report = next((artifact for artifact in summary.artifacts if artifact.kind == "advisor_report"), None)
+    if report is None:
+        return result
+    raw = Path(report.path).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != report.sha256:
+        raise CampaignError("Advisor report digest differs from the ledger", error_code="CAMPAIGN_ARTIFACT_CORRUPT")
+    content = json.loads(raw)
+    payload = {
+        **result.payload,
+        **{key: content[key] for key in (
+            "domain_outcome", "serving_plan", "infeasible_receipt", "coverage_receipt", "calibration_overlay",
+            "recommended", "infeasible_reason",
+        ) if key in content},
+    }
+    return replace(result, payload=payload)
+
+
 def _format_summary_text(payload: Mapping[str, Any]) -> str:
     counts = payload.get("counts") or {}
     cid_label = payload.get("campaign_id") or "<ephemeral-dry-run>"
@@ -895,6 +942,13 @@ def _format_summary_text(payload: Mapping[str, Any]) -> str:
             f"unknown={counts.get('unknown_external', 0)}"
         ),
     ]
+    if payload.get("domain_verdict"):
+        lines.append(f"  result={payload['domain_verdict']} exit={payload['domain_exit_code']}")
+    if recommendation := payload.get("recommended"):
+        lines.append(f"  recommended strategy {recommendation['strategy_id']}")
+    for artifact in payload.get("artifacts", ()):
+        if artifact["kind"] in {"advisor_report", "ceiling_report", "calibration_bundle"}:
+            lines.append(f"  {artifact['kind']} {artifact['path']}")
     if payload.get("message"):
         lines.append(f"  message: {payload['message']}")
     if payload.get("resume_command"):
@@ -915,6 +969,7 @@ def _format_list_text(payload: Mapping[str, Any]) -> str:
         lines.append(
             f"  {item.get('campaign_id')}  type={item.get('workflow_type')}  "
             f"state={item.get('state')}  ok={counts.get('succeeded', 0)}/{counts.get('total', 0)}{corrupt_tag}"
+            + (f"  result={item['domain_verdict']} exit={item['domain_exit_code']}" if item.get("domain_verdict") else "")
         )
     return "\n".join(lines) + "\n"
 
@@ -940,19 +995,6 @@ def _format_reconcile_text(payload: Mapping[str, Any]) -> str:
         f"{payload.get('previous_state')} -> {payload.get('resolved_state')} "
         f"(campaign_state={payload.get('campaign_state')})\n"
     )
-
-
-def _format_ceiling_preview_text(payload: Mapping[str, Any]) -> str:
-    hw = payload.get("hardware") or {}
-    rf = payload.get("roofline") or {}
-    lines = [
-        f"model-ceiling analytical preview (provenance={payload.get('provenance')}, causal_simulation=False)",
-        f"  model: {payload.get('model', {}).get('model_id')} | sku: {hw.get('sku')} ({hw.get('arch')})",
-        f"  hbm_bw_gbps={rf.get('hbm_bw_gbps')} | cube_tflops={rf.get('cube_tflops_by_dtype')}",
-    ]
-    for warn in payload.get("warnings") or ():
-        lines.append(f"  warning: {warn}")
-    return "\n".join(lines) + "\n"
 
 
 def _bound_inspect_payload(data: dict[str, Any]) -> dict[str, Any]:
@@ -1019,404 +1061,6 @@ def _raise_module_unavailable(workflow_type: WorkflowType) -> None:
             f"Ensure the `{workflow_type.value}` workflow module is present or register a runner in "
             "DEFAULT_WORKFLOW_REGISTRY."
         ),
-    )
-
-
-def _load_and_validate_calibration_bundle(
-    bundle_path: Path,
-    *,
-    target_sku: str,
-    allow_cross_sku_overlay: bool,
-) -> tuple[dict[str, Any], list[str]]:
-    from mindie_agent.workflows.calibrate_stack import admit_calibration_bundle
-
-    overlay = admit_calibration_bundle(
-        bundle_path, target_sku=target_sku, allow_cross_sku_overlay=allow_cross_sku_overlay,
-    )
-    overlay["cross_sku_warning"] = overlay["cross_sku_overlay"]
-    overlay["overlay_provenance"] = "sim-builtin-baseline"
-    return overlay, list(overlay["warnings"])
-
-
-def _read_model_analytical_context(
-    model_arg: str,
-    *,
-    validated: ValidatedModelTarget | None = None,
-) -> dict[str, Any]:
-    """Read-only zero-tensor-I/O inspection of optional local config.json or model_blueprint.v1.json."""
-    if validated is not None and validated.source_kind in ("catalog", "remote_path", "unverified_identifier"):
-        est_params: int | None = None
-        est_flops: int | None = None
-        if validated.source_kind == "catalog" and isinstance(validated.catalog_entry, Mapping):
-            raw_b = validated.catalog_entry.get("active_params_b") or validated.catalog_entry.get("total_params_b")
-            if isinstance(raw_b, (int, float)) and raw_b > 0:
-                est_params = int(round(float(raw_b) * 1_000_000_000.0))
-                est_flops = 2 * est_params
-        return {
-            "model_id": model_arg,
-            "source_kind": validated.source_kind,
-            "estimated_active_params": est_params,
-            "estimated_flops_per_token": est_flops,
-            "note": (
-                "Validated model catalog identifier."
-                if validated.source_kind == "catalog"
-                else (
-                    "Remote model path specification; reporting pure hardware roofline peaks without remote I/O."
-                    if validated.source_kind == "remote_path"
-                    else "Explicitly allowed unverified model identifier; reporting pure hardware roofline peaks."
-                )
-            ),
-        }
-
-    candidate = validated.resolved_path if (validated is not None and validated.resolved_path is not None) else Path(model_arg)
-    if candidate.is_dir():
-        bp_file = candidate / "model_blueprint.v1.json"
-        cfg_file = candidate / "config.json"
-        target = bp_file if bp_file.is_file() else (cfg_file if cfg_file.is_file() else None)
-    elif candidate.is_file():
-        target = candidate
-    else:
-        target = None
-
-    if target is None:
-        return {
-            "model_id": model_arg,
-            "source_kind": "identifier",
-            "estimated_active_params": None,
-            "estimated_flops_per_token": None,
-            "note": "Symbolic model identifier; reporting pure hardware roofline peaks without fabricating model weights.",
-        }
-
-    try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-    except TimeoutError:
-        raise
-    except (OSError, json.JSONDecodeError) as exc:
-        raise InputPayloadError(
-            f"Failed to read model metadata from {target}: {exc}",
-            error_code="MODEL_METADATA_INVALID",
-            remediation="Provide a readable config.json, model_blueprint.v1.json, or symbolic model ID.",
-        ) from exc
-
-    if not isinstance(data, dict):
-        raise InputPayloadError(
-            f"Model metadata file {target} must contain a JSON object.",
-            error_code="MODEL_METADATA_INVALID",
-        )
-
-    schema = data.get("schema_version") or data.get("schema")
-    if schema in ("mindie-model-blueprint/1", "mindie-workflow.model-blueprint/1"):
-        wa = data.get("weight_accounting") if isinstance(data.get("weight_accounting"), Mapping) else {}
-        active_params = wa.get("active_params_per_token") or wa.get("total_params")
-        flops_per_tok = (2 * int(active_params)) if isinstance(active_params, (int, float)) and active_params > 0 else None
-        return {
-            "model_id": str(data.get("model_id") or model_arg),
-            "source_kind": "model_blueprint",
-            "metadata_path": str(target),
-            "estimated_active_params": int(active_params) if active_params else None,
-            "estimated_flops_per_token": flops_per_tok,
-        }
-
-    hidden = int(data.get("hidden_size") or 0)
-    layers = int(data.get("num_hidden_layers") or 0)
-    inter = int(data.get("intermediate_size") or (4 * hidden))
-    if hidden > 0 and layers > 0:
-        # Standard transformer linear-projection parameter estimate (attention QKVO + 3-matrix SwiGLU FFN).
-        est_params = layers * (4 * hidden * hidden + 3 * hidden * inter)
-        est_flops = 2 * est_params
-        return {
-            "model_id": str(data.get("model_type") or candidate.name or model_arg),
-            "source_kind": "config_json",
-            "metadata_path": str(target),
-            "hidden_size": hidden,
-            "num_hidden_layers": layers,
-            "estimated_active_params": est_params,
-            "estimated_flops_per_token": est_flops,
-        }
-    return {
-        "model_id": str(data.get("model_type") or model_arg),
-        "source_kind": "config_json",
-        "metadata_path": str(target),
-        "estimated_active_params": None,
-        "estimated_flops_per_token": None,
-    }
-
-
-def _run_model_ceiling_analytical_preview(
-    ns: argparse.Namespace,
-    *,
-    op_id: str,
-) -> ToolResult[dict[str, Any]]:
-    """Pure-CPU analytical roofline preview supporting single or multi-SKU `--skus A,B` (never claims causal simulation)."""
-    if not ns.model or not str(ns.model).strip():
-        raise InputPayloadError(
-            "Missing required --model for `workflow model-ceiling --analytical-preview`.",
-            error_code="INVALID_ARGUMENTS",
-            remediation="Pass --model <model_id|model_dir|config.json|model_blueprint.v1.json>.",
-            input_repair=(
-                InputRepairHint(
-                    field="--model",
-                    problem="Missing required --model argument",
-                    expected="Model identifier or local metadata path",
-                    suggestion="Specify --model <path-or-id>.",
-                    example="mindie-agent workflow model-ceiling --model demo-7b --sku Ascend910_9392 --analytical-preview --json",
-                ),
-            ),
-        )
-
-    validated_model = validate_workflow_model_target(
-        str(ns.model),
-        allow_unverified_model=bool(getattr(ns, "allow_unverified_model", False)),
-        error_factory=lambda msg, *, error_code, remediation=None: InputPayloadError(
-            msg, error_code=error_code, remediation=remediation
-        ),
-    )
-
-    from mindie_agent.integrations.profiler_adapter import (
-        calibration_chip_topology,
-    )
-
-    discover_fn = _import_workflow_callable(
-        "mindie_agent.workflows.calibrate_stack",
-        "discover_calibration_bundle",
-    )
-
-    raw_skus: list[str] = []
-    if getattr(ns, "sku", None) and str(ns.sku).strip():
-        raw_skus.extend(tok.strip() for tok in str(ns.sku).split(",") if tok.strip())
-    if getattr(ns, "skus", None) and str(ns.skus).strip():
-        raw_skus.extend(tok.strip() for tok in str(ns.skus).split(",") if tok.strip())
-    if not raw_skus:
-        raw_skus = ["Ascend910B4-1"]
-
-    topos: list[Any] = []
-    seen_canonical: set[str] = set()
-    for raw_sku in raw_skus:
-        try:
-            resolved_topo = calibration_chip_topology(raw_sku)
-        except ValueError as exc:
-            raise InputPayloadError(
-                str(exc),
-                error_code="INVALID_SKU",
-                remediation="Pass a supported Ascend SKU or alias (e.g. Ascend910B4-1, Ascend910_9392, Ascend950DT_9582).",
-                input_repair=(
-                    InputRepairHint(
-                        field="--sku",
-                        problem=str(exc),
-                        expected="Declared Ascend SKU or alias (a2, a3, a5, Ascend910_9392, ...)",
-                        suggestion="Use a declared Ascend SKU from ascend_hardware_presets.",
-                    ),
-                ),
-            ) from exc
-        if resolved_topo.sku not in seen_canonical:
-            seen_canonical.add(resolved_topo.sku)
-            topos.append(resolved_topo)
-
-    model_info = _read_model_analytical_context(str(ns.model), validated=validated_model)
-    est_flops = model_info.get("estimated_flops_per_token")
-    est_params = model_info.get("estimated_active_params")
-    auto_cal_enabled = not bool(getattr(ns, "no_auto_calibration", False))
-    stack_name = str(getattr(ns, "stack", "vllm-ascend") or "vllm-ascend")
-
-    warnings: list[str] = []
-    per_sku_entries: list[dict[str, Any]] = []
-    for cur_topo in topos:
-        cur_bundle_path: Path | None = Path(ns.calibration_bundle) if ns.calibration_bundle is not None else None
-        cur_auto = False
-        if cur_bundle_path is None and auto_cal_enabled and discover_fn is not None:
-            discovered = discover_fn(cur_topo.sku, framework=stack_name)
-            if discovered is not None:
-                cur_bundle_path = discovered
-                cur_auto = True
-        if cur_bundle_path is not None:
-            cur_overlay, overlay_warnings = _load_and_validate_calibration_bundle(
-                cur_bundle_path,
-                target_sku=cur_topo.sku,
-                allow_cross_sku_overlay=bool(ns.allow_cross_sku_overlay),
-            )
-            cur_overlay["auto_discovered"] = cur_auto
-            if cur_auto:
-                auto_msg = f"auto_calibration_bundle_loaded:{cur_bundle_path}"
-                cur_overlay["warnings"] = [auto_msg, *list(cur_overlay.get("warnings") or ())]
-                warnings.append(auto_msg)
-            warnings.extend(overlay_warnings)
-        else:
-            cur_overlay = {
-                "applied": False,
-                "admitted": False,
-                "auto_discovered": False,
-                "bundle_path": None,
-                "bundle_sku": None,
-                "target_sku": cur_topo.sku,
-                "cross_sku_warning": False,
-                "overlay_provenance": None,
-                "covered_families": [],
-                "baseline_fallback_families": [],
-                "warnings": [],
-            }
-
-        hbm_bytes_per_s = cur_topo.hbm_gbps * 1_000_000_000.0
-        ridge_points = {
-            dtype: round((tflops * 1e12) / hbm_bytes_per_s, 2)
-            for dtype, tflops in sorted(cur_topo.cube_tflops_by_dtype.items())
-            if hbm_bytes_per_s > 0.0 and tflops > 0.0
-        }
-        bf16_tflops = cur_topo.cube_tflops_by_dtype.get("bf16") or cur_topo.cube_tflops_by_dtype.get("fp16")
-        ideal_token_compute_ms = (
-            round((float(est_flops) / (bf16_tflops * 1e12)) * 1000.0, 4)
-            if est_flops and bf16_tflops
-            else None
-        )
-        ideal_token_hbm_bf16_ms = (
-            round(((float(est_params) * 2.0) / hbm_bytes_per_s) * 1000.0, 4)
-            if est_params and hbm_bytes_per_s > 0.0
-            else None
-        )
-        per_sku_entries.append(
-            {
-                "sku": cur_topo.sku,
-                "hardware": {
-                    "sku": cur_topo.sku,
-                    "arch": cur_topo.arch,
-                    "dies_per_package": cur_topo.dies_per_package,
-                    "aic_cores": cur_topo.aic_cores,
-                    "aiv_cores": cur_topo.aiv_cores,
-                    "clock_mhz": cur_topo.clock_mhz,
-                    "l2_bytes_per_die": cur_topo.l2_bytes_per_die,
-                    "source": cur_topo.source,
-                },
-                "roofline": {
-                    "hbm_bw_gbps": cur_topo.hbm_gbps,
-                    "cube_tflops_by_dtype": dict(sorted(cur_topo.cube_tflops_by_dtype.items())),
-                    "vector_tflops_bf16": cur_topo.vector_tflops_bf16,
-                    "ridge_point_flops_per_byte": ridge_points,
-                    "ideal_single_die_compute_ms_per_token_bf16": ideal_token_compute_ms,
-                    "ideal_single_die_hbm_ms_per_token_bf16": ideal_token_hbm_bf16_ms,
-                },
-                "calibration_overlay": cur_overlay,
-            }
-        )
-
-    primary = per_sku_entries[0]
-    report: dict[str, Any] = {
-        "schema": "mindie-workflow.ceiling-analytical-preview/1",
-        "generated_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "provenance": "analytical-roofline",
-        "engine_tier": "phase_a_analytical_preview",
-        "confidence_tier": "analytical_lower_bound",
-        "causal_simulation": False,
-        "dev_zero_ctx_verified": True,
-        "dry_run": bool(ns.dry_run),
-        "model": model_info,
-        "skus": [entry["sku"] for entry in per_sku_entries],
-        "hardware": primary["hardware"],
-        "roofline": primary["roofline"],
-        "calibration_overlay": primary["calibration_overlay"],
-        "per_sku": per_sku_entries,
-        "warnings": warnings,
-        "note": (
-            "Analytical roofline lower bound only (NOT causal operator/graph simulation). "
-            "Run without `--analytical-preview` for causal 4D efficiency and SLA/PD Pareto modeling."
-        ),
-    }
-
-    if ns.dry_run:
-        report["campaign_id"] = None
-        report["persisted"] = False
-        report["ephemeral_dry_run"] = True
-        return ToolResult(
-            outcome=OutcomeState.SUCCEEDED,
-            op_id=op_id,
-            payload=report,
-            submission=SubmissionState.NOT_SENT,
-            is_error=False,
-            exit_code=ExitCode.OK,
-            reportable=False,
-            effect_state=EffectState.NOT_APPLIED,
-        )
-
-    return _persist_analytical_preview(ns, report, sku=primary["sku"], op_id=op_id)
-
-
-def _persist_analytical_preview(
-    ns: argparse.Namespace,
-    report: dict[str, Any],
-    *,
-    sku: str,
-    op_id: str,
-) -> ToolResult[dict[str, Any]]:
-    """Persist non-dry-run analytical preview through CampaignKernel and optional --out."""
-    campaign_id = _validate_identifier(ns.campaign_id, field_name="--campaign-id") if ns.campaign_id else None
-    spec = CampaignSpec(
-        workflow_type=WorkflowType.MODEL_CEILING,
-        campaign_id=campaign_id,
-        env_fingerprint_id=f"env-{sku.lower()}-analytical",
-        stages=(StageSpec(stage_id="S1_ANALYTICAL_PREVIEW", stage_order=0),),
-        units=(
-            WorkUnitSpec(
-                unit_id="analytical_roofline_preview",
-                stage_id="S1_ANALYTICAL_PREVIEW",
-                unit_order=0,
-                params={
-                    "model": str(ns.model),
-                    "sku": sku,
-                    "calibration_bundle": str(ns.calibration_bundle) if ns.calibration_bundle else None,
-                    "allow_cross_sku_overlay": bool(ns.allow_cross_sku_overlay),
-                },
-            ),
-        ),
-    )
-
-    def _exec_preview(ctx: UnitContext) -> UnitExecutionResult:
-        out_art = ctx.work_dir / "ceiling_analytical_preview.json"
-        atomic_write_text(out_art, json.dumps(report, indent=2, sort_keys=True) + "\n", mode=0o600)
-        art = ctx.register_artifact(
-            name="ceiling_analytical_preview",
-            path=out_art,
-            kind="ceiling_analytical_preview",
-            schema_version="mindie-workflow.ceiling-analytical-preview/1",
-        )
-        return UnitExecutionResult(
-            state=UnitState.SUCCEEDED,
-            artifacts=(art,),
-            summary={"provenance": "analytical-roofline", "sku": sku},
-        )
-
-    opts = WorkflowRunOptions(state_dir=ns.state_dir, campaign_id=campaign_id, dry_run=False)
-    summary = CampaignKernel(state_dir=ns.state_dir).run(
-        spec,
-        _exec_preview,
-        options=opts,
-        install_signal_handlers=False,
-    )
-    report["campaign"] = summary.to_dict()
-
-    receipt_warning = summary.receipt_warning
-    receipt_unconfirmed = summary.receipt_unconfirmed
-    if ns.out is not None:
-        out_path = Path(ns.out)
-        target_out = out_path if out_path.suffix.lower() == ".json" else out_path / "ceiling_analytical_preview.json"
-        try:
-            atomic_write_text(target_out, json.dumps(report, indent=2, sort_keys=True) + "\n", mode=0o600)
-            report["output_path"] = str(target_out)
-        except TimeoutError:
-            raise
-        except OSError as exc:
-            warn = f"Failed to write --out mirror {target_out}: {type(exc).__name__}: {exc}"
-            receipt_warning = f"{receipt_warning}; {warn}" if receipt_warning else warn
-            receipt_unconfirmed = True
-
-    return ToolResult(
-        outcome=OutcomeState.SUCCEEDED,
-        op_id=op_id,
-        payload=report,
-        submission=SubmissionState.COMMITTED,
-        is_error=False,
-        exit_code=ExitCode.OK,
-        reportable=False,
-        receipt_unconfirmed=receipt_unconfirmed,
-        receipt_warning=receipt_warning,
-        effect_state=EffectState.COMPLETED,
     )
 
 
@@ -1551,6 +1195,9 @@ def _cmd_calibrate_stack(
             "sku": str(parsed.sku),
             "host": str(parsed.host),
             "profile": str(parsed.profile),
+            "offline": parsed.offline,
+            "fit_captures": tuple(parsed.fit_capture),
+            "model_spec_or_id": parsed.model,
             "out_dir": parsed.out,
             "allow_cross_sku_overlay": bool(parsed.allow_cross_sku_overlay),
         }
@@ -1578,6 +1225,10 @@ def _cmd_calibrate_stack(
             resumer = _import_workflow_callable("mindie_agent.workflows.calibrate_stack", "resume_calibrate_stack")
             if resumer is not None:
                 res_kwargs: dict[str, Any] = {"options": options}
+                if parsed.offline or parsed.fit_capture:
+                    res_kwargs.update(offline=parsed.offline, fit_captures=tuple(parsed.fit_capture))
+                if parsed.model is not None:
+                    res_kwargs["model_spec_or_id"] = parsed.model
                 if parsed.out is not None:
                     res_kwargs["out_dir"] = parsed.out
                 if parsed.with_1layer is not None:
@@ -1677,13 +1328,16 @@ def _cmd_model_advisor(
         options = WorkflowRunOptions(
             state_dir=parsed.state_dir,
             campaign_id=campaign_id,
+            workers=parsed.workers,
             resume=resume_flag,
+            retry_failed=parsed.retry_failed,
             dry_run=bool(parsed.dry_run),
             allow_cross_sku_overlay=bool(parsed.allow_cross_sku_overlay),
             out_path=summary_out,
         )
         call_kwargs: dict[str, Any] = {
             "model": parsed.model,
+            "budget_s": _validate_positive_float(parsed.budget_s, flag="--budget-s"),
             "host": parsed.host,
             "target": str(parsed.target),
             "force_local": bool(parsed.force_local),
@@ -1693,6 +1347,10 @@ def _cmd_model_advisor(
             "num_nodes": num_nodes,
             "max_model_len": max_model_len,
             "max_num_seqs": max_num_seqs,
+            "prompt_tokens": _validate_positive_int(parsed.prompt_tokens, flag="--prompt-tokens"),
+            "output_tokens": _validate_positive_int(parsed.output_tokens, flag="--output-tokens"),
+            "ttft_slo_ms": _validate_positive_float(parsed.ttft_slo_ms, flag="--ttft-slo-ms"),
+            "tpot_slo_ms": _validate_positive_float(parsed.tpot_slo_ms, flag="--tpot-slo-ms"),
             "dtype": str(parsed.dtype),
             "quant": str(parsed.quant),
             "kv_dtype": str(parsed.kv_dtype),
@@ -1706,7 +1364,7 @@ def _cmd_model_advisor(
         }
         if parsed.analytical_only:
             call_kwargs["use_sim"] = False
-        if resume_flag and campaign_id and not parsed.model:
+        if resume_flag and campaign_id:
             cdir = resolve_campaigns_root(parsed.state_dir) / campaign_id
             existing = status_campaign(cdir)
             if existing is None:
@@ -1723,6 +1381,7 @@ def _cmd_model_advisor(
             if resumer is not None:
                 res_kwargs: dict[str, Any] = {
                     "options": options,
+                    "budget_s": call_kwargs["budget_s"],
                 }
                 if explicit_target:
                     res_kwargs["target"] = str(parsed.target)
@@ -1740,6 +1399,18 @@ def _cmd_model_advisor(
                     res_kwargs["use_sim"] = False
                 if _has_explicit_flag(argv, "--deployment-mode"):
                     res_kwargs["deployment_mode"] = str(parsed.deployment_mode)
+                explicit_inputs = {
+                    "model": ("--model",), "host": ("--host",), "sku": ("--sku", "--skus"),
+                    "sku_memory_gb": ("--sku-memory-gb",), "num_cards": ("--num-cards", "--num-devices"),
+                    "num_nodes": ("--num-nodes",), "max_model_len": ("--max-model-len",),
+                    "max_num_seqs": ("--max-num-seqs",), "prompt_tokens": ("--prompt-tokens",),
+                    "output_tokens": ("--output-tokens",), "ttft_slo_ms": ("--ttft-slo-ms",),
+                    "tpot_slo_ms": ("--tpot-slo-ms",), "dtype": ("--dtype",), "quant": ("--quant",),
+                    "kv_dtype": ("--kv-dtype", "--kv-cache-dtype"), "stack": ("--stack",),
+                }
+                res_kwargs.update({
+                    key: call_kwargs[key] for key, flags in explicit_inputs.items() if _has_explicit_flag(argv, *flags)
+                })
                 summary = resumer(campaign_id, **res_kwargs)
             elif DEFAULT_WORKFLOW_REGISTRY.has(WorkflowType.MODEL_ADVISOR):
                 reg_params: dict[str, Any] = {"campaign_id": campaign_id, "resume": True}
@@ -1772,17 +1443,12 @@ def _cmd_model_advisor(
             else:
                 _raise_module_unavailable(WorkflowType.MODEL_ADVISOR)
                 raise AssertionError("unreachable")
+        res = _advisor_tool_result(summary, op_id=op_id)
     except TimeoutError as exc:
         return emit_error_result(exc, as_json=as_json, op_id=op_id, stdout=stdout, stderr=stderr)
     except Exception as exc:
         return emit_error_result(exc, as_json=as_json, op_id=op_id, stdout=stdout, stderr=stderr)
 
-    res = _summary_to_tool_result(summary, op_id=op_id)
-    if as_json and res.payload is not None:
-        report = next((artifact for artifact in summary.artifacts if artifact.kind == "advisor_report"), None)
-        if report is not None:
-            content = json.loads(Path(report.path).read_text(encoding="utf-8"))
-            res.payload["calibration_overlay"] = content["calibration_overlay"]
     threshold = _NO_SPILL_THRESHOLD if parsed.dry_run else SUMMARY_MAX_BYTES
     return emit_tool_result(
         res,
@@ -1806,18 +1472,6 @@ def _cmd_model_ceiling(
     op_id = generate_op_id()
 
     try:
-        if parsed.analytical_preview:
-            res = _run_model_ceiling_analytical_preview(parsed, op_id=op_id)
-            threshold = _NO_SPILL_THRESHOLD if parsed.dry_run else SUMMARY_MAX_BYTES
-            return emit_tool_result(
-                res,
-                as_json=as_json,
-                text_renderer=_format_ceiling_preview_text,
-                spill_threshold_bytes=threshold,
-                stdout=stdout,
-                stderr=stderr,
-            )
-
         dep_mode = str(parsed.deployment_mode).strip().lower()
         if dep_mode not in _CEILING_DEPLOYMENT_MODES:
             problem = (
@@ -1873,7 +1527,7 @@ def _cmd_model_ceiling(
             )
 
         summary_out = _resolve_summary_out_path(parsed.out, parsed.summary_out)
-        options = WorkflowRunOptions(
+        options = ModelCeilingOptions(
             state_dir=parsed.state_dir,
             campaign_id=campaign_id,
             resume=resume_flag,
@@ -1882,10 +1536,12 @@ def _cmd_model_ceiling(
             dry_run=bool(parsed.dry_run),
             allow_cross_sku_overlay=bool(parsed.allow_cross_sku_overlay),
             out_path=summary_out,
+            budget_s=parsed.budget_s,
+            allow_slow_local=parsed.allow_slow_local,
         )
 
         # Dispatch causal engine when installed; fail closed with exit 10 SIM_ENGINE_UNAVAILABLE if absent.
-        if resume_flag and campaign_id is not None and not parsed.model:
+        if resume_flag and campaign_id is not None:
             resumer = _import_workflow_callable("mindie_agent.workflows.model_ceiling", "resume_model_ceiling")
             if resumer is None:
                 return _emit_sim_unavailable()
@@ -1901,12 +1557,26 @@ def _cmd_model_ceiling(
                 )
             res_kwargs: dict[str, Any] = {
                 "options": options,
+                "requested_workers": parsed.workers or "auto",
                 "out_dir": parsed.out,
             }
             if _has_explicit_flag(argv, "--target", "--host"):
                 res_kwargs["target"] = str(parsed.target)
             if _has_explicit_flag(argv, "--force-local", "--local"):
                 res_kwargs["force_local"] = True
+            explicit_inputs = {
+                "model": ("--model",), "sku": ("--sku",), "skus": ("--skus",),
+                "deployment_mode": ("--deployment-mode",), "num_devices": ("--num-devices", "--num-cards"),
+                "contexts": ("--contexts",), "ttft_sla_ms": ("--ttft-sla-ms",),
+                "tpot_sla_ms": ("--tpot-sla-ms",), "quant": ("--quant",),
+                "kv_cache_dtype": ("--kv-cache-dtype", "--kv-dtype"), "stack": ("--stack",),
+                "solve_mode": ("--solve-mode", "--analytical-only", "--analytical-preview"),
+                "max_model_len": ("--max-model-len",),
+                "calibration_bundle": ("--calibration-bundle",),
+            }
+            res_kwargs.update({
+                key: getattr(parsed, key) for key, flags in explicit_inputs.items() if _has_explicit_flag(argv, *flags)
+            })
             summary = resumer(campaign_id, **res_kwargs)
         else:
             runner = _import_workflow_callable("mindie_agent.workflows.model_ceiling", "run_model_ceiling")
@@ -1933,6 +1603,7 @@ def _cmd_model_ceiling(
             kv_cache_val = None if raw_kv.lower() in ("", "auto", "none") else raw_kv
             call_kwargs: dict[str, Any] = {
                 "model": parsed.model,
+                "max_model_len": parsed.max_model_len,
                 "sku": sku_arg,
                 "skus": parsed.skus,
                 "target": str(parsed.target),
@@ -1950,6 +1621,7 @@ def _cmd_model_ceiling(
                 "allow_unverified_model": bool(parsed.allow_unverified_model),
                 "out_dir": parsed.out,
                 "options": options,
+                "requested_workers": parsed.workers or "auto",
             }
             if parsed.ttft_sla_ms is not None:
                 call_kwargs["ttft_sla_ms"] = str(parsed.ttft_sla_ms)
@@ -2160,7 +1832,9 @@ def _cmd_resume(
         options = WorkflowRunOptions(
             state_dir=parsed.state_dir,
             campaign_id=campaign_id,
+            workers=parsed.workers if isinstance(parsed.workers, int) else 1,
             resume=True,
+            dry_run=parsed.dry_run,
             retry_failed=bool(parsed.retry_failed),
             max_failures=max_failures,
             from_stage=from_stage,
@@ -2177,6 +1851,8 @@ def _cmd_resume(
         explicit_target = _has_explicit_flag(argv, "--target")
         explicit_local = _has_explicit_flag(argv, "--force-local", "--local")
         placement_kwargs: dict[str, Any] = {}
+        if current.workflow_type is WorkflowType.MODEL_CEILING:
+            placement_kwargs["requested_workers"] = parsed.workers or "auto"
         if explicit_target or explicit_local:
             if current.workflow_type not in (WorkflowType.MODEL_ADVISOR, WorkflowType.MODEL_CEILING):
                 raise InputPayloadError(
@@ -2189,6 +1865,10 @@ def _cmd_resume(
                 placement_kwargs["target"] = str(parsed.target)
             if explicit_local:
                 placement_kwargs["force_local"] = True
+        if parsed.budget_s is not None:
+            if current.workflow_type not in {WorkflowType.MODEL_CEILING, WorkflowType.MODEL_ADVISOR}:
+                raise InputPayloadError("--budget-s requires a simulation campaign.", error_code="INVALID_ARGUMENTS")
+            placement_kwargs["budget_s"] = _validate_positive_float(parsed.budget_s, flag="--budget-s")
         if resumer is not None:
             summary = resumer(campaign_id, options=options, **placement_kwargs)
         elif DEFAULT_WORKFLOW_REGISTRY.has(current.workflow_type):
@@ -2204,12 +1884,16 @@ def _cmd_resume(
         else:
             _raise_module_unavailable(current.workflow_type)
             raise AssertionError("unreachable")
+        res = (
+            _advisor_tool_result(summary, op_id=op_id)
+            if summary.workflow_type is WorkflowType.MODEL_ADVISOR
+            else _summary_to_tool_result(summary, op_id=op_id)
+        )
     except TimeoutError as exc:
         return emit_error_result(exc, as_json=as_json, op_id=op_id, stdout=stdout, stderr=stderr)
     except Exception as exc:
         return emit_error_result(exc, as_json=as_json, op_id=op_id, stdout=stdout, stderr=stderr)
 
-    res = _summary_to_tool_result(summary, op_id=op_id)
     return emit_tool_result(
         res,
         as_json=as_json,

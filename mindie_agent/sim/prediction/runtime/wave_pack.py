@@ -15,41 +15,63 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import math
-from typing import TYPE_CHECKING, Any
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Protocol
+
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 
 from .accel_terms import WAVE_DEFAULT_MAX_STEPS, MsimWavePlan, PackedWavePlan
 
 if TYPE_CHECKING:
+    from _ctypes import _CData, _Pointer
+
     from ..program.stages import Stage
+    from .engine_types import Resource
+    from .memory_physics import HbmBusSpec
+
+
+_WAVE_TYPE: type[MsimWavePlan] = MsimWavePlan
+
+
+class _NumericArrayConstructor(Protocol):
+    def __call__(self, *values: int | float) -> ctypes.Array[_CData]: ...
+
+
+class _NumericArrayElement(Protocol):
+    def __mul__(self, length: int, /) -> _NumericArrayConstructor: ...
+
+
+def _numeric_array(ctype: _NumericArrayElement, values: Sequence[int | float]) -> ctypes.Array[_CData]:
+    return (ctype * len(values))(*values)
 
 
 def _pack_wave_stage_tuple(
     stages: tuple[Stage, ...],
-    rep_owned: dict[str, tuple[int, ...]] | None,
+    rep_owned: Slot[Mapping[str, tuple[int, ...]]],
     rep_core: int,
     res_index: dict[str, int],
-    hbm_aliases: Any,
-    resources: Any,
+    hbm_aliases: Mapping[str, HbmBusSpec],
+    resources: Mapping[str, Resource],
     max_units: int,
     placed_res: set[int],
     name_ids: dict[str, int],
     ctr_ids: dict[str, int],
-    arrays: dict[str, list[Any]],
-) -> tuple[int, int] | None:
+    arrays: dict[str, list[int | float]],
+) -> Slot[tuple[int, int]]:
     """Append one phase or drain stage tuple into flat native wave arrays."""
     st_off = len(arrays["phase_stages"])
     local_pos: dict[str, int] = {}
     for pos, st in enumerate(stages):
         if (
-            st.program is not None
-            or st.fragment is not None
+            st.program.present
+            or st.fragment.present
             or st.latency_from_first_service
             or st.priority != 0
             or st.previous_lags
             or not math.isfinite(st.latency)
             or st.latency < 0.0
         ):
-            return None
+            return EMPTY_SLOT
         nid = name_ids.setdefault(st.name, len(name_ids))
         local_pos[st.name] = pos
         lnk_off = len(arrays["lnk_res"])
@@ -58,19 +80,19 @@ def _pack_wave_stage_tuple(
             if amt == 0.0:
                 continue
             if not math.isfinite(amt) or amt < 0.0 or rname not in res_index or rname in hbm_aliases:
-                return None
+                return EMPTY_SLOT
             res_obj = resources[rname]
             if res_obj.policy == "fifo" or res_obj.units < 1 or res_obj.units > max_units:
-                return None
+                return EMPTY_SLOT
             cap = float(st.caps.get(rname, math.inf))
             if math.isnan(cap) or cap <= 0.0:
-                return None
+                return EMPTY_SLOT
             r_idx = res_index[rname]
             is_placed = bool(st.placement and rname in st.placement)
             if is_placed:
-                expected = rep_owned.get(rname) if rep_owned is not None else (rep_core,)
+                expected = rep_owned.value.get(rname) if rep_owned.present else (rep_core,)
                 if expected is None or tuple(expected) != tuple(st.placement[rname]):
-                    return None
+                    return EMPTY_SLOT
                 placed_res.add(r_idx)
             arrays["lnk_res"].append(r_idx)
             arrays["lnk_work"].append(amt)
@@ -81,7 +103,7 @@ def _pack_wave_stage_tuple(
         for dep in st.after:
             dep_idx = local_pos.get(dep)
             if dep_idx is None or dep_idx >= pos:
-                return None
+                return EMPTY_SLOT
             arrays["after_local"].append(dep_idx)
         aft_len = len(arrays["after_local"]) - aft_off
         prv_off = len(arrays["prev_name_id"])
@@ -97,7 +119,7 @@ def _pack_wave_stage_tuple(
                     totals[ctr_name] = totals.get(ctr_name, 0.0) + damt
             for ctr_name, damt in totals.items():
                 if not math.isfinite(damt):
-                    return None
+                    return EMPTY_SLOT
                 cid = ctr_ids.setdefault(ctr_name, len(ctr_ids))
                 arrays["deliv_ctr"].append(cid)
                 arrays["deliv_amt"].append(damt)
@@ -115,14 +137,7 @@ def _pack_wave_stage_tuple(
         arrays["st_deliv_off"].append(dlv_off)
         arrays["st_deliv_len"].append(dlv_len)
         arrays["phase_stages"].append(sid)
-    return st_off, len(arrays["phase_stages"]) - st_off
-
-
-def _make_ctypes_array(ctype: Any, values: list[Any]) -> tuple[Any, Any]:
-    if not values:
-        return None, ctypes.POINTER(ctype)()
-    arr = (ctype * len(values))(*values)
-    return arr, arr
+    return Slot.of((st_off, len(arrays["phase_stages"]) - st_off))
 
 
 def _build_packed_wave_plan_struct(
@@ -136,12 +151,12 @@ def _build_packed_wave_plan_struct(
     wave_wsig: list[int],
     core_res_off: list[int],
     core_res_units: list[int],
-    arrays: dict[str, list[Any]],
+    arrays: dict[str, list[int | float]],
     *,
     slots_depth: int = 2,
     res_units: tuple[int, ...] = (),
     res_policies: tuple[str, ...] = (),
-    hbm_bus_aliases: tuple[tuple[str, Any], ...] = (),
+    hbm_bus_aliases: tuple[tuple[str, HbmBusSpec], ...] = (),
 ) -> PackedWavePlan:
     """Pack flat Python wave-plan arrays into an immutable ``PackedWavePlan``."""
     c_i32, c_u8, c_dbl = ctypes.c_int32, ctypes.c_uint8, ctypes.c_double
@@ -177,8 +192,8 @@ def _build_packed_wave_plan_struct(
         ("deliv_ctr", c_i32, arrays["deliv_ctr"]),
         ("deliv_amt", c_dbl, arrays["deliv_amt"]),
     )
-    bufs: list[Any] = []
-    ptrs: dict[str, Any] = {}
+    bufs: list[ctypes.Array[_CData]] = []
+    ptrs: dict[str, _CData] = {}
     hasher = hashlib.sha256()
     hasher.update(
         f"{n_cores}:{n_waves}:{n_wsigs}:{n_name_ids}:{slots_depth}:".encode("ascii"),
@@ -187,13 +202,16 @@ def _build_packed_wave_plan_struct(
     hasher.update(b"\x01")
     hasher.update("\x00".join(counter_names).encode("utf-8"))
     for fname, ctype, vals in field_specs:
-        arr, ptr = _make_ctypes_array(ctype, vals)
         hasher.update(f":{len(vals)}:".encode("ascii"))
-        if arr is not None:
-            bufs.append(arr)
-            hasher.update(memoryview(arr).cast("B"))
-        ptrs[fname] = ptr
-    plan_struct = MsimWavePlan(
+        if vals:
+            buffer = _numeric_array(ctype, vals)
+            bufs.append(buffer)
+            hasher.update(memoryview(buffer).cast("B"))
+            ptrs[fname] = buffer
+        else:
+            pointer: _Pointer[_CData] = ctypes.POINTER(ctype)()
+            ptrs[fname] = pointer
+    plan_struct = _WAVE_TYPE(
         n_cores=n_cores,
         n_waves=n_waves,
         n_wsigs=n_wsigs,
@@ -218,9 +236,10 @@ def _build_packed_wave_plan_struct(
     hasher.update("\x00".join(res_policies).encode("utf-8"))
     hasher.update(b"\x04")
     hasher.update("\x00".join(f"{k}={v!r}" for k, v in hbm_bus_aliases).encode("utf-8"))
+    buffers = tuple(bufs)
     return PackedWavePlan(
         struct=plan_struct,
-        buffers=tuple(bufs),
+        buffers=buffers,
         res_names=res_names,
         counter_names=counter_names,
         active_cores=all_cores,

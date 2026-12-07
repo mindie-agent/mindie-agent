@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 from mindie_agent.sim.catalog.npu_checkpoints import DEFAULT_NPU_CHECKPOINTS, normalize_model_key
+from mindie_agent.sim.ir.total_values import LookupResult
 from mindie_agent.sim.schema.model import ModelSpec
 
 _DIFFUSION_TOKENS = ("dit", "unet", "diffusion", "hunyuan_video", "wan2", "flux", "sdxl", "sd3")
@@ -77,19 +78,31 @@ def normalize_checkpoint_model_key(model_or_name: ModelSpec | str) -> str:
     return normalize_model_key(raw)
 
 
-def lookup_default_checkpoint_repo(canonical_model: str, hw_family: str) -> str | None:
-    """Return exact curated checkpoint repo for ``(canonical_model, hw_family)`` or ``None``.
+def lookup_default_checkpoint_repo(canonical_model: str, hw_family: str) -> LookupResult[str]:
+    """Return exact curated checkpoint repo for ``(canonical_model, hw_family)`` when available.
 
     Enforces strict hardware-generation isolation: zero cross-generation fallback
     (``a5 -> a3 -> a2`` is forbidden).
     """
     canon = normalize_checkpoint_model_key(canonical_model)
-    if not canon or any(tok in canon for tok in _DIFFUSION_TOKENS):
-        return None
     hw = str(hw_family or "").strip().lower()
     if hw not in _VALID_ASCEND_HW:
-        return None
-    return DEFAULT_CHECKPOINTS_BY_MODEL_HW.get((canon, hw))
+        return LookupResult.miss()
+    repo = DEFAULT_CHECKPOINTS_BY_MODEL_HW.get((canon, hw))
+    return LookupResult.hit(repo) if repo is not None else LookupResult.miss()
+
+
+def recorded_companion_repo(model_ref: str, recorded_draft: str, candidates: tuple[str, ...]) -> str:
+    """Match an archived checkpoint locator to an exact companion repository or observed alias."""
+    slug = recorded_draft.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].casefold()
+    slug = {
+        ("qwen3.5-27b", "qwen35_27b_bf16_dflash"): "qwen3.5-27b-dflash",
+        ("qwen3.8-27b", "qwen38_27b_bf16_dflash2"): "qwen3.8-27b-dflash2",
+    }.get((model_ref, slug), slug)
+    hits = [repo for repo in candidates if repo and (
+        repo.casefold() == recorded_draft.casefold() or repo.rsplit("/", 1)[-1].casefold() == slug
+    )]
+    return hits[0] if len(hits) == 1 else recorded_draft
 
 
 def expand_checkpoint_tensor_paths(tensor_path: str, model_type: str = "") -> tuple[str, ...]:
@@ -106,7 +119,7 @@ def expand_checkpoint_tensor_paths(tensor_path: str, model_type: str = "") -> tu
         substr_pairs.extend(QUANT_MODEL_SUBSTR_MAPPINGS[mtype])
 
     candidates: list[str] = [base]
-    for src_prefix, dst_prefix in dict.fromkeys(prefix_pairs):
+    for src_prefix, dst_prefix in dict.fromkeys(prefix_pairs, False):
         if base.startswith(src_prefix):
             candidates.append(dst_prefix + base[len(src_prefix):])
         if base.startswith(dst_prefix):
@@ -115,7 +128,7 @@ def expand_checkpoint_tensor_paths(tensor_path: str, model_type: str = "") -> tu
     expanded: list[str] = []
     for cand in candidates:
         expanded.append(cand)
-        for src_sub, dst_sub in dict.fromkeys(substr_pairs):
+        for src_sub, dst_sub in dict.fromkeys(substr_pairs, False):
             if src_sub in cand:
                 expanded.append(cand.replace(src_sub, dst_sub))
             if dst_sub in cand:
@@ -126,13 +139,38 @@ def expand_checkpoint_tensor_paths(tensor_path: str, model_type: str = "") -> tu
         with_unweighted.append(cand)
         if cand.endswith(".weight"):
             with_unweighted.append(cand[: -len(".weight")])
-    return tuple(dict.fromkeys(with_unweighted))
+    return tuple(dict.fromkeys(with_unweighted, False))
+
+
+#: Declarative upstream ``vllm-ascend @ 0c99d3fc`` wire-protocol eligibility sets.
+DENSE_FLASHCOMM1_MODEL_TYPES: frozenset[str] = frozenset({"qwen3_5_text"})
+QWEN4_EXP_MODEL_NAMES: frozenset[str] = frozenset({"qwen3.8-flash-next", "qwen4_exp"})
+QWEN4_EXP_MODEL_TYPES: frozenset[str] = frozenset({"qwen4_exp", "qwen4_exp_text"})
+QWEN4_EXP_ARCHITECTURES: frozenset[str] = frozenset({
+    "Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
+})
+EXPERT_OFFLOAD_DSPARK_MODEL_TYPES: frozenset[str] = frozenset({"deepseek_v4"})
+EXPERT_OFFLOAD_DSPARK_ARCHITECTURES: tuple[str, ...] = ("DSparkDraftModel",)
+EXPERT_OFFLOAD_GLM_TARGET_TYPES: frozenset[str] = frozenset({"glm5_next_text"})
+EXPERT_OFFLOAD_GLM_DRAFT_TYPES: frozenset[str] = frozenset({"glm5_next_mtp"})
+EXPERT_OFFLOAD_GLM_DRAFT_ARCHITECTURES: tuple[str, ...] = ("Glm5NextMTPModel",)
+QKV_IPROJ_TP_MODEL_TYPES: frozenset[str] = frozenset({"glm5_next", "glm5_next_text"})
 
 
 __all__ = [
     "DEFAULT_CHECKPOINTS_BY_MODEL_HW",
+    "DENSE_FLASHCOMM1_MODEL_TYPES",
+    "EXPERT_OFFLOAD_DSPARK_ARCHITECTURES",
+    "EXPERT_OFFLOAD_DSPARK_MODEL_TYPES",
+    "EXPERT_OFFLOAD_GLM_DRAFT_ARCHITECTURES",
+    "EXPERT_OFFLOAD_GLM_DRAFT_TYPES",
+    "EXPERT_OFFLOAD_GLM_TARGET_TYPES",
+    "QKV_IPROJ_TP_MODEL_TYPES",
     "QUANT_MODEL_PREFIX_MAPPINGS",
     "QUANT_MODEL_SUBSTR_MAPPINGS",
+    "QWEN4_EXP_ARCHITECTURES",
+    "QWEN4_EXP_MODEL_NAMES",
+    "QWEN4_EXP_MODEL_TYPES",
     "UNIVERSAL_CHECKPOINT_PREFIX_REWRITES",
     "UNIVERSAL_CHECKPOINT_SUBSTR_REWRITES",
     "expand_checkpoint_tensor_paths",

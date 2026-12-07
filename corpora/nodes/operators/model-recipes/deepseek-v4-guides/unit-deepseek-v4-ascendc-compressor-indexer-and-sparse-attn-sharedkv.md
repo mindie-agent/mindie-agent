@@ -22,7 +22,7 @@ provenance:
   source_locator: cann/cann-recipes-infer@3c9266727c2a25bd17d503ad37d189a134ff364b:docs/models/deepseek_v4/deepseek_v4_ascendc_operator_guide.md
   source_type: code
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 summary: AscendC operator design and tiling guide for DeepSeek-V4 (`Compressor`, `LightningIndexer`
   with Ascend 950 histogram Top-K, and `SparseAttnSharedKV` with decoupled AICPU metadata
@@ -67,7 +67,7 @@ DeepSeek-V4 Attention combines Sliding Window Attention, Compressed KV Attention
 - **Unified Multi-Scenario Coverage**: Handles Sliding Window, Compressed KV, Top-$k$ Sparse KV, and their arbitrary combinations in a single kernel supporting both `BF16` and `FP8` (on 950PR/DT).
 - **Decoupled `AICPU Scheduler` (`npu_sparse_attn_sharedkv_metadata`)**:
   - Because variable sequence lengths and dynamic sparse block lists create value-dependent core workloads, computing load-balanced tile schedules on `AICore` Either stalls Vector units or breaks static graph capture.
-  - Extracting schedule generation into an `AICPU` operator (`metadata = torch_npu.npu_sparse_attn_sharedkv_metadata(...)`) produces a compact tile-task descriptor consumed by `torch.ops.custom.npu_sparse_attn_sharedkv(..., metadata=metadata)`.
+  - Extracting schedule generation into an `AICPU` operator produces a compact tile-task descriptor consumed by the sparse attention kernel. Keep both calls in the same namespace: in `vllm-ascend`, pair `torch.ops._C_ascend.npu_sparse_attn_sharedkv_metadata` with `torch.ops._C_ascend.npu_sparse_attn_sharedkv` (`vllm_ascend/attention/dsa_attn_kv_plan.py`); in the standalone custom-extension recipe, pair `torch.ops.custom.npu_sparse_attn_sharedkv_metadata` with `torch.ops.custom.npu_sparse_attn_sharedkv`.
 
 ## Verification Checklist
 

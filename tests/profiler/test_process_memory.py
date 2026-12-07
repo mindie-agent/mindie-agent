@@ -18,9 +18,12 @@ from pathlib import Path
 
 def test_peak_rss_tracks_the_current_executable_and_survives_memory_release():
     flags = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    env = dict(os.environ)
+    repo_root = str(Path(__file__).resolve().parents[2])
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (repo_root, env.get("PYTHONPATH"))))
     result = subprocess.run(
         [sys.executable, str(Path(__file__).with_name("fixtures") / "process_memory_probe.py"),
-         "parent"], capture_output=True, text=True, timeout=20, check=True, **flags)
+         "parent"], capture_output=True, text=True, timeout=20, check=True, env=env, **flags)
     report = json.loads(result.stdout)
     child = report["child"]
     assert child["initial"] < report["parent_peak"] - 64 * 1024 ** 2

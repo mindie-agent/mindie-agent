@@ -28,10 +28,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import sys
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Callable, Sequence
+from pathlib import Path
 
 from mindie_agent.core.cli_kit import (
     EXIT_USAGE_ERROR,
@@ -56,18 +55,33 @@ from mindie_agent.core.outcome import (
     SubmissionState,
 )
 from mindie_agent.core.result import InputRepairHint, ToolResult
-from mindie_agent.debugger.api import ErrorCodeDecodeResult, TriageReport
+from mindie_agent.debugger.aclgraph import (
+    inspect_capture_operations,
+    inspect_graph_replay,
+    inspect_kernel_replay_csv,
+)
+from mindie_agent.debugger.api import CapsuleOperationReport, ErrorCodeDecodeResult, TriageReport
+from mindie_agent.debugger.capsule import CapsuleError, redact_capsule, save_capsule
 from mindie_agent.debugger.error_codes import decode_cann_error_code
 from mindie_agent.debugger.slim_moe import (
     SlimMoeReport,
     UnsupportedExpertLayoutError,
     slim_moe_checkpoint,
 )
+from mindie_agent.debugger.storage_graph import (
+    inspect_archived_memory,
+    inspect_memory_evidence,
+    parse_storage_evidence,
+)
 from mindie_agent.debugger.trace_compare import (
+    TensorInput,
     TraceCompareReport,
     TraceSizeLimitExceededError,
     WatchSummaryReport,
-    compare_traces_json,
+    compare_artifacts,
+    read_evidence_json,
+    read_evidence_text,
+    read_tensors,
     summarize_watch_json,
 )
 from mindie_agent.debugger.triage import (
@@ -79,6 +93,10 @@ from mindie_agent.debugger.triage import (
     triage_ascend_plog,
     triage_bounded_stream,
     verify_triage_payload_contract,
+)
+from mindie_agent.debugger.watchpoint import (
+    inspect_archived_watchpoint,
+    inspect_watchpoint_evidence,
 )
 
 __all__ = (
@@ -97,6 +115,8 @@ def _format_decode_text(result: ErrorCodeDecodeResult) -> str:
         f"(recognized={result.recognized}, documented={result.documented})",
         f"  summary: {result.summary}",
     ]
+    if result.symbol is not None:
+        lines.append(f"  definition: {result.symbol} ({result.source_version})")
     if result.next_actions:
         lines.append("  next_actions:")
         for action in result.next_actions:
@@ -144,12 +164,17 @@ def _format_slim_text(report: SlimMoeReport) -> str:
 
 
 def _format_compare_text(report: TraceCompareReport) -> str:
-    return (
-        f"compare-traces: status={report.status} compared={report.total_compared} "
-        f"diverged={report.diverged_count}\n"
-        f"  first_divergent={report.first_divergent_name} ({report.first_divergent_issue})\n"
-        f"  max_delta={report.max_delta} median_delta={report.median_delta}\n"
-    )
+    lines = [
+        f"comparison: status={report.status} compared={report.total_compared} diverged={report.diverged_count}",
+        f"  first_divergent={report.first_divergent_name} ({report.first_divergent_issue})",
+        f"  max_delta={report.max_delta} median_delta={report.median_delta}",
+    ]
+    for diff in report.diffs[:5]:
+        lines.append(
+            f"  {diff.name}[{diff.ordinal}] {diff.status}: "
+            f"{diff.baseline_dtype} {diff.baseline_shape} -> {diff.target_dtype} {diff.target_shape}"
+        )
+    return "\n".join(lines) + "\n"
 
 
 def _format_watch_text(report: WatchSummaryReport) -> str:
@@ -240,7 +265,8 @@ def _build_triage_parser() -> AgentArgumentParser:
     )
     parser.add_argument("--text", default=None, help="Inline log text to triage.")
     parser.add_argument("--stdin", action="store_true", help="Read log text from stdin (4 MiB cap).")
-    parser.add_argument("--pid", type=int, default=None, help="Audit /proc/<pid>/{environ,maps}.")
+    parser.add_argument("--pid", type=int, default=None, help="Filter logs by PID and audit /proc/<pid>.")
+    parser.add_argument("--tid", type=int, default=None, help="Filter logs by thread ID (TID).")
     parser.add_argument(
         "--latest",
         type=int,
@@ -291,23 +317,68 @@ def _build_slim_moe_parser() -> AgentArgumentParser:
     return parser
 
 
-def _build_compare_traces_parser() -> AgentArgumentParser:
-    parser = AgentArgumentParser(
-        prog="mindie-agent debug compare-traces",
-        description="Compare baseline and target trace JSON files (<=50 MiB bounded read).",
-    )
-    parser.add_argument("baseline", nargs="?", default=None, help="Baseline trace JSON file.")
-    parser.add_argument("target", nargs="?", default=None, help="Target trace JSON file.")
-    parser.add_argument("--atol", type=float, default=1e-3, help="Absolute tolerance.")
-    parser.add_argument("--rtol", type=float, default=1e-2, help="Relative L2 tolerance.")
-    parser.add_argument("--output", default=None, help="Optional JSON output file path.")
-    parser.add_argument(
-        "--input-file",
-        default=None,
-        help="JSON input file (or '-') supplying option defaults.",
-    )
+def _add_output_modes(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     parser.add_argument("--schema", action="store_true", help="Emit CLI schema JSON and exit.")
+
+
+def _build_compare_traces_parser(*, precision: bool = False) -> AgentArgumentParser:
+    command = "precision" if precision else "compare-traces"
+    parser = AgentArgumentParser(
+        prog=f"mindie dbg {command}",
+        description="Compare tensor values from JSON, NumPy .npy, safetensors or verified Safe Capsules."
+        if precision else "Compare numerical traces, tensors or verified Safe Capsule members.",
+    )
+    parser.add_argument("baseline", nargs="?", help="Baseline artifact.")
+    parser.add_argument("target", nargs="?", help="Target artifact.")
+    for side in ("baseline", "target"):
+        parser.add_argument(f"--{side}-member", help="Tensor name or canonical capsule tree path (e.g. $.output).")
+        parser.add_argument(f"--{side}-phase", choices=("pre", "post"), default="pre", help="Capsule tree to compare.")
+    parser.add_argument("--atol", type=float, default=1e-3, help="Absolute tolerance.")
+    parser.add_argument("--rtol", type=float, default=1e-2, help="Relative tolerance against the baseline value.")
+    parser.add_argument("--fail-on-divergence", action="store_true", help="Report a divergent comparison with exit code 4.")
+    parser.add_argument("--output", help="Optional full JSON report file.")
+    parser.add_argument("--input-file", help="JSON input file (or '-') supplying option defaults.")
+    _add_output_modes(parser)
+    return parser
+
+
+def _build_evidence_parser(command: str) -> AgentArgumentParser:
+    parser = AgentArgumentParser(prog=f"mindie dbg {command}")
+    _add_output_modes(parser)
+    if command == "aclgraph":
+        subparsers = parser.add_subparsers(dest="action", required=True)
+        guard = subparsers.add_parser("guard", help="Check restrictions against recorded capture operations.")
+        guard.add_argument("source", type=Path, help="Launch configuration or JSON with recorded capture operations.")
+        replay = subparsers.add_parser("replay", help="Report archived graph events and available pointer comparisons.")
+        replay.add_argument("source", type=Path, help="JSON event trace, profiler kernel CSV, or a launch configuration if followed by a trace.")
+        replay.add_argument("trace", type=Path, nargs="?", help="Trace to inspect alongside the recorded launch configuration.")
+        for leaf in (guard, replay):
+            _add_output_modes(leaf)
+    elif command == "capsule":
+        subparsers = parser.add_subparsers(dest="action", required=True)
+        create = subparsers.add_parser("create", help="Write a Safe Capsule from tensor values.")
+        create.add_argument("source", type=Path, nargs="?", help="Typed JSON, NumPy .npy or safetensors input.")
+        create.add_argument("--file", type=Path, help="Capture a UTF-8 log. Supply the destination with --output.")
+        create.add_argument("--member", help="Select a named tensor.")
+        create.add_argument("--post", type=Path, help="Optional second tensor file for the post snapshot.")
+        create.add_argument("--metadata", type=Path, help="Optional nested JSON metadata.")
+        create.add_argument("--compression", choices=("auto", "none", "zlib", "zstd"), default="zlib")
+        redact = subparsers.add_parser("redact", help="Verify, scrub and reseal a Safe Capsule.")
+        redact.add_argument("source", type=Path, help="Input Safe Capsule directory or archive.")
+        for leaf in (create, redact):
+            leaf.add_argument("destination", type=Path, nargs="?", help="Output capsule directory or .tar archive.")
+            leaf.add_argument("--output", type=Path, help="Output capsule directory or .tar archive.")
+            _add_output_modes(leaf)
+    else:
+        parser.add_argument("before", type=Path, help="Storage snapshot JSON, .npy, safetensors or a Safe Capsule.")
+        parser.add_argument("after", type=Path, nargs="?", help="Later observation in the same evidence format.")
+        parser.epilog = (
+            "Storage JSON contains scope and tensors. Each tensor records name, device, data_ptr, "
+            "and nbytes, with optional allocation_id and sha256."
+        )
+        if command == "watchpoint":
+            parser.add_argument("--name", help="Select a tensor from the before snapshot.")
     return parser
 
 
@@ -330,8 +401,8 @@ def _build_watch_parser() -> AgentArgumentParser:
 
 def _build_root_parser() -> AgentArgumentParser:
     parser = AgentArgumentParser(
-        prog="mindie-agent debug",
-        description="Zero-torch Ascend fault triage, error decoding, MoE slicing, and trace comparison.",
+        prog="mindie dbg",
+        description="Inspect Ascend faults, tensor precision, storage and graph evidence.",
     )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     parser.add_argument("--schema", action="store_true", help="Emit CLI schema JSON and exit.")
@@ -339,13 +410,18 @@ def _build_root_parser() -> AgentArgumentParser:
     sub.add_parser("decode-code", help="Decode Ascend CANN / RTS error codes.")
     sub.add_parser("triage", help="Streaming Ascend plog fault triage.")
     sub.add_parser("slim-moe", help="Streaming safetensors MoE expert slicer.")
-    sub.add_parser("compare-traces", help="Compare baseline and target trace JSON files.")
+    sub.add_parser("precision", help="Compare tensor values with dtype and shape evidence.")
+    sub.add_parser("compare-traces", help="Compare numerical traces, tensors or verified capsule members.")
+    sub.add_parser("aclgraph", help="Evaluate capture restrictions or inspect archived replay.")
+    sub.add_parser("capsule", help="Create or redact a verified Safe Capsule.")
+    sub.add_parser("memory", help="Inspect captured storage aliases and changes.")
+    sub.add_parser("watchpoint", help="Compare before and after storage observations.")
     sub.add_parser("watch", help="Summarize watch-ring JSON records.")
     return parser
 
 
 def cmd_decode_code(argv: Sequence[str] | None = None) -> int:
-    """Execute `mindie-agent debug decode-code <code> [--json]`."""
+    """Execute `mindie dbg decode-code <code> [--json]`."""
     reconfigure_stdio_utf8()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     as_json = scan_cli_modes(raw_argv)[0]
@@ -447,6 +523,7 @@ def cmd_triage(argv: Sequence[str] | None = None) -> int:
                 source_name="<stdin>",
                 include_guide=bool(ns.guide),
                 proc_audit=proc_audit,
+                tid=ns.tid,
             )
         else:
             report = triage_ascend_plog(
@@ -455,6 +532,7 @@ def cmd_triage(argv: Sequence[str] | None = None) -> int:
                 root=ns.root,
                 text=ns.text,
                 pid=ns.pid,
+                tid=ns.tid,
                 latest=int(ns.latest),
                 window_sec=int(ns.window_sec),
                 include_guide=bool(ns.guide),
@@ -555,22 +633,38 @@ def cmd_slim_moe(argv: Sequence[str] | None = None) -> int:
     return emit_tool_result(res, as_json=as_json, text_renderer=_format_slim_text)
 
 
-def _finite_json(value: Any) -> Any:
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    if isinstance(value, dict):
-        return {key: _finite_json(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_finite_json(item) for item in value]
-    return value
+def _emit_debug_report(
+    report: object, *, as_json: bool, text_renderer: Callable[..., str] | None = None, divergence: bool = False,
+    artifact_path: str | None = None,
+) -> int:
+    result = ToolResult(
+        outcome=OutcomeState.FAILED if divergence else OutcomeState.SUCCEEDED,
+        op_id=generate_op_id(),
+        payload=report,
+        submission=SubmissionState.COMMITTED,
+        is_error=divergence,
+        exit_code=ExitCode.DOMAIN_GATE_4 if divergence else ExitCode.OK,
+        error_code="NUMERICAL_DIVERGENCE" if divergence else None,
+        message="Numerical divergence detected." if divergence else None,
+        reportable=False,
+        effect_state=EffectState.COMPLETED,
+    )
+    return emit_tool_result(
+        result, as_json=as_json, text_renderer=text_renderer or _format_evidence_text,
+        artifact_path=artifact_path,
+    )
 
 
-def cmd_compare_traces(argv: Sequence[str] | None = None) -> int:
-    """Execute `mindie-agent debug compare-traces <base.json> <tgt.json>`."""
+def _format_evidence_text(report: object) -> str:
+    return json.dumps(to_json_compatible(report), ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+
+
+def cmd_compare_traces(argv: Sequence[str] | None = None, *, precision: bool = False) -> int:
+    """Compare supported tensor and trace artifacts with optional divergence gating."""
     reconfigure_stdio_utf8()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     as_json = scan_cli_modes(raw_argv)[0]
-    parser = _build_compare_traces_parser()
+    parser = _build_compare_traces_parser(precision=precision)
     ns = parse_with_exit_guard(parser, raw_argv)
     if isinstance(ns, int):
         return ns
@@ -581,16 +675,16 @@ def cmd_compare_traces(argv: Sequence[str] | None = None) -> int:
             apply_input_file_defaults(parser, ns, ns.input_file, cli_argv=raw_argv)
         if not ns.baseline or not ns.target:
             raise InputPayloadError(
-                "Missing required arguments: baseline and target trace files",
-                error_code="INVALID_ARGUMENTS",
-                remediation="Run 'mindie-agent debug compare-traces --schema'.",
+                "Missing required arguments: baseline and target artifacts",
+                error_code="INVALID_ARGUMENTS", remediation=f"Run '{parser.prog} --help'.",
             )
-        report = compare_traces_json(ns.baseline, ns.target, atol=float(ns.atol), rtol=float(ns.rtol))
-        json_payload = _finite_json(to_json_compatible(report)) if as_json or ns.output else None
+        report = compare_artifacts(
+            TensorInput(Path(ns.baseline), ns.baseline_member, ns.baseline_phase),
+            TensorInput(Path(ns.target), ns.target_member, ns.target_phase),
+            atol=float(ns.atol), rtol=float(ns.rtol), precision=precision,
+        )
         if ns.output:
-            atomic_write_text(
-                ns.output, json.dumps(json_payload, ensure_ascii=False, allow_nan=False) + "\n",
-            )
+            atomic_write_text(ns.output, _format_evidence_text(report))
     except TimeoutError:
         raise
     except TraceSizeLimitExceededError as exc:
@@ -598,7 +692,7 @@ def cmd_compare_traces(argv: Sequence[str] | None = None) -> int:
             MindieCoreError(
                 str(exc),
                 error_code="TRACE_SIZE_LIMIT_EXCEEDED",
-                remediation="Filter or trim the two trace JSON files to 50 MiB combined before comparing.",
+                remediation="Trim or filter the compared artifacts to the 50 MiB comparison budget.",
                 reportable=False,
                 exit_code=ExitCode.DOMAIN_GATE_3,
                 effect_state=EffectState.NOT_APPLIED,
@@ -606,20 +700,103 @@ def cmd_compare_traces(argv: Sequence[str] | None = None) -> int:
             ),
             as_json=as_json,
         )
-    except (MindieCoreError, FileNotFoundError, ValueError, OSError, KeyboardInterrupt) as exc:
+    except (CapsuleError, MindieCoreError, OSError, KeyboardInterrupt) as exc:
         return emit_error_result(exc, as_json=as_json)
+    except ValueError as exc:
+        return emit_error_result(InputPayloadError(
+            str(exc), error_code="INVALID_COMPARISON_INPUT", remediation=f"Run '{parser.prog} --help'.",
+        ), as_json=as_json)
 
-    res = ToolResult(
-        outcome=OutcomeState.SUCCEEDED,
-        op_id=generate_op_id(),
-        payload=json_payload if as_json else report,
-        submission=SubmissionState.COMMITTED,
-        is_error=False,
-        exit_code=ExitCode.OK,
-        reportable=False,
-        effect_state=EffectState.COMPLETED,
+    divergence = ns.fail_on_divergence and report.status == "diverged"
+    if divergence and not as_json:
+        sys.stdout.write(_format_compare_text(report))
+    return _emit_debug_report(
+        report, as_json=as_json, text_renderer=_format_compare_text, divergence=divergence,
+        artifact_path=ns.output,
     )
-    return emit_tool_result(res, as_json=as_json, text_renderer=_format_compare_text)
+
+
+def _storage_json_path(path: Path) -> bool:
+    return path.suffix.lower() == ".json" and not path.is_dir()
+
+
+def _run_storage_command(command: str, ns: argparse.Namespace) -> object:
+    recorded = _storage_json_path(ns.before)
+    if ns.after is not None and recorded != _storage_json_path(ns.after):
+        raise ValueError("Compare two storage JSON snapshots or two archived tensor artifacts.")
+    if recorded:
+        baseline = parse_storage_evidence(read_evidence_json(ns.before))
+        target = parse_storage_evidence(read_evidence_json(ns.after)) if ns.after else None
+        if command == "memory":
+            return inspect_memory_evidence(baseline, target)
+        return inspect_watchpoint_evidence(baseline, target, name=ns.name)
+
+    before = read_tensors(TensorInput(ns.before))
+    after = read_tensors(TensorInput(ns.after)) if ns.after else None
+    if command == "memory":
+        return inspect_archived_memory(before, after)
+    return inspect_archived_watchpoint(before, after, name=ns.name)
+
+
+def _run_evidence_command(command: str, argv: Sequence[str]) -> int:
+    parser = _build_evidence_parser(command)
+    as_json = scan_cli_modes(argv)[0]
+    ns = parse_with_exit_guard(parser, argv)
+    if isinstance(ns, int):
+        return ns
+
+    artifact_path = None
+    try:
+        report: object
+        if command == "capsule":
+            if (ns.destination is None) == (ns.output is None):
+                raise InputPayloadError(
+                    "Supply one output capsule path, as the destination or using --output.",
+                    error_code="INVALID_ARGUMENTS", remediation=f"Run '{parser.prog} {ns.action} --help'.",
+                )
+            output = ns.output if ns.output is not None else ns.destination
+            if ns.action == "redact":
+                manifest = redact_capsule(ns.source, output)
+            else:
+                if (ns.source is None) == (ns.file is None):
+                    raise InputPayloadError(
+                        "Supply a tensor source or a log with --file.",
+                        error_code="INVALID_ARGUMENTS", remediation=f"Run '{parser.prog} create --help'.",
+                    )
+                post = None
+                if ns.file is not None:
+                    if ns.post is not None or ns.member is not None:
+                        raise ValueError("Log capsules do not accept --post or --member.")
+                    before = {"log": read_evidence_text(ns.file)}
+                else:
+                    before = {"tensors": read_tensors(TensorInput(ns.source, ns.member))}
+                    if ns.post is not None:
+                        post = {"tensors": read_tensors(TensorInput(ns.post, ns.member))}
+                if ns.metadata is not None:
+                    before["metadata"] = read_evidence_json(ns.metadata)
+                manifest = save_capsule(output, before, post_tree=post, compression=ns.compression)
+            artifact_path = str(output)
+            report = CapsuleOperationReport(
+                artifact_path, manifest.schema, len(manifest.pre_storage_index), len(manifest.post_storage_index),
+            )
+        elif command == "aclgraph":
+            if ns.action == "guard":
+                report = inspect_capture_operations(read_evidence_json(ns.source))
+            else:
+                trace = ns.trace if ns.trace is not None else ns.source
+                config = read_evidence_json(ns.source) if ns.trace is not None else None
+                report = (
+                    inspect_kernel_replay_csv(trace, configuration=config)
+                    if trace.suffix.lower() == ".csv"
+                    else inspect_graph_replay(read_evidence_json(trace), configuration=config)
+                )
+        else:
+            report = _run_storage_command(command, ns)
+    except TimeoutError:
+        raise
+    except (CapsuleError, MindieCoreError, ValueError, OSError, KeyboardInterrupt) as exc:
+        return emit_error_result(exc, as_json=as_json)
+    return _emit_debug_report(report, as_json=as_json, artifact_path=artifact_path)
 
 
 def cmd_watch(argv: Sequence[str] | None = None) -> int:
@@ -675,7 +852,7 @@ def cmd_watch(argv: Sequence[str] | None = None) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Dispatch `mindie-agent debug {decode-code, triage, slim-moe, compare-traces, watch}`."""
+    """Dispatch the public debugger command group."""
     reconfigure_stdio_utf8()
     args = list(sys.argv[1:] if argv is None else argv)
 
@@ -683,9 +860,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     remaining = args[idx:]
     as_json, has_schema = scan_cli_modes(args)
     if remaining and remaining[0] in ("-h", "--help"):
-        sys.stdout.write(
-            "usage: mindie-agent debug {decode-code,triage,slim-moe,compare-traces,watch} [options]\n"
-        )
+        _build_root_parser().print_help()
         return 0
     if has_schema and not remaining:
         write_parser_schema(_build_root_parser())
@@ -701,9 +876,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ),
                 as_json=True,
             )
-        sys.stdout.write(
-            "usage: mindie-agent debug {decode-code,triage,slim-moe,compare-traces,watch} [options]\n"
-        )
+        _build_root_parser().print_help()
         return 0
 
     sub, rest = remaining[0], args[:idx] + remaining[1:]
@@ -715,6 +888,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "compare-traces": cmd_compare_traces,
         "watch": cmd_watch,
     }
+    if sub in {"aclgraph", "capsule", "memory", "watchpoint"}:
+        return _run_evidence_command(sub, rest)
+    if sub == "precision":
+        return cmd_compare_traces(rest, precision=True)
     handler = dispatch.get(sub)
     if handler is None:
         if as_json:

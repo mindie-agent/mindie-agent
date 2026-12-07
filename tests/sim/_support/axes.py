@@ -96,8 +96,8 @@ GEN5_DT_SMALL_SKU = "Ascend950DT_9581"
 BODY_DEFAULT_SKUS = ("Ascend910_9362", "Ascend950DT_9582")
 WIDE_SKUS = ("Ascend910B2", "Ascend910_9362", "Ascend950DT_9582")
 KDA_SKUS = (
-    ("Ascend910_9392", "vllm_ascend_recurrent_kda_arch22"),
-    ("Ascend950DT_9582", "vllm_ascend_recurrent_kda_arch35"),
+    ("Ascend910_9392", "ascend_recurrent_kda_arch22"),
+    ("Ascend950DT_9582", "ascend_recurrent_kda_arch35"),
 )
 KDA_ONLY_SKUS = ("Ascend910_9392", "Ascend950DT_9582")
 

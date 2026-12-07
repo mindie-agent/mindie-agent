@@ -28,7 +28,7 @@ provenance:
   source_revision: be5882ef29fa9943305085652d2025a038ba491c
   source_type: canonical_engineering_guide
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L3
 title: TileLang-Ascend Operator Templates, Host-Pure Gate, Performance Audit & Precision
@@ -38,7 +38,7 @@ triggers:
   - 'TVMError: Memory allocation failed for buffer required X available Y'
   - 'InternalError: Check failed: pb->value != 0 : Divide by zero'
   - 'error: Source and Dest dimension must match in T.tile.broadcast'
-  - aclnnInplaceRandom or aclnnCopy triggered from host wrapper or NPU test input
+  - aclnnInplaceRandom or aclnnInplaceCopy triggered from host wrapper or NPU test input
     setup
   - KDA gate factorization exp(-g_j) FP32 overflow or backward upper-triangular NaN
   keywords:
@@ -60,9 +60,9 @@ triggers:
 
 All core math, padding, casting, and layout reordering must execute inside the `@tilelang.jit` kernel. Host Python wrappers must **never** trigger implicit `aclnn` calls on NPU tensors:
 1. **No Data Pointer Rebinding**: Never rebind an input/output tensor to a newly allocated tensor (`data_ptr` change).
-2. **No Physical Host Reordering**: Never call `.contiguous()`, `x_perm.reshape(-1)` on non-contiguous views, or `y = y[:, :, :, :S]; y.reshape(shape)` (which triggers `aclnnCopy`). Clip output tails directly inside the kernel via `T.copy` with `BufferRegion` valid extents.
+2. **No Physical Host Reordering**: Never call `.contiguous()`, `x_perm.reshape(-1)` on non-contiguous views, or `y = y[:, :, :, :S]; y.reshape(shape)` (which may materialize a copy via `aclnnInplaceCopy` when the target shape cannot be represented as a view). Clip output tails directly inside the kernel via `T.copy` with `BufferRegion` valid extents.
 3. **No Host In-Place Mutation**: Never run `x[:] = ...`, `x.add_(...)`, or `torch.mul(..., out=x)` outside the kernel.
-4. **No Implicit `aclnn` Ops**: Never call `F.pad` (`aclnnPad`), `torch.cat`/`stack`, `.to(dtype)` (`aclnnCast`), or `.clone()` on NPU tensors in the wrapper.
+4. **No Implicit `aclnn` Ops**: Never call `F.pad` (constant mode dispatches `aclnnConstantPadNd`), `torch.cat`/`stack`, `.to(dtype)` (`aclnnCast`), or `.clone()` on NPU tensors in the wrapper.
 5. **CPU-Only Test Input Setup**: Generate random inputs, inject `NaN`/`Inf` masks, cast dtypes, and compute Golden outputs on **CPU**, then run one H2D `.npu()` copy before launch and one D2H `.cpu()` copy for check. Calling `torch.rand`/`randint` on NPU fails with `aclnnInplaceRandom` in stripped benchmark runners.
 
 ### 1.2 Six-Step Data Reorder & `[REORDER-COST-AUDIT]` Gate

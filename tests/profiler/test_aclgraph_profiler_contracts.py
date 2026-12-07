@@ -31,6 +31,7 @@ from dataclasses import asdict, fields, replace
 
 import pytest
 from mindie_agent.profiler.analyze import aclgraph_multistream as multistream
+from mindie_agent.profiler.analyze.aclgraph_dag import scan_rank_graph
 from mindie_agent.profiler.analyze.aclgraph_multistream import (
     ACLGraphModelError,
     ACLGraphWrapperModel,
@@ -43,8 +44,28 @@ from mindie_agent.profiler.analyze.aclgraph_multistream import (
     diagnose_region,
     effective_launch_floor_us,
 )
+from mindie_agent.profiler.analyze.segment import RankSource
 
 BAD_BOOLS = (0, 1, 2, -1, 0.0, 1.0, "", "true", "false", None, [], {}, (True,))
+
+
+def test_aclgraph_replays_match_task_multiset_and_normalized_collectives(tmp_path):
+    path = tmp_path / "kernel_details_rank0.csv"
+    path.write_text(
+        "Device_id,Model ID,Task ID,Stream ID,Name,Type,Accelerator Core,Start Time(us),Duration(us)\n"
+        "0,47,0,2,Cast,Cast,AI_CORE,10,1\n"
+        "0,47,1,2,Add,Add,AI_CORE,12,1\n"
+        "0,47,4,3,hcom_allReduce__097_2_1,hcom_allReduce_,COMMUNICATION,14,1\n"
+        "0,47,0,2,Cast,Cast,AI_CORE,20,1\n"
+        "0,47,4,3,hcom_allReduce__097_8_1,hcom_allReduce_,COMMUNICATION,22,1\n"
+        "0,47,1,2,Add,Add,AI_CORE,24,1\n"
+        "0,47,0,2,Cast,Cast,AI_CORE,30,1\n"
+        "0,47,4,3,hcom_allReduce__097_9_1,hcom_allReduce_,COMMUNICATION,32,1\n",
+    )
+    rank = RankSource("rank_0", 0, str(tmp_path), None, str(path), "csv")
+    capture = scan_rank_graph(rank, max_rows=8, timeout_s=5.0)
+    assert [occurrence.row_count for occurrence in capture.occurrences] == [3, 3]
+    assert capture.incomplete_occurrences == 1
 
 
 def fork_graph() -> dict:

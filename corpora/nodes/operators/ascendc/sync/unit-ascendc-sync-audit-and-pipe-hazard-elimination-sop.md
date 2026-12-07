@@ -1,7 +1,7 @@
 ---
 schema: mindie-graded-unit/1
 id: unit-ascendc-sync-audit-and-pipe-hazard-elimination-sop
-revision: 1
+revision: 2
 tier: L2
 category: sop
 domain_path: ascendc/sync
@@ -79,7 +79,7 @@ Every intra-core cross-pipe handoff requires an exact `(HardEvent, eventId)` mat
 
 Hardware event IDs (`EVENT_ID0`..`EVENT_ID3`, or `0..7` where supported) are 1-bit latches per `(HardEvent, eventId)`:
 
-- **Unpaired `WaitFlag` (`SYNC_01a`)**: blocks forever (`507015` timeout).
+- **Unpaired `WaitFlag` (`SYNC_01a`)**: causes a hang/deadlock; record the actual runtime code separately (`507014` = `ACL_ERROR_RT_AICORE_TIMEOUT`, `507015` = `ACL_ERROR_RT_AICORE_EXCEPTION`, `507046` = stream sync timeout).
 - **Unpaired `SetFlag` (`SYNC_01b`)**: leaves the latch set so a later loop consumes a stale token (silent RAW race), or two consecutive `SetFlag` calls on the same `(HardEvent, eventId)` without an intervening `WaitFlag` hang the producer.
 - **Event ID exhaustion (`SYNC_10`)**: never exceed hardware ID capacity or reuse the same `(HardEvent, eventId)` across two live overlapping slots without waiting first. Prefer `TPipe::AllocEventID<HardEvent::...>()` / `ReleaseEventID` when mixing `TQue` and manual `TBuf`.
 

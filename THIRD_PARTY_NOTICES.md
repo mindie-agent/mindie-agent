@@ -29,4 +29,6 @@ The following external packages are declared in `pyproject.toml` (not vendored i
 | Hatchling | build-system | `MIT` | `https://github.com/pypa/hatch` |
 | ijson | optional (`streaming`) | `BSD-3-Clause` | `https://github.com/ICRAR/ijson` |
 | pytest | optional (`dev`) | `MIT` | `https://github.com/pytest-dev/pytest` |
+| types-PyYAML | optional (`dev`) | `Apache-2.0` | `https://github.com/python/typeshed/tree/main/stubs/PyYAML` |
+| mypy | optional (`dev`) | `MIT` | `https://github.com/python/mypy` |
 | Ruff | optional (`dev`) | `MIT` | `https://github.com/astral-sh/ruff` |

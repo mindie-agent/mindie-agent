@@ -55,6 +55,7 @@ from mindie_agent.core.io import (
     atomic_write_text,
     pin_uv_cache_dir,
     read_text_utf8,
+    read_text_utf8_sig,
     retire_to_trash,
     safe_extract_archive,
     safe_read_bounded,
@@ -175,29 +176,11 @@ from mindie_agent.core.safetensors_header import (
     TensorMeta,
     read_safetensors_header,
 )
-from pathlib import Path
 from mindie_agent.core.sqlite import (
     SqlitePolicy,
     open_database,
+    readonly_snapshot_policy,
 )
-
-def readonly_snapshot_policy(
-    path: Path | str,
-    *,
-    create: bool = False,
-    busy_timeout_ms: int = 5000,
-    progress_steps: int = 1000,
-) -> SqlitePolicy:
-    """Return a read-only SqlitePolicy sealing clean-WAL snapshots only when sidecars are absent."""
-    db_path = Path(path)
-    return SqlitePolicy(
-        create=create,
-        readonly=True,
-        busy_timeout_ms=busy_timeout_ms,
-        progress_steps=progress_steps,
-        sealed_snapshot=not (Path(f"{db_path}-wal").exists() or Path(f"{db_path}-shm").exists()),
-    )
-
 
 __all__ = (
     # 1. core/outcome.py
@@ -314,6 +297,7 @@ __all__ = (
     "atomic_write_text",
     "pin_uv_cache_dir",
     "read_text_utf8",
+    "read_text_utf8_sig",
     "retire_to_trash",
     "safe_extract_archive",
     "safe_read_bounded",

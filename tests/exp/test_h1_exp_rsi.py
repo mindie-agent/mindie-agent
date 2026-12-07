@@ -262,7 +262,7 @@ def test_h1_a_int_08_recommended_gate_from_sim_calibration() -> None:
 
 
 @pytest.mark.tier1
-def test_h1_a_int_08_target_knobs_and_sim_headroom_persistence_and_v1_migration(
+def test_target_knobs_and_sim_headroom_persist_and_unsupported_schema_fails_closed(
     tmp_path: Path,
 ) -> None:
     """A-INT-08: target_knobs & sim_headroom_ratio persist in ledger models/SQLite & migrate v1 DB cleanly."""
@@ -347,66 +347,16 @@ def test_h1_a_int_08_target_knobs_and_sim_headroom_persistence_and_v1_migration(
     assert jsonl_doc["target_knobs"] == {"chunk_size": "4096", "fia_version": "v3"}
     assert jsonl_doc["sim_headroom_ratio"] == pytest.approx(1.18)
 
-    # Backward-compatible read & migration of an existing user_version=1 SQLite database
-    v1_db = tmp_path / "v1-legacy.sqlite3"
-    conn = sqlite3.connect(str(v1_db))
-    conn.executescript(
-        """
-        CREATE TABLE campaigns (
-            campaign_id TEXT PRIMARY KEY,
-            goal TEXT NOT NULL DEFAULT '',
-            metric_name TEXT NOT NULL DEFAULT 'throughput_tok_s',
-            direction TEXT NOT NULL,
-            min_speedup_ratio REAL NOT NULL DEFAULT 1.05,
-            noise_margin REAL NOT NULL DEFAULT 0.01,
-            max_runs INTEGER,
-            max_card_seconds REAL,
-            created_at_utc TEXT NOT NULL
-        );
-        CREATE TABLE experiments (
-            campaign_id TEXT NOT NULL, exp_id TEXT NOT NULL, supersedes_exp_id TEXT,
-            hypothesis TEXT NOT NULL, source_digest TEXT NOT NULL, git_head TEXT NOT NULL,
-            git_dirty INTEGER NOT NULL, config_key TEXT NOT NULL, conditions_json TEXT NOT NULL,
-            redacted_env_json TEXT NOT NULL, parent_exp_ids_json TEXT NOT NULL DEFAULT '[]',
-            baseline_exp_id TEXT, baseline_source_digest TEXT, joint_measurement_digest TEXT,
-            run_status TEXT NOT NULL, run_ids_json TEXT NOT NULL, verdict TEXT NOT NULL,
-            outcome TEXT NOT NULL, gate_reached INTEGER NOT NULL, speedup_ratio REAL,
-            ci_lower_ratio REAL, baseline_median REAL, candidate_median REAL,
-            card_seconds REAL NOT NULL DEFAULT 0.0, new_observation INTEGER NOT NULL DEFAULT 0,
-            divergent_layer_found INTEGER NOT NULL DEFAULT 0, gate_detail_json TEXT NOT NULL,
-            created_at_utc TEXT NOT NULL, PRIMARY KEY (campaign_id, exp_id)
-        );
-        CREATE TABLE loaded_native_libs (
-            campaign_id TEXT NOT NULL, exp_id TEXT NOT NULL, lib_path TEXT NOT NULL, sha256 TEXT NOT NULL,
-            PRIMARY KEY (campaign_id, exp_id, lib_path)
-        );
-        CREATE TABLE trial_measurements (
-            campaign_id TEXT NOT NULL, exp_id TEXT NOT NULL, round_index INTEGER NOT NULL,
-            pair_order TEXT NOT NULL, baseline_metric REAL NOT NULL, candidate_metric REAL NOT NULL,
-            baseline_status TEXT NOT NULL, candidate_status TEXT NOT NULL, evidence_sha256 TEXT NOT NULL,
-            thermal_throttled INTEGER NOT NULL DEFAULT 0, card_seconds REAL NOT NULL DEFAULT 0.0,
-            PRIMARY KEY (campaign_id, exp_id, round_index)
-        );
-        CREATE TABLE screen_candidates (
-            campaign_id TEXT NOT NULL, candidate_id TEXT NOT NULL, source_digest TEXT,
-            config_key TEXT NOT NULL, screen_state TEXT NOT NULL, hbm_feasible INTEGER,
-            predicted_metric REAL, reject_reason TEXT, infra_error_reason TEXT,
-            linked_exp_id TEXT, updated_at_utc TEXT NOT NULL,
-            PRIMARY KEY (campaign_id, candidate_id)
-        );
-        INSERT INTO campaigns VALUES ('legacy-c', 'g', 'm', 'maximize', 1.05, 0.01, NULL, NULL, '2026-01-01T00:00:00Z');
-        PRAGMA user_version = 1;
-        """
-    )
-    conn.close()
-
-    v1_ledger = ExperimentLedger(v1_db)
-    # Read-only open on unmigrated v1 DB works without crashing
-    legacy_camp = v1_ledger.get_campaign("legacy-c")
-    assert legacy_camp.target_knobs == ()
-    assert legacy_camp.sim_headroom_ratio is None
-    assert v1_ledger.list_experiments("legacy-c") == ()
-    # Writable op migrates v1 DB cleanly and persists new fields
-    v1_ledger.init_campaign("v2-c", target_knobs={"ep": "8"}, sim_headroom_ratio=1.12)
-    assert v1_ledger.get_campaign("v2-c").target_knobs == (("ep", "8"),)
-    assert v1_ledger.get_campaign("v2-c").sim_headroom_ratio == pytest.approx(1.12)
+    unsupported = tmp_path / "unsupported.sqlite3"
+    with sqlite3.connect(unsupported) as conn:
+        conn.execute("CREATE TABLE prior_rows (id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO prior_rows VALUES ('retained')")
+        conn.execute("PRAGMA user_version = 1")
+    prior = ExperimentLedger(unsupported)
+    with pytest.raises(ValueError, match="Unsupported experiment ledger schema"):
+        prior.get_campaign("old")
+    with pytest.raises(ValueError, match="Unsupported experiment ledger schema"):
+        prior.init_campaign("new")
+    with sqlite3.connect(unsupported) as conn:
+        assert conn.execute("SELECT id FROM prior_rows").fetchone() == ("retained",)
+        assert conn.execute("PRAGMA user_version").fetchone() == (1,)

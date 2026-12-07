@@ -27,10 +27,12 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
-from typing import Any
+from operator import itemgetter
+from typing import Literal, TypedDict
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Metric, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.report import (
     BINDING_STATE_UNBOUND_FORMULA,
@@ -43,21 +45,16 @@ from mindie_agent.sim.schema.report import (
     MIN_DENOM_EPS,
     NS_PER_MS,
     NS_PER_US,
-    OVERLAP_EXPOSED_EPS_US,
     AlignedComparisonRow,
     ComparisonRequest,
     ExportBundle,
     MacroModuleRow,
     OperatorExportRow,
-    bundle_step_int_ns,
     format_attnres_depth_note,
-    op_dur_int_ns,
-    op_exposed_int_ns,
-    op_lstar_int_ns,
 )
 
 from .kernel_catalog import classify_macro_module, extract_semantic_atoms, strip_op_prefix
-from .public_view import format_track_label
+from .public_view import ExportContractError, format_track_label, require_step_kpis
 
 SLICE_MAX_EXPLICIT_LAYERS = 4
 MIN_GROUP_SIZE = 2
@@ -73,11 +70,11 @@ _UNBOUND_PROJECTION_BADGE = "[未绑定实现 · 硬件物理预演]"
 
 def format_public_track_label(bundle: ExportBundle, *, role: str = "") -> str:
     """Delegate strictly to canonical ``public_view.format_track_label`` (C-1 StackTrack)."""
-    raw = str(getattr(bundle, "feature_track", "") or "").strip()
+    raw = str(bundle.feature_track or "").strip()
     base = format_track_label(raw) if raw else ("基线配置" if role == "before" else "优化方案")
-    has_unbound = bool(getattr(bundle, "has_unbound_formula_ops", False)) or any(
-        getattr(op, "binding_state", "") == BINDING_STATE_UNBOUND_FORMULA
-        for op in getattr(bundle, "operators", ())
+    has_unbound = bool(bundle.has_unbound_formula_ops) or any(
+        op.binding_state == BINDING_STATE_UNBOUND_FORMULA
+        for op in bundle.operators
     )
     if role == "after" and has_unbound and _UNBOUND_PROJECTION_BADGE not in base:
         return f"{base} {_UNBOUND_PROJECTION_BADGE}"
@@ -116,7 +113,7 @@ def _op_exact_key(op: OperatorExportRow) -> str:
 
 def _op_occ_key(op: OperatorExportRow) -> tuple[int, int, int, str]:
     occ = op.occurrence
-    return (int(occ.replica), int(occ.stage), (-1 if occ.rank is None else int(occ.rank)), str(occ.op_id))
+    return (int(occ.replica), int(occ.stage), int(occ.rank.value_or(-1)), str(occ.op_id))
 
 
 def _op_atoms(op: OperatorExportRow) -> frozenset[str]:
@@ -132,47 +129,52 @@ def _scope_compatible(a_scope: str, b_scope: str) -> bool:
 def _detect_added_glue_note(b_op: OperatorExportRow, a_op: OperatorExportRow) -> str:
     b_ex, a_fam, b_fam = _op_exact_key(b_op), a_op.family.lower(), b_op.family.lower()
     if a_fam == "all_gather_matmul" and b_fam != "all_gather_matmul":
-        return "+AllGather(SP) 融合"
+        return "+AllGather(SP)"
     if a_fam == "matmul_reduce_scatter" and b_fam != "matmul_reduce_scatter":
-        return "+ReduceScatter(SP) 融合"
+        return "+ReduceScatter(SP)"
     extra = [
         strip_op_prefix(s) for s in a_op.absorbed_source_ops
         if strip_op_prefix(s).lower() != b_ex and not extract_semantic_atoms(s, "", "")
     ]
-    return f"+{'/'.join(extra[:2])} 融合" if extra else ""
+    return f"+{'/'.join(extra[:2])}" if extra else ""
+
+
+def _kernel_identity(op: OperatorExportRow) -> str:
+    return op.ascend_kernel or op.implementation or op.recipe or op.op_id
 
 
 def _build_factual_action_note(
-    relation: str, before_ops: Sequence[OperatorExportRow], after_ops: Sequence[OperatorExportRow], *, added_glue_note: str = "",
+    relation: str, before_ops: Sequence[OperatorExportRow], after_ops: Sequence[OperatorExportRow],
+    *, added_glue_note: str = "", lang: Literal["en", "zh"] = "en",
 ) -> str:
-    """Emit purely factual receipt summary for Sheet 2 Col V (zero prose templates)."""
-    if relation == "N->1" and after_ops:
-        a_op = after_ops[0]
-        parts = [f"N->1 融合 ({len(before_ops)} ops -> {a_op.ascend_kernel})"]
-        if a_op.kernel_status:
-            parts.append(a_op.kernel_status)
-        if a_op.stream_core_budget:
-            parts.append(f"Cores={a_op.stream_core_budget}")
-        return " | ".join(parts)
-    if "->" in relation and relation not in {"1->1", "N->1"}:
-        return f"[{relation} 子图重组块] Before {len(before_ops)} ops <-> After {len(after_ops)} ops"
-    if relation == "eliminated":
-        return "优化后移除 (0 暴露)"
-    if relation == "added" and after_ops:
-        a_op = after_ops[0]
-        return f"优化后新增: {a_op.ascend_kernel} ({a_op.bound_display or a_op.dominant_bound})"
-    if after_ops:
-        a_op = after_ops[0]
-        glue_tag = f" ({added_glue_note})" if added_glue_note else ""
-        budget_tag = f" | Cores={a_op.stream_core_budget}" if a_op.stream_core_budget else ""
-        if a_op.is_overlapped:
-            return f"并发流被 {a_op.masked_by or '主计算流'} 100% 掩盖 (0 暴露){budget_tag}"
-        if before_ops and before_ops[0].ascend_kernel != a_op.ascend_kernel:
-            return f"实现变更{glue_tag}: {before_ops[0].ascend_kernel} -> {a_op.ascend_kernel}{budget_tag}"
-        if a_op.gap_us > ACTION_GAP_CALLOUT_US and a_op.l_star_lean_us > 0.0:
-            return f"{a_op.bound_display or a_op.dominant_bound}{glue_tag} | L*={a_op.l_star_lean_us:.2f}us vs {a_op.dur_us:.2f}us{budget_tag}"
-        return f"{a_op.bound_display or a_op.dominant_bound}{glue_tag}{budget_tag}"
-    return ""
+    """Render the alignment and its kernel endpoints."""
+    zh = lang == "zh"
+    if not after_ops:
+        return "已移除（暴露 0 ns）" if zh else "Removed (0 ns exposed)"
+    a_op = after_ops[0]
+    target = _kernel_identity(a_op)
+    bound = a_op.bound_display or a_op.dominant_bound
+    if relation == "N->1":
+        title = "N->1 融合" if zh else "N->1 fusion"
+        return f"{title} ({len(before_ops)} → {target})"
+    if "->" in relation and relation != "1->1":
+        title = "子图重组" if zh else "Subgraph rewrite"
+        return f"{title} ({len(before_ops)} → {len(after_ops)})"
+    if relation == "added":
+        title = "新增" if zh else "Added"
+        return f"{title} · {target} ({bound})"
+    glue_tag = f" ({added_glue_note})" if added_glue_note else ""
+    budget_tag = f" | {'核数' if zh else 'Cores'}={a_op.stream_core_budget}" if a_op.stream_core_budget else ""
+    if a_op.is_overlapped:
+        masker = a_op.masked_by
+        masked = "完全掩盖（暴露 0 ns）" if zh else "Fully masked (0 ns exposed)"
+        return f"{masked}{f' · {masker}' if masker else ''}{budget_tag}"
+    if before_ops and (source := _kernel_identity(before_ops[0])) != target:
+        title = "实现变更" if zh else "Implementation change"
+        return f"{title}{glue_tag} · {source} -> {target}{budget_tag}"
+    if a_op.gap_us > ACTION_GAP_CALLOUT_US and a_op.l_star_lean_us > 0.0:
+        return f"{bound}{glue_tag} | L*={a_op.l_star_lean_us:.2f} us / {a_op.dur_us:.2f} us{budget_tag}"
+    return f"{bound}{glue_tag}{budget_tag}"
 
 
 def _build_side_dag(
@@ -190,7 +192,7 @@ def _build_side_dag(
     succs: dict[int, set[int]] = {i: set() for i in range(len(ops))}
     for idx, op in enumerate(ops):
         for pred in op.predecessors:
-            pkey = (int(pred.replica), int(pred.stage), (-1 if pred.rank is None else int(pred.rank)), str(pred.op_id))
+            pkey = (int(pred.replica), int(pred.stage), int(pred.rank.value_or(-1)), str(pred.op_id))
             p_idx = unique_occ.get(pkey)
             if p_idx is None:
                 p_idx = unique_opid.get(str(pred.op_id))
@@ -214,16 +216,22 @@ def _build_side_dag(
     return preds, succs
 
 
+def _receipt_occurrences(values: JsonValue | tuple[JsonValue, ...]) -> Iterable[JsonValue]:
+    if isinstance(values, (list, tuple, dict, str)):
+        return values
+    raise TypeError(f"'{type(values).__name__}' object is not iterable")
+
+
 def _match_verified_fusions_first(
     b_list: Sequence[OperatorExportRow],
     a_list: Sequence[OperatorExportRow],
-    applied_edit_receipts: Sequence[Mapping[str, Any]],
+    applied_edit_receipts: Sequence[Mapping[str, JsonValue]],
 ) -> tuple[list[tuple[list[int], list[int]]], set[int], set[int]]:
     receipt_inputs_by_out: dict[str, set[str]] = defaultdict(set)
     for rec in applied_edit_receipts:
         if isinstance(rec, Mapping) and str(rec.get("status", "applied")).lower() == "applied" and str(rec.get("opcode") or "") == "FuseRegion":
-            in_set = {str(x) for x in (rec.get("input_occurrences") or rec.get("affected_ops") or ()) if x}
-            for out_id in (rec.get("output_occurrences") or ()):
+            in_set = {str(x) for x in _receipt_occurrences(rec.get("input_occurrences") or rec.get("affected_ops") or ()) if x}
+            for out_id in _receipt_occurrences(rec.get("output_occurrences") or ()):
                 receipt_inputs_by_out[str(out_id)].update(in_set)
 
     b_by_opid: dict[str, list[int]] = defaultdict(list)
@@ -245,7 +253,7 @@ def _match_verified_fusions_first(
         a_scope = _scope_of_suffix(_op_exact_key(a_op))
         matched_b: list[int] = []
         local_seen: set[int] = set()
-        for src in dict.fromkeys(sources):
+        for src in {item: None for item in sources}:
             cands = [bi for bi in b_by_opid.get(src, ()) if bi not in claimed_b and bi not in local_seen]
             if not cands:
                 s_key = strip_op_prefix(src).lower()
@@ -309,7 +317,10 @@ def _extract_bipartite_components(
     for b_start in range(n_b):
         if b_start in vis_b:
             continue
-        qb, qa, comp_b, comp_a = [b_start], [], [], []
+        qb = [b_start]
+        qa: list[int] = []
+        comp_b: list[int] = []
+        comp_a: list[int] = []
         vis_b.add(b_start)
         while qb or qa:
             while qb:
@@ -343,7 +354,7 @@ def _tarjan_scc(n_nodes: int, succs: Mapping[int, set[int]]) -> list[list[int]]:
     for start in range(n_nodes):
         if indices[start] != -1:
             continue
-        call_stack: list[tuple[int, Any]] = [(start, iter(sorted(succs.get(start, ()))))]
+        call_stack: list[tuple[int, Iterator[int]]] = [(start, iter(sorted(succs.get(start, ()))))]
         indices[start] = lowlink[start] = index_counter
         index_counter += 1
         tarjan_stack.append(start)
@@ -450,15 +461,15 @@ def _toposort_condensed_vertices(
     in_deg = {v: len(v_preds.get(v, ())) for v in range(n_v)}
     ready = {v for v, d in in_deg.items() if d == 0}
     order, cur_sub, cur_branch = [], "", -1
-    while ready:
-        pick = min(
-            ready,
-            key=lambda v: (
-                0 if (cur_sub and submodules[v] == cur_sub and branches[v] == cur_branch) else 1,
-                0 if (cur_sub and submodules[v] == cur_sub) else 1,
-                pos_keys[v], stable_keys[v],
-            ),
+    def ready_key(v: int) -> tuple[int, int, tuple[float, int, int], str]:
+        return (
+            0 if (cur_sub and submodules[v] == cur_sub and branches[v] == cur_branch) else 1,
+            0 if (cur_sub and submodules[v] == cur_sub) else 1,
+            pos_keys[v], stable_keys[v],
         )
+
+    while ready:
+        pick = min(ready, key=ready_key)
         ready.remove(pick)
         order.append(pick)
         cur_sub, cur_branch = submodules[pick], branches[pick]
@@ -472,8 +483,8 @@ def _toposort_condensed_vertices(
 def _align_archetype_bipartite(
     aid: str, title: str, rep: int, b_list: Sequence[OperatorExportRow], a_list: Sequence[OperatorExportRow],
     *, before_ntok: float = 1.0, after_ntok: float = 1.0, before_rep: int | None = None,
-    after_rep: int | None = None, applied_edit_receipts: Sequence[Mapping[str, Any]] = (),
-    use_op_repeats: bool = False,
+    after_rep: int | None = None, applied_edit_receipts: Sequence[Mapping[str, JsonValue]] = (),
+    use_op_repeats: bool = False, lang: Literal["en", "zh"] = "en",
 ) -> list[AlignedComparisonRow]:
     """Align one slice via receipt-first bipartite matching + D5a topological coalescing."""
     del before_ntok, after_ntok
@@ -533,28 +544,27 @@ def _align_archetype_bipartite(
         row_rep = a_w if a_tup else b_w
         if nb == 1 and na == 1:
             glue = _detect_added_glue_note(b_tup[0], a_tup[0])
-            note = _build_factual_action_note("1->1", b_tup, a_tup, added_glue_note=glue)
-            rows.append(AlignedComparisonRow(aid, title, row_rep, a_tup[0].submodule, b_tup, a_tup, "1->1", note, added_glue_note=glue, before_repeat_count=b_w, after_repeat_count=a_w))
+            note = _build_factual_action_note("1->1", b_tup, a_tup, added_glue_note=glue, lang=lang)
+            rows.append(AlignedComparisonRow(aid, title, row_rep, a_tup[0].submodule, b_tup, a_tup, "1->1", note, added_glue_note=glue, before_repeat_count=EMPTY_SLOT if b_w is None else Slot.of(b_w), after_repeat_count=EMPTY_SLOT if a_w is None else Slot.of(a_w)))
         elif nb >= MIN_GROUP_SIZE and na == 1:
-            rows.append(AlignedComparisonRow(aid, title, row_rep, a_tup[0].submodule, b_tup, a_tup, "N->1", _build_factual_action_note("N->1", b_tup, a_tup), before_repeat_count=b_w, after_repeat_count=a_w))
+            rows.append(AlignedComparisonRow(aid, title, row_rep, a_tup[0].submodule, b_tup, a_tup, "N->1", _build_factual_action_note("N->1", b_tup, a_tup, lang=lang), before_repeat_count=EMPTY_SLOT if b_w is None else Slot.of(b_w), after_repeat_count=EMPTY_SLOT if a_w is None else Slot.of(a_w)))
         elif nb == 1 and na == 0:
-            rows.append(AlignedComparisonRow(aid, title, b_w, b_tup[0].submodule, b_tup, (), "eliminated", _build_factual_action_note("eliminated", b_tup, ()), before_repeat_count=b_w, after_repeat_count=0))
+            rows.append(AlignedComparisonRow(aid, title, b_w, b_tup[0].submodule, b_tup, (), "eliminated", _build_factual_action_note("eliminated", b_tup, (), lang=lang), before_repeat_count=EMPTY_SLOT if b_w is None else Slot.of(b_w), after_repeat_count=Slot.of(0)))
         elif nb == 0 and na == 1:
-            rows.append(AlignedComparisonRow(aid, title, a_w, a_tup[0].submodule, (), a_tup, "added", _build_factual_action_note("added", (), a_tup), before_repeat_count=0, after_repeat_count=a_w))
+            rows.append(AlignedComparisonRow(aid, title, a_w, a_tup[0].submodule, (), a_tup, "added", _build_factual_action_note("added", (), a_tup, lang=lang), before_repeat_count=Slot.of(0), after_repeat_count=EMPTY_SLOT if a_w is None else Slot.of(a_w)))
         else:
             rel = f"{nb}->{na}"
             sub = (a_tup[0] if a_tup else b_tup[0]).submodule
-            rows.append(AlignedComparisonRow(aid, title, row_rep, sub, b_tup, a_tup, rel, _build_factual_action_note(rel, b_tup, a_tup), before_repeat_count=b_w if b_tup else 0, after_repeat_count=a_w if a_tup else 0))
+            rows.append(AlignedComparisonRow(aid, title, row_rep, sub, b_tup, a_tup, rel, _build_factual_action_note(rel, b_tup, a_tup, lang=lang), before_repeat_count=(EMPTY_SLOT if b_w is None else Slot.of(b_w)) if b_tup else (Slot.of(0)), after_repeat_count=(EMPTY_SLOT if a_w is None else Slot.of(a_w)) if a_tup else (Slot.of(0))))
     return rows
 
 
-def _scale_slice_op_count(op: OperatorExportRow, cnt: int) -> OperatorExportRow:
-    if int(op.repeat_count) <= cnt:
-        return op
-    dur_ns = max(0, int(round(float(op.dur_us) * float(cnt) * float(NS_PER_US))))
-    exp_ns = 0 if op.is_overlapped else max(0, int(round(float(op.exposed_dur_us) * float(cnt) * float(NS_PER_US))))
-    ls_ns = 0 if op.is_overlapped else max(0, int(round(float(op.l_star_lean_us) * float(cnt) * float(NS_PER_US))))
-    return replace(op, repeat_count=cnt, dur_ns=dur_ns, exposed_ns=exp_ns, l_star_ns=ls_ns)
+def _slice_metric_ns(record: Mapping[str, JsonValue], key: str, site: str) -> int:
+    values = record.get(key)
+    value = values.get(site) if isinstance(values, Mapping) else None
+    if type(value) is not int or value < 0:
+        raise ExportContractError(f"COMPARISON_LAYER_TIMING_REQUIRED:{key}:{site}")
+    return value
 
 
 def _reaggregate_slice_ops(
@@ -565,9 +575,11 @@ def _reaggregate_slice_ops(
     full_arch_len: int = 0,
 ) -> tuple[OperatorExportRow, ...]:
     """Reaggregate depth-varying slice operators over their actual physical layer indices."""
-    per_layer = getattr(bundle, "per_layer_timings", None)
-    if not ops or not idxs or not isinstance(per_layer, Mapping) or not per_layer:
+    per_layer = bundle.per_layer_timings
+    if not ops or not idxs:
         return tuple(ops)
+    if not isinstance(per_layer, Mapping) or not per_layer:
+        raise ExportContractError("COMPARISON_LAYER_TIMING_REQUIRED")
     ordered_idxs = sorted(int(x) for x in idxs)
     cnt = len(ordered_idxs)
     reagg: list[OperatorExportRow] = []
@@ -584,45 +596,27 @@ def _reaggregate_slice_ops(
             if not isinstance(rec, Mapping):
                 continue
             ops_map = rec.get("ops") or {}
-            if site not in ops_map:
+            if site not in _receipt_occurrences(ops_map):
                 continue
-            d_val = float(ops_map[site][1])
-            durs.append(d_val)
+            duration_ns = _slice_metric_ns(rec, "ops_dur_ns", site)
+            durs.append(duration_ns / NS_PER_US)
             matched_idxs.append(lyr)
-            dur_ns_map = rec.get("ops_dur_ns")
-            durs_ns.append(
-                int(dur_ns_map[site])
-                if (isinstance(dur_ns_map, Mapping) and site in dur_ns_map)
-                else max(0, int(round(d_val * float(NS_PER_US))))
-            )
-            exp_ns_map = rec.get("ops_exposed_ns")
-            exps_map = rec.get("ops_exposed")
-            if isinstance(exp_ns_map, Mapping) and site in exp_ns_map:
-                exps_ns.append(int(exp_ns_map[site]))
-            elif isinstance(exps_map, Mapping) and site in exps_map:
-                exps_ns.append(max(0, int(round(float(exps_map[site]) * float(NS_PER_US)))))
-            else:
-                exps_ns.append(0 if op.is_overlapped else durs_ns[-1])
-            ls_ns_map = rec.get("ops_lstar_ns")
-            ls_map = rec.get("ops_lstar")
-            if isinstance(ls_ns_map, Mapping) and site in ls_ns_map:
-                lstars_ns.append(int(ls_ns_map[site]))
-            elif isinstance(ls_map, Mapping) and site in ls_map:
-                lstars_ns.append(max(0, int(round(float(ls_map[site]) * float(NS_PER_US)))))
-            else:
-                lstars_ns.append(max(0, int(round(float(op.l_star_lean_us) * float(NS_PER_US)))))
-            bs = int(rec.get("residual_block_size", 0) or 0)
+            durs_ns.append(duration_ns)
+            exps_ns.append(_slice_metric_ns(rec, "ops_exposed_ns", site))
+            lstars_ns.append(_slice_metric_ns(rec, "ops_lstar_ns", site))
+            raw_block_size = rec.get("residual_block_size") or 0
+            if not isinstance(raw_block_size, (int, float, str)):
+                raise TypeError(f"invalid residual_block_size: {raw_block_size!r}")
+            bs = int(raw_block_size)
             if bs > 0:
                 block_size = bs
         if not durs:
             if full_arch_len > 0 and int(op.repeat_count) < full_arch_len:
                 continue
-            reagg.append(_scale_slice_op_count(op, cnt))
-            continue
+            raise ExportContractError(f"COMPARISON_LAYER_TIMING_REQUIRED:{site}")
         eff_cnt = len(durs)
         if eff_cnt != cnt and not (full_arch_len > 0 and int(op.repeat_count) < full_arch_len):
-            reagg.append(_scale_slice_op_count(op, cnt))
-            continue
+            raise ExportContractError(f"COMPARISON_LAYER_TIMING_REQUIRED:{site}")
         tot_dur_ns = sum(durs_ns)
         tot_exp_ns = sum(exps_ns)
         tot_lstar_ns = sum(lstars_ns)
@@ -635,7 +629,7 @@ def _reaggregate_slice_ops(
         base_contract = _DEPTH_NOTE_STRIP_RE.sub("", op.tensor_contract or "").strip(" |")
         depth_note = format_attnres_depth_note(
             op.op_id, matched_idxs, durs, block_size,
-            total_target_layers=int(getattr(bundle, "total_target_layers", 0) or 0),
+            total_target_layers=int(bundle.total_target_layers or 0),
             family=op.family,
         )
         new_contract = (
@@ -652,12 +646,12 @@ def _reaggregate_slice_ops(
             is_overlapped=fully_hidden,
             l_star_lean_us=mean_lstar,
             gap_us=0.0 if fully_hidden else max(0.0, mean_dur - mean_lstar),
-            gap_ratio=None if fully_hidden else ((mean_dur / mean_lstar) if mean_lstar > 0.0 else None),
-            roofline_efficiency=eff,
+            gap_ratio=(Metric.unobserved()) if fully_hidden else ((Metric.unobserved() if (raw_gap_ratio := mean_dur / mean_lstar) is None else Metric.present(raw_gap_ratio)) if mean_lstar > 0.0 else (Metric.unobserved())),
+            roofline_efficiency=Metric.unobserved() if eff is None else Metric.present(eff),
             tensor_contract=new_contract,
             dur_ns=tot_dur_ns,
             exposed_ns=0 if fully_hidden else tot_exp_ns,
-            l_star_ns=0 if fully_hidden else tot_lstar_ns,
+            l_star_ns=tot_lstar_ns,
         ))
     return tuple(reagg)
 
@@ -692,7 +686,7 @@ def _index_target_layer_archetypes(
         if not ops:
             continue
         handled_aids.add(arch.archetype_id)
-        distinct_layers = {int(o.layer) for o in ops if o.layer is not None}
+        distinct_layers = {int(o.layer.value) for o in ops if o.layer.present}
         max_rep = max((int(o.repeat_count) for o in ops), default=0)
         n_arch = len(arch.layer_indices)
         is_unaggregated_per_layer = (
@@ -704,8 +698,8 @@ def _index_target_layer_archetypes(
             continue
         by_layer: dict[int, list[OperatorExportRow]] = defaultdict(list)
         for op in ops:
-            if op.layer is not None:
-                by_layer[int(op.layer)].append(op)
+            if op.layer.present:
+                by_layer[int(op.layer.value)].append(op)
         for phys_idx in arch.layer_indices:
             l_ops = tuple(by_layer.get(int(phys_idx), ()))
             if l_ops:
@@ -713,11 +707,14 @@ def _index_target_layer_archetypes(
     return layer_map, handled_aids
 
 
+_LayerSlice = tuple[str, str, int, int, tuple[OperatorExportRow, ...], tuple[OperatorExportRow, ...], bool]
+
+
 def _build_target_layer_slices(
     before_bundle: ExportBundle, after_bundle: ExportBundle,
     b_layer_map: Mapping[int, tuple[str, str, tuple[OperatorExportRow, ...]]],
     a_layer_map: Mapping[int, tuple[str, str, tuple[OperatorExportRow, ...]]],
-) -> list[tuple[str, str, int, int, tuple[OperatorExportRow, ...], tuple[OperatorExportRow, ...], bool]]:
+) -> list[_LayerSlice]:
     b_arch_meta = {a.archetype_id: a for a in before_bundle.archetypes}
     a_arch_meta = {a.archetype_id: a for a in after_bundle.archetypes}
     grouped: dict[tuple[str | None, str | None], list[int]] = {}
@@ -743,7 +740,7 @@ def _build_target_layer_slices(
             b_key is not None and b_key == a_key and b_key in b_arch_meta and b_key in a_arch_meta
             and rep == b_full_len == a_full_len
         )
-        if same_unsplit:
+        if same_unsplit and b_key is not None:
             slice_aid, slice_title = b_key, a_arch_meta[b_key].title
         else:
             base_aid = a_key or b_key or "target_slice"
@@ -758,7 +755,9 @@ def _build_target_layer_slices(
     return slices
 
 
-def align_before_after_operators(before_bundle: ExportBundle, after_bundle: ExportBundle) -> tuple[AlignedComparisonRow, ...]:
+def align_before_after_operators(
+    before_bundle: ExportBundle, after_bundle: ExportBundle, *, lang: Literal["en", "zh"] = "en",
+) -> tuple[AlignedComparisonRow, ...]:
     """Align Before vs After via physical layer-index slicing + D5a topological coalescing."""
     before_by_arch: dict[str, list[OperatorExportRow]] = defaultdict(list)
     after_by_arch: dict[str, list[OperatorExportRow]] = defaultdict(list)
@@ -772,7 +771,10 @@ def align_before_after_operators(before_bundle: ExportBundle, after_bundle: Expo
     handled_target_aids = b_handled | a_handled
     target_slices = _build_target_layer_slices(before_bundle, after_bundle, b_layer_map, a_layer_map) if (b_layer_map or a_layer_map) else []
 
-    pre_slices, post_slices, seen_arch, seen_target = [], [], set(), False
+    pre_slices: list[_LayerSlice] = []
+    post_slices: list[_LayerSlice] = []
+    seen_arch: set[str] = set()
+    seen_target = False
     for src in (before_bundle, after_bundle):
         for op in src.operators:
             aid = op.archetype_id or op.layer_label
@@ -795,35 +797,43 @@ def align_before_after_operators(before_bundle: ExportBundle, after_bundle: Expo
             aid, title, a_rep or b_rep or 1, b_ops, a_ops,
             before_ntok=b_ntok, after_ntok=a_ntok, before_rep=b_rep or 1, after_rep=a_rep or 1,
             applied_edit_receipts=receipts,
-            use_op_repeats=use_op_rep,
+            use_op_repeats=use_op_rep, lang=lang,
         ))
     return tuple(aligned)
 
 
-MACRO_MOD_IDLE_WAIT = "Idle / Host Wait / Bubble (idle_or_wait)"
+MACRO_MOD_IDLE_WAIT = "Idle / Wait"
+_MACRO_MOD_HOST_BUBBLE = "Exposed Host Bubble"
 
 
-def _accumulate_macro_stats(bundle: ExportBundle) -> tuple[dict[str, dict[str, Any]], int, int]:
+class _MacroStats(TypedDict):
+    exposed_ns: int
+    raw_ns: int
+    lstar_ns: int
+    bound_ms: defaultdict[str, float]
+    masker_ms: defaultdict[str, float]
+    target_layer_indices: set[int]
+    draft_layers: int
+    has_head_or_embed: bool
+
+
+def _accumulate_macro_stats(bundle: ExportBundle) -> tuple[dict[str, _MacroStats], int, int]:
+    kpis = require_step_kpis(bundle)
     arch_by_id = {a.archetype_id: a for a in bundle.archetypes}
-    stats: dict[str, dict[str, Any]] = {}
-    op_exp_total_ns = 0
+    stats: dict[str, _MacroStats] = {}
     for op in bundle.operators:
         mod = classify_macro_module(op)
         bucket = stats.setdefault(mod, {
             "exposed_ns": 0, "raw_ns": 0, "lstar_ns": 0, "bound_ms": defaultdict(float),
             "masker_ms": defaultdict(float), "target_layer_indices": set(), "draft_layers": 0, "has_head_or_embed": False,
         })
-        rep = max(1, int(op.repeat_count))
-        exp_ns = op_exposed_int_ns(op, rep)
-        raw_ns = op_dur_int_ns(op, rep)
-        ls_ns = op_lstar_int_ns(op, rep)
+        exp_ns, raw_ns, ls_ns = op.exposed_ns, op.dur_ns, op.l_star_ns
         exp_ms = float(exp_ns) / float(NS_PER_MS)
         raw_ms = float(raw_ns) / float(NS_PER_MS)
         masked_pos_ms = max(0.0, raw_ms - exp_ms)
         bucket["exposed_ns"] += exp_ns
         bucket["raw_ns"] += raw_ns
         bucket["lstar_ns"] += ls_ns
-        op_exp_total_ns += exp_ns
         if exp_ns > 0:
             bucket["bound_ms"][op.bound_display or op.dominant_bound] += exp_ms
         if masked_pos_ms > CONSERVATION_EPS_MS:
@@ -838,9 +848,7 @@ def _accumulate_macro_stats(bundle: ExportBundle) -> tuple[dict[str, dict[str, A
             bucket["target_layer_indices"].update(int(x) for x in arch.layer_indices)
         else:
             bucket["has_head_or_embed"] = True
-    step_ns = max(bundle_step_int_ns(bundle), op_exp_total_ns)
-    idle_ns = max(0, step_ns - op_exp_total_ns)
-    return stats, step_ns, idle_ns
+    return stats, kpis.step_span_ns, kpis.idle_or_wait_ns
 
 
 def _format_macro_layer_label(
@@ -862,14 +870,14 @@ def _build_masking_note(
 ) -> str:
     aft_masked, bef_masked = max(0.0, raw_aft - aft_ms), max(0.0, raw_bef - bef_ms)
     if aft_masked > CONSERVATION_EPS_MS:
-        top_m = max(a_maskers.items(), key=lambda kv: kv[1])[0] if a_maskers else "主计算流"
-        if aft_ms <= OVERLAP_EXPOSED_EPS_US:
+        top_m = max(a_maskers.items(), key=itemgetter(1))[0] if a_maskers else "主计算流"
+        if aft_ms == 0:
             prefix = "MSO 副流被" if mod == MACRO_MOD_MOE_SHARED else "被"
             return f"{prefix} {top_m} 100% 掩盖 (-{aft_masked:.2f}ms，不计入总耗时)"
         pct = 100.0 * aft_masked / max(raw_aft, CONSERVATION_EPS_MS)
         return f"{dom_bound} | 被 {top_m} 掩盖 {pct:.0f}% (-{aft_masked:.2f}ms)"
     if bef_masked > CONSERVATION_EPS_MS:
-        top_m = max(b_maskers.items(), key=lambda kv: kv[1])[0] if b_maskers else "主计算流"
+        top_m = max(b_maskers.items(), key=itemgetter(1))[0] if b_maskers else "主计算流"
         return f"{dom_bound} | 优化前被 {top_m} 掩盖 -{bef_masked:.2f}ms"
     return dom_bound
 
@@ -889,7 +897,7 @@ def build_macro_module_breakdown(
     tot_bef = float(tot_bef_ns) / float(NS_PER_MS)
     tot_aft = float(tot_aft_ns) / float(NS_PER_MS)
     l1_by_mod = {mod: l1 for l1, mods in MACRO_L1_HIERARCHY for mod in mods}
-    ordered_mods = list(dict.fromkeys([*(mod for _, mods in MACRO_L1_HIERARCHY for mod in mods), *bef_stats.keys(), *aft_stats.keys()]))
+    ordered_mods = list({mod: None for _, mods in MACRO_L1_HIERARCHY for mod in mods} | bef_stats | aft_stats)
 
     rows: list[MacroModuleRow] = []
     for mod in ordered_mods:
@@ -911,10 +919,10 @@ def build_macro_module_breakdown(
         has_head = bool((b_info and b_info["has_head_or_embed"]) or (a_info and a_info["has_head_or_embed"]))
         layer_lbl, layer_cnt = _format_macro_layer_label(mod, merged_indices, d_layers, has_head, aft_bundle)
         bw = a_info["bound_ms"] if (a_info and a_info["bound_ms"]) else (b_info["bound_ms"] if b_info else {})
-        if mod == MACRO_MOD_MOE_SHARED and aft_ms <= OVERLAP_EXPOSED_EPS_US and raw_aft > 0.0:
+        if mod == MACRO_MOD_MOE_SHARED and aft_ns == 0 and raw_aft > 0.0:
             dom_bound = f"MSO Stream 1 100% 掩盖 (-{raw_aft:.3f}ms)"
         else:
-            dom_bound = max(bw.items(), key=lambda kv: kv[1])[0] if bw else "已融合 / 100% 掩盖"
+            dom_bound = max(bw.items(), key=itemgetter(1))[0] if bw else "已融合 / 100% 掩盖"
         mask_note = _build_masking_note(mod, raw_aft, aft_ms, raw_bef, bef_ms, a_info["masker_ms"] if a_info else {}, b_info["masker_ms"] if b_info else {}, dom_bound)
         b_upt = float(bef_ns) / (float(NS_PER_US) * b_ntok)
         a_upt = float(aft_ns) / (float(NS_PER_US) * a_ntok)
@@ -924,23 +932,28 @@ def build_macro_module_breakdown(
             after_ms=aft_ms, after_share_pct=(100.0 * aft_ms / tot_aft) if tot_aft > 0.0 else 0.0,
             saved_ms=float(bef_ns - aft_ns) / float(NS_PER_MS), lstar_ms=lstar_ms, dominant_bound=dom_bound,
             raw_before_ms=raw_bef, raw_after_ms=raw_aft, l1_group=l1_by_mod.get(mod, L1_MOD_RESIDUAL_MEM),
-            masked_before_ms=float(bef_ns - raw_bef_ns) / float(NS_PER_MS),
-            masked_after_ms=float(aft_ns - raw_aft_ns) / float(NS_PER_MS), masking_note=mask_note,
+            masked_before_ms=max(0, raw_bef_ns - bef_ns) / NS_PER_MS,
+            masked_after_ms=max(0, raw_aft_ns - aft_ns) / NS_PER_MS, masking_note=mask_note,
             before_us_per_tok_die=b_upt, after_us_per_tok_die=a_upt, saved_us_per_tok_die=b_upt - a_upt,
         ))
-    if idle_b_ns > 0 or idle_a_ns > 0:
-        ib_ms, ia_ms = float(idle_b_ns) / float(NS_PER_MS), float(idle_a_ns) / float(NS_PER_MS)
-        ib_upt = float(idle_b_ns) / (float(NS_PER_US) * b_ntok)
-        ia_upt = float(idle_a_ns) / (float(NS_PER_US) * a_ntok)
+    before_kpis, after_kpis = require_step_kpis(before_bundle), require_step_kpis(aft_bundle)
+    before_host = before_kpis.non_operator_host_bubble_ns(sum(row["exposed_ns"] for row in bef_stats.values()))
+    after_host = after_kpis.non_operator_host_bubble_ns(sum(row["exposed_ns"] for row in aft_stats.values()))
+    for module, b_ns, a_ns in (
+        (MACRO_MOD_IDLE_WAIT, idle_b_ns, idle_a_ns),
+        (_MACRO_MOD_HOST_BUBBLE, before_host, after_host),
+    ):
+        if b_ns == a_ns == 0:
+            continue
+        b_ms, a_ms = b_ns / NS_PER_MS, a_ns / NS_PER_MS
+        b_upt, a_upt = b_ns / (NS_PER_US * b_ntok), a_ns / (NS_PER_US * a_ntok)
         rows.append(MacroModuleRow(
-            module_name=MACRO_MOD_IDLE_WAIT, layer_calls_label="Step Wall", layer_count=0,
-            before_ms=ib_ms, before_share_pct=(100.0 * ib_ms / tot_bef) if tot_bef > 0.0 else 0.0,
-            after_ms=ia_ms, after_share_pct=(100.0 * ia_ms / tot_aft) if tot_aft > 0.0 else 0.0,
-            saved_ms=float(idle_b_ns - idle_a_ns) / float(NS_PER_MS), lstar_ms=0.0,
-            dominant_bound="Host / Sync / Bubble", raw_before_ms=ib_ms, raw_after_ms=ia_ms,
-            l1_group=L1_MOD_RESIDUAL_MEM, masked_before_ms=0.0, masked_after_ms=0.0,
-            masking_note="Host / Sync / Bubble",
-            before_us_per_tok_die=ib_upt, after_us_per_tok_die=ia_upt, saved_us_per_tok_die=ib_upt - ia_upt,
+            module_name=module, layer_calls_label="Step Wall", layer_count=0,
+            before_ms=b_ms, before_share_pct=(100.0 * b_ms / tot_bef) if tot_bef > 0.0 else 0.0,
+            after_ms=a_ms, after_share_pct=(100.0 * a_ms / tot_aft) if tot_aft > 0.0 else 0.0,
+            saved_ms=(b_ns - a_ns) / NS_PER_MS, lstar_ms=0.0, dominant_bound=module,
+            raw_before_ms=b_ms, raw_after_ms=a_ms, l1_group=L1_MOD_RESIDUAL_MEM,
+            before_us_per_tok_die=b_upt, after_us_per_tok_die=a_upt, saved_us_per_tok_die=b_upt - a_upt,
         ))
     return tuple(rows)
 
@@ -955,12 +968,12 @@ _VALID_COMPARISON_POLICIES = frozenset({"monotonic_optimization", "signed_compar
 
 
 def _bundle_canonical_track(bundle: ExportBundle) -> str:
-    raw = str(getattr(bundle, "feature_track", "") or "").strip().lower()
+    raw = str(bundle.feature_track or "").strip().lower()
     if not raw:
-        eff_cfg = getattr(bundle, "effective_config", None)
+        eff_cfg = bundle.effective_config
         if isinstance(eff_cfg, Mapping) and bool(eff_cfg.get("raw_eager")):
             return "eager"
-        return "target" if bool(getattr(bundle, "target_envelope_applied", False)) else "shipping"
+        return "target" if bool(bundle.target_envelope_applied) else "shipping"
     if raw not in _CANONICAL_TRACK_RANK:
         raise ModelingError(f"invalid_comparison_track:{bundle.feature_track!r}")
     return raw
@@ -980,12 +993,12 @@ def build_default_comparison_request(
         else (before_bundle.scope == "model" and after_bundle.scope == "model")
     )
     return ComparisonRequest(
-        before_case_digest=str(getattr(before_bundle, "case_digest", "") or ""),
-        after_case_digest=str(getattr(after_bundle, "case_digest", "") or ""),
-        before_execution_key=str(getattr(before_bundle, "execution_key_sha256", "") or ""),
-        after_execution_key=str(getattr(after_bundle, "execution_key_sha256", "") or ""),
-        before_plan_sha256=str(getattr(before_bundle, "rewrite_plan_sha256", "") or ""),
-        after_plan_sha256=str(getattr(after_bundle, "rewrite_plan_sha256", "") or ""),
+        before_case_digest=str(before_bundle.case_digest or ""),
+        after_case_digest=str(after_bundle.case_digest or ""),
+        before_execution_key=str(before_bundle.execution_key_sha256 or ""),
+        after_execution_key=str(after_bundle.execution_key_sha256 or ""),
+        before_plan_sha256=str(before_bundle.rewrite_plan_sha256 or ""),
+        after_plan_sha256=str(after_bundle.rewrite_plan_sha256 or ""),
         comparison_policy=comparison_policy,
         require_model_scope=eff_req_model,
     )
@@ -1001,14 +1014,14 @@ def assert_comparison_polarity(
         raise ModelingError("comparison_request_invalid:expected ComparisonRequest")
     if comparison_request.comparison_policy not in _VALID_COMPARISON_POLICIES:
         raise ModelingError(f"comparison_policy_invalid:{comparison_request.comparison_policy!r}")
-    b_dig = str(getattr(before_bundle, "case_digest", "") or "")
-    a_dig = str(getattr(after_bundle, "case_digest", "") or "")
+    b_dig = str(before_bundle.case_digest or "")
+    a_dig = str(after_bundle.case_digest or "")
     if comparison_request.before_case_digest and b_dig != comparison_request.before_case_digest:
         raise ModelingError("export_comparison_reversed_before_after:bundle_case_digest_role_mismatch")
     if comparison_request.after_case_digest and a_dig != comparison_request.after_case_digest:
         raise ModelingError("export_comparison_reversed_before_after:bundle_case_digest_role_mismatch")
-    b_ek = str(getattr(before_bundle, "execution_key_sha256", "") or "")
-    a_ek = str(getattr(after_bundle, "execution_key_sha256", "") or "")
+    b_ek = str(before_bundle.execution_key_sha256 or "")
+    a_ek = str(after_bundle.execution_key_sha256 or "")
     if comparison_request.before_execution_key and b_ek != comparison_request.before_execution_key:
         raise ModelingError("export_comparison_reversed_before_after:bundle_execution_key_role_mismatch")
     if comparison_request.after_execution_key and a_ek != comparison_request.after_execution_key:

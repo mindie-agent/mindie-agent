@@ -28,7 +28,7 @@ provenance:
   source_locator: cann/cannbot-knowledge/knowledge/model/inference/runbooks/runtime/aclgraph_sq_cq_alloc_fail_capture_sizes_budget.md
   source_type: cannbot_runbook_distillation
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L2
 title: TorchAir/ACLGraph execution and C8 KV-cache SOP for vllm-ascend
@@ -37,7 +37,7 @@ triggers:
   - ACLGraph replay falls back to eager or recaptures a new shape after warmup
   - Alloc sq cq fail with 207005 or EL0006 during graph capture
   - positions, slot_mapping, block_tables or seq_lens disagree between capture and replay
-  - C8 model raises "enable_mla_prolog must be set to True" or produces wrong logits after KV quantization
+  - C8 MLA model fails validation or produces wrong logits after KV quantization when `enable_mlapo` / KV quantization config mismatches
   - torch.compile reports a Meta or FakeTensor failure for a custom NPU operator
   - graph capture OOMs while steady-state memory is lower
   - multistream decode returns nondeterministic tokens without an exception
@@ -132,11 +132,11 @@ The SOP is a software-contract procedure. It does not claim a speedup and does n
 
 3. **Validate the C8 KV-cache path end to end: scale provenance, int8 write, and FIA/FlashMLA antiquant contract.**
 
-   For an MLA model, C8 requires `enable_mla_prolog=True`; without it the runner raises `ValueError("if kv_cache_quant_mode is C8, then enable_mla_prolog must be set to True.")`. C8 and the PyPTO Lightning Indexer fast path are mutually exclusive, so do not diagnose a missing PyPTO path as a hardware problem when C8 is on.
+   For an MLA model in current `vllm-ascend`, configure MLA prolog fusion via `AscendConfig.enable_mlapo` (`--additional-config '{"enable_mlapo": true}'`) alongside the model's attention KV and indexer KV quantization settings (older revisions gated C8 via `enable_mla_prolog=True`). C8 and the PyPTO Lightning Indexer fast path are mutually exclusive, so do not diagnose a missing PyPTO path as a hardware problem when C8 is on.
 
    In the DeepSeek/MLA C8 path described by the source, C8 scales are pre-calibrated per-model artifacts, not values recomputed from the weights at load time. A changed weight snapshot invalidates a preset scale package; a structurally isomorphic sibling model may reuse a package only with an explicit unverified-path caveat. Record the package identity and the checkpoint hash together.
 
-   The int8 write path is a quantize-then-scatter, not a cast. A `reshape_and_cache`-style fused operator is acceptable only if it accepts an int8 cache dtype and the explicit quantization scale; otherwise use the two-step form:
+   The int8 write path is a quantize-then-scatter, not a cast. In `vllm-ascend`, `DeviceOperator.reshape_and_cache` routes standard A2/A3/A5 paged writes through `torch_npu.npu_scatter_pa_kv_cache` (`aclnnScatterPaKvCache`, with a custom BNSD variant where selected), while row-cache updates use `DeviceOperator.scatter_cache` (`npu_scatter_nd_update_` or eligible SK/PA specializations). Use a fused paged write only if it accepts an int8 cache dtype and explicit quantization scale; otherwise use the two-step form:
 
    ```python
    # Per-tensor C8 example; per-token-head or per-token-head-tile variants
@@ -159,7 +159,7 @@ The SOP is a software-contract procedure. It does not claim a speedup and does n
 
    The attention operator's antiquant contract depends on the FA version. FIA v1 takes `antiquant_scale` and `antiquant_offset`; FIA v2 takes `dequant_scale_key` and `dequant_scale_value`. Do not mix names across versions. The scale and offset must be floating point and broadcastable to the key/value head or channel dimension that the selected layout declares; a scalar is only correct for a per-tensor scheme. A packed `uint64` scale or an int64 tensor is not a valid float scale and will be interpreted as an enormous value.
 
-   **Invariant:** C8 is enabled together with MLA prolog; the scale package matches the checkpoint; the cache dtype is int8 and the write uses the model's declared granularity; FIA v1 and v2 parameter names are not mixed; scale and offset dtype/shape match the selected schema.
+   **Invariant:** C8 KV quantization and `AscendConfig.enable_mlapo` (where supported) match the model's attention/indexer KV settings; the scale package matches the checkpoint; the cache dtype is int8 and the write uses the model's declared granularity; FIA v1 and v2 parameter names are not mixed; scale and offset dtype/shape match the selected schema.
 
    **Verify:** run a one-layer known-answer decode with C8 on and off; compare the dequantized KV row and the layer output at the frozen tolerance. Check the first and last page, a zero offset and a non-zero storage offset. Confirm the attention profile shows the expected antiquant path rather than a silent BF16 fallback.
 

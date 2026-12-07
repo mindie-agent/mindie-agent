@@ -16,18 +16,21 @@ import ast
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
-import time
+import sysconfig
+import venv
 from pathlib import Path
-from typing import Any
 
 import pytest
-from mindie_agent.core.outcome import Deadline, OutcomeState
+from mindie_agent.core.outcome import Deadline, ExitCode, OutcomeState
 from mindie_agent.core.platform import PlatformKind
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
 from mindie_agent.install import cli as install_cli
 from mindie_agent.install import doctor, hosts, plugins_gen, shim
+
+from .test_install_and_updater import _host_command
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GENERATED_ROOT = REPO_ROOT / "plugins" / "generated"
@@ -42,9 +45,11 @@ def _make_exec(path: Path, body: str) -> Path:
 
 
 @pytest.mark.tier0
+@pytest.mark.parametrize("dry_flag", ["--dry", "--dry-run"])
 def test_ug02_ssot_compiled_zero_dataclass_plain_mapping_and_dry_run_under_30ms(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    dry_flag: str,
 ) -> None:
     """UG-02: install/_ssot_compiled.py uses plain MappingProxyType/tuple (0 dataclass import) & <30ms dry-run."""
     compiled_path = REPO_ROOT / "mindie_agent" / "install" / "_ssot_compiled.py"
@@ -69,14 +74,17 @@ def test_ug02_ssot_compiled_zero_dataclass_plain_mapping_and_dry_run_under_30ms(
     env = {
         **os.environ,
         "PYTHONPATH": str(REPO_ROOT),
+        "PATH": str(tmp_path / "bin"),
         "HOME": str(tmp_path / "home"),
         "MINDIE_DATA_HOME": str(tmp_path / "data"),
         "MINDIE_CONFIG_HOME": str(tmp_path / "cfg"),
+        "MINDIE_DIAGNOSTICS_ROOT": str(tmp_path / "diag"),
         "OMP_HOME": str(tmp_path / "omp"),
     }
-    # Measure warm/median dry-run elapsed_ms reported by install --host omp --dry-run --json
+    # Check the plan's own elapsed time with host discovery isolated from the machine's PATH.
+    before = sorted(tmp_path.rglob("*"))
     proc = subprocess.run(
-        [sys.executable, "-m", "mindie_agent", "install", "--host", "omp", "--dry-run", "--json"],
+        [sys.executable, "-B", "-m", "mindie_agent", "install", "--host", "omp", dry_flag, "--non-interactive", "--json"],
         env=env,
         capture_output=True,
         text=True,
@@ -84,6 +92,7 @@ def test_ug02_ssot_compiled_zero_dataclass_plain_mapping_and_dry_run_under_30ms(
     )
     payload = json.loads(proc.stdout)
     assert payload["dry_run"] is True
+    assert sorted(tmp_path.rglob("*")) == before
     assert float(payload["plan"]["elapsed_ms"]) < 30.0
     assert not (tmp_path / "data").exists()
 
@@ -92,6 +101,7 @@ def test_ug02_ssot_compiled_zero_dataclass_plain_mapping_and_dry_run_under_30ms(
 def test_rc2_mac_kimi_install_001_mcp_json_and_kimi_code_home_dry_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """RC2-MAC-KIMI-INSTALL-001: Kimi registers in <KIMI_CODE_HOME>/mcp.json (0 kimi web spawn) & dry-run honors KIMI_CODE_HOME."""
     data_home = tmp_path / "data"
@@ -103,21 +113,17 @@ def test_rc2_mac_kimi_install_001_mcp_json_and_kimi_code_home_dry_run(
     monkeypatch.delenv("KIMI_HOME", raising=False)
     monkeypatch.delenv("MINDIE_KIMI_WEB_URL", raising=False)
 
-    # Plant a mock kimi binary that FAILS if `kimi web` is ever invoked!
+    # Record any attempt to launch Kimi during local registration.
+    launched = tmp_path / "kimi-launched"
     kimi_bin = _make_exec(
-        kimi_code_home / "bin" / "kimi",
-        f"#!{sys.executable}\nimport sys; sys.stderr.write('kimi web must NOT be spawned'); sys.exit(99)\n",
+        tmp_path / "bin" / "kimi",
+        f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(launched)!r}).touch()\nraise SystemExit(99)\n",
     )
     monkeypatch.setenv("PATH", str(kimi_bin.parent))
 
     # 1. Dry-run must honor KIMI_CODE_HOME
-    buf_out: list[str] = []
-    orig_write = sys.stdout.write
-    monkeypatch.setattr(sys.stdout, "write", lambda s: (buf_out.append(s), len(s))[1])
-    rc_dry = install_cli.run_install(["--host", "kimi", "--dry-run", "--json"])
-    monkeypatch.setattr(sys.stdout, "write", orig_write)
-    assert rc_dry == 0
-    dry = json.loads("".join(buf_out))
+    assert install_cli.run_install(["--host", "kimi", "--dry-run", "--json"]) == 0
+    dry = json.loads(capsys.readouterr().out)
     kimi_plan_targets = dry["plan"]["host_plans"][0]["target_paths"]
     assert any(str(kimi_code_home) in p and p.endswith("mcp.json") for p in kimi_plan_targets), (
         f"Kimi dry-run ignored KIMI_CODE_HOME: {kimi_plan_targets}"
@@ -141,6 +147,7 @@ def test_rc2_mac_kimi_install_001_mcp_json_and_kimi_code_home_dry_run(
     assert Path(srv["command"]).is_absolute()
     assert (kimi_code_home / "skills" / "mindie-agent" / "SKILL.md").is_file()
     assert drv.verify_readonly(det).status == "healthy"
+    assert not launched.exists()
 
 
 @pytest.mark.tier1
@@ -164,10 +171,9 @@ def test_rc2_omp_install_lockfile_abs_path_and_detect_home_isolation(
     monkeypatch.setenv("MINDIE_DATA_HOME", str(data_home))
 
     omp_bin_dir = tmp_path / "omp_bin"
-    _make_exec(
-        omp_bin_dir / "omp",
-        f"""#!{sys.executable}
-import json, os, sys
+    _host_command(
+        omp_bin_dir, "omp",
+        """import json, os, sys
 from pathlib import Path
 args = sys.argv[1:]
 if args == ["--version"]:
@@ -184,13 +190,15 @@ if args[:2] == ["plugin", "link"]:
     nm.parent.mkdir(parents=True, exist_ok=True)
     if nm.exists() or nm.is_symlink():
         nm.unlink()
-    nm.symlink_to(target)
+    nm.symlink_to(target, target_is_directory=True)
     (pdir / "omp-plugins.lock.json").write_text(
-        json.dumps({{"plugins": {{"@mindie-agent/omp-plugin": {{"source": str(target)}}}}}}),
+        json.dumps({"plugins": {
+            "@mindie-agent/omp-plugin": {"version": "0.2.0", "enabledFeatures": None, "enabled": True}
+        }}),
         encoding="utf-8",
     )
     (pdir / "package.json").write_text(
-        json.dumps({{"dependencies": {{"@mindie-agent/omp-plugin": f"file:{{target}}"}}}}),
+        json.dumps({"dependencies": {"@mindie-agent/omp-plugin": f"file:{target}"}}),
         encoding="utf-8",
     )
     sys.exit(0)
@@ -209,7 +217,7 @@ sys.exit(2)
     assert receipt.outcome is OutcomeState.SUCCEEDED, receipt.message
     installed_mcp = (data_home / "plugins" / "omp" / ".mcp.json").read_text(encoding="utf-8")
     assert "${MINDIE_DATA_HOME}" not in installed_mcp
-    assert str(shim_res.shim_path) in installed_mcp
+    assert str(shim_res.shim_path) in json.loads(installed_mcp)["mcpServers"]["mindie-agent"]["args"]
     assert drv.verify_readonly(det).status == "healthy"
 
 
@@ -263,18 +271,23 @@ def test_shim_49_lines_synced_close_fds_and_ready_self_heal_fallback(tmp_path: P
     rt = data_home / "runtime"
     bad_slot = rt / "runtimes" / "slot-bad"
     good_slot = rt / "runtimes" / "slot-good"
-    (bad_slot / ".venv" / "bin").mkdir(parents=True)
-    (good_slot / ".venv" / "bin").mkdir(parents=True)
+    for slot in (bad_slot, good_slot):
+        venv.create(slot / ".venv", with_pip=False)
     (bad_slot / ".ready").write_text(marker, encoding="utf-8")
-    _make_exec(bad_slot / ".venv" / "bin" / "python", f"#!{sys.executable}\nimport sys; sys.exit(99)\n")
 
-    good_pkg = good_slot / ".venv" / "lib" / "mindie_agent" / "__init__.py"
-    good_pkg.parent.mkdir(parents=True)
+    prefix = str(good_slot / ".venv")
+    site_packages = Path(sysconfig.get_path("purelib", scheme="venv", vars={"base": prefix}))
+    good_pkg = site_packages / "mindie_agent" / "__init__.py"
+    good_pkg.parent.mkdir()
     good_pkg.write_text("", encoding="utf-8")
-    (good_slot / ".ready").write_text(json.dumps({"pkg": ".venv/lib/mindie_agent/__init__.py"}), encoding="utf-8")
-    _make_exec(
-        good_slot / ".venv" / "bin" / "python",
-        f"#!{sys.executable}\nimport json, os, sys; print(json.dumps({{'fb': os.environ.get('MINDIE_SHIM_FALLBACK_FROM'), 'active': os.environ.get('MINDIE_SHIM_ACTIVE_SLOT')}}))\n",
+    (good_slot / ".ready").write_text(
+        json.dumps({"pkg": good_pkg.relative_to(good_slot).as_posix()}), encoding="utf-8",
+    )
+    good_pkg.with_name("__main__.py").write_text(
+        "import json, os\n"
+        "print(json.dumps({'fb': os.environ['MINDIE_SHIM_FALLBACK_FROM'], "
+        "'active': os.environ['MINDIE_SHIM_ACTIVE_SLOT']}))\n",
+        encoding="utf-8",
     )
     (rt / "pointers.json").write_text(
         json.dumps({"schema": "mindie-runtime-pointers/1", "current": "slot-bad", "previous": "slot-good"}),
@@ -302,21 +315,19 @@ def test_shim_49_lines_synced_close_fds_and_ready_self_heal_fallback(tmp_path: P
 
 
 @pytest.mark.tier0
-def test_rc2_wsl2_fast_which_skips_mnt_before_stat(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The native preview driver skips WSL-mounted Windows PATH entries before searching."""
-    searched: list[str] = []
-
-    def which_native(path: str) -> None:
-        searched.append(path)
-
-    monkeypatch.setenv("PATH", os.pathsep.join(("/mnt/c/Windows", "/mnt/d/Tools", "/usr/bin")))
-    monkeypatch.setattr(hosts, "which_native", which_native)
-    driver = hosts.CodexHostInstaller(platform_kind=PlatformKind.WSL2)
-    assert driver.detect().binary_path is None
-    assert searched == [str(Path("/usr/bin") / name) for name in driver._binary_names]
+@pytest.mark.skipif(sys.platform == "win32" or not Path("/mnt").is_dir(), reason="Requires a POSIX /mnt path")
+def test_rc2_wsl2_host_discovery_skips_mnt_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    mounted_codex = _make_exec(tmp_path / "windows" / "codex", "#!/bin/sh\nexit 0\n")
+    native_codex = _make_exec(tmp_path / "bin" / "codex", "#!/bin/sh\nexit 0\n")
+    # The alias starts with /mnt/ and resolves to a usable executable without creating files there.
+    mounted_dir = "/mnt/.." + str(mounted_codex.parent.resolve())
+    assert (Path(mounted_dir) / "codex").samefile(mounted_codex)
+    monkeypatch.setenv("PATH", os.pathsep.join((mounted_dir, str(native_codex.parent))))
+    assert hosts.CodexHostInstaller(platform_kind=PlatformKind.WSL2).detect().binary_path == native_codex
 
 
 @pytest.mark.tier1
+@pytest.mark.skipif(os.name == "nt", reason="Requires a POSIX SSH script on PATH")
 def test_doctor_rt09_3_db_paths_perf019_parallel_ssh_req024_and_network_probe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -350,42 +361,32 @@ def test_doctor_rt09_3_db_paths_perf019_parallel_ssh_req024_and_network_probe(
         json.dumps({"schema_version": "mindie-machines/2", "machines": machines}), encoding="utf-8",
     )
 
-    seen_argvs: list[tuple[str, ...]] = []
-    seen_lock = __import__("threading").Lock()
-    in_flight = 0
-    max_in_flight = 0
-    probe_starts: list[float] = []
-    probe_ends: list[float] = []
+    probes = tmp_path / "probes"
+    probes.mkdir()
+    ssh = _make_exec(
+        tmp_path / "bin" / "ssh",
+        f"""#!{sys.executable}
+import json
+import os
+import sys
+import time
+from pathlib import Path
 
-    def _fake_run_owned(spec: Any) -> Any:
-        nonlocal in_flight, max_in_flight
-        from mindie_agent.core.process import ProcessOutcome
+probes = Path({str(probes)!r})
+args_file = probes / f"{{os.getpid()}}.json"
+pending = args_file.with_suffix(".tmp")
+pending.write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+pending.replace(args_file)
 
-        with seen_lock:
-            seen_argvs.append(tuple(spec.argv))
-            in_flight += 1
-            max_in_flight = max(max_in_flight, in_flight)
-            probe_starts.append(time.perf_counter())
-        try:
-            time.sleep(0.25)
-        finally:
-            with seen_lock:
-                probe_ends.append(time.perf_counter())
-                in_flight -= 1
-        return ProcessOutcome(
-            outcome=OutcomeState.SUCCEEDED,
-            exit_code=0,
-            stdout=b"",
-            stderr=b"",
-            stdout_truncated=False,
-            stderr_truncated=False,
-            timed_out=False,
-            cancelled=False,
-            elapsed_ms=250.0,
-        )
-
-    monkeypatch.setattr(doctor, "run_owned", _fake_run_owned)
-    monkeypatch.setattr(doctor, "discover_ssh_binary", lambda: "ssh")
+# Every probe must start before any probe returns.
+deadline = time.monotonic() + 3
+while len(list(probes.glob("*.json"))) < {len(machines)}:
+    if time.monotonic() >= deadline:
+        raise SystemExit(1)
+    time.sleep(0.01)
+""",
+    )
+    monkeypatch.setenv("PATH", str(ssh.parent))
     report = doctor.run_doctor_checks(
         remote=True,
         network=True,
@@ -394,14 +395,19 @@ def test_doctor_rt09_3_db_paths_perf019_parallel_ssh_req024_and_network_probe(
         diagnostics_root=diag_root,
         host_installers={},
     )
-    assert len(seen_argvs) == 5
-    ssh_wall_s = max(probe_ends) - min(probe_starts)
-    assert max_in_flight >= 2, f"5 remote SSH probes ran serially (max_in_flight={max_in_flight})"
-    assert ssh_wall_s < 1.1, f"5 remote SSH probes ran serially ({ssh_wall_s:.2f}s >= 1.1s)"
-    for argv in seen_argvs:
-        assert "-i" in argv and str(key_file) in argv, f"doctor SSH omitted identity_file: {argv}"
+    calls = [json.loads(path.read_text(encoding="utf-8")) for path in probes.glob("*.json")]
+    assert len(calls) == len(machines)
+    for argv in calls:
+        assert argv[argv.index("-i") + 1] == str(key_file)
+        assert argv[argv.index("-l") + 1] == "ascend"
+        assert argv[argv.index("-p") + 1] == "2222"
+        assert argv[-1] == "true"
+    assert {argv[-2] for argv in calls} == {f"192.0.2.{i}" for i in range(1, 6)}
 
     by_name = {c.name: c for c in report.checks}
+    assert by_name["ssh_executable"].status == "ok"
+    assert by_name["remote"].status == "ok"
+    assert "authenticated SSH=5/5" in by_name["remote"].details
     assert "kb=ok" in by_name["sqlite"].details
     assert "diagnostics=ok" in by_name["sqlite"].details
     assert "exp=ok" in by_name["sqlite"].details
@@ -420,3 +426,311 @@ def test_skill_template_budget_and_plugins_generated_zero_drift() -> None:
     assert "--schema" in tmpl, "Usability §3.3 golden escape hatch must mention --schema"
     report = plugins_gen.compile_all_plugins(GENERATED_ROOT, check_only=True)
     assert report.ok is True, f"Drifted: {report.drifted_files} Extra: {report.extra_files}"
+
+
+@pytest.mark.tier1
+@pytest.mark.skipif(shutil.which("cc") is None, reason="The C11 accelerator needs a C compiler.")
+@pytest.mark.skipif(os.name == "nt", reason="Requires a POSIX gh script on PATH")
+def test_global_doctor_reports_native_backend_and_optional_gh(tmp_path, monkeypatch, capsys) -> None:
+    from mindie_agent.diagnostics import bundle_doctor
+    from mindie_agent.sim.prediction.runtime import accel_build
+
+    launched = tmp_path / "gh-launched"
+    gh = _make_exec(
+        tmp_path / "bin" / "gh",
+        f"#!{sys.executable}\nfrom pathlib import Path\nPath({str(launched)!r}).touch()\nraise SystemExit(99)\n",
+    )
+    monkeypatch.setenv("PATH", str(gh.parent), prepend=os.pathsep)
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path / "gh-config"))
+    assert bundle_doctor._probe_gh_cli_readonly() == (True, False, "gh_unauthenticated")
+    monkeypatch.setenv("MINDIE_CACHE_HOME", str(tmp_path / "accel-cache"))
+    status = accel_build.build_accel()
+    assert status["library_ready"], status
+    assert accel_build.build_accel(check_only=True)["backend"] == "c_native"
+
+    assert doctor.run_doctor(["--json"]) == ExitCode.OK
+    report = json.loads(capsys.readouterr().out)
+    by_name = {item["name"]: item for item in report["checks"]}
+    readiness = by_name["offload_readiness"]
+    assert readiness["execution_backend"] == "c11"
+    assert type(readiness["offload_recommended"]) is bool
+    assert readiness["severity"] == readiness["status"]
+    assert by_name["gh"]["details"] == "optional_unconfigured"
+    assert not (tmp_path / "gh-config").exists()
+    assert not launched.exists()
+
+
+@pytest.mark.tier1
+def test_bug39_doctor_corrupt_pointers_emits_full_doctor_report_and_zero_writes(
+    tmp_path: Path,
+) -> None:
+    """BUG-39: corrupt runtime/pointers.json emits full mindie-doctor-report/1 with all checks (zero abort/writes)."""
+    from mindie_agent.core.api import ProcessSpec, run_owned
+    from mindie_agent.diagnostics.bundle_doctor import run_diag_status
+
+    data_home = tmp_path / "data"
+    cfg_home = tmp_path / "cfg"
+    cache_home = tmp_path / "cache"
+    diag_root = tmp_path / "diag"
+    ptrs_path = data_home / "runtime" / "pointers.json"
+    ptrs_path.parent.mkdir(parents=True)
+    ptrs_path.write_text("{corrupt", encoding="utf-8")
+    before_files = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*"))
+
+    # 1. Library API: run_doctor_checks emits complete DoctorReport without crashing.
+    report = doctor.run_doctor_checks(
+        data_home=data_home,
+        config_home=cfg_home,
+        cache_home=cache_home,
+        diagnostics_root=diag_root,
+        host_installers={},
+    )
+    assert report.schema == "mindie-doctor-report/1"
+    assert report.ok is False
+    assert report.exit_code == ExitCode.RUNTIME_ERROR
+    by_name = {item.name: item for item in report.checks}
+    for expected in (
+        "version",
+        "drvfs",
+        "pointers",
+        "shim",
+        "sqlite",
+        "kb_corpora",
+        "kb_local",
+        "privacy",
+        "update_cache",
+        "diagnostics",
+        "offload_readiness",
+        "hosts",
+    ):
+        assert expected in by_name, f"BUG-39 regression: missing check {expected!r} in doctor report"
+    assert by_name["version"].status == "fail"
+    assert by_name["version"].error_code == "STATE_CORRUPT"
+    assert by_name["pointers"].status == "fail"
+    assert by_name["pointers"].error_code == "CONFIG_CORRUPT"
+    assert "diagnostics_status_unavailable" not in by_name["diagnostics"].details
+
+    # 2. Companion diagnostics status API also survives corrupt pointers.json cleanly.
+    diag_rep = run_diag_status(config_home=cfg_home, data_home=data_home, diagnostics_root=diag_root)
+    assert diag_rep.overall_status == "degraded"
+    assert any(c.check_id == "runtime_version_and_hosts" and c.status == "degraded" for c in diag_rep.checks)
+
+    # 3. Live CLI subprocess: `mindie doctor --json` emits valid mindie-doctor-report/1 (never raw mindie.result/1).
+    proc = run_owned(
+        ProcessSpec(
+            argv=(sys.executable, "-B", "-X", "utf8", "-m", "mindie_agent", "doctor", "--json"),
+            deadline=Deadline.from_timeout(15.0),
+            cwd=REPO_ROOT,
+            env_overrides=(
+                ("PYTHONPATH", str(REPO_ROOT)),
+                ("HOME", str(tmp_path)),
+                ("MINDIE_DATA_HOME", str(data_home)),
+                ("MINDIE_CONFIG_HOME", str(cfg_home)),
+                ("MINDIE_CACHE_HOME", str(cache_home)),
+                ("MINDIE_DIAGNOSTICS_ROOT", str(diag_root)),
+                ("MINDIE_OFFLINE", "1"),
+            ),
+        )
+    )
+    assert proc.exit_code == int(ExitCode.RUNTIME_ERROR), proc.stderr.decode("utf-8", errors="replace")
+    payload = json.loads(proc.stdout.decode("utf-8"))
+    assert payload["schema"] == "mindie-doctor-report/1"
+    assert payload["ok"] is False
+    cli_checks = {item["name"]: item for item in payload["checks"]}
+    assert cli_checks["version"]["status"] == "fail"
+    assert cli_checks["version"]["error_code"] == "STATE_CORRUPT"
+    assert cli_checks["pointers"]["status"] == "fail"
+    assert cli_checks["pointers"]["error_code"] == "CONFIG_CORRUPT"
+    assert len(cli_checks) >= 12
+    # Zero side-effect invariant preserved even under corrupt pointers.json.
+    after_files = sorted(str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*"))
+    assert after_files == before_files
+
+
+@pytest.mark.tier1
+def test_bug42_symlinked_data_home_passes_apply_and_verify_readonly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-42: symlinked MINDIE_DATA_HOME (e.g. /tmp -> /private/tmp) must stay healthy after apply()."""
+    if os.name == "nt":
+        pytest.skip("POSIX directory symlink test")
+    real_data = tmp_path / "real_root" / "data"
+    real_data.mkdir(parents=True)
+    link_data = tmp_path / "symlink_data"
+    link_data.symlink_to(real_data)
+
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    agy_home = tmp_path / "agy_home"
+    agy_home.mkdir()
+    monkeypatch.setenv("MINDIE_DATA_HOME", str(link_data))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(agy_home))
+
+    # 1. write_shim_and_wrapper returns canonical resolved shim_path matching launcher.json.
+    shim_res = shim.write_shim_and_wrapper(data_home=link_data)
+    assert shim_res.shim_path == shim.shim_path_for(real_data.resolve())
+
+    # 2. Clean apply() -> verify_readonly() is healthy using returned shim_path.
+    codex_drv = hosts.CodexHostInstaller()
+    codex_det = codex_drv.detect()
+    codex_plan = codex_drv.plan(codex_det, shim_path=shim_res.shim_path, signed_python=shim_res.signed_python)
+    codex_rcpt = codex_drv.apply(codex_plan, deadline=Deadline.from_timeout(15.0))
+    assert codex_rcpt.outcome is OutcomeState.SUCCEEDED and codex_rcpt.verified is True
+    assert codex_drv.verify_readonly(codex_det).status == "healthy"
+
+    # 3. Even an unresolved symlink shim_path in an existing host config verifies healthy.
+    unresolved_shim = shim.shim_path_for(link_data)
+    assert str(unresolved_shim) != str(shim_res.shim_path)
+    agy_drv = hosts.AntigravityHostInstaller()
+    agy_det = agy_drv.detect()
+    agy_plan = agy_drv.plan(agy_det, shim_path=unresolved_shim, signed_python=shim_res.signed_python)
+    agy_rcpt = agy_drv.apply(agy_plan, deadline=Deadline.from_timeout(15.0))
+    assert agy_rcpt.outcome is OutcomeState.SUCCEEDED and agy_rcpt.verified is True
+    assert agy_drv.verify_readonly(agy_det).status == "healthy"
+
+    # 4. Security invariant preserved: replacing mindie_shim.py itself with a symlink MUST fail verify_readonly.
+    real_shim = shim_res.shim_path
+    decoy = tmp_path / "decoy_shim.py"
+    decoy.write_text(real_shim.read_text(encoding="utf-8"), encoding="utf-8")
+    real_shim.unlink()
+    real_shim.symlink_to(decoy)
+    bad_health = agy_drv.verify_readonly(agy_det)
+    assert bad_health.status == "misconfigured"
+    assert "missing or redirected" in bad_health.details
+
+
+@pytest.mark.tier1
+def test_bug55_codex_and_dsh_utf8_bom_configs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex config.toml and DSH cordis.patch.yml with UTF-8 BOM must apply, verify, and uninstall cleanly."""
+    import tomllib
+
+    data_dir = tmp_path / "data"
+    cfg_dir = tmp_path / "cfg"
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir(parents=True)
+    monkeypatch.setenv("MINDIE_DATA_HOME", str(data_dir))
+    monkeypatch.setenv("MINDIE_CONFIG_HOME", str(cfg_dir))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+    toml_path = codex_home / "config.toml"
+    toml_path.write_bytes(b'\xef\xbb\xbfmodel = "o3"\r\n[profiles.dev]\r\napproval_policy = "never"\r\n')
+
+    # Direct helper call with leading U+FEFF must strip BOM and produce valid TOML.
+    merged_direct = hosts._merge_codex_config_toml(
+        '\ufeffmodel = "o3"\n',
+        {"command": "python3", "args": ["-m", "mindie_agent", "mcp", "serve"]},
+    )
+    assert tomllib.loads(merged_direct)["model"] == "o3"
+
+    # Full Codex apply() -> verify_readonly() -> re-BOM verify_readonly() -> uninstall().
+    shim_res = shim.write_shim_and_wrapper(data_home=data_dir)
+    drv = hosts.CodexHostInstaller()
+    det = drv.detect()
+    plan = drv.plan(det, shim_path=shim_res.shim_path, signed_python=shim_res.signed_python)
+    rcpt = drv.apply(plan, deadline=Deadline.from_timeout(15.0))
+    assert rcpt.outcome is OutcomeState.SUCCEEDED and rcpt.verified is True, rcpt
+    assert drv.verify_readonly(det).status == "healthy"
+    assert tomllib.loads(toml_path.read_text(encoding="utf-8"))["model"] == "o3"
+
+    # Simulate user re-saving config.toml in Windows Notepad/PowerShell with UTF-8 BOM.
+    toml_path.write_bytes(b"\xef\xbb\xbf" + toml_path.read_bytes())
+    assert drv.verify_readonly(det).status == "healthy"
+    un_rcpt = drv.uninstall(det)
+    assert un_rcpt.outcome is OutcomeState.SUCCEEDED, un_rcpt
+    after_doc = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    assert after_doc["model"] == "o3"
+    assert "mcp_servers" not in after_doc
+
+    # Direct DSH profile patch helper also tolerates UTF-8 BOM.
+    dsh_merged = hosts._merge_dsh_profile_patch(
+        "\ufeff- op: add\n  path: /user\n  value: keep\n",
+        "- op: add\n  path: /mcp/mindie\n  value: ok\n",
+    )
+    assert "keep" in dsh_merged and "mindie" in dsh_merged
+
+
+@pytest.mark.tier0
+def test_doctor_verifies_registered_host_under_tight_budget(tmp_path, monkeypatch):
+    data_home = tmp_path / "data"
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    launcher = shim.write_shim_and_wrapper(data_home=data_home)
+    driver = hosts.CodexHostInstaller()
+    plan = driver.plan(driver.detect(), shim_path=launcher.shim_path, signed_python=launcher.signed_python)
+    receipt = driver.apply(plan, deadline=Deadline.from_timeout(5.0))
+    assert receipt.verified, receipt
+
+    report = doctor.run_doctor_checks(
+        data_home=data_home,
+        config_home=tmp_path / "cfg",
+        cache_home=tmp_path / "cache",
+        diagnostics_root=tmp_path / "diag",
+        timeout_s=5.0,
+    )
+    assert report.ok is True, report
+    check_names = [c.name for c in report.checks]
+    assert check_names.index("offload_readiness") < check_names.index("gh") < check_names.index("hosts")
+    by_host = {item.host_id: item for item in report.hosts}
+    assert set(by_host) == set(plugins_gen.load_ssot().hosts)
+    assert by_host["codex"].status == "healthy"
+    assert all(h.status != "misconfigured" for h in report.hosts), report.hosts
+
+
+@pytest.mark.tier0
+def test_doctor_windows_runtime_check_and_drvfs_config_cache_readonly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows runtime check (SAC/LongPaths/UTF-8) and extended DrvFS config/cache checks perform 0 disk writes."""
+    from mindie_agent.core.platform import PlatformKind
+
+    empty_root = tmp_path / "untouched_win"
+    data_home = empty_root / "data"
+    cfg_home = empty_root / "cfg"
+    cache_home = empty_root / "cache"
+    diag_root = empty_root / "diag"
+
+    win_item = doctor._check_windows_runtime(data_home, PlatformKind.WIN32)
+    assert win_item is not None
+    assert win_item.name == "windows_runtime"
+    assert "smart_app_control=" in win_item.details
+    assert "long_paths=" in win_item.details
+    assert "stdio=" in win_item.details
+    assert doctor._check_windows_runtime(data_home, PlatformKind.LINUX) is None
+
+    report = doctor.run_doctor_checks(
+        data_home=data_home,
+        config_home=cfg_home,
+        cache_home=cache_home,
+        diagnostics_root=diag_root,
+        host_installers={},
+        platform_kind=PlatformKind.WIN32,
+    )
+    by_name = {c.name: c for c in report.checks}
+    assert "windows_runtime" in by_name
+    assert by_name["windows_runtime"].status == win_item.status
+    assert not empty_root.exists()
+
+    # Extended DrvFS check catches config_home or cache_home residing on DrvFS using real mountinfo parsing.
+    if sys.platform.startswith("linux"):
+        mountinfo = tmp_path / "mountinfo"
+        mountinfo.write_text(
+            "40 31 0:32 / / rw - ext4 /dev/root rw\n"
+            "41 40 0:33 / /mnt/c rw - 9p C: rw\n",
+            encoding="utf-8",
+        )
+        with monkeypatch.context() as wsl_env:
+            wsl_env.setenv("WSL_DISTRO_NAME", "MindIE-Test")
+            drvfs_cfg = doctor._check_drvfs(
+                Path("/home/user/.local/share/mindie"),
+                Path("/home/user/.local/share/mindie/diag"),
+                config_home=Path("/mnt/c/Users/demo/.mindie"),
+                cache_home=Path("/home/user/.cache/mindie"),
+                mountinfo_path=mountinfo,
+            )
+            assert drvfs_cfg.status == "fail"
+            assert drvfs_cfg.error_code == "DRVFS_UNSUPPORTED"
+            assert "MINDIE_CONFIG_HOME=" in drvfs_cfg.details

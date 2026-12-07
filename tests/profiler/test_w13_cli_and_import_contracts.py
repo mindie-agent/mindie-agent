@@ -17,7 +17,6 @@ from io import StringIO
 from pathlib import Path
 
 import pytest
-
 from mindie_agent.profiler.cli.main import SUBCOMMANDS, main, run_cli
 from mindie_agent.profiler.sim_export import require_sim_export_services
 from mindie_agent.profiler.sources.errors import ProfilerUsageError
@@ -70,11 +69,9 @@ def test_profile_schema_and_help_use_the_alias_name():
 
 @pytest.mark.parametrize(("leaf", "option"), [
     ("abi", "--allowed-phy-ids"),
-    ("diff", "--campaign-dir"),
     ("run-plan", "--plan"),
     ("sku", "--sku"),
     ("subgraph", "--observations"),
-    ("pr-ab", "--overlay-id"),
 ])
 def test_bench_leaf_schema(leaf, option):
     stdout, stderr = StringIO(), StringIO()
@@ -84,19 +81,6 @@ def test_bench_leaf_schema(leaf, option):
     assert doc["command"] == f"mindie profiler bench {leaf}"
     assert option in {entry["name"] for entry in doc["options"]}
     assert stderr.getvalue() == ""
-
-
-def test_pr_ab_schema_matches_the_inline_execution_parser(capsys):
-    from mindie_agent.profiler.bench import pr_overlay
-
-    with pytest.raises(SystemExit) as exc:
-        pr_overlay.main(["--schema"])
-    assert exc.value.code == 0
-    native_doc = json.loads(capsys.readouterr().out)
-    native_doc["command"] = "mindie profiler bench pr-ab"
-    stdout = StringIO()
-    assert run_cli(["bench", "pr-ab", "--schema"], stdout=stdout) == 0
-    assert json.loads(stdout.getvalue()) == native_doc
 
 
 @pytest.mark.parametrize("command", ["inspect-op-abi", "inspect-op"])
@@ -164,20 +148,9 @@ def test_missing_sim_services_points_to_product_route():
     assert "python3 -m mindie_agent profiler export-sim-case" in message
 
 
-def test_pr_ab_parser_is_single_source_between_cli_and_bench():
-    from mindie_agent.profiler.bench import pr_overlay
-    from mindie_agent.profiler.cli import main as cli_main
-
-    assert not hasattr(cli_main, "_pr_ab_schema_parser")
-    parser = pr_overlay._pr_ab_parser()
-    option_flags = {opt for action in parser._actions for opt in action.option_strings}
-    assert {"--repo", "--base", "--candidate", "--overlay-id", "--installed-package-dir", "--trial-cmd"} <= option_flags
-
-
-def test_repro_op_and_inspect_op_abi_schemas_expose_python_and_page_size():
-    for command, flag in (("repro-op", "--python"), ("inspect-op-abi", "--page-size")):
-        stdout, stderr = StringIO(), StringIO()
-        assert run_cli([command, "--schema"], stdout=stdout, stderr=stderr) == 0
-        doc = json.loads(stdout.getvalue())
-        assert flag in {entry["name"] for entry in doc["options"]}
-        assert stderr.getvalue() == ""
+def test_inspect_op_abi_schema_exposes_page_size():
+    stdout, stderr = StringIO(), StringIO()
+    assert run_cli(["inspect-op-abi", "--schema"], stdout=stdout, stderr=stderr) == 0
+    doc = json.loads(stdout.getvalue())
+    assert "--page-size" in {entry["name"] for entry in doc["options"]}
+    assert stderr.getvalue() == ""

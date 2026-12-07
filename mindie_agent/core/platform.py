@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import ntpath
 import os
 import re
@@ -28,12 +29,56 @@ import stat
 import struct
 import sys
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import Enum
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, cast
 from urllib.parse import quote
+
+if TYPE_CHECKING:
+    from enum import StrEnum
+else:
+    try:
+        from enum import StrEnum
+    except ImportError:
+        # Remote zipapps also run on Python 3.8–3.10.
+        class StrEnum(str, Enum):  # noqa: UP042 - Python 3.8–3.10 has no StrEnum.
+            __str__ = str.__str__
+
+
+_R = TypeVar("_R", covariant=True)
+
+
+class _NativeFunction(Protocol[_R]):
+    """A ctypes function with a return type determined by its configured restype."""
+
+    argtypes: Sequence[object]
+    restype: type[object]
+
+    def __call__(self, *args: object) -> _R: ...
+
+
+def _native_pointer(pointee: type[object]) -> type[object]:
+    return cast("Callable[[type[object]], type[object]]", ctypes.POINTER)(pointee)
+
+
+class _WindowsRegistry(Protocol):
+    HKEY_LOCAL_MACHINE: int
+
+    def OpenKey(self, key: int, sub_key: str) -> AbstractContextManager[object]: ...
+    def QueryValueEx(self, key: object, value_name: str) -> tuple[object, int]: ...
+
+
+class _WindowsCtypes(Protocol):
+    # These attributes exist at runtime only on Windows, including when loaded lazily.
+    def WinDLL(self, name: str, *, use_last_error: bool = False) -> ctypes.CDLL: ...
+    def get_last_error(self) -> int: ...
+
+
+_WINDOWS_CTYPES = cast(_WindowsCtypes, ctypes)
+
 
 __all__ = (
     "LocalRamCheckResult",
@@ -43,6 +88,7 @@ __all__ = (
     "check_local_ram_circuit_breaker",
     "check_win_path_budget",
     "current_platform",
+    "darwin_memory_pressure_reason",
     "is_pe_binary",
     "is_subpath",
     "is_win_long_paths_enabled",
@@ -73,6 +119,10 @@ _MOUNTINFO_PATH = Path("/proc/self/mountinfo")
 _WSL_INTEROP_PATH = Path("/proc/sys/fs/binfmt_misc/WSLInterop")
 _PROC_VERSION_PATH = Path("/proc/version")
 _PROC_MEMINFO_PATH = Path("/proc/meminfo")
+_PROC_SELF_CGROUP_PATH = Path("/proc/self/cgroup")
+_CGROUP_V2_ROOT = Path("/sys/fs/cgroup")
+_DARWIN_VM_PRESSURE_WARN = 2
+_DARWIN_VM_PRESSURE_CRITICAL = 4
 
 _DRVFS_TYPES = frozenset({"9p", "drvfs"})
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
@@ -102,14 +152,16 @@ def _notify_degraded(code: str, detail: str) -> None:
     cb: object = _DEGRADED_HOOK
     if cb is None:
         obs_mod = sys.modules.get("mindie_agent.core.observability")
-        cb = getattr(obs_mod, "record_degraded", None) if obs_mod is not None else None
+        cb = cast("Mapping[str, object]", vars(obs_mod)).get("record_degraded") if obs_mod is not None else None
     if callable(cb):
         try:
-            cb(code, detail)
+            cast("Callable[[str, str], None]", cb)(code, detail)
         except TimeoutError:
             raise
-        except Exception:  # dfx-allow: diagnostic-sink-isolation (degraded hook must not break platform probes)
-            return
+        except Exception as exc:
+            logging.getLogger(__name__).warning("platform_observer_failed: %s", type(exc).__name__)
+    else:
+        logging.getLogger(__name__).warning("%s: %s", code, detail)
 
 
 class PlatformProbeError(RuntimeError):
@@ -127,12 +179,12 @@ class PlatformKind(StrEnum):
     WIN32 = "win32"
 
 
-SwapMetricKind = Literal["swap", "commit_charge"]
+SwapMetricKind = Literal["swap", "commit_charge", "darwin_dynamic_swap"]
 
 
 @dataclass(frozen=True, slots=True)
 class LocalSwapUsage:
-    """Cross-OS local swap (Linux/WSL2/macOS) or Windows commit-charge snapshot (zero subprocesses)."""
+    """Local swap or Windows commit telemetry. Darwin used_pct is relative to physical RAM."""
 
     total_bytes: int
     used_bytes: int
@@ -145,11 +197,12 @@ class LocalSwapUsage:
     commit_free_bytes: int = 0
     commit_used_pct: float = 0.0
     pagefile_total_bytes: int = 0
+    vm_pressure_level: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class LocalRamCheckResult:
-    """On-demand local RAM + swap/commit pressure check result (never called on hot paths)."""
+    """Local RAM and pressure check. Darwin swap_used_pct is relative to physical RAM."""
 
     ok: bool
     available_bytes: int
@@ -166,40 +219,61 @@ class LocalRamCheckResult:
     commit_total_bytes: int = 0
     commit_used_bytes: int = 0
     commit_used_pct: float = 0.0
+    vm_pressure_level: int = 0
 
 
-def _is_wsl_environment() -> bool:
+def _is_wsl_environment(
+    *,
+    interop_path: Path | None = None,
+    proc_version_path: Path | None = None,
+) -> bool:
     if os.environ.get("WSL_DISTRO_NAME"):
         return True
+    eff_interop = _WSL_INTEROP_PATH if interop_path is None else interop_path
+    eff_version = _PROC_VERSION_PATH if proc_version_path is None else proc_version_path
     try:
-        if _WSL_INTEROP_PATH.exists():
+        if eff_interop.exists():
             return True
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _notify_degraded("wsl_interop_probe_failed", f"{type(exc).__name__} (errno={exc.errno})")
         return False
     try:
-        version_text = _PROC_VERSION_PATH.read_text(encoding="utf-8", errors="ignore").lower()
+        version_text = eff_version.read_text(encoding="utf-8", errors="ignore").lower()
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _notify_degraded("wsl_proc_version_read_failed", f"{type(exc).__name__} (errno={exc.errno})")
         return False
     return "microsoft" in version_text
 
 
-def current_platform() -> PlatformKind:
+def current_platform(
+    *,
+    interop_path: Path | None = None,
+    proc_version_path: Path | None = None,
+) -> PlatformKind:
     """Detect the current host platform without spawning subprocesses."""
-    if sys.platform == "darwin":
+    host_platform = sys.platform
+    if host_platform == "darwin":
         return PlatformKind.DARWIN
-    if sys.platform == "win32":
+    if host_platform == "win32":
         return PlatformKind.WIN32
-    if sys.platform.startswith("linux"):
-        return PlatformKind.WSL2 if _is_wsl_environment() else PlatformKind.LINUX
+    if host_platform.startswith("linux"):
+        return (
+            PlatformKind.WSL2
+            if _is_wsl_environment(interop_path=interop_path, proc_version_path=proc_version_path)
+            else PlatformKind.LINUX
+        )
     return PlatformKind.LINUX
 
 
 def _unescape_mount_path(raw: str) -> str:
-    return _MOUNTINFO_OCTAL_RE.sub(lambda m: chr(int(m.group(1), 8)), raw)
+    def unescape(match: re.Match[str]) -> str:
+        return chr(int(cast(str, match.group(1)), 8))
+
+    return _MOUNTINFO_OCTAL_RE.sub(unescape, raw)
 
 
 def _parse_mountinfo_text(content: str) -> tuple[tuple[str, str], ...]:
@@ -260,6 +334,15 @@ def is_wsl_drvfs(path: Path | str, *, mountinfo_path: Path | None = None) -> boo
     return fs_type in _DRVFS_TYPES
 
 
+class _WinStat(Protocol):
+    st_reparse_tag: int
+    st_file_attributes: int
+
+
+class _WindowsOSError(Protocol):
+    winerror: int | None
+
+
 def is_windowsapps_stub(path: Path | str) -> bool:
     """Return True if path is a zero-byte or reparse-point stub inside WindowsApps."""
     normalized = strip_extended_path_prefix(path).replace("\\", "/")
@@ -270,18 +353,25 @@ def is_windowsapps_stub(path: Path | str) -> bool:
         st = os.lstat(path)
     except TimeoutError:
         raise
-    except PermissionError:
-        return True
-    except OSError:
+    except OSError as exc:
+        if sys.platform == "win32":
+            try:
+                if cast(_WindowsOSError, exc).winerror in {5, 1920}:
+                    return True
+            except AttributeError:
+                # OSError instances created without a Win32 error code lack winerror.
+                _notify_degraded("windowsapps_stub_probe_failed", type(exc).__name__)
+                return False
+        _notify_degraded("windowsapps_stub_probe_failed", type(exc).__name__)
         return False
     if st.st_size == 0:
         return True
     if stat.S_ISLNK(st.st_mode):
         return True
-    if getattr(st, "st_reparse_tag", 0) != 0:
-        return True
-    file_attrs = getattr(st, "st_file_attributes", 0)
-    return bool(file_attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+    if os.name != "nt":
+        return False
+    win_stat = cast(_WinStat, st)
+    return win_stat.st_reparse_tag != 0 or bool(win_stat.st_file_attributes & _FILE_ATTRIBUTE_REPARSE_POINT)
 
 
 def is_pe_binary_header(header: bytes) -> bool:
@@ -296,7 +386,8 @@ def is_pe_binary(path: Path | str) -> bool:
             return is_pe_binary_header(fh.read(2))
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _notify_degraded("pe_header_read_failed", f"{type(exc).__name__} (errno={exc.errno})")
         return False
 
 
@@ -307,27 +398,28 @@ def verify_pe32_gui_subsystem(path: Path | str) -> bool:
             dos_header = fh.read(0x40)
             if len(dos_header) < 0x40 or dos_header[:2] != b"MZ":
                 return False
-            (pe_offset,) = struct.unpack_from("<I", dos_header, 0x3C)
+            (pe_offset,) = cast("tuple[int]", struct.unpack_from("<I", dos_header, 0x3C))
             if pe_offset < 0x40 or pe_offset > _MAX_PE_HEADER_OFFSET:
                 return False
             fh.seek(pe_offset)
             pe_and_coff = fh.read(24)
             if len(pe_and_coff) < 24 or pe_and_coff[:4] != b"PE\x00\x00":
                 return False
-            (opt_header_size,) = struct.unpack_from("<H", pe_and_coff, 20)
+            (opt_header_size,) = cast("tuple[int]", struct.unpack_from("<H", pe_and_coff, 20))
             if opt_header_size < 70:
                 return False
             opt_head = fh.read(70)
             if len(opt_head) < 70:
                 return False
-            (magic,) = struct.unpack_from("<H", opt_head, 0)
+            (magic,) = cast("tuple[int]", struct.unpack_from("<H", opt_head, 0))
             if magic not in (_PE32_MAGIC, _PE32_PLUS_MAGIC):
                 return False
-            (subsystem,) = struct.unpack_from("<H", opt_head, 68)
+            (subsystem,) = cast("tuple[int]", struct.unpack_from("<H", opt_head, 68))
             return subsystem == _IMAGE_SUBSYSTEM_WINDOWS_GUI
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _notify_degraded("pe_subsystem_read_failed", f"{type(exc).__name__} (errno={exc.errno})")
         return False
 
 
@@ -338,7 +430,8 @@ def is_wsl_windows_shim(path: Path | str) -> bool:
             head = fh.read(512)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _notify_degraded("wsl_shim_read_failed", f"{type(exc).__name__} (errno={exc.errno})")
         return False
     if not head:
         return False
@@ -360,11 +453,14 @@ def _is_candidate_usable(cand: Path, plat: PlatformKind, mountinfo_path: Path) -
             return False
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _notify_degraded("executable_probe_failed", f"{type(exc).__name__} (errno={exc.errno})")
         return False
     if is_windowsapps_stub(cand):
         return False
     if plat is PlatformKind.WIN32:
+        if not cand.suffix:
+            return is_pe_binary(cand)
         return True
     if not os.access(cand, os.X_OK):
         return False
@@ -389,18 +485,43 @@ def _candidate_names(name: str, plat: PlatformKind, pathext_env: str) -> tuple[s
     lower_name = name.lower()
     if any(lower_name.endswith(ext.lower()) for ext in exts):
         return (name,)
-    return tuple([name, *(f"{name}{ext}" for ext in exts)])
+    # On Windows, PATHEXT candidates (.EXE/.CMD/.BAT/...) MUST precede extensionless files
+    # so npm POSIX shims (e.g. `codex` next to `codex.cmd`) never shadow executable wrappers.
+    return tuple([*(f"{name}{ext}" for ext in exts), name])
+
+
+def _lookup_env_value(env: Mapping[str, str], key: str, *, case_insensitive: bool) -> str:
+    if key in env:
+        return env[key]
+    if not case_insensitive:
+        return ""
+    folded = key.casefold()
+    for env_key, env_val in env.items():
+        if env_key.casefold() == folded:
+            return env_val
+    return ""
 
 
 def which_native(
-    name: str, *, extra_dirs: Sequence[Path] = (), mountinfo_path: Path = _MOUNTINFO_PATH
+    name: str,
+    *,
+    extra_dirs: Sequence[Path] = (),
+    mountinfo_path: Path = _MOUNTINFO_PATH,
+    platform_override: PlatformKind | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> Path | None:
     """Locate a native executable on PATH, skipping WindowsApps stubs and WSL2 /mnt PE/shim binaries."""
     if not name:
         return None
-    plat = current_platform()
-    path_env = os.environ.get("PATH", "")
-    pathext_env = os.environ.get("PATHEXT", "") if plat is PlatformKind.WIN32 else ""
+    plat = current_platform() if platform_override is None else platform_override
+    active_env = os.environ if env is None else env
+    case_insensitive = plat is PlatformKind.WIN32
+    path_env = _lookup_env_value(active_env, "PATH", case_insensitive=case_insensitive)
+    pathext_env = (
+        _lookup_env_value(active_env, "PATHEXT", case_insensitive=True)
+        if plat is PlatformKind.WIN32
+        else ""
+    )
     extra_tuple = tuple(str(d) for d in extra_dirs)
     mount_signature = _mountinfo_signature(mountinfo_path) if plat is PlatformKind.WSL2 else None
     cache_key = (name, extra_tuple, path_env, pathext_env, plat.value, mount_signature)
@@ -418,7 +539,13 @@ def which_native(
     has_sep = os.sep in name or (os.altsep is not None and os.altsep in name)
     if has_sep:
         direct = Path(name)
-        if _is_candidate_usable(direct, plat, mountinfo_path):
+        if plat is PlatformKind.WIN32 and not direct.suffix:
+            for cand_name in _candidate_names(direct.name, plat, pathext_env):
+                candidate = direct.parent / cand_name
+                if _is_candidate_usable(candidate, plat, mountinfo_path):
+                    found = candidate
+                    break
+        elif _is_candidate_usable(direct, plat, mountinfo_path):
             found = direct
     else:
         search_dirs = [Path(d) for d in extra_dirs]
@@ -454,10 +581,16 @@ def strip_extended_path_prefix(path: Path | str) -> str:
     return text
 
 
-def to_win_extended_path(path: Path | str, *, force: bool = False) -> str:
+def to_win_extended_path(
+    path: Path | str,
+    *,
+    force: bool = False,
+    platform_override: PlatformKind | None = None,
+) -> str:
     """Prefix Windows paths >=240 chars with \\\\?\\ (or \\\\?\\UNC\\) for MAX_PATH safety."""
     text = str(path)
-    if not force and current_platform() is not PlatformKind.WIN32:
+    plat = current_platform() if platform_override is None else platform_override
+    if not force and plat is not PlatformKind.WIN32:
         return text
     if text.startswith("\\\\?\\"):
         return text
@@ -483,20 +616,23 @@ def is_win_long_paths_enabled() -> bool:
     """Return True on POSIX or when Windows HKLM LongPathsEnabled == 1."""
     if current_platform() is not PlatformKind.WIN32:
         return True
-    if sys.platform != "win32":
+    host_platform = sys.platform
+    if host_platform != "win32":
         return False
     try:
         import winreg
 
-        with winreg.OpenKey(
-            winreg.HKEY_LOCAL_MACHINE,
+        registry = cast(_WindowsRegistry, winreg)
+        with registry.OpenKey(
+            registry.HKEY_LOCAL_MACHINE,
             r"SYSTEM\CurrentControlSet\Control\FileSystem",
         ) as key:
-            val, _ = winreg.QueryValueEx(key, "LongPathsEnabled")
-            return int(val) == 1
+            val, _ = registry.QueryValueEx(key, "LongPathsEnabled")
+            return int(cast("int | str | bytes", val)) == 1
     except TimeoutError:
         raise
-    except (ImportError, OSError, ValueError):
+    except (ImportError, OSError, ValueError) as exc:
+        _notify_degraded("windows_long_paths_probe_failed", f"{type(exc).__name__} (errno={exc.errno if isinstance(exc, OSError) else None})")
         return False
 
 
@@ -504,9 +640,13 @@ def check_win_path_budget(
     data_home: Path | str,
     *,
     max_len: int = 110,
+    platform_override: PlatformKind | None = None,
+    long_paths_enabled: bool | None = None,
 ) -> tuple[bool, str | None]:
     """Preflight check whether data_home fits Win11 MAX_PATH budget when LongPathsEnabled=0."""
-    if current_platform() is not PlatformKind.WIN32 or is_win_long_paths_enabled():
+    plat = current_platform() if platform_override is None else platform_override
+    lp_enabled = is_win_long_paths_enabled() if long_paths_enabled is None else long_paths_enabled
+    if plat is not PlatformKind.WIN32 or lp_enabled:
         return (True, None)
     cleaned = strip_extended_path_prefix(data_home)
     if len(cleaned) <= max_len:
@@ -559,15 +699,17 @@ def is_subpath(child: Path | str, root: Path | str) -> bool:
     root_norm = path_identity(root)
     try:
         common = os.path.commonpath([child_norm, root_norm])
-    except ValueError:
+    except ValueError as exc:
+        _notify_degraded("path_comparison_failed", type(exc).__name__)
         return False
     return common == root_norm
 
 
-def resolve_git() -> Path | None:
+def resolve_git(*, platform_override: PlatformKind | None = None) -> Path | None:
     """Locate the native git executable without spawning any subprocess."""
+    plat = current_platform() if platform_override is None else platform_override
     extra: list[Path] = []
-    if current_platform() is PlatformKind.WIN32:
+    if plat is PlatformKind.WIN32:
         for env_key, sub in (
             ("ProgramFiles", Path("Git") / "cmd"),
             ("ProgramFiles(x86)", Path("Git") / "cmd"),
@@ -580,7 +722,7 @@ def resolve_git() -> Path | None:
             base = os.environ.get(env_key)
             if base:
                 extra.append(Path(base) / sub)
-    return which_native("git", extra_dirs=tuple(extra))
+    return which_native("git", extra_dirs=tuple(extra), platform_override=platform_override)
 
 
 def resolve_config_home() -> Path:
@@ -691,7 +833,61 @@ def _read_linux_meminfo(meminfo_path: Path | None = None) -> tuple[int, int]:
     )
 
 
+def _read_linux_memory_budget(
+    *,
+    meminfo_path: Path | None = None,
+    cgroup_path: Path | None = None,
+    cgroup_root: Path | None = None,
+) -> tuple[int, int]:
+    total, available = _read_linux_meminfo(meminfo_path)
+    eff_cgroup_path = _PROC_SELF_CGROUP_PATH if cgroup_path is None else cgroup_path
+    eff_cgroup_root = _CGROUP_V2_ROOT if cgroup_root is None else cgroup_root
+    try:
+        memberships = eff_cgroup_path.read_text(encoding="utf-8", errors="surrogateescape").splitlines()
+        member = next((line[3:] for line in memberships if line.startswith("0::")), None)
+        if member is None:
+            return total, available
+        relative = Path(member.lstrip("/"))
+        if ".." in relative.parts:
+            raise ValueError(f"Cgroup membership escapes the mounted hierarchy: {member}")
+        group = eff_cgroup_root / relative if str(relative) not in ("", ".") else eff_cgroup_root
+        for ancestor in (group, *group.parents):
+            limit_path = ancestor / "memory.max"
+            try:
+                limit = limit_path.read_text(encoding="ascii").strip()
+            except FileNotFoundError:
+                # The memory controller can be absent at a level, including the root.
+                limit = "max"
+            if limit != "max":
+                usage = (ancestor / "memory.current").read_text(encoding="ascii").strip()
+                if not (limit.isdecimal() and usage.isdecimal()):
+                    raise ValueError(f"Invalid cgroup memory counters at {ancestor}")
+                total = min(total, int(limit))
+                available = min(available, max(0, int(limit) - int(usage)))
+            if ancestor == eff_cgroup_root:
+                break
+    except TimeoutError:
+        raise
+    except (OSError, ValueError) as exc:
+        raise PlatformProbeError(
+            "PHYSICAL_MEMORY_PROBE_UNAVAILABLE", f"Cannot read cgroup v2 memory budget: {exc}",
+        ) from exc
+    return total, available
+
+
+class _CFieldOffset(Protocol):
+    offset: int
+
+
+class _DarwinVMStatisticsLayout(Protocol):
+    purgeable_count: _CFieldOffset
+
+
 class _DarwinVMStatistics64(ctypes.Structure):
+    free_count: int
+    inactive_count: int
+    purgeable_count: int
+
     _fields_ = [
         ("free_count", ctypes.c_uint32),
         ("active_count", ctypes.c_uint32),
@@ -723,11 +919,12 @@ class _DarwinVMStatistics64(ctypes.Structure):
 def _load_darwin_memory_library(error_code: str) -> ctypes.CDLL:
     try:
         lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-        lib.sysctlbyname.argtypes = [
-            ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+        sysctlbyname = cast("_NativeFunction[int]", lib.sysctlbyname)
+        sysctlbyname.argtypes = [
+            ctypes.c_char_p, ctypes.c_void_p, _native_pointer(ctypes.c_size_t),
             ctypes.c_void_p, ctypes.c_size_t,
         ]
-        lib.sysctlbyname.restype = ctypes.c_int
+        sysctlbyname.restype = ctypes.c_int
     except TimeoutError:
         raise
     except (OSError, AttributeError) as exc:
@@ -735,14 +932,24 @@ def _load_darwin_memory_library(error_code: str) -> ctypes.CDLL:
     return lib
 
 
-def _read_darwin_sysctl(lib: ctypes.CDLL, name: bytes, value, error_code: str) -> None:
+def _read_darwin_sysctl(
+    lib: ctypes.CDLL, name: bytes, value: ctypes.Structure | ctypes.c_uint64 | ctypes.c_int32, error_code: str,
+) -> None:
     size = ctypes.c_size_t(ctypes.sizeof(value))
     ctypes.set_errno(0)
-    result = lib.sysctlbyname(name, ctypes.byref(value), ctypes.byref(size), None, 0)
+    result = cast("_NativeFunction[int]", lib.sysctlbyname)(name, ctypes.byref(value), ctypes.byref(size), None, 0)
     if result != 0 or size.value != ctypes.sizeof(value):
         raise PlatformProbeError(
             error_code, f"Darwin {name!r} probe failed (status={result}, errno={ctypes.get_errno()}, size={size.value})",
         )
+
+
+def _read_darwin_physical_total(lib: ctypes.CDLL, error_code: str) -> int:
+    total = ctypes.c_uint64()
+    _read_darwin_sysctl(lib, b"hw.memsize", total, error_code)
+    if not total.value:
+        raise PlatformProbeError(error_code, "Darwin physical memory total is zero")
+    return total.value
 
 
 def _read_darwin_memory() -> tuple[int, int]:
@@ -750,37 +957,44 @@ def _read_darwin_memory() -> tuple[int, int]:
     lib = _load_darwin_memory_library(error_code)
     try:
         lib.mach_host_self.restype = ctypes.c_uint32
-        lib.host_page_size.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_size_t)]
-        lib.host_page_size.restype = ctypes.c_int
-        lib.host_statistics64.argtypes = [
-            ctypes.c_uint32, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+        host_page_size = cast("_NativeFunction[int]", lib.host_page_size)
+        host_page_size.argtypes = [ctypes.c_uint32, _native_pointer(ctypes.c_size_t)]
+        host_page_size.restype = ctypes.c_int
+        host_statistics64 = cast("_NativeFunction[int]", lib.host_statistics64)
+        host_statistics64.argtypes = [
+            ctypes.c_uint32, ctypes.c_int, ctypes.c_void_p, _native_pointer(ctypes.c_uint32),
         ]
-        lib.host_statistics64.restype = ctypes.c_int
+        host_statistics64.restype = ctypes.c_int
     except AttributeError as exc:
         raise PlatformProbeError(error_code, f"Darwin memory API unavailable: {exc}") from exc
 
-    total = ctypes.c_uint64()
-    _read_darwin_sysctl(lib, b"hw.memsize", total, error_code)
-    host = lib.mach_host_self()
+    total = _read_darwin_physical_total(lib, error_code)
+    host = cast("_NativeFunction[int]", lib.mach_host_self)()
     page_size = ctypes.c_size_t()
-    result = lib.host_page_size(host, ctypes.byref(page_size))
+    result = host_page_size(host, ctypes.byref(page_size))
     if result != 0 or not page_size.value:
         raise PlatformProbeError(error_code, f"Darwin host_page_size failed (status={result})")
     vm_stat = _DarwinVMStatistics64()
     word_size = ctypes.sizeof(ctypes.c_uint32)
     count = ctypes.c_uint32(ctypes.sizeof(vm_stat) // word_size)
-    result = lib.host_statistics64(host, 4, ctypes.byref(vm_stat), ctypes.byref(count))
-    if result != 0 or count.value * word_size <= _DarwinVMStatistics64.purgeable_count.offset:
+    result = host_statistics64(host, 4, ctypes.byref(vm_stat), ctypes.byref(count))
+    if result != 0 or count.value * word_size <= cast(_DarwinVMStatisticsLayout, _DarwinVMStatistics64).purgeable_count.offset:
         raise PlatformProbeError(
             error_code, f"Darwin host_statistics64 failed (status={result}, count={count.value})",
         )
     available = (vm_stat.free_count + vm_stat.inactive_count + vm_stat.purgeable_count) * page_size.value
-    if not total.value or available > total.value:
+    if available > total:
         raise PlatformProbeError(error_code, "Inconsistent Darwin physical memory counters")
-    return total.value, available
+    return total, available
 
 
 class _WinMemoryStatusEx(ctypes.Structure):
+    dwLength: int
+    ullTotalPhys: int
+    ullAvailPhys: int
+    ullTotalPageFile: int
+    ullAvailPageFile: int
+
     _fields_ = [
         ("dwLength", ctypes.c_uint32),
         ("dwMemoryLoad", ctypes.c_uint32),
@@ -796,19 +1010,19 @@ class _WinMemoryStatusEx(ctypes.Structure):
 
 def _read_win32_memory_status(error_code: str) -> _WinMemoryStatusEx:
     try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        probe = kernel32.GlobalMemoryStatusEx
+        kernel32 = _WINDOWS_CTYPES.WinDLL("kernel32", use_last_error=True)
+        probe = cast("_NativeFunction[int]", kernel32.GlobalMemoryStatusEx)
     except TimeoutError:
         raise
     except (OSError, AttributeError) as exc:
         raise PlatformProbeError(error_code, f"GlobalMemoryStatusEx unavailable: {exc}") from exc
-    probe.argtypes = [ctypes.POINTER(_WinMemoryStatusEx)]
+    probe.argtypes = [_native_pointer(cast("type[ctypes.Structure]", _WinMemoryStatusEx))]
     probe.restype = ctypes.c_int
     status = _WinMemoryStatusEx()
     status.dwLength = ctypes.sizeof(status)
     if not probe(ctypes.byref(status)):
         raise PlatformProbeError(
-            error_code, f"GlobalMemoryStatusEx failed (winerror={ctypes.get_last_error()})",
+            error_code, f"GlobalMemoryStatusEx failed (winerror={_WINDOWS_CTYPES.get_last_error()})",
         )
     return status
 
@@ -832,6 +1046,10 @@ def _read_linux_swapinfo(meminfo_path: Path | None = None) -> tuple[int, int, in
 class _DarwinXswUsage(ctypes.Structure):
     """macOS <sys/sysctl.h> struct xsw_usage returned by sysctlbyname('vm.swapusage')."""
 
+    xsu_total: int
+    xsu_avail: int
+    xsu_used: int
+
     _fields_ = [
         ("xsu_total", ctypes.c_uint64),
         ("xsu_avail", ctypes.c_uint64),
@@ -841,7 +1059,7 @@ class _DarwinXswUsage(ctypes.Structure):
     ]
 
 
-def _read_darwin_swap() -> tuple[int, int, int]:
+def _read_darwin_swap() -> LocalSwapUsage:
     code = "SWAP_PROBE_UNAVAILABLE"
     lib = _load_darwin_memory_library(code)
     xsw = _DarwinXswUsage()
@@ -849,7 +1067,31 @@ def _read_darwin_swap() -> tuple[int, int, int]:
     total, used, free = xsw.xsu_total, xsw.xsu_used, xsw.xsu_avail
     if used > total or free > total:
         raise PlatformProbeError(code, "Inconsistent Darwin swap counters")
-    return total, used, free
+    pressure = ctypes.c_int32()
+    _read_darwin_sysctl(lib, b"kern.memorystatus_vm_pressure_level", pressure, code)
+    phys_total = _read_darwin_physical_total(lib, code)
+    # Dynamic swapfile allocation measures current backing space. Use physical RAM for pressure.
+    return LocalSwapUsage(
+        total_bytes=total,
+        used_bytes=used,
+        free_bytes=free,
+        used_pct=used / phys_total * 100.0,
+        platform=PlatformKind.DARWIN,
+        metric_kind="darwin_dynamic_swap",
+        vm_pressure_level=pressure.value,
+    )
+
+
+def darwin_memory_pressure_reason(
+    vm_pressure_level: int, swap_used_pct: float, max_swap_used_pct: float,
+) -> str | None:
+    """Describe Darwin pressure when the kernel warns or swap exceeds the RAM-relative limit."""
+    if vm_pressure_level >= _DARWIN_VM_PRESSURE_WARN:
+        level = "CRITICAL" if vm_pressure_level >= _DARWIN_VM_PRESSURE_CRITICAL else "WARN"
+        return f"Local macOS kernel memory pressure is {level} (level {vm_pressure_level})"
+    if swap_used_pct >= max_swap_used_pct:
+        return f"Local macOS swap uses {swap_used_pct:.1f}% of physical RAM (limit {max_swap_used_pct:.0f}%)"
+    return None
 
 
 def _read_win32_commit_charge() -> tuple[int, int, int, int]:
@@ -861,7 +1103,11 @@ def _read_win32_commit_charge() -> tuple[int, int, int, int]:
     return total, total - free, free, max(0, total - phys_total)
 
 
-def read_local_swap_usage(plat: PlatformKind | None = None) -> LocalSwapUsage:
+def read_local_swap_usage(
+    plat: PlatformKind | None = None,
+    *,
+    meminfo_path: Path | None = None,
+) -> LocalSwapUsage:
     """Read cross-OS local swap (POSIX) or Windows virtual commit-charge telemetry without subprocesses."""
     active_plat = current_platform() if plat is None else plat
     if active_plat is PlatformKind.WIN32:
@@ -881,9 +1127,8 @@ def read_local_swap_usage(plat: PlatformKind | None = None) -> LocalSwapUsage:
             pagefile_total_bytes=pagefile_total,
         )
     if active_plat is PlatformKind.DARWIN:
-        total, used, free = _read_darwin_swap()
-    else:
-        total, used, free = _read_linux_swapinfo()
+        return _read_darwin_swap()
+    total, used, free = _read_linux_swapinfo(meminfo_path)
     used_pct = round((used / total) * 100.0, 2) if total > 0 else 0.0
     return LocalSwapUsage(
         total_bytes=total,
@@ -895,35 +1140,70 @@ def read_local_swap_usage(plat: PlatformKind | None = None) -> LocalSwapUsage:
     )
 
 
-def _read_memory_bytes(plat: PlatformKind | None = None) -> tuple[int, int]:
+def _read_memory_bytes(
+    plat: PlatformKind | None = None,
+    *,
+    meminfo_path: Path | None = None,
+    cgroup_path: Path | None = None,
+    cgroup_root: Path | None = None,
+) -> tuple[int, int]:
     active_plat = current_platform() if plat is None else plat
     if active_plat is PlatformKind.DARWIN:
         return _read_darwin_memory()
     if active_plat is PlatformKind.WIN32:
         return _read_win32_memory()
-    return _read_linux_meminfo()
+    return _read_linux_memory_budget(
+        meminfo_path=meminfo_path,
+        cgroup_path=cgroup_path,
+        cgroup_root=cgroup_root,
+    )
 
 
 def check_local_ram_circuit_breaker(
     *,
     min_available_bytes: int = 2 * 1024 * 1024 * 1024,
     max_swap_used_pct: float = 80.0,
+    platform_override: PlatformKind | None = None,
+    meminfo_path: Path | None = None,
+    cgroup_path: Path | None = None,
+    cgroup_root: Path | None = None,
+    memory_snapshot: tuple[int, int] | None = None,
+    swap_snapshot: LocalSwapUsage | None = None,
 ) -> LocalRamCheckResult:
     """Pre-flight check local available RAM and swap/commit saturation before heavy local compute tasks."""
     if min_available_bytes < 0:
         raise ValueError(f"min_available_bytes must be >= 0, got {min_available_bytes}")
     if max_swap_used_pct <= 0.0 or max_swap_used_pct > 100.0:
         raise ValueError(f"max_swap_used_pct must be in (0, 100], got {max_swap_used_pct}")
-    plat = current_platform()
-    total_bytes, avail_bytes = _read_memory_bytes(plat)
-    swap = read_local_swap_usage(plat)
-    ram_ok = avail_bytes >= min_available_bytes
-    is_commit_metric = swap.metric_kind == "commit_charge"
-    swap_saturated = (
-        swap.commit_total_bytes > 0 and swap.commit_used_pct >= max_swap_used_pct
-        if is_commit_metric
-        else swap.total_bytes > 0 and swap.used_pct >= max_swap_used_pct
+    plat = current_platform() if platform_override is None else platform_override
+    total_bytes, avail_bytes = (
+        memory_snapshot
+        if memory_snapshot is not None
+        else _read_memory_bytes(
+            plat,
+            meminfo_path=meminfo_path,
+            cgroup_path=cgroup_path,
+            cgroup_root=cgroup_root,
+        )
     )
+    swap = swap_snapshot if swap_snapshot is not None else read_local_swap_usage(plat, meminfo_path=meminfo_path)
+    ram_ok = avail_bytes >= min_available_bytes
+    is_darwin_metric = swap.metric_kind == "darwin_dynamic_swap"
+    is_commit_metric = swap.metric_kind == "commit_charge"
+    darwin_pressure = None
+    if is_darwin_metric:
+        darwin_pressure = darwin_memory_pressure_reason(swap.vm_pressure_level, swap.used_pct, max_swap_used_pct)
+        swap_saturated = darwin_pressure is not None
+    elif is_commit_metric:
+        swap_saturated = swap.commit_total_bytes > 0 and swap.commit_used_pct >= max_swap_used_pct
+    else:
+        # Linux can leave cold pages in swap even when physical RAM is plentiful.
+        ample_ram = (
+            plat in (PlatformKind.LINUX, PlatformKind.WSL2)
+            and avail_bytes >= max(32 * 1024**3, 4 * min_available_bytes)
+            and avail_bytes * 4 >= total_bytes
+        )
+        swap_saturated = not ample_ram and swap.total_bytes > 0 and swap.used_pct >= max_swap_used_pct
     ok = ram_ok and not swap_saturated
     remediation: str | None = None
     if not ok:
@@ -932,10 +1212,12 @@ def check_local_ram_circuit_breaker(
             avail_gib = avail_bytes / (1024**3)
             req_gib = min_available_bytes / (1024**3)
             parts.append(
-                f"local available RAM ({avail_gib:.2f} GiB) is below required minimum ({req_gib:.2f} GiB)"
+                f"Local available RAM ({avail_gib:.2f} GiB) is below required minimum ({req_gib:.2f} GiB)"
             )
         if swap_saturated:
-            if is_commit_metric:
+            if darwin_pressure is not None:
+                parts.append(darwin_pressure)
+            elif is_commit_metric:
                 commit_used_gib = swap.commit_used_bytes / (1024**3)
                 commit_tot_gib = swap.commit_total_bytes / (1024**3)
                 parts.append(
@@ -949,8 +1231,9 @@ def check_local_ram_circuit_breaker(
                     f"local swap utilization is saturated ({swap.used_pct:.1f}% >= {max_swap_used_pct:.0f}%, "
                     f"{swap_used_gib:.2f}/{swap_tot_gib:.2f} GiB)"
                 )
+        problem = "; ".join(parts)
         remediation = (
-            "; ".join(parts).capitalize()
+            (problem if is_darwin_metric else problem.capitalize())
             + "; offload to a remote Linux/Ascend server via '--target auto' or '--target <alias>'."
         )
     return LocalRamCheckResult(
@@ -969,4 +1252,5 @@ def check_local_ram_circuit_breaker(
         commit_total_bytes=swap.commit_total_bytes,
         commit_used_bytes=swap.commit_used_bytes,
         commit_used_pct=swap.commit_used_pct,
+        vm_pressure_level=swap.vm_pressure_level,
     )

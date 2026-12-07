@@ -18,9 +18,70 @@
 """
 from __future__ import annotations
 
-from mindie_agent.sim.catalog.cache_pages import Allocation, AllocationPlan
+from collections.abc import Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Protocol
 
+from mindie_agent.sim.catalog.cache_pages import Allocation, AllocationPlan
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.schema.operators import AllocationEffect
+
+from ..runtime.contracts import Event, LocalBoundaryToken
 from .contracts import _union_bytes
+from .residency import (
+    _EffectBinding,
+    _GrantBinding,
+    _GrantEvent,
+    _HbmUsage,
+    _HoldEvent,
+    _HostUsage,
+    _MemoryState,
+    _OnchipEffect,
+    _SharedKey,
+    _SharedRecord,
+)
+
+if TYPE_CHECKING:
+    from ..evaluation import Report, ReportValue
+
+
+class _EffectActionLike(Protocol):
+    @property
+    def action(self) -> str: ...
+
+
+class _EffectSizeLike(Protocol):
+    @property
+    def size(self) -> float: ...
+
+
+def _shared_report_sort_key(item: tuple[_SharedKey, _SharedRecord]) -> tuple[int, str, int, _SharedKey]:
+    key, _ = item
+    return key[0], key[1], len(key), key
+
+
+def _shared_report(record: _SharedRecord) -> Report:
+    return {
+        "stages": record["stages"], "version": record["version"], "refs": record["refs"],
+        "owners": record["owners"], "storage": record["storage"], "rank": record["rank"],
+        "tier": record["tier"], "charged": record["charged"],
+    }
+
+
+def _event_report(event: _GrantEvent) -> ReportValue:
+    if event is None or isinstance(event, (str, int, float)):
+        return event
+    if not isinstance(event, (Event, LocalBoundaryToken)):
+        return repr(event)
+    return event.sequence
+
+
+def _onchip_report(binding: _OnchipEffect) -> Report:
+    return {
+        "pool": binding["pool"], "size": binding["size"], "units": binding["units"],
+        "rank": binding["rank"], "lifetime": binding["lifetime"], "owner": binding["owner"],
+        "storage": binding["storage"], "ranges": binding["ranges"], "generation": binding["generation"],
+        "event": _event_report(binding["event"]),
+    }
 
 
 _ONCHIP_POOL_ALIASES = {
@@ -29,7 +90,10 @@ _ONCHIP_POOL_ALIASES = {
 }
 
 
-class _MemorySelectionsMixin:
+class _MemorySelectionsMixin(_MemoryState, Protocol):
+    onchip_effects: dict[tuple[int, int, str], _OnchipEffect]
+    selected_physical: dict[tuple[int, int, str], float]
+
     def _install_selected(
         self, replica: int, stage: int, items: dict[str, Allocation], *,
         staged_released: set[tuple[int, int, str]] | None = None,
@@ -59,17 +123,17 @@ class _MemorySelectionsMixin:
             key: value for key, value in self.selected_physical.items()
             if not (key[0] == replica and key[1] == stage)
         }
-        for name, ref in refs.items():
+        for ref in refs.values():
             self.selected_physical[(replica, stage, ref.physical_key)] = (
                 _union_bytes(ref.ranges))
         if staged_released is not None:
             self.selected_released = set(staged_released)
         self._sync_usage()
         self.budget_version += 1
-        for name in list(self.selected_released):
-            if (name[0] == replica and name[1] == stage
-                    and name[2] not in items):
-                self.selected_released.discard(name)
+        for released_key in list(self.selected_released):
+            if (released_key[0] == replica and released_key[1] == stage
+                    and released_key[2] not in items):
+                self.selected_released.discard(released_key)
         return True
 
     def attach_allocation_plan(
@@ -105,12 +169,13 @@ class _MemorySelectionsMixin:
         return True
 
     @staticmethod
-    def _binding_report(binding: dict) -> dict:
-        row = dict(binding)
-        event = row.get("event")
-        if event is not None and not isinstance(event, (str, int, float, bool, type(None))):
-            row["event"] = getattr(event, "sequence", repr(event))
-        return row
+    def _binding_report(binding: _GrantBinding) -> Report:
+        return {
+            "owner": binding["owner"], "storage": binding["storage"], "tier": binding["tier"],
+            "rank": binding["rank"], "stage": binding["stage"], "generation": binding["generation"],
+            "ranges": binding["ranges"], "event": _event_report(binding["event"]),
+            "host_bytes": binding["host_bytes"], "physical_key": binding["physical_key"],
+        }
 
     @staticmethod
     def _canonical_onchip_pool(pool: str) -> str:
@@ -118,14 +183,14 @@ class _MemorySelectionsMixin:
         return _ONCHIP_POOL_ALIASES.get(norm, norm)
 
     @staticmethod
-    def _effect_is_onchip(effect) -> bool:
-        pool = str(getattr(effect, "pool", "")).strip().lower()
+    def _effect_is_onchip(effect: AllocationEffect) -> bool:
+        pool = str(effect.pool).strip().lower()
         return pool in {"l0a", "l0b", "l0c", "l1", "l2", "ub", "fb",
                         "fixpipe", "fixpipe_buffer", "smp", "aic", "aiv",
                         "onchip", "local"}
 
     def _onchip_budget_ok(
-        self, replica: int, stage: int, staged_onchip: dict,
+        self, replica: int, stage: int, staged_onchip: Mapping[tuple[int, int, str], _OnchipEffect],
     ) -> bool:
         """Check staged on-chip effects against every declared die & engine pool cap."""
         dies = self._stage_dies(replica, stage)
@@ -136,12 +201,12 @@ class _MemorySelectionsMixin:
         if not stage_entries:
             return True
         engine_pools = (
-            getattr(self.runtime_state, "pools", None)
-            if self.runtime_state is not None else None
+            self.runtime_state.value.pools
+            if self.runtime_state.present else None
         )
         engine_pool_units = (
-            getattr(self.runtime_state, "pool_units", None)
-            if self.runtime_state is not None else None
+            self.runtime_state.value.pool_units
+            if self.runtime_state.present else None
         )
         engine_caps: dict[str, float] = {}
         engine_units: dict[str, int] = {}
@@ -153,16 +218,6 @@ class _MemorySelectionsMixin:
                     engine_caps[norm_k] = (
                         min(engine_caps[norm_k], cap_v) if norm_k in engine_caps else cap_v
                     )
-                elif hasattr(val, "capacity"):
-                    cap_v = float(getattr(val, "capacity"))
-                    engine_caps[norm_k] = (
-                        min(engine_caps[norm_k], cap_v) if norm_k in engine_caps else cap_v
-                    )
-                    if hasattr(val, "units"):
-                        u_v = max(1, int(getattr(val, "units") or 1))
-                        engine_units[norm_k] = (
-                            min(engine_units[norm_k], u_v) if norm_k in engine_units else u_v
-                        )
         if isinstance(engine_pool_units, dict):
             for k, val in engine_pool_units.items():
                 if isinstance(val, int) and not isinstance(val, bool) and val > 0:
@@ -173,18 +228,18 @@ class _MemorySelectionsMixin:
                     )
         for die_idx, die in enumerate(dies):
             buffers: dict[str, float] = {}
-            for k, v in dict(getattr(die, "buffers", ()) or ()).items():
+            for k, v in dict(die.buffers or ()).items():
                 norm_k = self._canonical_onchip_pool(k)
                 cap_v = float(v)
                 buffers[norm_k] = min(buffers[norm_k], cap_v) if norm_k in buffers else cap_v
             unit_counts: dict[str, int] = {}
-            for k, v in dict(getattr(die, "buffer_units", ()) or ()).items():
+            for k, v in dict(die.buffer_units or ()).items():
                 norm_k = self._canonical_onchip_pool(k)
                 u_v = int(v)
                 unit_counts[norm_k] = (
                     min(unit_counts[norm_k], u_v) if norm_k in unit_counts else u_v
                 )
-            default_units = max(1, int(getattr(die, "compute_units", 1) or 1))
+            default_units = max(1, int(die.compute_units or 1))
             usage: dict[tuple[str, int], float] = {}
             for rec in stage_entries:
                 rec_rank = rec.get("rank")
@@ -214,7 +269,7 @@ class _MemorySelectionsMixin:
                     usage[(pool_norm, u_idx)] = used
         return True
 
-    def _record_step_peaks(self, step_peaks: list) -> None:
+    def _record_step_peaks(self, step_peaks: Sequence[tuple[_HbmUsage, _HostUsage]]) -> None:
         p = self.case.runtime.parallel
         for step_hbm, step_host in step_peaks:
             for rep in range(p.dp):
@@ -230,9 +285,9 @@ class _MemorySelectionsMixin:
                     )
 
     def attach_allocation_effects(
-        self, effects, *, replica: int = 0, stage: int = 0,
+        self, effects: Iterable[_EffectActionLike | _EffectSizeLike], *, replica: int = 0, stage: int = 0,
         owner: str | None = None, storage: str | None = None,
-        ranges=None, generation: int | None = None, event=None,
+        ranges: Sequence[tuple[float, float]] | None = None, generation: int | None = None, event: _HoldEvent | None = None,
     ) -> bool:
         """Apply a selected program's acquire/release list atomically.
 
@@ -246,13 +301,15 @@ class _MemorySelectionsMixin:
         old_names = set(self.selected_items.get((replica, stage), {}))
         old_drop = {(replica, "selected", stage, name) for name in old_names}
         items = dict(self.selected_items.get((replica, stage), {}))
-        bindings = {}
+        bindings: dict[str, _EffectBinding] = {}
         staged_onchip = dict(self.onchip_effects)
         staged_released = set(self.selected_released)
-        step_peaks: list[tuple[list, list]] = []
+        step_peaks: list[tuple[_HbmUsage, _HostUsage]] = []
         for effect in effects:
-            name = f"selected:{getattr(effect, 'name', '')}"
-            action = getattr(effect, "action", "")
+            if not isinstance(effect, AllocationEffect):
+                return False
+            name = f"selected:{effect.name}"
+            action = effect.action
             if action == "release":
                 staged_onchip.pop((replica, stage, name), None)
                 items = self._release_selected_item(
@@ -261,17 +318,17 @@ class _MemorySelectionsMixin:
                 continue
             if action != "acquire":
                 return False
-            if getattr(effect, "unit", "bytes") != "bytes":
+            if effect.unit != "bytes":
                 return False
             if self._effect_is_onchip(effect):
                 if (replica, stage, name) in staged_onchip:
                     return False
                 staged_onchip[(replica, stage, name)] = {
-                    "pool": getattr(effect, "pool", ""),
-                    "size": float(getattr(effect, "size", 0.0)),
-                    "units": tuple(int(u) for u in (getattr(effect, "units", (0,)) or (0,))),
-                    "rank": getattr(effect, "rank", None),
-                    "lifetime": getattr(effect, "lifetime", ""),
+                    "pool": effect.pool,
+                    "size": float(effect.size),
+                    "units": tuple(int(u) for u in (effect.units or (0,))),
+                    "rank": None,
+                    "lifetime": effect.lifetime,
                     "owner": owner, "storage": storage,
                     "ranges": tuple(ranges) if ranges is not None else (),
                     "generation": generation, "event": event,
@@ -282,24 +339,21 @@ class _MemorySelectionsMixin:
             if name in items:
                 return False
             items[name] = Allocation(
-                name, float(getattr(effect, "size", 0.0)), "workspace",
-                note=f"pool={getattr(effect, 'pool', '')};"
-                     f"lifetime={getattr(effect, 'lifetime', '')};"
-                     f"condition={getattr(effect, 'condition', '')}",
-                physical_key=getattr(effect, "physical_key", None),
-                rank=getattr(effect, "rank", None),
-                storage=storage,
-                tier=getattr(effect, "tier", "hbm"),
-                generation=generation,
-                ranges=ranges,
+                name, float(effect.size), "workspace",
+                note=f"pool={effect.pool};"
+                     f"lifetime={effect.lifetime};"
+                     f"condition={effect.condition}",
+                storage=Slot.of(storage) if storage is not None else EMPTY_SLOT,
+                generation=Slot.of(generation) if generation is not None else EMPTY_SLOT,
+                ranges=Slot.of(tuple(ranges)) if ranges is not None else EMPTY_SLOT,
             )
             bindings[name] = {
                 "owner": owner, "storage": storage,
                 "ranges": tuple(ranges) if ranges is not None else (),
                 "generation": generation, "event": event,
-                "pool": getattr(effect, "pool", ""),
-                "lifetime": getattr(effect, "lifetime", ""),
-                "condition": getattr(effect, "condition", ""),
+                "pool": effect.pool,
+                "lifetime": effect.lifetime,
+                "condition": effect.condition,
             }
             AllocationPlan(tuple(items.values())).resolve()
             step_refs = self._selected_refs(replica, stage, items)
@@ -340,28 +394,28 @@ class _MemorySelectionsMixin:
         target = items[name]
         replaced = dict(items)
         aliases = [value.name for value in replaced.values()
-                   if value.live and value.alias_of == name and value.name != name]
+                   if value.live and value.alias_of.present and value.alias_of.value == name and value.name != name]
         if aliases:
             # The alias is the remaining reader of the backing allocation.
             released_set.add((replica, stage, name))
             return replaced
         del replaced[name]
         released_set.discard((replica, stage, name))
-        parent_name = target.alias_of
+        parent_name = target.alias_of.value_or("")
         seen = {name}
         while parent_name and parent_name not in seen:
             seen.add(parent_name)
             if (replica, stage, parent_name) not in released_set:
                 break
             has_live_alias = any(
-                value.live and value.alias_of == parent_name and value.name != parent_name
+                value.live and value.alias_of.present and value.alias_of.value == parent_name and value.name != parent_name
                 for value in replaced.values()
             )
             if has_live_alias:
                 break
             parent_item = replaced.pop(parent_name, None)
             released_set.discard((replica, stage, parent_name))
-            parent_name = parent_item.alias_of if parent_item is not None else None
+            parent_name = parent_item.alias_of.value_or("") if parent_item is not None else ""
         return replaced
 
     def release_selected_plan(
@@ -412,7 +466,7 @@ class _MemorySelectionsMixin:
     def _shared_page_key(
         self, replica: int, rank: int | None, physical: str,
         storage: str | None, tier: str,
-    ) -> tuple:
+    ) -> _SharedKey:
         account_rank = self._account_rank(rank)
         storage_norm = str(storage or "")
         tier_norm = str(tier or "hbm").lower()
@@ -431,7 +485,7 @@ class _MemorySelectionsMixin:
         return full_key
 
     def retain_shared_pages(
-        self, replica: int, owner: str, stages, *, version: int = 0,
+        self, replica: int, owner: str, stages: Iterable[float], *, version: int = 0,
         physical_key: str | None = None, storage: str | None = None,
         rank: int | None = None, tier: str = "hbm", stage: int = 0,
     ) -> bool:
@@ -458,15 +512,16 @@ class _MemorySelectionsMixin:
             existing["version"] = max(existing["version"], int(version))
             self.budget_version += 1
             return True
-        record = {
+        record: _SharedRecord = {
             "stages": ranges, "version": int(version), "refs": 1,
             "owners": {str(owner): 1}, "storage": storage,
             "rank": rank, "tier": tier, "charged": False,
         }
         holder = (replica, "shared", key)
         refs = self._shared_ref(replica, physical, record)
-        hbm, host = self._state_usage(extra_holders=[(holder, refs)])
-        if not self._usage_budget_ok(hbm, host):
+        candidate = [(holder, refs)]
+        hbm, host = self._state_usage(extra_holders=candidate)
+        if not self._usage_budget_ok(hbm, host) or self._additional_pool_shortfalls(candidate):
             return False
         self.shared_pages[key] = record
         self._set_ref(holder, refs)
@@ -497,7 +552,7 @@ class _MemorySelectionsMixin:
             self._sync_usage()
             self.release_events.append({
                 "kind": "shared", "replica": replica, "owner": owner,
-                "physical_key": key[1], **existing,
+                "physical_key": key[1], **_shared_report(existing),
                 "released_bytes": freed,
             })
             self.budget_version += 1

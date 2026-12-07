@@ -36,8 +36,8 @@ from mindie_agent.coord.api import (
     LeaseReceipt,
     LeaseRequest,
     MachineRecord,
+    validate_user_env,
 )
-from mindie_agent.coord.continuation import project_continuation, record_coord_event
 from mindie_agent.coord.host_queue_client import (
     HostQueueClient,
     HostQueueError,
@@ -46,11 +46,21 @@ from mindie_agent.coord.host_queue_client import (
     require_prepared_job,
 )
 from mindie_agent.coord.identity import resolve_owner
-from mindie_agent.coord.machines import MachinesRegistry, load_machines, machine_to_target_spec
+from mindie_agent.coord.lease_manager import (
+    _dispatch_uncertain,
+    _reject_remote_dispatch,
+    _release_confirmed,
+    _resolve_leased_job_dispatch,
+)
+from mindie_agent.coord.machines import MachinesRegistry, load_machines
 from mindie_agent.coord.python_selector import compute_build_jobs as compute_compile_budget_linux
-from mindie_agent.coord.api import validate_user_env
-from mindie_agent.core.api import ExitCode, record_degraded
-from mindie_agent.remote.api import LeaseAttachment, SubreaperExitHook, SubreaperStartSpec
+from mindie_agent.core.api import ExitCode, SubmissionState
+from mindie_agent.remote.api import (
+    LeaseAttachment,
+    RemoteError,
+    SubreaperExitHook,
+    SubreaperStartSpec,
+)
 
 __all__ = (
     "COMPILE_ENV_CLAMP_KEYS",
@@ -208,6 +218,7 @@ def acquire_compile_lease(
         requested_devices=(),
         compile_slots=spec.slots,
         wait_s=spec.wait_s,
+        allow_queue=spec.allow_queue,
         estimated_duration_s=spec.estimated_duration_s,
         expected_epoch="auto",
         container_name=container_name,
@@ -251,21 +262,39 @@ def dispatch_compile_lease(
     command_str = (
         spec.command[0] if len(spec.command) == 1 else shlex.join(list(spec.command))
     )
-    target = machine_to_target_spec(rec, use_container=use_container, cwd=cwd)
+    target, host_cwd, container_name, container_id, container_cwd = _resolve_leased_job_dispatch(
+        rec, cwd=cwd, use_container=use_container,
+    )
 
     # Step 1: Prepare gated job on remote subreaper_daemon.
     requested_id = f"lease_compile_{uuid.uuid4().hex[:12]}"
     prep_spec = SubreaperStartSpec(
         job_id=requested_id,
         command=command_str,
-        cwd=cwd,
+        cwd=host_cwd,
+        container_name=container_name,
+        container_id=container_id,
+        container_cwd=container_cwd,
         yield_ms=yield_ms,
         timeout_ms=timeout_ms,
         extra_env=user_env_pairs,
         gated=True,
         description=description or f"compile-slots={spec.slots}",
     )
-    job_id = require_prepared_job(subreaper.prepare(target, prep_spec), requested_id).job_id
+    try:
+        job_id = require_prepared_job(subreaper.prepare(target, prep_spec), requested_id).job_id
+    except RemoteError as exc:
+        if exc.submission_state is SubmissionState.NOT_SENT:
+            raise _reject_remote_dispatch(exc) from exc
+        raise HostQueueError(
+            "compile_prepare_uncertain", str(exc), exit_code=ExitCode.UNCERTAIN,
+            details={"job_id": requested_id, "submission_state": "uncertain", "allow_blind_resubmit": False},
+        ) from exc
+    except (TimeoutError, OSError, HostQueueError, RuntimeError, KeyboardInterrupt) as exc:
+        raise HostQueueError(
+            "compile_prepare_uncertain", str(exc), exit_code=ExitCode.UNCERTAIN,
+            details={"job_id": requested_id, "submission_state": "uncertain", "allow_blind_resubmit": False},
+        ) from exc
 
     # Step 2: Acquire 0-NPU compile lease in 1 RTT (expected_epoch="auto").
     request = LeaseRequest(
@@ -276,6 +305,7 @@ def dispatch_compile_lease(
         requested_devices=(),
         compile_slots=spec.slots,
         wait_s=spec.wait_s,
+        allow_queue=spec.wait_s > 0.0,
         estimated_duration_s=spec.estimated_duration_s,
         expected_epoch="auto",
         container_name=rec.container.name if use_container and rec.container else None,
@@ -287,7 +317,8 @@ def dispatch_compile_lease(
             f"Compile lease acquire outcome on {rec.alias} is uncertain; inspect remote HostQueue.",
             receipt.next.native_escape_cmd if receipt.next else "",
             exit_code=ExitCode.UNCERTAIN,
-            details={"receipt": receipt.to_receipt_dict()},
+            details={"receipt": receipt.to_receipt_dict(), "job_id": job_id,
+                     "submission_state": "uncertain", "allow_blind_resubmit": False},
         )
     if receipt.state != "active" or receipt.compile_budget is None:
         raise HostQueueError(
@@ -326,55 +357,18 @@ def dispatch_compile_lease(
     attachment = start_spec.lease_attachment
     exit_hook = start_spec.exit_hooks[0]
 
-    # Step 4: Release gate on remote subreaper_daemon; rollback compile slot on pre-start failure.
+    # Once go is in flight, only a pre-send failure can justify releasing the slot here.
     try:
-        subreaper.go(target, job_id, merged_env, attachment, start_spec.exit_hooks)
-    except TimeoutError as exc:
-        cont = project_continuation(
-            error_code="subreaper_go_timeout",
-            submission_state="uncertain",
-            resources_released=None,
-            host=rec.ssh_host,
-            port=rec.ssh_port,
-            user=rec.ssh_user,
-            lease_id=receipt.lease_id,
-            job_id=job_id,
-            container_name=request.container_name,
-            unreleased_leases=(receipt.lease_id,),
-            host_state_dir=hq_client.host_state_dir,
-            remediation=(
-                f"subreaper_go timed out for compile job {job_id} ({exc}); inspect remote "
-                f"job and lease {receipt.lease_id} before retrying."
-            ),
-        )
-        raise HostQueueError(
-            "subreaper_go_uncertain",
-            cont.remediation,
-            cont.native_escape_cmd,
-            exit_code=ExitCode.UNCERTAIN,
-            details={"continuation": cont},
-        ) from exc
-    except Exception:
-        try:
-            hq_client.release(
-                rec,
-                lease_id=receipt.lease_id,
-                coordination_epoch=receipt.coordination_epoch,
-                fence_token=receipt.fence_token,
-                quiet=True,
-            )
-        except Exception as rollback_exc:
-            record_coord_event(
-                "rollback_incomplete",
-                host_alias=rec.alias,
-                error_code="compile_dispatch_rollback_failed",
-                detail=f"Failed to release compile lease {receipt.lease_id} after subreaper_go error: {rollback_exc}",
-            )
-            record_degraded(
-                "compile_dispatch_rollback_failed",
-                f"host={rec.alias} lease_id={receipt.lease_id}: {rollback_exc}",
-            )
-        raise
+        subreaper.go(target, job_id, dict(start_spec.extra_env), attachment, start_spec.exit_hooks)
+    except RemoteError as exc:
+        if exc.code == "anchor_already_live":
+            raise _reject_remote_dispatch(exc) from exc
+        if exc.submission_state is SubmissionState.NOT_SENT:
+            _release_confirmed(hq_client, rec, receipt)
+            raise _reject_remote_dispatch(exc) from exc
+        raise _dispatch_uncertain(receipt, job_id, exc) from exc
+    except (TimeoutError, OSError, HostQueueError, RuntimeError, KeyboardInterrupt) as exc:
+        raise _dispatch_uncertain(receipt, job_id, exc) from exc
 
     return CompileDispatchResult(
         job_id=job_id,

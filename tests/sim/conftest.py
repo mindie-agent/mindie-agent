@@ -29,10 +29,10 @@ from __future__ import annotations
 import importlib
 import json
 import os
-from pathlib import Path
 import shutil
 import sys
 import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -344,3 +344,13 @@ def lean_binary() -> str:
         _missing("Lean toolchain unavailable")
     assert lean is not None
     return lean
+
+
+@pytest.fixture(scope="session", autouse=True)
+def reconciliation_runtime():
+    from mindie_agent.integrations.reconciliation_bridge import install_reconciliation_runtime
+    from mindie_agent.sim.reconciliation.ruler import use_reconciliation_runtime
+
+    with use_reconciliation_runtime(None):
+        install_reconciliation_runtime()
+        yield

@@ -30,7 +30,7 @@ from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
 
 from mindie_agent.core.outcome import StateCorruptError
-from mindie_agent.core.platform import current_platform, resolve_data_home
+from mindie_agent.core.platform import _notify_degraded, current_platform, resolve_data_home
 
 __all__ = (
     "RuntimeVersionInfo",
@@ -60,7 +60,8 @@ def installed_build_commit() -> str:
     """Resolve an installed VCS build identifier from its distribution metadata."""
     try:
         direct_url = distribution("mindie-agent").read_text("direct_url.json")
-    except PackageNotFoundError:
+    except PackageNotFoundError as exc:
+        _notify_degraded("build_distribution_unavailable", type(exc).__name__)
         return ""
     if not direct_url:
         return ""
@@ -119,11 +120,11 @@ def platform_abi_key() -> str:
 def _read_active_slots(data_home: Path) -> tuple[str | None, str | None]:
     pointer = data_home / "runtime" / "pointers.json"
     try:
+        if not pointer.exists() and not pointer.is_symlink():
+            return None, None
         raw = pointer.read_text(encoding="utf-8-sig")
     except TimeoutError:
         raise
-    except FileNotFoundError:
-        return None, None
     except (OSError, UnicodeDecodeError) as exc:
         raise StateCorruptError(pointer, f"{type(exc).__name__}: {exc}") from exc
     try:

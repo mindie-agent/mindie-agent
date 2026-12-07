@@ -41,48 +41,105 @@ from __future__ import annotations
 
 import argparse
 import ast
-from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
 import hashlib
 import keyword
-from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from functools import cache, lru_cache, partial
+from itertools import chain
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
 if __package__:
-    from ._arch_governance_ag012 import check_ag012  # noqa: F401
-    from ._arch_governance_ag015 import check_ag015  # noqa: F401
-    from ._arch_governance_runtime import (  # noqa: F401
-        DOCSTRING_HEADER_MAX_LINE, FAMILY_PKG_DEPTH, GOVERNED_PATH_DEPTH,
-        MAX_FLAT_PREDICTION_MODULES, MAX_ONBOARDING_FILES, MAX_ONBOARDING_LOC,
-        MAX_OPERATOR_PACKAGE_FILES, MAX_TOPLEVEL_MODULES, OPERATORS_PARTS, Violation,
-        _LEGACY_UPWARD_IMPORTS, _assert_zero_upward_waivers,
-        _check_ag006_flat_prediction, _check_ag007, _check_ag008_module, _check_ag008_repo_bounds,
-        _check_ag009_silent_physical_defaults, _check_ag010_layer_dag,
-        _check_ag010_package_sccs, _check_ag011_operator_reachability,
-        _check_ag013_anti_hardcoding as _base_ag013_anti_hardcoding,
+    from ..check_sim_decouple import audit_ag021
+    from ._arch_governance_ag012 import check_ag012
+    from ._arch_governance_ag015 import check_ag015
+    from ._arch_governance_runtime import (
+        _LEGACY_UPWARD_IMPORTS,
+        AG002_NODE_TYPES,
+        AG020_A_NODE_TYPES,
+        DOCSTRING_HEADER_MAX_LINE,
+        FAMILY_PKG_DEPTH,
+        GOVERNED_PATH_DEPTH,
+        MAX_FLAT_PREDICTION_MODULES,
+        MAX_ONBOARDING_FILES,
+        MAX_ONBOARDING_LOC,
+        MAX_OPERATOR_PACKAGE_FILES,
+        MAX_TOPLEVEL_MODULES,
+        OPERATORS_PARTS,
+        Violation,
+        _assert_zero_upward_waivers,
+        _check_ag006_flat_prediction,
+        _check_ag007,
+        _check_ag008_module,
+        _check_ag008_repo_bounds,
+        _check_ag009_silent_physical_defaults,
+        _check_ag010_layer_dag,
+        _check_ag010_package_sccs,
+        _check_ag011_operator_reachability,
         _check_ag014_zero_model_name_branches,
-        _is_governed_family_path, check_ag014_manifest, scan_runtime,
-        verify_ag007_discrimination, verify_ag011_engine_reachability,
+        _definition_nodes,
+        _import_nodes,
+        _is_governed_family_path,
+        _nodes_of_types,
+        _walk_nodes,
+        check_ag014_manifest,
+        parse_cached_modules,
+        resolve_sim_source_path,
+        scan_runtime,
+        verify_ag007_discrimination,
+        verify_ag011_engine_reachability,
+    )
+    from ._arch_governance_runtime import (
+        _check_ag013_anti_hardcoding as _base_ag013_anti_hardcoding,
     )
 else:
-    from _arch_governance_ag012 import check_ag012  # noqa: F401
-    from _arch_governance_ag015 import check_ag015  # noqa: F401
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from _arch_governance_ag012 import check_ag012
+    from _arch_governance_ag015 import check_ag015
     from _arch_governance_runtime import (  # noqa: F401
-        DOCSTRING_HEADER_MAX_LINE, FAMILY_PKG_DEPTH, GOVERNED_PATH_DEPTH,
-        MAX_FLAT_PREDICTION_MODULES, MAX_ONBOARDING_FILES, MAX_ONBOARDING_LOC,
-        MAX_OPERATOR_PACKAGE_FILES, MAX_TOPLEVEL_MODULES, OPERATORS_PARTS, Violation,
-        _LEGACY_UPWARD_IMPORTS, _assert_zero_upward_waivers,
-        _check_ag006_flat_prediction, _check_ag007, _check_ag008_module, _check_ag008_repo_bounds,
-        _check_ag009_silent_physical_defaults, _check_ag010_layer_dag,
-        _check_ag010_package_sccs, _check_ag011_operator_reachability,
-        _check_ag013_anti_hardcoding as _base_ag013_anti_hardcoding,
+        _LEGACY_UPWARD_IMPORTS,
+        AG002_NODE_TYPES,
+        AG020_A_NODE_TYPES,
+        DOCSTRING_HEADER_MAX_LINE,
+        FAMILY_PKG_DEPTH,
+        GOVERNED_PATH_DEPTH,
+        MAX_FLAT_PREDICTION_MODULES,
+        MAX_ONBOARDING_FILES,
+        MAX_ONBOARDING_LOC,
+        MAX_OPERATOR_PACKAGE_FILES,
+        MAX_TOPLEVEL_MODULES,
+        OPERATORS_PARTS,
+        Violation,
+        _assert_zero_upward_waivers,
+        _check_ag006_flat_prediction,
+        _check_ag007,
+        _check_ag008_module,
+        _check_ag008_repo_bounds,
+        _check_ag009_silent_physical_defaults,
+        _check_ag010_layer_dag,
+        _check_ag010_package_sccs,
+        _check_ag011_operator_reachability,
         _check_ag014_zero_model_name_branches,
-        _is_governed_family_path, check_ag014_manifest, scan_runtime,
-        verify_ag007_discrimination, verify_ag011_engine_reachability,
+        _definition_nodes,
+        _import_nodes,
+        _is_governed_family_path,
+        _nodes_of_types,
+        _walk_nodes,
+        check_ag014_manifest,
+        parse_cached_modules,
+        resolve_sim_source_path,
+        scan_runtime,
+        verify_ag007_discrimination,
+        verify_ag011_engine_reachability,
     )
+    from _arch_governance_runtime import (
+        _check_ag013_anti_hardcoding as _base_ag013_anti_hardcoding,
+    )
+    from check_sim_decouple import audit_ag021
 
 SIM_PACKAGE_ROOT = "mindie_agent/sim"
 SIM_PARTS = ("mindie_agent", "sim")
@@ -130,9 +187,7 @@ CANONICAL_CONCEPT_OWNERS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "MemoryAccessPattern": ("mindie_agent/sim/prediction/runtime/memory_physics.py",),
     "PrimitiveTable": ("mindie_agent/sim/primitives/schema.py",),
     "CalibratedRateOverlay": ("mindie_agent/sim/primitives/loader.py",),
-    "FamilyRegistry": ("mindie_agent/sim/prediction/operators/registry.py",),
     "certify_lower_bound": ("mindie_agent/sim/optimization/dual_bound.py",),
-    "OperatorPlanningContext": ("mindie_agent/sim/prediction/operators/contracts.py",),
     "OptimalityCertificate": ("mindie_agent/sim/optimization/dual_bound.py",),
     "Engine": ("mindie_agent/sim/prediction/runtime/engine.py",),
     "ParallelSpec": ("mindie_agent/sim/schema/parallel.py",),
@@ -148,8 +203,8 @@ CANONICAL_CONCEPT_OWNERS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "TensorPrecisionABI": ("mindie_agent/sim/schema/operators.py",),
     "KernelBinding": ("mindie_agent/sim/schema/operators.py",),
     "OwnerScheduleSpec": ("mindie_agent/sim/schema/operators.py",),
-    "CachePlaneABI": ("mindie_agent/sim/schema/stack.py",),
-    "CacheStateABI": ("mindie_agent/sim/schema/stack.py",),
+    "CachePlaneABI": ("mindie_agent/sim/ir/cache_abi.py",),
+    "CacheStateABI": ("mindie_agent/sim/ir/cache_abi.py",),
     "RuntimeQuantPlan": ("mindie_agent/sim/schema/stack.py",),
     "RecipeLoweringBinding": ("mindie_agent/sim/schema/stack.py",),
     "StackLoweringPlan": ("mindie_agent/sim/schema/stack.py",),
@@ -180,9 +235,9 @@ CANONICAL_CONCEPT_OWNERS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "SemanticRegion": ("mindie_agent/sim/schema/subgraphs.py",),
     "SemanticRegionGraph": ("mindie_agent/sim/schema/subgraphs.py",),
     "StateSlotRef": ("mindie_agent/sim/schema/subgraphs.py",),
-    "TensorShardingSpec": ("mindie_agent/sim/schema/parallel.py",),
-    "ReshardAction": ("mindie_agent/sim/schema/parallel.py",),
-    "derive_reshard": ("mindie_agent/sim/schema/parallel.py",),
+    "TensorShardingSpec": ("mindie_agent/sim/ir/linear_sharding.py",),
+    "ReshardAction": ("mindie_agent/sim/ir/linear_sharding.py",),
+    "derive_reshard": ("mindie_agent/sim/ir/linear_sharding.py",),
     "DualTrackBoundSummary": ("mindie_agent/sim/schema/scenario.py",),
     "EngineeringAttributionRecord": ("mindie_agent/sim/schema/scenario.py",),
     "PhysicalFeasibilityVerdict": ("mindie_agent/sim/schema/scenario.py",),
@@ -214,7 +269,7 @@ def _git_subprocess_kwargs() -> dict[str, object]:
 def _git(root: Path, *args: str) -> str:
     done = subprocess.run(
         ["git", "-C", str(root), *args],
-        check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        check=False, capture_output=True, text=True,
         **_git_subprocess_kwargs(),
     )
     if done.returncode != 0:
@@ -225,7 +280,7 @@ def _git(root: Path, *args: str) -> str:
 def _is_git_repo(root: Path) -> bool:
     done = subprocess.run(
         ["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"],
-        check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        check=False, capture_output=True, text=True,
         **_git_subprocess_kwargs(),
     )
     return done.returncode == 0 and done.stdout.strip() == "true"
@@ -275,6 +330,13 @@ def _enumerate_py_files(
     return entries
 
 
+def _parse_governed_files(
+    root: Path, files: Sequence[tuple[PurePosixPath, str]],
+) -> Iterator[tuple[tuple[PurePosixPath, str], ast.Module | None]]:
+    sources = [(resolve_sim_source_path(root, rel), text) for rel, text in files]
+    return zip(files, parse_cached_modules(sources), strict=True)
+
+
 def _package_parts(rel: PurePosixPath) -> tuple[str, ...]:
     parts = list(rel.with_suffix("").parts)
     return tuple(parts[:-1]) if parts else ()
@@ -291,9 +353,11 @@ def _resolve_import_from(rel: PurePosixPath, module: str | None, level: int) -> 
 
 def _is_leaf_parts(parts: tuple[str, ...]) -> tuple[bool, str | None]:
     idx = len(OPERATORS_PARTS)
-    if len(parts) >= GOVERNED_PATH_DEPTH and parts[:idx] == OPERATORS_PARTS:
-        if GOVERNED_LEAF_STEM_RE.match(parts[idx + 1]):
-            return True, parts[idx]
+    if (
+        len(parts) >= GOVERNED_PATH_DEPTH and parts[:idx] == OPERATORS_PARTS
+        and GOVERNED_LEAF_STEM_RE.match(parts[idx + 1])
+    ):
+        return True, parts[idx]
     return False, None
 
 
@@ -315,6 +379,9 @@ def _fold_string(node: ast.AST, env: dict[str, str]) -> str | None:
 
 
 def _module_string_constants(tree: ast.Module) -> dict[str, str]:
+    cached = getattr(tree, "_governance_string_constants", None)
+    if cached is not None:
+        return cached
     constants: dict[str, str] = {}
     for stmt in tree.body:
         target = None
@@ -327,11 +394,12 @@ def _module_string_constants(tree: ast.Module) -> dict[str, str]:
             folded = _fold_string(value, constants)
             if folded is not None:
                 constants[target.id] = folded
+    tree._governance_string_constants = constants
     return constants
 
 
 def _parents(tree: ast.Module) -> dict[ast.AST, ast.AST]:
-    return {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    return {child: parent for parent in chain((tree,), _walk_nodes(tree)) for child in ast.iter_child_nodes(parent)}
 
 
 def _enclosing_symbol(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> str:
@@ -359,7 +427,7 @@ def _check_ag001(rel: PurePosixPath) -> list[Violation]:
     return [Violation("AG001", rel, 1, f"AG001:{rel.as_posix()}", msg)]
 
 
-def _check_ag002(rel: PurePosixPath, tree: ast.Module, parents: dict[ast.AST, ast.AST]) -> list[Violation]:
+def _check_ag002(rel: PurePosixPath, tree: ast.Module, get_parents: Callable[[], dict[ast.AST, ast.AST]]) -> list[Violation]:
     violations: list[Violation] = []
     in_pkg, own_family, filename = _is_governed_family_path(rel)
     is_family_init = in_pkg and len(rel.parts) == GOVERNED_PATH_DEPTH and filename == "__init__.py"
@@ -372,12 +440,13 @@ def _check_ag002(rel: PurePosixPath, tree: ast.Module, parents: dict[ast.AST, as
     def reject(target_family: str, leaf: str, node: ast.AST, reason: str) -> None:
         if is_family_init and own_family == target_family and reason in {"static", "direct_import"}:
             return
-        fp = _fingerprint("AG002", rel, _enclosing_symbol(node, parents), node)
+        fp = _fingerprint("AG002", rel, _enclosing_symbol(node, get_parents()), node)
         msg = f"forbidden leaf access operators.{target_family}.{leaf} ({reason})"
         violations.append(Violation("AG002", rel, getattr(node, "lineno", 1), fp, msg))
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
+    for node in _nodes_of_types(tree, AG002_NODE_TYPES):
+        kind = type(node)
+        if kind is ast.Import:
             for alias in node.names:
                 parts = tuple(alias.name.split("."))
                 if alias.name == "importlib":
@@ -390,7 +459,7 @@ def _check_ag002(rel: PurePosixPath, tree: ast.Module, parents: dict[ast.AST, as
                 fam_pkg = _family_pkg_name(parts)
                 if fam_pkg is not None:
                     family_aliases[alias.asname or alias.name] = fam_pkg
-        elif isinstance(node, ast.ImportFrom):
+        elif kind is ast.ImportFrom:
             base = _resolve_import_from(rel, node.module, node.level)
             if base == ("importlib",):
                 for alias in node.names:
@@ -408,14 +477,14 @@ def _check_ag002(rel: PurePosixPath, tree: ast.Module, parents: dict[ast.AST, as
                     reject(fam_pkg, alias.name, node, "static")
                 elif base == OPERATORS_PARTS and alias.name not in {"contracts", "registry"}:
                     family_aliases[alias.asname or alias.name] = alias.name
-        elif isinstance(node, ast.Attribute):
+        elif kind is ast.Attribute:
             if (
                 GOVERNED_LEAF_STEM_RE.match(node.attr)
                 and isinstance(node.value, ast.Name)
                 and node.value.id in family_aliases
             ):
                 reject(family_aliases[node.value.id], node.attr, node, "attribute")
-        elif isinstance(node, ast.Call):
+        elif kind is ast.Call:
             func = node.func
             if (
                 isinstance(func, ast.Name)
@@ -454,11 +523,7 @@ def _check_ag002(rel: PurePosixPath, tree: ast.Module, parents: dict[ast.AST, as
             seq_node: ast.AST | None = None
             if isinstance(stmt, ast.Assign) and any(
                 isinstance(t, ast.Name) and t.id == "__all__" for t in stmt.targets
-            ):
-                seq_node = stmt.value
-            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "__all__":
-                seq_node = stmt.value
-            elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "__all__":
+            ) or isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "__all__" or isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "__all__":
                 seq_node = stmt.value
             if isinstance(seq_node, (ast.List, ast.Tuple, ast.Set)):
                 for elt in seq_node.elts:
@@ -536,18 +601,21 @@ def _is_bool_condition(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
     return False
 
 
+_TAINT_SCOPE_BOUNDARIES = {ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef}
+_TAINT_SCOPE_CANDIDATES = {ast.Assign, ast.AnnAssign, ast.Compare, ast.Name, ast.Call, ast.Subscript, ast.Attribute}
+
+
 def _scope_nodes(stmts: list[ast.stmt]):
     stack: list[ast.AST] = list(reversed(stmts))
     while stack:
         node = stack.pop()
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        kind = type(node)
+        if kind in _TAINT_SCOPE_BOUNDARIES:
             continue
-        yield node
-        children = [
-            c for c in ast.iter_child_nodes(node)
-            if not isinstance(c, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        ]
-        stack.extend(reversed(children))
+        if kind in _TAINT_SCOPE_CANDIDATES:
+            yield node
+        if kind not in {ast.Name, ast.Constant}:
+            stack.extend(reversed(list(ast.iter_child_nodes(node))))
 
 
 def _scan_scope_taint(
@@ -569,13 +637,13 @@ def _scan_scope_taint(
             for target in targets:
                 if not isinstance(target, ast.Name):
                     continue
-                if _is_tainted_map(node.value, "service_modes", sm_maps):
+                if check_sm and _is_tainted_map(node.value, "service_modes", sm_maps):
                     sm_maps.add(target.id)
-                elif _is_tainted_val(node.value, "service_modes", sm_maps, sm_vals):
+                elif check_sm and _is_tainted_val(node.value, "service_modes", sm_maps, sm_vals):
                     sm_vals.add(target.id)
-                if _is_tainted_map(node.value, "compute_peaks", cp_maps):
+                if check_cp and _is_tainted_map(node.value, "compute_peaks", cp_maps):
                     cp_maps.add(target.id)
-                elif _is_tainted_val(node.value, "compute_peaks", cp_maps, cp_vals, peak_call=True):
+                elif check_cp and _is_tainted_val(node.value, "compute_peaks", cp_maps, cp_vals, peak_call=True):
                     cp_vals.add(target.id)
 
     def add(rule: str, node: ast.AST, msg: str) -> None:
@@ -585,10 +653,10 @@ def _scan_scope_taint(
     for node in nodes:
         if check_sm:
             if isinstance(node, ast.Compare):
-                for op, comp in zip(node.ops, node.comparators):
+                for op, comp in zip(node.ops, node.comparators, strict=True):
                     if isinstance(op, (ast.In, ast.NotIn)) and _is_tainted_map(comp, "service_modes", sm_maps):
                         add("AG003", node, "service_modes membership check is forbidden; use DatapathCapabilitySpec")
-            if _is_tainted_val(node, "service_modes", sm_maps, sm_vals) and _is_bool_condition(node, parents):
+            if _is_bool_condition(node, parents) and _is_tainted_val(node, "service_modes", sm_maps, sm_vals):
                 add("AG003", node, "service_modes .get() truthiness branch is forbidden; use DatapathCapabilitySpec or RecipeContext.service_rate")
         if check_cp:
             if isinstance(node, ast.Compare):
@@ -609,14 +677,32 @@ def _scan_scope_taint(
     return violations
 
 
-def _check_ag003_ag004(rel: PurePosixPath, tree: ast.Module, parents: dict[ast.AST, ast.AST]) -> list[Violation]:
+def _check_ag003_ag004(rel: PurePosixPath, tree: ast.Module, get_parents: Callable[[], dict[ast.AST, ast.AST]]) -> list[Violation]:
     rel_str = rel.as_posix()
     check_sm = not (rel_str.startswith(_INFRA_PREFIXES) or rel_str in _SM_INFRA_FILES)
     check_cp = not (rel_str.startswith(_INFRA_PREFIXES) or rel_str in _CP_INFRA_FILES)
+    # Map taint requires an attribute or decoded string seed. Compute value taint
+    # can also originate at a one-argument .peak() call.
     if not (check_sm or check_cp):
         return []
+    seeds = set()
+    for node in _nodes_of_types(tree, (ast.Attribute, ast.Constant)):
+        kind = type(node)
+        if kind is ast.Attribute:
+            seed = node.attr
+        elif kind is ast.Constant and node.value != "peak":
+            seed = node.value
+        else:
+            continue
+        if seed in ("service_modes", "compute_peaks", "peak"):
+            seeds.add(seed)
+    check_sm = check_sm and "service_modes" in seeds
+    check_cp = check_cp and bool(seeds & {"compute_peaks", "peak"})
+    if not (check_sm or check_cp):
+        return []
+    parents = get_parents()
     violations = _scan_scope_taint(rel, "<module>", tree.body, parents, check_sm=check_sm, check_cp=check_cp)
-    for node in ast.walk(tree):
+    for node in _definition_nodes(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             scope = _enclosing_symbol(node, parents)
             full_scope = f"{scope}.{node.name}" if scope != "<module>" else node.name
@@ -747,11 +833,11 @@ def _check_ag005(
             else:
                 rev_type = subprocess.run(
                     ["git", "-C", str(repo_dir), "cat-file", "-t", rev],
-                    check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    check=False, capture_output=True, text=True,
                 )
                 obj_type = subprocess.run(
                     ["git", "-C", str(repo_dir), "cat-file", "-t", f"{rev}:{rpath}"],
-                    check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    check=False, capture_output=True, text=True,
                 )
                 if rev_type.returncode != 0 or rev_type.stdout.strip() != "commit":
                     add_v(elt.lineno, f"invalid_commit:{rev}", f"upstream revision {repo}@{rev} is not a git commit")
@@ -760,7 +846,7 @@ def _check_ag005(
                 else:
                     blob = subprocess.run(
                         ["git", "-C", str(repo_dir), "cat-file", "blob", f"{rev}:{rpath}"],
-                        check=False, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        check=False, capture_output=True,
                     )
                     if blob.returncode != 0:
                         add_v(elt.lineno, f"source_missing:{rpath}", f"upstream source {repo}@{rev}:{rpath} not found")
@@ -878,9 +964,10 @@ def _ag013_unwrap_dict_expr(node: ast.AST) -> ast.Dict | None:
         if fn in {"MappingProxyType", "dict"} and len(node.args) == 1:
             return _ag013_unwrap_dict_expr(node.args[0])
         return None
-    if isinstance(node, ast.Dict) and node.keys:
-        if all(isinstance(k, ast.Constant) and isinstance(k.value, str) for k in node.keys):
-            return node
+    if isinstance(node, ast.Dict) and node.keys and all(
+        isinstance(k, ast.Constant) and isinstance(k.value, str) for k in node.keys
+    ):
+        return node
     return None
 
 
@@ -924,9 +1011,10 @@ def _ag013_stmt_writes_guidance(stmts: Sequence[ast.stmt], *, is_guidance_fn: bo
                         for elt in tgt.elts:
                             if isinstance(elt, ast.Name) and elt.id in _AG013_GUIDANCE_TARGETS:
                                 return True
-            elif is_guidance_fn and isinstance(sub, ast.Return) and sub.value is not None:
-                if isinstance(sub.value, (ast.Constant, ast.JoinedStr, ast.BinOp, ast.Tuple)):
-                    return True
+            elif is_guidance_fn and isinstance(sub, ast.Return) and isinstance(
+                sub.value, (ast.Constant, ast.JoinedStr, ast.BinOp, ast.Tuple)
+            ):
+                return True
     return False
 
 
@@ -970,7 +1058,7 @@ def _ag013_check_export_receipts(
                         f"canned prose hint table {tgt.id!r} forbidden in export/; emit typed receipts instead",
                     )
 
-    for node in ast.walk(tree):
+    for node in _walk_nodes(tree):
         lineno = int(getattr(node, "lineno", 1))
         if isinstance(node, (ast.Constant, ast.BinOp, ast.JoinedStr)):
             if isinstance(node, ast.Constant) and (not isinstance(node.value, str) or id(node) in docs):
@@ -1038,7 +1126,7 @@ def _ag013_check_export_receipts(
                     f"fallback .get('source_ref', {def_str!r}) forbidden in export/",
                 )
 
-    for fn_node in ast.walk(tree):
+    for fn_node in _walk_nodes(tree):
         if not isinstance(fn_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         is_guidance_fn = bool(_AG013_GUIDANCE_FUNC_RE.search(fn_node.name))
@@ -1200,18 +1288,18 @@ def _ag013_check_module_string_tables(
 
 def _ag013_docstring_node_ids(tree: ast.Module) -> set[int]:
     ids: set[int] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-            if (
-                node.body
-                and isinstance(node.body[0], ast.Expr)
-                and isinstance(node.body[0].value, ast.Constant)
-                and isinstance(node.body[0].value.value, str)
-            ):
-                ids.add(id(node.body[0].value))
+    for node in chain((tree,), _definition_nodes(tree)):
+        if (
+            isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.body and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant)
+            and isinstance(node.body[0].value.value, str)
+        ):
+            ids.add(id(node.body[0].value))
     return ids
 
 
+@lru_cache(maxsize=4096)
 def _ag013_match_model_token(text: str) -> str | None:
     stripped = text.strip()
     if stripped in _AG013_ALLOWED_TIER_TOKENS:
@@ -1226,7 +1314,9 @@ def _ag013_match_model_token(text: str) -> str | None:
     return token
 
 
-def _check_ag013_anti_hardcoding(rel: PurePosixPath, tree: ast.Module) -> list[Violation]:
+def _check_ag013_anti_hardcoding(
+    rel: PurePosixPath, tree: ast.Module, get_parents: Callable[[], dict[ast.AST, ast.AST]],
+) -> list[Violation]:
     """Hardened AG013: ban model literals/identifiers, static op-suffix tables & TARGET_ETA multipliers."""
     if len(rel.parts) < 3 or rel.parts[:2] != SIM_PARTS:
         return []
@@ -1249,8 +1339,8 @@ def _check_ag013_anti_hardcoding(rel: PurePosixPath, tree: ast.Module) -> list[V
 
     _ag013_check_module_string_tables(tree, _emit, top)
     if top == "export":
-        _ag013_check_export_receipts(tree, docs, _parents(tree), _emit)
-    for node in ast.walk(tree):
+        _ag013_check_export_receipts(tree, docs, get_parents(), _emit)
+    for node in _walk_nodes(tree):
         lineno = int(getattr(node, "lineno", 1))
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             if id(node) in docs:
@@ -1311,10 +1401,9 @@ def scan_ag014(
 ) -> tuple[Violation, ...]:
     """Scan executable ``mindie_agent/sim/**/*.py`` and ``manifest.json`` for AG014 model-name branches."""
     violations: list[Violation] = []
-    for rel, text in _enumerate_py_files(root, revision=revision):
-        try:
-            tree = ast.parse(text, filename=rel.as_posix())
-        except SyntaxError:
+    files = _enumerate_py_files(root, revision=revision)
+    for (rel, _), tree in _parse_governed_files(root, files):
+        if tree is None:
             continue
         violations.extend(_check_ag014_zero_model_name_branches(rel, tree))
     violations.extend(_ag014_manifest_for_revision(root, revision))
@@ -1357,7 +1446,7 @@ def _private_module_targets(
 def _check_ag016_private_module_encapsulation(
     rel: PurePosixPath,
     tree: ast.Module,
-    parents: dict[ast.AST, ast.AST],
+    get_parents: Callable[[], dict[ast.AST, ast.AST]],
     tracked_modules: frozenset[tuple[str, ...]],
 ) -> list[Violation]:
     """Ban cross-subpackage imports of private ``_*.py`` modules (zero allowlist)."""
@@ -1373,7 +1462,7 @@ def _check_ag016_private_module_encapsulation(
             key = (lineno, target_mod)
             if key not in seen:
                 seen.add(key)
-                scope = _enclosing_symbol(node, parents)
+                scope = _enclosing_symbol(node, get_parents())
                 raw_fp = f"AG016|{rel.as_posix()}|{scope}|{'.'.join(target_mod)}|{ast.dump(node, include_attributes=False)}"
                 fp = hashlib.sha256(raw_fp.encode("utf-8")).hexdigest()[:FINGERPRINT_HEX_LEN]
                 msg = (
@@ -1384,7 +1473,7 @@ def _check_ag016_private_module_encapsulation(
             return True
         return False
 
-    for node in ast.walk(tree):
+    for node in _import_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 check_target(tuple(alias.name.split(".")), node)
@@ -1404,13 +1493,12 @@ def scan_ag016(
     files = _enumerate_py_files(root, revision=revision)
     tracked_modules = _tracked_module_parts([rel for rel, _ in files])
     violations: list[Violation] = []
-    for rel, text in files:
-        try:
-            tree = ast.parse(text, filename=rel.as_posix())
-        except SyntaxError:
+    for (rel, _), tree in _parse_governed_files(root, files):
+        if tree is None:
             continue
+        get_parents = cache(partial(_parents, tree))
         violations.extend(
-            _check_ag016_private_module_encapsulation(rel, tree, _parents(tree), tracked_modules)
+            _check_ag016_private_module_encapsulation(rel, tree, get_parents, tracked_modules)
         )
     violations.sort(key=lambda v: (v.path.as_posix(), v.line, v.rule, v.message))
     return tuple(violations)
@@ -1421,7 +1509,7 @@ _AG017_ALLOWED_FILES = frozenset({"mindie_agent/sim/compose/runtime.py"})
 
 
 def _check_ag017_single_lowering_plan_owner(
-    rel: PurePosixPath, tree: ast.Module, parents: dict[ast.AST, ast.AST],
+    rel: PurePosixPath, tree: ast.Module, get_parents: Callable[[], dict[ast.AST, ast.AST]],
 ) -> list[Violation]:
     """Enforce Pass 1 AST firewall: only stacks/ and compose/runtime.py may build/select StackLoweringPlan."""
     pos = rel.as_posix()
@@ -1429,7 +1517,7 @@ def _check_ag017_single_lowering_plan_owner(
         return []
     plan_aliases: set[str] = {"StackLoweringPlan"}
     select_aliases: set[str] = {"select_lowering_plan"}
-    for node in ast.walk(tree):
+    for node in _import_nodes(tree):
         if isinstance(node, ast.ImportFrom):
             for alias in node.names:
                 if alias.name == "StackLoweringPlan":
@@ -1437,7 +1525,7 @@ def _check_ag017_single_lowering_plan_owner(
                 elif alias.name == "select_lowering_plan":
                     select_aliases.add(alias.asname or alias.name)
     violations: list[Violation] = []
-    for node in ast.walk(tree):
+    for node in _nodes_of_types(tree, (ast.Call,)):
         if not isinstance(node, ast.Call):
             continue
         func = node.func
@@ -1453,7 +1541,7 @@ def _check_ag017_single_lowering_plan_owner(
             elif func.attr == "select_lowering_plan":
                 hit = ".select_lowering_plan(...) call"
         if hit is not None:
-            fp = _fingerprint("AG017", rel, _enclosing_symbol(node, parents), node)
+            fp = _fingerprint("AG017", rel, _enclosing_symbol(node, get_parents()), node)
             msg = (
                 f"forbidden {hit} outside mindie_agent/sim/stacks/ and "
                 "mindie_agent/sim/compose/runtime.py; route via compose.runtime.resolve_case_contracts"
@@ -1482,7 +1570,7 @@ def _ag018_matches_forbidden(module_name: str) -> str | None:
 
 
 def _check_ag018_export_import_firewall(
-    rel: PurePosixPath, tree: ast.Module, parents: dict[ast.AST, ast.AST],
+    rel: PurePosixPath, tree: ast.Module, get_parents: Callable[[], dict[ast.AST, ast.AST]],
 ) -> list[Violation]:
     """Enforce Pass 2 AST firewall: mindie_agent/sim/export/** must never import spine/stacks/rewrite/optimization/sweep/api/reporting."""
     pos = rel.as_posix()
@@ -1494,14 +1582,14 @@ def _check_ag018_export_import_firewall(
     violations: list[Violation] = []
 
     def _emit(node: ast.AST, detail: str) -> None:
-        fp = _fingerprint("AG018", rel, _enclosing_symbol(node, parents), node)
+        fp = _fingerprint("AG018", rel, _enclosing_symbol(node, get_parents()), node)
         msg = (
             f"forbidden export-layer import ({detail}); mindie_agent/sim/export/** must remain pure "
             "read-only and never import prediction.spine, stacks, rewrite, optimization, sweep, api, or reporting"
         )
         violations.append(Violation("AG018", rel, int(getattr(node, "lineno", 1)), fp, msg))
 
-    for node in ast.walk(tree):
+    for node in _nodes_of_types(tree, (ast.Import, ast.ImportFrom, ast.Call)):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "importlib":
@@ -1528,9 +1616,7 @@ def _check_ag018_export_import_firewall(
                     _emit(node, f"from {base_mod} import {alias.name}")
         elif isinstance(node, ast.Call):
             is_dyn = False
-            if isinstance(node.func, ast.Name) and node.func.id in dynamic_import_names:
-                is_dyn = True
-            elif (
+            if isinstance(node.func, ast.Name) and node.func.id in dynamic_import_names or (
                 isinstance(node.func, ast.Attribute)
                 and node.func.attr == "import_module"
                 and isinstance(node.func.value, ast.Name)
@@ -1583,7 +1669,7 @@ _AG019_FORBIDDEN_ALIAS_NAMES = frozenset({
 
 
 def _check_ag019_single_primitive_table_owner(
-    rel: PurePosixPath, tree: ast.Module, parents: dict[ast.AST, ast.AST],
+    rel: PurePosixPath, tree: ast.Module, get_parents: Callable[[], dict[ast.AST, ast.AST]],
 ) -> list[Violation]:
     """Enforce Pass 3 AST firewall: forbid parallel primitive capacity table structs outside primitives/schema.py."""
     if rel.as_posix() == _AG019_CANONICAL_OWNER:
@@ -1591,14 +1677,14 @@ def _check_ag019_single_primitive_table_owner(
     violations: list[Violation] = []
 
     def _emit(node: ast.AST, detail: str) -> None:
-        fp = _fingerprint("AG019", rel, _enclosing_symbol(node, parents), node)
+        fp = _fingerprint("AG019", rel, _enclosing_symbol(node, get_parents()), node)
         msg = (
             f"parallel primitive capacity table definition ({detail}) forbidden outside "
             f"{_AG019_CANONICAL_OWNER}; consume canonical PrimitiveTable directly"
         )
         violations.append(Violation("AG019", rel, int(getattr(node, "lineno", 1)), fp, msg))
 
-    for node in ast.walk(tree):
+    for node in _definition_nodes(tree):
         if isinstance(node, ast.ClassDef):
             if _AG019_FORBIDDEN_CLASS_RE.match(node.name):
                 _emit(node, f"class {node.name}")
@@ -1621,9 +1707,8 @@ def _check_ag019_single_primitive_table_owner(
                 or {"sim_rate_p50", "primitive_id"} <= fields
             ):
                 _emit(node, f"structural capacity struct class {node.name}")
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name in _AG019_FORBIDDEN_ALIAS_NAMES:
-                _emit(node, f"def {node.name}")
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in _AG019_FORBIDDEN_ALIAS_NAMES:
+            _emit(node, f"def {node.name}")
     for stmt in tree.body:
         targets: list[str] = []
         if isinstance(stmt, ast.Assign):
@@ -1732,7 +1817,7 @@ def _ag020_collect_import_helpers(
     dynamic_import_names: set[str] = {"__import__"}
     re_aliases: set[str] = set()
     re_func_names: set[str] = set()
-    for node in ast.walk(tree):
+    for node in _import_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "importlib":
@@ -1752,12 +1837,16 @@ def _ag020_collect_import_helpers(
     return importlib_aliases, dynamic_import_names, re_aliases, re_func_names
 
 
+_AST_TYPE_ALIAS = getattr(ast, "TypeAlias", None)
+_AG020_ASSIGN_TYPES = {ast.Assign, ast.AnnAssign, _AST_TYPE_ALIAS}
+
+
 def _ag020_extract_assign_names(stmt: ast.AST) -> list[str]:
     if isinstance(stmt, ast.Assign):
         return [t.id for t in stmt.targets if isinstance(t, ast.Name)]
     if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
         return [stmt.target.id]
-    if hasattr(ast, "TypeAlias") and isinstance(stmt, ast.TypeAlias) and isinstance(stmt.name, ast.Name):
+    if type(stmt) is _AST_TYPE_ALIAS and isinstance(stmt.name, ast.Name):
         return [stmt.name.id]
     return []
 
@@ -1877,12 +1966,13 @@ def _ag020_check_a(
     dynamic_import_names: set[str],
     emit: Callable[[ast.AST, str], None],
 ) -> None:
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
+    for node in _nodes_of_types(tree, AG020_A_NODE_TYPES):
+        kind = type(node)
+        if kind is ast.Import:
             for alias in node.names:
                 if _ag020_mod_matches(alias.name, _AG020_FORBIDDEN_MODULES) is not None:
                     emit(node, f"AG020-A forbidden import {alias.name}")
-        elif isinstance(node, ast.ImportFrom):
+        elif kind is ast.ImportFrom:
             base_mod = ".".join(_resolve_import_from(rel, node.module, node.level))
             if _ag020_mod_matches(base_mod, _AG020_FORBIDDEN_MODULES) is not None:
                 emit(node, f"AG020-A forbidden import from {base_mod}")
@@ -1902,15 +1992,16 @@ def _ag020_check_a(
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             if node.name in _AG020_FORBIDDEN_SYMBOLS or _AG020_FORBIDDEN_DEF_RE.match(node.name):
                 emit(node, f"AG020-A forbidden reverse-guessing def {node.name}")
-        elif isinstance(node, ast.Attribute) and node.attr in _AG020_FORBIDDEN_SYMBOLS:
+        elif kind is ast.Attribute and node.attr in _AG020_FORBIDDEN_SYMBOLS:
             emit(node, f"AG020-A forbidden reverse-guessing symbol .{node.attr}")
-        elif isinstance(node, ast.Call):
+        elif kind is ast.Call:
             dyn = _ag020_dynamic_import_target(node, str_consts, importlib_aliases, dynamic_import_names)
             if dyn is not None and _ag020_mod_matches(dyn, _AG020_FORBIDDEN_MODULES) is not None:
                 emit(node, f"AG020-A forbidden dynamic import {dyn!r}")
-        for name in _ag020_extract_assign_names(node):
-            if name in _AG020_FORBIDDEN_SYMBOLS or _AG020_FORBIDDEN_CONST_RE.match(name):
-                emit(node, f"AG020-A forbidden constant {name}")
+        elif kind in _AG020_ASSIGN_TYPES:
+            for name in _ag020_extract_assign_names(node):
+                if name in _AG020_FORBIDDEN_SYMBOLS or _AG020_FORBIDDEN_CONST_RE.match(name):
+                    emit(node, f"AG020-A forbidden constant {name}")
 
 
 def _ag020_check_b(
@@ -1942,12 +2033,7 @@ def _ag020_check_b(
                 for name in names:
                     compiled_re_tokens[name] = toks
 
-    scopes: list[ast.AST] = [tree]
-    scopes.extend(
-        n for n in ast.walk(tree)
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-    )
-    for scope in scopes:
+    for scope in chain((tree,), _definition_nodes(tree)):
         scope_nodes = _ag020_iter_scope_nodes(scope)
         recipe_vars: set[str] = set()
         changed = True
@@ -1969,7 +2055,7 @@ def _ag020_check_b(
         for node in scope_nodes:
             if isinstance(node, ast.Compare):
                 prev = node.left
-                for op, comp in zip(node.ops, node.comparators):
+                for op, comp in zip(node.ops, node.comparators, strict=True):
                     if isinstance(op, (ast.In, ast.NotIn, ast.Eq, ast.NotEq)):
                         left_r = _ag020_is_recipe_expr(prev, recipe_vars, str_consts)
                         right_r = _ag020_is_recipe_expr(comp, recipe_vars, str_consts)
@@ -2039,7 +2125,7 @@ def _ag020_check_c(
     if pos != _AG020_C_FUSION_WITNESS and not pos.startswith(_AG020_C_REWRITE_PREFIX):
         return
     abi_mods = (_AG020_ABI_REGISTRY_MOD,)
-    for node in ast.walk(tree):
+    for node in _nodes_of_types(tree, (ast.Import, ast.ImportFrom, ast.Call)):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if _ag020_mod_matches(alias.name, abi_mods) is not None:
@@ -2065,7 +2151,7 @@ def _ag020_check_c(
 
 
 def _check_ag020_no_reverse_pattern_guessing(
-    rel: PurePosixPath, tree: ast.Module, parents: dict[ast.AST, ast.AST],
+    rel: PurePosixPath, tree: ast.Module, get_parents: Callable[[], dict[ast.AST, ast.AST]],
 ) -> list[Violation]:
     """Enforce Pass 4 permanent zero-allowlist AST & import firewall (AG020-A/B/C)."""
     str_consts = _module_string_constants(tree)
@@ -2075,7 +2161,7 @@ def _check_ag020_no_reverse_pattern_guessing(
     violations: list[Violation] = []
 
     def _emit(node: ast.AST, detail: str) -> None:
-        fp = _fingerprint("AG020", rel, _enclosing_symbol(node, parents), node)
+        fp = _fingerprint("AG020", rel, _enclosing_symbol(node, get_parents()), node)
         msg = (
             f"Pass 4 firewall violation ({detail}); consume forward SemanticRegion "
             "and one-way optimization/abi_attribution.py instead"
@@ -2093,12 +2179,11 @@ def scan_ag020(
 ) -> tuple[Violation, ...]:
     """Scan ``mindie_agent/sim/**/*.py`` for AG020 reverse pattern-guessing & ABI firewall violations."""
     violations: list[Violation] = []
-    for rel, text in _enumerate_py_files(root, revision=revision):
-        try:
-            tree = ast.parse(text, filename=rel.as_posix())
-        except SyntaxError:
+    files = _enumerate_py_files(root, revision=revision)
+    for (rel, _), tree in _parse_governed_files(root, files):
+        if tree is None:
             continue
-        violations.extend(_check_ag020_no_reverse_pattern_guessing(rel, tree, _parents(tree)))
+        violations.extend(_check_ag020_no_reverse_pattern_guessing(rel, tree, cache(partial(_parents, tree))))
     violations.sort(key=lambda v: (v.path.as_posix(), v.line, v.rule, v.message))
     return tuple(violations)
 
@@ -2115,35 +2200,36 @@ def scan_repository(
     tracked_modules = _tracked_module_parts([rel for rel, _ in files])
     parsed_files: list[tuple[PurePosixPath, ast.Module]] = []
     texts: dict[PurePosixPath, str] = {}
-    for rel, text in files:
+    for (rel, text), tree in _parse_governed_files(root, files):
         texts[rel] = text
         violations.extend(_check_ag001(rel))
-        try:
-            tree = ast.parse(text, filename=rel.as_posix())
-        except SyntaxError as exc:
-            violations.append(Violation(
-                "AG005", rel, int(exc.lineno or 1),
-                f"AG005:{rel.as_posix()}:syntax_error", f"syntax_error:{exc.msg}",
-            ))
-            continue
+        if tree is None:
+            try:
+                tree = ast.parse(text, filename=rel.as_posix())
+            except SyntaxError as exc:
+                violations.append(Violation(
+                    "AG005", rel, int(exc.lineno or 1),
+                    f"AG005:{rel.as_posix()}:syntax_error", f"syntax_error:{exc.msg}",
+                ))
+                continue
         parsed_files.append((rel, tree))
-        parents = _parents(tree)
-        violations.extend(_check_ag002(rel, tree, parents))
-        violations.extend(_check_ag003_ag004(rel, tree, parents))
+        get_parents = cache(partial(_parents, tree))
+        violations.extend(_check_ag002(rel, tree, get_parents))
+        violations.extend(_check_ag003_ag004(rel, tree, get_parents))
         violations.extend(_check_ag005(rel, text, tree, refs_root=refs_root, repo_map=repo_map))
         violations.extend(_check_ag006_flat_prediction(rel, tree))
         violations.extend(_check_ag007(rel, tree))
         violations.extend(_check_ag008_module(rel, text, tree, CANONICAL_CONCEPT_OWNERS))
         violations.extend(_check_ag009_silent_physical_defaults(rel, tree))
         violations.extend(_check_ag010_layer_dag(rel, tree))
-        violations.extend(_check_ag013_anti_hardcoding(rel, tree))
+        violations.extend(_check_ag013_anti_hardcoding(rel, tree, get_parents))
         violations.extend(
-            _check_ag016_private_module_encapsulation(rel, tree, parents, tracked_modules)
+            _check_ag016_private_module_encapsulation(rel, tree, get_parents, tracked_modules)
         )
-        violations.extend(_check_ag017_single_lowering_plan_owner(rel, tree, parents))
-        violations.extend(_check_ag018_export_import_firewall(rel, tree, parents))
-        violations.extend(_check_ag019_single_primitive_table_owner(rel, tree, parents))
-        violations.extend(_check_ag020_no_reverse_pattern_guessing(rel, tree, parents))
+        violations.extend(_check_ag017_single_lowering_plan_owner(rel, tree, get_parents))
+        violations.extend(_check_ag018_export_import_firewall(rel, tree, get_parents))
+        violations.extend(_check_ag019_single_primitive_table_owner(rel, tree, get_parents))
+        violations.extend(_check_ag020_no_reverse_pattern_guessing(rel, tree, get_parents))
         if include_ag014:
             violations.extend(_check_ag014_zero_model_name_branches(rel, tree))
     violations.extend(_check_ag008_repo_bounds([rel for rel, _ in files], texts=texts))
@@ -2228,15 +2314,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             active = all_current
         else:
             active = filter_allowlisted(all_current)
+        decouple = ()
         if args.strict:
             active += scan_runtime(root) + tuple(check_ag012(root))
+            decouple = audit_ag021(root)
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_USAGE
     for item in active:
         print(f"{item.path.as_posix()}:{item.line}: {item.rule} {item.message}")
-    print(f"arch governance violations: {len(active)}")
-    return EXIT_VIOLATIONS if active else EXIT_OK
+    for item in decouple:
+        print(f"{item.path.as_posix()}:{item.line}: {item.rule} {item.message}")
+    print(f"arch governance violations: {len(active) + len(decouple)}")
+    return EXIT_VIOLATIONS if active or decouple else EXIT_OK
 
 
 if __name__ == "__main__":

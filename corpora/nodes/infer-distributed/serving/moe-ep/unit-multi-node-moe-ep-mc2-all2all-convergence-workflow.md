@@ -30,7 +30,7 @@ provenance:
   source_locator: docs/evidence/cannbot-distributed-provenance.json#unit-multi-node-moe-ep-mc2-all2all-convergence-workflow
   source_type: reproduced_run+source_contract
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L3
 title: Bring up and converge multi-node MoE EP with MC2 dispatch/combine and All2All
@@ -161,7 +161,7 @@ Run these checks in order; each one is a gate.
    enter it the same number of times. An idle DP rank must run a dummy/placeholder
    forward; a local-state gate must not decide whether the collective is entered.
 7. **Cross-rank error check.** Search all rank logs for `EI0002`, `EI0006`,
-   `HCCL_E_WAIT_TIMEOUT`, `HCCL_BUFFSIZE is too SMALL` and
+   `HCCL_E_TIMEOUT`, `HCCL_BUFFSIZE is too SMALL` and
    `MoeDistributeDispatchV2 do tiling failed`. A clean client response is not a clean
    cluster.
 

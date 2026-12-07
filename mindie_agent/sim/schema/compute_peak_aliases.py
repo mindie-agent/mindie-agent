@@ -33,10 +33,27 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Protocol, TypeVar
+
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 
 from .common import ModelingError
+
+T = TypeVar("T")
+_NativeModeT = TypeVar("_NativeModeT", covariant=True)
+PeakValues = Mapping[str, float | str] | Sequence[tuple[str, float | str]]
+PeakAliases = Mapping[str, str] | Sequence[tuple[str, str]]
+
+
+class _NativeModesArch(Protocol[_NativeModeT]):
+    def has_native_modes(self) -> bool: ...
+
+    def native_mode(self, kind: str, operand: str, /) -> _NativeModeT: ...
+
+    def native_modes_for(self, kind: str, operand: str, /) -> tuple[_NativeModeT, ...]: ...
+
+
 _FORMAT_ALIASES = {
     "bfloat16": "bf16", "float16": "fp16", "float32": "fp32",
     "float8_e4m3": "fp8_e4m3", "float8_e5m2": "fp8_e5m2",
@@ -44,33 +61,29 @@ _FORMAT_ALIASES = {
 }
 
 
-def canonical_format(value):
+def canonical_format(value: JsonValue) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ModelingError(f"representation_format_invalid:{value}")
     return _FORMAT_ALIASES.get(value, value)
 
 
-def _items(value: Any, reason: str) -> tuple[tuple[str, Any], ...]:
-    if value is None:
-        return ()
+def _items(value: Mapping[str, T] | Sequence[tuple[str, T]], reason: str) -> tuple[tuple[str, T], ...]:
     if isinstance(value, Mapping):
         return tuple(value.items())
-    if isinstance(value, (tuple, list)):
-        result: list[tuple[str, Any]] = []
-        for item in value:
-            if not isinstance(item, (tuple, list)) or len(item) != 2:
-                raise ModelingError(reason)
-            result.append((item[0], item[1]))
-        return tuple(result)
-    raise ModelingError(reason)
+    entries = value
+    if not isinstance(value, (tuple, list)):
+        raise ModelingError(reason)
+    if any(type(item) not in (tuple, list) or len(item) != 2 for item in entries):
+        raise ModelingError(reason)
+    return tuple((key, item) for key, item in entries)
 
 
-def _peak_map(peaks: Any) -> dict[str, float]:
+def _peak_map(peaks: PeakValues) -> dict[str, float]:
     try:
         values = dict(_items(peaks, "compute_peaks_invalid"))
     except (TypeError, ValueError) as exc:
         raise ModelingError("compute_peaks_invalid") from exc
-    result = {}
+    result: dict[str, float] = {}
     for name, value in values.items():
         key = canonical_format(name)
         if key in result and result[key] != value:
@@ -79,13 +92,13 @@ def _peak_map(peaks: Any) -> dict[str, float]:
     return result
 
 
-def _alias_map(aliases: Any) -> dict[str, str]:
+def _alias_map(aliases: PeakAliases) -> dict[str, str]:
     values = _items(aliases, "compute_peak_aliases_invalid")
     result: dict[str, str] = {}
     for name, target in values:
-        if not isinstance(name, str) or not name:
+        if type(name) is not str or not name:
             raise ModelingError(f"compute_peak_alias_invalid:{name!r}")
-        if not isinstance(target, str) or not target:
+        if type(target) is not str or not target:
             raise ModelingError(f"compute_peak_alias_invalid:{name}")
         name, target = canonical_format(name), canonical_format(target)
         if name in result and result[name] != target:
@@ -94,9 +107,7 @@ def _alias_map(aliases: Any) -> dict[str, str]:
     return result
 
 
-def resolve_compute_peak_name(
-    dtype: str, peaks: Any, aliases: Any,
-) -> str:
+def resolve_compute_peak_name(dtype: str, aliases: PeakAliases) -> str:
     """Return the native peak name for ``dtype`` (one validated hop chain)."""
     name = canonical_format(dtype)
     mapping = _alias_map(aliases)
@@ -109,11 +120,14 @@ def resolve_compute_peak_name(
     return name
 
 
-def matrix_peak(dtype, peaks, aliases, arch, *, require_native=False) -> float:
+def matrix_peak(
+    dtype: str, peaks: PeakValues, aliases: PeakAliases, arch: Slot[_NativeModesArch[_NativeModeT]],
+    *, require_native: bool = False,
+) -> float:
     """Resolve a reporting alias and check the exact executing matrix format."""
-    name = resolve_compute_peak_name(dtype, peaks, aliases)
-    if arch is not None and arch.has_native_modes():
-        arch.native_mode("matrix", name)
+    name = resolve_compute_peak_name(dtype, aliases)
+    if arch.present and arch.value.has_native_modes():
+        arch.value.native_mode("matrix", name)
     elif require_native:
         raise ModelingError(f"fuse_region_matrix_precision_unsupported:{dtype}")
     rates = _peak_map(peaks)
@@ -125,7 +139,7 @@ def matrix_peak(dtype, peaks, aliases, arch, *, require_native=False) -> float:
 
 
 def native_compute_peak_items(
-    peaks: Any, aliases: Any,
+    peaks: PeakValues, aliases: PeakAliases,
 ) -> tuple[tuple[str, float], ...]:
     """Project declared peaks onto native supplies, preserving declaration order."""
     values = _peak_map(peaks)
@@ -135,14 +149,13 @@ def native_compute_peak_items(
 
 
 def validate_compute_peak_aliases(
-    peaks: Any, aliases: Any, compute_arch: Any = None,
+    peaks: PeakValues, aliases: PeakAliases, compute_arch: Slot[_NativeModesArch[_NativeModeT]] = EMPTY_SLOT,
 ) -> None:
     """Validate aliases against declared peaks and native compute modes."""
     values = _peak_map(peaks)
     mapping = _alias_map(aliases)
     if not mapping:
         return
-    native_modes = bool(getattr(compute_arch, "has_native_modes", lambda: False)())
     for name, target in mapping.items():
         if name not in values:
             raise ModelingError(f"compute_peak_alias_undeclared_peak:{name}")
@@ -166,14 +179,12 @@ def validate_compute_peak_aliases(
         if not math.isclose(value, target_value, rel_tol=0.0, abs_tol=0.0):
             raise ModelingError(
                 f"compute_peak_alias_value_mismatch:{name}:{value}!={target_value}")
-        if native_modes:
+        if compute_arch.present and compute_arch.value.has_native_modes():
+            arch = compute_arch.value
             try:
-                compute_arch.native_mode("matrix", target)
+                arch.native_mode("matrix", target)
             except ModelingError as exc:
                 raise ModelingError(
                     f"compute_peak_alias_target_not_native:{name}->{target}") from exc
-            try:
-                compute_arch.native_mode("matrix", name)
-            except ModelingError:
-                continue
-            raise ModelingError(f"compute_peak_alias_is_native_mode:{name}")
+            if arch.native_modes_for("matrix", name):
+                raise ModelingError(f"compute_peak_alias_is_native_mode:{name}")

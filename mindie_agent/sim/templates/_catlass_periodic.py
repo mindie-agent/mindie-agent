@@ -26,13 +26,14 @@ from __future__ import annotations
 
 import math
 from collections import Counter, defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from math import floor, gcd
-from typing import Any
+from typing import TYPE_CHECKING, Literal, Protocol
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.program.pipeline import (
     PipelinePhase,
     PipelineTemplate,
@@ -44,10 +45,26 @@ from mindie_agent.sim.prediction.program.stages import (
     Stage,
     scope_allocations,
 )
-from mindie_agent.sim.prediction.runtime.l2_residency import _access_plan, admit_memory_ledger
+from mindie_agent.sim.prediction.runtime.accel_terms import PackedWavePlan
+from mindie_agent.sim.prediction.runtime.engine import Engine
+from mindie_agent.sim.prediction.runtime.engine_types import (
+    Allocation,
+    Event,
+    TaskSubmissionFields,
+    _Task,
+)
+from mindie_agent.sim.prediction.runtime.l2_residency import (
+    AdmissionMemoryView,
+    _access_plan,
+    _ResidentL2Entry,
+    admit_memory_ledger,
+)
 from mindie_agent.sim.prediction.runtime.memory_physics import (
+    DEFAULT_SECTOR_BYTES,
     AddressRun,
     AddressRunPlan,
+    BoundAccess,
+    BurstTurnRule,
     ByteLedger,
     HbmBusSpec,
     MemoryAccessPattern,
@@ -55,31 +72,55 @@ from mindie_agent.sim.prediction.runtime.memory_physics import (
     SectorCoverage,
     VisibilityContract,
 )
+from mindie_agent.sim.prediction.runtime.stage import ProgramRuntime
+from mindie_agent.sim.prediction.runtime.state import _PeriodicRun
+from mindie_agent.sim.prediction.runtime.tile_solver import TileSolution
 from mindie_agent.sim.prediction.runtime.wave_pack import (
     _build_packed_wave_plan_struct,
     _pack_wave_stage_tuple,
 )
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec
+from mindie_agent.sim.schema.device_input import MemoryAccessSpec
 from mindie_agent.sim.schema.operators import Work
 
+from ._catlass_streaming import (
+    _MatrixLowerer,
+    _mx_scale_group_span,
+    _mx_scale_runs,
+    _ProductTile,
+    _StreamingReuseLifetimes,
+    lower_catlass_streaming,
+)
+from ._catlass_streaming import _streaming_datapath_sig as _periodic_datapath_sig
 from .catlass_catalog import (
     GATHER_SCATTER_POLICIES,
     MX_SCALE_GROUP,
     STREAMK_PARTIAL_SLOTS_PER_CORE,
+    CatlassProblem,
+    StreamKPartition,
     packed_bytes,
     streamk_partition,
 )
 from .contracts import (
+    CatlassKernelSpec,
+    FusedRegionDelivery,
     FusedRegionSummary,
     SemanticWorkItem,
     TemplateLoweringResult,
+    TensorRangeObligation,
     _logical_obligation,
     _split_entry_residency,
     _union_obligations,
     ceil_div,
     eligible_matrix_engines,
 )
-from .fuse_region import Lowering, _scaled_copy_rates, bind_template_access_ledger
+from .fuse_region import (
+    Lowering,
+    _RecipeContextLike,
+    _scaled_copy_rates,
+    bind_template_access_ledger,
+)
 from .fuse_region_live import _LiveAllocation, _rational_service, _ReuseLifetimes
 
 _PAIR_DEPTH = 2
@@ -98,6 +139,7 @@ _LAUNCH_STAGES = 1
 _FLAG_STAGE_COUNT = 1
 _REDUCE_OVERHEAD_STAGES = 2
 _OPERAND_PAIR_COUNT = 2
+_INITIAL_OWNER_COHORT = 0
 _MS_PER_SECOND = 1000.0
 _VIS_READ = VisibilityContract(scope="device", live_out=False, private_workspace=False)
 _VIS_WRITE = VisibilityContract(scope="device", live_out=True, private_workspace=False)
@@ -112,15 +154,27 @@ _EVICTED_SPAN_KEY_PARTS = 3
 _PERIODIC_SCHEDULERS = frozenset({"dataparallel", "streamk", "multi_core_splitk"})
 
 
-def supports_exact_periodic_catlass(spec, p, *, live_admission: bool = False) -> bool:
+def _supports_live_fold(spec: CatlassKernelSpec, p: CatlassProblem) -> bool:
+    return (
+        spec.scheduler == "dataparallel"
+        and spec.dispatch_policy != "MmadPingpongMutex"
+        and not spec.mx_scale_group
+        and spec.l2_cache_hint_b != "disable"
+        and not spec.has_bias
+        and p.k // spec.l1_tile_shape[-1] // _PAIR_DEPTH >= _MIN_LIVE_FOLD_PAIRS
+    )
+
+
+def supports_exact_periodic_catlass(
+    spec: CatlassKernelSpec, p: CatlassProblem, *, live_admission: bool = False,
+) -> bool:
     """Return True when ``(spec, p)`` admits an exact pair-step ``PipelineTemplate``."""
-    del live_admission
     if spec.scheduler not in _PERIODIC_SCHEDULERS or p.groups:
         return False
     if spec.dispatch_policy in GATHER_SCATTER_POLICIES:
         return False
-    if (spec.epilogue_kind != "none" or spec.prologue_a not in {None, "", "none"}
-            or spec.prologue_b not in {None, "", "none"} or spec.has_bias or spec.enable_l1_resident):
+    if (spec.epilogue_kind != "none" or spec.prologue_a.value_or("") not in {"", "none"}
+            or spec.prologue_b.value_or("") not in {"", "none"} or spec.has_bias or spec.enable_l1_resident):
         return False
     is_mutex = spec.dispatch_policy == "MmadPingpongMutex"
     if is_mutex and spec.scheduler != "dataparallel":
@@ -143,7 +197,11 @@ def supports_exact_periodic_catlass(spec, p, *, live_admission: bool = False) ->
     gk = ceil_div(p.k, tk)
     if spec.scheduler == "multi_core_splitk" and (spec.splitk_factor < 1 or gk < spec.splitk_factor):
         return False
-    return gk >= _MIN_PERIODIC_PANELS and ceil_div(tk, micro_k) in _SUPPORTED_MICRO_COUNTS
+    return (
+        gk >= _MIN_PERIODIC_PANELS
+        and ceil_div(tk, micro_k) in _SUPPORTED_MICRO_COUNTS
+        and (not live_admission or _supports_live_fold(spec, p))
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,9 +219,9 @@ class _PanelDescriptor:
     tile_n: int
     k_len: int
     gm_a: _AccessRecord
-    scale_a: _AccessRecord | None
+    scale_a: Slot[_AccessRecord]
     gm_b: _AccessRecord
-    scale_b: _AccessRecord | None
+    scale_b: Slot[_AccessRecord]
     k_start_mod: int = 0
 
 
@@ -199,9 +257,19 @@ class _SplitkReduceSpec:
     output: _AccessRecord
 
 
-def _ledger_key(rec: _AccessRecord | None) -> tuple[Any, ...] | None:
-    if rec is None:
-        return None
+_LedgerKey = tuple[str, str, str, int, int, int, int, int, float, int]
+_PanelKey = tuple[int, int, int, _LedgerKey, Slot[_LedgerKey], _LedgerKey, Slot[_LedgerKey]]
+_PanelPhaseKeys = tuple[tuple[tuple[tuple[_PanelKey, ...], ...], int], ...]
+_PhaseKeys = tuple[tuple[tuple[_PanelKey, ...], int], ...]
+_WaveKey = tuple[_PhaseKeys, _LedgerKey]
+_CoreWave = tuple[tuple[_StepPhaseDescriptor, ...], _AccessRecord, _WaveKey]
+_CoreWaveTable = dict[int, _CoreWave]
+_Allocations = tuple[Allocation, ...]
+_CohortProgram = tuple[tuple[int, ...], PipelineTemplateProgram, Slot[KernelProgram], _Allocations]
+_NO_DEPENDENCIES: tuple[str, ...] = tuple()
+
+
+def _ledger_key(rec: _AccessRecord) -> _LedgerKey:
     lg = rec.ledger
     return (
         rec.pattern.pipe, rec.pattern.direction, rec.pattern.cache_policy,
@@ -210,36 +278,40 @@ def _ledger_key(rec: _AccessRecord | None) -> tuple[Any, ...] | None:
     )
 
 
-def _panel_key(panel: _PanelDescriptor) -> tuple[Any, ...]:
+def _panel_key(panel: _PanelDescriptor) -> _PanelKey:
+    scale_a = Slot.of(_ledger_key(panel.scale_a.value)) if panel.scale_a.present else EMPTY_SLOT
+    scale_b = Slot.of(_ledger_key(panel.scale_b.value)) if panel.scale_b.present else EMPTY_SLOT
     return (
         panel.tile_m, panel.tile_n, panel.k_len,
-        _ledger_key(panel.gm_a), _ledger_key(panel.scale_a), _ledger_key(panel.gm_b), _ledger_key(panel.scale_b),
+        _ledger_key(panel.gm_a), scale_a, _ledger_key(panel.gm_b), scale_b,
     )
 
 
 def _writeback_stage(
-    name: str, amount: int, hbm_bus: HbmBusSpec | None,
-    *, after: tuple[str, ...] = (), previous: tuple[str, ...] = (),
+    name: str, amount: int, hbm_bus: Slot[HbmBusSpec],
+    *, after: tuple[str, ...] = _NO_DEPENDENCIES, previous: tuple[str, ...] = _NO_DEPENDENCIES,
 ) -> Stage:
-    if hbm_bus is not None:
-        work = {t.row_id: t.ms_per_progress for t in hbm_bus.terms_for("write", amount) if t.ms_per_progress}
-        deliveries = ((hbm_bus.ctr_w, amount),)
+    deliveries: tuple[tuple[str, int], ...]
+    if hbm_bus.present:
+        bus = hbm_bus.value
+        work = {t.row_id: t.ms_per_progress for t in bus.terms_for("write", amount) if t.ms_per_progress}
+        deliveries = ((bus.ctr_w, amount),)
     else:
         work, deliveries = {"hbm": amount}, ()
     return Stage(name, work, after=after, previous=previous, coupled=len(work) > 1, deliveries=deliveries)
 
 
 def _append_access_stages(
-    stages: list[Stage], rec: _AccessRecord, owner: int, context, hbm_bus: HbmBusSpec | None,
-    name: str, *, after: tuple[str, ...] = (), previous: tuple[str, ...] = (),
-    acquire: tuple[Any, ...] = (), free: tuple[Any, ...] = (),
+    stages: list[Stage], rec: _AccessRecord, owner: int, context_slot: Slot[_RecipeContextLike], hbm_bus: Slot[HbmBusSpec],
+    name: str, *, after: tuple[str, ...] = _NO_DEPENDENCIES, previous: tuple[str, ...] = _NO_DEPENDENCIES,
+    acquire: _Allocations = (), free: _Allocations = (),
 ) -> None:
     if rec.writeback_bytes > 0:
         wb_name = f"{name}_wb"
         stages.append(_writeback_stage(wb_name, rec.writeback_bytes, hbm_bus, after=after, previous=previous))
         after, previous = (wb_name,), ()
     stages.append(bind_template_access_ledger(
-        rec.pattern, rec.ledger, owner, context, hbm_bus, name,
+        rec.pattern, rec.ledger, owner, context_slot, hbm_bus, name,
         after=after, previous=previous, acquire=acquire, free=free,
     ))
 
@@ -249,9 +321,10 @@ _OWNED_AIV_ROLES = ("mte2", "mte2_aiv", "mte3", "vec_reduce", "vector")
 
 
 def _split_colliding_cores(
-    cores: tuple[int, ...], context, axis_count: int, roles: tuple[str, ...] = _OWNED_PERIODIC_ROLES,
+    cores: tuple[int, ...], context_slot: Slot[_RecipeContextLike], axis_count: int, roles: tuple[str, ...] = _OWNED_PERIODIC_ROLES,
 ) -> tuple[tuple[int, ...], ...]:
     """Split a cohort whenever multiple cores map onto a shared physical resource unit."""
+    context = context_slot.value if context_slot.present else None
     if context is None or len(cores) <= 1:
         return (cores,)
     per_core = [context.owned(c, axis_count, roles) for c in cores]
@@ -266,7 +339,7 @@ def _split_colliding_cores(
 
 
 def _widen_stage(
-    stage: Stage, cores: tuple[int, ...], context=None, axis_count: int | None = None,
+    stage: Stage, cores: tuple[int, ...], context: Slot[_RecipeContextLike] = EMPTY_SLOT, axis_count: int = 0,
     roles: tuple[str, ...] = _OWNED_PERIODIC_ROLES,
 ) -> Stage:
     """Widen a single-core ``Stage`` symmetrically across ``cores``."""
@@ -275,13 +348,13 @@ def _widen_stage(
         return stage
     acquire = tuple(replace(a, units=cores) for a in stage.acquire)
     free = tuple(replace(a, units=cores) for a in stage.free)
-    if context is not None and axis_count is not None and stage.placement:
-        per_core = [context.owned(c, axis_count, roles) for c in cores]
+    if context.present and axis_count and stage.placement:
+        per_core = [context.value.owned(c, axis_count, roles) for c in cores]
         placement = {}
         cohort_members = {}
         for r, single_units in stage.placement.items():
             members = tuple(mapping.get(r, single_units) for mapping in per_core)
-            placement[r] = tuple(dict.fromkeys(u for group in members for u in group))
+            placement[r] = tuple(dict.fromkeys((u for group in members for u in group), False))
             cohort_members[r] = members
     else:
         placement = {r: cores for r in stage.placement}
@@ -300,7 +373,8 @@ def _widen_stage(
     )
 
 
-def _alloc_or_empty(context, name: str, pool: str, size: int, owner: int) -> tuple[Any, ...]:
+def _alloc_or_empty(context_slot: Slot[_RecipeContextLike], name: str, pool: str, size: int, owner: int) -> _Allocations:
+    context = context_slot.value if context_slot.present else None
     if context is None or size <= 0 or pool not in context.pool_names:
         return ()
     return (context.allocate(name, pool, size, (owner,)),)
@@ -317,9 +391,10 @@ def _panel_tag(s_idx: int, total_panels: int) -> str:
 
 def _append_panel_micro_stages(
     stages: list[Stage], panel: _PanelDescriptor, s_idx: int, total_panels: int, full_mc: int,
-    a_ready: str, b_ready: str, l1_allocs: tuple[Any, ...],
-    spec, datapath, context, owner: int, l0_sizes: tuple[int, int],
+    a_ready: str, b_ready: str, l1_allocs: _Allocations,
+    spec: CatlassKernelSpec, datapath: DatapathCapabilitySpec, context_slot: Slot[_RecipeContextLike], owner: int, l0_sizes: tuple[int, int],
 ) -> None:
+    context = context_slot.value if context_slot.present else None
     from .catlass_catalog import _compute_b, _cube_dtype, _issued_ops
 
     l0a_sz, l0b_sz = l0_sizes
@@ -334,8 +409,8 @@ def _append_panel_micro_stages(
     last_u = len(micros) - 1
     for u, start in enumerate(micros):
         micro = min(panel.k_len - start, micro_k)
-        l0a_alloc = _alloc_or_empty(context, f"l0a_{u}_{cur}", "l0a", l0a_sz, owner)
-        l0b_alloc = _alloc_or_empty(context, f"l0b_{u}_{cur}", "l0b", l0b_sz, owner)
+        l0a_alloc = _alloc_or_empty(context_slot, f"l0a_{u}_{cur}", "l0a", l0a_sz, owner)
+        l0b_alloc = _alloc_or_empty(context_slot, f"l0b_{u}_{cur}", "l0b", l0b_sz, owner)
         if full_mc == _PAIR_DEPTH:
             l0_after_a = (a_ready, f"mma_{u}_{prev1}") if s_idx >= 1 else (a_ready,)
             l0_after_b = (b_ready, f"mma_{u}_{prev1}") if s_idx >= 1 else (b_ready,)
@@ -344,7 +419,6 @@ def _append_panel_micro_stages(
             l0_after_a, l0_after_b, l0_prev = (a_ready,), (b_ready,), (f"mma_0_p{s_idx}",)
         else:
             l0_after_a, l0_after_b, l0_prev = (a_ready, f"mma_0_{prev2}"), (b_ready, f"mma_0_{prev2}"), ()
-        from .catlass_lower import _mx_scale_group_span
         sc_groups = _mx_scale_group_span(panel.k_start_mod + start, micro)[1] if spec.mx_scale_group else 0
         ma = packed_bytes(panel.tile_m * micro, spec.dtype_a) + panel.tile_m * sc_groups
         mb = packed_bytes(panel.tile_n * micro, _compute_b(spec)) + panel.tile_n * sc_groups
@@ -365,21 +439,24 @@ def _append_panel_micro_stages(
             cube_pl = {k: v for k, v in context.owned(owner, aic_count, ("cube",)).items() if k in wc}
         else:
             wc, cube_pl = {"cube": issued}, {"cube": (owner,)}
+        mma_after: tuple[str, ...]
+        mma_prev: tuple[str, ...]
         if u == 0 and s_idx == 0:
             mma_after, mma_prev = (f"loaded_0_{cur}",), (f"mma_{full_last}_p1",)
         elif u == 0:
             mma_after, mma_prev = (f"mma_{full_last}_{prev1}", f"loaded_0_{cur}"), ()
         else:
             mma_after, mma_prev = (f"mma_{u - 1}_{cur}", f"loaded_{u}_{cur}"), ()
+        declaration = {"logical_flops": _OPERAND_PAIR_COUNT * panel.tile_m * panel.tile_n * micro}
         stages.append(Stage(
             f"mma_{u}_{cur}", wc, after=mma_after, previous=mma_prev, placement=cube_pl,
             free=l0a_alloc + l0b_alloc,
-            metadata={"logical_flops": _OPERAND_PAIR_COUNT * panel.tile_m * panel.tile_n * micro},
+            metadata=declaration,
         ))
 
 
 def _build_step_stages(
-    panels: tuple[_PanelDescriptor, ...], spec, datapath, context, hbm_bus: HbmBusSpec | None,
+    panels: tuple[_PanelDescriptor, ...], spec: CatlassKernelSpec, datapath: DatapathCapabilitySpec, context_slot: Slot[_RecipeContextLike], hbm_bus: Slot[HbmBusSpec],
     owner: int, slot_sizes: tuple[int, int, int, int],
 ) -> tuple[Stage, ...]:
     """Build exact multi-panel (even period) or trailing single-panel stages for ``PipelinePhase``."""
@@ -390,68 +467,70 @@ def _build_step_stages(
     stages: list[Stage] = []
     for s_idx, panel in enumerate(panels):
         cur = _panel_tag(s_idx, total_panels)
-        l1a_alloc = _alloc_or_empty(context, f"l1a_{cur}", "l1", l1a_sz, owner)
-        l1b_alloc = _alloc_or_empty(context, f"l1b_{cur}", "l1", l1b_sz, owner)
+        l1a_alloc = _alloc_or_empty(context_slot, f"l1a_{cur}", "l1", l1a_sz, owner)
+        l1b_alloc = _alloc_or_empty(context_slot, f"l1b_{cur}", "l1", l1b_sz, owner)
+        gm_after: tuple[str, ...]
+        gm_prev: tuple[str, ...]
         if s_idx < _PAIR_DEPTH:
             gm_after, gm_prev = (), (f"loaded_{full_last}_p{s_idx}",)
         else:
             prev2 = _panel_tag(s_idx - _PAIR_DEPTH, total_panels)
             gm_after, gm_prev = (f"loaded_{full_last}_{prev2}",), ()
         _append_access_stages(
-            stages, panel.gm_a, owner, context, hbm_bus, f"gm_a_{cur}",
+            stages, panel.gm_a, owner, context_slot, hbm_bus, f"gm_a_{cur}",
             after=gm_after, previous=gm_prev, acquire=l1a_alloc,
         )
         a_ready = f"gm_a_{cur}"
-        if panel.scale_a is not None:
+        if panel.scale_a.present:
             a_ready = f"scale_a_{cur}"
             _append_access_stages(
-                stages, panel.scale_a, owner, context, hbm_bus, a_ready, after=(f"gm_a_{cur}",),
+                stages, panel.scale_a.value, owner, context_slot, hbm_bus, a_ready, after=(f"gm_a_{cur}",),
             )
         _append_access_stages(
-            stages, panel.gm_b, owner, context, hbm_bus, f"gm_b_{cur}",
+            stages, panel.gm_b, owner, context_slot, hbm_bus, f"gm_b_{cur}",
             after=gm_after, previous=gm_prev, acquire=l1b_alloc,
         )
         b_ready = f"gm_b_{cur}"
-        if panel.scale_b is not None:
+        if panel.scale_b.present:
             b_ready = f"scale_b_{cur}"
             _append_access_stages(
-                stages, panel.scale_b, owner, context, hbm_bus, b_ready, after=(f"gm_b_{cur}",),
+                stages, panel.scale_b.value, owner, context_slot, hbm_bus, b_ready, after=(f"gm_b_{cur}",),
             )
         _append_panel_micro_stages(
             stages, panel, s_idx, total_panels, full_mc, a_ready, b_ready, l1a_alloc + l1b_alloc,
-            spec, datapath, context, owner, (l0a_sz, l0b_sz),
+            spec, datapath, context_slot, owner, (l0a_sz, l0b_sz),
         )
     return tuple(stages)
 
 
 def _build_cohort_programs(
     wave_cohorts: tuple[_CohortWaveSpec, ...], w_idx: int, tag_prefix: str, is_mutex: bool,
-    spec, datapath, context, hbm_bus: HbmBusSpec | None,
+    spec: CatlassKernelSpec, datapath: DatapathCapabilitySpec, context_slot: Slot[_RecipeContextLike], hbm_bus: Slot[HbmBusSpec],
     l1_l0_sizes: tuple[int, int, int, int], l0c_sz: int,
-) -> list[tuple[tuple[int, ...], Any, Any, tuple[Any, ...]]]:
+) -> list[_CohortProgram]:
     """Compile one wave's symmetric cohorts into ``PipelineTemplateProgram`` instances."""
     aic_count = datapath.aic_count
-    progs: list[tuple[tuple[int, ...], Any, Any, tuple[Any, ...]]] = []
+    progs: list[_CohortProgram] = []
     for cohort_idx, cohort in enumerate(wave_cohorts):
-        for sub_idx, sub_cores in enumerate(_split_colliding_cores(cohort.cores, context, aic_count)):
+        for sub_idx, sub_cores in enumerate(_split_colliding_cores(cohort.cores, context_slot, aic_count)):
             c0 = sub_cores[0]
             l0c_name = f"l0c_{tag_prefix}{w_idx}_c{cohort_idx}_{sub_idx}" if is_mutex else "l0c"
-            l0c_alloc = _alloc_or_empty(context, l0c_name, "l0c", l0c_sz, c0)
+            l0c_alloc = _alloc_or_empty(context_slot, l0c_name, "l0c", l0c_sz, c0)
             widened_l0c = (
                 tuple(replace(a, units=sub_cores) for a in l0c_alloc)
                 if len(sub_cores) > 1 else l0c_alloc
             )
             setup = ((_widen_stage(
                 Stage("l0c_acq", acquire=l0c_alloc, keep_empty=bool(l0c_alloc)),
-                sub_cores, context, aic_count,
+                sub_cores, context_slot, aic_count,
             ),) if (l0c_alloc and not is_mutex) else ())
             phases = tuple(
                 PipelinePhase(
                     f"p{p_idx}",
                     tuple(
-                        _widen_stage(st, sub_cores, context, aic_count)
+                        _widen_stage(st, sub_cores, context_slot, aic_count)
                         for st in _build_step_stages(
-                            ph.panels, spec, datapath, context, hbm_bus, c0, l1_l0_sizes,
+                            ph.panels, spec, datapath, context_slot, hbm_bus, c0, l1_l0_sizes,
                         )
                     ),
                     ph.count,
@@ -460,19 +539,19 @@ def _build_cohort_programs(
             )
             drain_stages: list[Stage] = []
             _append_access_stages(
-                drain_stages, cohort.drain, c0, context, hbm_bus,
+                drain_stages, cohort.drain, c0, context_slot, hbm_bus,
                 "fixpipe", free=() if is_mutex else l0c_alloc,
             )
-            drain = tuple(_widen_stage(st, sub_cores, context, aic_count) for st in drain_stages)
+            drain = tuple(_widen_stage(st, sub_cores, context_slot, aic_count) for st in drain_stages)
             if is_mutex:
                 kloop_prog = PipelineTemplateProgram(
                     PipelineTemplate(owner=c0, slots=_PAIR_DEPTH, phases=phases, setup=(), drain=()),
                 )
-                progs.append((sub_cores, kloop_prog, KernelProgram(drain), widened_l0c))
+                progs.append((sub_cores, kloop_prog, Slot.of(KernelProgram(drain)), widened_l0c))
             else:
                 progs.append((sub_cores, PipelineTemplateProgram(
                     PipelineTemplate(owner=c0, slots=_PAIR_DEPTH, phases=phases, setup=setup, drain=drain),
-                ), None, ()))
+                ), EMPTY_SLOT, ()))
     return progs
 
 
@@ -480,14 +559,14 @@ def _emit_periodic_waves(
     stages: list[Stage], waves: tuple[tuple[_CohortWaveSpec, ...], ...],
     owner_prev: dict[int, str], owner_fix_history: dict[int, list[str]],
     default_after: str, tag_prefix: str, is_mutex: bool, l0c_depth: int,
-    spec, datapath, context, hbm_bus: HbmBusSpec | None,
+    spec: CatlassKernelSpec, datapath: DatapathCapabilitySpec, context_slot: Slot[_RecipeContextLike], hbm_bus: Slot[HbmBusSpec],
     l1_l0_sizes: tuple[int, int, int, int], l0c_sz: int,
 ) -> None:
     """Append outer ``Stage`` descriptors for a sequence of periodic cohort waves."""
     for w_idx, wave_cohorts in enumerate(waves):
         progs = _build_cohort_programs(
             wave_cohorts, w_idx, tag_prefix, is_mutex,
-            spec, datapath, context, hbm_bus, l1_l0_sizes, l0c_sz,
+            spec, datapath, context_slot, hbm_bus, l1_l0_sizes, l0c_sz,
         )
         if is_mutex:
             for c_idx, (cores, kloop_prog, fix_prog, slot_alloc) in enumerate(progs):
@@ -502,12 +581,12 @@ def _emit_periodic_waves(
                         if len(hist) >= l0c_depth:
                             k_deps.append(hist[-l0c_depth])
                 stages.append(Stage(
-                    f"{tag}_mma", after=tuple(dict.fromkeys(k_deps)),
-                    acquire=slot_alloc, program=kloop_prog,
+                    f"{tag}_mma", after=tuple(dict.fromkeys(k_deps, False)),
+                    acquire=slot_alloc, program=Slot.of(kloop_prog),
                 ))
                 stages.append(Stage(
-                    f"{tag}_fix", after=tuple(dict.fromkeys(f_deps)),
-                    free=slot_alloc, program=fix_prog,
+                    f"{tag}_fix", after=tuple(dict.fromkeys(f_deps, False)),
+                    free=slot_alloc, program=Slot.of(fix_prog.value),
                 ))
                 for c in cores:
                     owner_prev[c] = f"{tag}_mma"
@@ -515,24 +594,25 @@ def _emit_periodic_waves(
         elif len(progs) == 1:
             cores, prog, _, _ = progs[0]
             w_name = f"{tag_prefix}wave_{w_idx}"
-            w_after = tuple(dict.fromkeys(owner_prev.get(c, default_after) for c in cores))
-            stages.append(Stage(w_name, after=w_after, program=ParallelProgram((prog,))))
+            w_after = tuple(dict.fromkeys((owner_prev.get(c, default_after) for c in cores), False))
+            stages.append(Stage(w_name, after=w_after, program=Slot.of(ParallelProgram((prog,)))))
             for c in cores:
                 owner_prev[c] = w_name
         else:
             for c_idx, (cores, prog, _, _) in enumerate(progs):
                 c_name = f"{tag_prefix}wave_{w_idx}_c{c_idx}"
-                c_after = tuple(dict.fromkeys(owner_prev.get(c, default_after) for c in cores))
-                stages.append(Stage(c_name, after=c_after, program=prog))
+                c_after = tuple(dict.fromkeys((owner_prev.get(c, default_after) for c in cores), False))
+                stages.append(Stage(c_name, after=c_after, program=Slot.of(prog)))
                 for c in cores:
                     owner_prev[c] = c_name
 
 
 def _emit_splitk_reduce_stages(
     stages: list[Stage], reduce_tasks: tuple[_SplitkReduceSpec, ...], signal_name: str,
-    datapath, context, hbm_bus: HbmBusSpec | None,
+    datapath: DatapathCapabilitySpec, context_slot: Slot[_RecipeContextLike], hbm_bus: Slot[HbmBusSpec],
 ) -> None:
     """Append independent per-block AIV partial-load, ``vec_reduce``, and final C write stages."""
+    context = context_slot.value if context_slot.present else None
     aiv_count = datapath.aiv_count
     vec_role = "vec_reduce"
     if context is not None and context.service_rate(vec_role) is None and vec_role not in context.resource_names:
@@ -542,7 +622,7 @@ def _emit_splitk_reduce_stages(
         load_names: list[str] = []
         for idx, rec in enumerate(task.partial_reads):
             lname = f"reduce:{task.block}:partial:{idx}"
-            _append_access_stages(stages, rec, owner, context, hbm_bus, lname, after=(signal_name,))
+            _append_access_stages(stages, rec, owner, context_slot, hbm_bus, lname, after=(signal_name,))
             load_names.append(lname)
         add_name = f"reduce:{task.block}:add"
         if task.reduce_ops > 0:
@@ -556,43 +636,27 @@ def _emit_splitk_reduce_stages(
         else:
             stages.append(Stage(add_name, after=tuple(load_names)))
         _append_access_stages(
-            stages, task.output, owner, context, hbm_bus,
+            stages, task.output, owner, context_slot, hbm_bus,
             f"reduce:{task.block}:output", after=(add_name,),
         )
 
 
-def _periodic_datapath_sig(datapath: Any) -> tuple[Any, ...]:
-    """Immutable hardware/buffer/bus signature governing tile feasibility and lowering."""
-    return (
-        getattr(datapath, "arch_id", None),
-        getattr(datapath, "aic_count", None),
-        getattr(datapath, "aiv_count", None),
-        tuple(sorted(dict(datapath.buffers).items())),
-        getattr(datapath, "simt_ub_carveout_bytes", 0),
-        tuple(sorted((k, tuple(v)) for k, v in dict(getattr(datapath, "aic_aiv_pairs", {})).items())),
-        getattr(datapath, "memory_access", None),
-        getattr(datapath, "hbm_read_bytes_per_s", None),
-        getattr(datapath, "hbm_write_bytes_per_s", None),
-        getattr(datapath, "hbm_rw_alpha", None),
-        getattr(datapath, "stars_spec", None),
-    )
-
-
-def _bind_hbm_bus_on_engine(engine, bus: HbmBusSpec | None) -> None:
-    if bus is None:
+def _bind_hbm_bus_on_engine(engine: Engine, bus: Slot[HbmBusSpec]) -> None:
+    if not bus.present:
         return
-    present = (bus.row_r in engine.resources, bus.row_w in engine.resources)
+    spec = bus.value
+    present = (spec.row_r in engine.resources, spec.row_w in engine.resources)
     if not any(present):
-        engine.add_hbm_bus(bus)
+        engine.add_hbm_bus(spec)
     elif all(present):
-        engine.bind_hbm_bus(bus)
+        engine.bind_hbm_bus(spec)
     else:
         raise ModelingError("template_directional_hbm_rows_incomplete")
 
 
-def _wave_core_table(wave_cohorts: tuple[_CohortWaveSpec, ...]) -> tuple[dict[int, tuple[Any, Any, tuple[Any, ...]]], tuple[Any, ...]]:
+def _wave_core_table(wave_cohorts: tuple[_CohortWaveSpec, ...]) -> tuple[_CoreWaveTable, tuple[tuple[int, _WaveKey], ...]]:
     """Map each core in one wave to ``(phases, drain, work_sig)`` plus a hashable wave signature."""
-    by_core: dict[int, tuple[Any, Any, tuple[Any, ...]]] = {}
+    by_core: _CoreWaveTable = {}
     for cohort in wave_cohorts:
         sig = (
             tuple((tuple(_panel_key(pan) for pan in ph.panels), ph.count) for ph in cohort.phases),
@@ -605,12 +669,12 @@ def _wave_core_table(wave_cohorts: tuple[_CohortWaveSpec, ...]) -> tuple[dict[in
 
 
 def _regroup_wave_by_ready(
-    by_core: dict[int, tuple[Any, Any, tuple[Any, ...]]],
-    owner_ev: dict[int, Any],
-    default_ev: Any,
+    by_core: _CoreWaveTable,
+    owner_ev: dict[int, Event],
+    default_ev: Event,
 ) -> tuple[_CohortWaveSpec, ...]:
     """Re-unify identical-work cores whose predecessors finished at bitwise-identical timestamps."""
-    grouped: dict[tuple[Any, ...], tuple[list[int], Any, Any]] = {}
+    grouped: dict[tuple[tuple[str, str | int], _WaveKey], tuple[list[int], tuple[_StepPhaseDescriptor, ...], _AccessRecord]] = {}
     for core, (phases, drain, wsig) in by_core.items():
         ev = owner_ev.get(core, default_ev)
         rkey = ("done", ev.time.hex()) if (ev.done and ev.time is not None) else ("pending", ev.sequence)
@@ -625,14 +689,14 @@ def _build_core_resource_table(
     active_cores: tuple[int, ...],
     res_names: tuple[str, ...],
     placed_res: set[int],
-    prog: "_PeriodicCatlassProgram",
-    engine: Any,
+    prog: _PeriodicCatlassProgram,
+    engine: Engine,
     max_units: int,
-    arrays: dict[str, list[Any]],
-) -> tuple[list[int], list[int]] | None:
+    arrays: dict[str, list[int | float]],
+) -> Slot[tuple[list[int], list[int]]]:
     """Build CSR ``(core_res_off, core_res_units)`` and verify coupled placement proportions."""
     aic_count = prog.datapath.aic_count
-    ctx = prog.context
+    ctx = prog.context.value if prog.context.present else None
     resources = engine.resources
     active_set = set(active_cores)
     core_res_off: list[int] = []
@@ -648,21 +712,21 @@ def _build_core_resource_table(
             if core in active_set:
                 limit = int(resources[rname].units)
                 if not units or len(units) > max_units:
-                    return None
+                    return EMPTY_SLOT
                 if any(type(u) is not int or u < 0 or u >= limit for u in units):
-                    return None
+                    return EMPTY_SLOT
             per_core_len[(core, r_idx)] = len(units)
             core_res_units.extend(units)
     core_res_off.append(len(core_res_units))
     for sid, is_coupled in enumerate(arrays["st_coupled"]):
-        l_len = arrays["st_link_len"][sid]
+        l_len = int(arrays["st_link_len"][sid])
         if not is_coupled or l_len <= 1:
             continue
-        l_off = arrays["st_link_off"][sid]
+        l_off = int(arrays["st_link_off"][sid])
         for core in active_cores:
             first_u = first_tot = 0
             for k in range(l_len):
-                r_idx = arrays["lnk_res"][l_off + k]
+                r_idx = int(arrays["lnk_res"][l_off + k])
                 tot_u = int(resources[res_names[r_idx]].units)
                 if tot_u <= 1:
                     continue
@@ -670,19 +734,19 @@ def _build_core_resource_table(
                 if first_tot == 0:
                     first_u, first_tot = u_len, tot_u
                 elif u_len * first_tot != first_u * tot_u:
-                    return None
-    return core_res_off, core_res_units
+                    return EMPTY_SLOT
+    return Slot.of((core_res_off, core_res_units))
 
 
-def _float_map_sig(mapping: Any) -> tuple[tuple[str, Any], ...]:
+
+def _float_map_sig(mapping: Mapping[str, float]) -> tuple[tuple[str, str], ...]:
     """Build an exact IEEE-754 hex-keyed signature for a numeric rate/peak mapping."""
     return tuple(sorted(
-        (str(k), float(v).hex() if isinstance(v, (int, float)) else v)
-        for k, v in mapping.items()
+        (key, float(value).hex()) for key, value in mapping.items()
     ))
 
 
-def _pack_native_wave_plan(prog: "_PeriodicCatlassProgram", engine: Any) -> Any | None:
+def _pack_native_wave_plan(prog: _PeriodicCatlassProgram, engine: Engine) -> Slot[PackedWavePlan]:
     """Compile and cache an immutable C11 ``PackedWavePlan`` in the program's private cache."""
     from mindie_agent.sim.prediction.runtime.accel_terms import WAVE_MAX_RESOURCES, WAVE_MAX_UNITS
 
@@ -691,26 +755,21 @@ def _pack_native_wave_plan(prog: "_PeriodicCatlassProgram", engine: Any) -> Any 
     res_names = tuple(engine.resources)
     nres = len(res_names)
     if n_waves == 0 or nres < 1 or nres > WAVE_MAX_RESOURCES:
-        return None
+        return EMPTY_SLOT
     all_cores = tuple(sorted({c for w in waves for coh in w for c in coh.cores}))
     if not all_cores:
-        return None
+        return EMPTY_SLOT
     n_cores = all_cores[-1] + 1
     if n_cores < 1 or n_cores > WAVE_MAX_UNITS:
-        return None
-    hbm_aliases = getattr(engine, "_hbm_bus_aliases", None) or {}
+        return EMPTY_SLOT
+    hbm_aliases = engine._hbm_bus_aliases
     hbm_alias_sig = tuple(sorted((str(k), v) for k, v in hbm_aliases.items()))
     res_units = tuple(int(engine.resources[r].units) for r in res_names)
     res_policies = tuple(str(engine.resources[r].policy) for r in res_names)
-    ctx = prog.context
+    ctx = prog.context.value if prog.context.present else None
     if ctx is not None:
         aic_count = prog.datapath.aic_count
-        pool_names = ctx.pool_names
-        pool_sig = (
-            tuple(sorted(pool_names.items()))
-            if isinstance(pool_names, dict) or hasattr(pool_names, "items")
-            else tuple(sorted(pool_names))
-        )
+        pool_sig = tuple(sorted(ctx.pool_names.items()))
         placement_sig = tuple(
             (
                 c,
@@ -721,16 +780,16 @@ def _pack_native_wave_plan(prog: "_PeriodicCatlassProgram", engine: Any) -> Any 
             )
             for c in all_cores
         )
-        ctx_sig: Any = (
+        ctx_sig: tuple[Hashable, ...] = (
             _float_map_sig(ctx.rates),
-            _float_map_sig(getattr(ctx, "compute_peaks", {})),
+            _float_map_sig(ctx.compute_peaks),
             tuple(sorted(ctx.resource_names.items())),
-            tuple(sorted(getattr(ctx, "resource_units", {}).items())),
+            tuple(sorted(ctx.resource_units.items())),
             pool_sig,
             placement_sig,
         )
     else:
-        ctx_sig = None
+        ctx_sig = ()
     cache_key = (
         res_names,
         res_units,
@@ -747,15 +806,15 @@ def _pack_native_wave_plan(prog: "_PeriodicCatlassProgram", engine: Any) -> Any 
         and cached_plan.res_policies == res_policies
         and cached_plan.hbm_bus_aliases == hbm_alias_sig
     ):
-        return cached_plan
+        return Slot.of(cached_plan)
     rep_core = all_cores[0]
     res_index = {r: i for i, r in enumerate(res_names)}
     rep_owned = (
-        ctx.owned(rep_core, prog.datapath.aic_count, _OWNED_PERIODIC_ROLES)
-        if ctx is not None else None
+        Slot.of(ctx.owned(rep_core, prog.datapath.aic_count, _OWNED_PERIODIC_ROLES))
+        if ctx is not None else EMPTY_SLOT
     )
     wave_wsig = [-1] * (n_waves * n_cores)
-    wsig_map: dict[tuple[Any, ...], int] = {}
+    wsig_map: dict[_WaveKey, int] = {}
     wsig_specs: list[tuple[tuple[_StepPhaseDescriptor, ...], _AccessRecord]] = []
     for w_idx, w_cohorts in enumerate(waves):
         row_base = w_idx * n_cores
@@ -771,9 +830,9 @@ def _pack_native_wave_plan(prog: "_PeriodicCatlassProgram", engine: Any) -> Any 
                 wsig_specs.append((coh.phases, coh.drain))
             for core in coh.cores:
                 if wave_wsig[row_base + core] != -1:
-                    return None
+                    return EMPTY_SLOT
                 wave_wsig[row_base + core] = ws_id
-    arrays: dict[str, list[Any]] = {
+    arrays: dict[str, list[int | float]] = {
         k: [] for k in (
             "wsig_prun_off", "wsig_prun_len", "wsig_drain_phase",
             "prun_phase", "prun_count", "phase_stage_off", "phase_stage_len",
@@ -787,9 +846,10 @@ def _pack_native_wave_plan(prog: "_PeriodicCatlassProgram", engine: Any) -> Any 
     placed_res: set[int] = set()
     name_ids: dict[str, int] = {}
     ctr_ids: dict[str, int] = {}
-    phase_map: dict[tuple[Any, ...], int] = {}
-    drain_map: dict[tuple[Any, ...] | None, int] = {}
-    l1_l0_sizes = prog.slot_sizes[:4]
+    phase_map: dict[tuple[_PanelKey, ...], int] = {}
+    drain_map: dict[_LedgerKey, int] = {}
+    l1a, l1b, l0a, l0b, _ = prog.slot_sizes
+    l1_l0_sizes = (l1a, l1b, l0a, l0b)
     for phases, drain in wsig_specs:
         arrays["wsig_prun_off"].append(len(arrays["prun_phase"]))
         arrays["wsig_prun_len"].append(len(phases))
@@ -798,44 +858,44 @@ def _pack_native_wave_plan(prog: "_PeriodicCatlassProgram", engine: Any) -> Any 
             ph_id = phase_map.get(pkey)
             if ph_id is None:
                 stages = _build_step_stages(
-                    ph.panels, prog.spec, prog.datapath, ctx, prog.hbm_bus, rep_core, l1_l0_sizes,
+                    ph.panels, prog.spec, prog.datapath, prog.context, prog.hbm_bus, rep_core, l1_l0_sizes,
                 )
                 span = _pack_wave_stage_tuple(
                     stages, rep_owned, rep_core, res_index, hbm_aliases, engine.resources,
                     WAVE_MAX_UNITS, placed_res, name_ids, ctr_ids, arrays,
                 )
-                if span is None:
-                    return None
+                if not span.present:
+                    return EMPTY_SLOT
                 ph_id = len(arrays["phase_stage_off"])
                 phase_map[pkey] = ph_id
-                arrays["phase_stage_off"].append(span[0])
-                arrays["phase_stage_len"].append(span[1])
+                arrays["phase_stage_off"].append(span.value[0])
+                arrays["phase_stage_len"].append(span.value[1])
             arrays["prun_phase"].append(ph_id)
             arrays["prun_count"].append(int(ph.count))
         dkey = _ledger_key(drain)
         dph_id = drain_map.get(dkey)
         if dph_id is None:
             drain_stages: list[Stage] = []
-            _append_access_stages(drain_stages, drain, rep_core, ctx, prog.hbm_bus, "fixpipe")
+            _append_access_stages(drain_stages, drain, rep_core, prog.context, prog.hbm_bus, "fixpipe")
             span = _pack_wave_stage_tuple(
                 tuple(drain_stages), rep_owned, rep_core, res_index, hbm_aliases, engine.resources,
                 WAVE_MAX_UNITS, placed_res, name_ids, ctr_ids, arrays,
             )
-            if span is None:
-                return None
+            if not span.present:
+                return EMPTY_SLOT
             dph_id = len(arrays["phase_stage_off"])
             drain_map[dkey] = dph_id
-            arrays["phase_stage_off"].append(span[0])
-            arrays["phase_stage_len"].append(span[1])
+            arrays["phase_stage_off"].append(span.value[0])
+            arrays["phase_stage_len"].append(span.value[1])
         arrays["wsig_drain_phase"].append(dph_id)
     if not name_ids:
-        return None
+        return EMPTY_SLOT
     core_tbl = _build_core_resource_table(
         n_cores, all_cores, res_names, placed_res, prog, engine, WAVE_MAX_UNITS, arrays,
     )
-    if core_tbl is None:
-        return None
-    core_res_off, core_res_units = core_tbl
+    if not core_tbl.present:
+        return EMPTY_SLOT
+    core_res_off, core_res_units = core_tbl.value
     packed = _build_packed_wave_plan_struct(
         n_cores, n_waves, len(wsig_specs), len(name_ids),
         res_names, tuple(ctr_ids), all_cores,
@@ -846,15 +906,14 @@ def _pack_native_wave_plan(prog: "_PeriodicCatlassProgram", engine: Any) -> Any 
     )
     if len(prog._native_plan_cache) < _NATIVE_PLAN_CACHE_MAX:
         prog._native_plan_cache[cache_key] = packed
-    return packed
+    return Slot.of(packed)
 
 
-def _ring_pool_demands(prog: "_PeriodicCatlassProgram") -> tuple[tuple[str, int], ...]:
+def _ring_pool_demands(prog: _PeriodicCatlassProgram) -> tuple[tuple[str, int], ...]:
     """Return active ring-buffer ``(engine_pool_name, peak_bytes_per_core)`` demands."""
-    if prog.context is None:
+    if not prog.context.present:
         return ()
-    pool_names = prog.context.pool_names
-    is_mapping = isinstance(pool_names, dict) or hasattr(pool_names, "get")
+    pool_names = prog.context.value.pool_names
     l1a_sz, l1b_sz, l0a_sz, l0b_sz, l0c_sz = prog.slot_sizes
     candidates = (
         ("l1", _PAIR_DEPTH * (l1a_sz + l1b_sz)),
@@ -865,72 +924,73 @@ def _ring_pool_demands(prog: "_PeriodicCatlassProgram") -> tuple[tuple[str, int]
     out: list[tuple[str, int]] = []
     for role, sz in candidates:
         if sz > 0 and role in pool_names:
-            pname = pool_names[role] if is_mapping else role
+            pname = pool_names[role]
             out.append((pname, sz))
     return tuple(out)
 
 
-def _sole_passive_latency_task(engine: Any) -> tuple[Any | None, float]:
+def _sole_passive_latency_task(engine: Engine) -> tuple[Slot[_Task], float]:
     """Return ``(task, end_t)`` when the sole active task is a non-waking latency floor."""
     active = engine._active
     if not active:
-        return None, math.inf
+        return EMPTY_SLOT, math.inf
     if len(active) != 1:
-        return None, -1.0
+        return EMPTY_SLOT, -1.0
     key = next(iter(active))
     task = engine._tasks.get(key)
     if task is None:
-        return None, -1.0
+        return EMPTY_SLOT, -1.0
     if (
         task.remaining
         or task.demand
         or task.latency <= 0.0
         or task.latency_from_first_service
-        or task.start is None
-        or task.callback is not None
-        or task.start_observer is not None
+        or task.event.started is None
+        or task.callback.present
+        or task.start_observer.present
         or task.acquire
         or task.free
         or task.deliveries
         or task.hbm_accounting
-        or getattr(task.event, "_callbacks", None)
+        or task.event._callbacks
         or (task.metadata and "occurrence" in task.metadata)
     ):
-        return None, -1.0
-    end_t = float(task.start) + float(task.latency)
+        return EMPTY_SLOT, -1.0
+    end_t = float(task.event.started) + float(task.latency)
     if not math.isfinite(end_t):
-        return None, -1.0
-    until = getattr(engine, "_active_until", ()) or ()
+        return EMPTY_SLOT, -1.0
+    until = engine._active_until
     if any(ev is task.event for ev in until):
-        return None, -1.0
+        return EMPTY_SLOT, -1.0
     tasks = engine._tasks
     for wseq in task.event._waiters:
         waiter = tasks.get(wseq)
         if waiter is None or waiter.waiting < _PAIR_DEPTH:
-            return None, -1.0
-    return task, end_t
+            return EMPTY_SLOT, -1.0
+    return Slot.of(task), end_t
 
 
 def _try_run_native_static_waves(
-    prog: "_PeriodicCatlassProgram", engine: Any, name: str, complete: Any,
+    prog: _PeriodicCatlassProgram, engine: Engine, name: str, complete: Event,
 ) -> bool:
     """Execute solo static periodic CATLASS waves in C11 with bit-exact state updates."""
-    accel = getattr(engine, "_accel", None)
+    accel = engine._accel.value if engine._accel.present else None
     if accel is None or accel.mode == "python":
         return False
-    ledger = getattr(engine, "state_ledger", None)
+    ledger = engine.state_ledger.value if engine.state_ledger.present else None
     if (
         engine._trace_maxlen < 0
-        or getattr(engine, "_wave_recorder", None) is not None
+        or engine._wave_recorder.present
         or (ledger is not None and (ledger._event_commits or ledger._causal_stack))
-        or getattr(engine, "_alloc_trace_maxlen", 0) < 0
-        or getattr(engine, "_live_read_step_rec", None) is not None
-        or not math.isinf(getattr(engine, "_active_horizon", math.inf))
+        or engine._alloc_trace_maxlen < 0
+        or engine._live_read_step_rec.present
+        or not math.isinf(engine._active_horizon)
     ):
         return False
     if engine._trace_maxlen > 0 and accel._trace_blocks_epoch(engine):
         return False
-    passive_lat, break_t = _sole_passive_latency_task(engine)
+    passive_slot, break_t = _sole_passive_latency_task(engine)
+    passive_lat = passive_slot.value if passive_slot.present else None
     if break_t < 0.0:
         return False
     passive_key = passive_lat.event.sequence if passive_lat is not None else -1
@@ -941,17 +1001,17 @@ def _try_run_native_static_waves(
         or engine._periodic_runs
         or engine._native_slots
         or any(
-            k != passive_key and (t.start is not None or t.waiting == 0)
+            k != passive_key and (t.event.started is not None or t.waiting == 0)
             for k, t in engine._tasks.items()
         )
     ):
         return False
-    packed = _pack_native_wave_plan(prog, engine)
+    packed = packed_plan.value if (packed_plan := _pack_native_wave_plan(prog, engine)).present else None
     if packed is None:
         return False
     ring_demands = _ring_pool_demands(prog)
     unit_alloc = engine._sync_unit_allocated() if ring_demands else {}
-    mem_pools = getattr(engine, "memory_pools", frozenset()) or frozenset()
+    mem_pools = engine.memory_pools
     for pool, peak_need in ring_demands:
         if pool not in engine.pools or pool in mem_pools:
             return False
@@ -959,15 +1019,15 @@ def _try_run_native_static_waves(
         for core in packed.active_cores:
             if unit_alloc.get((pool, core), 0) + peak_need > cap:
                 return False
-    from mindie_agent.sim.prediction.runtime.accel_terms import run_native_periodic_waves
+    from mindie_agent.sim.prediction.runtime.accel_waves import run_native_periodic_waves
 
     result = run_native_periodic_waves(engine, packed, break_t=break_t)
-    if result is None:
+    if not result.present:
         return False
     (
         end_now, first_svc, last_svc, steps, completed, end_seq, svc_seen,
         out_busy, out_serv, out_deliv,
-    ) = result
+    ) = result.value
     engine.now = end_now
     for i, rname in enumerate(packed.res_names):
         engine.busy_ms[rname] = out_busy[i]
@@ -1008,43 +1068,47 @@ def _try_run_native_static_waves(
             else:
                 spans.append((first_svc, last_svc))
     if passive_lat is not None and break_t <= end_now:
-        engine._complete(passive_lat, moment=break_t)
+        engine._complete(passive_lat, moment=Slot.of(break_t))
     engine.resolve(complete)
     return True
 
 
 def _start_static_periodic_ondemand(
-    prog: "_PeriodicCatlassProgram", engine, name: str, ready, *, owner: str = "",
-):
+    prog: _PeriodicCatlassProgram, engine: Engine, name: str, ready: Event, *, owner: str = "",
+) -> Event:
     """Launch static dataparallel waves on demand with bitwise-exact runtime cohort re-unification."""
-    stars = prog.datapath.stars_spec
+    stars = prog.datapath.stars_spec.value if prog.datapath.stars_spec.present else None
     launch_lat = (
         (stars.issue_interval_us + stars.first_issue_us) / _MS_PER_SECOND
         if stars is not None else 0.0
     )
     complete = engine.future(f"{name}:complete")
-    l1_l0_sizes, l0c_sz = prog.slot_sizes[:4], prog.slot_sizes[4]
+    l1a, l1b, l0a, l0b, l0c_sz = prog.slot_sizes
+    l1_l0_sizes = (l1a, l1b, l0a, l0b)
     waves = prog.waves
     n_waves = len(waves)
-    wave_tables: list[dict[int, tuple[Any, Any, tuple[Any, ...]]]] | None = None
-    owner_ev: dict[int, Any] = {}
-    pending_sinks: list[Any] = []
+    wave_tables: list[_CoreWaveTable] = []
+    owner_ev: dict[int, Event] = {}
+    pending_sinks: list[Event] = []
     wave_cursor = [0]
 
-    def _finish(_ev=None) -> None:
-        still = tuple(dict.fromkeys(ev for ev in pending_sinks if not ev.done))
+    def _finish(*_events: Event) -> None:
+        still = tuple(dict.fromkeys((ev for ev in pending_sinks if not ev.done), False))
         if still:
             pending_sinks.clear()
+            def resolve(_event: Event) -> None:
+                engine.resolve(complete)
+
             engine.submit(
                 f"{name}:drain", after=still, owner=owner,
-                on_complete=lambda _e: engine.resolve(complete), native_hook=True,
+                on_complete=resolve, native_hook=True,
             )
             return
         engine.resolve(complete)
 
-    def _pump(_ev=None) -> None:
+    def _pump(*_events: Event) -> None:
         nonlocal wave_tables
-        if wave_tables is None:
+        if not wave_tables:
             wave_tables = [_wave_core_table(w)[0] for w in waves]
         if pending_sinks:
             pending_sinks[:] = [ev for ev in pending_sinks if not ev.done]
@@ -1059,9 +1123,9 @@ def _start_static_periodic_ondemand(
             prog.spec, prog.datapath, prog.context, prog.hbm_bus, l1_l0_sizes, l0c_sz,
         )
         prev_run_ids = set(engine._periodic_runs) if len(progs) > 1 else None
-        wave_evs: list[Any] = []
+        wave_evs: list[Event] = []
         for c_idx, (cores, cohort_prog, _, _) in enumerate(progs):
-            deps = tuple(dict.fromkeys(owner_ev.get(c, launch_ev) for c in cores))
+            deps = tuple(dict.fromkeys((owner_ev.get(c, launch_ev) for c in cores), False))
             pending_deps = tuple(ev for ev in deps if not ev.done)
             if not pending_deps:
                 c_ready = deps[0]
@@ -1093,7 +1157,7 @@ def _start_static_periodic_ondemand(
         fired = False
         next_seqs: list[int] = []
 
-        def _wake_once(_e=None) -> None:
+        def _wake_once(*_events: Event) -> None:
             nonlocal fired
             if fired:
                 return
@@ -1109,8 +1173,8 @@ def _start_static_periodic_ondemand(
             )
             next_seqs.append(nev.sequence)
 
-    def _on_launch(_ev=None) -> None:
-        accel = getattr(engine, "_accel", None)
+    def _on_launch(*_events: Event) -> None:
+        accel = engine._accel.value if engine._accel.present else None
         if accel is not None and accel.applying:
             engine.submit(
                 f"{name}:dispatch", after=(), owner=owner,
@@ -1120,8 +1184,7 @@ def _start_static_periodic_ondemand(
         if (
             accel is not None
             and accel.mode != "python"
-            and getattr(engine, "_active_horizon", math.inf) <= engine.now
-            and hasattr(engine, "_deferred_wave_hooks")
+            and engine._active_horizon <= engine.now
         ):
             engine._deferred_wave_hooks.append(_on_launch)
             return
@@ -1131,23 +1194,41 @@ def _start_static_periodic_ondemand(
 
     launch_ev = engine.submit(
         f"{name}:launch", latency=launch_lat, after=(ready,), owner=owner,
-        metadata={"stars_launch": True}, on_complete=_on_launch, native_hook=True,
+        metadata=TaskSubmissionFields({"stars_launch": True}), on_complete=_on_launch, native_hook=True,
     )
     return complete
 
 
+class _AccessDelivery(Protocol):
+    def __call__(self, ledger: ByteLedger, resident: SectorCoverage, dirty: int, /) -> None: ...
+
+
+class _FlushService(Protocol):
+    def __call__(self) -> None: ...
+
+
+class _DeliveryTotals:
+    """Accumulate exact byte counts and service across live retirements."""
+
+    def add(self, updates: Mapping[str, int | float | Fraction]) -> None:
+        for name, amount in updates.items():
+            self.values_by_name[name] += amount
+
+    def __init__(self) -> None:
+        self.values_by_name: defaultdict[str, int | float | Fraction] = defaultdict(int)
+
+
+_FoldObservation = tuple[MemoryAccessPattern, Slot[ReuseKey], int, int, int]
+_InFlight = dict[int, list[tuple[list[MemoryAccessPattern], int]]]
+
+
 def _record_live_access_delivery(
-    delivered: Counter, obligations: dict, pattern: MemoryAccessPattern,
-    bound, state, ledger: ByteLedger, resident: SectorCoverage,
+    delivered: _DeliveryTotals, obligations: dict[str, list[TensorRangeObligation]], pattern: MemoryAccessPattern,
+    rules: tuple[BurstTurnRule, ...], state: AdmissionMemoryView, ledger: ByteLedger, resident: SectorCoverage,
 ) -> None:
+    turnaround: Fraction | int
     if ledger.dram_sector_bytes:
-        rules = bound.bind_config[-2]
-        curves_by_die = getattr(state, "_knee_curves_by_die", None)
-        has_knee = bool(
-            curves_by_die.get(pattern.die)
-            if curves_by_die is not None
-            else getattr(state, "_knee_curve", None)
-        )
+        has_knee = bool(state._knee_curves_by_die.get(pattern.die))
         if ledger.dram_bus_transaction_bytes == ledger.dram_sector_bytes:
             turnaround = Fraction(ledger.dram_sector_bytes)
         elif rules and not has_knee:
@@ -1157,7 +1238,7 @@ def _record_live_access_delivery(
             turnaround = Fraction(ledger.dram_bus_transaction_bytes)
     else:
         turnaround = 0
-    delivered.update({
+    delivered.add({
         "logical_transfer_bytes": ledger.logical_tensor_bytes,
         "issued_copy_bytes": ledger.aligned_transfer_bytes,
         "dram_sector_bytes": ledger.dram_sector_bytes,
@@ -1169,12 +1250,12 @@ def _record_live_access_delivery(
     })
     if not pattern.visibility.private_workspace:
         entry = _logical_obligation(pattern)
-        if entry is not None:
-            obligations[pattern.direction].extend(_split_entry_residency(entry, resident))
+        if entry.found:
+            obligations[pattern.direction].extend(_split_entry_residency(entry.value, resident))
 
 
 def _append_folded_warm_obligations(
-    obligations: dict, obs_records: Sequence[tuple[MemoryAccessPattern, ReuseKey | None, int, int, int]],
+    obligations: dict[str, list[TensorRangeObligation]], obs_records: Sequence[_FoldObservation],
     admitted: int,
 ) -> None:
     """Append unioned translated ``l2_warm`` read obligations for ``admitted`` folded periods."""
@@ -1186,7 +1267,7 @@ def _append_folded_warm_obligations(
         col_group = run.base_byte % run.stride_bytes if (disp > 0 and run.stride_bytes > 0 and disp % run.stride_bytes == 0) else 0
         gkey = (pat.die, pat.tensor_id, pat.version, run.rows, run.row_bytes, run.stride_bytes, disp, run.layout, col_group)
         grouped[gkey].setdefault(run.base_byte, pat)
-    out: list[Any] = []
+    out: list[TensorRangeObligation] = []
     for (_, _, _, rows, rb, stride, disp, layout, _), by_base in grouped.items():
         # Coalesce adjacent pair panels when possible; otherwise emit per-shifted run.
         items = [(by_base[b], b) for b in sorted(by_base)]
@@ -1199,8 +1280,8 @@ def _append_folded_warm_obligations(
                 logical_bytes=rows * admitted * disp,
                 runs=replace(first_pat.runs, runs=(coal_run,)),
             )
-            if ob := _logical_obligation(coal_pat):
-                out.append(replace(ob, initial_residency="l2_warm"))
+            if (ob := _logical_obligation(coal_pat)).found:
+                out.append(replace(ob.value, initial_residency="l2_warm"))
             continue
         if disp > 0 and len(items) == _PAIR_DEPTH and disp % stride == 0 and items[1][1] - items[0][1] == rows * stride and (disp // stride) == _PAIR_DEPTH * rows:
             base0 = items[0][1] + disp
@@ -1210,21 +1291,21 @@ def _append_folded_warm_obligations(
                 logical_bytes=admitted * _PAIR_DEPTH * rows * rb,
                 runs=replace(first_pat.runs, runs=(coal_run,)),
             )
-            if ob := _logical_obligation(coal_pat):
-                out.append(replace(ob, initial_residency="l2_warm"))
+            if (ob := _logical_obligation(coal_pat)).found:
+                out.append(replace(ob.value, initial_residency="l2_warm"))
             continue
         for pat, base_obs in items:
             if disp == 0:
-                if ob := _logical_obligation(pat):
-                    out.append(replace(ob, initial_residency="l2_warm"))
+                if (ob := _logical_obligation(pat)).found:
+                    out.append(replace(ob.value, initial_residency="l2_warm"))
                 continue
             for j in range(1, admitted + 1):
                 shifted = replace(
                     pat,
                     runs=replace(pat.runs, runs=(replace(pat.runs.runs[0], base_byte=base_obs + j * disp),)),
                 )
-                if ob := _logical_obligation(shifted):
-                    out.append(replace(ob, initial_residency="l2_warm"))
+                if (ob := _logical_obligation(shifted)).found:
+                    out.append(replace(ob.value, initial_residency="l2_warm"))
     if out:
         obligations["read"].extend(out)
         if len(obligations["read"]) > _COMPACT_OBLIGATION_THRESHOLD:
@@ -1232,122 +1313,106 @@ def _append_folded_warm_obligations(
 
 
 def _start_live_periodic_catlass(
-    prog: "_PeriodicCatlassProgram", engine, name: str, ready, *, owner: str = "",
-):
+    prog: _PeriodicCatlassProgram, engine: Engine, name: str, ready: Event, *, owner: str = "",
+) -> Event:
     """[Cohesive-Pipeline] Execute live-admitted CATLASS with Rev-1 flat-plateau warm-read folding."""
-    from ._catlass_streaming import _StreamingCatlassProgram, _StreamingReuseLifetimes
     from .catlass_catalog import _compute_b, _cube_dtype, _issued_ops
-    from .catlass_lower import _MatrixLowerer
 
     _bind_hbm_bus_on_engine(engine, prog.hbm_bus)
     spec, p, dp, ctx, state, die = (
-        prog.spec, prog.problem, prog.datapath, prog.context, prog.live_state, prog.die,
+        prog.spec, prog.problem, prog.datapath, prog.context.value, prog.live_state.value, prog.die,
     )
     tk, micro_k = spec.l1_tile_shape[-1], spec.l0_tile_shape[-1]
     full, tail = divmod(p.k, tk)
     num_pairs = full // _PAIR_DEPTH
-    fold_eligible = (
-        spec.scheduler == "dataparallel"
-        and spec.dispatch_policy != "MmadPingpongMutex"
-        and not spec.mx_scale_group
-        and spec.l2_cache_hint_b != "disable"
-        and not spec.has_bias
-        and num_pairs >= _MIN_LIVE_FOLD_PAIRS
-    )
-    if not fold_eligible:
-        fallback = _StreamingCatlassProgram(
-            spec=spec, problem=p, datapath=dp, context=ctx,
-            initial_state=None, die=die, hbm_bus=prog.hbm_bus,
-            live_state=state, summary=prog.summary,
-            resource_work=prog.resource_work, burst_rules=prog.burst_rules,
-            reuse_counts=prog.reuse_counts,
-        )
-        return fallback.start(engine, name, ready, owner=owner)
-
     complete = engine.future(f"{name}:complete")
     engine._live_skip_safe_targets.add(complete.sequence)
     die_mem_access = state.memory_access_for(die)
-    sector = dp.memory_access.sector_bytes if dp.memory_access is not None else AddressRunPlan().sector_bytes
-    memo = _build_pattern_memo(spec, p, die, sector, die_mem_access)
-    plan_probe = Lowering(dp, context=ctx, memory_view=state, die=die, live_admission=True)
+    sector = dp.memory_access.value.sector_bytes if dp.memory_access.present else DEFAULT_SECTOR_BYTES
+    memo = Slot.of(_build_pattern_memo(
+        spec, p, die, sector, die_mem_access,
+    ))
+    plan_probe = Lowering(dp, context=prog.context, memory_view=prog.live_state, die=die, live_admission=True)
     low = _MatrixLowerer(plan_probe, spec, p)
     blocks = ceil_div(p.m, low.tm) * ceil_div(p.n, low.tn)
     cores = spec.aic_budget
     full_mc = ceil_div(tk, micro_k)
-    last_u = full_mc - 1
     cube_dt = _cube_dtype(spec)
     aic_count = dp.aic_count
     l1a_sz, l1b_sz, l0a_sz, l0b_sz, l0c_sz = prog.slot_sizes
-    a_elem, b_elem = memo.a_elem, memo.b_elem
+    a_elem = memo.value.a_elem.value if memo.value.a_elem.present else None
     disp_a = _PAIR_DEPTH * tk * a_elem if a_elem is not None else 0
-    disp_b = _PAIR_DEPTH * tk * memo.b_stride
-    delivered: Counter = Counter()
-    obligations: dict[str, list[Any]] = {"read": [], "write": []}
+    disp_b = _PAIR_DEPTH * tk * memo.value.b_stride
+    delivered = _DeliveryTotals()
+    obligations: dict[str, list[TensorRangeObligation]] = {"read": [], "write": []}
     lifetimes = _StreamingReuseLifetimes(
-        state, pending=Counter(dict(prog.reuse_counts)) if prog.reuse_counts else None,
+        state, pending=Slot.of(Counter(dict(prog.reuse_counts))) if prog.reuse_counts else EMPTY_SLOT,
     )
-    stars = dp.stars_spec
+    stars = dp.stars_spec.value if dp.stars_spec.present else None
     launch_lat = (
         (stars.issue_interval_us + stars.first_issue_us) / _MS_PER_SECOND
         if stars is not None else 0.0
     )
+    launch_fields = {"stars_launch": True}
     launch_ev = engine.submit(
         f"{name}:launch", latency=launch_lat, after=(ready,), owner=owner,
-        metadata={"stars_launch": True},
+        metadata=TaskSubmissionFields(launch_fields),
     )
-    owner_done: dict[int, Any] = {}
-    pending_sinks: list[Any] = []
+    owner_done: dict[int, Event] = {}
+    pending_sinks: list[Event] = []
     wave_starts = list(range(0, blocks, cores))
     wave_cursor = [0]
+    run_id = complete.sequence
 
-    def scoped(items):
+    def scoped(items: _Allocations) -> _Allocations:
         return scope_allocations(name, items)
 
-    def _submit_alloc(tag: str, acq, fre, after_evs):
+    def _submit_alloc(tag: str, acq: _Allocations, fre: _Allocations, after_evs: tuple[Event, ...]) -> Event:
         if not acq and not fre:
             return after_evs[0] if len(after_evs) == 1 else engine.submit(tag, after=after_evs, owner=owner)
         st = Stage(tag, acquire=scoped(acq), free=scoped(fre))
-        if engine._accel is not None:
+        if engine._accel.present:
             return _LiveAllocation(tag, st).start(engine, tag, after_evs[0] if len(after_evs) == 1 else engine.submit(f"{tag}:join", after=after_evs, owner=owner), owner=owner)
         return st.submit(engine, tag, after_evs, lambda x: x, owner)
 
-    def _bound_proto(pat: MemoryAccessPattern, core: int):
+    def _bound_proto(pat: MemoryAccessPattern, core: int) -> BoundAccess:
         del core
         copy_hit, copy_miss = _scaled_copy_rates(ctx, pat.pipe, 1.0)
         return ctx.bind_access(
-            pat, None, hbm_bus=prog.hbm_bus, burst_rules=prog.burst_rules,
-            copy_hit_bytes_per_ms=copy_hit, copy_miss_bytes_per_ms=copy_miss, commit=False,
+            pat, None, hbm_bus=prog.hbm_bus.value if prog.hbm_bus.present else None, burst_rules=prog.burst_rules,
+            copy_hit_bytes_per_ms=copy_hit.value if copy_hit.present else None, copy_miss_bytes_per_ms=copy_miss.value if copy_miss.present else None, commit=False,
         )
 
     def _record_wb(dirty_payload: int, actual_service: float) -> None:
-        delivered.update({
+        delivered.add({
             "dram_sector_bytes": dirty_payload,
             "turnaround_service_bytes": Fraction(actual_service),
             "realized_hbm_delivered_bytes": dirty_payload,
             "dram_bus_service_bytes": actual_service,
         })
 
-    def _finalize(_ev=None) -> None:
+    def _remove_run() -> None:
+        engine._periodic_runs.pop(run_id, None)
+        for seq, task_run in tuple(engine._periodic_tasks.items()):
+            if task_run[0] == run_id:
+                engine._periodic_tasks.pop(seq, None)
+
+    def _finalize(*_events: Event) -> None:
         pending_sinks.clear()
-        for rid in tuple(engine._periodic_runs):
-            if isinstance(rid, str) and rid.startswith(f"live_catlass:{name}:"):
-                engine._periodic_runs.pop(rid, None)
-                for seq, meta in tuple(engine._periodic_tasks.items()):
-                    if meta[0] == rid:
-                        engine._periodic_tasks.pop(seq, None)
+        _remove_run()
         if not any(r.get("live_read_fold") for r in engine._periodic_runs.values()):
-            engine._live_read_step_rec = None
+            engine._live_read_step_rec = EMPTY_SLOT
         lifetimes.close()
         engine._live_skip_safe_targets.discard(complete.sequence)
-        prog.summary._record_delivery(
-            delivered,
+        prog.summary = prog.summary._record_delivery(
+            delivered.values_by_name,
             _union_obligations(obligations["read"]),
             _union_obligations(obligations["write"]),
         )
         engine.resolve(complete)
 
-    def _finish(_ev=None) -> None:
-        still = tuple(dict.fromkeys(ev for ev in pending_sinks if not ev.done))
+    def _finish(*_events: Event) -> None:
+        still = tuple(dict.fromkeys((ev for ev in pending_sinks if not ev.done), False))
         if still:
             pending_sinks.clear()
             engine.submit(
@@ -1358,16 +1423,18 @@ def _start_live_periodic_catlass(
         _finalize()
 
     def _submit_panel_for_tile(
-        tile, t_idx: int, panel_idx: int, tag_base: str, t_after: tuple[Any, ...],
-        prev_loaded: list[Any], prev_l0_mma: list[Any], prev_mma_box: list[Any],
-        run: dict | None, in_flight: dict[int, list] | None, pair_id: int,
-    ) -> Any:
+        tile: _ProductTile, t_idx: int, panel_idx: int, tag_base: str, t_after: tuple[Event, ...],
+        prev_loaded: list[Slot[Event]], prev_l0_mma: list[Slot[Event]], prev_mma_box: list[Slot[Event]],
+        run_slot: Slot[_PeriodicRun], in_flight_slot: Slot[_InFlight], pair_id: int,
+    ) -> Event:
+        run = run_slot.value if run_slot.present else None
+        in_flight = in_flight_slot.value if in_flight_slot.present else None
         ks = panel_idx * tk
         kl = min(tk, p.k - ks)
         l1_slot = panel_idx % _PAIR_DEPTH
-        gm_deps = t_after if prev_loaded[l1_slot] is None else (prev_loaded[l1_slot],)
-        pat_a = _make_rect_pattern(spec, p, die, sector, p.a_id, spec.dtype_a, tile.row, ks, tile.m, kl, p.k, tile.owner, memo=memo)
-        pat_b = _make_rect_pattern(spec, p, die, sector, p.b_id, spec.dtype_b, ks, tile.col, kl, tile.n, p.n, tile.owner, memo=memo)
+        gm_deps = t_after if not prev_loaded[l1_slot].present else (prev_loaded[l1_slot].value,)
+        pat_a = _make_rect_pattern(spec, p, die, sector, p.a_id, spec.dtype_a, tile.row, ks, tile.m, kl, p.k, tile.owner, memo_slot=memo)
+        pat_b = _make_rect_pattern(spec, p, die, sector, p.b_id, spec.dtype_b, ks, tile.col, kl, tile.n, p.n, tile.owner, memo_slot=memo)
         gm_evs = []
         for op_tag, pat, disp in (("gm_a", pat_a, disp_a), ("gm_b", pat_b, disp_b)):
             bound = _bound_proto(pat, tile.owner)
@@ -1376,13 +1443,13 @@ def _start_live_periodic_catlass(
             if in_flight is not None:
                 in_flight.setdefault(pair_id, []).append(box_entry)
 
-            def _mk_callbacks(pbox=pat_box, bnd=bound, dp_disp=disp, b_entry=box_entry, pid=pair_id):
-                def _resolve():
+            def _mk_callbacks(pbox: list[MemoryAccessPattern] = pat_box, dp_disp: int = disp, b_entry: tuple[list[MemoryAccessPattern], int]=box_entry, pid: int=pair_id) -> tuple[Callable[[], MemoryAccessPattern], _AccessDelivery]:
+                def _resolve() -> MemoryAccessPattern:
                     return lifetimes.resolve(pbox[0])
 
-                def _on_deliv(ledger, resident, dirty):
+                def _on_deliv(ledger: ByteLedger, resident: SectorCoverage, dirty: int) -> None:
                     cur_pat = pbox[0]
-                    _record_live_access_delivery(delivered, obligations, cur_pat, bnd, state, ledger, resident)
+                    _record_live_access_delivery(delivered, obligations, cur_pat, prog.burst_rules, state, ledger, resident)
                     if in_flight is not None:
                         lst = in_flight.get(pid)
                         if lst and b_entry in lst:
@@ -1390,14 +1457,15 @@ def _start_live_periodic_catlass(
                     if run is not None:
                         if ledger.dram_miss_copy_bytes > 0 or ledger.dram_sector_bytes > 0 or dirty > 0 or dp_disp == 0:
                             run["plateau_eligible"] = False
-                        elif run.get("plateau_eligible", False):
+                        elif run["plateau_eligible"]:
                             res_pat = lifetimes.resolve(cur_pat)
                             run["period_completions"].append((res_pat, dp_disp))
                             run["obs_records"].append((
                                 res_pat, cur_pat.reuse_key, dp_disp,
                                 ledger.logical_tensor_bytes, ledger.aligned_transfer_bytes,
                             ))
-                    lifetimes.complete(cur_pat.reuse_key)
+                    if cur_pat.reuse_key.present:
+                        lifetimes.complete(cur_pat.reuse_key.value)
 
                 return _resolve, _on_deliv
 
@@ -1416,7 +1484,8 @@ def _start_live_periodic_catlass(
                 break
             micro = min(kl - start_u, micro_k)
             l0_slot = (panel_idx * full_mc + u) % _PAIR_DEPTH
-            l0_cred = prev_l0_mma[l0_slot]
+            prior_mma = prev_l0_mma[l0_slot]
+            l0_cred = prior_mma.value if prior_mma.present else None
             l0a_deps = (a_ev,) if l0_cred is None else (a_ev, l0_cred)
             l0b_deps = (b_ev,) if l0_cred is None else (b_ev, l0_cred)
             ma = packed_bytes(tile.m * micro, spec.dtype_a)
@@ -1430,17 +1499,18 @@ def _start_live_periodic_catlass(
             loaded_last = loaded_ev
             wc = ctx.bind(Work(matrix={cube_dt: _issued_ops(tile.m, tile.n, micro, spec, dp)}))
             cube_pl = {k: v for k, v in ctx.owned(tile.owner, aic_count, ("cube",)).items() if k in wc}
-            mma_deps = (loaded_ev,) if prev_mma_box[0] is None else (prev_mma_box[0], loaded_ev)
+            mma_deps = (loaded_ev,) if not prev_mma_box[0].present else (prev_mma_box[0].value, loaded_ev)
+            declaration = {"logical_flops": _OPERAND_PAIR_COUNT * tile.m * tile.n * micro}
             mma_ev = engine.submit(
                 f"{tag_base}:mma_{u}", wc, after=mma_deps, owner=owner, placement=cube_pl,
-                metadata={"logical_flops": _OPERAND_PAIR_COUNT * tile.m * tile.n * micro},
+                metadata=TaskSubmissionFields(declaration),
             )
-            prev_l0_mma[l0_slot] = mma_ev
-            prev_mma_box[0] = mma_ev
-        prev_loaded[l1_slot] = loaded_last
-        return prev_mma_box[0]
+            prev_l0_mma[l0_slot] = Slot.of(mma_ev)
+            prev_mma_box[0] = Slot.of(mma_ev)
+        prev_loaded[l1_slot] = Slot.of(loaded_last) if loaded_last is not None else EMPTY_SLOT
+        return prev_mma_box[0].value
 
-    def _run_wave(_ev=None) -> None:
+    def _run_wave(*_events: Event) -> None:
         """[Cohesive-Pipeline] Execute one live-admitted CATLASS wave with bounded pair window."""
         w_idx = wave_cursor[0]
         if w_idx >= len(wave_starts):
@@ -1449,21 +1519,20 @@ def _start_live_periodic_catlass(
         wave_cursor[0] = w_idx + 1
         first = wave_starts[w_idx]
         tiles = tuple(low.tile(i) for i in range(first, min(first + cores, blocks)))
-        n_tiles = len(tiles)
-        tile_afters: list[tuple[Any, ...]] = []
-        tile_ring_allocs: list[tuple[Any, ...]] = []
+        tile_afters: list[tuple[Event, ...]] = []
+        tile_ring_allocs: list[_Allocations] = []
         for t_idx, tile in enumerate(tiles):
             base_after = (owner_done.get(tile.owner, launch_ev),)
             allocs = (
-                *_alloc_or_empty(ctx, f"w{w_idx}_t{t_idx}_l1a0", "l1", l1a_sz, tile.owner),
-                *_alloc_or_empty(ctx, f"w{w_idx}_t{t_idx}_l1a1", "l1", l1a_sz, tile.owner),
-                *_alloc_or_empty(ctx, f"w{w_idx}_t{t_idx}_l1b0", "l1", l1b_sz, tile.owner),
-                *_alloc_or_empty(ctx, f"w{w_idx}_t{t_idx}_l1b1", "l1", l1b_sz, tile.owner),
-                *_alloc_or_empty(ctx, f"w{w_idx}_t{t_idx}_l0a0", "l0a", l0a_sz, tile.owner),
-                *_alloc_or_empty(ctx, f"w{w_idx}_t{t_idx}_l0a1", "l0a", l0a_sz, tile.owner),
-                *_alloc_or_empty(ctx, f"w{w_idx}_t{t_idx}_l0b0", "l0b", l0b_sz, tile.owner),
-                *_alloc_or_empty(ctx, f"w{w_idx}_t{t_idx}_l0b1", "l0b", l0b_sz, tile.owner),
-                *_alloc_or_empty(ctx, f"w{w_idx}_t{t_idx}_l0c0", "l0c", l0c_sz, tile.owner),
+                *_alloc_or_empty(prog.context, f"w{w_idx}_t{t_idx}_l1a0", "l1", l1a_sz, tile.owner),
+                *_alloc_or_empty(prog.context, f"w{w_idx}_t{t_idx}_l1a1", "l1", l1a_sz, tile.owner),
+                *_alloc_or_empty(prog.context, f"w{w_idx}_t{t_idx}_l1b0", "l1", l1b_sz, tile.owner),
+                *_alloc_or_empty(prog.context, f"w{w_idx}_t{t_idx}_l1b1", "l1", l1b_sz, tile.owner),
+                *_alloc_or_empty(prog.context, f"w{w_idx}_t{t_idx}_l0a0", "l0a", l0a_sz, tile.owner),
+                *_alloc_or_empty(prog.context, f"w{w_idx}_t{t_idx}_l0a1", "l0a", l0a_sz, tile.owner),
+                *_alloc_or_empty(prog.context, f"w{w_idx}_t{t_idx}_l0b0", "l0b", l0b_sz, tile.owner),
+                *_alloc_or_empty(prog.context, f"w{w_idx}_t{t_idx}_l0b1", "l0b", l0b_sz, tile.owner),
+                *_alloc_or_empty(prog.context, f"w{w_idx}_t{t_idx}_l0c0", "l0c", l0c_sz, tile.owner),
             )
             tile_ring_allocs.append(allocs)
             if allocs:
@@ -1472,11 +1541,10 @@ def _start_live_periodic_catlass(
             else:
                 tile_afters.append(base_after)
 
-        prev_loaded = [[None, None] for _ in tiles]
-        prev_l0_mma = [[None, None] for _ in tiles]
-        prev_mma = [[None] for _ in tiles]
-        in_flight_boxes: dict[int, list[tuple[list[MemoryAccessPattern], int]]] = {}
-        run_id = f"live_catlass:{name}:w{w_idx}"
+        prev_loaded: list[list[Slot[Event]]] = [[EMPTY_SLOT, EMPTY_SLOT] for _ in tiles]
+        prev_l0_mma: list[list[Slot[Event]]] = [[EMPTY_SLOT, EMPTY_SLOT] for _ in tiles]
+        prev_mma: list[list[Slot[Event]]] = [[EMPTY_SLOT] for _ in tiles]
+        in_flight_boxes: _InFlight = {}
         name_prefix = f"{name}:w{w_idx}:"
         fold_end = num_pairs - 1
         pair_cursor = [0]
@@ -1484,7 +1552,7 @@ def _start_live_periodic_catlass(
 
         def _on_skip_commit(admitted: int) -> None:
             pair_cursor[0] += admitted
-            for pid, items in list(in_flight_boxes.items()):
+            for items in list(in_flight_boxes.values()):
                 for pbox, dp_disp in items:
                     cur = pbox[0]
                     r0 = cur.runs.runs[0]
@@ -1495,14 +1563,14 @@ def _start_live_periodic_catlass(
             obs_recs = tuple(run["obs_records"])
             run["obs_records"].clear()
             for _, decl_key, _, log_b, al_b in obs_recs:
-                delivered["logical_transfer_bytes"] += admitted * log_b
-                delivered["issued_copy_bytes"] += admitted * al_b
-                delivered["realized_l2_hit_bytes"] += admitted * al_b
-                if decl_key is not None and lifetimes.pending is not None:
-                    lifetimes.pending[decl_key] -= admitted
+                delivered.values_by_name["logical_transfer_bytes"] += admitted * log_b
+                delivered.values_by_name["issued_copy_bytes"] += admitted * al_b
+                delivered.values_by_name["realized_l2_hit_bytes"] += admitted * al_b
+                if decl_key.present and lifetimes.pending.present:
+                    lifetimes.pending.value[decl_key.value] -= admitted
             _append_folded_warm_obligations(obligations, obs_recs, admitted)
 
-        run: dict[str, Any] = {
+        run: _PeriodicRun = {
             "live_read_fold": True,
             "name_prefix": name_prefix,
             "view": state,
@@ -1522,47 +1590,45 @@ def _start_live_periodic_catlass(
         engine._periodic_runs[run_id] = run
 
         def _cleanup_run() -> None:
-            engine._periodic_runs.pop(run_id, None)
-            for seq, meta in tuple(engine._periodic_tasks.items()):
-                if meta[0] == run_id:
-                    engine._periodic_tasks.pop(seq, None)
+            _remove_run()
             if not any(r.get("live_read_fold") for r in engine._periodic_runs.values()):
-                engine._live_read_step_rec = None
+                engine._live_read_step_rec = EMPTY_SLOT
 
         def _finish_wave_tail() -> None:
             if wave_finished_tail[0]:
                 return
             wave_finished_tail[0] = True
             run["plateau_eligible"] = False
-            engine._live_read_step_rec = None
+            engine._live_read_step_rec = EMPTY_SLOT
             tail_start = _PAIR_DEPTH * (num_pairs - 1)
             tail_panels = range(tail_start, full + bool(tail))
-            fix_evs: list[Any] = []
+            fix_evs: list[Event] = []
             for t_idx, tile in enumerate(tiles):
                 for p_idx in tail_panels:
                     _submit_panel_for_tile(
                         tile, t_idx, p_idx, f"{name}:w{w_idx}:tail_t{t_idx}_k{p_idx}",
                         tile_afters[t_idx], prev_loaded[t_idx], prev_l0_mma[t_idx],
-                        prev_mma[t_idx], None, None, -1,
+                        prev_mma[t_idx], EMPTY_SLOT, EMPTY_SLOT, -1,
                     )
-                out_pat = _make_output_pattern(spec, p, tile, die, sector, memo=memo)
+                out_pat = _make_output_pattern(spec, p, tile, die, sector, memo_slot=memo)
                 out_bound = _bound_proto(out_pat, tile.owner)
 
-                def _mk_out(op=out_pat, obnd=out_bound):
-                    def _res():
+                def _mk_out(op: MemoryAccessPattern = out_pat) -> tuple[Callable[[], MemoryAccessPattern], _AccessDelivery]:
+                    def _res() -> MemoryAccessPattern:
                         return lifetimes.resolve(op)
 
-                    def _deliv(ledger, resident, dirty):
+                    def _deliv(ledger: ByteLedger, resident: SectorCoverage, dirty: int) -> None:
                         del dirty
-                        _record_live_access_delivery(delivered, obligations, op, obnd, state, ledger, resident)
-                        lifetimes.complete(op.reuse_key)
+                        _record_live_access_delivery(delivered, obligations, op, prog.burst_rules, state, ledger, resident)
+                        if op.reuse_key.present:
+                            lifetimes.complete(op.reuse_key.value)
 
                     return _res, _deliv
 
                 out_res, out_deliv = _mk_out()
                 fix_ev = engine.submit_bound_access(
                     f"{name}:w{w_idx}:t{t_idx}:fixpipe", out_bound,
-                    after=(prev_mma[t_idx][0],), owner=owner,
+                    after=(prev_mma[t_idx][0].value,), owner=owner,
                     memory_state=state, pattern=out_res, on_delivery=out_deliv,
                     on_writeback_service=_record_wb,
                 )
@@ -1580,7 +1646,7 @@ def _start_live_periodic_catlass(
                 return
             fired = False
 
-            def _wake_next_wave(_e=None) -> None:
+            def _wake_next_wave(*_events: Event) -> None:
                 nonlocal fired
                 if not fired:
                     fired = True
@@ -1608,12 +1674,16 @@ def _start_live_periodic_catlass(
                         tile, t_idx, _PAIR_DEPTH * p_id + p_off,
                         f"{name_prefix}p{p_id}:t{t_idx}:k{p_off}",
                         tile_afters[t_idx], prev_loaded[t_idx], prev_l0_mma[t_idx],
-                        prev_mma[t_idx], run, in_flight_boxes, p_id,
+                        prev_mma[t_idx], Slot.of(run), Slot.of(in_flight_boxes), p_id,
                     )
                 mma_ends.append(m_ev)
+
+            def retire_pair(_event: Event, pair_id: int = p_id) -> None:
+                _on_pair_retire(pair_id)
+
             retire_ev = engine.submit(
                 f"{name_prefix}p{p_id}:retire", after=tuple(mma_ends), owner=owner,
-                on_complete=lambda _e, pid=p_id: _on_pair_retire(pid), native_hook=True,
+                on_complete=retire_pair, native_hook=True,
             )
             run["retire_tiles"][retire_ev.sequence] = p_id
 
@@ -1638,47 +1708,89 @@ def _start_live_periodic_catlass(
     return complete
 
 
-@dataclass(frozen=True)
-class _PeriodicCatlassProgram:
+@dataclass(slots=True)
+class _PeriodicCatlassFields:
     """Exact pair-step periodic CATLASS program backed by ``PipelineTemplateProgram``."""
 
-    spec: Any
-    problem: Any
-    datapath: Any
-    context: Any
+    spec: CatlassKernelSpec
+    problem: CatlassProblem
+    datapath: DatapathCapabilitySpec
+    context: Slot[_RecipeContextLike]
     die: int
-    hbm_bus: HbmBusSpec | None
+    hbm_bus: Slot[HbmBusSpec]
     waves: tuple[tuple[_CohortWaveSpec, ...], ...]
     slot_sizes: tuple[int, int, int, int, int]
-    burst_rules: tuple[Any, ...]
+    burst_rules: tuple[BurstTurnRule, ...]
     summary: FusedRegionSummary
     resource_work: tuple[tuple[str, float], ...] = ()
-    initial_state: Any = None
+    initial_state: Slot[AdmissionMemoryView] = EMPTY_SLOT
     streamk_partials: tuple[_StreamkPartialCohortSpec, ...] = ()
-    streamk_partial_count: int | None = None
+    streamk_partial_count: Slot[int] = EMPTY_SLOT
     reduce_tasks: tuple[_SplitkReduceSpec, ...] = ()
     tail_waves: tuple[tuple[_CohortWaveSpec, ...], ...] = ()
     has_cross_core_flag: bool = False
     init_order_invariant: bool = False
     knee_curve: tuple[tuple[float, float], ...] = ()
     granule_bytes: int = 0
-    mem_access_die: Any = None
-    live_state: Any = None
+    mem_access_die: Slot[MemoryAccessSpec] = EMPTY_SLOT
+    live_state: Slot[AdmissionMemoryView] = EMPTY_SLOT
     reuse_counts: tuple[tuple[ReuseKey, int], ...] = ()
-    tile_solution: Any = None
-    _rebound_cache: dict[Any, Any] = field(default_factory=dict, compare=False, hash=False, repr=False)
-    _native_plan_cache: dict[Any, Any] = field(default_factory=dict, compare=False, hash=False, repr=False)
+    tile_solution: Slot[TileSolution] = EMPTY_SLOT
 
-    def with_context(self, datapath, context) -> "_PeriodicCatlassProgram":
+
+class _PeriodicCatlassProgram(_PeriodicCatlassFields):
+    """Executable periodic CATLASS plan with session-local rebinding and packing."""
+
+    __slots__ = ("_rebound_cache", "_native_plan_cache")
+    __eq__ = object.__eq__
+    __hash__ = object.__hash__
+
+    def __init__(
+        self,
+        spec: CatlassKernelSpec,
+        problem: CatlassProblem,
+        datapath: DatapathCapabilitySpec,
+        context: Slot[_RecipeContextLike],
+        die: int,
+        hbm_bus: Slot[HbmBusSpec],
+        waves: tuple[tuple[_CohortWaveSpec, ...], ...],
+        slot_sizes: tuple[int, int, int, int, int],
+        burst_rules: tuple[BurstTurnRule, ...],
+        summary: FusedRegionSummary,
+        resource_work: tuple[tuple[str, float], ...] = (),
+        initial_state: Slot[AdmissionMemoryView] = EMPTY_SLOT,
+        streamk_partials: tuple[_StreamkPartialCohortSpec, ...] = (),
+        streamk_partial_count: Slot[int] = EMPTY_SLOT,
+        reduce_tasks: tuple[_SplitkReduceSpec, ...] = (),
+        tail_waves: tuple[tuple[_CohortWaveSpec, ...], ...] = (),
+        has_cross_core_flag: bool = False,
+        init_order_invariant: bool = False,
+        knee_curve: tuple[tuple[float, float], ...] = (),
+        granule_bytes: int = 0,
+        mem_access_die: Slot[MemoryAccessSpec] = EMPTY_SLOT,
+        live_state: Slot[AdmissionMemoryView] = EMPTY_SLOT,
+        reuse_counts: tuple[tuple[ReuseKey, int], ...] = (),
+        tile_solution: Slot[TileSolution] = EMPTY_SLOT,
+    ) -> None:
+        super().__init__(
+            spec, problem, datapath, context, die, hbm_bus, waves, slot_sizes, burst_rules, summary,
+            resource_work, initial_state, streamk_partials, streamk_partial_count, reduce_tasks,
+            tail_waves, has_cross_core_flag, init_order_invariant, knee_curve, granule_bytes,
+            mem_access_die, live_state, reuse_counts, tile_solution,
+        )
+        self._rebound_cache: dict[tuple[Hashable, ...], _PeriodicCatlassProgram] = {}
+        self._native_plan_cache: dict[tuple[Hashable, ...], PackedWavePlan] = {}
+
+    def with_context(self, datapath: DatapathCapabilitySpec, context: _RecipeContextLike) -> _PeriodicCatlassProgram:
         """Rebind wave/phase descriptors in O(1) on compatible HW; re-solve on any HW change."""
-        live_adm = self.live_state is not None
+        live_adm = self.live_state.present
         probe = Lowering(
-            datapath, context=context,
-            memory_view=self.live_state if live_adm else None,
+            datapath, context=Slot.of(context),
+            memory_view=self.live_state,
             die=self.die, live_admission=live_adm,
         )
-        has_l2_rate = context is None or "l2" in context.rates
-        self_has_l2_rate = self.context is None or "l2" in self.context.rates
+        has_l2_rate = "l2" in context.rates
+        self_has_l2_rate = not self.context.present or "l2" in self.context.value.rates
         probe_knee = probe.state._knee_curves_by_die.get(self.die, ())
         probe_granule = probe.state._granule_by_die.get(self.die, probe.state.granule_bytes)
         probe_mem_access = probe.state.memory_access_for(self.die)
@@ -1686,7 +1798,7 @@ class _PeriodicCatlassProgram:
         same_hw = hw_sig == _periodic_datapath_sig(self.datapath)
         if (
             same_hw
-            and ((self.context is None) == (context is None) or self.init_order_invariant or live_adm)
+            and (self.context.present or self.init_order_invariant or live_adm)
             and probe_mem_access == self.mem_access_die
             and probe_knee == self.knee_curve
             and probe_granule == self.granule_bytes
@@ -1694,38 +1806,44 @@ class _PeriodicCatlassProgram:
             and has_l2_rate == self_has_l2_rate
         ):
             return replace(
-                self, datapath=datapath, context=context, hbm_bus=probe.hbm_bus,
-                _native_plan_cache={},
+                self, datapath=datapath, context=Slot.of(context), hbm_bus=Slot.of(probe.hbm_bus) if probe.hbm_bus is not None else EMPTY_SLOT,
             )
         cache_key = (
-            hw_sig, context is not None, probe_mem_access, probe_knee,
+            hw_sig, probe_mem_access, probe_knee,
             probe_granule, probe.burst_rules, has_l2_rate,
         )
         if not live_adm:
             cached = self._rebound_cache.get(cache_key)
             if cached is not None:
                 return replace(
-                    cached, datapath=datapath, context=context, hbm_bus=probe.hbm_bus,
-                    _native_plan_cache={},
+                    cached, datapath=datapath, context=Slot.of(context), hbm_bus=Slot.of(probe.hbm_bus) if probe.hbm_bus is not None else EMPTY_SLOT,
                 )
         from .catlass_catalog import solve_catlass_tile
 
         warm_view = (
             self.live_state if live_adm
-            else (deepcopy(self.initial_state) if self.initial_state is not None else None)
+            else deepcopy(self.initial_state)
         )
-        sol = solve_catlass_tile(self.spec, self.problem, datapath, memory_view=warm_view, die=self.die)
+        sol = solve_catlass_tile(
+            self.spec, self.problem, datapath,
+            memory_view=warm_view, die=self.die,
+        )
         rebuilt = lower_catlass_periodic(
             self.spec, self.problem, datapath, sol,
-            context=context, memory_view=warm_view, die=self.die,
+            context=Slot.of(context),
+            memory_view=warm_view, die=self.die,
             live_admission=live_adm, region_id=self.summary.region_id,
         ).program
+        if not isinstance(rebuilt, _PeriodicCatlassProgram):
+            raise ModelingError("catlass_periodic_rebind_program_mismatch")
         if not live_adm:
-            self._rebound_cache[cache_key] = replace(rebuilt, _native_plan_cache={})
+            self._rebound_cache[cache_key] = replace(rebuilt)
         return rebuilt
 
-    def start(self, engine, name: str, ready, *, owner: str = ""):
-        if self.live_state is not None:
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event:
+        if TYPE_CHECKING:
+            assert isinstance(engine, Engine)
+        if self.live_state.present:
             return _start_live_periodic_catlass(self, engine, name, ready, owner=owner)
         _bind_hbm_bus_on_engine(engine, self.hbm_bus)
         is_mutex = self.spec.dispatch_policy == "MmadPingpongMutex"
@@ -1736,14 +1854,15 @@ class _PeriodicCatlassProgram:
                 and not self.reduce_tasks
                 and not self.tail_waves):
             return _start_static_periodic_ondemand(self, engine, name, ready, owner=owner)
-        stars = self.datapath.stars_spec
+        stars = self.datapath.stars_spec.value if self.datapath.stars_spec.present else None
         launch_lat = ((stars.issue_interval_us + stars.first_issue_us) / _MS_PER_SECOND
                       if stars is not None else 0.0)
         stages: list[Stage] = [Stage("launch", latency=launch_lat, metadata={"stars_launch": True})]
         l0c_depth = self.spec.stages[-1]
         owner_prev: dict[int, str] = {}
         owner_fix_history: dict[int, list[str]] = {}
-        l1_l0_sizes, l0c_sz = self.slot_sizes[:4], self.slot_sizes[4]
+        l1a, l1b, l0a, l0b, l0c_sz = self.slot_sizes
+        l1_l0_sizes = (l1a, l1b, l0a, l0b)
         _emit_periodic_waves(
             stages, self.waves, owner_prev, owner_fix_history, "launch", "",
             is_mutex, l0c_depth, self.spec, self.datapath, self.context, self.hbm_bus, l1_l0_sizes, l0c_sz,
@@ -1753,7 +1872,7 @@ class _PeriodicCatlassProgram:
         for sk_idx, sk_cohort in enumerate(self.streamk_partials):
             for sub_idx, sub_cores in enumerate(_split_colliding_cores(sk_cohort.cores, self.context, aic_count)):
                 c0 = sub_cores[0]
-                deps = tuple(dict.fromkeys(owner_prev.get(c, "launch") for c in sub_cores))
+                deps = tuple(dict.fromkeys((owner_prev.get(c, "launch") for c in sub_cores), False))
                 for p_idx, (part_phases, part_drain) in enumerate(sk_cohort.parts):
                     l0c_alloc = _alloc_or_empty(self.context, "l0c", "l0c", l0c_sz, c0)
                     setup = ((_widen_stage(
@@ -1783,17 +1902,17 @@ class _PeriodicCatlassProgram:
                         PipelineTemplate(owner=c0, slots=_PAIR_DEPTH, phases=phases, setup=setup, drain=drain),
                     )
                     s_name = f"sk_g{sk_idx}_s{sub_idx}_p{p_idx}"
-                    stages.append(Stage(s_name, after=deps, program=prog))
+                    stages.append(Stage(s_name, after=deps, program=Slot.of(prog)))
                     deps = (s_name,)
                 part_names.extend(deps)
         if self.has_cross_core_flag:
             flag_after = (
                 tuple(part_names) if self.streamk_partials
-                else tuple(dict.fromkeys(owner_prev.values())) or ("launch",)
+                else tuple(dict.fromkeys(owner_prev.values(), False)) or ("launch",)
             )
             flag_meta = (
-                {"streamk_partial_count": self.streamk_partial_count}
-                if self.streamk_partial_count is not None else {}
+                {"streamk_partial_count": self.streamk_partial_count.value}
+                if self.streamk_partial_count.present else {}
             )
             stages.append(Stage("cross_core_set_flag", after=flag_after, metadata=flag_meta))
         if self.reduce_tasks:
@@ -1813,22 +1932,24 @@ class _PatternMemo:
     """Precomputed immutable tensor geometry, reuse keys, and die memory-access defaults."""
 
     sector: int
-    l2_line: int | None
-    l2_sector: int | None
+    l2_line: Slot[int]
+    l2_sector: Slot[int]
     burst_granule: int
     scatter_open: int
     a_stride: int
     b_stride: int
-    a_elem: int | None
-    b_elem: int | None
+    a_elem: Slot[int]
+    b_elem: Slot[int]
     key_a: ReuseKey
-    key_b: ReuseKey | None
-    key_sa: ReuseKey | None
-    key_sb: ReuseKey | None
+    key_b: Slot[ReuseKey]
+    key_sa: Slot[ReuseKey]
+    key_sb: Slot[ReuseKey]
     key_c: ReuseKey
 
 
-def _build_pattern_memo(spec, p, die: int, sector: int, mem_access) -> _PatternMemo:
+def _build_pattern_memo(
+    spec: CatlassKernelSpec, p: CatlassProblem, die: int, sector: int, mem_access: Slot[MemoryAccessSpec],
+) -> _PatternMemo:
     a_one = packed_bytes(1, spec.dtype_a)
     a_elem = a_one if packed_bytes(_OPERAND_PAIR_COUNT, spec.dtype_a) == _OPERAND_PAIR_COUNT * a_one else None
     b_one = packed_bytes(1, spec.dtype_b)
@@ -1843,31 +1964,32 @@ def _build_pattern_memo(spec, p, die: int, sector: int, mem_access) -> _PatternM
     )
     return _PatternMemo(
         sector=sector,
-        l2_line=getattr(mem_access, "l2_line_bytes", None),
-        l2_sector=getattr(mem_access, "l2_sector_bytes", None),
-        burst_granule=getattr(mem_access, "hbm_burst_granule_bytes", 0),
-        scatter_open=getattr(mem_access, "hbm_scatter_row_open_bytes", 0),
+        l2_line=Slot.of(mem_access.value.l2_line_bytes) if mem_access.present else EMPTY_SLOT,
+        l2_sector=Slot.of(mem_access.value.l2_sector_bytes) if mem_access.present else EMPTY_SLOT,
+        burst_granule=mem_access.value.hbm_burst_granule_bytes if mem_access.present else 0,
+        scatter_open=mem_access.value.hbm_scatter_row_open_bytes if mem_access.present else 0,
         a_stride=packed_bytes(p.k, spec.dtype_a),
         b_stride=packed_bytes(p.n, spec.dtype_b),
-        a_elem=a_elem,
-        b_elem=b_elem,
+        a_elem=Slot.of(a_elem) if a_elem is not None else EMPTY_SLOT,
+        b_elem=Slot.of(b_elem) if b_elem is not None else EMPTY_SLOT,
         key_a=key_a,
-        key_b=key_b,
-        key_sa=key_sa,
-        key_sb=key_sb,
+        key_b=Slot.of(key_b) if key_b is not None else EMPTY_SLOT,
+        key_sa=Slot.of(key_sa) if key_sa is not None else EMPTY_SLOT,
+        key_sb=Slot.of(key_sb) if key_sb is not None else EMPTY_SLOT,
         key_c=ReuseKey(die, p.c_id, 1, reuse_stream=f"{p.c_id}:1"),
     )
 
 
 def _make_rect_pattern(
-    spec, p, die: int, sector: int, tensor: str, dtype: str,
+    spec: CatlassKernelSpec, p: CatlassProblem, die: int, sector: int, tensor: str, dtype: str,
     row: int, col: int, rows: int, cols: int, width: int, owner: int,
-    *, bypass: bool = False, memo: _PatternMemo | None = None,
+    *, bypass: bool = False, memo_slot: Slot[_PatternMemo] = EMPTY_SLOT,
 ) -> MemoryAccessPattern:
     is_b = tensor == p.b_id
-    if memo is not None:
+    if memo_slot.present:
+        memo = memo_slot.value
         stride = memo.b_stride if is_b else memo.a_stride
-        eb = memo.b_elem if is_b else memo.a_elem
+        eb = (memo.b_elem.value if memo.b_elem.present else None) if is_b else (memo.a_elem.value if memo.a_elem.present else None)
         if eb is not None:
             col_off, rb = col * eb, cols * eb
         else:
@@ -1875,15 +1997,15 @@ def _make_rect_pattern(
             rb = packed_bytes(col + cols, dtype) - col_off
             if rb != packed_bytes(cols, dtype):
                 raise ModelingError("catlass_packed_tile_unaligned")
-        key = None if bypass else (memo.key_b if is_b else memo.key_a)
+        key = None if bypass else ((memo.key_b.value if memo.key_b.present else None) if is_b else memo.key_a)
         run_plan = AddressRunPlan(
             (AddressRun((p.b_base_byte if is_b else 0) + row * stride + col_off, rows, rb, stride, "RowMajor"),),
-            sector_bytes=memo.sector, l2_line_bytes=memo.l2_line, l2_sector_bytes=memo.l2_sector,
+            sector_bytes=Slot.of(memo.sector), l2_line_bytes=memo.l2_line, l2_sector_bytes=memo.l2_sector,
             hbm_burst_granule_bytes=memo.burst_granule, hbm_scatter_row_open_bytes=memo.scatter_open,
         )
         return MemoryAccessPattern(
             tensor, p.b_version if is_b else 0, die, owner, "read", "mte2_aic", rb * rows,
-            run_plan, key, None, _VIS_READ,
+            run_plan, (Slot.of(key) if key is not None else EMPTY_SLOT), EMPTY_SLOT, _VIS_READ,
         )
     stride = packed_bytes(width, dtype)
     col_off = packed_bytes(col, dtype)
@@ -1896,15 +2018,14 @@ def _make_rect_pattern(
     key = None if bypass else ReuseKey(die, tensor, version, reuse_stream=f"{tensor}:{version}")
     return MemoryAccessPattern(
         tensor, version, die, owner, "read", "mte2_aic", rb * rows,
-        AddressRunPlan((run,), sector_bytes=sector), key, None, _VIS_READ,
+        AddressRunPlan((run,), sector_bytes=Slot.of(sector)), (Slot.of(key) if key is not None else EMPTY_SLOT), EMPTY_SLOT, _VIS_READ,
     )
 
 
 def _make_scale_pattern(
-    spec, p, die: int, sector: int, tensor: str, row: int, col: int, rows: int, cols: int,
-    width: int, owner: int, *, is_a: bool, bypass: bool = False, memo: _PatternMemo | None = None,
+    spec: CatlassKernelSpec, p: CatlassProblem, die: int, sector: int, tensor: str, row: int, col: int, rows: int, cols: int,
+    width: int, owner: int, *, is_a: bool, bypass: bool = False, memo_slot: Slot[_PatternMemo] = EMPTY_SLOT,
 ) -> MemoryAccessPattern:
-    from .catlass_lower import _mx_scale_group_span, _mx_scale_runs
 
     del width
     k_scales_total = ceil_div(p.k, MX_SCALE_GROUP)
@@ -1916,29 +2037,30 @@ def _make_scale_pattern(
         k_contiguous=k_contiguous,
     )
     tid = tensor + ":scale"
-    if memo is not None:
-        key = None if bypass else (memo.key_sa if is_a else memo.key_sb)
+    if memo_slot.present:
+        memo = memo_slot.value
+        key = None if bypass else ((memo.key_sa.value if memo.key_sa.present else None) if is_a else (memo.key_sb.value if memo.key_sb.present else None))
         run_plan = AddressRunPlan(
             runs,
-            sector_bytes=memo.sector, l2_line_bytes=memo.l2_line, l2_sector_bytes=memo.l2_sector,
+            sector_bytes=Slot.of(memo.sector), l2_line_bytes=memo.l2_line, l2_sector_bytes=memo.l2_sector,
             hbm_burst_granule_bytes=memo.burst_granule, hbm_scatter_row_open_bytes=memo.scatter_open,
         )
         return MemoryAccessPattern(
-            tid, 0, die, owner, "read", "mte2_aic", outer_count * sc, run_plan, key, None, _VIS_READ,
+            tid, 0, die, owner, "read", "mte2_aic", outer_count * sc, run_plan, (Slot.of(key) if key is not None else EMPTY_SLOT), EMPTY_SLOT, _VIS_READ,
         )
     key = None if bypass else ReuseKey(die, tid, 0, reuse_stream=f"{tid}:0")
     return MemoryAccessPattern(
         tid, 0, die, owner, "read", "mte2_aic", outer_count * sc,
-        AddressRunPlan(runs, sector_bytes=sector), key, None, _VIS_READ,
+        AddressRunPlan(runs, sector_bytes=Slot.of(sector)), (Slot.of(key) if key is not None else EMPTY_SLOT), EMPTY_SLOT, _VIS_READ,
     )
 
 
 def _make_output_pattern(
-    spec, p, tile, die: int, sector: int, *, memo: _PatternMemo | None = None,
-    pipe: str = "fixpipe", owner: int | None = None,
+    spec: CatlassKernelSpec, p: CatlassProblem, tile: _TileCoordinates, die: int, sector: int, *, memo_slot: Slot[_PatternMemo] = EMPTY_SLOT,
+    pipe: Literal["fixpipe", "mte3"] = "fixpipe", owner: Slot[int] = EMPTY_SLOT,
 ) -> MemoryAccessPattern:
     dtype = spec.dtype_c
-    eff_owner = tile.owner if owner is None else owner
+    eff_owner = owner.value_or(tile.owner)
     if spec.layout_c == "RowMajor":
         stride = packed_bytes(p.n, dtype)
         rb = packed_bytes(tile.n, dtype)
@@ -1949,36 +2071,38 @@ def _make_output_pattern(
         cb = packed_bytes(tile.m, dtype)
         run = AddressRun(tile.col * stride + packed_bytes(tile.row, dtype), tile.n, cb, stride)
         amt = cb * tile.n
-    if memo is not None:
+    if memo_slot.present:
+        memo = memo_slot.value
         run_plan = AddressRunPlan(
-            (run,), sector_bytes=memo.sector, l2_line_bytes=memo.l2_line, l2_sector_bytes=memo.l2_sector,
+            (run,), sector_bytes=Slot.of(memo.sector), l2_line_bytes=memo.l2_line, l2_sector_bytes=memo.l2_sector,
             hbm_burst_granule_bytes=memo.burst_granule, hbm_scatter_row_open_bytes=memo.scatter_open,
         )
-        return MemoryAccessPattern(p.c_id, 1, die, eff_owner, "write", pipe, amt, run_plan, memo.key_c, None, _VIS_WRITE)
+        return MemoryAccessPattern(p.c_id, 1, die, eff_owner, "write", pipe, amt, run_plan, Slot.of(memo.key_c), EMPTY_SLOT, _VIS_WRITE)
     key = ReuseKey(die, p.c_id, 1, reuse_stream=f"{p.c_id}:1")
     return MemoryAccessPattern(
         p.c_id, 1, die, eff_owner, "write", pipe, amt,
-        AddressRunPlan((run,), sector_bytes=sector), key, None, _VIS_WRITE,
+        AddressRunPlan((run,), sector_bytes=Slot.of(sector)), Slot.of(key), EMPTY_SLOT, _VIS_WRITE,
     )
 
 
 def _make_partial_pattern(
-    spec, p, tile, run: AddressRun, size: int, die: int, sector: int,
-    *, direction: str, pipe: str, owner: int, memo: _PatternMemo | None = None,
+    spec: CatlassKernelSpec, p: CatlassProblem, tile: _TileCoordinates, run: AddressRun, size: int, die: int, sector: int,
+    *, direction: Literal["read", "write"], pipe: Literal["fixpipe", "mte2_aiv"], owner: int, memo_slot: Slot[_PatternMemo] = EMPTY_SLOT,
 ) -> MemoryAccessPattern:
     scratch = p.c_id + ":splitk"
     key = ReuseKey(die, scratch, 0, reuse_stream=f"{scratch}:0")
-    if memo is not None:
+    if memo_slot.present:
+        memo = memo_slot.value
         run_plan = AddressRunPlan(
-            (run,), sector_bytes=memo.sector, l2_line_bytes=memo.l2_line, l2_sector_bytes=memo.l2_sector,
+            (run,), sector_bytes=Slot.of(memo.sector), l2_line_bytes=memo.l2_line, l2_sector_bytes=memo.l2_sector,
             hbm_burst_granule_bytes=memo.burst_granule, hbm_scatter_row_open_bytes=memo.scatter_open,
         )
     else:
-        run_plan = AddressRunPlan((run,), sector_bytes=sector)
-    return MemoryAccessPattern(scratch, 0, die, owner, direction, pipe, size, run_plan, key, None, _VIS_PRIVATE)
+        run_plan = AddressRunPlan((run,), sector_bytes=Slot.of(sector))
+    return MemoryAccessPattern(scratch, 0, die, owner, direction, pipe, size, run_plan, Slot.of(key), EMPTY_SLOT, _VIS_PRIVATE)
 
 
-def _scale_panel_count(spec, k_start: int, k_stop: int) -> int:
+def _scale_panel_count(spec: CatlassKernelSpec, k_start: int, k_stop: int) -> int:
     """Count K panels in ``range(k_start, k_stop)`` that fetch MX scales from GM."""
     if not spec.mx_scale_group or k_stop <= k_start:
         return 0
@@ -1987,21 +2111,21 @@ def _scale_panel_count(spec, k_start: int, k_stop: int) -> int:
 
 
 def _exact_tile_stage_count(
-    spec, gk: int, total_micros: int, has_ctx: bool, *, scale_panels: int | None = None,
+    spec: CatlassKernelSpec, gk: int, total_micros: int, has_ctx: bool, *, scale_panels: Slot[int] = EMPTY_SLOT,
 ) -> int:
     """Exact unrolled stage count for one double-buffered dataparallel ordinary tile."""
-    sc_panels = _scale_panel_count(spec, 0, gk) if scale_panels is None else scale_panels
+    sc_panels = scale_panels.value if scale_panels.present else _scale_panel_count(spec, 0, gk)
     fill_stages = _OPERAND_PAIR_COUNT * (gk + sc_panels)
     ring_gens = (gk, gk, total_micros, total_micros, _L0C_DEPTH)
     ring_stages = 0
-    for depth, gens in zip(spec.stages, ring_gens):
+    for depth, gens in zip(spec.stages, ring_gens, strict=True):
         slots_used = min(depth, gens)
         ring_stages += slots_used + _RING_GEN_STAGES * gens + (slots_used if has_ctx else 0)
     return fill_stages + _MICRO_WORK_STAGES * total_micros + _TILE_FINISH_STAGES + ring_stages
 
 
 def _exact_mutex_stage_count(
-    spec, core_tile_counts: Counter[int], gk: int, total_micros: int, has_ctx: bool,
+    spec: CatlassKernelSpec, core_tile_counts: Counter[int], gk: int, total_micros: int, has_ctx: bool,
 ) -> int:
     """Exact unrolled stage count for persistent-ring ``MmadPingpongMutex`` across all tiles."""
     fill_stages = _OPERAND_PAIR_COUNT * (gk + _scale_panel_count(spec, 0, gk))
@@ -2016,7 +2140,7 @@ def _exact_mutex_stage_count(
     slot_mult = _OPERAND_PAIR_COUNT if has_ctx else 1
     for tile_count in core_tile_counts.values():
         ring_gens = (tile_count * gk, tile_count * gk, tile_count * total_micros, tile_count * total_micros, tile_count)
-        for depth, gens in zip(spec.stages, ring_gens):
+        for depth, gens in zip(spec.stages, ring_gens, strict=True):
             total += min(depth, gens) * slot_mult
     return total
 
@@ -2024,21 +2148,21 @@ def _exact_mutex_stage_count(
 class _PanelPhases:
     """Encode pair periods with bounded lookahead, retaining only emitted phases."""
 
-    def __init__(self, periods):
+    def __init__(self, periods: tuple[int, ...]):
         self.periods = periods
         self.window = _MIN_MULTI_PAIR_REPEATS * max(periods)
-        self.pending = []
-        self.phases = []
-        self.keys = []
+        self.pending: list[tuple[tuple[_PanelDescriptor, ...], tuple[_PanelKey, ...]]] = []
+        self.phases: list[_StepPhaseDescriptor] = []
+        self.keys: list[tuple[tuple[tuple[_PanelKey, ...], ...], int]] = []
         self.repeat = False
-        self.tail = None
+        self.tail: Slot[_PanelDescriptor] = EMPTY_SLOT
 
-    def append(self, panel):
-        if self.tail is None:
-            self.tail = panel
+    def append(self, panel: _PanelDescriptor) -> None:
+        if not self.tail.present:
+            self.tail = Slot.of(panel)
             return
-        pair = (self.tail, panel)
-        self.tail = None
+        pair = (self.tail.value, panel)
+        self.tail = EMPTY_SLOT
         key = tuple(map(_panel_key, pair))
         self.pending.append((pair, key))
         if self.repeat:
@@ -2053,11 +2177,11 @@ class _PanelPhases:
         if len(self.pending) == self.window:
             self._emit(allow_repeat=True)
 
-    def append_repeated(self, panel, count: int) -> None:
+    def append_repeated(self, panel: _PanelDescriptor, count: int) -> None:
         """Append ``count`` copies of ``panel`` with exact pair-phase equivalence in O(1)."""
         if count <= 0:
             return
-        if self.tail is not None:
+        if self.tail.present:
             self.append(panel)
             count -= 1
         n_pairs, odd = divmod(count, _PAIR_DEPTH)
@@ -2095,7 +2219,7 @@ class _PanelPhases:
         if odd:
             self.append(panel)
 
-    def _emit(self, *, allow_repeat=False):
+    def _emit(self, *, allow_repeat: bool=False) -> None:
         sigs = [key for _, key in self.pending]
         best_period, best_count, covered = 1, 1, 1
         for period in self.periods:
@@ -2116,33 +2240,32 @@ class _PanelPhases:
         self.repeat = allow_repeat and covered == self.window
         del self.pending[:covered]
 
-    def finish(self):
+    def finish(self) -> tuple[tuple[_StepPhaseDescriptor, ...], _PanelPhaseKeys]:
         while self.pending:
             self._emit()
-        if self.tail is not None:
-            self.phases.append(_StepPhaseDescriptor((self.tail,), 1))
-            self.keys.append(((_panel_key(self.tail),), 1))
+        if self.tail.present:
+            self.phases.append(_StepPhaseDescriptor((self.tail.value,), 1))
+            self.keys.append((((_panel_key(self.tail.value),),), 1))
         return tuple(self.phases), tuple(self.keys)
 
 
-def _whole_tensor_obligations(spec, p, die: int, sector: int) -> tuple[list[Any], list[Any]]:
+def _whole_tensor_obligations(spec: CatlassKernelSpec, p: CatlassProblem, die: int, sector: int) -> tuple[list[TensorRangeObligation], list[TensorRangeObligation]]:
     """Exact full-tensor logical obligations when entry L2 state is empty."""
-    reads: list[Any] = []
+    reads: list[TensorRangeObligation] = []
     a_stride, b_stride = packed_bytes(p.k, spec.dtype_a), packed_bytes(p.n, spec.dtype_b)
-    def _pat(tid, ver, dir_, pipe, base, rows, stride, vis):
+    def _pat(tid: str, ver: int, dir_: Literal["read", "write"], pipe: Literal["mte2_aic", "fixpipe"], base: int, rows: int, stride: int, vis: VisibilityContract) -> MemoryAccessPattern:
         return MemoryAccessPattern(
             tid, ver, die, 0, dir_, pipe, rows * stride,
-            AddressRunPlan((AddressRun(base, rows, stride, stride, "RowMajor"),), sector_bytes=sector),
-            None, None, vis,
+            AddressRunPlan((AddressRun(base, rows, stride, stride, "RowMajor"),), sector_bytes=Slot.of(sector)),
+            EMPTY_SLOT, EMPTY_SLOT, vis,
         )
     for pat in (
         _pat(p.a_id, 0, "read", "mte2_aic", 0, p.m, a_stride, _VIS_READ),
         _pat(p.b_id, p.b_version, "read", "mte2_aic", p.b_base_byte, p.k, b_stride, _VIS_READ),
     ):
-        if ob := _logical_obligation(pat):
-            reads.append(ob)
+        if (ob := _logical_obligation(pat)).found:
+            reads.append(ob.value)
     if spec.mx_scale_group:
-        from .catlass_lower import _mx_scale_runs
 
         sa_w = ceil_div(p.k, MX_SCALE_GROUP)
         for tid, rows, k_contig in (
@@ -2152,59 +2275,61 @@ def _whole_tensor_obligations(spec, p, die: int, sector: int) -> tuple[list[Any]
             s_runs = _mx_scale_runs(0, rows, rows, 0, sa_w, sa_w, k_contiguous=k_contig)
             s_pat = MemoryAccessPattern(
                 tid, 0, die, 0, "read", "mte2_aic", rows * sa_w,
-                AddressRunPlan(s_runs, sector_bytes=sector), None, None, _VIS_READ,
+                AddressRunPlan(s_runs, sector_bytes=Slot.of(sector)), EMPTY_SLOT, EMPTY_SLOT, _VIS_READ,
             )
-            if ob := _logical_obligation(s_pat):
-                reads.append(ob)
+            if (ob := _logical_obligation(s_pat)).found:
+                reads.append(ob.value)
     c_stride, c_rows = (
         (packed_bytes(p.n, spec.dtype_c), p.m) if spec.layout_c == "RowMajor"
         else (packed_bytes(p.m, spec.dtype_c), p.n)
     )
-    writes = [ob] if (ob := _logical_obligation(_pat(p.c_id, 1, "write", "fixpipe", 0, c_rows, c_stride, _VIS_WRITE))) else []
-    return reads, writes
+    output = _logical_obligation(_pat(p.c_id, 1, "write", "fixpipe", 0, c_rows, c_stride, _VIS_WRITE))
+    return reads, list(output.matches)
 
 
 def _resolve_lifetime_pattern(lifetimes: _ReuseLifetimes, pat: MemoryAccessPattern) -> MemoryAccessPattern:
-    key = pat.reuse_key
-    if key is None:
+    if not pat.reuse_key.present:
         return pat
+    key = pat.reuse_key.value
     entry = lifetimes.keys.get(key)
     if entry is None:
         resolved = lifetimes.state.resolve_reuse_key(key)
         entry = (resolved, lifetimes.state.retain_template_key(resolved))
         lifetimes.keys[key] = entry
-    return pat if entry[0] == key else replace(pat, reuse_key=entry[0])
+    return pat if entry[0] == key else replace(pat, reuse_key=Slot.of(entry[0]))
 
 
 def _admit_periodic_access(
-    pat: MemoryAccessPattern, plan: Lowering, entry_state,
-    lifetimes: _ReuseLifetimes, resource_work: Counter[str],
-    context, die: int, *, track_obligations: bool = True,
+    pat: MemoryAccessPattern, plan: Lowering, entry_state: AdmissionMemoryView,
+    lifetimes: _ReuseLifetimes, resource_work: defaultdict[str, float],
+    context_slot: Slot[_RecipeContextLike], die: int, *, track_obligations: bool = True,
 ) -> _AccessRecord:
+    context = context_slot.value if context_slot.present else None
     die_mem_access = plan.state.memory_access_for(die)
     resolved_runs = _access_plan(pat.runs, die_mem_access)
     if resolved_runs is not pat.runs:
         pat = replace(pat, runs=resolved_runs)
-    if track_obligations and not pat.visibility.private_workspace and (entry := _logical_obligation(pat)):
+    if track_obligations and not pat.visibility.private_workspace and (entry := _logical_obligation(pat)).found:
         if pat.direction == "read":
-            ent_pat = (replace(pat, reuse_key=entry_state.resolve_reuse_key(pat.reuse_key))
-                       if pat.reuse_key is not None else pat)
-            res_entry = entry_state.resident_coverage_for(ent_pat, pat.runs.aligned_copy_bytes())
-            plan.reads.extend(_split_entry_residency(entry, res_entry))
+            ent_pat = (replace(pat, reuse_key=Slot.of(entry_state.resolve_reuse_key(pat.reuse_key.value)))
+                       if pat.reuse_key.present else pat)
+            res_entry = entry_state.resident_coverage_for(ent_pat, Slot.of(pat.runs.aligned_copy_bytes()))
+            plan.reads.extend(_split_entry_residency(entry.value, res_entry))
             if len(plan.reads) > _COMPACT_OBLIGATION_THRESHOLD:
                 plan.reads = list(_union_obligations(plan.reads))
         else:
-            plan.writes.append(entry)
+            plan.writes.append(entry.value)
             if len(plan.writes) > _COMPACT_OBLIGATION_THRESHOLD:
                 plan.writes = list(_union_obligations(plan.writes))
     declared_key = pat.reuse_key
     pat = _resolve_lifetime_pattern(lifetimes, pat)
     lg, pat, res_prior = admit_memory_ledger(
-        pat, plan.state, bus_memory_access=die_mem_access,
+        pat, Slot.of(plan.state), bus_memory_access=die_mem_access,
         burst_rules=plan.burst_rules, commit=True,
     )
     plan._account(lg, pat.runs, res_prior if (lg.l2_hit_bytes and lg.dram_sector_bytes) else SectorCoverage())
-    lifetimes.complete(declared_key)
+    if declared_key.present:
+        lifetimes.complete(declared_key.value)
     evictions = plan.state.drain_writebacks(die)
     wb_bytes = sum(item.bytes for item in evictions) if evictions else 0
     if wb_bytes:
@@ -2220,9 +2345,8 @@ def _admit_periodic_access(
     return _AccessRecord(pat, lg, wb_bytes)
 
 
-def _count_wave_compute(tiles, spec, p, datapath, low, plan, resource_work, cube_dt) -> int:
+def _count_wave_compute(tiles: Sequence[_TileCoordinates], spec: CatlassKernelSpec, p: CatlassProblem, datapath: DatapathCapabilitySpec, low: _MatrixLowerer, plan: Lowering, resource_work: defaultdict[str, float], cube_dt: str) -> int:
     from .catlass_catalog import _compute_b, _issued_ops
-    from .catlass_lower import _mx_scale_group_span
 
     full, tail = divmod(p.k, low.tk)
     panel_groups: list[tuple[int, int, int]] = []
@@ -2254,40 +2378,49 @@ def _count_wave_compute(tiles, spec, p, datapath, low, plan, resource_work, cube
     return sum(ceil_div(k, low.micro_k) * repetitions for k, _, repetitions in panel_groups)
 
 
-def _panel_patterns(spec, p, tile, ks, kl, die, sector, memo: _PatternMemo | None = None):
+def _panel_patterns(spec: CatlassKernelSpec, p: CatlassProblem, tile: _TileCoordinates, ks: int, kl: int, die: int, sector: int, memo: Slot[_PatternMemo] = EMPTY_SLOT) -> tuple[MemoryAccessPattern, Slot[MemoryAccessPattern], MemoryAccessPattern, Slot[MemoryAccessPattern]]:
     bypass_b = spec.l2_cache_hint_b == "disable"
     tk = spec.l1_tile_shape[-1]
     load_scales = bool(spec.mx_scale_group and (ks // tk) % spec.l1_scale_factor_k == 0)
     scale_kl = min(tk * spec.l1_scale_factor_k, p.k - ks) if load_scales else 0
     gm_a = _make_rect_pattern(
-        spec, p, die, sector, p.a_id, spec.dtype_a, tile.row, ks, tile.m, kl, p.k, tile.owner, memo=memo,
+        spec, p, die, sector, p.a_id, spec.dtype_a, tile.row, ks, tile.m, kl, p.k, tile.owner, memo_slot=memo,
     )
-    sc_a = (_make_scale_pattern(
-        spec, p, die, sector, p.a_id, tile.row, ks, tile.m, scale_kl, p.k, tile.owner, is_a=True, memo=memo,
-    ) if load_scales else None)
+    sc_a = (Slot.of(_make_scale_pattern(
+        spec, p, die, sector, p.a_id, tile.row, ks, tile.m, scale_kl, p.k, tile.owner, is_a=True, memo_slot=memo,
+    )) if load_scales else EMPTY_SLOT)
     gm_b = _make_rect_pattern(
         spec, p, die, sector, p.b_id, spec.dtype_b, ks, tile.col, kl, tile.n, p.n, tile.owner,
-        bypass=bypass_b, memo=memo,
+        bypass=bypass_b, memo_slot=memo,
     )
-    sc_b = (_make_scale_pattern(
+    sc_b = (Slot.of(_make_scale_pattern(
         spec, p, die, sector, p.b_id, ks, tile.col, scale_kl, tile.n, p.n, tile.owner, is_a=False,
-        bypass=bypass_b, memo=memo,
-    ) if load_scales else None)
+        bypass=bypass_b, memo_slot=memo,
+    )) if load_scales else EMPTY_SLOT)
     return gm_a, sc_a, gm_b, sc_b
 
 
-def _admit_optional(admit, pat: MemoryAccessPattern | None) -> _AccessRecord | None:
-    return admit(pat) if pat is not None else None
+_AdmitAccess = Callable[[MemoryAccessPattern], _AccessRecord]
+class _InitCheck(Protocol):
+    def __call__(self, a_recs: list[_AccessRecord], b_recs: list[_AccessRecord], /) -> None: ...
+
+
+_FastAdmit = Callable[[bool, "_TileCoordinates", int, int], _AccessRecord]
+
+
+def _admit_optional(admit: _AdmitAccess, pat: Slot[MemoryAccessPattern]) -> Slot[_AccessRecord]:
+    return Slot.of(admit(pat.value)) if pat.present else EMPTY_SLOT
 
 
 def _check_init_order_safe(
     init_safe: list[bool], first_tile_seen: list[bool],
-    state, die: int, key_a: ReuseKey, key_b: ReuseKey | None,
+    state: AdmissionMemoryView, die: int, key_a: ReuseKey, key_b_slot: Slot[ReuseKey],
     a_recs: list[_AccessRecord], b_recs: list[_AccessRecord],
 ) -> None:
     """Conservatively verify that ``(A0, B0, A1, B1)`` and ``(A0, A1, B0, B1)`` are L2-equivalent."""
-    if not init_safe[0] or key_b is None:
+    if not init_safe[0] or not key_b_slot.present:
         return
+    key_b = key_b_slot.value
     if any(r.writeback_bytes for r in a_recs) or any(r.writeback_bytes for r in b_recs):
         init_safe[0] = False
         return
@@ -2348,7 +2481,7 @@ def _aligned_col_bytes(spans: tuple[tuple[int, int], ...], line_bytes: int) -> i
 
 
 def _accum_read_ledger(
-    plan: Lowering, service_int: list[int], resource_work: Counter[str],
+    plan: Lowering, service_int: list[int], resource_work: defaultdict[str, float],
     track_l2: bool, lg: ByteLedger, count: int,
 ) -> None:
     """Accumulate ``count`` identical read ``ByteLedger`` records into ``plan`` and ``resource_work``."""
@@ -2375,48 +2508,49 @@ class _CachedEncodedPhases:
 
     __slots__ = ("_result",)
 
-    def __init__(self, result: tuple[tuple[_StepPhaseDescriptor, ...], tuple[Any, ...]]) -> None:
+    def __init__(self, result: tuple[tuple[_StepPhaseDescriptor, ...], _PanelPhaseKeys]) -> None:
         self._result = result
 
-    def finish(self):
+    def finish(self) -> tuple[tuple[_StepPhaseDescriptor, ...], _PanelPhaseKeys]:
         return self._result
 
 
 def _bulk_collect_breakpoints(
-    entry_a, entry_b, full: int, rb_a: int, tk: int,
+    entry_a_slot: Slot[_ResidentL2Entry], entry_b_slot: Slot[_ResidentL2Entry], full: int, rb_a: int, tk: int,
     a_row_bands: tuple[tuple[int, int], ...], uniq_b: list[tuple[int, int]],
     a_stride: int, b_stride: int, sec: int,
-) -> list[int] | None:
+) -> Slot[list[int]]:
     """Extract sorted positive K-panel breakpoints across resident A and B band entries."""
+    entry_a, entry_b = (entry_a_slot.value if entry_a_slot.present else None), entry_b_slot.value if entry_b_slot.present else None
     bp_set = {0, full}
     if entry_a is not None:
-        if (entry_a.dirty or entry_a.resident_bands is None
-                or not entry_a.read_admitted or entry_a.read_admitted_coverage is not None
-                or entry_a.resident_bands.stride != a_stride or entry_a.resident_bands.sector_bytes != sec
+        if (entry_a.dirty or not entry_a.resident_bands.present
+                or not entry_a.read_admitted or entry_a.read_admitted_coverage.present
+                or entry_a.resident_bands.value.stride != a_stride or entry_a.resident_bands.value.sector_bytes != sec
                 or entry_a.resident_scale_intervals
-                or len(entry_a.resident_bands.bands) > _MAX_BULK_BAND_BREAKPOINTS):
-            return None
-        for _, _, a_cols in entry_a.resident_bands.bands:
+                or len(entry_a.resident_bands.value.bands) > _MAX_BULK_BAND_BREAKPOINTS):
+            return EMPTY_SLOT
+        for _, _, a_cols in entry_a.resident_bands.value.bands:
             for c_lo, c_hi in a_cols:
                 if c_lo % rb_a != 0 or c_hi % rb_a != 0:
-                    return None
+                    return EMPTY_SLOT
                 bp_set.add(max(0, min(full, c_lo // rb_a)))
                 bp_set.add(max(0, min(full, c_hi // rb_a)))
     if entry_b is not None:
-        if (entry_b.dirty or entry_b.resident_bands is None
-                or not entry_b.read_admitted or entry_b.read_admitted_coverage is not None
-                or entry_b.resident_bands.stride != b_stride or entry_b.resident_bands.sector_bytes != sec
+        if (entry_b.dirty or not entry_b.resident_bands.present
+                or not entry_b.read_admitted or entry_b.read_admitted_coverage.present
+                or entry_b.resident_bands.value.stride != b_stride or entry_b.resident_bands.value.sector_bytes != sec
                 or entry_b.resident_scale_intervals
-                or len(entry_b.resident_bands.bands) > _MAX_BULK_BAND_BREAKPOINTS):
-            return None
-        for br_lo, br_hi, _ in entry_b.resident_bands.bands:
+                or len(entry_b.resident_bands.value.bands) > _MAX_BULK_BAND_BREAKPOINTS):
+            return EMPTY_SLOT
+        for br_lo, br_hi, _ in entry_b.resident_bands.value.bands:
             if br_lo % tk != 0 or br_hi % tk != 0:
-                return None
+                return EMPTY_SLOT
             bp_set.add(max(0, min(full, br_lo // tk)))
             bp_set.add(max(0, min(full, br_hi // tk)))
     sorted_bps = sorted(bp_set)
-    eb_a = None if entry_a is None else entry_a.resident_bands
-    eb_b = None if entry_b is None else entry_b.resident_bands
+    eb_a = entry_a.resident_bands.value if entry_a is not None and entry_a.resident_bands.present else None
+    eb_b = entry_b.resident_bands.value if entry_b is not None and entry_b.resident_bands.present else None
     coal_b = _coalesce_col_spans(list(uniq_b)) if eb_b is not None else ()
     single_b = coal_b[0] if len(coal_b) == 1 else None
     for bi in range(len(sorted_bps) - 1):
@@ -2428,7 +2562,7 @@ def _bulk_collect_breakpoints(
             for r0, m_rows in a_row_bands:
                 ov = eb_a.overlap_rect(r0, r0 + m_rows, k0 * rb_a, k1 * rb_a)
                 if ov != 0 and ov != m_rows * col_span:
-                    return None
+                    return EMPTY_SLOT
         if eb_b is not None:
             rows_chunk = (k1 - k0) * tk
             if single_b is not None:
@@ -2438,45 +2572,83 @@ def _bulk_collect_breakpoints(
             for c_lo, c_hi in uniq_b:
                 ov = eb_b.overlap_rect(k0 * tk, k1 * tk, c_lo, c_hi)
                 if ov != 0 and ov != rows_chunk * (c_hi - c_lo):
-                    return None
-    return [bp for bp in sorted_bps if bp > 0]
+                    return EMPTY_SLOT
+    return Slot.of([bp for bp in sorted_bps if bp > 0])
 
 
-def _bulk_strict_preflight(tiles: tuple[Any, ...], p, low, bulk_ctx: dict[str, Any]):
+_PanelLedgerGroup = tuple[
+    _AccessRecord, _AccessRecord, _AccessRecord, _AccessRecord, tuple[_PanelDescriptor, ...],
+]
+_BulkEncodingKey = tuple[tuple[int, int, int], tuple[int, ...], tuple[tuple[int, int | _PanelDescriptor], ...]]
+_BulkPreflight = tuple[
+    int, int, int, int, bool, int, int,
+    tuple[tuple[int, int], ...], list[tuple[int, int]], list[tuple[int, int]], list[int],
+]
+
+
+@dataclass(slots=True)
+class _BulkWaveContext:
+    state: AdmissionMemoryView
+    die: int
+    plan: Lowering
+    resource_work: defaultdict[str, float]
+    lifetimes: _ReuseLifetimes
+    service_int: list[int]
+    track_l2: bool
+    rkey_a: ReuseKey
+    rkey_b: Slot[ReuseKey]
+    decl_a: ReuseKey
+    decl_b: Slot[ReuseKey]
+    tpl_a: MemoryAccessPattern
+    tpl_b: MemoryAccessPattern
+    a_stride: int
+    b_stride: int
+    a_elem: int
+    b_elem: int
+    b_base: int
+    b_ver: int
+    sec: int
+    line: Slot[int]
+    burst: int
+    desc_cache: dict[tuple[int, int, int], _PanelLedgerGroup] = field(default_factory=dict)
+    enc_cache: dict[_BulkEncodingKey, _CachedEncodedPhases] = field(default_factory=dict)
+
+
+def _bulk_strict_preflight(tiles: tuple[_TileCoordinates, ...], p: CatlassProblem, low: _MatrixLowerer, bulk_ctx: _BulkWaveContext) -> Slot[_BulkPreflight]:
     """Validate aligned strict/smooth-plateau bulk-wave preconditions and extract breakpoints."""
-    state, die = bulk_ctx["state"], bulk_ctx["die"]
+    state, die = bulk_ctx.state, bulk_ctx.die
     if state._pending_writebacks.get(die):
-        return None
+        return EMPTY_SLOT
     full, tail = divmod(p.k, low.tk)
     if full < _PAIR_DEPTH:
-        return None
-    sec, line = bulk_ctx["sec"], bulk_ctx["line"]
-    a_stride, b_stride = bulk_ctx["a_stride"], bulk_ctx["b_stride"]
-    a_elem, b_elem = bulk_ctx["a_elem"], bulk_ctx["b_elem"]
+        return EMPTY_SLOT
+    sec, line = bulk_ctx.sec, bulk_ctx.line.value if bulk_ctx.line.present else None
+    a_stride, b_stride = bulk_ctx.a_stride, bulk_ctx.b_stride
+    a_elem, b_elem = bulk_ctx.a_elem, bulk_ctx.b_elem
     if a_stride % sec != 0 or b_stride % sec != 0:
-        return None
+        return EMPTY_SLOT
     if line is not None and (a_stride % line != 0 or b_stride % line != 0):
-        return None
+        return EMPTY_SLOT
     rb_a = low.tk * a_elem
     full_k_bytes = full * rb_a
     if full_k_bytes % sec != 0 or rb_a % sec != 0:
-        return None
-    rkey_a, rkey_b = bulk_ctx["rkey_a"], bulk_ctx["rkey_b"]
+        return EMPTY_SLOT
+    rkey_a, rkey_b = bulk_ctx.rkey_a, bulk_ctx.rkey_b.value if bulk_ctx.rkey_b.present else None
     avail = state.available_l2_bytes(die)
     curve = state._knee_curves_by_die.get(die)
     smooth = bool(curve)
-    if smooth:
+    if curve:
         x0, y0 = curve[0]
         if y0 != 1.0 or x0 <= 0.0:
-            return None
+            return EMPTY_SLOT
         eff = state.effective_l2_bytes(die)
         if eff <= 0:
-            return None
+            return EMPTY_SLOT
         flat_cap = int(floor(x0 * eff))
         while flat_cap > 0 and state._hit_fraction(flat_cap, eff, die=die) != 1.0:
             flat_cap -= 1
         if flat_cap <= 0:
-            return None
+            return EMPTY_SLOT
     else:
         active = state._active_keys[die]
         both_active = rkey_a in active and (rkey_b is None or rkey_b in active)
@@ -2484,16 +2656,16 @@ def _bulk_strict_preflight(tiles: tuple[Any, ...], p, low, bulk_ctx: dict[str, A
             eff = state.effective_l2_bytes(die)
         else:
             if state._resident:
-                return None
+                return EMPTY_SLOT
             need_keys = {k for k in (rkey_a, rkey_b) if k is not None}
             n_act = max(1, len(active | need_keys))
             granule = state._granule_by_die[die]
             eff = granule * (avail // (granule * n_act))
         if eff <= 0:
-            return None
+            return EMPTY_SLOT
         flat_cap = eff
     if rkey_b is not None and rkey_a.reuse_stream == rkey_b.reuse_stream:
-        return None
+        return EMPTY_SLOT
     entry_a = state._resident.get(rkey_a)
     if entry_a is not None and entry_a.evicted:
         entry_a = None
@@ -2502,24 +2674,24 @@ def _bulk_strict_preflight(tiles: tuple[Any, ...], p, low, bulk_ctx: dict[str, A
         entry_b = None
     cap_lim = min(flat_cap, avail) if smooth else eff
     if entry_a is not None and entry_a.working_set_bytes > cap_lim:
-        return None
+        return EMPTY_SLOT
     if not smooth and entry_a is None and state._resident:
-        return None
+        return EMPTY_SLOT
     if smooth and entry_b is not None and entry_b.working_set_bytes > cap_lim:
-        return None
+        return EMPTY_SLOT
     other_ws = 0
     for k, ent in state._resident.items():
-        if ent.evicted or k.die != die or k == rkey_a or k == rkey_b:
+        if ent.evicted or k.die != die or k in (rkey_a, rkey_b):
             continue
         if not smooth and (k.reuse_stream == rkey_a.reuse_stream
                            or (rkey_b is not None and k.reuse_stream == rkey_b.reuse_stream)):
-            return None
+            return EMPTY_SLOT
         if smooth and (ent.dirty or ent.cache_policy != "normal" or ent.working_set_bytes > avail):
-            return None
+            return EMPTY_SLOT
         other_ws += ent.working_set_bytes
-    a_row_bands = tuple(dict.fromkeys((tile.row, tile.m) for tile in tiles))
+    a_row_bands = tuple(dict.fromkeys(((tile.row, tile.m) for tile in tiles), False))
     if not smooth:
-        eb_a = None if entry_a is None else entry_a.resident_bands
+        eb_a = entry_a.resident_bands.value if entry_a is not None and entry_a.resident_bands.present else None
         a_full_line_w = _aligned_col_bytes(((0, full_k_bytes),), line) if line else full_k_bytes
         cold_a_extra_ws = 0
         for r0, m_rows in a_row_bands:
@@ -2527,11 +2699,11 @@ def _bulk_strict_preflight(tiles: tuple[Any, ...], p, low, bulk_ctx: dict[str, A
             if ov == 0:
                 cold_a_extra_ws += m_rows * a_full_line_w
             elif ov != m_rows * full_k_bytes:
-                return None
+                return EMPTY_SLOT
         final_a_ws = (entry_a.working_set_bytes if entry_a is not None else 0) + cold_a_extra_ws
         if final_a_ws > eff or other_ws + final_a_ws + eff > avail:
-            return None
-    b_base = bulk_ctx["b_base"]
+            return EMPTY_SLOT
+    b_base = bulk_ctx.b_base
     b_spans: list[tuple[int, int]] = []
     for tile in tiles:
         off = (b_base + tile.col * b_elem) % b_stride
@@ -2539,29 +2711,30 @@ def _bulk_strict_preflight(tiles: tuple[Any, ...], p, low, bulk_ctx: dict[str, A
         c_lo = (off // sec) * sec
         c_hi = ((off + rb_b + sec - 1) // sec) * sec
         if c_hi > b_stride or c_hi <= c_lo:
-            return None
+            return EMPTY_SLOT
         b_spans.append((c_lo, c_hi))
     uniq_b = sorted(set(b_spans))
     for idx in range(1, len(uniq_b)):
         if uniq_b[idx][0] < uniq_b[idx - 1][1]:
-            return None
+            return EMPTY_SLOT
     bps = _bulk_collect_breakpoints(
-        entry_a, entry_b, full, rb_a, low.tk, a_row_bands, uniq_b, a_stride, b_stride, sec,
+        Slot.of(entry_a) if entry_a is not None else EMPTY_SLOT,
+        Slot.of(entry_b) if entry_b is not None else EMPTY_SLOT, full, rb_a, low.tk, a_row_bands, uniq_b, a_stride, b_stride, sec,
     )
-    if bps is None:
-        return None
-    return (full, tail, eff, avail, smooth, flat_cap, rb_a, a_row_bands, b_spans, uniq_b, bps)
+    if not bps.present:
+        return EMPTY_SLOT
+    return Slot.of((full, tail, eff, avail, smooth, flat_cap, rb_a, a_row_bands, b_spans, uniq_b, bps.value))
 
 
 def _bulk_ensure_band_entry(
-    state, rkey, version: int, r_lo: int, r_hi: int, cols: tuple[tuple[int, int], ...],
-    stride: int, sec: int, line: int | None, row_sec: int, row_line: int,
+    state: AdmissionMemoryView, rkey: ReuseKey, version: int, r_lo: int, r_hi: int, cols: tuple[tuple[int, int], ...],
+    stride: int, sec: int, line_bytes: Slot[int], row_sec: int, row_line: int,
     *, replace_existing: bool = False,
 ) -> None:
     """Delegate clean strided-band L2 entry create/replace/merge to ``AdmissionMemoryView``."""
     state.bulk_update_strided_band_entry(
         rkey, version, r_lo, r_hi, cols,
-        stride=stride, sec=sec, line=line, row_sec=row_sec, row_line=row_line,
+        stride=stride, sec=sec, allocation_line=line_bytes, row_sec=row_sec, row_line=row_line,
         replace_existing=replace_existing,
     )
 
@@ -2571,41 +2744,42 @@ def _line_indices(c_lo: int, c_hi: int, line: int) -> range:
 
 
 def _try_bulk_smooth_panel(
-    state, die: int, rkey_a: ReuseKey, rkey_b: ReuseKey, b_ver: int,
+    state: AdmissionMemoryView, die: int, rkey_a: ReuseKey, rkey_b: ReuseKey, b_ver: int,
     r0: int, m_rows: int, k_pos: int, tk: int, rb_a: int,
     b_spans: list[tuple[int, int]], a_stride: int, b_stride: int,
-    sec: int, line: int | None, avail: int, smooth_cap: int,
-    single_all_b: tuple[int, int] | None = None,
-) -> list[tuple[bool, bool]] | None:
+    sec: int, line_bytes: Slot[int], avail: int, smooth_cap: int,
+    single_all_b: Slot[tuple[int, int]] = EMPTY_SLOT,
+) -> Slot[list[tuple[bool, bool]]]:
     """[Cohesive-Pipeline] Exact O(C) pure-integer single-panel simulator for smooth-knee plateau eviction panels."""
+    line = line_bytes.value if line_bytes.present else None
     a_c0, a_c1 = k_pos * rb_a, (k_pos + 1) * rb_a
     b_r0, b_r1 = k_pos * tk, (k_pos + 1) * tk
     a_panel_line_w = _aligned_col_bytes(((a_c0, a_c1),), line) if line else rb_a
     a_fresh_ws = m_rows * a_panel_line_w
     if a_fresh_ws > smooth_cap:
-        return None
+        return EMPTY_SLOT
     cur_a = state._resident.get(rkey_a)
     if cur_a is not None and cur_a.evicted:
         cur_a = None
     cur_b = state._resident.get(rkey_b)
     if cur_b is not None and cur_b.evicted:
         cur_b = None
-    lru_keys: list[Any] = []
-    ws_map: dict[Any, int] = {}
-    other_entries: dict[Any, Any] = {}
+    lru_keys: list[ReuseKey | Literal["A", "B"]] = []
+    ws_map: dict[ReuseKey | Literal["A", "B"], int] = {}
+    other_entries: dict[ReuseKey, _ResidentL2Entry] = {}
     for k, ent in state._resident.items():
         if ent.evicted or k.die != die:
             continue
         if ent.dirty or ent.cache_policy != "normal" or ent.working_set_bytes > avail:
-            return None
+            return EMPTY_SLOT
         if k == rkey_a:
-            if ent.working_set_bytes > smooth_cap or ent.resident_bands is None or ent.resident_scale_intervals:
-                return None
+            if ent.working_set_bytes > smooth_cap or not ent.resident_bands.present or ent.resident_scale_intervals:
+                return EMPTY_SLOT
             lru_keys.append("A")
             ws_map["A"] = ent.working_set_bytes
         elif k == rkey_b:
-            if ent.working_set_bytes > smooth_cap or ent.resident_bands is None or ent.resident_scale_intervals:
-                return None
+            if ent.working_set_bytes > smooth_cap or not ent.resident_bands.present or ent.resident_scale_intervals:
+                return EMPTY_SLOT
             lru_keys.append("B")
             ws_map["B"] = ent.working_set_bytes
         else:
@@ -2616,9 +2790,9 @@ def _try_bulk_smooth_panel(
     a_has_panel = False
     a_merge_ws = a_fresh_ws
     if cur_a is not None:
-        eb_a = cur_a.resident_bands
-        if not cur_a.read_admitted or cur_a.read_admitted_coverage is not None:
-            return None
+        eb_a = cur_a.resident_bands.value
+        if not cur_a.read_admitted or cur_a.read_admitted_coverage.present:
+            return EMPTY_SLOT
         ov_a = eb_a.overlap_rect(r0, r0 + m_rows, a_c0, a_c1)
         if ov_a == m_rows * rb_a:
             a_has_panel = True
@@ -2629,27 +2803,27 @@ def _try_bulk_smooth_panel(
             )
             a_merge_ws = max(cur_a.working_set_bytes, a_fresh_ws, a_merge_ws)
         else:
-            return None
+            return EMPTY_SLOT
     b_present = cur_b is not None
     b_exist_lines: set[int] = set()
     b_covered_spans: set[tuple[int, int]] = set()
     if cur_b is not None:
-        eb_b = cur_b.resident_bands
-        if not cur_b.read_admitted or cur_b.read_admitted_coverage is not None:
-            return None
+        eb_b = cur_b.resident_bands.value
+        if not cur_b.read_admitted or cur_b.read_admitted_coverage.present:
+            return EMPTY_SLOT
         overlapping = [b for b in eb_b.bands if b[1] > b_r0 and b[0] < b_r1]
         if len(overlapping) > 1:
-            return None
+            return EMPTY_SLOT
         if len(overlapping) == 1:
             br_lo, br_hi, b_cols = overlapping[0]
             if br_lo > b_r0 or br_hi < b_r1:
-                return None
+                return EMPTY_SLOT
             if line is not None:
                 for ec_lo, ec_hi in b_cols:
                     b_exist_lines.update(_line_indices(ec_lo, ec_hi, line))
         all_b_cold = (
-            single_all_b is not None
-            and eb_b.overlap_rect(b_r0, b_r1, single_all_b[0], single_all_b[1]) == 0
+            single_all_b.present
+            and eb_b.overlap_rect(b_r0, b_r1, single_all_b.value[0], single_all_b.value[1]) == 0
         )
         if not all_b_cold:
             for span_b in set(b_spans):
@@ -2657,18 +2831,18 @@ def _try_bulk_smooth_panel(
                 if ov_b == tk * (span_b[1] - span_b[0]):
                     b_covered_spans.add(span_b)
                 elif ov_b != 0:
-                    return None
+                    return EMPTY_SLOT
     a_evicted_orig = False
     a_merged_orig = False
     b_evicted_orig = False
     b_cur_lines = set(b_exist_lines)
     b_added_spans: list[tuple[int, int]] = []
-    evicted_others: list[Any] = []
+    evicted_others: list[ReuseKey] = []
     total_ws = sum(ws_map.values())
     tk_line = tk * line if line is not None else 0
     outcomes: list[tuple[bool, bool]] = []
 
-    def _touch(tag: Any, ws: int) -> None:
+    def _touch(tag: ReuseKey | Literal["A", "B"], ws: int) -> None:
         nonlocal total_ws
         prev_ws = ws_map.get(tag)
         if prev_ws is not None:
@@ -2681,7 +2855,7 @@ def _try_bulk_smooth_panel(
         ws_map[tag] = ws
         total_ws += ws
 
-    def _evict(protect: Any) -> None:
+    def _evict(protect: Literal["A", "B"]) -> None:
         nonlocal total_ws, a_present, a_has_panel, a_evicted_orig, b_present, b_evicted_orig
         i = 0
         while total_ws > avail and i < len(lru_keys):
@@ -2703,7 +2877,7 @@ def _try_bulk_smooth_panel(
                 b_cur_lines.clear()
                 b_covered_spans.clear()
                 b_added_spans.clear()
-            else:
+            elif isinstance(tag, ReuseKey):
                 evicted_others.append(tag)
 
     for span_b in b_spans:
@@ -2716,7 +2890,7 @@ def _try_bulk_smooth_panel(
             a_hit = False
             if a_present:
                 if a_merge_ws > smooth_cap:
-                    return None
+                    return EMPTY_SLOT
                 a_merged_orig = True
                 a_has_panel = True
                 _touch("A", a_merge_ws)
@@ -2744,7 +2918,7 @@ def _try_bulk_smooth_panel(
                 single_ln = False
                 tile_ws = tk * (c_hi - c_lo)
             if tile_ws > smooth_cap:
-                return None
+                return EMPTY_SLOT
             if b_present:
                 b_ws_cur = ws_map["B"]
                 if line is not None:
@@ -2758,7 +2932,7 @@ def _try_bulk_smooth_panel(
                 if tile_ws > new_b_ws:
                     new_b_ws = tile_ws
                 if new_b_ws > smooth_cap:
-                    return None
+                    return EMPTY_SLOT
                 if line is not None:
                     if single_ln:
                         b_cur_lines.add(l0)
@@ -2788,12 +2962,12 @@ def _try_bulk_smooth_panel(
     elif a_evicted_orig or cur_a is None:
         _bulk_ensure_band_entry(
             state, rkey_a, 0, r0, r0 + m_rows, ((a_c0, a_c1),),
-            a_stride, sec, line, rb_a, a_panel_line_w, replace_existing=True,
+            a_stride, sec, line_bytes, rb_a, a_panel_line_w, replace_existing=True,
         )
     elif a_merged_orig:
         _bulk_ensure_band_entry(
             state, rkey_a, 0, r0, r0 + m_rows, ((a_c0, a_c1),),
-            a_stride, sec, line, rb_a, a_panel_line_w, replace_existing=False,
+            a_stride, sec, line_bytes, rb_a, a_panel_line_w, replace_existing=False,
         )
     if not b_present:
         if cur_b is not None:
@@ -2804,7 +2978,7 @@ def _try_bulk_smooth_panel(
         row_line_b = _aligned_col_bytes(coal_b, line) if line else row_sec_b
         _bulk_ensure_band_entry(
             state, rkey_b, b_ver, b_r0, b_r1, coal_b,
-            b_stride, sec, line, row_sec_b, row_line_b, replace_existing=True,
+            b_stride, sec, line_bytes, row_sec_b, row_line_b, replace_existing=True,
         )
     elif b_added_spans:
         coal_b = _coalesce_col_spans(sorted(b_added_spans))
@@ -2812,46 +2986,47 @@ def _try_bulk_smooth_panel(
         row_line_b = _aligned_col_bytes(coal_b, line) if line else row_sec_b
         _bulk_ensure_band_entry(
             state, rkey_b, b_ver, b_r0, b_r1, coal_b,
-            b_stride, sec, line, row_sec_b, row_line_b, replace_existing=False,
+            b_stride, sec, line_bytes, row_sec_b, row_line_b, replace_existing=False,
         )
     for tag in lru_keys:
         rk = rkey_a if tag == "A" else (rkey_b if tag == "B" else tag)
-        ent = state._resident.get(rk)
-        if ent is not None and not ent.evicted:
-            state._touch_resident(ent)
-    return outcomes
+        final_entry = state._resident.get(rk)
+        if final_entry is not None and not final_entry.evicted:
+            state._touch_resident(final_entry)
+    return Slot.of(outcomes)
 
 
 def _try_lower_wave_bulk_strict(
-    tiles: tuple[Any, ...], p, low, bulk_ctx: dict[str, Any], has_ctx: bool,
-    periods: tuple[int, ...], fast_admit_rect, init_check=None,
-) -> list[_PanelPhases] | None:
+    tiles: tuple[_TileCoordinates, ...], p: CatlassProblem, low: _MatrixLowerer, bulk_ctx: _BulkWaveContext, has_ctx: bool,
+    periods: tuple[int, ...], fast_admit_rect: _FastAdmit, init_check_slot: Slot[_InitCheck],
+) -> Slot[list[_PanelPhases | _CachedEncodedPhases]]:
     """[Cohesive-Pipeline] Exact O(C * breakpoints) bulk wave admission for aligned strict/smooth waves."""
+    init_check = init_check_slot.value if init_check_slot.present else None
     pre = _bulk_strict_preflight(tiles, p, low, bulk_ctx)
-    if pre is None:
-        return None
-    full, tail, eff, avail, smooth, flat_cap, rb_a, a_row_bands, b_spans, uniq_b, bps = pre
-    state, die = bulk_ctx["state"], bulk_ctx["die"]
-    plan, resource_work = bulk_ctx["plan"], bulk_ctx["resource_work"]
-    lifetimes, service_int, track_l2 = bulk_ctx["lifetimes"], bulk_ctx["service_int"], bulk_ctx["track_l2"]
-    rkey_a, rkey_b = bulk_ctx["rkey_a"], bulk_ctx["rkey_b"]
-    decl_a, decl_b = bulk_ctx["decl_a"], bulk_ctx["decl_b"]
-    tpl_a, tpl_b = bulk_ctx["tpl_a"], bulk_ctx["tpl_b"]
-    a_stride, b_stride = bulk_ctx["a_stride"], bulk_ctx["b_stride"]
-    a_elem, b_elem = bulk_ctx["a_elem"], bulk_ctx["b_elem"]
-    sec, line, burst = bulk_ctx["sec"], bulk_ctx["line"], bulk_ctx["burst"]
-    b_ver = bulk_ctx["b_ver"]
+    if not pre.present:
+        return EMPTY_SLOT
+    full, tail, eff, avail, smooth, flat_cap, rb_a, a_row_bands, b_spans, uniq_b, breakpoints = pre.value
+    bps = Slot.of(breakpoints)
+    state, die = bulk_ctx.state, bulk_ctx.die
+    plan, resource_work = bulk_ctx.plan, bulk_ctx.resource_work
+    lifetimes, service_int, track_l2 = bulk_ctx.lifetimes, bulk_ctx.service_int, bulk_ctx.track_l2
+    rkey_a, rkey_b = bulk_ctx.rkey_a, bulk_ctx.rkey_b.value if bulk_ctx.rkey_b.present else None
+    decl_a, decl_b = bulk_ctx.decl_a, bulk_ctx.decl_b.value if bulk_ctx.decl_b.present else None
+    tpl_a, tpl_b = bulk_ctx.tpl_a, bulk_ctx.tpl_b
+    a_stride, b_stride = bulk_ctx.a_stride, bulk_ctx.b_stride
+    b_elem = bulk_ctx.b_elem
+    sec, line, burst = bulk_ctx.sec, bulk_ctx.line.value if bulk_ctx.line.present else None, bulk_ctx.burst
+    b_ver = bulk_ctx.b_ver
 
     state._activate_key(rkey_a)
     if rkey_b is not None:
         state._activate_key(rkey_b)
 
     from mindie_agent.sim.prediction.runtime.l2_residency import _rect_dram_service_bytes
-    from mindie_agent.sim.prediction.runtime.memory_physics import _align_up
 
-    desc_cache: dict[tuple[int, int, int], tuple[Any, ...]] = bulk_ctx.setdefault("_desc_cache", {})
-    enc_cache: dict[tuple[Any, ...], _CachedEncodedPhases] = bulk_ctx.setdefault("_enc_cache", {})
-    tile_entries: list[tuple[Any, ...]] = []
+    desc_cache = bulk_ctx.desc_cache
+    enc_cache = bulk_ctx.enc_cache
+    tile_entries: list[_PanelLedgerGroup] = []
     tile_shapes: list[tuple[int, int, int]] = []
     for t_idx, tile in enumerate(tiles):
         c_lo_b, c_hi_b = b_spans[t_idx]
@@ -2860,30 +3035,36 @@ def _try_lower_wave_bulk_strict(
         entry = desc_cache.get(skey)
         if entry is None:
             log_a = tile.m * rb_a
-            al_a = _align_up(log_a, _DEFAULT_ALIGN_BYTES) if a_stride == rb_a else tile.m * _align_up(rb_a, _DEFAULT_ALIGN_BYTES)
+            al_a = _DEFAULT_ALIGN_BYTES * (
+                ceil_div(log_a, _DEFAULT_ALIGN_BYTES) if a_stride == rb_a
+                else tile.m * ceil_div(rb_a, _DEFAULT_ALIGN_BYTES)
+            )
             sec_a = tile.m * rb_a
             svc_a = _rect_dram_service_bytes(sec_a, tile.m, rb_a, a_stride, burst, plan.burst_rules)
             rec_a_hit = _AccessRecord(tpl_a, state._cached_rect_ledger(log_a, al_a, 0.0, al_a, 0, 0), 0)
             rec_a_miss = _AccessRecord(tpl_a, state._cached_rect_ledger(log_a, al_a, svc_a, 0, al_a, sec_a), 0)
             rb_b = tile.n * b_elem
             log_b = low.tk * rb_b
-            al_b = _align_up(log_b, _DEFAULT_ALIGN_BYTES) if b_stride == rb_b else low.tk * _align_up(rb_b, _DEFAULT_ALIGN_BYTES)
+            al_b = _DEFAULT_ALIGN_BYTES * (
+                ceil_div(log_b, _DEFAULT_ALIGN_BYTES) if b_stride == rb_b
+                else low.tk * ceil_div(rb_b, _DEFAULT_ALIGN_BYTES)
+            )
             sec_b = low.tk * (c_hi_b - c_lo_b)
             svc_b = _rect_dram_service_bytes(sec_b, low.tk, rb_b, b_stride, burst, plan.burst_rules)
             rec_b_hit = _AccessRecord(tpl_b, state._cached_rect_ledger(log_b, al_b, 0.0, al_b, 0, 0), 0)
             rec_b_miss = _AccessRecord(tpl_b, state._cached_rect_ledger(log_b, al_b, svc_b, 0, al_b, sec_b), 0)
-            d_tbl = (
-                _PanelDescriptor(tile.m, tile.n, low.tk, rec_a_miss, None, rec_b_miss, None),
-                _PanelDescriptor(tile.m, tile.n, low.tk, rec_a_miss, None, rec_b_hit, None),
-                _PanelDescriptor(tile.m, tile.n, low.tk, rec_a_hit, None, rec_b_miss, None),
-                _PanelDescriptor(tile.m, tile.n, low.tk, rec_a_hit, None, rec_b_hit, None),
+            d_tbl: tuple[_PanelDescriptor, ...] = (
+                _PanelDescriptor(tile.m, tile.n, low.tk, rec_a_miss, EMPTY_SLOT, rec_b_miss, EMPTY_SLOT),
+                _PanelDescriptor(tile.m, tile.n, low.tk, rec_a_miss, EMPTY_SLOT, rec_b_hit, EMPTY_SLOT),
+                _PanelDescriptor(tile.m, tile.n, low.tk, rec_a_hit, EMPTY_SLOT, rec_b_miss, EMPTY_SLOT),
+                _PanelDescriptor(tile.m, tile.n, low.tk, rec_a_hit, EMPTY_SLOT, rec_b_hit, EMPTY_SLOT),
             )
             entry = (rec_a_hit, rec_a_miss, rec_b_hit, rec_b_miss, d_tbl)
             desc_cache[skey] = entry
         tile_entries.append(entry)
 
     n_tiles = len(tiles)
-    tile_runs: list[list[tuple[int, Any]]] = [[] for _ in range(n_tiles)]
+    tile_runs: list[list[tuple[int, int | _PanelDescriptor]]] = [[] for _ in range(n_tiles)]
     ledger_counts: dict[tuple[int, int, int], list[int]] = {}
     init_a_recs: list[list[_AccessRecord]] = [[] for _ in range(n_tiles)]
     init_b_recs: list[list[_AccessRecord]] = [[] for _ in range(n_tiles)]
@@ -2894,14 +3075,14 @@ def _try_lower_wave_bulk_strict(
     bulk_panels_accounted = 0
     has_literal_panels = False
     coal_all_b = _coalesce_col_spans(list(uniq_b))
-    single_all_b = coal_all_b[0] if len(coal_all_b) == 1 else None
+    single_all_b = Slot.of(coal_all_b[0]) if len(coal_all_b) == 1 else EMPTY_SLOT
     all_b_unique = len(uniq_b) == n_tiles
     k_pos = 0
 
     def _push_code(t_idx: int, code: int, cnt: int) -> None:
         runs = tile_runs[t_idx]
-        if runs and runs[-1][0] == code:
-            runs[-1] = (code, runs[-1][1] + cnt)
+        if runs and runs[-1][0] == code and isinstance(previous := runs[-1][1], int):
+            runs[-1] = (code, previous + cnt)
         else:
             runs.append((code, cnt))
 
@@ -2921,8 +3102,8 @@ def _try_lower_wave_bulk_strict(
             for t_idx, tile in enumerate(tiles):
                 a_list = [fast_admit_rect(False, tile, p_i * low.tk, low.tk) for p_i in range(p_start, p_stop)]
                 b_list = [fast_admit_rect(True, tile, p_i * low.tk, low.tk) for p_i in range(p_start, p_stop)]
-                for rec_a, rec_b in zip(a_list, b_list):
-                    tile_runs[t_idx].append((-1, _PanelDescriptor(tile.m, tile.n, low.tk, rec_a, None, rec_b, None)))
+                for rec_a, rec_b in zip(a_list, b_list, strict=True):
+                    tile_runs[t_idx].append((-1, _PanelDescriptor(tile.m, tile.n, low.tk, rec_a, EMPTY_SLOT, rec_b, EMPTY_SLOT)))
                 if init_check is not None:
                     init_a_recs[t_idx].extend(a_list[:max(0, _PAIR_DEPTH - len(init_a_recs[t_idx]))])
                     init_b_recs[t_idx].extend(b_list[:max(0, _PAIR_DEPTH - len(init_b_recs[t_idx]))])
@@ -2931,25 +3112,25 @@ def _try_lower_wave_bulk_strict(
             for p_i in range(p_start, p_stop):
                 rec_a = fast_admit_rect(False, tile, p_i * low.tk, low.tk)
                 rec_b = fast_admit_rect(True, tile, p_i * low.tk, low.tk)
-                tile_runs[t_idx].append((-1, _PanelDescriptor(tile.m, tile.n, low.tk, rec_a, None, rec_b, None)))
+                tile_runs[t_idx].append((-1, _PanelDescriptor(tile.m, tile.n, low.tk, rec_a, EMPTY_SLOT, rec_b, EMPTY_SLOT)))
                 if init_check is not None and len(init_b_recs[t_idx]) < _PAIR_DEPTH:
                     init_a_recs[t_idx].append(rec_a)
                     init_b_recs[t_idx].append(rec_b)
 
     while k_pos < full:
-        if bps is None:
+        if not bps.present:
             _emit_literal_range(k_pos, full)
             k_pos = full
             break
-        k_next = next((bp for bp in bps if bp > k_pos), full)
+        k_next = next((bp for bp in bps.value if bp > k_pos), full)
         cur_a = state._resident.get(rkey_a)
         if cur_a is not None and cur_a.evicted:
             cur_a = None
         cur_b = None if rkey_b is None else state._resident.get(rkey_b)
         if cur_b is not None and cur_b.evicted:
             cur_b = None
-        eb_a = None if cur_a is None else cur_a.resident_bands
-        eb_b = None if cur_b is None else cur_b.resident_bands
+        eb_a = cur_a.resident_bands.value if cur_a is not None and cur_a.resident_bands.present else None
+        eb_b = cur_b.resident_bands.value if cur_b is not None and cur_b.resident_bands.present else None
         rem_chunk = k_next - k_pos
         col_chunk_a = rem_chunk * rb_a
         a_cold_bands: list[tuple[int, int]] = []
@@ -2977,13 +3158,13 @@ def _try_lower_wave_bulk_strict(
             tile_b_hit = [False] * n_tiles
             chunk_cold_b = set(uniq_b)
             coal_new = coal_all_b
-        elif single_all_b is not None and all_b_unique:
-            ov_all = eb_b.overlap_rect(k_pos * low.tk, k_next * low.tk, single_all_b[0], single_all_b[1])
+        elif single_all_b.present and eb_b is not None and all_b_unique:
+            ov_all = eb_b.overlap_rect(k_pos * low.tk, k_next * low.tk, single_all_b.value[0], single_all_b.value[1])
             if ov_all == 0:
                 tile_b_hit = [False] * n_tiles
                 chunk_cold_b = set(uniq_b)
                 coal_new = coal_all_b
-            elif ov_all == rows_chunk * (single_all_b[1] - single_all_b[0]):
+            elif ov_all == rows_chunk * (single_all_b.value[1] - single_all_b.value[0]):
                 tile_b_hit = [True] * n_tiles
                 chunk_cold_b = set()
                 coal_new = ()
@@ -3027,7 +3208,7 @@ def _try_lower_wave_bulk_strict(
         a_cold_rows = sum(m_rows for _, m_rows in a_cold_bands)
         b_panel_ws = low.tk * row_line_new if (rkey_b is not None and coal_new) else 0
 
-        def _a_add_ws(n_p: int) -> int:
+        def _a_add_ws(n_p: int, *, a_cold_rows: int=a_cold_rows, k_pos: int=k_pos) -> int:
             if a_cold_rows == 0 or n_p <= 0:
                 return 0
             span_w = _aligned_col_bytes(((k_pos * rb_a, (k_pos + n_p) * rb_a),), line) if line else n_p * rb_a
@@ -3065,7 +3246,7 @@ def _try_lower_wave_bulk_strict(
                 for r0, m_rows in a_cold_bands:
                     _bulk_ensure_band_entry(
                         state, rkey_a, 0, r0, r0 + m_rows, ((a_run_c0, a_run_c1),),
-                        a_stride, sec, line, a_run_sec, a_run_line,
+                        a_stride, sec, bulk_ctx.line, a_run_sec, a_run_line,
                     )
             elif cur_a is not None:
                 state._touch_resident(cur_a)
@@ -3073,7 +3254,7 @@ def _try_lower_wave_bulk_strict(
                 if coal_new:
                     _bulk_ensure_band_entry(
                         state, rkey_b, b_ver, k_pos * low.tk, (k_pos + run_p) * low.tk,
-                        coal_new, b_stride, sec, line, row_sec_new, row_line_new,
+                        coal_new, b_stride, sec, bulk_ctx.line, row_sec_new, row_line_new,
                     )
                 elif cur_b is not None:
                     state._touch_resident(cur_b)
@@ -3107,7 +3288,7 @@ def _try_lower_wave_bulk_strict(
                 for r0, m_rows in a_cold_bands:
                     _bulk_ensure_band_entry(
                         state, rkey_a, 0, r0, r0 + m_rows, ((a_p_c0, a_p_c1),),
-                        a_stride, sec, line, rb_a, a_p_line,
+                        a_stride, sec, bulk_ctx.line, rb_a, a_p_line,
                     )
             elif cur_a is not None:
                 state._touch_resident(cur_a)
@@ -3118,6 +3299,8 @@ def _try_lower_wave_bulk_strict(
                         for ec_lo, ec_hi in b_cols:
                             exist_lines.update(_line_indices(ec_lo, ec_hi, line))
                         break
+            if cur_b is None or rkey_b is None:
+                raise ModelingError("catlass_bulk_residency_entry_required")
             cur_ws = cur_b.working_set_bytes
             cur_lines = set(exist_lines)
             split_idx = 0
@@ -3127,7 +3310,7 @@ def _try_lower_wave_bulk_strict(
                     t_lines = _line_indices(span_b[0], span_b[1], line)
                     delta_ws = low.tk * sum(1 for ln in t_lines if ln not in cur_lines) * line
                 else:
-                    t_lines = ()
+                    t_lines = range(0)
                     delta_ws = low.tk * (span_b[1] - span_b[0])
                 if cur_ws + delta_ws <= eff:
                     cur_ws += delta_ws
@@ -3142,7 +3325,7 @@ def _try_lower_wave_bulk_strict(
             post_line = _aligned_col_bytes(post_cols, line) if line else post_sec
             _bulk_ensure_band_entry(
                 state, rkey_b, b_ver, k_pos * low.tk, b_end * low.tk,
-                post_cols, b_stride, sec, line, post_sec, post_line, replace_existing=did_reset,
+                post_cols, b_stride, sec, bulk_ctx.line, post_sec, post_line, replace_existing=did_reset,
             )
             for t_idx in range(n_tiles):
                 a_h = tile_a_hit[t_idx]
@@ -3158,11 +3341,11 @@ def _try_lower_wave_bulk_strict(
             r0, m_rows = a_row_bands[0]
             outcomes = _try_bulk_smooth_panel(
                 state, die, rkey_a, rkey_b, b_ver, r0, m_rows, k_pos, low.tk, rb_a,
-                b_spans, a_stride, b_stride, sec, line, avail, cap_lim,
+                b_spans, a_stride, b_stride, sec, bulk_ctx.line, avail, cap_lim,
                 single_all_b=single_all_b,
             )
-            if outcomes is not None:
-                for t_idx, (a_h, b_h) in enumerate(outcomes):
+            if outcomes.present:
+                for t_idx, (a_h, b_h) in enumerate(outcomes.value):
                     _add_counts(t_idx, a_h, b_h, 1)
                     _push_code(t_idx, (2 if a_h else 0) + (1 if b_h else 0), 1)
                     if init_check is not None and len(init_b_recs[t_idx]) < _PAIR_DEPTH:
@@ -3187,7 +3370,8 @@ def _try_lower_wave_bulk_strict(
         if cur_b_after is not None and cur_b_after.evicted:
             cur_b_after = None
         bps = _bulk_collect_breakpoints(
-            cur_a_after, cur_b_after, full, rb_a, low.tk, a_row_bands, uniq_b, a_stride, b_stride, sec,
+            Slot.of(cur_a_after) if cur_a_after is not None else EMPTY_SLOT,
+        Slot.of(cur_b_after) if cur_b_after is not None else EMPTY_SLOT, full, rb_a, low.tk, a_row_bands, uniq_b, a_stride, b_stride, sec,
         )
 
     for skey, (c_ah, c_am, c_bh, c_bm) in ledger_counts.items():
@@ -3219,9 +3403,9 @@ def _try_lower_wave_bulk_strict(
         for t_idx, tile in enumerate(tiles):
             rec_a = fast_admit_rect(False, tile, ks_tail, tail)
             rec_b = fast_admit_rect(True, tile, ks_tail, tail)
-            tile_runs[t_idx].append((-1, _PanelDescriptor(tile.m, tile.n, tail, rec_a, None, rec_b, None)))
+            tile_runs[t_idx].append((-1, _PanelDescriptor(tile.m, tile.n, tail, rec_a, EMPTY_SLOT, rec_b, EMPTY_SLOT)))
 
-    encoders: list[Any] = []
+    encoders: list[_PanelPhases | _CachedEncodedPhases] = []
     for t_idx in range(n_tiles):
         runs = tile_runs[t_idx]
         skey = tile_shapes[t_idx]
@@ -3232,77 +3416,103 @@ def _try_lower_wave_bulk_strict(
             if cached is None:
                 ep = _PanelPhases(periods)
                 for code, cnt in runs:
-                    ep.append_repeated(d_tbl[code], cnt)
+                    if isinstance(cnt, int):
+                        ep.append_repeated(d_tbl[code], cnt)
                 cached = _CachedEncodedPhases(ep.finish())
                 enc_cache[ekey] = cached
             encoders.append(cached)
         else:
             ep = _PanelPhases(periods)
             for code, payload in runs:
-                if code >= 0:
+                if isinstance(payload, int):
                     ep.append_repeated(d_tbl[code], payload)
                 else:
                     ep.append(payload)
             encoders.append(ep)
-    return encoders
+    return Slot.of(encoders)
 
 
 def _lower_periodic_wave_fast(
-    tiles: tuple[Any, ...], p, low, fast_admit_rect, has_ctx: bool, periods: tuple[int, ...],
-    *, init_check=None, bulk_ctx: dict[str, Any] | None = None,
-) -> list[_PanelPhases]:
+    tiles: tuple[_TileCoordinates, ...], p: CatlassProblem, low: _MatrixLowerer, fast_admit_rect: _FastAdmit, has_ctx: bool, periods: tuple[int, ...],
+    *, init_check_slot: Slot[_InitCheck] = EMPTY_SLOT, bulk_ctx: Slot[_BulkWaveContext] = EMPTY_SLOT,
+) -> Sequence[_PanelPhases | _CachedEncodedPhases]:
     """Bind a zero-scale byte-aligned wave without per-panel pattern object allocation."""
-    if bulk_ctx is not None:
+    init_check = init_check_slot.value if init_check_slot.present else None
+    if bulk_ctx.present:
         bulk_res = _try_lower_wave_bulk_strict(
-            tiles, p, low, bulk_ctx, has_ctx, periods, fast_admit_rect, init_check=init_check,
+            tiles, p, low, bulk_ctx.value, has_ctx, periods, fast_admit_rect, init_check_slot,
         )
-        if bulk_res is not None:
-            return bulk_res
+        if bulk_res.present:
+            return bulk_res.value
     full_mc = ceil_div(low.tk, low.micro_k)
     step_width = _PAIR_DEPTH if full_mc == 1 else 1
     encoders = [_PanelPhases(periods) for _ in tiles]
     init_count = min(_PAIR_DEPTH, low.gk)
     init_k = tuple((idx * low.tk, min(low.tk, p.k - idx * low.tk)) for idx in range(init_count))
-    init_gm: list[list[list[_AccessRecord | None]]] = [
-        [[None, None] for _ in range(init_count)] for _ in tiles
+    init_gm: list[list[list[Slot[_AccessRecord]]]] = [
+        [[EMPTY_SLOT, EMPTY_SLOT] for _ in range(init_count)] for _ in tiles
     ]
     for t_idx, tile in enumerate(tiles):
         if has_ctx:
             for p_idx, (ks, kl) in enumerate(init_k):
-                init_gm[t_idx][p_idx][0] = fast_admit_rect(False, tile, ks, kl)
+                init_gm[t_idx][p_idx][0] = Slot.of(fast_admit_rect(False, tile, ks, kl))
             for p_idx, (ks, kl) in enumerate(init_k):
-                init_gm[t_idx][p_idx][1] = fast_admit_rect(True, tile, ks, kl)
+                init_gm[t_idx][p_idx][1] = Slot.of(fast_admit_rect(True, tile, ks, kl))
         else:
             for p_idx, (ks, kl) in enumerate(init_k):
-                init_gm[t_idx][p_idx][0] = fast_admit_rect(False, tile, ks, kl)
-                init_gm[t_idx][p_idx][1] = fast_admit_rect(True, tile, ks, kl)
+                init_gm[t_idx][p_idx][0] = Slot.of(fast_admit_rect(False, tile, ks, kl))
+                init_gm[t_idx][p_idx][1] = Slot.of(fast_admit_rect(True, tile, ks, kl))
         if init_check is not None:
             init_check(
-                [init_gm[t_idx][p_idx][0] for p_idx in range(init_count)],
-                [init_gm[t_idx][p_idx][1] for p_idx in range(init_count)],
+                [init_gm[t_idx][p_idx][0].value for p_idx in range(init_count)],
+                [init_gm[t_idx][p_idx][1].value for p_idx in range(init_count)],
             )
-    for t_idx, (tile, encoder) in enumerate(zip(tiles, encoders)):
+    for t_idx, (tile, encoder) in enumerate(zip(tiles, encoders, strict=True)):
         for p_idx, (_, kl) in enumerate(init_k):
-            rec_a, rec_b = init_gm[t_idx][p_idx]
-            encoder.append(_PanelDescriptor(tile.m, tile.n, kl, rec_a, None, rec_b, None))
+            rec_a, rec_b = (record.value for record in init_gm[t_idx][p_idx])
+            encoder.append(_PanelDescriptor(tile.m, tile.n, kl, rec_a, EMPTY_SLOT, rec_b, EMPTY_SLOT))
 
     for batch_start in range(init_count, low.gk, step_width):
         batch_end = min(batch_start + step_width, low.gk)
         batch_k = tuple((idx * low.tk, min(low.tk, p.k - idx * low.tk)) for idx in range(batch_start, batch_end))
-        for tile, encoder in zip(tiles, encoders):
+        for tile, encoder in zip(tiles, encoders, strict=True):
             for ks, kl in batch_k:
                 rec_a = fast_admit_rect(False, tile, ks, kl)
                 rec_b = fast_admit_rect(True, tile, ks, kl)
-                encoder.append(_PanelDescriptor(tile.m, tile.n, kl, rec_a, None, rec_b, None))
+                encoder.append(_PanelDescriptor(tile.m, tile.n, kl, rec_a, EMPTY_SLOT, rec_b, EMPTY_SLOT))
     return encoders
 
 
+class _TileCoordinates(Protocol):
+    @property
+    def row(self) -> int: ...
+
+    @property
+    def col(self) -> int: ...
+
+    @property
+    def m(self) -> int: ...
+
+    @property
+    def n(self) -> int: ...
+
+    @property
+    def owner(self) -> int: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _OutputAdmission:
+    one: Callable[[_TileCoordinates], _AccessRecord]
+    batch: Callable[[tuple[_TileCoordinates, ...]], Slot[list[_AccessRecord]]]
+
+
 def _lower_periodic_wave(
-    tiles: tuple[Any, ...], spec, p, datapath, low, plan: Lowering,
-    admit, resource_work: Counter[str], cube_dt: str, die: int, has_ctx: bool,
-    owner_cohort_id: dict[int, int], next_cohort_id: int, memo: _PatternMemo | None = None,
-    fast_admit_rect=None, init_check=None, bulk_ctx: dict[str, Any] | None = None,
-    fast_admit_output=None,
+    tiles: tuple[_TileCoordinates, ...], spec: CatlassKernelSpec, p: CatlassProblem, datapath: DatapathCapabilitySpec, low: _MatrixLowerer, plan: Lowering,
+    admit: _AdmitAccess, resource_work: defaultdict[str, float], cube_dt: str, die: int, has_ctx: bool,
+    owner_cohort_id: dict[int, int], next_cohort_id: int, memo: Slot[_PatternMemo] = EMPTY_SLOT,
+    fast_admit_slot: Slot[_FastAdmit] = EMPTY_SLOT, init_check_slot: Slot[_InitCheck] = EMPTY_SLOT,
+    bulk_ctx: Slot[_BulkWaveContext] = EMPTY_SLOT,
+    fast_admit_output: Slot[_OutputAdmission] = EMPTY_SLOT,
 ) -> tuple[tuple[_CohortWaveSpec, ...], int, int, int]:
     """Bind each wave's panels in exact literal Kahn topological dependency order before grouping."""
     full_mc = ceil_div(low.tk, low.micro_k)
@@ -3310,13 +3520,13 @@ def _lower_periodic_wave(
     step_width = _PAIR_DEPTH if full_mc == 1 else 1
     total_micros = _count_wave_compute(tiles, spec, p, datapath, low, plan, resource_work, cube_dt)
     has_scales = bool(spec.mx_scale_group)
-    if fast_admit_rect is not None and not has_scales:
+    if fast_admit_slot.present and not has_scales:
         encoders = _lower_periodic_wave_fast(
-            tiles, p, low, fast_admit_rect, has_ctx, periods,
-            init_check=init_check, bulk_ctx=bulk_ctx,
+            tiles, p, low, fast_admit_slot.value, has_ctx, periods,
+            init_check_slot=init_check_slot, bulk_ctx=bulk_ctx,
         )
     else:
-        encoders = [_PanelPhases(periods) for _ in tiles]
+        literal_encoders = [_PanelPhases(periods) for _ in tiles]
         init_count = min(_PAIR_DEPTH, low.gk)
         init_pats = [
             [
@@ -3326,19 +3536,19 @@ def _lower_periodic_wave(
             ]
             for tile in tiles
         ]
-        init_gm: list[list[list[_AccessRecord | None]]] = [
-            [[None, None, None, None] for _ in range(init_count)] for _ in tiles
+        init_gm: list[list[list[Slot[_AccessRecord]]]] = [
+            [[EMPTY_SLOT, EMPTY_SLOT, EMPTY_SLOT, EMPTY_SLOT] for _ in range(init_count)] for _ in tiles
         ]
         for t_idx, rows in enumerate(init_pats):
             if has_ctx:
                 for p_idx in range(init_count):
-                    init_gm[t_idx][p_idx][0] = admit(rows[p_idx][2][0])
+                    init_gm[t_idx][p_idx][0] = Slot.of(admit(rows[p_idx][2][0]))
                 for p_idx in range(init_count):
-                    init_gm[t_idx][p_idx][2] = admit(rows[p_idx][2][2])
+                    init_gm[t_idx][p_idx][2] = Slot.of(admit(rows[p_idx][2][2]))
             else:
                 for p_idx in range(init_count):
-                    init_gm[t_idx][p_idx][0] = admit(rows[p_idx][2][0])
-                    init_gm[t_idx][p_idx][2] = admit(rows[p_idx][2][2])
+                    init_gm[t_idx][p_idx][0] = Slot.of(admit(rows[p_idx][2][0]))
+                    init_gm[t_idx][p_idx][2] = Slot.of(admit(rows[p_idx][2][2]))
         if has_scales:
             for t_idx, rows in enumerate(init_pats):
                 if has_ctx:
@@ -3350,11 +3560,11 @@ def _lower_periodic_wave(
                     for p_idx in range(init_count):
                         init_gm[t_idx][p_idx][1] = _admit_optional(admit, rows[p_idx][2][1])
                         init_gm[t_idx][p_idx][3] = _admit_optional(admit, rows[p_idx][2][3])
-        for t_idx, (tile, encoder) in enumerate(zip(tiles, encoders)):
+        for t_idx, (tile, encoder) in enumerate(zip(tiles, literal_encoders, strict=True)):
             for p_idx in range(init_count):
                 ks, kl, _ = init_pats[t_idx][p_idx]
                 encoder.append(_PanelDescriptor(
-                    tile.m, tile.n, kl, *init_gm[t_idx][p_idx],
+                    tile.m, tile.n, kl, init_gm[t_idx][p_idx][0].value, init_gm[t_idx][p_idx][1], init_gm[t_idx][p_idx][2].value, init_gm[t_idx][p_idx][3],
                     k_start_mod=(ks % MX_SCALE_GROUP if has_scales else 0),
                 ))
 
@@ -3368,43 +3578,46 @@ def _lower_periodic_wave(
                 ]
                 for tile in tiles
             ]
-            batch_recs: list[list[list[_AccessRecord | None]]] = [
-                [[None, None, None, None] for _ in batch_indices] for _ in tiles
+            batch_recs: list[list[list[Slot[_AccessRecord]]]] = [
+                [[EMPTY_SLOT, EMPTY_SLOT, EMPTY_SLOT, EMPTY_SLOT] for _ in batch_indices] for _ in tiles
             ]
             for t_idx, rows in enumerate(batch_pats):
                 for b_pos, (_, _, pats) in enumerate(rows):
-                    batch_recs[t_idx][b_pos][0] = admit(pats[0])
-                    batch_recs[t_idx][b_pos][2] = admit(pats[2])
+                    batch_recs[t_idx][b_pos][0] = Slot.of(admit(pats[0]))
+                    batch_recs[t_idx][b_pos][2] = Slot.of(admit(pats[2]))
             if has_scales:
                 for t_idx, rows in enumerate(batch_pats):
                     for b_pos, (_, _, pats) in enumerate(rows):
                         batch_recs[t_idx][b_pos][1] = _admit_optional(admit, pats[1])
                         batch_recs[t_idx][b_pos][3] = _admit_optional(admit, pats[3])
-            for t_idx, (tile, encoder) in enumerate(zip(tiles, encoders)):
+            for t_idx, (tile, encoder) in enumerate(zip(tiles, literal_encoders, strict=True)):
                 for b_pos, (ks, kl, _) in enumerate(batch_pats[t_idx]):
                     encoder.append(_PanelDescriptor(
-                        tile.m, tile.n, kl, *batch_recs[t_idx][b_pos],
+                        tile.m, tile.n, kl, batch_recs[t_idx][b_pos][0].value, batch_recs[t_idx][b_pos][1], batch_recs[t_idx][b_pos][2].value, batch_recs[t_idx][b_pos][3],
                         k_start_mod=(ks % MX_SCALE_GROUP if has_scales else 0),
                     ))
 
-    batch_out = getattr(fast_admit_output, "batch", None) if fast_admit_output is not None else None
-    drains = batch_out(tiles) if batch_out is not None else None
-    cohorts = {}
+        encoders = literal_encoders
+
+    drains = fast_admit_output.value.batch(tiles) if fast_admit_output.present else EMPTY_SLOT
+    cohorts: dict[tuple[int, _PanelPhaseKeys, _LedgerKey], tuple[list[int], tuple[_StepPhaseDescriptor, ...], _AccessRecord]] = {}
     uniform_drain_key = (
-        _ledger_key(drains[0]) if (drains is not None and len(drains) > 1 and drains[0] is drains[-1]) else None
+        _ledger_key(drains.value[0])
+        if (drains.present and len(drains.value) > 1 and drains.value[0] is drains.value[-1])
+        else None
     )
-    for t_idx, (tile, encoder) in enumerate(zip(tiles, encoders)):
+    for t_idx, (tile, wave_encoder) in enumerate(zip(tiles, encoders, strict=True)):
         drain = (
-            drains[t_idx] if drains is not None
+            drains.value[t_idx] if drains.present
             else (
-                fast_admit_output(tile)
-                if fast_admit_output is not None
-                else admit(_make_output_pattern(spec, p, tile, die, plan.sector, memo=memo))
+                fast_admit_output.value.one(tile)
+                if fast_admit_output.present
+                else admit(_make_output_pattern(spec, p, tile, die, plan.sector, memo_slot=memo))
             )
         )
-        steps, signatures = encoder.finish()
+        steps, signatures = wave_encoder.finish()
         d_key = uniform_drain_key if uniform_drain_key is not None else _ledger_key(drain)
-        key = (owner_cohort_id.get(tile.owner, 0), signatures, d_key)
+        key = (owner_cohort_id.get(tile.owner, _INITIAL_OWNER_COHORT), signatures, d_key)
         owners, _, _ = cohorts.setdefault(key, ([], steps, drain))
         owners.append(tile.owner)
     wave_specs = tuple(_CohortWaveSpec(tuple(owners), steps, drain) for owners, steps, drain in cohorts.values())
@@ -3421,24 +3634,29 @@ def _lower_periodic_wave(
 
 
 def _make_fast_rect_admitter(
-    spec, p, plan: Lowering, memo: _PatternMemo, lifetimes: _ReuseLifetimes,
-    resource_work: Counter[str], context, die: int, admit,
-):
+    spec: CatlassKernelSpec, p: CatlassProblem, plan: Lowering, memo: _PatternMemo, lifetimes: _ReuseLifetimes,
+    resource_work: defaultdict[str, float], context_slot: Slot[_RecipeContextLike], die: int, admit: _AdmitAccess,
+) -> tuple[_FastAdmit, _FlushService, Slot[_BulkWaveContext], Slot[_OutputAdmission]]:
     """[Cohesive-Pipeline] Build zero-allocation read/write admitters for cold-entry byte-aligned tiles."""
+    context = context_slot.value if context_slot.present else None
     state = plan.state
+    memo_slot = Slot.of(memo)
     bypass_b = spec.l2_cache_hint_b == "disable"
-    tpl_a = _make_rect_pattern(spec, p, die, plan.sector, p.a_id, spec.dtype_a, 0, 0, 1, 1, p.k, 0, memo=memo)
+    tpl_a = _make_rect_pattern(spec, p, die, plan.sector, p.a_id, spec.dtype_a, 0, 0, 1, 1, p.k, 0, memo_slot=memo_slot)
     tpl_b = _make_rect_pattern(
-        spec, p, die, plan.sector, p.b_id, spec.dtype_b, 0, 0, 1, 1, p.n, 0, bypass=bypass_b, memo=memo,
+        spec, p, die, plan.sector, p.b_id, spec.dtype_b, 0, 0, 1, 1, p.n, 0, bypass=bypass_b, memo_slot=memo_slot,
     )
     tpl_a = _resolve_lifetime_pattern(lifetimes, tpl_a)
     tpl_b = _resolve_lifetime_pattern(lifetimes, tpl_b)
-    rkey_a, rkey_b = tpl_a.reuse_key, tpl_b.reuse_key
-    decl_a, decl_b = memo.key_a, memo.key_b
+    rkey_a = tpl_a.reuse_key.value if tpl_a.reuse_key.present else None
+    rkey_b = tpl_b.reuse_key.value if tpl_b.reuse_key.present else None
+    if rkey_a is None:
+        raise ModelingError("catlass_panel_a_requires_reuse_key")
+    decl_a, decl_b = memo.key_a, memo.key_b.value if memo.key_b.present else None
     a_stride, b_stride = memo.a_stride, memo.b_stride
-    a_elem, b_elem = memo.a_elem, memo.b_elem
+    a_elem, b_elem = memo.a_elem.value, memo.b_elem.value
     b_base, b_ver = p.b_base_byte, p.b_version
-    sec, l2_line, l2_sec, burst = memo.sector, memo.l2_line, memo.l2_sector, memo.burst_granule
+    sec, l2_line, l2_sec, burst = memo.sector, memo.l2_line.value if memo.l2_line.present else None, memo.l2_sector.value if memo.l2_sector.present else None, memo.burst_granule
     track_l2_work = context is None or "l2" in context.rates
     service_int = [0]
     c_one = packed_bytes(1, spec.dtype_c)
@@ -3453,44 +3671,44 @@ def _make_fast_rect_admitter(
     decl_c = memo.key_c
     tpl_c = None
     rkey_c = None
-    last_c_tile: list[Any] = [None]
+    last_c_tile: list[Slot[_TileCoordinates]] = [EMPTY_SLOT]
     line = l2_line or l2_sec
     if line == sec:
         line = None
     if c_fast_ok:
         from types import SimpleNamespace
 
-        tpl_c_raw = _make_output_pattern(spec, p, SimpleNamespace(row=0, col=0, m=1, n=1, owner=0), die, plan.sector, memo=memo)
+        tpl_c_raw = _make_output_pattern(spec, p, SimpleNamespace(row=0, col=0, m=1, n=1, owner=0), die, plan.sector, memo_slot=memo_slot)
         tpl_c = _resolve_lifetime_pattern(lifetimes, tpl_c_raw)
-        rkey_c = tpl_c.reuse_key
+        rkey_c = tpl_c.reuse_key.value if tpl_c.reuse_key.present else None
 
     def flush_service() -> None:
         if service_int[0]:
             plan.service += service_int[0]
             service_int[0] = 0
-        if last_c_tile[0] is not None and rkey_c is not None:
+        if last_c_tile[0].present and rkey_c is not None:
             ent_c = state._resident.get(rkey_c)
             if ent_c is not None and not ent_c.evicted and ent_c.resident_coverage.empty:
-                pat_last = _make_output_pattern(spec, p, last_c_tile[0], die, plan.sector, memo=memo)
+                pat_last = _make_output_pattern(spec, p, last_c_tile[0].value, die, plan.sector, memo_slot=memo_slot)
                 cov_last, _ = state._geometry(pat_last, pat_last.runs.aligned_copy_bytes())
                 ent_c.resident_coverage = cov_last
-            last_c_tile[0] = None
+            last_c_tile[0] = EMPTY_SLOT
 
-    def fast_admit_output(tile) -> _AccessRecord:
-        if not c_fast_ok or rkey_c is None or tpl_c is None:
-            return admit(_make_output_pattern(spec, p, tile, die, plan.sector, memo=memo))
+    def fast_admit_output(tile: _TileCoordinates) -> _AccessRecord:
+        if c_elem is None or not c_fast_ok or rkey_c is None or tpl_c is None:
+            return admit(_make_output_pattern(spec, p, tile, die, plan.sector, memo_slot=memo_slot))
         res = state.admit_rect_write_ledger(
             die, rkey_c, 1, tile.row * c_stride + tile.col * c_elem,
             tile.m, tile.n * c_elem, c_stride,
             alignment_bytes=_DEFAULT_ALIGN_BYTES, sector_bytes=sec,
-            l2_line_bytes=l2_line, l2_sector_bytes=l2_sec,
+            l2_line_bytes=Slot.of(l2_line) if l2_line is not None else EMPTY_SLOT, l2_sector_bytes=Slot.of(l2_sec) if l2_sec is not None else EMPTY_SLOT,
             burst_granule=burst, burst_rules=plan.burst_rules,
         )
-        if res is None:
-            last_c_tile[0] = None
-            return admit(_make_output_pattern(spec, p, tile, die, plan.sector, memo=memo))
-        lg, retained = res
-        last_c_tile[0] = tile if retained else None
+        if not res.present:
+            last_c_tile[0] = EMPTY_SLOT
+            return admit(_make_output_pattern(spec, p, tile, die, plan.sector, memo_slot=memo_slot))
+        lg, retained = res.value
+        last_c_tile[0] = Slot.of(tile) if retained else EMPTY_SLOT
         plan.logical += lg.logical_tensor_bytes
         plan.copied += lg.aligned_transfer_bytes
         plan.misses += lg.dram_miss_copy_bytes
@@ -3513,41 +3731,41 @@ def _make_fast_rect_admitter(
             resource_work["hbm"] += lg.dram_bus_transaction_bytes
         return _AccessRecord(tpl_c, lg, wb_bytes)
 
-    def _fast_admit_outputs_batch(tiles: tuple[Any, ...]) -> list[_AccessRecord] | None:
+    def _fast_admit_outputs_batch(tiles: tuple[_TileCoordinates, ...]) -> Slot[list[_AccessRecord]]:
         n_t = len(tiles)
-        if not c_fast_ok or rkey_c is None or tpl_c is None or n_t <= 1:
-            return None
+        if c_elem is None or not c_fast_ok or rkey_c is None or tpl_c is None or n_t <= 1:
+            return EMPTY_SLOT
         m0, n0 = tiles[0].m, tiles[0].n
         rb = n0 * c_elem
         if m0 <= 1 or c_stride == rb or c_stride < ((rb + sec - 1) // sec + 1) * sec:
-            return None
+            return EMPTY_SLOT
         if line is not None and c_stride % line != 0:
-            return None
+            return EMPTY_SLOT
         ref_line = None
         for tile in tiles:
             if tile.m != m0 or tile.n != n0:
-                return None
+                return EMPTY_SLOT
             col_off = (tile.col * c_elem) % c_stride
             if col_off % sec != 0 or col_off + rb > c_stride:
-                return None
+                return EMPTY_SLOT
             if line is not None:
                 rl = (((col_off + rb + line - 1) // line) - (col_off // line)) * line
                 if ref_line is None:
                     ref_line = rl
                 elif rl != ref_line:
-                    return None
+                    return EMPTY_SLOT
         last_tile = tiles[-1]
         res = state.admit_rect_write_ledger(
             die, rkey_c, 1, last_tile.row * c_stride + last_tile.col * c_elem,
             m0, rb, c_stride,
             alignment_bytes=_DEFAULT_ALIGN_BYTES, sector_bytes=sec,
-            l2_line_bytes=l2_line, l2_sector_bytes=l2_sec,
+            l2_line_bytes=Slot.of(l2_line) if l2_line is not None else EMPTY_SLOT, l2_sector_bytes=Slot.of(l2_sec) if l2_sec is not None else EMPTY_SLOT,
             burst_granule=burst, burst_rules=plan.burst_rules,
         )
-        if res is None:
-            return None
-        lg, retained = res
-        last_c_tile[0] = last_tile if retained else None
+        if not res.present:
+            return EMPTY_SLOT
+        lg, retained = res.value
+        last_c_tile[0] = Slot.of(last_tile) if retained else EMPTY_SLOT
         plan.logical += lg.logical_tensor_bytes * n_t
         plan.copied += lg.aligned_transfer_bytes * n_t
         plan.misses += lg.dram_miss_copy_bytes * n_t
@@ -3576,12 +3794,11 @@ def _make_fast_rect_admitter(
         rec0 = _AccessRecord(tpl_c, lg, wb_bytes)
         if wb_bytes:
             rec_rest = _AccessRecord(tpl_c, lg, 0)
-            return [rec0] + [rec_rest] * (n_t - 1)
-        return [rec0] * n_t
+            return Slot.of([rec0] + [rec_rest] * (n_t - 1))
+        return Slot.of([rec0] * n_t)
 
-    fast_admit_output.batch = _fast_admit_outputs_batch  # type: ignore[attr-defined]
 
-    def fast_admit_rect(is_b: bool, tile, ks: int, kl: int) -> _AccessRecord:
+    def fast_admit_rect(is_b: bool, tile: _TileCoordinates, ks: int, kl: int) -> _AccessRecord:
         if is_b:
             base = b_base + ks * b_stride + tile.col * b_elem
             rows, rb, stride = kl, tile.n * b_elem, b_stride
@@ -3590,13 +3807,13 @@ def _make_fast_rect_admitter(
             base = tile.row * a_stride + ks * a_elem
             rows, rb, stride = tile.m, kl * a_elem, a_stride
             key, ver, decl_key, tpl = rkey_a, 0, decl_a, tpl_a
-        lg = state.admit_rect_read_ledger(
-            die, key, ver, base, rows, rb, stride,
+        admitted = state.admit_rect_read_ledger(
+            die, Slot.of(key) if key is not None else EMPTY_SLOT, ver, base, rows, rb, stride,
             alignment_bytes=_DEFAULT_ALIGN_BYTES, sector_bytes=sec,
-            l2_line_bytes=l2_line, l2_sector_bytes=l2_sec,
+            l2_line_bytes=Slot.of(l2_line) if l2_line is not None else EMPTY_SLOT, l2_sector_bytes=Slot.of(l2_sec) if l2_sec is not None else EMPTY_SLOT,
             burst_granule=burst, burst_rules=plan.burst_rules,
         )
-        if lg is None:
+        if not admitted.present:
             pat = _make_rect_pattern(
                 spec, p, die, plan.sector,
                 p.b_id if is_b else p.a_id,
@@ -3608,9 +3825,10 @@ def _make_fast_rect_admitter(
                 p.n if is_b else p.k,
                 tile.owner,
                 bypass=bypass_b if is_b else False,
-                memo=memo,
+                memo_slot=memo_slot,
             )
             return admit(pat)
+        lg = admitted.value
         plan.logical += lg.logical_tensor_bytes
         plan.copied += lg.aligned_transfer_bytes
         plan.hits += lg.l2_hit_bytes
@@ -3621,7 +3839,8 @@ def _make_fast_rect_admitter(
                 service_int[0] += lg.dram_sector_bytes
             else:
                 plan.service += Fraction(lg.dram_bus_transaction_bytes)
-        lifetimes.complete(decl_key)
+        if decl_key is not None:
+            lifetimes.complete(decl_key)
         evictions = state.drain_writebacks(die)
         wb_bytes = sum(item.bytes for item in evictions) if evictions else 0
         if wb_bytes:
@@ -3636,24 +3855,22 @@ def _make_fast_rect_admitter(
             resource_work["hbm"] += lg.dram_bus_transaction_bytes
         return _AccessRecord(tpl, lg, wb_bytes)
 
-    bulk_ctx: dict[str, Any] | None = (
-        {
-            "state": state, "die": die, "plan": plan, "resource_work": resource_work,
-            "lifetimes": lifetimes, "service_int": service_int, "track_l2": track_l2_work,
-            "rkey_a": rkey_a, "rkey_b": rkey_b, "decl_a": decl_a, "decl_b": decl_b,
-            "tpl_a": tpl_a, "tpl_b": tpl_b, "a_stride": a_stride, "b_stride": b_stride,
-            "a_elem": a_elem, "b_elem": b_elem, "b_base": b_base, "b_ver": b_ver,
-            "sec": sec, "line": line, "l2_line": l2_line, "l2_sec": l2_sec, "burst": burst,
-        }
-        if p.a_id != p.b_id else None
+    bulk_ctx = (
+        Slot.of(_BulkWaveContext(
+            state, die, plan, resource_work, lifetimes, service_int, track_l2_work,
+            rkey_a, Slot.of(rkey_b) if rkey_b is not None else EMPTY_SLOT,
+            decl_a, Slot.of(decl_b) if decl_b is not None else EMPTY_SLOT, tpl_a, tpl_b,
+            a_stride, b_stride, a_elem, b_elem, b_base, b_ver, sec,
+            Slot.of(line) if line is not None else EMPTY_SLOT, burst,
+        )) if p.a_id != p.b_id else EMPTY_SLOT
     )
-    return fast_admit_rect, flush_service, bulk_ctx, fast_admit_output if c_fast_ok else None
+    output = Slot.of(_OutputAdmission(fast_admit_output, _fast_admit_outputs_batch)) if c_fast_ok else EMPTY_SLOT
+    return fast_admit_rect, flush_service, bulk_ctx, output
 
 
-def _count_slice_compute(tile, k_start: int, k_stop: int, spec, p, datapath, low, plan, resource_work, cube_dt) -> int:
+def _count_slice_compute(tile: _TileCoordinates, k_start: int, k_stop: int, spec: CatlassKernelSpec, p: CatlassProblem, datapath: DatapathCapabilitySpec, low: _MatrixLowerer, plan: Lowering, resource_work: defaultdict[str, float], cube_dt: str) -> int:
     """Accumulate exact MTE1 + Cube work for one K-panel slice ``range(k_start, k_stop)``."""
     from .catlass_catalog import _compute_b, _issued_ops
-    from .catlass_lower import _mx_scale_group_span
 
     total_micros = 0
     if not spec.mx_scale_group:
@@ -3689,19 +3906,19 @@ def _count_slice_compute(tile, k_start: int, k_stop: int, spec, p, datapath, low
 
 
 def _admit_single_panel(
-    tile, p_idx: int, spec, p, low, die: int, sector: int, memo, admit, fast_admit_rect,
+    tile: _TileCoordinates, p_idx: int, spec: CatlassKernelSpec, p: CatlassProblem, low: _MatrixLowerer, die: int, sector: int, memo: Slot[_PatternMemo], admit: _AdmitAccess, fast_admit_slot: Slot[_FastAdmit],
 ) -> _PanelDescriptor:
     ks = p_idx * low.tk
     kl = min(low.tk, p.k - ks)
-    if fast_admit_rect is not None and not spec.mx_scale_group:
-        rec_a = fast_admit_rect(False, tile, ks, kl)
-        rec_b = fast_admit_rect(True, tile, ks, kl)
-        return _PanelDescriptor(tile.m, tile.n, kl, rec_a, None, rec_b, None)
+    if fast_admit_slot.present and not spec.mx_scale_group:
+        rec_a = fast_admit_slot.value(False, tile, ks, kl)
+        rec_b = fast_admit_slot.value(True, tile, ks, kl)
+        return _PanelDescriptor(tile.m, tile.n, kl, rec_a, EMPTY_SLOT, rec_b, EMPTY_SLOT)
     pats = _panel_patterns(spec, p, tile, ks, kl, die, sector, memo)
     rec_a = admit(pats[0])
     rec_b = admit(pats[2])
-    rec_sa = admit(pats[1]) if pats[1] is not None else None
-    rec_sb = admit(pats[3]) if pats[3] is not None else None
+    rec_sa = _admit_optional(admit, pats[1])
+    rec_sb = _admit_optional(admit, pats[3])
     return _PanelDescriptor(
         tile.m, tile.n, kl, rec_a, rec_sa, rec_b, rec_sb,
         k_start_mod=(ks % MX_SCALE_GROUP if spec.mx_scale_group else 0),
@@ -3709,40 +3926,41 @@ def _admit_single_panel(
 
 
 def _admit_init_panels_for_task(
-    tile, k_start: int, init_n: int, spec, p, low, die: int, sector: int,
-    memo, admit, fast_admit_rect, has_ctx: bool, *, init_check=None,
+    tile: _TileCoordinates, k_start: int, init_n: int, spec: CatlassKernelSpec, p: CatlassProblem, low: _MatrixLowerer, die: int, sector: int,
+    memo: Slot[_PatternMemo], admit: _AdmitAccess, fast_admit_slot: Slot[_FastAdmit], has_ctx: bool, *, init_check_slot: Slot[_InitCheck] = EMPTY_SLOT,
 ) -> list[_PanelDescriptor]:
+    init_check = init_check_slot.value if init_check_slot.present else None
     has_scales = bool(spec.mx_scale_group)
-    if fast_admit_rect is not None and not has_scales:
+    if fast_admit_slot.present and not has_scales:
         ks_list = tuple((idx * low.tk, min(low.tk, p.k - idx * low.tk)) for idx in range(k_start, k_start + init_n))
-        recs: list[list[_AccessRecord | None]] = [[None, None] for _ in range(init_n)]
+        recs: list[list[Slot[_AccessRecord]]] = [[EMPTY_SLOT, EMPTY_SLOT] for _ in range(init_n)]
         if has_ctx:
             for i, (ks, kl) in enumerate(ks_list):
-                recs[i][0] = fast_admit_rect(False, tile, ks, kl)
+                recs[i][0] = Slot.of(fast_admit_slot.value(False, tile, ks, kl))
             for i, (ks, kl) in enumerate(ks_list):
-                recs[i][1] = fast_admit_rect(True, tile, ks, kl)
+                recs[i][1] = Slot.of(fast_admit_slot.value(True, tile, ks, kl))
         else:
             for i, (ks, kl) in enumerate(ks_list):
-                recs[i][0] = fast_admit_rect(False, tile, ks, kl)
-                recs[i][1] = fast_admit_rect(True, tile, ks, kl)
+                recs[i][0] = Slot.of(fast_admit_slot.value(False, tile, ks, kl))
+                recs[i][1] = Slot.of(fast_admit_slot.value(True, tile, ks, kl))
         if init_check is not None:
-            init_check([recs[i][0] for i in range(init_n)], [recs[i][1] for i in range(init_n)])
-        return [_PanelDescriptor(tile.m, tile.n, ks_list[i][1], recs[i][0], None, recs[i][1], None) for i in range(init_n)]
+            init_check([recs[i][0].value for i in range(init_n)], [recs[i][1].value for i in range(init_n)])
+        return [_PanelDescriptor(tile.m, tile.n, ks_list[i][1], recs[i][0].value, EMPTY_SLOT, recs[i][1].value, EMPTY_SLOT) for i in range(init_n)]
     pats_list = [
         (ks, min(low.tk, p.k - ks), _panel_patterns(spec, p, tile, ks, min(low.tk, p.k - ks), die, sector, memo))
         for p_idx in range(k_start, k_start + init_n)
         for ks in (p_idx * low.tk,)
     ]
-    gm: list[list[_AccessRecord | None]] = [[None, None, None, None] for _ in range(init_n)]
+    gm: list[list[Slot[_AccessRecord]]] = [[EMPTY_SLOT, EMPTY_SLOT, EMPTY_SLOT, EMPTY_SLOT] for _ in range(init_n)]
     if has_ctx:
         for i in range(init_n):
-            gm[i][0] = admit(pats_list[i][2][0])
+            gm[i][0] = Slot.of(admit(pats_list[i][2][0]))
         for i in range(init_n):
-            gm[i][2] = admit(pats_list[i][2][2])
+            gm[i][2] = Slot.of(admit(pats_list[i][2][2]))
     else:
         for i in range(init_n):
-            gm[i][0] = admit(pats_list[i][2][0])
-            gm[i][2] = admit(pats_list[i][2][2])
+            gm[i][0] = Slot.of(admit(pats_list[i][2][0]))
+            gm[i][2] = Slot.of(admit(pats_list[i][2][2]))
     if has_scales:
         if has_ctx:
             for i in range(init_n):
@@ -3755,19 +3973,26 @@ def _admit_init_panels_for_task(
                 gm[i][3] = _admit_optional(admit, pats_list[i][2][3])
     return [
         _PanelDescriptor(
-            tile.m, tile.n, pats_list[i][1], *gm[i],
+            tile.m, tile.n, pats_list[i][1], gm[i][0].value, gm[i][1], gm[i][2].value, gm[i][3],
             k_start_mod=(pats_list[i][0] % MX_SCALE_GROUP if has_scales else 0),
         )
         for i in range(init_n)
     ]
 
 
+_PanelAdmissionPayload = tuple[_ProductTile, int, int] | tuple[_ProductTile, int] | MemoryAccessPattern
+
+
+def _panel_admission_order(event: tuple[int, int, *tuple[str | int | _PanelAdmissionPayload, ...]]) -> tuple[int, int]:
+    return event[0], event[1]
+
+
 def _lower_splitk_waves(
-    blocks: int, cores: int, spec, p, datapath, low, plan: Lowering, admit,
-    resource_work: Counter[str], cube_dt: str, die: int, has_ctx: bool,
-    owner_cohort_id: dict[int, int], next_cohort_id: int, memo: _PatternMemo | None,
-    fast_admit_rect, init_check=None,
-) -> tuple[list[tuple[_CohortWaveSpec, ...]], dict[int, list[tuple[Any, int, AddressRun]]], int, int]:
+    blocks: int, cores: int, spec: CatlassKernelSpec, p: CatlassProblem, datapath: DatapathCapabilitySpec, low: _MatrixLowerer, plan: Lowering, admit: _AdmitAccess,
+    resource_work: defaultdict[str, float], cube_dt: str, die: int, has_ctx: bool,
+    owner_cohort_id: dict[int, int], next_cohort_id: int, memo: Slot[_PatternMemo],
+    fast_admit_slot: Slot[_FastAdmit], init_check_slot: Slot[_InitCheck] = EMPTY_SLOT,
+) -> tuple[list[tuple[_CohortWaveSpec, ...]], dict[int, list[tuple[_ProductTile, int, AddressRun]]], int, int]:
     """Lower all ``multi_core_splitk`` partial waves in exact global Kahn topological order."""
     full_mc = ceil_div(low.tk, low.micro_k)
     periods = _CANDIDATE_PAIR_PERIODS_MC1 if full_mc == 1 else _CANDIDATE_PAIR_PERIODS
@@ -3775,11 +4000,11 @@ def _lower_splitk_waves(
     stride = packed_bytes(p.n, spec.dtype_acc)
     matrix_bytes = p.m * stride
     total_tasks = spec.splitk_factor * blocks
-    parts: dict[int, list[tuple[Any, int, AddressRun]]] = defaultdict(list)
+    parts: dict[int, list[tuple[_ProductTile, int, AddressRun]]] = defaultdict(list)
     owner_depth: dict[int, int] = {}
-    events: list[tuple[int, int, str, int, Any]] = []
+    events: list[tuple[int, int, str, int, _PanelAdmissionPayload]] = []
     encoders: list[_PanelPhases] = []
-    task_tiles: list[Any] = []
+    task_tiles: list[_ProductTile] = []
     stage_count = 0
     order_seq = 0
     for task_id in range(total_tasks):
@@ -3797,11 +4022,11 @@ def _lower_splitk_waves(
         size = tile.m * row_bytes
         drain_pat = _make_partial_pattern(
             spec, p, tile, run, size, die, plan.sector,
-            direction="write", pipe="fixpipe", owner=owner, memo=memo,
+            direction="write", pipe="fixpipe", owner=owner, memo_slot=memo,
         )
         micros = _count_slice_compute(tile, st_k, en_k, spec, p, datapath, low, plan, resource_work, cube_dt)
         stage_count += _exact_tile_stage_count(
-            spec, n_panels, micros, has_ctx, scale_panels=_scale_panel_count(spec, st_k, en_k),
+            spec, n_panels, micros, has_ctx, scale_panels=Slot.of(_scale_panel_count(spec, st_k, en_k)),
         )
         encoders.append(_PanelPhases(periods))
         task_tiles.append(tile)
@@ -3817,33 +4042,33 @@ def _lower_splitk_waves(
         owner_depth[owner] = d_partial + 1
         parts[block].append((tile, size, run))
 
-    events.sort(key=lambda item: (item[0], item[1]))
-    drains: list[_AccessRecord | None] = [None] * total_tasks
-    for _, _, kind, task_id, payload in events:
+    events.sort(key=_panel_admission_order)
+    drains: list[Slot[_AccessRecord]] = [EMPTY_SLOT] * total_tasks
+    for _, _, _, task_id, payload in events:
         enc = encoders[task_id]
-        if kind == "init":
+        if isinstance(payload, tuple) and len(payload) == 3:
             tile, k_start, init_n = payload
             for desc in _admit_init_panels_for_task(
                 tile, k_start, init_n, spec, p, low, die, plan.sector, memo, admit,
-                fast_admit_rect, has_ctx, init_check=init_check,
+                fast_admit_slot, has_ctx, init_check_slot=init_check_slot,
             ):
                 enc.append(desc)
-        elif kind == "panel":
+        elif isinstance(payload, tuple):
             tile, p_idx = payload
             enc.append(_admit_single_panel(
-                tile, p_idx, spec, p, low, die, plan.sector, memo, admit, fast_admit_rect,
+                tile, p_idx, spec, p, low, die, plan.sector, memo, admit, fast_admit_slot,
             ))
         else:
-            drains[task_id] = admit(payload)
+            drains[task_id] = Slot.of(admit(payload))
 
     waves: list[tuple[_CohortWaveSpec, ...]] = []
     for first in range(0, total_tasks, cores):
-        cohorts = {}
+        cohorts: dict[tuple[int, _PanelPhaseKeys, _LedgerKey], tuple[list[int], tuple[_StepPhaseDescriptor, ...], _AccessRecord]] = {}
         for task_id in range(first, min(first + cores, total_tasks)):
             tile = task_tiles[task_id]
-            drain = drains[task_id]
+            drain = drains[task_id].value
             steps, signatures = encoders[task_id].finish()
-            key = (owner_cohort_id.get(tile.owner, 0), signatures, _ledger_key(drain))
+            key = (owner_cohort_id.get(tile.owner, _INITIAL_OWNER_COHORT), signatures, _ledger_key(drain))
             owners, _, _ = cohorts.setdefault(key, ([], steps, drain))
             owners.append(tile.owner)
         wave_specs = tuple(_CohortWaveSpec(tuple(owners), steps, drain) for owners, steps, drain in cohorts.values())
@@ -3879,19 +4104,19 @@ def _partial_kahn_depths(n_panels: int, full_mc: int, base_depth: int, has_ctx: 
 
 
 def _lower_streamk_partials(
-    partition, spec, p, datapath, low, plan: Lowering, admit, resource_work: Counter[str],
+    partition: StreamKPartition, spec: CatlassKernelSpec, p: CatlassProblem, datapath: DatapathCapabilitySpec, low: _MatrixLowerer, plan: Lowering, admit: _AdmitAccess, resource_work: defaultdict[str, float],
     cube_dt: str, die: int, has_ctx: bool, owner_cohort_id: dict[int, int],
-    memo: _PatternMemo | None, fast_admit_rect, init_check=None,
-) -> tuple[tuple[_StreamkPartialCohortSpec, ...], dict[int, list[tuple[Any, int, AddressRun]]], int]:
+    memo: Slot[_PatternMemo], fast_admit_slot: Slot[_FastAdmit], init_check_slot: Slot[_InitCheck] = EMPTY_SLOT,
+) -> tuple[tuple[_StreamkPartialCohortSpec, ...], dict[int, list[tuple[_ProductTile, int, AddressRun]]], int]:
     """Lower all StreamK partial slices per core in exact Kahn depth order, grouped into cohorts."""
     full_mc = ceil_div(low.tk, low.micro_k)
     periods = _CANDIDATE_PAIR_PERIODS_MC1 if full_mc == 1 else _CANDIDATE_PAIR_PERIODS
     stride = packed_bytes(low.tn, spec.dtype_acc)
     tile_bytes = low.tm * stride
-    parts: dict[int, list[tuple[Any, int, AddressRun]]] = defaultdict(list)
-    events: list[tuple[int, int, str, int, int, Any]] = []
+    parts: dict[int, list[tuple[_ProductTile, int, AddressRun]]] = defaultdict(list)
+    events: list[tuple[int, int, str, int, int, _PanelAdmissionPayload]] = []
     core_encs: dict[int, list[_PanelPhases]] = {}
-    core_specs: dict[int, list[tuple[tuple[_StepPhaseDescriptor, ...], tuple[Any, ...], _AccessRecord]]] = {}
+    core_specs: dict[int, list[tuple[tuple[_StepPhaseDescriptor, ...], _PanelPhaseKeys, _AccessRecord]]] = {}
     stage_count = 0
     order_seq = 0
     for core, (st_idx, en_idx) in enumerate(partition.intervals):
@@ -3915,11 +4140,11 @@ def _lower_streamk_partials(
             size = tile.m * row_bytes
             drain_pat = _make_partial_pattern(
                 spec, p, tile, run, size, die, plan.sector,
-                direction="write", pipe="fixpipe", owner=core, memo=memo,
+                direction="write", pipe="fixpipe", owner=core, memo_slot=memo,
             )
             micros = _count_slice_compute(tile, panel, k_stop, spec, p, datapath, low, plan, resource_work, cube_dt)
             stage_count += _exact_tile_stage_count(
-                spec, n_panels, micros, has_ctx, scale_panels=_scale_panel_count(spec, panel, k_stop),
+                spec, n_panels, micros, has_ctx, scale_panels=Slot.of(_scale_panel_count(spec, panel, k_stop)),
             )
             core_encs[core].append(_PanelPhases(periods))
             d_init, p_depths, d_partial = _partial_kahn_depths(n_panels, full_mc, base_depth, has_ctx)
@@ -3935,30 +4160,30 @@ def _lower_streamk_partials(
             parts[block].append((tile, size, run))
             st_idx = stop_idx
 
-    events.sort(key=lambda item: (item[0], item[1]))
-    for _, _, kind, core, part, payload in events:
+    events.sort(key=_panel_admission_order)
+    for _, _, _, core, part, payload in events:
         enc = core_encs[core][part]
-        if kind == "init":
+        if isinstance(payload, tuple) and len(payload) == 3:
             tile, k_start, init_n = payload
             for desc in _admit_init_panels_for_task(
                 tile, k_start, init_n, spec, p, low, die, plan.sector, memo, admit,
-                fast_admit_rect, has_ctx, init_check=init_check,
+                fast_admit_slot, has_ctx, init_check_slot=init_check_slot,
             ):
                 enc.append(desc)
-        elif kind == "panel":
+        elif isinstance(payload, tuple):
             tile, p_idx = payload
             enc.append(_admit_single_panel(
-                tile, p_idx, spec, p, low, die, plan.sector, memo, admit, fast_admit_rect,
+                tile, p_idx, spec, p, low, die, plan.sector, memo, admit, fast_admit_slot,
             ))
         else:
             drain = admit(payload)
             phases, sigs = enc.finish()
             core_specs[core].append((phases, sigs, drain))
-    cohorts: dict[Any, tuple[list[int], tuple[tuple[tuple[_StepPhaseDescriptor, ...], _AccessRecord], ...]]] = {}
+    cohorts: dict[Hashable, tuple[list[int], tuple[tuple[tuple[_StepPhaseDescriptor, ...], _AccessRecord], ...]]] = {}
     for core, items in core_specs.items():
         if not items:
             continue
-        key = (owner_cohort_id.get(core, 0), tuple((sigs, _ledger_key(dr)) for _, sigs, dr in items))
+        key = (owner_cohort_id.get(core, _INITIAL_OWNER_COHORT), tuple((sigs, _ledger_key(dr)) for _, sigs, dr in items))
         rep_parts = tuple((ph, dr) for ph, _, dr in items)
         owners, _ = cohorts.setdefault(key, ([], rep_parts))
         owners.append(core)
@@ -3967,8 +4192,8 @@ def _lower_streamk_partials(
 
 
 def _lower_reduce_tasks(
-    parts: dict[int, list[tuple[Any, int, AddressRun]]], spec, p, plan: Lowering,
-    admit, resource_work: Counter[str], die: int, memo: _PatternMemo | None,
+    parts: dict[int, list[tuple[_ProductTile, int, AddressRun]]], spec: CatlassKernelSpec, p: CatlassProblem, plan: Lowering,
+    admit: _AdmitAccess, resource_work: defaultdict[str, float], die: int, memo: Slot[_PatternMemo],
 ) -> tuple[tuple[_SplitkReduceSpec, ...], int]:
     """Lower AIV partial reduction batches in exact Kahn window order."""
     block_keys = list(parts)
@@ -3977,7 +4202,7 @@ def _lower_reduce_tasks(
     stage_count = 0
     for first in range(0, len(block_keys), aiv_step):
         batch = block_keys[first:first + aiv_step]
-        batch_loads: list[tuple[int, int, Any, tuple[_AccessRecord, ...], int]] = []
+        batch_loads: list[tuple[int, int, _ProductTile, tuple[_AccessRecord, ...], int]] = []
         for block in batch:
             items = parts[block]
             tile = items[0][0]
@@ -3985,7 +4210,7 @@ def _lower_reduce_tasks(
             reads = tuple(
                 admit(_make_partial_pattern(
                     spec, p, tile, run, size, die, plan.sector,
-                    direction="read", pipe="mte2_aiv", owner=owner, memo=memo,
+                    direction="read", pipe="mte2_aiv", owner=owner, memo_slot=memo,
                 ))
                 for _, size, run in items
             )
@@ -3997,41 +4222,59 @@ def _lower_reduce_tasks(
             stage_count += len(items) + _REDUCE_OVERHEAD_STAGES
         for block, owner, tile, reads, reduce_ops in batch_loads:
             out_rec = admit(_make_output_pattern(
-                spec, p, tile, die, plan.sector, memo=memo, pipe="mte3", owner=owner,
+                spec, p, tile, die, plan.sector, memo_slot=memo, pipe="mte3", owner=Slot.of(owner),
             ))
             tasks.append(_SplitkReduceSpec(block, owner, reads, reduce_ops, out_rec))
     return tuple(tasks), stage_count
 
 
 def lower_catlass_periodic(
-    spec, p, datapath, solution, *,
-    context=None, memory_view=None, die: int = 0, live_admission: bool = False, region_id=None,
+    spec: CatlassKernelSpec, p: CatlassProblem, datapath: DatapathCapabilitySpec, solution: TileSolution, *,
+    context: Slot[_RecipeContextLike] = EMPTY_SLOT, memory_view: Slot[AdmissionMemoryView] = EMPTY_SLOT,
+    die: int = 0, live_admission: bool = False, region_id: str = "",
 ) -> TemplateLoweringResult:
     """Lower an eligible double-buffered CATLASS matmul into exact periodic waves.
 
     [Cohesive-Pipeline] Single-pass exact CATLASS periodic wave, StreamK, and Split-K lowering over shared L2 residency state.
     """
     from .catlass_catalog import _compute_b, _cube_dtype, _scale
-    from .catlass_lower import _MatrixLowerer
 
-    saved_initial = deepcopy(memory_view) if (memory_view is not None and not live_admission) else None
-    plan = Lowering(datapath, context=context, memory_view=memory_view, die=die, live_admission=live_admission)
+    if live_admission and not _supports_live_fold(spec, p):
+        return lower_catlass_streaming(
+            spec, p, datapath, solution,
+            context=context, memory_view=memory_view, die=die,
+            live_admission=True, region_id=region_id,
+        )
+
+    saved_initial = deepcopy(memory_view) if not live_admission else EMPTY_SLOT
+    resolved_context = context.value if context.present else None
+    plan = Lowering(
+        datapath, context=context, memory_view=memory_view,
+        die=die, live_admission=live_admission,
+    )
     entry_state = deepcopy(plan.state)
     low = _MatrixLowerer(plan, spec, p)
     die_mem_access = plan.state.memory_access_for(die)
-    memo = _build_pattern_memo(spec, p, die, plan.sector, die_mem_access)
-    resource_work, cube_dt = Counter(), _cube_dtype(spec)
+    memo = Slot.of(_build_pattern_memo(
+        spec, p, die, plan.sector, die_mem_access,
+    ))
+    resource_work: defaultdict[str, float] = defaultdict(int)
+    cube_dt = _cube_dtype(spec)
     blocks, cores = ceil_div(p.m, low.tm) * ceil_div(p.n, low.tn), spec.aic_budget
     lifetimes = _ReuseLifetimes(plan.state, ())
     first_tile = low.tile(0)
     scale_panel_total = _scale_panel_count(spec, 0, low.gk)
-    for pattern, count in zip(
-        _panel_patterns(spec, p, first_tile, 0, low.tk, die, plan.sector, memo),
-        (low.gk, scale_panel_total, low.gk, scale_panel_total),
-    ):
-        if pattern is not None and pattern.reuse_key is not None:
-            lifetimes.pending[pattern.reuse_key] += blocks * count
-    lifetimes.pending[_make_output_pattern(spec, p, first_tile, die, plan.sector, memo=memo).reuse_key] += blocks
+    gm_a, scales_a, gm_b, scales_b = _panel_patterns(spec, p, first_tile, 0, low.tk, die, plan.sector, memo)
+    for pattern in (gm_a, gm_b):
+        if pattern.reuse_key.present:
+            lifetimes.pending[pattern.reuse_key.value] += blocks * low.gk
+    for pattern in (*scales_a.entries, *scales_b.entries):
+        if pattern.reuse_key.present:
+            lifetimes.pending[pattern.reuse_key.value] += blocks * scale_panel_total
+    output_key = _make_output_pattern(spec, p, first_tile, die, plan.sector, memo_slot=memo).reuse_key
+    if not output_key.present:
+        raise ModelingError("catlass_output_reuse_key_required")
+    lifetimes.pending[output_key.value] += blocks
     partition = streamk_partition(blocks, low.gk, cores) if spec.scheduler == "streamk" else None
     if partition is not None and partition.b_sk:
         scratch_key = ReuseKey(die, p.c_id + ":splitk", 0, reuse_stream=f"{p.c_id}:splitk:0")
@@ -4040,7 +4283,7 @@ def lower_catlass_periodic(
         scratch_key = ReuseKey(die, p.c_id + ":splitk", 0, reuse_stream=f"{p.c_id}:splitk:0")
         lifetimes.pending[scratch_key] += _OPERAND_PAIR_COUNT * spec.splitk_factor * blocks
     reuse_counts = tuple(lifetimes.pending.items())
-    entry_empty = not getattr(entry_state, "_resident", None)
+    entry_empty = not entry_state._resident
     if entry_empty:
         whole_reads, whole_writes = _whole_tensor_obligations(spec, p, die, plan.sector)
         plan.reads.extend(whole_reads)
@@ -4054,17 +4297,16 @@ def lower_catlass_periodic(
 
     use_fast = (
         entry_empty and not spec.mx_scale_group and not plan.burst_rules
-        and memo.a_elem is not None and memo.b_elem is not None
-        and hasattr(plan.state, "admit_rect_read_ledger")
+        and memo.value.a_elem.present and memo.value.b_elem.present
     )
     fast_admit_rect, flush_service, bulk_ctx, fast_admit_output = (
-        _make_fast_rect_admitter(spec, p, plan, memo, lifetimes, resource_work, context, die, admit)
-        if use_fast else (None, None, None, None)
+        _make_fast_rect_admitter(spec, p, plan, memo.value, lifetimes, resource_work, context, die, admit)
+        if use_fast else (None, None, EMPTY_SLOT, EMPTY_SLOT)
     )
     init_safe = [use_fast and p.a_id != p.b_id]
     first_tile_seen = [False]
-    rkey_a = plan.state.resolve_reuse_key(memo.key_a)
-    rkey_b = None if memo.key_b is None else plan.state.resolve_reuse_key(memo.key_b)
+    rkey_a = plan.state.resolve_reuse_key(memo.value.key_a)
+    rkey_b = Slot.of(plan.state.resolve_reuse_key(memo.value.key_b.value)) if memo.value.key_b.present else EMPTY_SLOT
 
     def init_check(a_recs: list[_AccessRecord], b_recs: list[_AccessRecord]) -> None:
         _check_init_order_safe(init_safe, first_tile_seen, plan.state, die, rkey_a, rkey_b, a_recs, b_recs)
@@ -4072,7 +4314,7 @@ def lower_catlass_periodic(
     compiled_waves: list[tuple[_CohortWaveSpec, ...]] = []
     tail_waves: list[tuple[_CohortWaveSpec, ...]] = []
     streamk_partials: tuple[_StreamkPartialCohortSpec, ...] = ()
-    streamk_partial_count: int | None = None
+    streamk_partial_count: Slot[int] = EMPTY_SLOT
     reduce_tasks: tuple[_SplitkReduceSpec, ...] = ()
     has_cross_core_flag = False
     total_stages, plan.launches = _LAUNCH_STAGES, 1
@@ -4081,7 +4323,7 @@ def lower_catlass_periodic(
     next_cohort_id = 1
     wave_micros = 0
     is_mutex = spec.dispatch_policy == "MmadPingpongMutex"
-    has_ctx = context is not None
+    has_ctx = resolved_context is not None
 
     class _WaveTile:
         __slots__ = ("row", "col", "m", "n", "owner")
@@ -4128,7 +4370,7 @@ def lower_catlass_periodic(
                         tn_v if (pn_v - col) >= tn_v else (pn_v - col),
                         idx % cores,
                     ))
-                tiles: tuple[Any, ...] = tuple(t_list)
+                tiles: tuple[_TileCoordinates, ...] = tuple(t_list)
             else:
                 tiles = tuple(low.tile(i) for i in range(first, end_i))
             if is_mutex:
@@ -4138,7 +4380,8 @@ def lower_catlass_periodic(
                 tiles, spec, p, datapath, low, plan, admit,
                 resource_work, cube_dt, die, has_ctx,
                 owner_cohort_id, next_cohort_id, memo,
-                fast_admit_rect=fast_admit_rect, init_check=init_check if use_fast else None,
+                fast_admit_slot=Slot.of(fast_admit_rect) if fast_admit_rect is not None else EMPTY_SLOT,
+                init_check_slot=Slot.of(init_check) if use_fast else EMPTY_SLOT,
                 bulk_ctx=bulk_ctx, fast_admit_output=fast_admit_output,
             )
             dest.append(wave_specs)
@@ -4150,10 +4393,10 @@ def lower_catlass_periodic(
         _lower_normal_range(0, final, compiled_waves)
         streamk_partials, parts, part_stages = _lower_streamk_partials(
             partition, spec, p, datapath, low, plan, admit, resource_work,
-            cube_dt, die, has_ctx, owner_cohort_id, memo, fast_admit_rect,
-            init_check=init_check if use_fast else None,
+            cube_dt, die, has_ctx, owner_cohort_id, memo, Slot.of(fast_admit_rect) if fast_admit_rect is not None else EMPTY_SLOT,
+            init_check_slot=Slot.of(init_check) if use_fast else EMPTY_SLOT,
         )
-        streamk_partial_count = partition.partial_count
+        streamk_partial_count = Slot.of(partition.partial_count)
         has_cross_core_flag = True
         total_stages += part_stages + _FLAG_STAGE_COUNT
         reduce_tasks, red_stages = _lower_reduce_tasks(parts, spec, p, plan, admit, resource_work, die, memo)
@@ -4164,7 +4407,7 @@ def lower_catlass_periodic(
         sk_waves, parts_sk, sk_stages, next_cohort_id = _lower_splitk_waves(
             blocks, cores, spec, p, datapath, low, plan, admit, resource_work,
             cube_dt, die, has_ctx, owner_cohort_id, next_cohort_id, memo,
-            fast_admit_rect, init_check=init_check if use_fast else None,
+            Slot.of(fast_admit_rect) if fast_admit_rect is not None else EMPTY_SLOT, init_check_slot=Slot.of(init_check) if use_fast else EMPTY_SLOT,
         )
         compiled_waves.extend(sk_waves)
         has_cross_core_flag = True
@@ -4193,15 +4436,32 @@ def lower_catlass_periodic(
         eligible_matrix_engines(p, datapath), (spec.scheduler,), die=die,
     ),)
     summary = FusedRegionSummary(
-        "K2", rid, (rid,), semantic, tuple(sorted(plan.cube.items())), tuple(sorted(plan.vector.items())),
-        _union_obligations(plan.reads), _union_obligations(plan.writes),
-        plan.logical, plan.copied, plan.sectors, plan.service, plan.hits, (), plan.launches,
-        plan.metadata_ms, tuple((peak.pool, peak.peak_bytes) for peak in solution.pool_peaks), spec,
-        None if live_admission else float(plan.sectors), plan.misses,
-        None if live_admission else float(plan.service),
+        tier="K2",
+        region_id=rid,
+        op_ids=(rid,),
+        semantic_work=semantic,
+        issued_cube_flops_by_dtype=tuple(sorted(plan.cube.items())),
+        vector_ops_by_pipe=tuple(sorted(plan.vector.items())),
+        comm_wire_bytes_by_link=(),
+        stars_launch_count=plan.launches,
+        aicpu_metadata_ms=plan.metadata_ms,
+        sram_peaks_bytes=tuple((peak.pool, peak.peak_bytes) for peak in solution.pool_peaks),
+        spec=Slot.of(spec),
+        delivery=FusedRegionDelivery(
+            read_obligations=_union_obligations(plan.reads),
+            write_obligations=_union_obligations(plan.writes),
+            logical_transfer_bytes=plan.logical,
+            issued_copy_bytes=plan.copied,
+            dram_sector_bytes=plan.sectors,
+            turnaround_service_bytes=plan.service,
+            realized_l2_hit_bytes=plan.hits,
+            realized_hbm_delivered_bytes=EMPTY_SLOT if live_admission else Slot.of(float(plan.sectors)),
+            realized_l2_miss_bytes=plan.misses,
+            dram_bus_service_bytes=EMPTY_SLOT if live_admission else Slot.of(float(plan.service)),
+        ),
     )
     program = _PeriodicCatlassProgram(
-        spec, p, datapath, context, die, plan.hbm_bus, tuple(compiled_waves), slot_sizes,
+        spec, p, datapath, context, die, Slot.of(plan.hbm_bus) if plan.hbm_bus is not None else EMPTY_SLOT, tuple(compiled_waves), slot_sizes,
         plan.burst_rules, summary, tuple(sorted(resource_work.items())), saved_initial,
         streamk_partials=streamk_partials,
         streamk_partial_count=streamk_partial_count,
@@ -4212,8 +4472,8 @@ def lower_catlass_periodic(
         knee_curve=plan.state._knee_curves_by_die.get(die, ()),
         granule_bytes=plan.state._granule_by_die.get(die, plan.state.granule_bytes),
         mem_access_die=die_mem_access,
-        live_state=plan.live_state,
+        live_state=Slot.of(plan.live_state) if plan.live_state is not None else EMPTY_SLOT,
         reuse_counts=reuse_counts,
-        tile_solution=solution,
+        tile_solution=Slot.of(solution),
     )
     return TemplateLoweringResult(program, summary, total_stages)

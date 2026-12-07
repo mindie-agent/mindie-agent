@@ -12,8 +12,6 @@
 
 from __future__ import annotations
 
-import io
-import sys
 from pathlib import Path
 
 import pytest
@@ -45,12 +43,12 @@ def test_bundle_doctor_remediation_uses_remote_flag_and_dead_doctor_cli_removed(
 
 
 @pytest.mark.tier0
-def test_ring_warn_once_uses_unified_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ring_warn_once_uses_unified_prefix(capsys: pytest.CaptureFixture[str]) -> None:
     """Ring warning prefix uses unified `mindie-agent diag:` rather than legacy `mindie-diagnostics:`."""
-    captured = io.StringIO()
-    monkeypatch.setattr(sys, "stderr", captured)
     ring._WARNED_KEYS.discard("p1c_prefix_test")
     ring._warn_once("p1c_prefix_test", "sample warning")
-    text = captured.getvalue()
+    ring._warn_once("p1c_prefix_test", "sample warning")
+    text = capsys.readouterr().err
+    assert text.count("sample warning") == 1
     assert "mindie-agent diag: sample warning" in text
     assert "mindie-diagnostics:" not in text

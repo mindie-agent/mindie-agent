@@ -20,7 +20,7 @@ provenance:
   source_locator: vllm-project/vllm-ascend@175ef4d49c2072f9233619636f0309f4f88b4e2c:vllm_ascend/quantization/tp_weight_switch.py
   source_type: architecture_and_runtime_guide
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L2
 title: Dynamic TP-to-DP weight switch (TPWeightSwitchManager) and PunicaNPU Multi-LoRA
@@ -45,12 +45,12 @@ triggers:
 
 ## Scope and preconditions
 
-Use this SOP when operating dynamic Tensor-Parallel weight resharding (`vllm_ascend/quantization/tp_weight_switch.py`) or serving multi-LoRA adapters on dense, MoE, and quantized models via `PunicaNPU` (`vllm_ascend/lora/punica_npu.py`, `lora_ops.py`, `fused_moe.py`, `quant_moe.py`).
+Use this SOP when operating dynamic weight switching (`vllm_ascend/weight_switch/linear.py::WeightSwitchMixin` and `vllm_ascend/weight_switch/o_proj.py::ParallelOProjection`; historical commit `175ef4d49` used `quantization/tp_weight_switch.py::TPWeightSwitchManager`) or serving multi-LoRA adapters on dense, MoE, and quantized models via `PunicaNPU` (`vllm_ascend/lora/punica_npu.py`, `lora_ops.py`, `fused_moe.py`, `quant_moe.py`).
 
 ## Procedure
 
-1. **Coordinate dynamic TP weight switching (`vllm_ascend/quantization/tp_weight_switch.py`):**
-   - `TPWeightSwitchManager` enables runtime switching of linear/attention weight shards between different TP degrees (for example, high-TP prefill vs low-TP / high-DP decode or RL rollout resharding) using pre-registered weight descriptors (`ColumnParallel` vs `RowParallel` vs `MergedColumnParallel`) and quantized scale tensors (`deq_scale`, `weight_scale`, `weight_offset`).
+1. **Coordinate dynamic weight switching (`vllm_ascend/weight_switch/linear.py`, `weight_switch/o_proj.py`):**
+   - In current upstream, weight switching is implemented through `WeightSwitchMixin` (`weight_switch/linear.py`) and `ParallelOProjection` (`weight_switch/o_proj.py`), covered by `tests/ut/quantization/test_weight_switch.py` (historical `TPWeightSwitchManager` was retired).
    - Always synchronize the NPU stream and invalidate or switch the corresponding `ACLGraph` bucket before toggling weight views so captured graphs never read freed or resharded addresses.
 2. **Execute Multi-LoRA via `PunicaNPU` (`vllm_ascend/lora/punica_npu.py`, `lora_ops.py`):**
    - `PunicaNPU` implements batched GQA/Linear/MoE low-rank adapter execution on Ascend NPU using `bgmv_shrink`, `bgmv_expand`, `bgmv_expand_slice`, `sgmv_shrink`, and `sgmv_expand` custom ops (`torch.ops._C_ascend`).

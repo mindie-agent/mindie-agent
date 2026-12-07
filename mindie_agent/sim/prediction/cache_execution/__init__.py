@@ -27,9 +27,9 @@
 from __future__ import annotations as annotations
 
 from collections import deque as deque
+from collections.abc import Mapping as Mapping
 from dataclasses import dataclass as dataclass
 from dataclasses import field as field
-from typing import Mapping as Mapping
 
 from mindie_agent.sim.schema.common import ModelingError as ModelingError
 

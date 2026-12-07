@@ -26,11 +26,10 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
-from pathlib import Path, PurePosixPath
 import re
+from pathlib import Path, PurePosixPath
 
 import pytest
-
 import scripts.ci.sim._arch_governance_ag015 as ag015
 import scripts.ci.sim.check_arch_governance as arch_gov
 
@@ -60,7 +59,7 @@ def _build_minimal_valid_repo(root: Path) -> None:
     """Create a minimal self-contained repo that passes AG015-A, AG015-B, and AG015-C."""
     _write(
         root / "pyproject.toml",
-        '[project]\nname = "mindie-sim"\n\n[project.scripts]\nmindie-sim = "mindie_agent.sim.cli:main"\n',
+        '[project]\nname = "mindie-agent"\n\n[project.scripts]\n',
     )
     init_all = sorted(ag015.PUBLIC_ENTRYPOINT_CONTRACT["init_all"])
     init_lines = [
@@ -69,50 +68,50 @@ def _build_minimal_valid_repo(root: Path) -> None:
         '_LAZY_SUBMODULES = frozenset({"api", "cli", "cohort_accuracy", "structure"})',
         '_LAZY_ALIASES = {"cli_export": "mindie_agent.sim.cli.export", "cohort_comparison": "mindie_agent.sim.cohort_accuracy"}',
     ]
-    _write(root / "mindie_sim" / "__init__.py", "\n".join(init_lines) + "\n")
-    _write(root / "mindie_sim" / "__main__.py", 'from mindie_agent.sim.cli import main\n')
+    _write(root / "mindie_agent" / "sim" / "__init__.py", "\n".join(init_lines) + "\n")
+    _write(root / "mindie_agent" / "sim" / "__main__.py", 'from mindie_agent.sim.cli import main\n')
     _write(
-        root / "mindie_sim" / "cli" / "__init__.py",
-        "from mindie_sim.prediction.program import implementation_registry as reg\n"
+        root / "mindie_agent" / "sim" / "cli" / "__init__.py",
+        "from mindie_agent.sim.hub.leaf_registry import _DEFAULT_DESCRIPTORS\n"
         "def main():\n"
-        '    return reg.select({"demo_block": "ascend_demo_kernel"}, "demo_block")\n',
+        "    return _DEFAULT_DESCRIPTORS\n",
     )
-    _write(root / "mindie_sim" / "cli" / "export.py", "def run(): return 0\n")
-    _write(root / "mindie_sim" / "api.py", 'from mindie_agent.sim.cli import export as _e\n')
-    _write(root / "mindie_sim" / "solve.py", "SOLVE_OK = True\n")
-    _write(root / "mindie_sim" / "export.py", "EXPORT_OK = True\n")
-    _write(root / "mindie_sim" / "public.py", "PUBLIC_OK = True\n")
-    _write(root / "mindie_sim" / "cohort_accuracy.py", "COHORT_OK = True\n")
-    _write(root / "mindie_sim" / "structure.py", "STRUCT_OK = True\n")
-    _write(root / "mindie_sim" / "structure_values.py", "SV_OK = True\n")
-    _write(root / "mindie_sim" / "structure_contracts.py", "SC_OK = True\n")
-    _write(root / "mindie_sim" / "structure_implementations.py", "SI_OK = True\n")
-    _write(root / "mindie_sim" / "structure_subgraphs.py", "SS_OK = True\n")
-    _write(root / "mindie_sim" / "subgraph_math.py", "SM_OK = True\n")
+    _write(root / "mindie_agent" / "sim" / "cli" / "export.py", "def run(): return 0\n")
+    _write(
+        root / "mindie_agent" / "sim" / "api.py",
+        'from mindie_agent.sim.cli import export as _e\n'
+        'from .ir import attention, fusion, matrix, moe, signatures, vocabulary\n'
+        'from .dev_probe import PROBE_OK\n'
+        '__all__ = ["attention", "fusion", "matrix", "moe", "signatures", "vocabulary", "PROBE_OK"]\n',
+    )
+    _write(root / "mindie_agent" / "sim" / "solve.py", "SOLVE_OK = True\n")
+    _write(root / "mindie_agent" / "sim" / "export.py", "EXPORT_OK = True\n")
+    _write(root / "mindie_agent" / "sim" / "public.py", "PUBLIC_OK = True\n")
+    _write(root / "mindie_agent" / "sim" / "cohort_accuracy.py", "COHORT_OK = True\n")
+    _write(root / "mindie_agent" / "sim" / "structure.py", "STRUCT_OK = True\n")
+    _write(root / "mindie_agent" / "sim" / "structure_values.py", "SV_OK = True\n")
+    _write(root / "mindie_agent" / "sim" / "structure_contracts.py", "SC_OK = True\n")
+    _write(root / "mindie_agent" / "sim" / "structure_implementations.py", "SI_OK = True\n")
+    _write(root / "mindie_agent" / "sim" / "structure_subgraphs.py", "SS_OK = True\n")
+    _write(root / "mindie_agent" / "sim" / "subgraph_math.py", "SM_OK = True\n")
     for sub in ("__init__", "attention", "fusion", "matrix", "moe", "signatures", "vocabulary"):
-        _write(root / "mindie_sim" / "observed_contracts" / f"{sub}.py", "OK = True\n")
+        _write(root / "mindie_agent" / "sim" / "ir" / f"{sub}.py", "OK = True\n")
     for sub in ("__init__", "scoreboard", "subgraph_parity"):
-        _write(root / "mindie_sim" / "observations" / f"{sub}.py", "OK = True\n")
-    _write(root / "mindie_sim" / "observations" / "communication" / "__init__.py", "OK = True\n")
-    _write(root / "mindie_sim" / "prediction" / "__init__.py", "OK = True\n")
-    _write(root / "mindie_sim" / "prediction" / "program" / "__init__.py", "OK = True\n")
+        _write(root / "mindie_agent" / "sim" / "observations" / f"{sub}.py", "OK = True\n")
+    _write(root / "mindie_agent" / "sim" / "observations" / "communication" / "__init__.py", "OK = True\n")
+    _write(root / "mindie_agent" / "sim" / "observations" / "scoreboard.py",
+           'from .communication import OK\n__all__ = ["OK"]\n')
+    _write(root / "mindie_agent" / "sim" / "prediction" / "__init__.py", "OK = True\n")
+    _write(root / "mindie_agent" / "sim" / "hub" / "__init__.py", "")
     _write(
-        root / "mindie_sim" / "prediction" / "program" / "implementation_registry.py",
-        "class Implementation:\n"
-        "    def __init__(self, module, operators=(), blocks=(), options=()):\n"
-        "        self.module = module\n"
-        "IMPLEMENTATIONS = {\n"
-        '    "ascend_demo_kernel": Implementation(\n'
-        '        "mindie_sim.prediction.operators.demo.kernel", blocks=("demo_block",)\n'
-        "    ),\n"
-        "}\n"
-        "def select(bindings, selector):\n"
-        "    return bindings.get(selector)\n",
+        root / "mindie_agent" / "sim" / "hub" / "leaf_registry.py",
+        "from mindie_agent.sim.prediction.operators.demo.kernel import DEMO_DESCRIPTOR\n"
+        "_DEFAULT_DESCRIPTORS = (DEMO_DESCRIPTOR,)\n",
     )
-    _write(root / "mindie_sim" / "prediction" / "operators" / "__init__.py", "OK = True\n")
-    _write(root / "mindie_sim" / "prediction" / "operators" / "demo" / "__init__.py", "OK = True\n")
+    _write(root / "mindie_agent" / "sim" / "prediction" / "operators" / "__init__.py", "OK = True\n")
+    _write(root / "mindie_agent" / "sim" / "prediction" / "operators" / "demo" / "__init__.py", "OK = True\n")
     _write(
-        root / "mindie_sim" / "prediction" / "operators" / "demo" / "kernel.py",
+        root / "mindie_agent" / "sim" / "prediction" / "operators" / "demo" / "kernel.py",
         "# sm90 is unsupported; Ascend Triton kernel only.\n"
         'TARGET_BACKEND = "ascend"\n'
         "class SourceRef:\n"
@@ -121,10 +120,12 @@ def _build_minimal_valid_repo(root: Path) -> None:
         "SOURCES = (\n"
         f'    SourceRef("vllm-project/vllm-ascend", "{_VALID_REV}", "vllm_ascend/ops/demo.py", "{_VALID_SHA}"),\n'
         ")\n"
-        "def recipes():\n"
-        "    return {}\n",
+        "class DemoLeaf:\n"
+        "    def build_program(self, op, hw):\n"
+        "        return op\n"
+        "DEMO_DESCRIPTOR = LeafKernelDescriptor('demo', frozenset(), frozenset({'ascend_demo_kernel'}), DemoLeaf())\n",
     )
-    _write(root / "tools" / "probe.py", 'from mindie_agent.sim.api import _e\n')
+    _write(root / "mindie_agent" / "sim" / "dev_probe.py", "PROBE_OK = True\n")
 
     manifest = {
         "schema": "mindie-sim.ag015-architecture-manifest/1",
@@ -133,51 +134,52 @@ def _build_minimal_valid_repo(root: Path) -> None:
             {
                 "id": "L0_CONTRACTS",
                 "layer": "L0",
-                "selectors": ["mindie_sim/observed_contracts/**"],
+                "selectors": ["mindie_agent/sim/ir/**"],
                 "allowed_edges": [],
             },
             {
                 "id": "L2_PROGRAM",
                 "layer": "L2",
                 "selectors": [
-                    "mindie_sim/prediction/__init__.py",
-                    "mindie_sim/prediction/program/**",
+                    "mindie_agent/sim/prediction/__init__.py",
+                    "mindie_agent/sim/hub/__init__.py",
                 ],
                 "allowed_edges": ["L0_CONTRACTS"],
             },
             {
                 "id": "L3_OPERATORS",
                 "layer": "L3",
-                "selectors": ["mindie_sim/prediction/operators/**"],
+                "selectors": ["mindie_agent/sim/prediction/operators/**"],
                 "allowed_edges": ["L0_CONTRACTS", "L2_PROGRAM"],
             },
             {
                 "id": "L5_ENTRY",
                 "layer": "L5b",
                 "selectors": [
-                    "mindie_sim/__init__.py",
-                    "mindie_sim/__main__.py",
-                    "mindie_sim/cli/**",
-                    "mindie_sim/api.py",
-                    "mindie_sim/solve.py",
-                    "mindie_sim/export.py",
-                    "mindie_sim/public.py",
-                    "mindie_sim/cohort_accuracy.py",
-                    "mindie_sim/structure.py",
-                    "mindie_sim/structure_values.py",
-                    "mindie_sim/structure_contracts.py",
-                    "mindie_sim/structure_implementations.py",
-                    "mindie_sim/structure_subgraphs.py",
-                    "mindie_sim/subgraph_math.py",
-                    "mindie_sim/observations/**",
+                    "mindie_agent/sim/__init__.py",
+                    "mindie_agent/sim/__main__.py",
+                    "mindie_agent/sim/cli/**",
+                    "mindie_agent/sim/hub/leaf_registry.py",
+                    "mindie_agent/sim/api.py",
+                    "mindie_agent/sim/solve.py",
+                    "mindie_agent/sim/export.py",
+                    "mindie_agent/sim/public.py",
+                    "mindie_agent/sim/cohort_accuracy.py",
+                    "mindie_agent/sim/structure.py",
+                    "mindie_agent/sim/structure_values.py",
+                    "mindie_agent/sim/structure_contracts.py",
+                    "mindie_agent/sim/structure_implementations.py",
+                    "mindie_agent/sim/structure_subgraphs.py",
+                    "mindie_agent/sim/subgraph_math.py",
+                    "mindie_agent/sim/observations/**",
                 ],
-                "allowed_edges": ["L0_CONTRACTS", "L2_PROGRAM", "L3_OPERATORS"],
+                "allowed_edges": ["L0_CONTRACTS", "L2_PROGRAM", "L3_OPERATORS", "DEV_TOOLS"],
             },
             {
                 "id": "DEV_TOOLS",
                 "layer": "DEV",
-                "selectors": ["tools/**"],
-                "allowed_edges": ["L0_CONTRACTS", "L2_PROGRAM", "L3_OPERATORS", "L5_ENTRY"],
+                "selectors": ["mindie_agent/sim/dev_probe.py"],
+                "allowed_edges": ["L0_CONTRACTS", "L2_PROGRAM", "L3_OPERATORS"],
             },
         ],
     }
@@ -197,7 +199,7 @@ def _build_minimal_valid_repo(root: Path) -> None:
         "    DEV_TOOLS --> L0_CONTRACTS",
         "    DEV_TOOLS --> L2_PROGRAM",
         "    DEV_TOOLS --> L3_OPERATORS",
-        "    DEV_TOOLS --> L5_ENTRY",
+        "    L5_ENTRY --> DEV_TOOLS",
     ])
     doc = (
         "# Architecture\n\n"
@@ -213,6 +215,7 @@ def _build_minimal_valid_repo(root: Path) -> None:
     _write(root / "docs" / "architecture" / "mindie-sim.md", doc)
 
 
+@pytest.mark.case_timeout(30)
 def test_ag015_real_repo_passes_and_ratchet_zero_ceilings_locked() -> None:
     expected_ceilings = (
         "AG015_MAX_UNMAPPED_MODULES",
@@ -256,7 +259,7 @@ def test_ag015_minimal_fixture_passes_and_bare_tree_fails_closed(tmp_path: Path)
     assert ag015.check_ag015(proj) == ()
 
     bare = tmp_path / "bare"
-    _write(bare / "mindie_sim" / "lone.py", "X = 1\n")
+    _write(bare / "mindie_agent" / "sim" / "lone.py", "X = 1\n")
     bare_findings = ag015.check_ag015(bare)
     assert any(v.rule == "AG015-A" and "docs/architecture/mindie-sim.md" in v.message for v in bare_findings)
 
@@ -267,9 +270,9 @@ def test_ag015_a_catches_unmapped_phantom_overlap_mermaid_edge_and_bilingual_dri
     # 1. Unmapped python, json, and nested build/ data file
     proj = tmp_path / "unmapped"
     _build_minimal_valid_repo(proj)
-    _write(proj / "mindie_sim" / "unmapped_mod.py", "X = 1\n")
-    _write(proj / "data" / "abi" / "orphan.json", "{}\n")
-    _write(proj / "data" / "primitives" / "build" / "table.json", "{}\n")
+    _write(proj / "mindie_agent" / "sim" / "unmapped_mod.py", "X = 1\n")
+    _write(proj / "mindie_agent" / "sim" / "_data" / "abi" / "orphan.json", "{}\n")
+    _write(proj / "mindie_agent" / "sim" / "_data" / "primitives" / "build" / "table.json", "{}\n")
     rc = arch_gov.main(["--root", str(proj)])
     out = capsys.readouterr().out
     assert rc == arch_gov.EXIT_VIOLATIONS
@@ -280,64 +283,64 @@ def test_ag015_a_catches_unmapped_phantom_overlap_mermaid_edge_and_bilingual_dri
     _build_minimal_valid_repo(proj2)
     doc_path = proj2 / "docs" / "architecture" / "mindie-sim.md"
     doc_txt = doc_path.read_text(encoding="utf-8")
-    doc_txt = doc_txt.replace('"tools/**"', '"tools/**", "mindie_sim/nonexistent_phantom.py", "mindie_sim/api.py"')
+    doc_txt = doc_txt.replace('"mindie_agent/sim/dev_probe.py"', '"mindie_agent/sim/dev_probe.py", "mindie_agent/sim/nonexistent_phantom.py", "mindie_agent/sim/api.py"')
     doc_txt = doc_txt.replace("    L2_PROGRAM --> L0_CONTRACTS\n", "")
     _write(doc_path, doc_txt)
     findings = ag015.check_ag015(proj2)
     msgs = [v.message for v in findings if v.rule == "AG015-A"]
     assert any("phantom" in m for m in msgs)
-    assert any("matches multiple selectors" in m and "mindie_sim/api.py" in m for m in msgs)
+    assert any("matches multiple selectors" in m and "mindie_agent/sim/api.py" in m for m in msgs)
     assert any("L2_PROGRAM -> L0_CONTRACTS" in m for m in msgs)
 
-    # 3. Forbidden cross-subsystem import edges (direct, import_module, from mindie_sim, tools) & aliased TYPE_CHECKING
+    # 3. Forbidden cross-subsystem import edges (direct, import_module, from mindie_agent.sim, dev_probe) & aliased TYPE_CHECKING
     proj3 = tmp_path / "bad_edge"
     _build_minimal_valid_repo(proj3)
     _write(
-        proj3 / "mindie_sim" / "observed_contracts" / "attention.py",
+        proj3 / "mindie_agent" / "sim" / "ir" / "attention.py",
         "from typing import TYPE_CHECKING as TC\n"
         "import importlib\n"
         "if TC:\n"
-        "    from mindie_sim.prediction.operators.demo import kernel\n"
-        "from mindie_sim import api\n"
-        "import tools.probe\n"
-        'def go(): return importlib.import_module("mindie_sim.cli")\n',
+        "    from mindie_agent.sim.prediction.operators.demo import kernel\n"
+        "from mindie_agent.sim import api\n"
+        "import mindie_agent.sim.dev_probe\n"
+        'def go(): return importlib.import_module("mindie_agent.sim.cli")\n',
     )
     findings3 = [v for v in ag015.check_ag015(proj3) if v.rule == "AG015-A"]
     assert not any("demo.kernel" in v.message for v in findings3)
     assert any("L0_CONTRACTS -> L5_ENTRY" in v.message and 'mindie_agent.sim.api' in v.message for v in findings3)
     assert any("L0_CONTRACTS -> L5_ENTRY" in v.message and 'mindie_agent.sim.cli' in v.message for v in findings3)
-    assert any("L0_CONTRACTS -> DEV_TOOLS" in v.message and "tools.probe" in v.message for v in findings3)
+    assert any("L0_CONTRACTS -> DEV_TOOLS" in v.message and "mindie_agent.sim.dev_probe" in v.message for v in findings3)
 
     # 4. Chained Mermaid edge in bilingual mirror & wildcard recursive selector matching
     proj4 = tmp_path / "bilingual"
     _build_minimal_valid_repo(proj4)
     en_doc = (proj4 / "docs" / "architecture" / "mindie-sim.md").read_text(encoding="utf-8").replace(
-        "DEV_TOOLS --> L5_ENTRY", "DEV_TOOLS --> L5_ENTRY\n    L0_CONTRACTS --> Ghost --> DEV_TOOLS",
+        "L5_ENTRY --> DEV_TOOLS", "L5_ENTRY --> DEV_TOOLS\n    L0_CONTRACTS --> Ghost --> DEV_TOOLS",
     )
     _write(proj4 / "docs" / "architecture" / "mindie-sim.en.md", en_doc)
     findings4 = ag015.check_ag015(proj4)
     assert any(v.rule == "AG015-A" and "mindie-sim.en.md" in v.message for v in findings4)
-    assert ag015._match_selector("mindie_sim/prediction/operators/demo/kernel.py", "mindie_sim/prediction/op*/**")
+    assert ag015._match_selector("mindie_agent/sim/prediction/operators/demo/kernel.py", "mindie_agent/sim/prediction/op*/**")
 
 
-def test_ag015_b_catches_unreviewed_all_barrel_unwitnessed_impl_dead_hook_and_collisions(
+def test_ag015_b_catches_unreviewed_exports_unregistered_leaves_and_collisions(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
     # 1. Unreviewed __all__, pure barrel hiding zombie, unread JSON cannot forge witness, tools/ cannot rescue
     proj = tmp_path / "barrel_and_all"
     _build_minimal_valid_repo(proj)
-    init_path = proj / "mindie_sim" / "__init__.py"
+    init_path = proj / "mindie_agent" / "sim" / "__init__.py"
     bad_all = [*sorted(ag015.PUBLIC_ENTRYPOINT_CONTRACT["init_all"]), "sneaky_zombie"]
     init_path.write_text(
         re.sub(r"^__all__ = .*$", f"__all__ = {bad_all!r}", init_path.read_text(encoding="utf-8"), flags=re.M),
         encoding="utf-8",
     )
-    _write(proj / "mindie_sim" / "prediction" / "operators" / "demo" / "zombie.py", "Z = 1\n")
+    _write(proj / "mindie_agent" / "sim" / "prediction" / "operators" / "demo" / "zombie.py", "Z = 1\n")
     _write(
-        proj / "mindie_sim" / "prediction" / "operators" / "demo" / "__init__.py",
+        proj / "mindie_agent" / "sim" / "prediction" / "operators" / "demo" / "__init__.py",
         "from .zombie import Z\n__all__ = ['Z']\n",
     )
-    _write(proj / "mindie_sim" / "cli" / "unused.json", '{"note": "ghost_key"}\n')
+    _write(proj / "mindie_agent" / "sim" / "cli" / "unused.json", '{"note": "ghost_key"}\n')
     _write(proj / "tools" / "probe.py", 'from mindie_agent.sim.prediction.operators.demo.zombie import Z\n')
     rc = arch_gov.main(["--root", str(proj)])
     out = capsys.readouterr().out
@@ -346,38 +349,19 @@ def test_ag015_b_catches_unreviewed_all_barrel_unwitnessed_impl_dead_hook_and_co
     assert "sneaky_zombie" in out
     assert 'mindie_agent.sim.prediction.operators.demo.zombie' in out
 
-    # 2. Unwitnessed alias, dead hook not rescued by uncalled fn, missing lower_op, aliased import_module, collision
-    proj2 = tmp_path / "impl_and_hook"
+    # An unresolved descriptor and an aliased dynamic import fail closed.
+    proj2 = tmp_path / "descriptor_and_collision"
     _build_minimal_valid_repo(proj2)
-    reg_path = proj2 / "mindie_sim" / "prediction" / "program" / "implementation_registry.py"
+    reg_path = proj2 / "mindie_agent" / "sim" / "hub" / "leaf_registry.py"
     reg_path.write_text(
-        "class Implementation:\n"
-        "    def __init__(self, module, operators=(), blocks=(), options=()):\n"
-        "        self.module = module\n"
-        "IMPLEMENTATIONS: dict[str, Implementation] = {\n"
-        '    "ascend_demo_kernel": Implementation(\n'
-        '        module="mindie_sim.prediction.operators.demo.kernel", operators=("demo_op",)\n'
-        "    ),\n"
-        '    "ghost_key": Implementation(\n'
-        '        module="mindie_sim.prediction.operators.demo.kernel", blocks=("demo_block",)\n'
-        "    ),\n"
-        "}\n"
-        "def select(bindings, selector):\n"
-        "    return bindings.get(selector)\n",
+        reg_path.read_text(encoding="utf-8").replace(
+            "_DEFAULT_DESCRIPTORS = (DEMO_DESCRIPTOR,)",
+            "_DEFAULT_DESCRIPTORS = (DEMO_DESCRIPTOR, UNKNOWN_DESCRIPTOR, DEMO_DESCRIPTOR)",
+        ),
         encoding="utf-8",
     )
-    _write(proj2 / "mindie_sim" / "cli" / "unused.json", '{"note": "ghost_key"}\n')
-    _write(proj2 / "mindie_sim" / "cli" / "export" / "__init__.py", "OK = True\n")
-    _write(
-        proj2 / "mindie_sim" / "cli" / "__init__.py",
-        "from mindie_sim.prediction.program import implementation_registry as reg\n"
-        "def main():\n"
-        '    return reg.select({"demo_op": "ascend_demo_kernel"}, "demo_op")\n'
-        "def _never_called():\n"
-        '    s = reg.select({"demo_op": "ascend_demo_kernel"}, "demo_op")\n'
-        "    return s.module.wrap(1)\n",
-    )
-    kern_path = proj2 / "mindie_sim" / "prediction" / "operators" / "demo" / "kernel.py"
+    _write(proj2 / "mindie_agent" / "sim" / "cli" / "export" / "__init__.py", "OK = True\n")
+    kern_path = proj2 / "mindie_agent" / "sim" / "prediction" / "operators" / "demo" / "kernel.py"
     kern_path.write_text(
         kern_path.read_text(encoding="utf-8")
         + "from importlib import import_module as dyn_load\n"
@@ -387,9 +371,8 @@ def test_ag015_b_catches_unreviewed_all_barrel_unwitnessed_impl_dead_hook_and_co
     )
     findings2 = ag015.check_ag015(proj2)
     b_msgs = [v.message for v in findings2 if v.rule == "AG015-B"]
-    assert any("ghost_key" in m and "no rooted production selector witness" in m for m in b_msgs)
-    assert any("missing mandatory lower_op()" in m for m in b_msgs)
-    assert any("governed hook 'wrap'" in m for m in b_msgs)
+    assert any("statically imported descriptor" in m for m in b_msgs)
+    assert any("DEMO_DESCRIPTOR is duplicate or undefined" in m for m in b_msgs)
     assert any("open-ended dynamic import_module" in m for m in b_msgs)
     assert any("collides with package" in m for m in b_msgs)
 
@@ -399,19 +382,19 @@ def test_ag015_c_catches_foreign_hw_reassignments_bad_repos_profiles_and_allows_
 ) -> None:
     proj = tmp_path / "foreign_hw"
     _build_minimal_valid_repo(proj)
-    _write(proj / "mindie_sim" / "backends" / "nvidia.py", "PROFILE = {}\n")
+    _write(proj / "mindie_agent" / "sim" / "backends" / "nvidia.py", "PROFILE = {}\n")
     _write(
-        proj / "mindie_sim" / "backends" / "profiles" / "hopper.json",
+        proj / "mindie_agent" / "sim" / "backends" / "profiles" / "hopper.json",
         '{"backend": "cuda", "compute_capability": "sm90"}\n',
     )
     _write(
-        proj / "mindie_sim" / "prediction" / "operators" / "vector" / "fast_norm.py",
+        proj / "mindie_agent" / "sim" / "prediction" / "operators" / "vector" / "fast_norm.py",
         'SRC = "csrc/kernels/rmsnorm_kernel.cu"\n'
         "def lower_op(op):\n"
         "    return op\n",
     )
     _write(
-        proj / "mindie_sim" / "prediction" / "operators" / "demo" / "kernel.py",
+        proj / "mindie_agent" / "sim" / "prediction" / "operators" / "demo" / "kernel.py",
         'TARGET_BACKEND = "ascend"\n'
         'TARGET_BACKEND = "cuda"\n'
         "class SourceRef:\n"
@@ -422,8 +405,10 @@ def test_ag015_c_catches_foreign_hw_reassignments_bad_repos_profiles_and_allows_
         f'    SourceRef("vllm-project/vllm-ascend-cuda", "{_VALID_REV}", "../external/kernel.cpp", "{_VALID_SHA}"),\n'
         "    extra(),\n"
         ")\n"
-        "def recipes():\n"
-        "    return {}\n",
+        "class DemoLeaf:\n"
+        "    def build_program(self, op, hw):\n"
+        "        return op\n"
+        "DEMO_DESCRIPTOR = LeafKernelDescriptor('demo', frozenset(), frozenset({'ascend_demo_kernel'}), DemoLeaf())\n",
     )
     rc = arch_gov.main(["--root", str(proj)])
     out = capsys.readouterr().out
@@ -440,8 +425,8 @@ def test_ag015_c_catches_foreign_hw_reassignments_bad_repos_profiles_and_allows_
 
 def test_ag015_unconditional_non_subtraction_and_ci_scope_contract() -> None:
     v_a = arch_gov.Violation("AG015-A", PurePosixPath("docs/architecture/mindie-sim.md"), 1, "fp_a", "unmapped")
-    v_b = arch_gov.Violation("AG015-B", PurePosixPath("mindie_sim/foo.py"), 1, "fp_b", "unreachable")
-    v_c = arch_gov.Violation("AG015-C", PurePosixPath("mindie_sim/backends/nvidia.py"), 1, "fp_c", "foreign")
+    v_b = arch_gov.Violation("AG015-B", PurePosixPath("mindie_agent/sim/foo.py"), 1, "fp_b", "unreachable")
+    v_c = arch_gov.Violation("AG015-C", PurePosixPath("mindie_agent/sim/backends/nvidia.py"), 1, "fp_c", "foreign")
     findings = (v_a, v_b, v_c)
 
     assert arch_gov.filter_allowlisted(findings) == findings

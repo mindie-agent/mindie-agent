@@ -12,7 +12,7 @@
 
 [Role] Make cache allocation, updates and attention consume the same row ABI,
   and bind declared store/load calls to one resolved logical/GM/on-chip/HBM
-  access. Undeclared legacy calls retain their previous byte semantics.
+  access. External write-through calls declare byte-granular geometry.
 [Invariants] BF16 input bytes are not relabelled as packed output bytes. A
   declared on-chip source read is not HBM traffic; an unresolved source is.
   Retained write lines defer exactly their dirty prefix. Written lines beyond
@@ -22,34 +22,135 @@
 [Side-Effect Policy] Adds immutable graph operators to a local builder and
   commits the caller-supplied CacheState in graph order.
 """
+from __future__ import annotations
+
+import json
+from collections import deque
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from math import ceil
-from collections import deque
-import json
+from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, Unpack, runtime_checkable
 
 from mindie_agent.sim.catalog.cache import cache_row_parts
 from mindie_agent.sim.catalog.cache_format import (
-    CacheFormat, _lookup_region_decl, cache_format,
+    CacheFormat,
+    _lookup_region_decl,
+    cache_format,
 )
 from mindie_agent.sim.catalog.cache_index import index_row_parts
 from mindie_agent.sim.catalog.cache_pools import exact_element_bytes
-from mindie_agent.sim.catalog.ops import cache_store_op
+from mindie_agent.sim.ir import op_enums
+from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.op_contracts import CacheRepresentation
+from mindie_agent.sim.ir.op_domain_contracts import MemoryAccessDeclaration
+from mindie_agent.sim.ir.op_execution_contracts import (
+    OpAttentionContract,
+    OpExecutionContract,
+    OpMemoryContract,
+    OpMoeContract,
+)
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.cache_execution import (
-    CacheAccessOperation, CacheAccessRequest, CacheExecution, CacheTypedView,
+    CacheAccessOperation,
+    CacheAccessRequest,
+    CacheExecution,
+    CacheTypedView,
 )
 from mindie_agent.sim.prediction.cache_path import (
-    CacheAccessGeometry, CacheGeometry, CachePolicy, CacheState,
+    CacheAccessGeometry,
+    CacheGeometry,
+    CachePolicy,
+    CacheState,
 )
 from mindie_agent.sim.prediction.engine import Event
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import PlainJsonValue
 from mindie_agent.sim.schema.operators import OpSpec
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.schema.model import ModelSpec
+    from mindie_agent.sim.schema.model_types import LayerPlan
+
+    from .cache_execution import CacheAccessBinding
+    from .cache_path import CacheAccessResult
+    from .engine import Allocation, Engine
+    from .lowering import BuilderCoordinates
+
+    class _CacheProducer(Protocol):
+        @property
+        def prefix(self) -> str: ...
+
+        @property
+        def model(self) -> ModelSpec: ...
+
+        @property
+        def common(self) -> BuilderCoordinates | Mapping[str, int | str | tuple[str, ...]]: ...
+
+        def add(self, op: OpSpec, /) -> str | None: ...
+
+    class _CacheProgramBuilder(_CacheProducer, Protocol):
+        @property
+        def ops(self) -> list[OpSpec]: ...
+
+    _DependencyBinding = tuple[Literal["internal"], str, str] | tuple[Literal["external"], str, Event]
+
+    class _CacheLaunch(TypedDict):
+        name: str
+        request: CacheAccessRequest
+        internal: tuple[str, ...]
+        external: tuple[Event, ...]
+        ready: tuple[Event, ...]
+        source: Event | None
+        source_internal: str | None
+        source_role: str | None
+        dep_bindings: tuple[_DependencyBinding, ...]
+
+    class _StateAccessOptions(TypedDict, total=False):
+        request_id: str
+        stage: int
+        layer: int
+        rank: int | None
+        scope: str
+        state_version: int | str | None
+        source: Event | None
+        reader: Event | str | None
+        grant: Allocation | str | None
+        decision: str | None
+        last_use: Event | str | None
+        binding: CacheAccessBinding | None
+
+@runtime_checkable
+class _CacheStateOwner(Protocol):
+    @property
+    def cache_state(self) -> CacheState | None: ...
+
+
+@runtime_checkable
+class _LayerPlanOwner(Protocol):
+    @property
+    def plan(self) -> LayerPlan | None: ...
+
+
+@runtime_checkable
+class _PhaseOwner(Protocol):
+    @property
+    def phase(self) -> str | None: ...
+
 
 SOURCE_RESIDENCY = frozenset({"unresolved", "on_chip"})
 _GROUP_QUANT_OPS_PER_ELEMENT = 4
+_EXECUTION_HISTORY_LIMIT = 64
 
 
-def cache_identity(region, *, layer=None, request=None, block=None, rank=None,
-                   storage=None):
+def cache_identity(
+    region: str,
+    *,
+    layer: PlainJsonValue = None,
+    request: PlainJsonValue = None,
+    block: PlainJsonValue = None,
+    rank: PlainJsonValue = None,
+    storage: PlainJsonValue = None,
+) -> str:
     """Build an unambiguous data identity for a reusable cache object.
 
     Every supplied reuse axis is encoded with JSON, so requests ``a`` and ``b``
@@ -58,7 +159,7 @@ def cache_identity(region, *, layer=None, request=None, block=None, rank=None,
     """
     if not isinstance(region, str) or not region:
         raise ModelingError("cache_identity_region_must_be_nonempty_string")
-    fields = {"region": region}
+    fields: dict[str, PlainJsonValue] = {"region": region}
     for name, value in (("layer", layer), ("request", request), ("block", block),
                         ("rank", rank), ("storage", storage)):
         if value is not None:
@@ -72,7 +173,9 @@ def cache_identity(region, *, layer=None, request=None, block=None, rank=None,
         raise ModelingError(f"cache_identity_is_not_json_serializable:{exc}") from exc
 
 
-def _effective_geometry(geometry, state):
+def _effective_geometry(
+    geometry: CacheGeometry | None, state: CacheState | None
+) -> CacheGeometry | None:
     if state is not None and not isinstance(state, CacheState):
         raise ModelingError("cache_state_must_be_cache_state")
     if geometry is not None:
@@ -84,18 +187,23 @@ def _effective_geometry(geometry, state):
     return None if state is None else state.geometry
 
 
-def _resolve_state(builder, state, geometry):
+def _attached_state(builder: _CacheProducer) -> CacheState | None:
+    attached = builder.cache_state if isinstance(builder, _CacheStateOwner) else None
+    if attached is not None and not isinstance(attached, CacheState):
+        raise ModelingError("builder_cache_state_must_be_cache_state")
+    return attached
+
+
+def _resolve_state(
+    builder: _CacheProducer, state: CacheState | None, geometry: CacheGeometry
+) -> CacheState:
     if state is not None:
-        return state, "explicit_state"
-    attached = getattr(builder, "cache_state", None)
-    if attached is not None:
-        if not isinstance(attached, CacheState):
-            raise ModelingError("builder_cache_state_must_be_cache_state")
-        return attached, "builder_cache_state"
-    return CacheState(geometry), "ephemeral_cold"
+        return state
+    attached = _attached_state(builder)
+    return attached if attached is not None else CacheState(geometry)
 
 
-def _identity(identity, region):
+def _identity(identity: str | None, region: str) -> tuple[str, bool]:
     if identity is None:
         # No reusable storage/block identity was supplied. A unique cold key
         # would still fill shared state, so this path must never look up, fill
@@ -106,80 +214,141 @@ def _identity(identity, region):
     return identity, False
 
 
-def _access_metadata(result, resolution, fmt, row_bytes, geometry, region, *,
-                     source_bytes=None, source_residency=None, write_policy=None,
-                     execution_gap=False):
-    metadata = [
-        ("cache_access", result.to_dict()),
-        ("cache_resolution", resolution),
-        ("cache_geometry", {
-            "capacity_bytes": geometry.capacity_bytes,
-            "line_bytes": geometry.line_bytes,
-            "transfer_bytes": geometry.transfer_bytes,
-            "staging_lines": geometry.staging_lines,
-        }),
-        ("cache_row_bytes", row_bytes),
-        ("cache_format", {
-            "region": region, "dtype": fmt.dtype,
-            "group_size": fmt.group_size, "scale_dtype": fmt.scale_dtype,
-            "suffix_elements": fmt.suffix_elements,
-            "suffix_dtype": fmt.suffix_dtype,
-            "packed_elements": fmt.packed_elements,
-        }),
-        ("cache_traffic_basis",
-         "logical_row_bytes_then_GM_granule_then_next_level_lines"),
-        # Both executable projections carry the same ledger. The write
-        # program/OpSpec consumes hbm_write_bytes; state flush consumes the
-        # dirty prefix. direct + writeback equals hbm_write by construction.
-        ("cache_hbm_write_ledger", {
-            "direct_write_bytes": result.direct_write_bytes,
-            "writeback_bytes": result.writeback_bytes,
-            "hbm_write_bytes": result.hbm_write_bytes,
-        }),
-    ]
-    if source_bytes is not None:
-        metadata.append(("cache_source_read_bytes", source_bytes))
-    if source_residency is not None:
-        metadata.append(("cache_source_residency", source_residency))
-    if write_policy is not None:
-        metadata.append(("cache_write_policy", write_policy))
-    if result.cold_path:
-        metadata.append(("cache_cold_path", "unidentified_storage"))
-    if execution_gap:
-        metadata.append((
-            "cache_execution_gap",
-            "static_graph_records_work_but_requires_CacheLowering.execute_"
-            "or_CacheAccessProgram_for_ready_staging_allocation"))
-    return tuple(metadata)
+def _cache_dtype(value: str) -> DTypeCode:
+    match value.strip().lower():
+        case "float16":
+            return DTypeCode.FP16
+        case "bfloat16":
+            return DTypeCode.BF16
+        case "float32":
+            return DTypeCode.FP32
+        case "fp8":
+            return DTypeCode.FP8_E4M3
+        case "e8m0":
+            return DTypeCode.FP8_E8M0
+        case "fp4":
+            return DTypeCode.FP4_E2M1
+        case "hif8":
+            return DTypeCode.HIFLOAT8
+        case "w8a8":
+            return DTypeCode.INT8
+        case "w4a8":
+            return DTypeCode.INT4
+        case "mx_fp8" | "mxfp8_e4m3":
+            return DTypeCode.MXFP8
+        case "mx_fp4" | "mxfp4_e2m1":
+            return DTypeCode.MXFP4
+        case normalized:
+            return DTypeCode(normalized)
 
 
-def _builder_context(builder):
+def _cache_kind(region: str, *, write: bool) -> op_enums.CacheKind:
+    match region:
+        case "gqa_kv" | "gqa_kv_key" | "gqa_kv_value":
+            return "gqa"
+        case "mla_kv":
+            return "mla"
+        case "compressed_kv":
+            return "latent"
+        case "window":
+            return "swa"
+        case "index_k":
+            return "index_store" if write else "indexer"
+        case "index_scale" | "index_scales":
+            return "index_scale_store" if write else "indexer"
+        case "conv_state" | "ssm_state" | "recurrent_state":
+            return "recurrent"
+        case "index_pool_tail" | "engram":
+            return region
+        case _:
+            return "cache"
+
+
+def _cache_execution(
+    cache_kind: op_enums.CacheKind,
+    region: str,
+    fmt: CacheFormat,
+    row_bytes: int,
+    *,
+    source_residency: str | None = None,
+    logical_write_bytes: Slot[int] = EMPTY_SLOT,
+) -> OpExecutionContract:
+    representation = Slot.of(CacheRepresentation(
+        region=region,
+        dtype=_cache_dtype(fmt.dtype),
+        scale_dtype=Slot.of(_cache_dtype(fmt.scale_dtype)) if fmt.group_size else EMPTY_SLOT,
+        suffix_dtype=Slot.of(_cache_dtype(fmt.suffix_dtype)) if fmt.suffix_elements else EMPTY_SLOT,
+        group_size=Slot.of(fmt.group_size),
+        suffix_elements=Slot.of(fmt.suffix_elements),
+        packed_elements=Slot.of(fmt.packed_elements),
+        row_bytes=Slot.of(row_bytes),
+    ))
+    return OpExecutionContract(
+        attention=OpAttentionContract(
+            cache_kind=Slot.of(cache_kind),
+            cache_visible=Slot.of(True),
+            cache_format=representation,
+            cache_representation=representation if source_residency is not None else EMPTY_SLOT,
+        ),
+        memory=OpMemoryContract(
+            cache_row_bytes=Slot.of(float(row_bytes)),
+            cache_source_residency=Slot.of(op_enums.parse_memory_residency(source_residency)) if source_residency is not None else EMPTY_SLOT,
+            memory_accesses=(MemoryAccessDeclaration(
+                region, "write", float(logical_write_bytes.value), residency=Slot.of("cache"),
+            ),) if logical_write_bytes.present else (),
+        ),
+        moe=OpMoeContract(shared_owner=Slot.of(False)),
+    )
+
+
+def _cache_placement(
+    common: BuilderCoordinates | Mapping[str, int | str | tuple[str, ...]],
+) -> tuple[str, int, int, tuple[str, ...]]:
+    phase, stage, layer, requests = common["phase"], common["stage"], common["layer"], common["requests"]
+    if not (isinstance(phase, str) and isinstance(stage, int)
+            and isinstance(layer, int) and isinstance(requests, tuple)):
+        raise ModelingError("cache_placement_requires_phase_stage_layer_and_requests")
+    return phase, stage, layer, requests
+
+
+def _builder_context(builder: _CacheProducer) -> tuple[LayerPlan | None, str | None]:
     """Resolve ``(plan, phase)`` from a Builder or minimal cache producer."""
-    common = getattr(builder, "common", None) or {}
-    phase = getattr(builder, "phase", None) or common.get("phase")
-    plan = getattr(builder, "plan", None)
+    common = builder.common
+    phase = builder.phase if isinstance(builder, _PhaseOwner) else None
+    if not phase:
+        common_phase = common.get("phase")
+        phase = common_phase if isinstance(common_phase, str) else None
+    plan = builder.plan if isinstance(builder, _LayerPlanOwner) else None
     if plan is None and "layer" in common:
         layer = common["layer"]
-        for candidate in getattr(builder.model, "layer_plans", ()):
-            if getattr(candidate, "index", None) == layer:
+        for candidate in builder.model.layer_plans:
+            if candidate.index == layer:
                 plan = candidate
                 break
     return plan, phase
 
 
-def _region_format_and_parts(model, region, width, *, plan=None, phase=None):
+def _region_format_and_parts(
+    model: ModelSpec,
+    region: str,
+    width: int,
+    *,
+    plan: LayerPlan | None = None,
+    phase: str | None = None,
+) -> tuple[CacheFormat, tuple[int, int, int]]:
     """Resolve ``(CacheFormat, (payload, scale, padding))`` for one region."""
+    owner = Slot.of(plan) if plan is not None else EMPTY_SLOT
+    cache_phase = phase or ""
     if region == "index_k":
-        metadata = dict(getattr(model, "metadata", ()) or ())
-        if _lookup_region_decl(metadata, "index_k", plan=plan, phase=phase) is not None:
-            fmt = cache_format(model, "index_k", plan=plan, phase=phase)
+        if _lookup_region_decl(model, "index_k", plan=owner, phase=cache_phase).present:
+            fmt = cache_format(model, "index_k", plan=owner, phase=cache_phase)
             return fmt, fmt.row_parts(int(width))
-        quant = getattr(model, "quant", None)
-        idx_dtype = str(
-            (getattr(quant, "index_dtype", "") if quant is not None else "") or "bf16"
-        ).strip().lower()
+        quant = model.quant.value if model.quant.present else None
+        declared_dtype = quant.index_dtype if quant is not None else None
+        # Match index_row_parts for models whose index is unquantized.
+        idx_dtype = str(declared_dtype).strip().lower() if declared_dtype else "bf16"
         idx_scale = str(
-            (getattr(quant, "index_scale_dtype", "") if quant is not None else "") or "none"
+            (quant.index_scale_dtype if quant is not None else "") or "none"
         ).strip().lower()
         has_scale = bool(idx_scale and idx_scale != "none")
         if int(width) <= 0:
@@ -188,12 +357,12 @@ def _region_format_and_parts(model, region, width, *, plan=None, phase=None):
             CacheFormat(idx_dtype, int(width), idx_scale)
             if has_scale else CacheFormat(idx_dtype)
         )
-        return fmt, index_row_parts(model, int(width), plan=plan, phase=phase)
-    fmt = cache_format(model, region, plan=plan, phase=phase)
-    return fmt, cache_row_parts(model, region, int(width), plan=plan, phase=phase)
+        return fmt, index_row_parts(model, int(width), plan=owner, phase=cache_phase)
+    fmt = cache_format(model, region, plan=owner, phase=cache_phase)
+    return fmt, cache_row_parts(model, region, int(width), plan=owner, phase=cache_phase)
 
 
-def _grouped_conversion_ops(rows, width, fmt):
+def _grouped_conversion_ops(rows: int, width: int, fmt: CacheFormat) -> int:
     """Vector conversion ops for grouped quantization, excluding unquantized suffix."""
     quantized = width - fmt.suffix_elements
     if quantized < 0:
@@ -202,8 +371,16 @@ def _grouped_conversion_ops(rows, width, fmt):
     return rows * (_GROUP_QUANT_OPS_PER_ELEMENT * quantized + groups)
 
 
-def _commit_access(state, identity, rows, row_bytes, *, write, policy,
-                   access_geometry=None):
+def _commit_access(
+    state: CacheState,
+    identity: str,
+    rows: int,
+    row_bytes: int,
+    *,
+    write: bool,
+    policy: CachePolicy,
+    access_geometry: CacheAccessGeometry | None = None,
+) -> CacheAccessResult:
     """Run one synchronous cache access through the exact declared geometry."""
     if access_geometry is None:
         if rows > 0 and row_bytes > 0:
@@ -221,81 +398,32 @@ def _commit_access(state, identity, rows, row_bytes, *, write, policy,
     return reservation.result
 
 
-def _legacy_store(builder, name, deps, rows, width, region, fmt, row_bytes):
-    """Preserve the pre-cache-level byte semantics of an undeclared call."""
-    common = builder.common
-    stored = rows * row_bytes
-    source = rows * exact_element_bytes(width, builder.model.activation_dtype)
-    legacy = (
-        ("cache_resolution", "legacy_no_cache_declaration"),
-        ("cache_legacy_semantics", True),
-        ("cache_traffic_basis", "legacy_logical_source_plus_stored_bytes"),
-        ("cache_format", {
-            "region": region, "dtype": fmt.dtype,
-            "group_size": fmt.group_size, "scale_dtype": fmt.scale_dtype,
-            "suffix_elements": fmt.suffix_elements,
-            "suffix_dtype": fmt.suffix_dtype,
-            "packed_elements": fmt.packed_elements,
-        }),
-    )
-    if not fmt.group_size:
-        # Preserve plain cache_store row ABI while charging activation-width
-        # source reads separately from narrower packed destination writes.
-        op = cache_store_op(
-            op_id=builder.prefix + "." + name, deps=tuple(deps),
-            stage=common["stage"], layer=common["layer"], requests=common["requests"],
-            phase=common["phase"], recipe="kv_store" if name == "cache" else name, rows=rows, row_bytes=row_bytes,
-            dtype=fmt.dtype, kind=name, metadata=legacy,
-        )
-        if source != stored:
-            op = replace(
-                op,
-                hbm_bytes=float(source + stored),
-                mte2_bytes=float(source),
-            )
-        builder.add(op)
-        return op.op_id
-    operations = _grouped_conversion_ops(rows, width, fmt)
-    op = OpSpec(
-        op_id=builder.prefix + "." + name, family="cache_store",
-        phase=common["phase"], stage=common["stage"], layer=common["layer"],
-        requests=common["requests"], semantic_shape=(rows, width),
-        local_shape=(rows, width), padded_shape=(rows, width),
-        launch_shape=(rows, width), vector_ops=float(operations),
-        hbm_bytes=float(source + stored), mte2_bytes=float(source),
-        mte3_bytes=float(stored), deps=tuple(deps), recipe="kv_store" if name == "cache" else name,
-        dtype=builder.model.activation_dtype,
-        metadata=legacy + (
-            ("cache_kind", name), ("cache_visible", True), ("shared_owner", False),
-            ("cache_representation", {
-                "region": region, "dtype": fmt.dtype,
-                "group_size": fmt.group_size, "scale_dtype": fmt.scale_dtype,
-                "row_bytes": row_bytes,
-                "producer": "analytic_group_quantization_and_cache_write",
-                "source_kernel_identity": "not_established",
-            }),
-        ),
-    )
-    builder.add(op)
-    return op.op_id
-
-
-def _store_cache_aware(builder, name, deps, rows, width, region, fmt, row_bytes, *,
-                       state, geometry, identity, policy, source_residency,
-                       access_geometry=None):
+def _store_cache_aware(
+    builder: _CacheProducer,
+    name: str,
+    deps: Iterable[str],
+    rows: int,
+    width: int,
+    region: str,
+    fmt: CacheFormat,
+    row_bytes: int,
+    *,
+    state: CacheState | None,
+    geometry: CacheGeometry,
+    identity: str | None,
+    policy: CachePolicy,
+    source_residency: str,
+    access_geometry: CacheAccessGeometry | None = None,
+) -> str:
     common = builder.common
     source = rows * exact_element_bytes(width, builder.model.activation_dtype)
-    resolved_state, resolution = _resolve_state(builder, state, geometry)
+    resolved_state = _resolve_state(builder, state, geometry)
     access_identity, cold = _identity(identity, region)
     access_policy = replace(policy, cold=cold)
     result = _commit_access(
         resolved_state, access_identity, rows, row_bytes, write=True,
         policy=access_policy, access_geometry=access_geometry,
     )
-    if result.cold_path and policy.write_policy == "write_back":
-        effective_write_policy = "cold_materialize"
-    else:
-        effective_write_policy = policy.write_policy
     if fmt.group_size:
         shape = (rows, width)
         padded_shape = shape
@@ -313,7 +441,6 @@ def _store_cache_aware(builder, name, deps, rows, width, region, fmt, row_bytes,
     # An unresolved source remains external traffic. A declared on-chip source
     # removes only that read from HBM, never the cache output write or RMW read.
     hbm_bytes = result.hbm_bytes
-    source_scope = "on_chip_not_HBM"
     if source_residency != "on_chip":
         line_bytes = resolved_state.geometry.line_bytes
         if source > 0:
@@ -323,55 +450,52 @@ def _store_cache_aware(builder, name, deps, rows, width, region, fmt, row_bytes,
                 else ceil(source / line_bytes) * line_bytes
             )
             hbm_bytes += rounded_source
-        source_scope = "unresolved_source_read_counted_in_HBM"
-    metadata = _access_metadata(
-        result, resolution, fmt, row_bytes, resolved_state.geometry, region,
-        source_bytes=source, source_residency=source_residency,
-        write_policy=effective_write_policy,
-        execution_gap=bool(result.staging_bytes or policy.ready_ms),
-    )
+    phase, stage, layer, requests = _cache_placement(common)
     op = OpSpec(
         op_id=builder.prefix + "." + name, family="cache_store",
-        phase=common["phase"], stage=common["stage"], layer=common["layer"],
-        requests=common["requests"], semantic_shape=shape, local_shape=shape,
+        phase=phase, stage=stage, layer=layer,
+        requests=requests, semantic_shape=shape, local_shape=shape,
         padded_shape=padded_shape, launch_shape=shape,
         vector_ops=float(operations), hbm_bytes=float(hbm_bytes),
         mte2_bytes=float(mte2_bytes), mte3_bytes=float(result.gm_bytes),
         deps=tuple(deps), recipe="kv_store" if name == "cache" else name, dtype=dtype,
-        metadata=metadata + (
-            ("cache_kind", name), ("cache_visible", True), ("shared_owner", False),
-            ("cache_representation", {
-                "region": region, "dtype": fmt.dtype,
-                "group_size": fmt.group_size, "scale_dtype": fmt.scale_dtype,
-                "row_bytes": row_bytes,
-                "producer": "analytic_group_quantization_and_cache_write",
-                "source_read_scope": source_scope,
-                "source_kernel_identity": "not_established",
-            }),
+        execution=_cache_execution(
+            _cache_kind(region, write=True), region, fmt, row_bytes, source_residency=source_residency,
+            logical_write_bytes=Slot.of(result.logical_bytes),
         ),
     )
     builder.add(op)
     return op.op_id
 
 
-def _load_cache_aware(builder, name, deps, rows, width, region, fmt, row_bytes, *,
-                      state, geometry, identity, policy,
-                      access_geometry=None):
+def _load_cache_aware(
+    builder: _CacheProducer,
+    name: str,
+    deps: Iterable[str],
+    rows: int,
+    width: int,
+    region: str,
+    fmt: CacheFormat,
+    row_bytes: int,
+    *,
+    state: CacheState | None,
+    geometry: CacheGeometry,
+    identity: str | None,
+    policy: CachePolicy,
+    access_geometry: CacheAccessGeometry | None = None,
+) -> str:
     common = builder.common
-    resolved_state, resolution = _resolve_state(builder, state, geometry)
+    resolved_state = _resolve_state(builder, state, geometry)
     access_identity, cold = _identity(identity, region)
     result = _commit_access(
         resolved_state, access_identity, rows, row_bytes, write=False,
         policy=replace(policy, cold=cold), access_geometry=access_geometry,
     )
-    metadata = _access_metadata(
-        result, resolution, fmt, row_bytes, resolved_state.geometry, region,
-        execution_gap=bool(result.staging_bytes or policy.ready_ms),
-    )
+    phase, stage, layer, requests = _cache_placement(common)
     op = OpSpec(
         op_id=builder.prefix + "." + name, family="cache_load",
-        phase=common["phase"], stage=common["stage"], layer=common["layer"],
-        requests=common["requests"], semantic_shape=(rows, width),
+        phase=phase, stage=stage, layer=layer,
+        requests=requests, semantic_shape=(rows, width),
         local_shape=(rows, width), padded_shape=(rows, width),
         launch_shape=(rows, width), flops=0.0, vector_ops=0.0,
         # A read that evicts a dirty line performs a real HBM write. Both
@@ -379,23 +503,33 @@ def _load_cache_aware(builder, name, deps, rows, width, region, fmt, row_bytes, 
         hbm_bytes=float(result.hbm_read_bytes + result.hbm_write_bytes),
         mte2_bytes=float(result.gm_bytes), mte3_bytes=0.0,
         deps=tuple(deps), recipe=name, dtype=fmt.dtype,
-        metadata=metadata + (
-            ("cache_kind", name), ("cache_visible", True),
-            ("shared_owner", False),
-            ("cache_read", "declared_representation_row"),
-        ),
+        execution=_cache_execution(_cache_kind(region, write=False), region, fmt, row_bytes),
     )
     builder.add(op)
     return op.op_id
 
 
-def store(b, name, deps, rows, width, region, *, state=None, geometry=None,
-          identity=None, write_policy="write_through", ready_ms=0.0, bypass=False,
-          source_residency="unresolved", access_geometry=None):
+def store(
+    b: _CacheProducer,
+    name: str,
+    deps: Iterable[str],
+    rows: int,
+    width: int,
+    region: str,
+    *,
+    state: CacheState | None = None,
+    geometry: CacheGeometry | None = None,
+    identity: str | None = None,
+    write_policy: str = "write_through",
+    ready_ms: float = 0.0,
+    bypass: bool = False,
+    source_residency: str = "unresolved",
+    access_geometry: CacheAccessGeometry | None = None,
+) -> str:
     """Write ``rows`` packed cache rows.
 
-    Without a declared geometry/state this retains the former byte semantics.
-    A declared path resolves cache lines and write policy. ``source_residency``
+    External write-through stores use a zero-capacity, byte-granular cache.
+    All stores resolve cache lines and write policy. ``source_residency``
     must be ``on_chip`` to exclude the producing dependency's read from HBM;
     otherwise that read remains external. ``write_back`` requires a persistent
     state and retains only the dirty prefix; non-retained lines materialize now.
@@ -416,9 +550,7 @@ def store(b, name, deps, rows, width, region, *, state=None, geometry=None,
     plan, phase = _builder_context(b)
     fmt, parts = _region_format_and_parts(b.model, region, width, plan=plan, phase=phase)
     row_bytes = sum(parts)
-    attached = getattr(b, "cache_state", None)
-    if attached is not None and not isinstance(attached, CacheState):
-        raise ModelingError("builder_cache_state_must_be_cache_state")
+    attached = _attached_state(b)
     resolved_state = state if state is not None else attached
     effective_geometry = _effective_geometry(geometry, resolved_state)
     if effective_geometry is None:
@@ -430,7 +562,7 @@ def store(b, name, deps, rows, width, region, *, state=None, geometry=None,
             raise ModelingError("cache_write_back_requires_persistent_state")
         if source_residency == "on_chip":
             raise ModelingError("cache_source_residency_requires_declared_geometry")
-        return _legacy_store(b, name, deps, rows, width, region, fmt, row_bytes)
+        effective_geometry = CacheGeometry(capacity_bytes=0, line_bytes=1, transfer_bytes=1)
     if write_policy == "write_back" and resolved_state is None:
         raise ModelingError("cache_write_back_requires_persistent_state")
     policy = CachePolicy(bypass=bypass, write_policy=write_policy, ready_ms=ready_ms)
@@ -441,13 +573,26 @@ def store(b, name, deps, rows, width, region, *, state=None, geometry=None,
     )
 
 
-def load(b, name, deps, rows, width, region, *, state=None, geometry=None,
-         identity=None, bypass=False, ready_ms=0.0, access_geometry=None):
+def load(
+    b: _CacheProducer,
+    name: str,
+    deps: Iterable[str],
+    rows: int,
+    width: int,
+    region: str,
+    *,
+    state: CacheState | None = None,
+    geometry: CacheGeometry | None = None,
+    identity: str | None = None,
+    bypass: bool = False,
+    ready_ms: float = 0.0,
+    access_geometry: CacheAccessGeometry | None = None,
+) -> str:
     """Read ``rows`` packed cache rows against a declared cache level.
 
     A hit removes only the next-level line fill. GM copy service, staging
     occupancy and the declared ready delay remain. A miss that evicts a dirty
-    line carries the writeback in ``hbm_bytes`` as well as in ``cache_access``.
+    line carries the writeback in ``hbm_bytes``.
     """
     if not isinstance(rows, int) or isinstance(rows, bool) or rows < 0:
         raise ModelingError("cache_rows_must_be_nonnegative_integer")
@@ -461,9 +606,7 @@ def load(b, name, deps, rows, width, region, *, state=None, geometry=None,
     plan, phase = _builder_context(b)
     fmt, parts = _region_format_and_parts(b.model, region, width, plan=plan, phase=phase)
     row_bytes = sum(parts)
-    attached = getattr(b, "cache_state", None)
-    if attached is not None and not isinstance(attached, CacheState):
-        raise ModelingError("builder_cache_state_must_be_cache_state")
+    attached = _attached_state(b)
     resolved_state = state if state is not None else attached
     effective_geometry = _effective_geometry(geometry, resolved_state)
     if effective_geometry is None:
@@ -478,14 +621,21 @@ def load(b, name, deps, rows, width, region, *, state=None, geometry=None,
 
 
 
-def _typed_view(op, fmt, rows, width, parts, region, identity, deps=(),
-                *, access_geometry=None):
+def _typed_view(
+    op: OpSpec,
+    fmt: CacheFormat,
+    rows: int,
+    width: int,
+    parts: tuple[int, int, int],
+    region: str,
+    identity: str,
+    deps: Iterable[str] = (),
+    *,
+    access_geometry: CacheAccessGeometry | None = None,
+) -> CacheTypedView:
     """Actual producer/output/view of one declared cache row operation.
 
-    OpSpec currently has no output namespace. The producer output name is kept
-    as a declaration so declaration projections stay meaningful, but it is not
-    registered as an actual dependency port unless the producer really exposes
-    that output.
+    A named output becomes a dependency port only when the producer declares it.
     """
     payload_bytes, scale_bytes, padding_bytes = (
         int(round(rows * amount)) for amount in parts)
@@ -499,9 +649,9 @@ def _typed_view(op, fmt, rows, width, parts, region, identity, deps=(),
         layout = "packed_strided" if strided else "packed_row"
     else:
         layout = "strided" if strided else "contiguous"
-    outputs = tuple(getattr(op, "outputs", None) or ())
+    outputs = op.ports.outputs
     registered = bool(outputs)
-    output = str(outputs[0]) if registered else op.op_id + ".output"
+    output = outputs[0].value if outputs else op.op_id + ".output"
     return CacheTypedView(
         producer=op.op_id, output=output, dtype=fmt.dtype,
         layout=layout,
@@ -522,9 +672,17 @@ class CacheLowering:
     Lowering can run across iterations because requests are immutable.
     """
 
-    def __init__(self, builder, state, *, hbm_resource="hbm",
-                 onchip_resource="mte2", pool="ub", vector_resource="vector",
-                 write_resource="mte3"):
+    def __init__(
+        self,
+        builder: _CacheProgramBuilder,
+        state: CacheState,
+        *,
+        hbm_resource: str = "hbm",
+        onchip_resource: str = "mte2",
+        pool: str = "ub",
+        vector_resource: str = "vector",
+        write_resource: str = "mte3",
+    ) -> None:
         if not isinstance(state, CacheState):
             raise ModelingError("cache_lowering_requires_cache_state")
         self.builder = builder
@@ -534,21 +692,21 @@ class CacheLowering:
         self.pool = pool
         self.vector_resource = vector_resource
         self.write_resource = write_resource
-        self.requests = []
+        self.requests: list[tuple[str, CacheAccessRequest]] = []
         # One explicit alias table: source request name, producer op id, and a
         # real producer output (when registered). A merely declared output is
         # tracked separately and never becomes a dependency port.
-        self._bindings = {}
-        self._declared_outputs = {}
-        self._executions = deque(maxlen=64)
-        self._name_by_request = {}
+        self._bindings: dict[str, CacheAccessRequest] = {}
+        self._declared_outputs: dict[str, CacheAccessRequest] = {}
+        self._executions: deque[CacheExecution] = deque(maxlen=_EXECUTION_HISTORY_LIMIT)
+        self._name_by_request: dict[int, str] = {}
 
-    def _register(self, name, op, request):
+    def _register(self, name: str, op: OpSpec, request: CacheAccessRequest) -> None:
         aliases = [name, op.op_id]
         view = request.view
         if view is not None and view.output_registered:
             aliases.append(view.output)
-        aliases = list(dict.fromkeys(aliases))
+        aliases = list(dict.fromkeys(aliases, False))
         for alias in aliases:
             if not isinstance(alias, str) or not alias:
                 raise ModelingError("cache_lowering_port_name_invalid")
@@ -564,55 +722,30 @@ class CacheLowering:
             self._bindings[alias] = request
         if declared is not None:
             self._declared_outputs[declared] = request
+        self._name_by_request[id(request)] = name
 
-    def _mark_static(self, write_policy=None, outstanding=0, response_ms=0.0,
-                     geometry=None, write=False, view=None, request=None):
-        op = self.builder.ops[-1]
-        metadata = dict(op.metadata)
-        if geometry is not None:
-            metadata["cache_transaction_summary"] = geometry.summary(
-                self.state.geometry.line_bytes, write=write,
-                transfer_bytes=self.state.geometry.transfer_bytes).to_dict()
-        metadata["cache_static_basis"] = "cold_declared_request"
-        metadata["cache_dynamic_state_resolved_at_execution"] = True
-        metadata["cache_program_entry"] = "CacheLowering.execute"
-        if write_policy is not None:
-            metadata["cache_dynamic_write_policy"] = write_policy
-        if outstanding:
-            metadata["cache_request_outstanding"] = outstanding
-        if response_ms:
-            metadata["cache_request_response_ms"] = response_ms
-        if view is not None:
-            metadata["cache_typed_view"] = view.to_dict()
-            metadata["cache_typed_output"] = view.output
-        if request is not None:
-            metadata["cache_access_program"] = {
-                "identity": request.identity,
-                "write": bool(request.write),
-                "producer": request.producer,
-                "output": request.output,
-                "deps": list(request.deps),
-                "source_bytes": request.source_bytes,
-                "convert_ops": request.convert_ops,
-                "source_residency": request.source_residency,
-                "source_port": request.source_port,
-                "geometry": {
-                    "offset_bytes": request.geometry.offset_bytes,
-                    "rows": request.geometry.rows,
-                    "row_bytes": request.geometry.row_bytes,
-                    "stride_bytes": request.geometry.stride_bytes,
-                    "page_bytes": request.geometry.page_bytes,
-                    "packing": request.geometry.packing,
-                    "partial_line": request.geometry.partial_line,
-                },
-            }
-        self.builder.ops[-1] = replace(op, metadata=tuple(sorted(metadata.items())))
-
-    def store(self, name, deps, rows, width, region, *, identity,
-              write_policy="write_through", ready_ms=0.0, bypass=False,
-              source_residency="unresolved", outstanding=0, response_ms=0.0,
-              offset_bytes=0, stride_bytes=None, page_bytes=0, packing=1,
-              partial_line="masked", source_port=""):
+    def store(
+        self,
+        name: str,
+        deps: Iterable[str],
+        rows: int,
+        width: int,
+        region: str,
+        *,
+        identity: str,
+        write_policy: str = "write_through",
+        ready_ms: float = 0.0,
+        bypass: bool = False,
+        source_residency: str = "unresolved",
+        outstanding: int = 0,
+        response_ms: float = 0.0,
+        offset_bytes: int = 0,
+        stride_bytes: int | None = None,
+        page_bytes: int = 0,
+        packing: int = 1,
+        partial_line: str = "masked",
+        source_port: str = "",
+    ) -> str:
         if not isinstance(rows, int) or isinstance(rows, bool) or rows < 0:
             raise ModelingError("cache_rows_must_be_nonnegative_integer")
         if not isinstance(width, int) or isinstance(width, bool) or width < 0:
@@ -634,30 +767,41 @@ class CacheLowering:
         op = self.builder.ops[-1]
         view = _typed_view(op, fmt, rows, width, parts, region, identity,
                            deps=deps, access_geometry=geometry)
-        source_bytes = dict(op.metadata).get("cache_source_read_bytes")
-        if source_bytes is None:
-            source_bytes = int(op.mte2_bytes)
         request = CacheAccessRequest(
             identity, geometry, write=True,
             policy=CachePolicy(bypass=bypass, write_policy=write_policy,
                                ready_ms=ready_ms),
             outstanding=outstanding, response_ms=response_ms,
-            source_bytes=int(source_bytes), convert_ops=float(op.vector_ops),
+            source_bytes=rows * exact_element_bytes(width, self.builder.model.activation_dtype),
+            convert_ops=float(op.vector_ops),
             source_residency=source_residency, deps=tuple(deps),
             producer=op.op_id, output=view.output,
             output_dtype=fmt.dtype, output_layout=view.layout, view=view,
             source_port=source_port)
         self._register(name, op, request)
         self.requests.append((name, request))
-        self._mark_static(write_policy, outstanding, response_ms,
-                          geometry=geometry, write=True, view=view,
-                          request=request)
         return op.op_id
 
-    def load(self, name, deps, rows, width, region, *, identity,
-             ready_ms=0.0, bypass=False, outstanding=0, response_ms=0.0,
-             offset_bytes=0, stride_bytes=None, page_bytes=0, packing=1,
-             partial_line="masked", source_port=""):
+    def load(
+        self,
+        name: str,
+        deps: Iterable[str],
+        rows: int,
+        width: int,
+        region: str,
+        *,
+        identity: str,
+        ready_ms: float = 0.0,
+        bypass: bool = False,
+        outstanding: int = 0,
+        response_ms: float = 0.0,
+        offset_bytes: int = 0,
+        stride_bytes: int | None = None,
+        page_bytes: int = 0,
+        packing: int = 1,
+        partial_line: str = "masked",
+        source_port: str = "",
+    ) -> str:
         if not isinstance(rows, int) or isinstance(rows, bool) or rows < 0:
             raise ModelingError("cache_rows_must_be_nonnegative_integer")
         if not isinstance(width, int) or isinstance(width, bool) or width < 0:
@@ -688,12 +832,16 @@ class CacheLowering:
             source_port=source_port)
         self._register(name, op, request)
         self.requests.append((name, request))
-        self._mark_static(None, outstanding, response_ms,
-                          geometry=geometry, write=False, view=view,
-                          request=request)
         return op.op_id
 
-    def execute(self, engine, *, ready=None, ready_by_name=None, owner=""):
+    def execute(
+        self,
+        engine: Engine,
+        *,
+        ready: Event | None = None,
+        ready_by_name: Mapping[str, Event] | None = None,
+        owner: str = "",
+    ) -> tuple[Event, ...]:
         """Preflight the complete declared port graph before any submission.
 
         No Engine task, promise or state mutation exists when a later node has
@@ -712,11 +860,11 @@ class CacheLowering:
                                  for name, request in self.requests}
         order = {id(request): index
                  for index, (_name, request) in enumerate(self.requests)}
-        plan = []
+        plan: list[_CacheLaunch] = []
         for index, (name, request) in enumerate(self.requests):
             internal = []
             external = []
-            dep_bindings = []
+            dep_bindings: list[_DependencyBinding] = []
             for dep in request.deps:
                 bound = self._bindings.get(dep)
                 if bound is not None:
@@ -774,7 +922,7 @@ class CacheLowering:
                     source_event = named[dep]
                     source_role = dep
             ready_events = []
-            for key in dict.fromkeys((name, request.producer)):
+            for key in dict.fromkeys((name, request.producer), False):
                 if key and key in named:
                     ready_events.append(named[key])
             if ready is not None:
@@ -799,7 +947,7 @@ class CacheLowering:
                 self.onchip_resource, self.pool, self.write_resource,
                 self.vector_resource)
             preflight.validate(engine)
-        completed = {}
+        completed: dict[str, Event] = {}
         ordered = []
         for item in plan:
             name = item["name"]
@@ -818,9 +966,11 @@ class CacheLowering:
                 stage_ready = engine.submit(name + ":start", release=0,
                                             owner=owner)
             dep_events = {}
-            for kind, dep, value in item["dep_bindings"]:
-                dep_events[dep] = (completed[value] if kind == "internal"
-                                   else value)
+            for binding in item["dep_bindings"]:
+                if binding[0] == "internal":
+                    dep_events[binding[1]] = completed[binding[2]]
+                else:
+                    dep_events[binding[1]] = binding[2]
             source_event = item["source"]
             if item["source_internal"] is not None:
                 source_event = completed[item["source_internal"]]
@@ -835,7 +985,14 @@ class CacheLowering:
         self._executions.append(execution)
         return tuple(ordered)
 
-    def state_access(self, key, *, storage=None, occurrence=None, **kwargs):
+    def state_access(
+        self,
+        key: str,
+        *,
+        storage: str | None = None,
+        occurrence: str | None = None,
+        **kwargs: Unpack[_StateAccessOptions],
+    ) -> dict[str, PlainJsonValue | Event | Allocation]:
         """Resolve one runtime occurrence receipt, including earlier launches."""
         request = self._bindings.get(key)
         if request is None:
@@ -845,9 +1002,8 @@ class CacheLowering:
             raise ModelingError(f"cache_lowering_unknown_request:{key}")
         if not self._executions:
             raise ModelingError("cache_lowering_not_executed")
-        name = self._name_by_request.get(id(request))
         if occurrence is None:
-            occurrence = name
+            occurrence = self._name_by_request[id(request)]
         last_error = None
         for execution in reversed(self._executions):
             try:
@@ -861,11 +1017,11 @@ class CacheLowering:
         raise last_error or ModelingError(
             f"cache_lowering_occurrence_unknown:{occurrence}")
 
-    def flush(self, engine, name, ready, *, owner=""):
+    def flush(self, engine: Engine, name: str, ready: Event, *, owner: str = "") -> Event:
         execution = CacheExecution(
             self.state, self.hbm_resource, self.onchip_resource, self.pool,
             self.vector_resource, self.write_resource)
         return execution.flush(engine, name, ready, owner=owner)
 
 
-__all__ = ["CacheLowering", "cache_identity", "load", "store"]
+__all__ = ("CacheLowering", "cache_identity", "load", "store")

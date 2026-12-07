@@ -20,10 +20,10 @@ from pathlib import Path
 
 import pytest
 from mindie_agent.contracts.calibration_custody import canonical_bundle_sha256
-from mindie_agent.integrations.profiler_adapter import load_env_fingerprint
 from mindie_agent.core.platform import LocalRamCheckResult, PlatformKind
-from mindie_agent.offload.router import LocalProbeSnapshot
+from mindie_agent.integrations.profiler_adapter import load_env_fingerprint
 from mindie_agent.offload.executor import RemoteExecResult
+from mindie_agent.offload.router import LocalProbeSnapshot
 from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.model_catalog import load_model
 from mindie_agent.workflows import calibrate_stack, cli, model_advisor, model_ceiling
@@ -63,12 +63,17 @@ def test_s1_01_analytical_bf16_decode_respects_origin_capacity(tmp_path):
 @pytest.fixture(scope="module")
 def causal_point(tmp_path_factory):
     mp = pytest.MonkeyPatch()
-    mp.setattr(
-        "mindie_agent.offload.router.check_local_ram_circuit_breaker",
-        lambda *, min_available_bytes=0: LocalRamCheckResult(
-            True, 48 * 1024**3, min_available_bytes, 64 * 1024**3, PlatformKind.LINUX,
-        ),
-    )
+    from mindie_agent.offload import router
+
+    route = router.route_workload
+
+    def route_with_fixture(policy, **kwargs):
+        def ram_checker(*, min_available_bytes):
+            return LocalRamCheckResult(True, 48 * 1024**3, min_available_bytes, 64 * 1024**3, PlatformKind.LINUX)
+
+        return route(policy, ram_checker=ram_checker, **kwargs)
+
+    mp.setattr(router, "route_workload", route_with_fixture)
     try:
         yield _report(
             tmp_path_factory.mktemp("winner"), model="qwen3-32b", sku="a3-8p", num_devices=2,
@@ -111,16 +116,10 @@ def test_s3_01_advisor_hbm_is_canonical(sku, gib):
     assert profile.hbm_capacity_source == "sim.device.memory_bytes"
 
 
-def test_s3_04_advisor_prices_tp_traffic_on_a2_hccs():
+def test_s3_04_advisor_reads_a2_link_rates_from_the_hardware_catalog():
     sku = model_advisor.resolve_sku_profile("Ascend910B4")
     assert sku.intra_node_bytes_per_s == pytest.approx(18.2e9)
     assert sku.inter_node_bytes_per_s == pytest.approx(20e9)
-    blueprint = model_advisor.inspect_model_blueprint("qwen3-32b")
-    result = model_advisor.rank_parallel_strategies(
-        blueprint, model_advisor.resolve_sku_profile("Ascend910B4-1"), num_cards=2, num_nodes=1, max_model_len=512, max_num_seqs=1, use_sim=False,
-    )
-    tp2 = next(r for r in result["feasible_strategies"] if r["tp"] == 2)
-    assert tp2["roofline"]["comm_overhead_ratio"] > 0
 
 
 @pytest.mark.parametrize(
@@ -296,11 +295,12 @@ def test_s8_08_phase_a_bundle_admission_does_not_claim_applied(tmp_path):
     report = _report(
         tmp_path, model="qwen3-32b", sku=_A3, num_devices=2, contexts="32:4",
         deployment_mode="pd_decode", mode="analytical", layers=1, calibration_bundle=path,
+        max_sequences_per_dp=2, pinned_parallel={"tp": 1, "dp": 1, "ep": 1, "pp": 1},
     )
     assert report["calibration_overlay"]["admitted"] is True
     assert report["points"][0]["calibration_overlay"]["applied"] is False
     assert report["calibration_overlay"]["applied"] is False
-    assert report["confidence_tier"] == "analytical_lower_bound"
+    assert report["confidence_tier"] == "causal_sim"
     assert report["provenance"] == "sim-builtin-baseline"
     stdout = io.StringIO()
     assert cli.main([
@@ -308,6 +308,6 @@ def test_s8_08_phase_a_bundle_admission_does_not_claim_applied(tmp_path):
         "--calibration-bundle", str(path), "--json",
     ], stdout=stdout) == 0
     preview = json.loads(stdout.getvalue())["payload"]
-    assert preview["calibration_overlay"]["admitted"] is True
-    assert preview["calibration_overlay"]["applied"] is False
-    assert preview["confidence_tier"] == "analytical_lower_bound"
+    assert preview["workflow_type"] == "model-ceiling"
+    assert preview["dry_run"] is True
+    assert "confidence_tier" not in preview

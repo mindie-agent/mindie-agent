@@ -8,7 +8,7 @@ conditions:
   - Ascend 910C (Atlas A3)
   - Ascend 950PR/DT
   workloads:
-  - aclnnFusedInferAttentionScoreV3 and aclnnMlaPrologV2/V3 in cann/ops-transformer
+  - aclnnFusedInferAttentionScoreV3 and aclnnMlaPrologV2WeightNz/aclnnMlaPrologV3WeightNz in cann/ops-transformer
 domain_path: operators/transformer-fused/attention-mla-indexer
 evidence_strength: software_contract
 id: unit-ops-transformer-aclnn-fia-v3-and-mla-prolog-contracts
@@ -24,20 +24,20 @@ provenance:
   source_locator: cann/ops-transformer@4891cf6a210bf08a4a9bb26f7c1e2277ed43c860:attention/fused_infer_attention_score/docs/aclnnFusedInferAttentionScoreV3.md
   source_type: code
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 summary: Software contract and parameter constraints for `aclnnFusedInferAttentionScoreV3`
-  (`FIA V3`) and `aclnnMlaProlog` (`V2/V3/WeightNz`) in `cann/ops-transformer` across
+  (`FIA V3`) and `aclnnMlaPrologV2WeightNz` / `aclnnMlaPrologV3WeightNz` in `cann/ops-transformer` across
   Prefill, Decode, PagedAttention, and MLA.
 tier: L2
-title: 'cann/ops-transformer Contract: aclnnFusedInferAttentionScoreV3 and aclnnMlaPrologV2/V3'
+title: 'cann/ops-transformer Contract: aclnnFusedInferAttentionScoreV3 and aclnnMlaPrologV2WeightNz/V3WeightNz'
 triggers:
   error_signatures:
   - aclnnFusedInferAttentionScoreV3 contract
-  - aclnnMlaPrologV2WeightNz aclnnMlaPrologV3
+  - aclnnMlaPrologV2WeightNz aclnnMlaPrologV3WeightNz
   keywords:
   - aclnnFusedInferAttentionScoreV3 contract
-  - aclnnMlaPrologV2WeightNz aclnnMlaPrologV3
+  - aclnnMlaPrologV2WeightNz aclnnMlaPrologV3WeightNz
   - fia v3 sparse_mode actual_seq_lengths_kv
   - mla prolog fused qkv down up projection rope
   - ops-transformer
@@ -65,9 +65,9 @@ triggers:
 4. **MLA Absorbed Mode (`queryRope` & `keyRope`)**:
    - Accepts separate `query` (`nope`, `D=512`) + `queryRope` (`D=64`) and `key` (`kv_c` cache, `D=512`) + `keyRope` (`k_pe` cache, `D=64`) tensors so $Q_{\text{nope}} K_{\text{nope}}^\top + Q_{\text{rope}} K_{\text{rope}}^\top$ is accumulated on-chip in L0C without concatenating 576-dim tensors in HBM.
 
-## 2. `aclnnMlaProlog` (`V2` / `V3` / `WeightNz`) Fused Pre-Attention Contract
+## 2. `aclnnMlaPrologV2WeightNz` / `aclnnMlaPrologV3WeightNz` Fused Pre-Attention Contract
 
-`MlaProlog` fuses the entire DeepSeek MLA pre-attention subgraph (`10+` small ops) into a single kernel:
+`aclnnMlaPrologV2WeightNz` / `aclnnMlaPrologV3WeightNz` (and their corresponding `*GetWorkspaceSize` functions; upstream recommends `aclnnMlaPrologV3WeightNz` for new integrations) fuse the DeepSeek MLA pre-attention subgraph (`10+` small ops) into a single kernel:
 - **Fused Pipeline**:
   1. Down-projects hidden state $x$ into $q_c = x W^{DQ}$ and $(kv_c, k_{\text{pe}}^{\text{raw}}) = x W^{DKV}$.
   2. Applies `RMSNorm` (and optional dynamic quantization) to $q_c$ and $kv_c$.

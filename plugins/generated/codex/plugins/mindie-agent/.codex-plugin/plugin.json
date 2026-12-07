@@ -2,7 +2,7 @@
   "name": "mindie-agent",
   "displayName": "MindIE Agent",
   "version": "0.2.0",
-  "description": "Default-on Ascend NPU AI engineering MCP & CLI substrate.",
+  "description": "Default-on Ascend NPU AI engineering MCP & CLI substrate (incl. CANN op-ABI inspect-op-abi).",
   "license": "MulanPSL-2.0",
   "homepage": "https://gitcode.com/Ascend/MindIE-Agent",
   "repository": "https://gitcode.com/Ascend/MindIE-Agent",

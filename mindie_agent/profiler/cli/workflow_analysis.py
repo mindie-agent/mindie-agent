@@ -19,6 +19,7 @@ from io import StringIO
 from typing import Any, Literal
 
 from mindie_agent.core.cli_kit import emit_raw_json
+from mindie_agent.core.redact import redact_text_local
 
 from ..analyze.classify import MODEL_BLOCKS
 from ..sources.events import ProfilerUsageError
@@ -237,18 +238,29 @@ def summarize_profiler_report_to_rollup(
     structure = report.get("model_structure") or {}
     blocks = structure.get("blocks") or {}
     layers = structure.get("per_layer_breakdown") or ()
+    summary_only = any(
+        row.get("code") == "step_trace_summary_only" for row in report.get("limitations", ())
+    )
     return {
         "schema": "mindie-profile-analysis-rollup/1",
         "ok": True,
         "zero_raw_pull": True,
         "location": location,
         "host": host[:96],
-        "trace_dir": trace_dir[:256],
+        "trace_dir": redact_text_local(trace_dir)[:256],
         "raw_report_schema": str(report.get("schema_version") or "mindie-profile-summary/1"),
+        **simulation_lineage(report),
         "window_count": len(wa_rows),
         "aggregate_only": bool(report.get("aggregate_only")),
         "limitations_count": len(report.get("limitations") or ()),
         "classified_pct": _finite_float_or_none(report.get("classified_pct")),
+        "layer_count": report.get("layer_count", structure.get("layer_count")),
+        "components": report.get("components", []),
+        "step_count": report.get("step_count"),
+        "step_source": report.get("step_source", "none"),
+        "complete_forward_count": report.get("complete_forward_count"),
+        "unsliceable_reason": report.get("unsliceable_reason"),
+        "structure_diagnostics": [{"code": "step_trace_summary_only"}] if summary_only else [],
         "model_structure": {
             "classified_pct": _finite_float_or_none(structure.get("classified_pct")),
             "layer_count": structure.get("layer_count"),
@@ -277,11 +289,18 @@ def summarize_profiler_report_to_rollup(
 
 def hotspot_preview(report: Mapping[str, Any], top_n: int) -> list[dict[str, Any]]:
     rows = []
+    timing_field = "simulated_device_ms_total" if report.get("simulated") is True else "measured_device_ms_total"
     for item in (report.get("top_hotspot_kernels") or ())[:top_n]:
         name = str(item.get("kernel_name") or item.get("name") or "<missing>")
-        total = _finite_float_or_none(item.get("measured_device_ms_total", item.get("total_ms")))
+        total = _finite_float_or_none(item.get(timing_field, item.get("total_ms")))
         share = _finite_float_or_none(item.get("share_pct", item.get("pct", item.get("share_of_busy_pct"))))
         if total is not None:
             rows.append({"name": name, "kernel_name": name, "total_ms": total,
-                         "measured_device_ms_total": total, "share_pct": share, "pct": share})
+                         timing_field: total, "share_pct": share, "pct": share})
     return rows
+
+
+def simulation_lineage(report: Mapping[str, Any]) -> dict[str, Any]:
+    if report.get("simulated") is True:
+        return {"simulated": True, "qualification": report["qualification"], "evidence": report["evidence"]}
+    return {}

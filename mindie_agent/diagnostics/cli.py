@@ -27,8 +27,10 @@ from __future__ import annotations
 
 import argparse
 import math
+import sqlite3
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import Literal, TextIO
 
 from mindie_agent.core.cli_kit import (
@@ -40,10 +42,19 @@ from mindie_agent.core.cli_kit import (
     scan_cli_modes,
 )
 from mindie_agent.core.cli_kit import to_json_compatible as to_jsonable
-from mindie_agent.core.observability import generate_op_id
-from mindie_agent.core.outcome import EffectState, ExitCode, OutcomeState, SubmissionState
+from mindie_agent.core.observability import generate_op_id, set_trace_outcome, trace_operation
+from mindie_agent.core.outcome import (
+    Deadline,
+    EffectState,
+    ExitCode,
+    MindieCoreError,
+    OutcomeState,
+    SubmissionState,
+)
+from mindie_agent.core.platform import resolve_reporter_db_path
 from mindie_agent.core.result import ToolResult
 from mindie_agent.diagnostics.api import (
+    BundleFormat,
     BundleReceipt,
     DoctorReport,
     IssueProvider,
@@ -56,12 +67,14 @@ from mindie_agent.diagnostics.bundle_doctor import (
     prune_diagnostics,
     run_diag_status,
 )
-from mindie_agent.diagnostics.outbox import expire_stale_pending
+from mindie_agent.diagnostics.outbox import Outbox, expire_stale_pending
 from mindie_agent.diagnostics.reporter import (
     DEFAULT_REPOSITORY,
     MAX_DRAIN_BATCH,
+    drain_receipt_to_tool_result,
     run_report_drain,
 )
+from mindie_agent.diagnostics.ring import configure
 from mindie_agent.diagnostics.trace_query import (
     query_slow_traces,
     query_trace,
@@ -76,9 +89,6 @@ __all__ = (
     "to_jsonable",
 )
 
-_DIAG_SUBCOMMANDS: tuple[str, ...] = ("status", "bundle", "report", "prune", "trace", "slow")
-
-
 def _render_doctor_text(report: DoctorReport) -> str:
     lines = [
         f"MindIE-Agent Doctor ({report.schema}): {report.overall_status} ({report.elapsed_ms} ms)",
@@ -87,6 +97,8 @@ def _render_doctor_text(report: DoctorReport) -> str:
         lines.append(f"  [{item.status}] {item.section}/{item.check_id}: {item.summary}")
         if item.remediation:
             lines.append(f"      remediation: {item.remediation}")
+    if not report.recent_failures_coverage_complete:
+        lines.append("  Recent failures have partial coverage.")
     if report.recent_failures:
         lines.append(f"  recent_failures ({len(report.recent_failures)}):")
         for fail in report.recent_failures:
@@ -102,6 +114,7 @@ def _render_report_text(receipt: ReportDrainReceipt) -> str:
         f"diag report ({receipt.schema}): status={receipt.status} provider={receipt.provider} "
         f"repo={receipt.repository} dry_run={receipt.dry_run} "
         f"ingested={receipt.ingested_count} expired={receipt.expired_pending_count} "
+        f"would_expire={receipt.would_expire_count} "
         f"attempted={receipt.attempted_count}",
     ]
     if receipt.coalesced_reason:
@@ -132,7 +145,7 @@ def _render_bundle_text(receipt: BundleReceipt) -> str:
     if receipt.attachments_included or receipt.triage_included:
         extra = f" attachments={receipt.attachments_included} triage={receipt.triage_included}"
     return (
-        f"diag bundle ({receipt.schema}): mode={receipt.mode} files={receipt.files_scanned} "
+        f"diag bundle ({receipt.schema}): mode={receipt.mode} format={receipt.format} files={receipt.files_scanned} "
         f"events={receipt.events_included} dropped_redaction={receipt.events_dropped_redaction}"
         f"{extra} bytes={receipt.output_bytes} dest={dest} sha256={receipt.content_sha256[:16]}\n"
     )
@@ -142,20 +155,30 @@ def _render_prune_text(receipt: PruneReceipt) -> str:
     return (
         f"diag prune: scanned={receipt.files_scanned} removed={receipt.files_removed} "
         f"skipped_live={receipt.files_skipped_live_writer} bytes={receipt.bytes_reclaimed} "
-        f"dirs_removed={receipt.dirs_removed} budget_exhausted={receipt.budget_exhausted}\n"
+        f"dirs_removed={receipt.dirs_removed} expired={receipt.expired_count} "
+        f"budget_exhausted={receipt.budget_exhausted}\n"
     )
 
 
-def _configure_status_parser(p: argparse.ArgumentParser) -> None:
+def _configure_summary_parser(p: argparse.ArgumentParser) -> None:
     p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
 
 def _configure_bundle_parser(p: argparse.ArgumentParser) -> None:
-    p.add_argument(
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument(
         "--mode",
         choices=("public", "issue"),
-        default="public",
-        help="Bundle export mode ('public' keeps redacted correlation/paths; 'issue' strips host PIDs/timestamps/paths).",
+        default=None,
+        help="Public mode keeps sanitized correlation. Issue mode removes local timestamps and identifiers.",
+    )
+    mode.add_argument(
+        "--issue", dest="mode", action="store_const", const="issue",
+        help="Remove local timestamps and identifiers (equivalent to --mode issue).",
+    )
+    p.add_argument(
+        "--format", choices=("tar.gz", "json"), default=None,
+        help="Delivery format. Inferred from the output extension, or JSON for stdout or directories.",
     )
     p.add_argument("--operation-id", default=None, help="Filter ring events to a single operation_id.")
     p.add_argument("--incident-id", default=None, help="Filter ring events to a single 32-hex incident_id.")
@@ -188,10 +211,8 @@ def _configure_bundle_parser(p: argparse.ArgumentParser) -> None:
         default=None,
         metavar="PATH",
         help=(
-            "Output file or directory path for the redacted JSON bundle. "
-            "File paths are written directly (parent dirs created); existing directories or "
-            "trailing-slash paths write 'mindie-diag-bundle-<sha12>.json' inside that directory. "
-            "When omitted, emits bundle JSON to stdout (or BundleReceipt JSON with --json)."
+            "Output .json or .tar.gz file, or a directory for a digest-named bundle. "
+            "Only JSON can be delivered to stdout. Use --json to emit the delivery receipt."
         ),
     )
     p.add_argument("--json", action="store_true", dest="as_json", help="Emit BundleReceipt JSON.")
@@ -231,35 +252,31 @@ def _configure_slow_parser(p: argparse.ArgumentParser) -> None:
     p.add_argument("--json", action="store_true", dest="as_json")
 
 
+_DIAG_SUBCOMMANDS: dict[str, tuple[str, Callable[[argparse.ArgumentParser], None]]] = {
+    "status": ("Read-only diagnostics & outbox status (0 disk writes)", _configure_summary_parser),
+    "outbox": ("Read-only issue outbox state and counts (0 disk writes)", _configure_summary_parser),
+    "bundle": ("Export <=1 MiB redacted offline diagnostic bundle", _configure_bundle_parser),
+    "report": ("Explicit opt-in issue reporting drain (single-flight, max batch 8)", _configure_report_parser),
+    "prune": ("Orphan-FD-safe retention cleanup for diagnostics logs", _configure_prune_parser),
+    "trace": ("Read-only phase waterfall lookup from unified trace ring (0 disk writes)", _configure_trace_parser),
+    "slow": ("Read-only slow/degraded operations query from unified trace ring (0 disk writes)", _configure_slow_parser),
+}
+
+
 def _build_leaf_diag_parser(
     subcmd: str,
     *,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
 ) -> AgentArgumentParser:
-    help_map = {
-        "status": "Read-only diagnostics & outbox status (0 disk writes)",
-        "bundle": "Export <=1 MiB redacted offline diagnostic bundle",
-        "report": "Explicit opt-in issue reporting drain (single-flight, max batch 8)",
-        "prune": "Orphan-FD-safe retention cleanup for diagnostics logs",
-        "trace": "Read-only phase waterfall lookup from unified trace ring (0 disk writes)",
-        "slow": "Read-only slow/degraded operations query from unified trace ring (0 disk writes)",
-    }
+    description, configure_parser = _DIAG_SUBCOMMANDS[subcmd]
     p = AgentArgumentParser(
         prog=f"mindie-agent diag {subcmd}",
-        description=help_map[subcmd],
+        description=description,
         stdout=stdout,
         stderr=stderr,
     )
-    cfg_map = {
-        "status": _configure_status_parser,
-        "bundle": _configure_bundle_parser,
-        "report": _configure_report_parser,
-        "prune": _configure_prune_parser,
-        "trace": _configure_trace_parser,
-        "slow": _configure_slow_parser,
-    }
-    cfg_map[subcmd](p)
+    configure_parser(p)
     p.set_defaults(diag_command=subcmd)
     return p
 
@@ -271,19 +288,7 @@ def _add_diag_subcommands(
     stderr: TextIO | None = None,
 ) -> None:
     sub = diag_parser.add_subparsers(dest="diag_command", required=True)
-    specs = (
-        ("status", "Read-only diagnostics & outbox status (0 disk writes)", _configure_status_parser),
-        ("bundle", "Export <=1 MiB redacted offline diagnostic bundle", _configure_bundle_parser),
-        (
-            "report",
-            "Explicit opt-in issue reporting drain (single-flight, max batch 8)",
-            _configure_report_parser,
-        ),
-        ("prune", "Orphan-FD-safe retention cleanup for diagnostics logs", _configure_prune_parser),
-        ("trace", "Read-only phase waterfall lookup (0 disk writes)", _configure_trace_parser),
-        ("slow", "Read-only slow/degraded trace operations query (0 disk writes)", _configure_slow_parser),
-    )
-    for name, help_text, cfg_fn in specs:
+    for name, (help_text, cfg_fn) in _DIAG_SUBCOMMANDS.items():
         kwargs: dict[str, object] = {"help": help_text}
         if isinstance(diag_parser, AgentArgumentParser):
             kwargs["stdout"] = stdout
@@ -305,6 +310,27 @@ def _handle_diag_namespace(
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
 ) -> int:
+    command = ns.diag_command
+    operational = (
+        command == "prune"
+        or command == "report" and not ns.dry_run
+        or command == "bundle" and ns.output is not None
+    )
+    if not operational:
+        return _dispatch_diag_namespace(ns, stdout=stdout, stderr=stderr)
+    configure()
+    with trace_operation(f"diag {command}", surface="cli"):
+        code = _dispatch_diag_namespace(ns, stdout=stdout, stderr=stderr)
+        set_trace_outcome(OutcomeState.SUCCEEDED if code == ExitCode.OK else OutcomeState.FAILED)
+        return code
+
+
+def _dispatch_diag_namespace(
+    ns: argparse.Namespace,
+    *,
+    stdout: TextIO | None,
+    stderr: TextIO | None,
+) -> int:
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
     cmd = ns.diag_command
@@ -319,16 +345,29 @@ def _handle_diag_namespace(
                 out.write(_render_doctor_text(report))
             return int(ExitCode.RUNTIME_ERROR if report.overall_status == "degraded" else ExitCode.OK)
 
+        if cmd == "outbox":
+            summary = Outbox.read_summary(resolve_reporter_db_path(), deadline=Deadline.from_timeout(1.0))
+            if as_json:
+                emit_raw_json(summary, stdout=out)
+            elif summary.corrupted:
+                err.write(f"diag outbox: {summary.error}\n")
+            else:
+                fields = [f"initialized={summary.initialized}", *(f"{state}={count}" for state, count in summary.counts)]
+                out.write("diag outbox: " + " ".join(fields) + "\n")
+            return int(ExitCode.RUNTIME_ERROR if summary.corrupted else ExitCode.OK)
+
         if cmd == "bundle":
-            mode: Literal["public", "issue"] = ns.mode
+            mode: Literal["public", "issue"] = ns.mode or "public"
+            bundle_format: BundleFormat | None = ns.format
             try:
                 receipt, bundle_text = build_bundle(
                     mode=mode,
                     operation_id=ns.operation_id,
                     incident_id=ns.incident_id,
                     output_path=ns.output,
-                    include_files=tuple(getattr(ns, "include_files", ()) or ()),
-                    from_triage=tuple(getattr(ns, "from_triage", ()) or ()),
+                    bundle_format=bundle_format,
+                    include_files=tuple(ns.include_files),
+                    from_triage=tuple(ns.from_triage),
                 )
             except BundleRedactionError as exc:
                 res: ToolResult[None] = ToolResult(
@@ -337,7 +376,7 @@ def _handle_diag_namespace(
                     submission=SubmissionState.NOT_SENT,
                     is_error=True,
                     exit_code=ExitCode.RUNTIME_ERROR,
-                    error_code=getattr(exc, "error_code", "BUNDLE_REDACTION_BLOCKED"),
+                    error_code=exc.error_code,
                     message=str(exc),
                     remediation="Remove or redact sensitive tokens before exporting a support bundle.",
                     reportable=False,
@@ -365,6 +404,8 @@ def _handle_diag_namespace(
                 project_path=ns.project_path,
                 run_prune=bool(ns.prune),
             )
+            if receipt.status == "skipped_consent":
+                return emit_tool_result(drain_receipt_to_tool_result(receipt), as_json=as_json, stdout=out, stderr=err)
             if as_json:
                 emit_raw_json(receipt, stdout=out)
             else:
@@ -373,7 +414,7 @@ def _handle_diag_namespace(
 
         if cmd == "prune":
             receipt = prune_diagnostics(budget_sec=float(ns.budget_sec))
-            expire_stale_pending()
+            receipt = replace(receipt, expired_count=expire_stale_pending())
             if as_json:
                 emit_raw_json(receipt, stdout=out)
             else:
@@ -434,7 +475,9 @@ def _handle_diag_namespace(
             else:
                 out.write(render_slow_text(slow_view))
             return int(ExitCode.OK)
-    except Exception as exc:
+    except TimeoutError:
+        raise
+    except (ValueError, OSError, sqlite3.Error, MindieCoreError) as exc:
         return emit_error_result(exc, as_json=as_json, stdout=out, stderr=err)
 
     return int(ExitCode.USAGE_ERROR)

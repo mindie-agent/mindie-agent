@@ -16,7 +16,7 @@ provenance:
   source_locator: cann/cann-recipes-infer@3c9266727c2a25bd17d503ad37d189a134ff364b:docs/models/deepseek_v4/deepseek_v4_shmem_guide.md
   source_type: source_contract
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 status: active
 tier: L2
@@ -41,19 +41,19 @@ triggers:
 ## Preconditions & Trigger
 
 Apply this SOP when implementing or troubleshooting KVCache Host DDR offloading on Ascend 910B/910C for DeepSeek-V4 / MLA long-context inference using either:
-1. **Intra-Node / SuperPod Symmetric Host Memory (`SHMEM` `MemType.HOST_SIDE`)** with fused `torch_npu.npu_gather_selection_kv_cache` operators, or
+1. **Intra-Node / SuperPod Symmetric Host Memory (`SHMEM` `MemType.HOST_SIDE`)** with the recipe's `custom_ops` extension (`torch.ops.custom.npu_gather_selection_kv_cache`, which also binds a `torch_npu` alias when `custom_ops` is imported), or
 2. **Cross-Node One-Sided RDMA/HCCS (`HIXL` `TransferSync` / `TransferAsync`)** with symmetric fabric memory (`OPTION_ENABLE_USE_FABRIC_MEM: "1"`).
 
-## Approach 1: Symmetric Host DDR Pool via `aclshmem_malloc` & `npu_gather_selection_kv_cache`
+## Approach 1: Symmetric Host DDR Pool via `aclshmem_malloc` & `torch.ops.custom.npu_gather_selection_kv_cache`
 
 1. **Initialize Hybrid Device + Host Symmetric Heap (`aclshmemx_init_attr_t`)**:
    - Standard `SHMEM` initialization only allocates NPU HBM (`local_mem_size`). To enable direct NPU operator access to Host DDR without CPU staging copies, configure `aclshmemx_host_Attr_t` inside `aclshmemx_init_attr_t` before calling `aclshmemx_set_attr`:
      - Set `attributes.local_mem_size = <device_pool_bytes>` (e.g., `1024 * 1024 * 1024` for 1 GB Device HBM).
      - Set `attributes.host_attr.size = <host_pool_bytes>` (e.g., `16 * 1024 * 1024 * 1024` for 16 GB Host DDR).
-   - Allocate the Host KVCache tensor via `aclshmem_malloc(kv_shape, dtype=torch.bfloat16, device=f"npu:{rank}", mem_type=MemType.HOST_SIDE)`.
-   - **Hardware Addressing Invariant**: Even though `mem_type=MemType.HOST_SIDE` physically resides in Host DDR, `aclshmem_malloc` maps it into the NPU's unified symmetric virtual address space and returns a tensor with `device="npu:<rank>"`, allowing AI Core / DMA engines to read and write Host DDR cache blocks directly inside NPU compute streams.
-2. **Execute Fused Host Gather/Scatter (`torch_npu.npu_gather_selection_kv_cache`)**:
-   - Avoid launching per-block `aclrtMemcpyAsync` host-to-device calls from Python. Invoke the fused operator `torch_npu.npu_gather_selection_kv_cache` passing the `MemType.HOST_SIDE` tensor directly alongside the Device HBM KVCache tensor and page selection indices so the NPU DMA engine pipelines sparse KVCache prefetching and eviction asynchronously.
+   - Allocate the Host KVCache buffer via `aclshmem_malloc(nbytes, MemType.HOST_SIDE)` and construct the NPU tensor view over that symmetric storage.
+   - **Hardware Addressing Invariant**: Even though `MemType.HOST_SIDE` physically resides in Host DDR, `aclshmem_malloc` maps it into the NPU's unified symmetric virtual address space so the NPU tensor view (`device="npu:<rank>"`) lets AI Core / DMA engines read and write Host DDR cache blocks directly inside NPU compute streams.
+2. **Execute Fused Host Gather (`torch.ops.custom.npu_gather_selection_kv_cache`)**:
+   - Avoid launching per-block `aclrtMemcpyAsync` host-to-device calls from Python. Load the recipe's `custom_ops` extension (for DeepSeek V3.2 / V4 on Atlas A3) and invoke `torch.ops.custom.npu_gather_selection_kv_cache` with the selection buffers, block tables, top-k indices, and sequence lengths to select and prefetch tokens during decode (prefill KV offload is handled separately by the recipe).
 
 ## Approach 2: Cross-Node HIXL One-Sided RMA (`D2rH` / `rH2D`) with Fabric Memory
 

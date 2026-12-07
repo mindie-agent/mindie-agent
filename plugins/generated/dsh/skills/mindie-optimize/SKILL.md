@@ -32,7 +32,7 @@ description: On-demand Ascend NPU performance optimization workflow combining kb
      `mindie-agent lease acquire <alias> --count <N> --json > lease.json`
    - Run the paired measurement synchronously in the environment holding the leased devices. The command writes the result file before returning.
      - `mindie-agent profiler bench pr-ab --repo <path> --base <base-ref> --candidate <candidate-ref> --overlay-id <id> --lease-file lease.json --trial-cmd "<cmd>" --out /tmp/pr-ab-result.json`
-     - Or run `mindie-agent profiler profile --lease-file lease.json --target <alias> --cards <N> --exp <exp-id> -- <cmd>` (or `mindie-agent profiler capture --lease-file lease.json ...`) followed by `mindie-agent profiler compare ... --json > compare.json` (`exp record --compare-file` also unwraps `mindie.result/1` directly).
+     - Or run `mindie profiler capture --lease-file lease.json --target <alias> --cards <N> --exp <exp-id> -- <cmd>` followed by `mindie-agent profiler compare ... --json > compare.json` (`exp record --compare-file` also unwraps `mindie.result/1` directly).
    - Release the hardware lease promptly once measurement finishes:
      `mindie-agent lease release <lease_id> --json`
 
@@ -43,6 +43,8 @@ description: On-demand Ascend NPU performance optimization workflow combining kb
      `mindie-agent exp status --campaign <id> --json`
    - Export audit trails anytime:
      `mindie-agent exp export --campaign <id> --format jsonl --output ledger.jsonl`
+
+- Read the structured `tiered_optimization_ladder` from L1 through L5, `codesign_opportunities`, `kernel_actions` in `agent_brief.json`, and `ceiling_report.v1.json` when available. Synthesize a recommendation from the measured or modeled latency deltas, critical-path exposure, HBM traffic, launch count, SRAM proofs, and SLA and capacity limits. Explain which changes compose, which assumptions still need verification, and what measurement would resolve them.
 
 ## 2. Non-Negotiable Scientific Guardrails
 

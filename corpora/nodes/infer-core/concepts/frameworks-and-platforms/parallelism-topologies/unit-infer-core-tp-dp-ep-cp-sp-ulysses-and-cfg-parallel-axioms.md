@@ -6,7 +6,6 @@ conditions:
   - Atlas_A2
   - Atlas_A3
   - Ascend_950
-  - Ascend_310P
 domain_path: infer-core/concepts/frameworks-and-platforms/parallelism-topologies
 evidence_strength: software_contract
 id: unit-infer-core-tp-dp-ep-cp-sp-ulysses-and-cfg-parallel-axioms
@@ -28,7 +27,7 @@ provenance:
   source_locator: cann/cannbot-knowledge@be5882ef29fa9943305085652d2025a038ba491c:knowledge/model/inference/concepts/parallelism/sp_tp_sp.md
   source_type: cannbot_concept_distillation
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L1
 title: 'Parallelism topology invariants on Ascend NPU: TP, DP, EP, ZigZag/Ring/Ulysses
@@ -61,8 +60,8 @@ Applies when designing multi-card / multi-node parallelism topologies for LLM, M
 
 1. **Sequence & Context Parallelism Family (`context_parallel.md`, `zigzag_cp.md`, `ring_attention.md`, `ulysses.md`, `kvp.md`):**
    - **ZigZag-CP (Load-Balanced Causal Prefill):** Partitioning a causal sequence of length $S$ into $2P$ chunks and assigning chunk pair $(r,\; 2P - 1 - r)$ to rank $r \in [0, P-1]$ guarantees every rank computes an identical number of causal token pairs $S^2 / (2P)$.
-   - **Ring Attention CP:** Rotates $K, V$ shards around a P2P ring overlapped with local chunk attention, merging partial outputs via online-softmax log-sum-exp (`LSE`):
-     $$m_{\text{new}} = \max(m_1, m_2), \quad O_{\text{new}} = \frac{e^{m_1 - m_{\text{new}}} O_1 + e^{m_2 - m_{\text{new}}} O_2}{e^{m_1 - m_{\text{new}}} + e^{m_2 - m_{\text{new}}}}$$
+   - **Ring Attention CP:** Rotates $K, V$ shards around a P2P ring overlapped with local chunk attention, merging normalized partial outputs $O_i$ using each shard's log-sum-exp $L_i = \operatorname{logsumexp}(\text{scores}_i)$ (masking invalid shards):
+     $$m = \max_i(L_i), \quad w_i = e^{L_i - m}, \quad O_{\text{merged}} = \frac{\sum_i w_i O_i}{\sum_i w_i}$$
    - **Ulysses SP (`ulysses.md`):** Transposes `[B, S/P, H, D]` to `[B, S, H/P, D]` via `AllToAll` before attention and inverse `AllToAll` after attention. Requires `H % P == 0` unless Unaligned Attention Head Adaptation (`UAA`) pads $H$.
    - **KV Parallel (`KVP` — `kvp.md`):** During long-context decode where $q_{\text{len}} = 1$ cannot be sequence-split, `KVP` shards the historical KV cache along the sequence axis across $P$ ranks; each rank computes partial attention + `LSE` over its local KV slice and merges across the KVP group.
 

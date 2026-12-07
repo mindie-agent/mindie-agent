@@ -14,6 +14,8 @@ inherits_from:
 - unit-vllm-ascend-npu-runtime-and-graph-invariants
 provenance:
   evidence_refs:
+  - https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/910/API/runtimeapi/aclcppdevg_03_1345.html
+  - https://github.com/vllm-project/vllm-ascend/blob/e17b54cc5fbd67713da20c9bd5c335ab578fc106/docs/source/faqs.md#17-how-to-troubleshoot-and-resolve-size-capture-failures-resulting-from-stream-resource-exhaustion-and-what-are-the-underlying-causes
   - https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/920beta2/maintenref/troubleshooting/docs/zh/troubleshooting/error-codes/Driver-Errors/EL0004-Memory_Allocation_Failure.md
   - https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/920beta2/maintenref/troubleshooting/docs/zh/error_codes/EI0006-Communication_Error_Get_Socket.md
   - https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/920beta2/maintenref/troubleshooting/docs/zh/error_codes/EI0002-Communication_Error_Timeout.md
@@ -26,14 +28,17 @@ provenance:
   source_locator: public/cannbot-skills/ops/cann-error-code-standard/references/development-standard.md
   source_type: cannbot_skill_and_runbook_distillation
   supersedes: []
-revision: 2
+revision: 4
 schema: mindie-graded-unit/1
 tier: L2
 title: CANN error-code, AICore exception, HCCL hang and OOM triage SOP for vllm-ascend
 triggers:
   error_signatures:
+  - ACLGraph capture_begin returns 207008 ACL_ERROR_RT_NO_STREAM_RESOURCE and EL0009
+  - rtMalloc returns 207001 ACL_ERROR_RT_MEMORY_ALLOCATION
+  - Model execution returns 507011 ACL_ERROR_RT_MODEL_EXECUTE
   - EZ9999 AclNN_Inner_Error with no semantic cause in the message
-  - EL0004 Memory_Allocation_Failure or 507001 event timeout during a hang
+  - EL0004 Memory_Allocation_Failure or 507001 Task Scheduler internal error during a hang
   - EI0006 Get_Socket_Timeout or EI0002 Notify register timeout
   - ErrCode=507015 aicore exception or ErrCode=507018 aicpu exception
   - ErrCode=507035 vector core exception
@@ -42,6 +47,10 @@ triggers:
   - service hangs after a graph capture or an idle DP step
   - aclnnRecurrentGatedDeltaRule tiling failed 507015 when ssm_state_indices length exceeds T
   keywords:
+  - '207008'
+  - '207001'
+  - EL0009
+  - 流资源不足
   - CANN error code
   - mindie-debugger
   - debugger triage
@@ -75,15 +84,32 @@ triggers:
 
 ## Applicability and diagnostic stance
 
-Use this SOP when a `vllm-ascend` process exits with a CANN or runtime error, hangs in a collective, or reports an AICore/vector-core exception. It covers the first ten minutes of triage: decode the code, find the first causal ERROR, separate AICore from HCCL from memory, and collect a bundle that another engineer can reproduce.
+Use this SOP when a `vllm-ascend` process exits with a CANN or runtime error, hangs in a collective, or reports an AICore/vector-core exception. For ACLGraph capture `207008`, check stream resources and reduce capture buckets. For `507018`, localize the AI CPU task in the plog.
 
 The SOP deliberately does not treat the last error as the cause. CANN collectives are asynchronous and the reported stack can be inaccurate; the rank that times out is often not the rank that failed.
+
+## Runtime return codes and ACLGraph capture / 运行时返回码与 ACLGraph 图捕获
+
+The CANN Community Edition 9.1 runtime table defines the numeric return codes below. Correlate each code with the originating operation in the plog and use the runtime table for the installed CANN version.
+
+| Code | Runtime diagnosis / 运行时诊断 |
+| --- | --- |
+| `207008` | `ACL_ERROR_RT_NO_STREAM_RESOURCE`, stream-resource exhaustion. `AclmdlRICaptureBegin` with `EL0009` confirms the capture-time case.流资源不足。若 `AclmdlRICaptureBegin` 同时报 `EL0009`，检查图捕获消耗的流资源。 |
+| `207001` | `ACL_ERROR_RT_MEMORY_ALLOCATION`, memory allocation failed. For `rtMalloc`, record the requested bytes and allocator/device memory before diagnosing OOM. 内存分配失败。记录申请大小，核对设备显存与分配器状态。 |
+| `507011` | `ACL_ERROR_RT_MODEL_EXECUTE`, model execution failed. Find the earlier operator, input contract or task error in the same rank's plog. 模型执行失败。按同一 rank 的时间顺序定位首个算子或任务错误。 |
+| `507009` / `507903` | Unsupported task type and invalidated stream capture, respectively. Preserve their order and identify the task that invalidated capture. 任务类型不支持与流捕获失效。保留发生顺序，定位触发失效的任务。 |
+| `507015` / `507018` | AI Core and AI CPU execution exceptions, respectively. Preserve operator, task and subunit details. 分别是 AI Core 与 AI CPU 执行异常。记录算子、任务和子单元。 |
+| `507899` | Driver internal error. Collect driver logs before attributing a device cause. 驱动内部错误。先收集驱动日志再判断设备侧根因。 |
+
+For capture-time `207008`, record the SKU, CANN and HDK versions, graph mode and bucket list. Check stream usage and any available SQ/CQ counts separately from HBM. Reduce `cudagraph_capture_sizes` or `max_cudagraph_capture_size`, then retest the same workload. For uniform decode, compare `FULL_DECODE_ONLY` against `PIECEWISE`. Use eager as an isolation control. Verify capture and replay on the intended buckets before restoring coverage.
+
+排查图捕获 `207008` 时，记录型号、CANN/HDK 版本、图模式和捕获桶。检查流使用量和可取得的 SQ/CQ 计数，并单独核对显存。缩减 `cudagraph_capture_sizes` 或 `max_cudagraph_capture_size` 后，用相同负载复测。均匀解码可对比 `FULL_DECODE_ONLY` 与 `PIECEWISE`。用 eager 模式做对照，确认目标桶的捕获与回放后再扩大覆盖。
 
 ## Procedure
 
 1. **Decode the six-character error code and locate the earliest root-cause ERROR line across all ranks.**
 
-   A CANN code is `[Level][Module][Code]`: the leading `E` is the error level, the second letter is the reporting module, and the four digits are the module-local code. Read the module first; do not rank severity by the four digits.
+   An alphanumeric CANN diagnostic has the form `[Level][Module][Code]`. The leading `E` marks the error level, the next letter identifies the reporting module, and the four digits are module-local. For a six-digit numeric runtime return code, use the runtime table for the installed CANN version.
 
    | Code | Reporting domain | What it does and does not prove |
    | --- | --- | --- |
@@ -95,7 +121,7 @@ The SOP deliberately does not treat the last error as the cause. CANN collective
    | `507015` | Runtime / RTS | AICore exception; the AI Core kernel faulted. |
    | `507018` | Runtime / RTS | AICPU exception; the AICPU kernel faulted. |
    | `507035` | Runtime / RTS | Vector-core exception; often an address, alignment or DataCopyPad contract violation. |
-   | `507001` | Runtime / RTS | Event timeout. Treat it as a secondary stall/timeout symptom until an allocation or device fault is confirmed. |
+   | `507001` | Runtime / RTS | Task Scheduler error in the CANN 9.1 table. If the plog reports an event timeout, trace the stalled task and check for an earlier fault. |
 
    Search the plog, not only stdout. The usual path is `$HOME/ascend/log/debug/plog/plog-<pid>_*.log`; older or containerized layouts may use `$HOME/ascend/log/plog/`. First invoke the `debugger` MCP tool (`mindie-debugger`) to rank primary vs secondary faults across all rank logs and decode CANN error codes automatically:
 
@@ -193,7 +219,7 @@ The SOP deliberately does not treat the last error as the cause. CANN collective
 
 4. **For `EL0004`, `507001` or a suspected OOM, classify the memory domain and the pool before changing a batch knob.**
 
-   `507001` is a runtime event-timeout code. It often appears when an allocation failure or device fault stalls the stream, so it is a secondary symptom unless an allocation failure is independently confirmed.
+   `507001` is `ACL_ERROR_RT_INTERNAL_ERROR` (an internal device task-scheduler error in `NPUErrorCodes.h`). It often appears as a secondary symptom when an earlier allocation failure, stream stall, or device fault interrupts execution, so always check plog for the earliest primary error before classifying the cause.
 
    Collect the device and host view:
 
@@ -213,7 +239,7 @@ The SOP deliberately does not treat the last error as the cause. CANN collective
 
    - **Device HBM OOM:** `EL0004`, a device allocation failure, or `npu-smi` showing the card full. Reduce `max_num_batched_tokens`, `max_num_seqs`, the KV cache fraction, or the capture pool.
    - **Host OOM:** `EH0010` or a host allocator failure. Reduce host-side metadata, process count or pinned memory; freeing NPU HBM will not help.
-   - **SQ/CQ or workspace exhaustion:** `Alloc sq cq fail`, `207005`, `EL0006`. This is a stream-resource problem; reduce capture gears or communication groups, not the KV cache.
+   - **SQ/CQ or workspace exhaustion:** `Alloc sq cq fail`, `207008` (`ACL_ERROR_RT_NO_STREAM_RESOURCE`), or `EL0006` (note: `207005` is a memory-allocation failure code in `NPUErrorCodes.h`; only classify as SQ/CQ exhaustion when plog confirms `Alloc sq cq fail`, `207008`, or `EL0006`). For stream-resource exhaustion, reduce capture gears or communication groups rather than the KV cache.
 
    For an ACLGraph service, record the capture footprint separately from the steady-state footprint. A capture-time OOM with a lower steady-state footprint is a pool or reservation problem, not a model-too-large problem. `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True` can reduce fragmentation; it does not create capacity.
 

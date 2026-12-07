@@ -46,6 +46,7 @@ from mindie_agent.core.io import atomic_write_text
 from mindie_agent.profiler.sources.events import ProfilerUsageError
 from mindie_agent.profiler.sources.storage_locks import exclusive_lock
 
+from .operators_common import require_declared_dtype
 from .profiles import profile_section
 from .timing import HOST_FALLBACK
 
@@ -506,7 +507,7 @@ def _emit_case_observations(
     n0 = nodes[0] if nodes else {}
     obs_case = {**case, "hardware": hw,
                 "implementation": case.get("implementation") or n0.get("implementation") or n0.get("builder") or n0.get("op") or case.get("archetype") or "subgraph",
-                "dtype": case.get("dtype") or n0.get("dtype") or "bf16"}
+                "dtype": require_declared_dtype(case if "dtype" in case else n0)}
     plan_key = case.get("plan_key") or case.get("canonical_key")
     if not plan_key and nodes:
         plan_key = {"nodes": nodes, "edges": case.get("edges") or []}

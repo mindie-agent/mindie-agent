@@ -35,8 +35,11 @@
 from __future__ import annotations
 
 import math
+import re
+import sys
+from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from mindie_agent.profiler.bench.profiles import profile_section
 
@@ -476,17 +479,22 @@ def _tensor_rows(
     text = str(value or "").strip().strip('"')
     if not text:
         return ()
+    digit_limit = sys.get_int_max_str_digits()
     rows: list[tuple[int, ...] | None] = []
     for raw in text.split(";")[:limit]:
         cell = raw.strip().strip('"')
         if not cell or cell in {"N/A", "NULL", "None"}:
             rows.append(None)
             continue
-        try:
-            dims = tuple(int(part.strip()) for part in cell.split(","))
-        except ValueError:
-            return ()
-        if not dims or any(dim < 0 for dim in dims):
+        parts = [part.strip() for part in cell.split(",")]
+        for part in parts:
+            if re.fullmatch(r"[+-]?\d(?:_?\d)*", part) is None:
+                return ()
+            digit_count = len(part) - part.count("_") - (part[0] in "+-")
+            if digit_limit and digit_count > digit_limit:
+                return ()
+        dims = tuple(map(int, parts))
+        if any(dim < 0 for dim in dims):
             return ()
         rows.append(dims)
     return tuple(rows)
@@ -561,11 +569,11 @@ def _parse_2d_matrix_shapes(
         if len(weight) not in {2, _MATRIX_INPUT_SLOTS}:
             if "non_2d_matrix_shape_unsupported" not in reasons:
                 reasons.append("non_2d_matrix_shape_unsupported")
-        elif m is not None and k is not None and n is not None:
-            if len(weight) == 2 and weight not in {(k, n), (n, k)}:
-                reasons.append("weight_matrix_shape_mismatch")
-            elif len(weight) == _MATRIX_INPUT_SLOTS and not _nz_matches(weight, k, n):
-                reasons.append("weight_matrix_shape_mismatch")
+        elif m is not None and k is not None and n is not None and (
+            (len(weight) == 2 and weight not in {(k, n), (n, k)})
+            or (len(weight) == _MATRIX_INPUT_SLOTS and not _nz_matches(weight, k, n))
+        ):
+            reasons.append("weight_matrix_shape_mismatch")
 
     return m, k, n, reasons, inputs
 

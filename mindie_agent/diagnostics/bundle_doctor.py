@@ -18,37 +18,42 @@ SRS-DIAG-F11 (0-disk-write `mindie-doctor/1` health report + <=150ms tail snapsh
 - `doctor` and `diag status` perform ZERO disk writes (no mkdir, no open('w'),
   no SQLite DB/WAL/SHM creation, no lock file creation).
 - `diag bundle` strictly bounds files (<=128), input (<=8 MiB), events (<=1,000),
-  and output (<=1 MiB), dropping any event hitting core.redact.redact_local and
-  fail-fast rejecting if the assembled bundle hits redaction.
+  and output (<=1 MiB), projecting ring records and rejecting residual private data
+  before delivering JSON or a gzip-compressed tar archive.
 - `diag prune` enforces the 4-step POSIX orphan-FD safety gate (300s mtime grace,
   active slot .ring.lock protection, PID liveness via core.process.pid_is_alive
   with zero raw kill-zero, and POSIX non-blocking flock probe) before any unlink.
 - All I/O handlers check `except TimeoutError: raise` before `except OSError:`.
-[Timeouts & Locks] Local doctor 5.0s (gh probe <=2.5s, local_snapshot <=150ms);
+[Timeouts & Locks] Local doctor 5.0s (read-only gh hosts.yml check, local_snapshot <=150ms);
 remote doctor 15.0s (5.0s local + 8.0s SSH + 2.0s grace); prune honors --budget-sec.
 [Side-Effect Policy] Zero side effects on import; doctor/status are strictly read-only.
 """
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import io
 import json
 import os
 import re
 import stat
 import sys
+import tarfile
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, cast
 
 from mindie_agent.core.consent import ConsentDecision, ConsentState, ConsentTier, read_consent
-from mindie_agent.core.io import atomic_write_text, read_bounded_fd
+from mindie_agent.core.io import atomic_write_bytes, read_bounded_fd
 from mindie_agent.core.locks import try_acquire_existing_file_lock
 from mindie_agent.core.observability import record_degraded
-from mindie_agent.core.outcome import Deadline, OutcomeState
+from mindie_agent.core.outcome import Deadline, MindieCoreError, OutcomeState, StateCorruptError
 from mindie_agent.core.platform import (
+    PlatformKind,
     current_platform,
     is_subpath,
     resolve_config_home,
@@ -59,19 +64,19 @@ from mindie_agent.core.platform import (
     which_native,
 )
 from mindie_agent.core.process import ProcessSpec, ProcessStartSignature, pid_is_alive, run_owned
-from mindie_agent.core.redact import (
-    RedactionFinding,
-    has_redaction_findings,
-    redact_json_value,
-    redact_local,
+from mindie_agent.core.redact import has_redaction_findings
+from mindie_agent.core.runtime import (
+    RuntimeVersionInfo,
+    loaded_version,
+    platform_abi_key,
+    runtime_version_info,
 )
-from mindie_agent.core.runtime import runtime_version_info
 from mindie_agent.diagnostics.api import (
+    BundleFormat,
     BundleReceipt,
     DoctorCheckItem,
     DoctorReport,
     DoctorSeverity,
-    FaultCategory,
     PruneReceipt,
     RecentFailureItem,
     ReportingEligibility,
@@ -79,7 +84,16 @@ from mindie_agent.diagnostics.api import (
 from mindie_agent.diagnostics.classifier import NEVER_REPORTABLE_CATEGORIES
 from mindie_agent.diagnostics.context import strip_context_for_public_issue
 from mindie_agent.diagnostics.outbox import Outbox
-from mindie_agent.diagnostics.ring import RING_LOCK_FILENAME, incident_from_dict
+from mindie_agent.diagnostics.ring import (
+    DIAGNOSTIC_MASK,
+    ENTRY_MAX_BYTES,
+    RING_LOCK_FILENAME,
+    has_diagnostic_leaks,
+    incident_from_dict,
+    project_diagnostic_record,
+    redact_diagnostic_basename,
+    redact_diagnostic_text,
+)
 from mindie_agent.remote.api import RemoteError, TargetSpec
 from mindie_agent.remote.auth import load_auth_profile_for_target
 from mindie_agent.remote.ssh_pool import build_ssh_argv, render_shell_ssh_cmd
@@ -138,12 +152,13 @@ PRUNE_RECENT_GRACE_SECONDS = 300.0
 
 DOCTOR_LOCAL_TIMEOUT_S = 5.0
 DOCTOR_REMOTE_TIMEOUT_S = 15.0
-DOCTOR_GH_PROBE_TIMEOUT_S = 2.5
+_GH_HOSTS_MAX_BYTES = 64 * 1024
 DOCTOR_REMOTE_SSH_TIMEOUT_S = 8.0
 SNAPSHOT_TIMEOUT_S = 0.150
 SNAPSHOT_MAX_SCAN_ENTRIES = 256
-SNAPSHOT_MAX_FILES = 8
-SNAPSHOT_TAIL_BYTES = 16_384
+SNAPSHOT_MAX_FILES = 128
+SNAPSHOT_TAIL_BYTES = 1024 * 1024
+SNAPSHOT_MAX_READ_BYTES = 8 * 1024 * 1024
 SNAPSHOT_MAX_ITEMS = 5
 
 SUPPORTED_HOSTS: tuple[str, ...] = ("codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp")
@@ -194,7 +209,8 @@ def _open_readonly_nofollow(path: Path) -> int | None:
         fd = os.open(str(path), flags)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("log_open_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return None
     try:
         st = os.fstat(fd)
@@ -215,29 +231,76 @@ def _close_quiet(fd: int) -> None:
         os.close(fd)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("log_fd_close_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return
+
+
+def _project_bundle_event(
+    rec: Mapping[str, object], *, required_fields: frozenset[str],
+) -> dict[str, object] | None:
+    if not isinstance(rec, Mapping) or rec.get("schema") != "mindie.diag.event/2":
+        return None
+    if not required_fields.issubset(rec):
+        return None
+    return project_diagnostic_record({key: rec[key] for key in _PUBLIC_EVENT_ALLOWLIST if key in rec})
 
 
 def export_public_event(rec: Mapping[str, object]) -> dict[str, object] | None:
     """Project a local diagnostic record strictly onto the public-bundle field allowlist."""
-    if not isinstance(rec, Mapping) or rec.get("schema") != "mindie.diag.event/2":
-        return None
-    projected: dict[str, object] = {}
-    for key in _PUBLIC_EVENT_ALLOWLIST:
-        if key in rec:
-            projected[key] = rec[key]
-    if "incident_id" not in projected or "component" not in projected or "operation" not in projected:
-        return None
-    return projected
+    return _project_bundle_event(rec, required_fields=frozenset({"incident_id", "component", "operation"}))
+
+
+_ISSUE_CORRELATION_FIELD = re.compile(r"(?:trace|span|op(?:eration)?|session|incident)[_ -]?id", re.I)
+_ISSUE_CORRELATION_TEXT = re.compile(
+    rf"""(?i)(?P<label>\b{_ISSUE_CORRELATION_FIELD.pattern}["']?[ \t]*[:=][ \t]*)"""
+    r"""(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[a-z0-9_./+:@-]+)"""
+    r"""|(?<![a-f0-9])[a-f0-9]{32}(?![a-f0-9])"""
+)
+
+
+def _mask_issue_correlation(match: re.Match[str]) -> str:
+    label = match["label"] or ""
+    value_start = match[0][len(label)]
+    quote = value_start if value_start in "\"'" else ""
+    return f"{label}{quote}[REDACTED:LOCAL_CONTEXT]{quote}"
+
+
+def _strip_issue_correlations(value: object, *, attributes: bool = False) -> object:
+    """Remove correlation fields and tokens from both structured data and log text."""
+    match value:
+        case Mapping():
+            return {
+                cast(str, _strip_issue_correlations(key)): _strip_issue_correlations(
+                    child, attributes=key == "attributes"
+                )
+                for key, child in value.items()
+                if not _ISSUE_CORRELATION_FIELD.fullmatch(key)
+            }
+        case list() | tuple():
+            cleaned = []
+            for item in value:
+                match item:
+                    case [str() as key, _] if attributes and _ISSUE_CORRELATION_FIELD.fullmatch(key):
+                        continue
+                cleaned.append(_strip_issue_correlations(item))
+            return cleaned
+        case str():
+            return _ISSUE_CORRELATION_TEXT.sub(_mask_issue_correlation, value)
+        case _:
+            return value
+
+
+def _project_issue_context(record: Mapping[str, object]) -> dict[str, object]:
+    return strip_context_for_public_issue(cast(dict[str, object], _strip_issue_correlations(record)))
 
 
 def export_issue_event(rec: Mapping[str, object]) -> dict[str, object] | None:
-    """Project a record for public issue export, stripping timestamp, correlation, PID & tokens."""
-    public = export_public_event(rec)
+    """Project a ring or queued issue record, removing local identifiers and timestamps."""
+    public = _project_bundle_event(rec, required_fields=frozenset({"component", "operation"}))
     if public is None:
         return None
-    return strip_context_for_public_issue(public)
+    return _project_issue_context(public)
 
 
 def _iter_log_jsonl_files(
@@ -279,58 +342,40 @@ def _iter_log_jsonl_files(
                             break
                     except TimeoutError:
                         raise
-                    except OSError:
+                    except OSError as exc:
+                        record_degraded("log_entry_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
                         continue
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            record_degraded("log_directory_scan_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             continue
 
     found.sort(key=lambda item: item[1], reverse=True)
     return found
 
 
-def _strip_triage_for_issue_mode(triage_obj: Mapping[str, object]) -> dict[str, object]:
-    """Strip host-identifying metadata (timestamps, PIDs, /proc audits, full paths) in issue mode."""
-    cleaned: dict[str, object] = {}
-    for k, v in triage_obj.items():
-        if k in ("root_cause_timestamp", "proc_audit", "peak_rss_kib", "diagnostics_incident_id"):
-            continue
-        if k == "top_events" and isinstance(v, list):
-            sanitized_events: list[object] = []
-            for ev in v:
-                if isinstance(ev, Mapping):
-                    ev_copy = {ek: ev_v for ek, ev_v in ev.items() if ek != "timestamp"}
-                    if isinstance(ev_copy.get("source_file"), str):
-                        src_name = Path(str(ev_copy["source_file"])).name
-                        ev_copy["source_file"] = redact_local(src_name)[0].redacted_text
-                    sanitized_events.append(ev_copy)
-                else:
-                    sanitized_events.append(ev)
-            cleaned[k] = sanitized_events
-        else:
-            cleaned[k] = v
-    return cleaned
-
-
-def _read_bundle_input(raw_path: Path | str, *, max_bytes: int, label: str) -> tuple[Path, bytes, bool]:
-    """Read a regular non-symlink local file up to max_bytes, raising clear errors on invalid paths."""
-    p = Path(raw_path).expanduser()
-    if p.is_symlink():
-        raise ValueError(f"Refusing to read symlink for {label}: {raw_path}")
-    if not p.exists():
-        raise FileNotFoundError(f"File not found for {label}: {raw_path}")
-    if p.is_dir():
-        raise ValueError(f"Expected a file (not directory) for {label}: {raw_path}")
-    fd = _open_readonly_nofollow(p)
-    if fd is None:
-        raise OSError(f"Unable to open regular file for {label}: {raw_path}")
+def _read_bundle_input(raw_path: Path | str, *, max_bytes: int, label: str) -> tuple[Path, bytes]:
+    """Read a bounded regular file and keep its local path out of errors."""
     try:
-        raw = read_bounded_fd(fd, max_bytes + 1)
-    finally:
-        _close_quiet(fd)
-    truncated = len(raw) > max_bytes
-    return p, (raw[:max_bytes] if truncated else raw), truncated
+        path = Path(raw_path).expanduser()
+        if path.is_symlink():
+            raise ValueError(f"Refusing to read symlink for {label}")
+        fd = _open_readonly_nofollow(path)
+        if fd is None:
+            raise ValueError(f"Unable to open a regular file for {label}")
+        try:
+            return path, read_bounded_fd(fd, max_bytes + 1)
+        finally:
+            _close_quiet(fd)
+    except TimeoutError:
+        raise
+    except (OSError, RuntimeError):
+        raise ValueError(f"Unable to read file for {label}") from None
+
+
+def _json_bytes(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
 def _load_redacted_attachment(
@@ -339,26 +384,40 @@ def _load_redacted_attachment(
     mode: Literal["public", "issue"],
     max_bytes: int,
 ) -> dict[str, object]:
-    """Load, redact, and verify an arbitrary local text/log file for bundle inclusion."""
-    p, raw, truncated = _read_bundle_input(
-        raw_path, max_bytes=max_bytes, label="--file/--include-file"
-    )
-    decoded = raw.decode("utf-8", errors="replace")
-    redaction, _ = redact_local(decoded)
-    safe_name = redact_local(p.name)[0].redacted_text
+    path, raw = _read_bundle_input(raw_path, max_bytes=max_bytes, label="--file/--include-file")
+    # Discard a partial last line before projection so no identifier is split at the read cap.
+    truncated = len(raw) > max_bytes
+    if truncated:
+        raw = raw[:raw.rfind(b"\n", 0, max_bytes) + 1]
+    decoded = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    content = redact_diagnostic_text(decoded)
+    name = redact_diagnostic_basename(path.name)
     entry: dict[str, object] = {
-        "name": safe_name,
+        "name": name,
         "bytes_read": len(raw),
         "truncated": truncated,
-        "redactions_applied": len(redaction.findings),
-        "content": redaction.redacted_text,
+        "redactions_applied": int(content != decoded) + int(name != path.name),
+        "content": content,
     }
     if mode == "public":
-        entry["source_path"] = redact_local(str(p))[0].redacted_text
-    if has_redaction_findings(entry):
-        raise BundleRedactionError(
-            f"Attached file {safe_name!r} failed post-redaction verification"
-        )
+        entry["source_path"] = DIAGNOSTIC_MASK
+    else:
+        entry = _project_issue_context(entry)
+        content = cast(str, entry["content"])
+        entry["redactions_applied"] = int(content != decoded) + int(entry["name"] != path.name)
+    if len(_json_bytes(entry)) > max_bytes:
+        entry["truncated"] = True
+        left, right = 0, len(content)
+        while left < right:
+            mid = (left + right + 1) // 2
+            entry["content"] = content[:mid]
+            if len(_json_bytes(entry)) <= max_bytes:
+                left = mid
+            else:
+                right = mid - 1
+        entry["content"] = content[:left]
+    if len(_json_bytes(entry)) > max_bytes:
+        raise ValueError("Attachment metadata exceeds the output byte budget")
     return entry
 
 
@@ -368,70 +427,114 @@ def _load_redacted_triage_input(
     mode: Literal["public", "issue"],
     max_bytes: int,
 ) -> dict[str, object]:
-    """Load, unwrap, redact, and verify a `--from-triage` JSON input (path, '-', or inline JSON)."""
-    spec_str = str(raw_spec)
-    if spec_str == "-":
+    spec = str(raw_spec)
+    if spec == "-":
         if sys.stdin is None:
-            raise ValueError("Cannot read --from-triage '-': stdin is unavailable")
+            raise ValueError("Cannot read --from-triage because stdin is unavailable")
         raw_text = sys.stdin.read(max_bytes + 1)
-        if len(raw_text.encode("utf-8", errors="replace")) > max_bytes:
-            raise ValueError(f"--from-triage stdin input exceeds {max_bytes} byte limit")
-        source_label = "<stdin>"
-    elif (
-        isinstance(raw_spec, str)
-        and spec_str.strip().startswith("{")
-        and spec_str.strip().endswith("}")
-        and not Path(spec_str).expanduser().exists()
-    ):
-        raw_text = spec_str
-        source_label = "<inline>"
+        label = "<stdin>"
+    elif isinstance(raw_spec, str) and spec.lstrip().startswith("{"):
+        raw_text = spec
+        label = "<inline>"
     else:
-        p, raw_bytes, truncated = _read_bundle_input(
-            raw_spec, max_bytes=max_bytes, label="--from-triage"
-        )
-        if truncated:
-            raise ValueError(f"--from-triage file exceeds {max_bytes} byte limit: {p.name}")
-        raw_text = raw_bytes.decode("utf-8", errors="replace")
-        source_label = redact_local(p.name)[0].redacted_text
+        path, raw = _read_bundle_input(raw_spec, max_bytes=max_bytes, label="--from-triage")
+        if len(raw) > max_bytes:
+            raise ValueError("--from-triage input exceeds the attachment byte budget")
+        raw_text = raw.decode("utf-8", errors="replace")
+        label = redact_diagnostic_basename(path.name)
+    if len(raw_text.encode("utf-8")) > max_bytes:
+        raise ValueError("--from-triage input exceeds the attachment byte budget")
 
     try:
         parsed = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid JSON in --from-triage ({source_label}): {exc}") from exc
-    if not isinstance(parsed, Mapping):
-        raise ValueError(f"--from-triage JSON must be an object ({source_label})")
+    except (json.JSONDecodeError, RecursionError):
+        raise ValueError("Invalid JSON in --from-triage") from None
+    if isinstance(parsed, dict) and parsed.get("schema") == "mindie.result/1":
+        if parsed.get("spill") is not None:
+            raise ValueError("--from-triage received a spilled result. Pass the file identified by spill.path.")
+        parsed = parsed.get("payload")
+    if not isinstance(parsed, dict) or parsed.get("schema") != "mindie-triage/2":
+        raise ValueError("--from-triage JSON must be a mindie-triage/2 report")
 
-    triage_obj = parsed
-    if parsed.get("schema") == "mindie.result/1":
-        spill = parsed.get("spill")
-        if isinstance(spill, Mapping):
-            path = spill.get("path", "<path>")
-            raise ValueError(
-                f"--from-triage received a spilled result ({source_label}). "
-                f"Pass the file at spill.path ({path}) to --from-triage."
-            )
-        triage_obj = parsed.get("payload")
-    if not isinstance(triage_obj, Mapping) or triage_obj.get("schema") != "mindie-triage/2":
-        raise ValueError(
-            f"--from-triage JSON does not match mindie-triage/2 structure ({source_label})"
-        )
+    try:
+        report = project_diagnostic_record(parsed, keep_source_basename=mode == "issue")
+        entry = {"source": label, "redactions_applied": int(report != parsed), "report": report}
+        if mode == "issue":
+            entry = _project_issue_context(entry)
+            issue_report = cast(dict[str, object], entry["report"])
+            issue_report.pop("proc_audit", None)
+            issue_report.pop("peak_rss_kib", None)
+    except RecursionError:
+        raise ValueError("--from-triage report exceeds the nesting limit") from None
+    if len(_json_bytes(entry)) > max_bytes:
+        raise ValueError("Projected --from-triage report exceeds the attachment byte budget")
+    return entry
 
-    findings: list[RedactionFinding] = []
-    redacted_value = redact_json_value(triage_obj, on_finding=findings.append)
-    redacted_obj = cast(dict[str, object], redacted_value)
-    if mode == "issue":
-        redacted_obj = _strip_triage_for_issue_mode(redacted_obj)
 
-    wrapper: dict[str, object] = {
-        "source": source_label,
-        "redactions_applied": len(findings),
-        "report": redacted_obj,
-    }
-    if has_redaction_findings(wrapper):
-        raise BundleRedactionError(
-            f"Triage input {source_label!r} failed post-redaction verification"
-        )
-    return wrapper
+def _bundle_destination(
+    output_path: Path | str | None, bundle_format: BundleFormat | None,
+) -> tuple[Path | None, bool, BundleFormat]:
+    if bundle_format not in (None, "json", "tar.gz"):
+        raise ValueError("Unsupported bundle format")
+    if output_path is None:
+        if bundle_format == "tar.gz":
+            raise ValueError("The tar.gz bundle format requires --output")
+        return None, False, "json"
+
+    try:
+        path = Path(output_path).expanduser()
+    except RuntimeError:
+        raise ValueError("Unable to expand the bundle output path") from None
+    if path.is_dir() or str(output_path).endswith(("/", "\\")):
+        return path, True, bundle_format or "json"
+    inferred: BundleFormat = "tar.gz" if path.name.endswith(".tar.gz") else "json"
+    if not path.name.endswith(f".{inferred}") or bundle_format not in (None, inferred):
+        raise ValueError("Bundle format and output extension must match (.json or .tar.gz)")
+    return path, False, inferred
+
+
+def _encode_bundle_archive(payload: bytes) -> bytes:
+    output = io.BytesIO()
+    with (
+        gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0) as compressed,
+        tarfile.open(fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT) as archive,
+    ):
+        info = tarfile.TarInfo("bundle.json")
+        info.mode = 0o600
+        info.size = len(payload)
+        archive.addfile(info, io.BytesIO(payload))
+    return output.getvalue()
+
+
+def _verify_bundle_delivery(delivered: bytes, bundle_format: BundleFormat, byte_cap: int) -> None:
+    """Read the exact bytes to be delivered, including the unpacked archive member."""
+    payload = delivered
+    try:
+        if bundle_format == "tar.gz":
+            with tarfile.open(fileobj=io.BytesIO(delivered), mode="r:gz") as archive:
+                member = archive.next()
+                if member is None or not member.isreg() or member.name != "bundle.json":
+                    raise BundleRedactionError("Diagnostic archive has an invalid member")
+                metadata = (member.uid, member.gid, member.uname, member.gname, member.mtime)
+                if metadata != (0, 0, "", "", 0) or member.pax_headers:
+                    raise BundleRedactionError("Diagnostic archive has non-neutral metadata")
+                if not 0 < member.size <= byte_cap:
+                    raise BundleRedactionError("Unpacked bundle exceeds the output byte budget")
+                content = archive.extractfile(member)
+                if content is None:
+                    raise BundleRedactionError("Diagnostic archive member is unreadable")
+                with content:
+                    payload = content.read()
+                if archive.next() is not None:
+                    raise BundleRedactionError("Diagnostic archive has extra members")
+        bundle = json.loads(payload)
+    except (tarfile.TarError, EOFError, ValueError, RecursionError):
+        raise BundleRedactionError("Assembled support bundle failed delivery verification") from None
+    if has_diagnostic_leaks(bundle) or (
+        bundle["mode"] == "issue" and _strip_issue_correlations(bundle) != bundle
+    ):
+        raise BundleRedactionError("Assembled support bundle failed privacy verification")
+
 
 
 def build_bundle(
@@ -441,6 +544,7 @@ def build_bundle(
     operation_id: str | None = None,
     incident_id: str | None = None,
     output_path: Path | str | None = None,
+    bundle_format: BundleFormat | None = None,
     include_files: Sequence[Path | str] = (),
     from_triage: Path | str | Sequence[Path | str] | None = None,
     max_output_bytes: int = BUNDLE_MAX_OUTPUT_BYTES,
@@ -448,6 +552,7 @@ def build_bundle(
     """Build a strictly <=1 MiB redacted offline support bundle (public or issue mode)."""
     root = Path(logs_root) if logs_root is not None else resolve_diagnostics_root() / "logs"
     byte_cap = min(max(1024, max_output_bytes), BUNDLE_MAX_OUTPUT_BYTES)
+    destination, directory_target, delivery_format = _bundle_destination(output_path, bundle_format)
 
     file_list = list(include_files)
     if len(file_list) > BUNDLE_MAX_ATTACHMENTS:
@@ -475,7 +580,7 @@ def build_bundle(
     triage_reports: list[dict[str, object]] = []
 
     envelope_overhead = len(
-        json.dumps(
+        _json_bytes(
             {
                 "schema": BUNDLE_SCHEMA,
                 "mode": mode,
@@ -484,9 +589,7 @@ def build_bundle(
                 "triage_reports": [],
                 "events_dropped_redaction": 999999,
             },
-            ensure_ascii=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
+        )
     )
     running_bytes = envelope_overhead + 32
 
@@ -496,7 +599,7 @@ def build_bundle(
             mode=mode,
             max_bytes=min(BUNDLE_MAX_ATTACHMENT_BYTES, byte_cap),
         )
-        cost = len(json.dumps(triage_entry, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) + 1
+        cost = len(_json_bytes(triage_entry)) + 1
         if running_bytes + cost > byte_cap:
             raise ValueError("Attached triage JSON exceeds bundle output byte budget")
         triage_reports.append(triage_entry)
@@ -504,24 +607,16 @@ def build_bundle(
         files_scanned += 1
 
     for raw_file in file_list:
-        remaining_budget = max(0, byte_cap - running_bytes)
-        if remaining_budget < 128:
-            break
+        remaining_budget = byte_cap - running_bytes - 1
+        if remaining_budget <= 0:
+            raise ValueError("Attachments exceed the bundle output byte budget")
         att = _load_redacted_attachment(
             raw_file,
             mode=mode,
             max_bytes=min(BUNDLE_MAX_ATTACHMENT_BYTES, remaining_budget),
         )
-        encoded_att = json.dumps(att, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        if running_bytes + len(encoded_att) + 1 > byte_cap:
-            content_str = str(att.get("content", ""))
-            overhead = len(encoded_att) - len(content_str.encode("utf-8"))
-            allow = max(0, byte_cap - running_bytes - overhead - 16)
-            att["content"] = content_str.encode("utf-8")[:allow].decode("utf-8", errors="ignore")
-            att["truncated"] = True
-            encoded_att = json.dumps(att, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         attachments.append(att)
-        running_bytes += len(encoded_att) + 1
+        running_bytes += len(_json_bytes(att)) + 1
         files_scanned += 1
 
     for file_path, _, _ in candidates:
@@ -538,7 +633,7 @@ def build_bundle(
             _close_quiet(fd)
         input_bytes_read += len(raw)
 
-        for raw_line in raw.splitlines():
+        for raw_line in raw[:raw.rfind(b"\n") + 1].split(b"\n"):
             if len(included_events) >= BUNDLE_MAX_EVENTS:
                 break
             line = raw_line.strip()
@@ -546,7 +641,7 @@ def build_bundle(
                 continue
             try:
                 parsed = json.loads(line.decode("utf-8", errors="replace"))
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 corrupt_lines = corrupt_lines + 1
                 continue
             if not isinstance(parsed, dict):
@@ -559,18 +654,17 @@ def build_bundle(
                 if not isinstance(corr, dict) or corr.get("operation_id") != operation_id:
                     continue
 
-            projected = (
-                export_issue_event(parsed) if mode == "issue" else export_public_event(parsed)
-            )
+            try:
+                projected = export_issue_event(parsed) if mode == "issue" else export_public_event(parsed)
+            except RecursionError:
+                raise BundleRedactionError("Diagnostic event exceeds the nesting limit") from None
             if projected is None:
                 continue
-
-            serialized_evt = json.dumps(projected, ensure_ascii=False, separators=(",", ":"))
-            if has_redaction_findings(serialized_evt) or has_redaction_findings(projected):
+            if has_diagnostic_leaks(projected):
                 events_dropped_redaction += 1
                 continue
 
-            evt_cost = len(serialized_evt.encode("utf-8")) + 1
+            evt_cost = len(_json_bytes(projected)) + 1
             if running_bytes + evt_cost > byte_cap:
                 break
             included_events.append(projected)
@@ -589,31 +683,23 @@ def build_bundle(
         bundle_obj["attachments"] = attachments
     if triage_reports:
         bundle_obj["triage_reports"] = triage_reports
-    bundle_text = json.dumps(bundle_obj, ensure_ascii=False, separators=(",", ":")) + "\n"
-    bundle_bytes = bundle_text.encode("utf-8")
-
-    # Trim tail events defensively if final encoding still exceeds byte_cap
-    while len(bundle_bytes) > byte_cap and included_events:
-        included_events.pop()
-        bundle_obj["events"] = included_events
-        bundle_text = json.dumps(bundle_obj, ensure_ascii=False, separators=(",", ":")) + "\n"
-        bundle_bytes = bundle_text.encode("utf-8")
-
-    if has_redaction_findings(bundle_text):
-        raise BundleRedactionError(
-            "Assembled support bundle failed final outbound redaction verification"
-        )
-
-    sha = hashlib.sha256(bundle_bytes).hexdigest()
-    out_str: str | None = None
-    if output_path is not None:
-        raw_out = str(output_path)
-        out_p = Path(output_path).expanduser()
-        if out_p.is_dir() or raw_out.endswith(("/", "\\")):
-            out_p.mkdir(parents=True, exist_ok=True)
-            out_p = out_p / f"mindie-diag-bundle-{sha[:12]}.json"
-        atomic_write_text(out_p, bundle_text, mode=0o600)
-        out_str = str(out_p)
+    bundle_bytes = _json_bytes(bundle_obj) + b"\n"
+    if len(bundle_bytes) > byte_cap:
+        raise ValueError("Unpacked bundle exceeds the output byte budget")
+    delivered = _encode_bundle_archive(bundle_bytes) if delivery_format == "tar.gz" else bundle_bytes
+    if len(delivered) > byte_cap:
+        raise ValueError("Delivered bundle exceeds the output byte budget")
+    _verify_bundle_delivery(delivered, delivery_format, byte_cap)
+    sha = hashlib.sha256(delivered).hexdigest()
+    if destination is not None:
+        if directory_target:
+            destination = destination / f"mindie-diag-bundle-{sha[:12]}.{delivery_format}"
+        try:
+            atomic_write_bytes(destination, delivered, mode=0o600)
+        except TimeoutError:
+            raise
+        except OSError:
+            raise ValueError("Unable to publish the diagnostic bundle") from None
 
     receipt = BundleReceipt(
         schema=BUNDLE_SCHEMA,
@@ -621,13 +707,14 @@ def build_bundle(
         files_scanned=files_scanned,
         events_included=len(included_events),
         events_dropped_redaction=events_dropped_redaction,
-        output_bytes=len(bundle_bytes),
-        output_path=out_str,
+        output_bytes=len(delivered),
+        output_path=str(destination) if destination is not None else None,
         content_sha256=sha,
         attachments_included=len(attachments),
         triage_included=bool(triage_reports),
+        format=delivery_format,
     )
-    return receipt, bundle_text
+    return receipt, bundle_bytes.decode("utf-8")
 
 
 def create_bundle(
@@ -637,6 +724,7 @@ def create_bundle(
     operation_id: str | None = None,
     incident_id: str | None = None,
     output_path: Path | str | None = None,
+    bundle_format: BundleFormat | None = None,
     include_files: Sequence[Path | str] = (),
     from_triage: Path | str | Sequence[Path | str] | None = None,
     max_output_bytes: int = BUNDLE_MAX_OUTPUT_BYTES,
@@ -648,6 +736,7 @@ def create_bundle(
         operation_id=operation_id,
         incident_id=incident_id,
         output_path=output_path,
+        bundle_format=bundle_format,
         include_files=include_files,
         from_triage=from_triage,
         max_output_bytes=max_output_bytes,
@@ -679,7 +768,8 @@ def _scan_dir_entries_safe(directory: Path) -> list[os.DirEntry[str]]:
             return list(it)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("prune_directory_scan_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return []
 
 
@@ -721,7 +811,8 @@ def _collect_prune_candidates(
                     break
             except TimeoutError:
                 raise
-            except OSError:
+            except OSError as exc:
+                record_degraded("prune_entry_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
                 continue
     return scanned_files, candidate_dirs, budget_exhausted
 
@@ -811,10 +902,11 @@ def prune_diagnostics(
                     continue
 
             try:
-                os.unlink(file_path)
+                file_path.unlink(missing_ok=True)
             except TimeoutError:
                 raise
-            except OSError:
+            except OSError as exc:
+                record_degraded("diagnostics_prune_unlink_failed", f"errno={exc.errno}")
                 continue
 
             files_removed += 1
@@ -838,7 +930,8 @@ def prune_diagnostics(
             dirs_removed += 1
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            record_degraded("prune_rmdir_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             continue
 
     return PruneReceipt(
@@ -878,24 +971,27 @@ def _compute_reporting_eligibility(
     issue_evt = export_issue_event(record)
     if issue_evt is None:
         return "missing_evidence"
-    if has_redaction_findings(
-        json.dumps(issue_evt, ensure_ascii=False, separators=(",", ":"))
-    ) or has_redaction_findings(issue_evt):
+    if has_diagnostic_leaks(issue_evt):
         return "redaction_blocked"
     return "eligible"
 
 
-def local_snapshot(
+@dataclass(frozen=True, slots=True)
+class _FailureSnapshot:
+    items: tuple[RecentFailureItem, ...]
+    coverage_complete: bool
+
+
+def _read_recent_failures(
+    root: Path,
     *,
-    logs_root: Path | str | None = None,
-    consent: ConsentDecision | None = None,
+    consent: ConsentDecision | None,
     config_home: Path | str | None = None,
-    timeout_s: float = SNAPSHOT_TIMEOUT_S,
-) -> tuple[RecentFailureItem, ...]:
-    """<=150ms bounded tail scan of newest 8 .jsonl files (<=16 KiB each, 0 disk writes)."""
-    root = Path(logs_root) if logs_root is not None else resolve_diagnostics_root() / "logs"
+    timeout_s: float,
+) -> _FailureSnapshot:
+    """Scan up to 8 MiB within the deadline and rank complete records across slots."""
     if not root.exists():
-        return ()
+        return _FailureSnapshot((), True)
 
     deadline = Deadline.from_timeout(max(0.001, timeout_s), cleanup_grace_s=0.0)
     active_consent = (
@@ -905,103 +1001,143 @@ def local_snapshot(
     )
 
     entries_seen = 0
-    files: list[tuple[Path, int, int]] = []
-    dirs: list[Path] = [root]
+    coverage_complete = True
+    files: list[tuple[Path, int]] = []
+    dirs = [root]
 
     while dirs and entries_seen < SNAPSHOT_MAX_SCAN_ENTRIES and not deadline.is_expired():
         cur = dirs.pop()
         try:
-            with os.scandir(cur) as it:
-                for entry in it:
+            with os.scandir(cur) as entries:
+                for entry in entries:
                     if entries_seen >= SNAPSHOT_MAX_SCAN_ENTRIES or deadline.is_expired():
+                        coverage_complete = False
                         break
                     entries_seen += 1
-                    try:
-                        if entry.is_dir(follow_symlinks=False):
-                            dirs.append(Path(entry.path))
-                            continue
-                        if (
-                            not entry.name.endswith(".jsonl")
-                            or entry.name.startswith("reportable-")
-                            or entry.is_symlink()
-                        ):
-                            continue
-                        st = entry.stat(follow_symlinks=False)
-                        if stat.S_ISREG(st.st_mode):
-                            files.append((Path(entry.path), st.st_mtime_ns, st.st_size))
-                    except TimeoutError:
-                        raise
-                    except OSError:
-                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        dirs.append(Path(entry.path))
+                    elif re.fullmatch(r"slot-\d+\.jsonl", entry.name) and not entry.is_symlink():
+                        entry_stat = entry.stat(follow_symlinks=False)
+                        if stat.S_ISREG(entry_stat.st_mode):
+                            files.append((Path(entry.path), entry_stat.st_mtime_ns))
         except TimeoutError:
             raise
-        except OSError:
-            continue
+        except OSError as exc:
+            coverage_complete = False
+            record_degraded("snapshot_directory_scan_failed", type(exc).__name__)
 
+    coverage_complete = coverage_complete and not dirs and len(files) <= SNAPSHOT_MAX_FILES
     files.sort(key=lambda item: item[1], reverse=True)
-    newest_files = files[:SNAPSHOT_MAX_FILES]
-
-    recent: list[RecentFailureItem] = []
-    seen_ids: set[str] = set()
+    newest: dict[str, tuple[datetime, RecentFailureItem]] = {}
+    remaining = SNAPSHOT_MAX_READ_BYTES
     corrupt_lines = 0
 
-    for file_path, _, st_size in newest_files:
-        if deadline.is_expired() or len(recent) >= SNAPSHOT_MAX_ITEMS:
+    for file_path, _ in files[:SNAPSHOT_MAX_FILES]:
+        if deadline.is_expired() or remaining <= 0:
+            coverage_complete = False
             break
         fd = _open_readonly_nofollow(file_path)
         if fd is None:
+            coverage_complete = False
             continue
         try:
-            offset = max(0, st_size - SNAPSHOT_TAIL_BYTES)
-            if offset > 0:
+            size = os.fstat(fd).st_size
+            read_size = min(size, remaining, SNAPSHOT_TAIL_BYTES)
+            offset = size - read_size
+            if offset:
+                coverage_complete = False
                 os.lseek(fd, offset, os.SEEK_SET)
-            raw = read_bounded_fd(fd, SNAPSHOT_TAIL_BYTES)
+            raw = read_bounded_fd(fd, read_size)
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            coverage_complete = False
+            record_degraded("snapshot_log_read_failed", type(exc).__name__)
             continue
         finally:
             _close_quiet(fd)
 
-        lines = raw.splitlines()
-        if offset > 0 and lines:
-            lines = lines[1:]
-
-        for raw_line in reversed(lines):
-            if len(recent) >= SNAPSHOT_MAX_ITEMS or deadline.is_expired():
+        remaining -= len(raw)
+        if raw and (len(raw) != read_size or not raw.endswith(b"\n")):
+            coverage_complete = False
+        complete = raw[:raw.rfind(b"\n") + 1]
+        if offset:
+            complete = complete.partition(b"\n")[2]
+        for raw_line in reversed(complete.split(b"\n")):
+            if deadline.is_expired():
+                coverage_complete = False
                 break
-            line = raw_line.strip()
-            if not line:
+            if len(raw_line) > ENTRY_MAX_BYTES:
+                corrupt_lines += 1
+                continue
+            if not raw_line.strip():
                 continue
             try:
-                parsed = json.loads(line.decode("utf-8", errors="replace"))
-            except json.JSONDecodeError:
-                corrupt_lines = corrupt_lines + 1
+                parsed = json.loads(raw_line)
+                if not isinstance(parsed, dict):
+                    raise ValueError("Expected diagnostic record")
+                if parsed.get("schema") != "mindie.diag.event/2" or parsed.get("status") != "error":
+                    continue
+                incident_id = parsed.get("incident_id")
+                stamp = parsed.get("timestamp_utc")
+                if not isinstance(incident_id, str) or not isinstance(stamp, str):
+                    raise ValueError("Diagnostic record is missing identity or timestamp")
+                timestamp = datetime.fromisoformat(stamp)
+                if timestamp.tzinfo is None:
+                    timestamp = timestamp.replace(tzinfo=UTC)
+            except (ValueError, RecursionError):
+                corrupt_lines += 1
                 continue
-            if not isinstance(parsed, dict):
+            rank = (timestamp, incident_id)
+            if incident_id in newest and timestamp <= newest[incident_id][0]:
                 continue
-            inc = incident_from_dict(parsed)
-            if inc is None or inc.status != "error" or inc.incident_id in seen_ids:
+            oldest = None
+            if len(newest) == SNAPSHOT_MAX_ITEMS and incident_id not in newest:
+                oldest = min(newest, key=lambda key: (newest[key][0], key))
+                if rank <= (newest[oldest][0], oldest):
+                    continue
+            try:
+                exported = export_public_event(parsed)
+            except RecursionError:
+                corrupt_lines += 1
                 continue
-            seen_ids.add(inc.incident_id)
-            elig = _compute_reporting_eligibility(parsed, active_consent)
-            cat: FaultCategory = inc.classification.category
-            recent.append(
-                RecentFailureItem(
-                    incident_id=inc.incident_id,
-                    timestamp_utc=inc.timestamp_utc,
-                    component=inc.component,
-                    operation=inc.operation,
-                    error_code=inc.classification.reason_code,
-                    category=cat,
-                    reporting_eligibility=elig,
-                )
-            )
+            incident = incident_from_dict(exported) if exported is not None else None
+            if incident is None or has_diagnostic_leaks(exported):
+                corrupt_lines += 1
+                continue
+            if oldest is not None:
+                del newest[oldest]
+            newest[incident_id] = (timestamp, RecentFailureItem(
+                incident_id=incident.incident_id,
+                timestamp_utc=incident.timestamp_utc,
+                component=incident.component,
+                operation=incident.operation,
+                error_code=incident.classification.reason_code,
+                category=incident.classification.category,
+                reporting_eligibility=_compute_reporting_eligibility(parsed, active_consent),
+            ))
 
-    if corrupt_lines > 0:
+    if corrupt_lines:
         record_degraded("DIAG_RECENT_FAILURES_CORRUPT_JSONL", f"skipped={corrupt_lines}")
+    recent = sorted(newest.values(), key=lambda item: (item[0], item[1].incident_id), reverse=True)
+    return _FailureSnapshot(
+        tuple(item for _, item in recent),
+        coverage_complete and corrupt_lines == 0 and not deadline.is_expired(),
+    )
 
-    return tuple(recent)
+
+def local_snapshot(
+    *,
+    logs_root: Path | str | None = None,
+    consent: ConsentDecision | None = None,
+    config_home: Path | str | None = None,
+    timeout_s: float = SNAPSHOT_TIMEOUT_S,
+) -> tuple[RecentFailureItem, ...]:
+    """Return the newest five local incidents within the snapshot read budget."""
+    root = Path(logs_root) if logs_root is not None else resolve_diagnostics_root() / "logs"
+    return _read_recent_failures(
+        root, consent=consent, config_home=config_home, timeout_s=timeout_s,
+    ).items
 
 
 def _scan_log_root_usage(logs_root: Path, deadline: Deadline) -> tuple[int, int]:
@@ -1030,7 +1166,8 @@ def _scan_log_root_usage(logs_root: Path, deadline: Deadline) -> tuple[int, int]
                     total_bytes += int(st.st_size)
             except TimeoutError:
                 raise
-            except OSError:
+            except OSError as exc:
+                record_degraded("log_usage_entry_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
                 continue
     return total_bytes, total_files
 
@@ -1057,7 +1194,8 @@ def _probe_hosts_readonly(home: Path) -> tuple[tuple[str, bool], ...]:
                     break
             except TimeoutError:
                 raise
-            except OSError:
+            except OSError as exc:
+                record_degraded("host_install_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
                 continue
         results.append((host, detected))
     return tuple(results)
@@ -1069,7 +1207,7 @@ def _read_machines_sanitized(config_home: Path) -> tuple[dict[str, dict[str, obj
     if not machines_path.exists():
         return {}, None
     try:
-        raw = json.loads(machines_path.read_text(encoding="utf-8"))
+        raw = json.loads(machines_path.read_text(encoding="utf-8-sig"))
     except TimeoutError:
         raise
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -1139,29 +1277,59 @@ def _default_ssh_probe(
     return False, f"ssh_probe_failed:exit_{out.exit_code}"
 
 
-def _probe_issue_cli(
-    cli_name: str,
-    auth_args: tuple[str, ...],
-    deadline: Deadline,
-) -> tuple[bool, bool, str]:
-    """Return (installed, authenticated, detail) within tight deadline without writing disk."""
-    bin_path = which_native(cli_name)
-    if bin_path is None:
-        return False, False, f"{cli_name}_not_installed"
-    if deadline.is_expired():
-        return True, False, f"{cli_name}_probe_budget_exhausted"
-    out = run_owned(
-        ProcessSpec(
-            argv=(str(bin_path), *auth_args),
-            deadline=deadline,
-            max_capture_bytes=16 * 1024,
+_GH_HOSTS_AUTH_RE = re.compile(
+    r"^[ \t]+(?:user|oauth_token)[ \t]*:[ \t]*(?P<val>[^#\r\n]+)"
+)
+
+
+def _resolve_gh_hosts_path() -> Path:
+    """Resolve GitHub CLI hosts.yml path following gh's documented env precedence."""
+    gh_dir = os.environ.get("GH_CONFIG_DIR", "").strip()
+    if gh_dir:
+        return Path(gh_dir).expanduser() / "hosts.yml"
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg_cfg:
+        return Path(xdg_cfg).expanduser() / "gh" / "hosts.yml"
+    if current_platform() is PlatformKind.WIN32:
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            return Path(appdata) / "GitHub CLI" / "hosts.yml"
+    return Path.home() / ".config" / "gh" / "hosts.yml"
+
+
+def _probe_gh_cli_readonly() -> tuple[bool, bool, str]:
+    """Return (installed, authenticated, detail) purely read-only without spawning `gh`.
+
+    Spawning `gh auth status` creates state/config files (such as `device-id` and
+    `config.yml`) and performs outbound HTTPS requests, violating `doctor` and
+    `diag status` zero-disk-write and local-only zero-outbound invariants.
+    """
+    if which_native("gh") is None:
+        return False, False, "gh_not_installed"
+    hosts_path = _resolve_gh_hosts_path()
+    try:
+        if not hosts_path.is_file():
+            return True, False, "gh_unauthenticated"
+        with hosts_path.open("rb") as handle:
+            raw = handle.read(_GH_HOSTS_MAX_BYTES)
+    except TimeoutError:
+        raise
+    except OSError as exc:
+        record_degraded(
+            "DOCTOR_GH_HOSTS_UNREADABLE",
+            type(exc).__name__,
+            component="diagnostics",
         )
-    )
-    if out.timed_out:
-        return True, False, f"{cli_name}_probe_timeout"
-    if out.outcome is OutcomeState.SUCCEEDED:
-        return True, True, f"{cli_name}_authenticated"
-    return True, False, f"{cli_name}_unauthenticated"
+        return True, False, "gh_hosts_unreadable"
+    text = raw.decode("utf-8-sig", errors="replace")
+    for line in text.splitlines():
+        match = _GH_HOSTS_AUTH_RE.match(line)
+        if match is None:
+            continue
+        val = match.group("val").strip().strip("\"'").strip()
+        if val and val.lower() not in {"null", "~", "none", "{}"}:
+            return True, True, "gh_authenticated"
+    return True, False, "gh_unauthenticated"
 
 
 def _combine_severity(checks: list[DoctorCheckItem]) -> DoctorSeverity:
@@ -1199,17 +1367,51 @@ def run_doctor(
     remediations: list[str] = []
 
     # 1. Runtime & 8-host registration check (read-only)
-    ver_info = runtime_version_info(data_home=d_home)
+    pointers_error: str | None = None
+    pointers_remediation: str | None = None
+    try:
+        ver_info = runtime_version_info(data_home=d_home)
+    except TimeoutError:
+        raise
+    except (StateCorruptError, MindieCoreError, OSError) as exc:
+        ver_info = RuntimeVersionInfo(
+            loaded_version=loaded_version(),
+            active_disk_version=None,
+            active_slot_id=None,
+            previous_slot_id=None,
+            restart_required=False,
+            platform_abi_key=platform_abi_key(),
+        )
+        pointers_error = str(exc)
+        pointers_remediation = (
+            exc.remediation
+            if isinstance(exc, MindieCoreError) and exc.remediation
+            else "Restore valid runtime pointers before updating or collecting slots."
+        )
     host_states = _probe_hosts_readonly(Path.home())
     configured_hosts = sum(1 for _, ok in host_states if ok)
-    rt_status: DoctorSeverity = "attention_needed" if ver_info.restart_required else "healthy"
-    rt_rem = (
-        "Restart host sessions to load updated active runtime generation."
-        if ver_info.restart_required
-        else None
-    )
+    if pointers_error is not None:
+        rt_status: DoctorSeverity = "degraded"
+        rt_rem = pointers_remediation
+    else:
+        rt_status = "attention_needed" if ver_info.restart_required else "healthy"
+        rt_rem = (
+            "Restart host sessions to load updated active runtime generation."
+            if ver_info.restart_required
+            else None
+        )
     if rt_rem:
         remediations.append(rt_rem)
+    rt_details: list[tuple[str, object]] = [
+        ("loaded_version", ver_info.loaded_version),
+        ("active_disk_version", ver_info.active_disk_version),
+        ("active_slot_id", ver_info.active_slot_id),
+        ("previous_slot_id", ver_info.previous_slot_id),
+        ("restart_required", ver_info.restart_required),
+        ("hosts_detected", configured_hosts),
+    ]
+    if pointers_error is not None:
+        rt_details.append(("pointers_error", pointers_error))
     checks.append(
         DoctorCheckItem(
             section="runtime",
@@ -1217,16 +1419,13 @@ def run_doctor(
             status=rt_status,
             summary=(
                 f"mindie-agent {ver_info.loaded_version} ({ver_info.platform_abi_key}); "
+                f"runtime pointers unreadable; "
+                f"{configured_hosts}/{len(SUPPORTED_HOSTS)} host configs detected"
+                if pointers_error is not None
+                else f"mindie-agent {ver_info.loaded_version} ({ver_info.platform_abi_key}); "
                 f"{configured_hosts}/{len(SUPPORTED_HOSTS)} host configs detected"
             ),
-            details=(
-                ("loaded_version", ver_info.loaded_version),
-                ("active_disk_version", ver_info.active_disk_version),
-                ("active_slot_id", ver_info.active_slot_id),
-                ("previous_slot_id", ver_info.previous_slot_id),
-                ("restart_required", ver_info.restart_required),
-                ("hosts_detected", configured_hosts),
-            ),
+            details=tuple(rt_details),
             remediation=rt_rem,
         )
     )
@@ -1344,9 +1543,7 @@ def run_doctor(
         and consent.record is not None
         and consent.record.tier in (ConsentTier.DIAG_ONLY, ConsentTier.CONTRIBUTE_ALL)
     )
-    gh_budget = min(DOCTOR_GH_PROBE_TIMEOUT_S, max(0.1, outer_deadline.remaining_s() - 0.5))
-    gh_deadline = Deadline.from_timeout(gh_budget, cleanup_grace_s=0.1)
-    gh_installed, gh_auth, gh_detail = _probe_issue_cli("gh", ("auth", "status"), gh_deadline)
+    gh_installed, gh_auth, gh_detail = _probe_gh_cli_readonly()
     gc_installed = which_native("gitcode") is not None
 
     if not reporting_opted_in:
@@ -1388,8 +1585,8 @@ def run_doctor(
     outbox_summary = Outbox.read_summary(outbox_db, deadline=outer_deadline)
     log_bytes, log_files = _scan_log_root_usage(logs_root, outer_deadline)
     snap_budget = min(SNAPSHOT_TIMEOUT_S, max(0.01, outer_deadline.remaining_s()))
-    recent_failures = local_snapshot(
-        logs_root=logs_root,
+    snapshot = _read_recent_failures(
+        logs_root,
         consent=consent,
         timeout_s=snap_budget,
     )
@@ -1412,7 +1609,7 @@ def run_doctor(
             status=diag_status,
             summary=(
                 f"outbox_initialized={outbox_summary.initialized} "
-                f"log_files={log_files} log_bytes={log_bytes} recent_failures={len(recent_failures)}"
+                f"log_files={log_files} log_bytes={log_bytes} recent_failures={len(snapshot.items)}"
             ),
             details=(
                 ("outbox_initialized", outbox_summary.initialized),
@@ -1420,7 +1617,8 @@ def run_doctor(
                 ("outbox_error", outbox_summary.error),
                 ("log_root_bytes", log_bytes),
                 ("log_root_files", log_files),
-                ("recent_failures_count", len(recent_failures)),
+                ("recent_failures_count", len(snapshot.items)),
+                ("recent_failures_coverage_complete", snapshot.coverage_complete),
             ),
             remediation=diag_rem,
         )
@@ -1433,7 +1631,8 @@ def run_doctor(
         generated_at_utc=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         elapsed_ms=elapsed_ms,
         checks=tuple(checks),
-        recent_failures=recent_failures,
+        recent_failures=snapshot.items,
+        recent_failures_coverage_complete=snapshot.coverage_complete,
         outbox_initialized=outbox_summary.initialized,
         outbox_counts=outbox_summary.counts,
         log_root_bytes=log_bytes,

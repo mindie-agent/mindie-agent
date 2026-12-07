@@ -23,7 +23,7 @@ provenance:
   source_locator: cann/cann-recipes-infer@3c9266727c2a25bd17d503ad37d189a134ff364b:docs/models/sana-video/SANA-Video_optimization.md
   source_type: code
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 summary: Video generation optimization playbook for SANA-Video, Wan2.2-I2V, and daVinci-MagiHuman
   covering 1x1 Conv2d-to-Matmul Cube acceleration, GLUMBConv temporal axis swap, and
@@ -66,7 +66,7 @@ triggers:
 1. **Global NPU Runtime Flags**:
    - Set `torch_npu.npu.set_compile_mode(jit_compile=False)` and `torch.npu.config.allow_internal_format = False` at entry (`generate.py` / `sample_video.py`) to prevent dynamic ACL compilation stalls and unintended `NZ` internal format conversions across DiT and 3D VAE layers.
 2. **Variable-Length / Full-Sequence `npu_fused_infer_attention_score` (`FIA`)**:
-   - In `Wan2.2-I2V` (`wan/modules/attention.py`) and `daVinci-MagiHuman` (`dit_module.py` and `vae2_2_module.py`), replace FlashAttention with `torch_npu.npu_fused_infer_attention_score` (`input_layout="BNSD"` or `"BSND"`, `pre_tokens=65535`, `next_tokens=65535 if not causal else 0`, `sparse_mode=0`, `inner_precise=0`, casting inputs to contiguous `bfloat16`).
+   - In `Wan2.2-I2V` (`wan/modules/attention.py`) and `daVinci-MagiHuman` (`dit_module.py` and `vae2_2_module.py`), replace FlashAttention with `torch_npu.npu_fused_infer_attention_score` (`input_layout="BNSD"` or `"BSND"`, `inner_precise=0`, casting inputs to contiguous `bfloat16`). For full bidirectional attention use `sparse_mode=0` without causal masking; for causal attention, either pass an explicit `atten_mask` aligned to `(S_q, S_kv)` with `sparse_mode=0`, or use a documented causal `sparse_mode` (e.g., `sparse_mode=2`/`3` with the compressed `[2048, 2048]` causal mask)—never rely on `next_tokens=0` alone with `sparse_mode=0` and `atten_mask=None`, which leaves future tokens unmasked.
 3. **3D RoPE & Modulation Fusion (`npu_rotary_mul` & `npu_rms_norm`)**:
    - Replaces complex-valued `torch.view_as_complex` / `polar` rotary embeddings in video DiTs (`rope_apply`) with real-valued `torch_npu.npu_rotary_mul` (`cos`, `sin` tables cached on NPU) to eliminate complex dtype fallback to CPU or slow Vector emulation.
 

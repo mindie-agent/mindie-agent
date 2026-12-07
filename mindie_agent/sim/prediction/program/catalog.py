@@ -26,14 +26,17 @@ from __future__ import annotations
 
 import hashlib
 import json
-from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
-from dataclasses import fields, is_dataclass
-from typing import Any, Literal
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import MISSING, Field, fields, is_dataclass
+from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, runtime_checkable
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
+from mindie_agent.sim.prediction.program.pipeline import PipelineCatalogSource, PipelineTemplate
 from mindie_agent.sim.prediction.program.stages import (
     KernelProgram,
     ParallelProgram,
+    Program,
     Stage,
 )
 from mindie_agent.sim.prediction.runtime.contracts import (
@@ -45,6 +48,7 @@ from mindie_agent.sim.prediction.runtime.contracts import (
     CatalogGeneration,
     EdgeSpec,
     FiniteProgramSpec,
+    GeometryValue,
     OccurrenceKey,
     PlacementSpec,
     PoolKey,
@@ -52,48 +56,70 @@ from mindie_agent.sim.prediction.runtime.contracts import (
     PortSpec,
     ProgramCatalog,
     ReleaseSpec,
+    ScalarExpr,
     StageClass,
     StageSpec,
+    Submission,
+    VersionBinding,
     WorkTerm,
 )
+from mindie_agent.sim.prediction.runtime.engine import Engine
+from mindie_agent.sim.prediction.runtime.engine_types import Allocation, Event
 from mindie_agent.sim.prediction.scheduling.templates import start_pipeline_template
 from mindie_agent.sim.schema.common import ModelingError
-
-
-class _PipelineCatalogTemplate(ABC):
-    """Finite stage declaration accepted by the catalog compiler."""
-
-    @abstractmethod
-    def _start_direct_if_needed(self, engine, name, ready, owner):
-        """Return the completion event for direct-only templates, if any."""
-
-
-class _PipelineCatalogSource(ABC):
-    """Pipeline-side access to the concrete finite template."""
-
-    @property
-    @abstractmethod
-    def _catalog_template_kind(self) -> Literal["declared", "homogeneous", "opaque"]:
-        """Distinguish template declarations from callback producers."""
-
-    @abstractmethod
-    def _catalog_template(self) -> _PipelineCatalogTemplate:
-        """Return the template requested by explicit catalog compilation."""
-
 
 # ---------------------------------------------------------------------------
 # Canonical structural identity
 
 
-def _canonical(value: Any) -> Any:
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
+
+    _CanonicalInput: TypeAlias = (
+        "DataclassInstance | ScalarExpr | Callable[[BindingFrame], bool] "
+        "| Callable[[int], tuple[int, int, int, int, int]] | str | int | float | None "
+        "| Sequence[_CanonicalInput] | Mapping[str, _CanonicalInput] | Mapping[int, _CanonicalInput]"
+    )
+
+
+_CanonicalJson: TypeAlias = "bool | int | float | str | None | list[_CanonicalJson] | dict[str, _CanonicalJson]"
+
+
+@runtime_checkable
+class _CallableIdentity(Protocol):
+    __qualname__: str
+
+
+def _canonical_callable(
+    value: Callable[[BindingFrame], bool] | Callable[[int], tuple[int, int, int, int, int]],
+) -> _CanonicalJson:
+    if TYPE_CHECKING:
+        assert isinstance(value, _CallableIdentity)
+    module: str = ""
+    with suppress(AttributeError):
+        module = value.__module__
+    qualname: str = ""
+    with suppress(AttributeError):
+        qualname = value.__qualname__
+    return {"$callable": [str(module), str(qualname), id(value)]}
+
+
+def _canonical(value: _CanonicalInput) -> _CanonicalJson:
     """Deterministic JSON-safe projection; never reads live runtime state."""
     if isinstance(value, Mapping):
-        rows = [[_canonical(key), _canonical(item)]
-                for key, item in value.items()]
-        rows.sort(key=lambda row: json.dumps(row[0], sort_keys=True))
-        return {"$map": rows}
+        mapping: Mapping[str, _CanonicalInput] | Mapping[int, _CanonicalInput] = value
+        rows: list[list[_CanonicalJson]] = [
+            [_canonical(key), _canonical(item)] for key, item in mapping.items()
+        ]
+        def sort_key(row: list[_CanonicalJson]) -> str:
+            return json.dumps(row[0], sort_keys=True)
+
+        rows.sort(key=sort_key)
+        mapped: list[_CanonicalJson] = list(rows)
+        return {"$map": mapped}
     if isinstance(value, (tuple, list)):
-        return [_canonical(item) for item in value]
+        sequence: Sequence[_CanonicalInput] = value
+        return [_canonical(item) for item in sequence]
     if isinstance(value, float):
         # repr distinguishes -0.0, NaN spelling and integral floats without
         # introducing host-dependent formatting.
@@ -101,48 +127,68 @@ def _canonical(value: Any) -> Any:
     if isinstance(value, (str, int, bool)) or value is None:
         return value
     if callable(value):
-        return {"$callable": [
-            str(getattr(value, "__module__", "")),
-            str(getattr(value, "__qualname__", "")),
-            id(value),
-        ]}
+        return _canonical_callable(value)
     if is_dataclass(value):
-        return {"$type": type(value).__qualname__, **{
-            item.name: _canonical(getattr(value, item.name))
-            for item in fields(value)}}
+        field_specs: tuple[Field[_CanonicalInput], ...] = fields(value)
+        result: dict[str, _CanonicalJson] = {"$type": type(value).__qualname__}
+        # Read shallow dataclass storage so nested values retain their types.
+        read_state = object.__getstate__
+        state = read_state(value)
+        members: Mapping[str, _CanonicalInput]
+        if isinstance(state, tuple):
+            stored: tuple[dict[str, _CanonicalInput] | None, dict[str, _CanonicalInput]] = state
+            instance, slots = stored
+            members = {**instance, **slots} if instance is not None else slots
+        elif isinstance(state, dict):
+            members = state
+        else:
+            members = {}
+        for item in field_specs:
+            if item.name in members:
+                member = members[item.name]
+            else:
+                # Plain dataclasses can keep init=False defaults on the class.
+                default = item.default
+                if default is MISSING:
+                    raise AttributeError(f"{type(value).__name__!r} object has no attribute {item.name!r}")
+                member = default
+            result[item.name] = _canonical(member)
+        return result
     return {"$type": type(value).__qualname__, "$repr": repr(value)}
 
 
-def _digest(value: Any) -> str:
+def _digest(value: _CanonicalInput) -> str:
     payload = json.dumps(_canonical(value), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _catalog_identity(catalog: ProgramCatalog) -> str:
     """Content identity of a catalog, excluding its derived display ids."""
-    return _digest({
+    finite = catalog.finite.value if catalog.finite.present else None
+    catalog_fields: dict[str, _CanonicalInput] = {
         "generation": catalog.generation,
         "stages": catalog.stages,
         "ports": catalog.ports,
         "external_edges": catalog.external_edges,
         "allocation_symbols": catalog.allocation_symbols,
         "state_schema": catalog.state_schema,
-        "finite": None if catalog.finite is None else {
-            "total": catalog.finite.total,
-            "slots": catalog.finite.slots,
-            "classes": catalog.finite.classes,
-            "setup": catalog.finite.setup,
-            "drain": catalog.finite.drain,
-            "setup_ms": catalog.finite.setup_ms,
-            "minimum_ms": catalog.finite.minimum_ms,
-            "translation": catalog.finite.translation,
+        "finite": None if finite is None else {
+            "total": finite.total,
+            "slots": finite.slots,
+            "classes": finite.classes,
+            "setup": finite.setup,
+            "drain": finite.drain,
+            "setup_ms": finite.setup_ms,
+            "minimum_ms": finite.minimum_ms,
+            "translation": finite.translation.value if finite.translation.present else None,
         },
-        "host_spec": catalog.host_spec,
+        "host_spec": catalog.host_spec.value if catalog.host_spec.present else None,
         "selected_call_count": catalog.selected_call_count,
         "semantic_sources": catalog.semantic_sources,
-        "guard": catalog.guard,
-        "translation": catalog.translation,
-    })
+        "guard": catalog.guard or None,
+        "translation": catalog.translation.value if catalog.translation.present else None,
+    }
+    return _digest(catalog_fields)
 
 
 # ---------------------------------------------------------------------------
@@ -150,21 +196,39 @@ def _catalog_identity(catalog: ProgramCatalog) -> str:
 
 
 
-def _template_scopes(template: _PipelineCatalogTemplate | None,
-                     producer_bindings: Any) -> dict[str, str]:
+@runtime_checkable
+class _ProducerBindingRows(Protocol):
+    def rows(self, owner: int, /) -> Iterable[Mapping[str, JsonValue]]: ...
+
+
+def _template_scopes(
+    template: PipelineTemplate | None,
+    producer_bindings: _ProducerBindingRows | Mapping[str, JsonValue] | None,
+) -> dict[str, str]:
     scopes: dict[str, str] = {}
-    rows: tuple = ()
+    rows: tuple[Mapping[str, JsonValue], ...] = ()
     if producer_bindings is not None:
-        recorder = getattr(producer_bindings, "rows", None)
+        producer = producer_bindings
+        if TYPE_CHECKING:
+            assert isinstance(producer, _ProducerBindingRows)
+        recorder = None
+        with suppress(AttributeError):
+            recorder = producer.rows
         if callable(recorder):
-            rows = tuple(recorder(getattr(template, "owner", 0)))
+            rows = tuple(recorder(template.owner if template is not None else 0))
     if template is not None:
         rows = (*rows, *template.bindings)
     if isinstance(producer_bindings, Mapping):
         rows = (*rows, producer_bindings)
     for row in rows:
-        if not isinstance(row, Mapping):
+        if TYPE_CHECKING:
+            # A producer may emit a non-record wire value.
+            raw_row: Mapping[str, JsonValue] | JsonValue = row
+        else:
+            raw_row = row
+        if not isinstance(raw_row, Mapping):
             continue
+        row = raw_row
         name = row.get("name")
         scope = row.get("scope")
         if isinstance(name, str) and scope in {
@@ -203,7 +267,7 @@ def _compile_stages(stages: Sequence[Stage], *, class_id: int,
             if key not in local:
                 raise ModelingError(
                     f"program_catalog_unknown_predecessor:{stage.name}:{key}")
-            edges.append(EdgeSpec(source_node=local[key]))
+            edges.append(EdgeSpec(source_node=Slot.of(local[key])))
         previous_seen: set[tuple[int, int]] = set()
         for key in stage.previous:
             if key not in streams:
@@ -211,7 +275,7 @@ def _compile_stages(stages: Sequence[Stage], *, class_id: int,
                     f"program_catalog_unknown_previous:{stage.name}:{key}")
             source = streams[key]
             if (source, -1) not in previous_seen:
-                edges.append(EdgeSpec(source_node=source, iteration_delta=-1))
+                edges.append(EdgeSpec(source_node=Slot.of(source), iteration_delta=-1))
                 previous_seen.add((source, -1))
         for key, lag in stage.previous_lags:
             if key not in streams:
@@ -219,7 +283,7 @@ def _compile_stages(stages: Sequence[Stage], *, class_id: int,
                     f"program_catalog_unknown_previous:{stage.name}:{key}")
             source = streams[key]
             if (source, -lag) not in previous_seen:
-                edges.append(EdgeSpec(source_node=source, iteration_delta=-lag))
+                edges.append(EdgeSpec(source_node=Slot.of(source), iteration_delta=-lag))
                 previous_seen.add((source, -lag))
         work = tuple(WorkTerm(
             physical_resource_role=str(role), issued=float(amount),
@@ -242,7 +306,7 @@ def _compile_stages(stages: Sequence[Stage], *, class_id: int,
                 symbol=symbols[allocation.name],
                 scope_kind=scopes.get(allocation.name, "invocation")))
         nested_catalog = (nested or {}).get(stage.name)
-        if stage.program is not None and nested_catalog is None:
+        if stage.program.present and nested_catalog is None:
             raise ModelingError(
                 f"program_catalog_nested_program_uncompiled:{stage.name}")
         specs.append(StageSpec(
@@ -250,7 +314,7 @@ def _compile_stages(stages: Sequence[Stage], *, class_id: int,
             label=stage.name,
             class_id=class_id,
             relative_after=tuple(edges),
-            stream_symbol=streams.setdefault(stage.name, len(streams)),
+            stream_symbol=Slot.of(streams.setdefault(stage.name, len(streams))),
             work=work,
             latency_expr=float(stage.latency),
             caps=caps,
@@ -263,13 +327,12 @@ def _compile_stages(stages: Sequence[Stage], *, class_id: int,
             release=tuple(release),
             state_effects=(),
             output_ports=(),
-            nested_catalog=nested_catalog,
-            condition=None,
+            nested_catalog=Slot.of(nested_catalog) if nested_catalog is not None else EMPTY_SLOT,
         ))
     return tuple(specs)
 
 
-def _allocation_spec(allocation, scopes: Mapping[str, str],
+def _allocation_spec(allocation: Allocation, scopes: Mapping[str, str],
                      symbols: dict[str, int],
                      specifications: list[AllocationSpec]) -> AllocationSpec:
     name = allocation.name
@@ -278,8 +341,11 @@ def _allocation_spec(allocation, scopes: Mapping[str, str],
     units = tuple(int(unit) for unit in allocation.units) or (0,)
     existing = next((spec for spec in specifications if spec.label == name), None)
     if existing is not None:
+        existing_amount = existing.amount
+        if TYPE_CHECKING:
+            assert isinstance(existing_amount, (int, float))
         if (existing.pool_role != allocation.pool
-                or float(existing.amount) != amount
+                or float(existing_amount) != amount
                 or tuple(existing.units) != units
                 or existing.scope_kind != scope):
             raise ModelingError(f"program_allocation_conflict:{name}")
@@ -293,8 +359,6 @@ def _allocation_spec(allocation, scopes: Mapping[str, str],
         amount=amount,
         scope_kind=scope,
         units=units,
-        external_port=None,
-        condition=None,
         generation=0,
     )
     specifications.append(spec)
@@ -310,7 +374,7 @@ def _freeze_catalog(*, implementation_id: str,
                     finite: FiniteProgramSpec | None,
                     selected_call_count: int,
                     semantic_sources: tuple[str, ...],
-                    guard: Any = None) -> ProgramCatalog:
+                    guard: Callable[[BindingFrame], bool] | Literal[False] | None = None) -> ProgramCatalog:
     skeleton = ProgramCatalog(
         catalog_id="catalog",
         implementation_id=implementation_id,
@@ -319,10 +383,10 @@ def _freeze_catalog(*, implementation_id: str,
         ports=ports,
         external_edges=external_edges,
         allocation_symbols=allocation_symbols,
-        finite=finite,
+        finite=Slot.of(finite) if finite is not None else EMPTY_SLOT,
         selected_call_count=selected_call_count,
         semantic_sources=semantic_sources,
-        guard=guard,
+        guard=guard if guard is not None else False,
     )
     digest = _catalog_identity(skeleton)
     return ProgramCatalog(
@@ -333,10 +397,10 @@ def _freeze_catalog(*, implementation_id: str,
         ports=ports,
         external_edges=external_edges,
         allocation_symbols=allocation_symbols,
-        finite=finite,
+        finite=Slot.of(finite) if finite is not None else EMPTY_SLOT,
         selected_call_count=selected_call_count,
         semantic_sources=semantic_sources,
-        guard=guard,
+        guard=guard if guard is not None else False,
     )
 
 
@@ -352,105 +416,107 @@ def _stage_requires_stage_runtime(stage: Stage) -> bool:
     )
 
 
-def _iter_template_groups(template: _PipelineCatalogTemplate):
+def _iter_template_groups(template: PipelineTemplate) -> Iterator[tuple[Stage, ...]]:
     yield template.setup
     yield template.drain
     for phase in template.phases:
         yield from (phase.residue_stages or (phase.stages,))
 
 
-def catalog_compilable(program) -> bool:
+def catalog_compilable(program: Program) -> bool:
     """True when a declaration has no opaque producer boundary.
 
     Opaque nested callbacks remain executable through the same public Engine,
     but they cannot be folded into an immutable catalog or a finite class.
     """
-    if isinstance(program, KernelProgram):
-        if not program.stages:
-            return False
-        # The causal Engine's flat catalog path submits a nested catalog
-        # without the parent stage's dependencies today, so nested producers
-        # must use the public Stage.submit path until that is fixed. Never run
-        # nested work before its declared ready boundary.
-        if any(
-            stage.program is not None or _stage_requires_stage_runtime(stage)
-            for stage in program.stages
-        ):
-            return False
-        # Cross-stage release identity is owned by the repeating/Engine public
-        # submit path today; a catalog release must bind the same live grant.
-        acquired_at: dict[str, int] = {}
-        for index, stage in enumerate(program.stages):
-            for allocation in stage.acquire:
-                acquired_at.setdefault(allocation.name, index)
-        for index, stage in enumerate(program.stages):
-            for allocation in stage.free:
-                if acquired_at.get(allocation.name) != index:
-                    return False
-        return True
-    if isinstance(program, _PipelineCatalogSource):
-        # Callback producers require explicit compilation.
-        if program._catalog_template_kind != "declared":
-            return False
-        template = program._catalog_template()
-        # Nested work or allocation lifecycles still need the Stage consumer.
-        return (not _template_has_nested(template)
-                and not _template_has_allocations(template)
-                and not template.setup_ms
-                and not _template_requires_stage_runtime(template)
-                and not _has_cross_stage_previous(template)
-                and not _has_multi_class_stream_collision(template))
-    if isinstance(program, ParallelProgram):
-        return bool(program.programs) and all(
-            catalog_compilable(child) for child in program.programs)
+    match program:
+        case KernelProgram():
+            if not program.stages:
+                return False
+            # The causal Engine's flat catalog path submits a nested catalog
+            # without the parent stage's dependencies today, so nested producers
+            # must use the public Stage.submit path until that is fixed. Never run
+            # nested work before its declared ready boundary.
+            if any(
+                stage.program.present or _stage_requires_stage_runtime(stage)
+                for stage in program.stages
+            ):
+                return False
+            # Cross-stage release identity is owned by the repeating/Engine public
+            # submit path today; a catalog release must bind the same live grant.
+            acquired_at: dict[str, int] = {}
+            for index, stage in enumerate(program.stages):
+                for allocation in stage.acquire:
+                    acquired_at.setdefault(allocation.name, index)
+            for index, stage in enumerate(program.stages):
+                for allocation in stage.free:
+                    if acquired_at.get(allocation.name) != index:
+                        return False
+            return True
+        case PipelineCatalogSource():
+            # Callback producers require explicit compilation.
+            if program._catalog_template_kind != "declared":
+                return False
+            template = program._catalog_template()
+            # Nested work or allocation lifecycles still need the Stage consumer.
+            return (not _template_has_nested(template)
+                    and not _template_has_allocations(template)
+                    and not template.setup_ms
+                    and not _template_requires_stage_runtime(template)
+                    and not _has_cross_stage_previous(template)
+                    and not _has_multi_class_stream_collision(template))
+        case ParallelProgram():
+            return bool(program.programs) and all(
+                catalog_compilable(child) for child in program.programs)
     return False
 
 
-def _template_has_allocations(template: _PipelineCatalogTemplate) -> bool:
+def _template_has_allocations(template: PipelineTemplate) -> bool:
     return any(
         stage.acquire or stage.free
         for group in _iter_template_groups(template) for stage in group)
 
 
-def _template_has_nested(template: _PipelineCatalogTemplate) -> bool:
+def _template_has_nested(template: PipelineTemplate) -> bool:
     return any(
-        stage.program is not None
+        stage.program.present
         for group in _iter_template_groups(template) for stage in group)
 
 
-def _template_requires_stage_runtime(template: _PipelineCatalogTemplate) -> bool:
+def _template_requires_stage_runtime(template: PipelineTemplate) -> bool:
     return any(
         _stage_requires_stage_runtime(stage)
         for group in _iter_template_groups(template) for stage in group)
 
 
-def _compile_nested(program, *, generation: CatalogGeneration) -> ProgramCatalog:
-    if isinstance(program, KernelProgram):
-        return _compile_kernel(program, generation=generation, port_specs=())
-    if isinstance(program, _PipelineCatalogSource):
-        return _compile_template(program._catalog_template(),
-                                 generation=generation, port_specs=())
-    if isinstance(program, ParallelProgram):
-        children = tuple(
-            _compile_nested(child, generation=generation)
-            for child in program.programs)
-        stages = tuple(StageSpec(
-            local_id=index,
-            label=f"parallel:{index}",
-            class_id=0,
-            nested_catalog=child,
-        ) for index, child in enumerate(children))
-        return _freeze_catalog(
-            implementation_id="parallel-group",
-            generation=generation,
-            stages=stages,
-            ports=(),
-            external_edges=(),
-            allocation_symbols=(),
-            finite=None,
-            selected_call_count=sum(child.selected_call_count for child in children),
-            semantic_sources=tuple(
-                source for child in children for source in child.semantic_sources))
+def _compile_nested(program: Program, *, generation: CatalogGeneration) -> ProgramCatalog:
+    match program:
+        case KernelProgram():
+            return _compile_kernel(program, generation=generation, port_specs=())
+        case PipelineCatalogSource():
+            return _compile_template(program._catalog_template(),
+                                     generation=generation, port_specs=())
+        case ParallelProgram():
+            children = tuple(
+                _compile_nested(child, generation=generation)
+                for child in program.programs)
+            stages = tuple(StageSpec(
+                local_id=index,
+                label=f"parallel:{index}",
+                class_id=0,
+                nested_catalog=Slot.of(child),
+            ) for index, child in enumerate(children))
+            return _freeze_catalog(
+                implementation_id="parallel-group",
+                generation=generation,
+                stages=stages,
+                ports=(),
+                external_edges=(),
+                allocation_symbols=(),
+                finite=None,
+                selected_call_count=sum(child.selected_call_count for child in children),
+                semantic_sources=tuple(
+                    source for child in children for source in child.semantic_sources))
     raise ModelingError(
         f"program_catalog_unsupported_nested:{type(program).__name__}")
 
@@ -474,8 +540,8 @@ def _compile_kernel(program: KernelProgram, *,
     streams: dict[str, int] = {}
     scopes: dict[str, str] = {}
     nested = {
-        stage.name: _compile_nested(stage.program, generation=generation)
-        for stage in declarations if stage.program is not None
+        stage.name: _compile_nested(stage.program.value, generation=generation)
+        for stage in declarations if stage.program.present
     }
     specs = _compile_stages(
         declarations, class_id=0, scopes=scopes, symbols=symbols,
@@ -501,10 +567,10 @@ def _compile_kernel(program: KernelProgram, *,
 # Finite pipeline template
 
 
-def _compile_template(template: _PipelineCatalogTemplate, *,
+def _compile_template(template: PipelineTemplate, *,
                       generation: CatalogGeneration,
                       port_specs: Sequence[PortSpec]) -> ProgramCatalog:
-    if not isinstance(template, _PipelineCatalogTemplate):
+    if not isinstance(template, PipelineTemplate):
         raise ModelingError("program_catalog_requires_pipeline_template")
     scopes = _template_scopes(template, None)
     symbols: dict[str, int] = {}
@@ -524,8 +590,8 @@ def _compile_template(template: _PipelineCatalogTemplate, *,
         for group in groups:
             class_id = len(classes)
             nested = {
-                stage.name: _compile_nested(stage.program, generation=generation)
-                for stage in group if stage.program is not None
+                stage.name: _compile_nested(stage.program.value, generation=generation)
+                for stage in group if stage.program.present
             }
             classes.append(StageClass(
                 class_id=class_id,
@@ -537,12 +603,12 @@ def _compile_template(template: _PipelineCatalogTemplate, *,
         phase_classes.append(tuple(ids))
 
     setup_nested = {
-        stage.name: _compile_nested(stage.program, generation=generation)
-        for stage in template.setup if stage.program is not None
+        stage.name: _compile_nested(stage.program.value, generation=generation)
+        for stage in template.setup if stage.program.present
     }
     drain_nested = {
-        stage.name: _compile_nested(stage.program, generation=generation)
-        for stage in template.drain if stage.program is not None
+        stage.name: _compile_nested(stage.program.value, generation=generation)
+        for stage in template.drain if stage.program.present
     }
     setup = _compile_stages(
         template.setup, class_id=-1, scopes=scopes, symbols=symbols,
@@ -553,13 +619,17 @@ def _compile_template(template: _PipelineCatalogTemplate, *,
         specifications=specifications, streams=streams,
         nested=drain_nested) if template.drain else ()
 
+    index_of: Callable[[int], tuple[int, int, int, int, int]]
     if template.indexed_panels is not None:
         total = int(template.indexed_panels)
         producer_index = template.index_of
-        ends: tuple[int, ...] = ()
+        if TYPE_CHECKING:
+            assert producer_index is not None
 
-        def index_of(index, _producer=producer_index, _ids=phase_classes,
-                     _total=total):
+        def indexed_panel(
+            index: int, _producer: Callable[[int], tuple[int, int, int, int, int]] = producer_index,
+            _ids: list[tuple[int, ...]] = phase_classes, _total: int = total,
+        ) -> tuple[int, int, int, int, int]:
             if isinstance(index, bool) or not isinstance(index, int):
                 raise TypeError("program_catalog_index_requires_integer")
             if index < 0 or index >= _total:
@@ -572,6 +642,7 @@ def _compile_template(template: _PipelineCatalogTemplate, *,
             class_id = ids[index % len(ids)] if len(ids) > 1 else ids[0]
             return (class_id, int(end), int(output), int(panel), int(slot))
 
+        index_of = indexed_panel
         body_stages = len(classes[0].stages) if classes else 0
         selected = total * body_stages
     else:
@@ -580,8 +651,10 @@ def _compile_template(template: _PipelineCatalogTemplate, *,
         ends = tuple(sum(counts[:position + 1])
                      for position in range(len(counts)))
 
-        def index_of(index, _counts=counts, _ends=ends, _ids=phase_classes,
-                     _total=total):
+        def sequential_panel(
+            index: int, _counts: tuple[int, ...] = counts, _ends: tuple[int, ...] = ends,
+            _ids: list[tuple[int, ...]] = phase_classes, _total: int = total,
+        ) -> tuple[int, int, int, int, int]:
             if isinstance(index, bool) or not isinstance(index, int):
                 raise TypeError("program_catalog_index_requires_integer")
             if index < 0 or index >= _total:
@@ -596,6 +669,7 @@ def _compile_template(template: _PipelineCatalogTemplate, *,
             return (class_id, _ends[phase_id], 0, index,
                     index % max(1, int(template.slots)))
 
+        index_of = sequential_panel
         selected = 0
         cursor = 0
         for phase in template.phases:
@@ -620,7 +694,6 @@ def _compile_template(template: _PipelineCatalogTemplate, *,
         drain=drain,
         setup_ms=float(template.setup_ms),
         minimum_ms=float(template.minimum_ms),
-        translation=None,
     )
     return _freeze_catalog(
         implementation_id="finite-pipeline",
@@ -639,7 +712,7 @@ def _compile_template(template: _PipelineCatalogTemplate, *,
 # Public compiler / binder
 
 
-def compile_program(program, *, generation: CatalogGeneration,
+def compile_program(program: Program, *, generation: CatalogGeneration,
                     port_specs: Sequence[PortSpec] = ()) -> ProgramCatalog:
     """Compile one immutable public program declaration.
 
@@ -647,22 +720,23 @@ def compile_program(program, *, generation: CatalogGeneration,
     and ``PipelineProgram`` yield a bounded finite class catalog. No Event,
     grant, cursor or measured duration is captured.
     """
-    if isinstance(program, KernelProgram):
-        return _compile_kernel(
-            program, generation=generation, port_specs=port_specs)
-    if isinstance(program, _PipelineCatalogSource):
-        if program._catalog_template_kind == "opaque":
-            raise ModelingError(
-                "program_catalog_opaque_pipeline_requires_finite_window")
-        return _compile_template(
-            program._catalog_template(), generation=generation, port_specs=port_specs)
-    if isinstance(program, ParallelProgram):
-        return _compile_nested(program, generation=generation)
+    match program:
+        case KernelProgram():
+            return _compile_kernel(
+                program, generation=generation, port_specs=port_specs)
+        case PipelineCatalogSource():
+            if program._catalog_template_kind == "opaque":
+                raise ModelingError(
+                    "program_catalog_opaque_pipeline_requires_finite_window")
+            return _compile_template(
+                program._catalog_template(), generation=generation, port_specs=port_specs)
+        case ParallelProgram():
+            return _compile_nested(program, generation=generation)
     raise ModelingError(
         f"program_catalog_unsupported_program:{type(program).__name__}")
 
 
-def compile_pipeline_template(template: _PipelineCatalogTemplate, *,
+def compile_pipeline_template(template: PipelineTemplate, *,
                               generation: CatalogGeneration,
                               port_specs: Sequence[PortSpec] = ()) -> ProgramCatalog:
     return _compile_template(
@@ -707,28 +781,25 @@ def _derived_allocations(catalog: ProgramCatalog, occurrence: OccurrenceKey,
             key=key,
             pool=pool,
             amount=float(amount),
-            backing=None,
             byte_ranges=(),
-            reservation_parent=None,
             owner="",
             storage=str(spec.label),
             access="readwrite",
-            last_use=None,
             acquire=True,
         )
     return result
 
 
 def bind_program(catalog: ProgramCatalog, *, occurrence: OccurrenceKey,
-                 geometry: Mapping[str, Any],
+                 geometry: Mapping[str, GeometryValue],
                  values: Mapping[str, PortBinding],
                  resources: Mapping[str, str],
                  allocations: Sequence[AllocationBinding] = (),
-                 state_reads: Mapping[str, Any] = (),
-                 conditions: Mapping[str, bool] = (),
-                 placement: Mapping[str, Sequence[int]] = (),
+                 state_reads: Mapping[str, VersionBinding] | tuple[()] = (),
+                 conditions: Mapping[str, bool] | tuple[()] = (),
+                 placement: Mapping[str, Sequence[int]] | tuple[()] = (),
                  host_fifo: str | None = None,
-                 stream_bindings: Mapping[int, str] = (),
+                 stream_bindings: Mapping[int, str] | tuple[()] = (),
                  memory_domain: str | None = None) -> BindingFrame:
     """Bind a fresh invocation frame. Never reuses another occurrence."""
     if not isinstance(occurrence, OccurrenceKey):
@@ -760,10 +831,10 @@ def bind_program(catalog: ProgramCatalog, *, occurrence: OccurrenceKey,
         conditions=dict(conditions or ()),
         placement={key: tuple(units)
                    for key, units in dict(placement or ()).items()},
-        host_fifo=host_fifo,
+        host_fifo=Slot.of(host_fifo) if host_fifo is not None else EMPTY_SLOT,
         stream_bindings={int(key): str(value)
                          for key, value in dict(stream_bindings or ()).items()},
-        memory_domain=memory_domain,
+        memory_domain=Slot.of(memory_domain) if memory_domain is not None else EMPTY_SLOT,
         coordinates={},
     )
 
@@ -772,9 +843,10 @@ def catalog_resource_roles(catalog: ProgramCatalog) -> tuple[str, ...]:
     """Every physical role the catalog can address, in stable order."""
     roles: set[str] = set()
     groups = [catalog.stages]
-    if catalog.finite is not None:
-        groups.extend((catalog.finite.setup, catalog.finite.drain,
-                       *(item.stages for item in catalog.finite.classes)))
+    if catalog.finite.present:
+        finite = catalog.finite.value
+        groups.extend((finite.setup, finite.drain,
+                       *(item.stages for item in finite.classes)))
     for stages in groups:
         for stage in stages:
             roles.update(term.physical_resource_role for term in stage.work)
@@ -783,17 +855,29 @@ def catalog_resource_roles(catalog: ProgramCatalog) -> tuple[str, ...]:
     return tuple(sorted(roles))
 
 
-def _generation(engine) -> CatalogGeneration:
-    generation = getattr(engine, "catalog_generation", None)
+@runtime_checkable
+class _CatalogGenerationSource(Protocol):
+    catalog_generation: CatalogGeneration
+
+
+def _generation(engine: Engine) -> CatalogGeneration:
+    if TYPE_CHECKING:
+        assert isinstance(engine, _CatalogGenerationSource)
+    generation = None
+    with suppress(AttributeError):
+        generation = engine.catalog_generation
     if isinstance(generation, CatalogGeneration):
         return generation
-    return CatalogGeneration(
-        implementation_generation=str(getattr(engine, "uid", "") or ""),
-    )
+    uid = ""
+    with suppress(AttributeError):
+        uid = engine.uid
+    return CatalogGeneration(implementation_generation=str(uid or ""))
 
 
-def _occurrence(engine) -> OccurrenceKey:
-    creator = getattr(engine, "new_occurrence", None)
+def _occurrence(engine: Engine) -> OccurrenceKey:
+    creator = None
+    with suppress(AttributeError):
+        creator = engine.new_occurrence
     if not callable(creator):
         raise ModelingError("program_catalog_engine_requires_new_occurrence")
     occurrence = creator()
@@ -802,11 +886,13 @@ def _occurrence(engine) -> OccurrenceKey:
     return occurrence
 
 
-def submit_program_catalog(engine, catalog: ProgramCatalog, *,
-                           name: str, after: Sequence = (),
-                           owner: str = ""):
+def submit_program_catalog(engine: Engine, catalog: ProgramCatalog, *,
+                           name: str, after: Sequence[Event] = (),
+                           owner: str = "") -> Submission:
     """Submit one catalog once with a fresh occurrence and binding frame."""
-    submitter = getattr(engine, "submit_catalog", None)
+    submitter = None
+    with suppress(AttributeError):
+        submitter = engine.submit_catalog
     if not callable(submitter):
         raise ModelingError("program_catalog_engine_requires_submit_catalog")
     occurrence = _occurrence(engine)
@@ -823,16 +909,15 @@ def submit_program_catalog(engine, catalog: ProgramCatalog, *,
                      owner=owner)
 
 
-def submit_program(engine, program, *, name: str, ready,
-                   owner: str = ""):
-    if isinstance(program, _PipelineCatalogSource) and program._catalog_template_kind != "opaque":
+def submit_program(engine: Engine, program: Program, *, name: str, ready: Event,
+                   owner: str = "") -> Submission:
+    if isinstance(program, PipelineCatalogSource) and program._catalog_template_kind != "opaque":
         return submit_template(engine, program._catalog_template(),
                                name=name, ready=ready, owner=owner)
     if (
         isinstance(program, (KernelProgram, ParallelProgram))
         and not catalog_compilable(program)
     ):
-        from mindie_agent.sim.prediction.runtime.contracts import Submission
         done = program.start(engine, name, ready, owner=owner)
         return Submission(
             occurrence=_occurrence(engine), start=ready, done=done,
@@ -842,7 +927,7 @@ def submit_program(engine, program, *, name: str, ready,
         engine, catalog, name=name, after=(ready,), owner=owner)
 
 
-def _has_cross_stage_previous(template: _PipelineCatalogTemplate) -> bool:
+def _has_cross_stage_previous(template: PipelineTemplate) -> bool:
     for group in _iter_template_groups(template):
         names = {stage.name for stage in group}
         for stage in group:
@@ -851,7 +936,7 @@ def _has_cross_stage_previous(template: _PipelineCatalogTemplate) -> bool:
     return False
 
 
-def _has_multi_class_stream_collision(template: _PipelineCatalogTemplate) -> bool:
+def _has_multi_class_stream_collision(template: PipelineTemplate) -> bool:
     """True when distinct phase classes place different stage names at one local_id."""
     local_names: dict[int, str] = {}
     for phase in template.phases:
@@ -864,11 +949,11 @@ def _has_multi_class_stream_collision(template: _PipelineCatalogTemplate) -> boo
     return False
 
 
-def submit_template(engine, template: _PipelineCatalogTemplate, *, name: str, ready,
-                    owner: str = ""):
-    done = template._start_direct_if_needed(engine, name, ready, owner)
+def submit_template(engine: Engine, template: PipelineTemplate, *, name: str, ready: Event,
+                    owner: str = "") -> Submission:
+    start_direct: Callable[[Engine, str, Event, str], Event | None] = template._start_direct_if_needed
+    done = start_direct(engine, name, ready, owner)
     if done is not None:
-        from mindie_agent.sim.prediction.runtime.contracts import Submission
         return Submission(
             occurrence=_occurrence(engine), start=ready, done=done,
             ports={}, allocations={}, selected_program_id="finite-pipeline")
@@ -878,7 +963,6 @@ def submit_template(engine, template: _PipelineCatalogTemplate, *, name: str, re
         or template.setup_ms
         or _template_requires_stage_runtime(template)
     ):
-        from mindie_agent.sim.prediction.runtime.contracts import Submission
         done = start_pipeline_template(
             engine, template, name, ready, owner=owner)
         return Submission(
@@ -888,3 +972,10 @@ def submit_template(engine, template: _PipelineCatalogTemplate, *, name: str, re
         template, generation=_generation(engine))
     return submit_program_catalog(
         engine, catalog, name=name, after=(ready,), owner=owner)
+
+
+def submit_pipeline_catalog(engine: Engine, program: Program, *, name: str, ready: Event, owner: str) -> Event:
+    """Submit a finite pipeline through the catalog on a configured engine."""
+    if not isinstance(program, PipelineCatalogSource):
+        raise ModelingError("program_catalog_requires_pipeline_source")
+    return submit_template(engine, program._catalog_template(), name=name, ready=ready, owner=owner).done

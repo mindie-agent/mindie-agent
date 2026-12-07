@@ -36,14 +36,86 @@ import ctypes
 import heapq
 import math
 import os
+from collections.abc import Iterable, Sequence
+from typing import Literal, Protocol
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+
+from .accel_runtime import NativeRuntime
 from .accel_tables import (
-    B_OUTPUT, E_STATE, INT32_MAX, KernelFault, MAX_COEF, MAX_F, MAX_L, MAX_MROW,
-    MAX_OWN, MAX_SENT, MAX_T, MAX_UENT, pure_task, task_flags,
+    B_OUTPUT,
+    E_STATE,
+    INT32_MAX,
+    MAX_COEF,
+    MAX_F,
+    MAX_L,
+    MAX_MROW,
+    MAX_OWN,
+    MAX_SENT,
+    MAX_T,
+    MAX_UENT,
+    KernelFault,
+    _LinkRow,
+    _TaskWire,
+    pure_task,
+    task_flags,
 )
+from .accel_terms import NativeObservationBackend
+from .engine_types import Event, _PreparedTask, _Task
 
 
-def finish_handback(backend, engine) -> None:
+class _EpochBackend(NativeObservationBackend, Protocol):
+    """Native publication counters, buffers and operations used during synchronization."""
+
+    aborted_publication: bool
+    applying: bool
+    callback_dirty: bool
+    callback_marks: list[int]
+    coupled_seqs: set[int]
+    deliver: list[int]
+    deps: dict[int, tuple[Event, ...]]
+    disabled_reason: str
+    draining: bool
+    drops: list[int]
+    edges: int
+    enabled: bool
+    engine_slots: dict[int, int]
+    epoch_edges: int
+    epoch_links: int
+    epoch_storage: int
+    epoch_units: int
+    external: list[int]
+    fair_prio: Slot[int]
+    handing_back: bool
+    has_fair_res: bool
+    links: int
+    live: int
+    min_tasks: int
+    mode: str
+    native_calls: int
+    native_steps: int
+    pending: list[tuple[Event, _Task, tuple[Event, ...]]]
+    pending_handback: bool
+    rearm_after: int
+    rearm_failures: int
+    rearm_rejections: int
+    recoverable: bool
+    res_index: dict[str, int]
+    seeded: bool
+    storage: int
+    touched_res_ids: set[int]
+    units: int
+    usage: dict[int, tuple[int, int, int, int]]
+
+    def _apply(self, engine: NativeRuntime, nstart: int, ncomp: int) -> bool: ...
+    def _apply_prefix(self, engine: NativeRuntime, error: KernelFault) -> None: ...
+    def _sync_counters(self, engine: NativeRuntime, *, full: bool = False) -> None: ...
+    def _trace_blocks_epoch(self, engine: NativeRuntime) -> bool: ...
+    def _translate_fault(self, error: KernelFault) -> None: ...
+    def queue(self, engine: NativeRuntime, event: Event, task: _Task, pending: Sequence[Event]) -> None: ...
+
+
+def finish_handback(backend: _EpochBackend, engine: NativeRuntime) -> None:
     """Export only after every accepted output record was published.
 
     ``disable()`` records the request during ``_apply()`` or a drain loop and
@@ -68,19 +140,19 @@ def finish_handback(backend, engine) -> None:
     assert not (backend.pending or engine._native_seqs or engine._native_slots)
 
 
-def deliver_slots(backend) -> None:
+def deliver_slots(backend: _EpochBackend) -> None:
     """Publish every queued dropped-slot notification in one kernel call."""
     slots = [backend.engine_slots[sequence] for sequence in backend.deliver
              if sequence in backend.engine_slots]
     backend.deliver.clear()
     if slots:
-        backend.arena.call("msim_ctx_deliver", slots)
+        backend.arena.value.call("msim_ctx_deliver", slots)
 
 
-def reclaim_arena(backend, engine) -> None:
+def reclaim_arena(backend: _EpochBackend, engine: NativeRuntime) -> None:
     """Reset the arena at an empty boundary and rebuild live accounting."""
-    backend.arena.reset()
-    backend._cohort_stop_key = None
+    backend.arena.value.reset()
+    backend._cohort_stop_key = ()
     backend.seeded = False
     backend.deliver.clear()
     backend.drops.clear()
@@ -102,23 +174,25 @@ def reclaim_arena(backend, engine) -> None:
     backend.coupled_seqs = {
         event.sequence for event, task, _pending in backend.pending
         if task.coupled}
-    backend.fair_prio = (backend.pending[0][1].priority
-                         if (backend.has_fair_res and backend.pending) else None)
+    backend.fair_prio = (
+        Slot.of(backend.pending[0][1].priority)
+        if backend.has_fair_res and backend.pending else EMPTY_SLOT
+    )
 
 
 RECLAIM_STORAGE_THRESHOLD = 65536
 
 
-def flush_pending(backend, engine) -> None:
+def flush_pending(backend: _EpochBackend, engine: NativeRuntime) -> None:
     """Mirror every queued row into the kernel at the current instant."""
     if backend.external:
-        backend.arena.call("msim_ctx_mark_external", backend.external)
+        backend.arena.value.call("msim_ctx_mark_external", backend.external)
         backend.external.clear()
     if backend.callback_marks:
-        backend.arena.call("msim_ctx_mark_callback", backend.callback_marks)
+        backend.arena.value.call("msim_ctx_mark_callback", backend.callback_marks)
         backend.callback_marks.clear()
     if backend.drops:
-        backend.arena.call("msim_ctx_drop", backend.drops)
+        backend.arena.value.call("msim_ctx_drop", backend.drops)
         backend.drops.clear()
     if (not engine._native_slots and backend.pending
             and (backend.epoch_storage > RECLAIM_STORAGE_THRESHOLD
@@ -138,7 +212,7 @@ def flush_pending(backend, engine) -> None:
         raise KernelFault(E_STATE, "submit", "bad_time")
     inf_val = math.inf
     pending_list = backend.pending
-    rows = []
+    rows: list[_TaskWire] = []
     rows_append = rows.append
     for event, task, pending in pending_list:
         wset = (
@@ -147,7 +221,7 @@ def flush_pending(backend, engine) -> None:
         )
         placement = task.placement
         caps = task.caps
-        links = []
+        links: list[_LinkRow] = []
         links_append = links.append
         if placement or caps or wset:
             for name, remaining in task.remaining.items():
@@ -176,13 +250,14 @@ def flush_pending(backend, engine) -> None:
             task.waiting = w_cnt
         rows_append((
             event.sequence, flags, int(task.priority), int(task.cohort_size),
-            task.waiting, now, task.latency, task.release, links, 0))
-    assigned = backend.arena.submit(rows)
-    new_slots = {event.sequence: slot for (event, _, _), slot in zip(pending_list, assigned)}
-    edges = []
+            task.waiting, now, task.latency, task.release, links,
+            task.first_service.value_or(math.nan)))
+    assigned = backend.arena.value.submit(rows)
+    new_slots = {event.sequence: slot for (event, _, _), slot in zip(pending_list, assigned, strict=True)}
+    edges: list[tuple[int, int, int]] = []
     edges_append = edges.append
     slots_get = slots.get
-    for (event, _task, pending), slot in zip(pending_list, assigned):
+    for (event, _task, pending), slot in zip(pending_list, assigned, strict=True):
         if pending:
             seq = event.sequence
             for predecessor in pending:
@@ -191,9 +266,9 @@ def flush_pending(backend, engine) -> None:
                     edges_append((pred_slot, slot, seq))
     try:
         if edges:
-            backend.arena.link(edges)
+            backend.arena.value.link(edges)
     except KernelFault:
-        backend.arena.call("msim_ctx_drop", assigned)
+        backend.arena.value.call("msim_ctx_drop", assigned)
         raise
     slots.update(new_slots)
     pending_list.clear()
@@ -201,7 +276,7 @@ def flush_pending(backend, engine) -> None:
         deliver_slots(backend)
 
 
-def drain_output(backend, engine) -> int:
+def drain_output(backend: _EpochBackend, engine: NativeRuntime) -> int:
     """Publish every remaining same-instant output batch.
 
     Each drain call passes ``max_steps=0`` and ``horizon=ctx->now``, so it
@@ -223,10 +298,10 @@ def drain_output(backend, engine) -> int:
     try:
         while backend.enabled or backend.pending_handback:
             if backend.callback_marks:
-                backend.arena.call("msim_ctx_mark_callback", backend.callback_marks)
+                backend.arena.value.call("msim_ctx_mark_callback", backend.callback_marks)
                 backend.callback_marks.clear()
             try:
-                now, boundary, steps, ncomp, nstart = backend.arena.run(
+                now, boundary, steps, ncomp, nstart = backend.arena.value.run(
                     engine.now, engine.now, engine._frontier_next_release(), 0)
             except KernelFault as error:
                 backend._apply_prefix(engine, error)
@@ -253,9 +328,9 @@ def drain_output(backend, engine) -> int:
     return extra
 
 
-def resolve_mode(requested: str | None) -> str:
+def resolve_mode(requested: Slot[str] = EMPTY_SLOT) -> Literal["python", "c", "auto"]:
     """Resolve ``python`` / ``c`` / ``auto`` from the argument or environment."""
-    value = requested
+    value = requested.value if requested.present else None
     for source in ("MINDIE_SIM_ACCEL", "MINDIE_SIM_ENGINE_BACKEND"):
         if value is not None:
             break
@@ -288,7 +363,7 @@ def rearm_delay(sequence: int, failures: int) -> int:
     return int(sequence) + min(REARM_BACKOFF_CAP, REARM_MIN_TASKS << shift)
 
 
-def note_rearm_rejection(backend, engine) -> None:
+def note_rearm_rejection(backend: _EpochBackend, engine: NativeRuntime) -> None:
     """Record one rejected adoption and stop after the bounded probe budget."""
     backend.rearm_failures += 1
     backend.rearm_after = rearm_delay(engine._sequence, backend.rearm_failures)
@@ -297,7 +372,7 @@ def note_rearm_rejection(backend, engine) -> None:
         backend.recoverable = False
 
 
-def can_rearm(backend, engine) -> bool:
+def can_rearm(backend: _EpochBackend, engine: NativeRuntime) -> bool:
     """Cheap, exact gate for a recoverable ``auto`` hand-back.
 
     Adoption needs a settled frontier (no live or mirrored native row), a
@@ -313,7 +388,7 @@ def can_rearm(backend, engine) -> bool:
         return False
     if engine._inline_blocked:
         return False
-    min_tasks = getattr(backend, "min_tasks", REARM_MIN_TASKS)
+    min_tasks = backend.min_tasks
     if engine._sequence < min_tasks:
         return False
     return (engine._sequence >= backend.rearm_after
@@ -332,31 +407,25 @@ def solver_capacity_exceeded(tasks: int, links: int, units: int,
     """
     if tasks > MAX_T or links > MAX_L or units > MAX_UENT:
         return True
-    if coupled and (tasks > MAX_F or links > MAX_F or links > MAX_COEF
-                    or links > MAX_MROW or units > MAX_SENT):
-        return True
-    return False
+    return bool(coupled and (tasks > MAX_F or links > MAX_F or links > MAX_COEF or links > MAX_MROW or units > MAX_SENT))
 
 
-def _prepared_demand_unchanged(task) -> bool:
-    prep = task.prepared
-    if (prep is None or task.start is not None or task.service
+def _prepared_demand_unchanged(task: _Task, prep: _PreparedTask) -> bool:
+    if (task.event.started is not None or task.service
             or task.placement is not prep.placement):
         return False
     rem = task.remaining
     pd = prep.demand
     if len(rem) != len(pd):
         return False
-    for name in rem:
-        if name not in pd:
-            return False
-    return True
+    return all(name in pd for name in rem)
 
 
-def explicit_units(task) -> int:
+def explicit_units(task: _Task) -> int:
     """Placement-pool cells stored for the live links (explicit tuples only)."""
-    if _prepared_demand_unchanged(task):
-        return task.prepared.explicit_units
+    prep = task.prepared.value if task.prepared.present else None
+    if prep is not None and _prepared_demand_unchanged(task, prep):
+        return prep.explicit_units
     placement = task.placement
     if not placement:
         return 0
@@ -368,7 +437,7 @@ def explicit_units(task) -> int:
     return total
 
 
-def effective_units(engine, task) -> int:
+def effective_units(engine: NativeRuntime, task: _Task) -> int:
     """Solver unit memberships for every live work demand on one task.
 
     An omitted placement means "all declared units" to ``unit_len()`` in the
@@ -376,8 +445,9 @@ def effective_units(engine, task) -> int:
     only explicit tuples undercounted the overlap/coupled solver demand and let
     the kernel fault after admission instead of declining in preflight.
     """
-    if _prepared_demand_unchanged(task):
-        return task.prepared.effective_units
+    prep = task.prepared.value if task.prepared.present else None
+    if prep is not None and _prepared_demand_unchanged(task, prep):
+        return prep.effective_units
     placement = task.placement
     resources = engine.resources
     total = 0
@@ -391,17 +461,17 @@ def effective_units(engine, task) -> int:
     return total
 
 
-def task_usage(engine, task, pending) -> tuple[int, int, int, int]:
+def task_usage(engine: NativeRuntime, task: _Task, pending: Sequence[Event]) -> tuple[int, int, int, int]:
     """``(links, effective_units, edges, explicit_storage)`` for one row."""
-    if _prepared_demand_unchanged(task):
-        prep = task.prepared
+    prep = task.prepared.value if task.prepared.present else None
+    if prep is not None and _prepared_demand_unchanged(task, prep):
         return (len(task.remaining), prep.effective_units, len(pending),
                 prep.explicit_units)
     return (len(task.remaining), effective_units(engine, task), len(pending),
             explicit_units(task))
 
 
-def purge_adopted(engine, sequences) -> None:
+def purge_adopted(engine: NativeRuntime, sequences: Iterable[int]) -> None:
     """Remove newly mirrored sequences from the Python-owned frontier heaps."""
     adopted = set(sequences)
     if not adopted:
@@ -412,14 +482,14 @@ def purge_adopted(engine, sequences) -> None:
             engine._releases[:] = kept
             heapq.heapify(engine._releases)
     if engine._ready_heap:
-        kept = [entry for entry in engine._ready_heap if entry[1] not in adopted]
-        if len(kept) != len(engine._ready_heap):
-            engine._ready_heap[:] = kept
+        ready_kept = [entry for entry in engine._ready_heap if entry[1] not in adopted]
+        if len(ready_kept) != len(engine._ready_heap):
+            engine._ready_heap[:] = ready_kept
             heapq.heapify(engine._ready_heap)
     engine._ready_seen.difference_update(adopted)
 
 
-def adopt_frontier(backend, engine, skip: int) -> bool:
+def adopt_frontier(backend: _EpochBackend, engine: NativeRuntime, skip: int) -> bool:
     """Mirror the unstarted pure frontier when ``auto`` attaches."""
     items = [task for _, task in sorted(engine._tasks.items())
              if task.event.sequence != skip]
@@ -431,9 +501,9 @@ def adopt_frontier(backend, engine, skip: int) -> bool:
         backend.disabled_reason = "mixed_priority"
         return False
     for task in items:
-        if task.start is not None or task.event.done or not pure_task(engine, task):
+        if task.event.started is not None or task.event.done or not pure_task(engine, task):
             return False
-    predecessors = {task.event.sequence: [] for task in items}
+    predecessors: dict[int, list[Event]] = {task.event.sequence: [] for task in items}
     for task in items:
         for successor in task.event._waiters:
             if successor in predecessors:
@@ -468,7 +538,7 @@ def adopt_frontier(backend, engine, skip: int) -> bool:
     return True
 
 
-def _queue_release(engine, task, releases: set[int]) -> None:
+def _queue_release(engine: NativeRuntime, task: _Task, releases: set[int]) -> None:
     """Insert one future release exactly once (sequence-deduplicated)."""
     sequence = task.event.sequence
     if sequence in releases:
@@ -477,11 +547,11 @@ def _queue_release(engine, task, releases: set[int]) -> None:
     releases.add(sequence)
 
 
-def requeue_pending(engine, task, pending, releases: set[int]) -> None:
+def requeue_pending(engine: NativeRuntime, task: _Task, pending: Sequence[Event], releases: set[int]) -> None:
     """Recompute readiness for one never-submitted mirrored row."""
     waiting = sum(1 for predecessor in pending or () if not predecessor.done)
     task.waiting = waiting
-    if waiting or task.start is not None:
+    if waiting or task.event.started is not None:
         return
     sequence = task.event.sequence
     if task.release <= engine.now:
@@ -492,14 +562,15 @@ def requeue_pending(engine, task, pending, releases: set[int]) -> None:
         _queue_release(engine, task, releases)
 
 
-def sync_back(backend, engine) -> None:
+def sync_back(backend: _EpochBackend, engine: NativeRuntime) -> None:
     """Return every kernel-owned row to the reference frontier."""
-    arena = backend.arena
+    arena_slot = backend.arena
     now = engine.now
-    if backend.seeded and arena is not None:
+    if backend.seeded and arena_slot.present:
         # callbacks below must observe this run's accepted counters.
         backend._sync_counters(engine)
-    if arena is not None:
+    if arena_slot.present:
+        arena = arena_slot.value
         for sequence, slot in tuple(engine._native_slots.items()):
             task = engine._tasks.get(sequence)
             if task is None:
@@ -507,12 +578,14 @@ def sync_back(backend, engine) -> None:
             names = tuple(task.remaining)
             n = len(names)
             buf = (ctypes.c_double * max(2 * n, 1))()
-            got = int(arena.library.msim_ctx_export(arena.ctx, slot, buf, 2 * n))
+            got = arena.export(slot, buf, 2 * n)
             if got < 0 or got != n:
                 # an already-completed C slot must have been settled by
                 # its accepted completion record, never turned back into
                 # positive Python remaining work or silently dropped.
                 raise KernelFault(E_STATE, "export", f"stale_slot:{sequence}")
+            if task.latency_from_first_service:
+                task.first_service = arena.first_service(slot, sequence)
             for index, name in enumerate(names):
                 task.service[name] = task.service.get(name, 0.0) + float(
                     buf[n + index])
@@ -536,7 +609,7 @@ def sync_back(backend, engine) -> None:
         task.waiting = sum(
             1 for predecessor in backend.deps.get(sequence, ())
             if not predecessor.done)
-        if task.start is None:
+        if task.event.started is None:
             if not task.waiting:
                 if task.release <= now:
                     if sequence not in engine._ready_seen:
@@ -555,7 +628,8 @@ def sync_back(backend, engine) -> None:
                     engine._coupled_active += 1
                 if task.placement:
                     engine._placed_active += 1
-            if not task.remaining and now >= task.start + task.latency:
+            anchor = (task.first_service.value if task.first_service.present else None) if task.latency_from_first_service else task.event.started
+            if not task.remaining and anchor is not None and now >= anchor + task.latency:
                 # this row already belonged to the kernel's current
                 # completion snapshot.  Complete it in sequence order after the
                 # hand-back, before Python may start successors awakened by
@@ -577,14 +651,14 @@ def sync_back(backend, engine) -> None:
     backend.deps.clear()
     backend.usage.clear()
     backend.coupled_seqs.clear()
-    backend.fair_prio = None
+    backend.fair_prio = EMPTY_SLOT
     backend.callback_dirty = False
     backend.links = backend.units = backend.edges = 0
     backend.storage = 0
     backend.epoch_links = backend.epoch_units = 0
     backend.epoch_storage = 0
     backend.epoch_tasks = backend.epoch_edges = 0
-    backend._cohort_stop_key = None
+    backend._cohort_stop_key = ()
     # every native table is gone, so these already-complete snapshot
     # members wake the restored Python frontier exactly once.  Doing this here
     # (rather than leaving them in ``_completable``) keeps the trace order:
@@ -593,9 +667,10 @@ def sync_back(backend, engine) -> None:
         task = engine._tasks.get(sequence)
         if task is None or task.event.done:
             continue
-        if task.remaining or now < task.start + task.latency:
+        anchor = (task.first_service.value if task.first_service.present else None) if task.latency_from_first_service else task.event.started
+        if task.remaining or anchor is None or now < anchor + task.latency:
             continue
-        engine._complete(task, moment=now)
+        engine._complete(task, moment=Slot.of(now))
     # Postcondition: no callback above may leave work in the hand-back.
     assert not backend.pending
     assert not engine._native_seqs

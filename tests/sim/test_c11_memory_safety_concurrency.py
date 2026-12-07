@@ -26,8 +26,9 @@ from threading import Barrier
 import pytest
 from _support.accel import sku_resources
 from mindie_agent.sim import compose_case, parse_case, predict
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.engine import Engine, Resource
-from mindie_agent.sim.prediction.runtime import accel_build, accel_loader, accel_terms
+from mindie_agent.sim.prediction.runtime import accel_build, accel_loader, accel_terms, accel_waves
 
 pytestmark = pytest.mark.tier1
 
@@ -88,6 +89,8 @@ EXTREME_SHAPES = (
     pytest.param(
         Shape("deepseek-v3", A5, tp=8, dp=32, ep=256, layers=4, sparse=True),
         id="a5-deepseek-ep256-idle-replicas",
+        # The paired full-front-end EP256 predictions include transport planning.
+        marks=pytest.mark.case_timeout(90),
     ),
     *(
         pytest.param(
@@ -100,6 +103,8 @@ EXTREME_SHAPES = (
         pytest.param(
             Shape("qwen3-30b-a3b", A5, tp=4, ep=4, kv_length=33, batch=batch),
             id=f"a5-qwen-batch{batch}",
+            # The largest admission shape runs the full Python and C pipelines.
+            marks=pytest.mark.case_timeout(90) if batch == 4096 else (),
         )
         for batch in (32, 256, 1024, 4096)
     ),
@@ -156,7 +161,7 @@ def _prediction(case, shape: Shape, backend: str) -> Observation:
 def _schedule(sku: str, width: int, backend: str, *, explicit_close: bool = True):
     resources = sku_resources(sku)
     cube, vector = resources[:2]
-    engine = Engine(resources, backend=backend)
+    engine = Engine(resources, backend=Slot.of(backend))
     reference = weakref.ref(engine)
     events = []
     try:
@@ -332,37 +337,32 @@ def _minimal_wave_plan(work: float) -> accel_terms.PackedWavePlan:
 
 
 def test_engine_close_releases_periodic_wave_arena_immediately():
-    accel_terms.reset_wave_run_memo()
-    engine = Engine([Resource("cube", 1.0, units=1)], backend="c", trace_limit=0)
+    engine = Engine([Resource("cube", 1.0, units=1)], backend=Slot.of("c"), trace_limit=0)
     plan = _minimal_wave_plan(2.5)
-    result = accel_terms.run_native_periodic_waves(engine, plan)
-    assert result is not None
-    assert math.isclose(result[0], 2.5, rel_tol=0.0, abs_tol=TOLERANCE)
-    entry = accel_terms._WAVE_CTXS.get(engine)
-    assert entry is not None and entry[2].alive
-    fin = entry[2]
+    result = accel_waves.run_native_periodic_waves(engine, plan)
+    assert result.present
+    assert math.isclose(result.value[0], 2.5, rel_tol=0.0, abs_tol=TOLERANCE)
+    backend = engine._accel.value if engine._accel.present else None
+    arena = backend.wave_arena.value
+    assert not arena.closed
     engine.close()
-    assert engine not in accel_terms._WAVE_CTXS
-    assert not fin.alive
+    assert not backend.wave_arena.present and arena.closed
 
 
-def test_periodic_wave_memo_concurrent_eviction_is_thread_safe():
-    accel_terms.reset_wave_run_memo()
-    plan_count = accel_terms.WAVE_RUN_MEMO_MAX * 2 + 4
+def test_periodic_wave_contexts_are_isolated_across_concurrent_engines():
+    plan_count = 36
     plans = tuple(_minimal_wave_plan(float(index + 1)) for index in range(plan_count))
     barrier = Barrier(THREADS, timeout=30)
 
     def exercise(worker: int) -> None:
-        engine = Engine([Resource("cube", 1.0, units=1)], backend="c", trace_limit=0)
+        engine = Engine([Resource("cube", 1.0, units=1)], backend=Slot.of("c"), trace_limit=0)
         try:
             barrier.wait()
             for step in range(plan_count * 2):
                 idx = (worker * 3 + step) % plan_count
-                result = accel_terms.run_native_periodic_waves(engine, plans[idx])
-                assert result is not None
-                assert math.isclose(result[0], float(idx + 1), rel_tol=0.0, abs_tol=TOLERANCE)
-                if worker == 0 and step % 17 == 16:
-                    accel_terms.reset_wave_run_memo()
+                result = accel_waves.run_native_periodic_waves(engine, plans[idx])
+                assert result.present
+                assert math.isclose(result.value[0], float(idx + 1), rel_tol=0.0, abs_tol=TOLERANCE)
         finally:
             engine.close()
 

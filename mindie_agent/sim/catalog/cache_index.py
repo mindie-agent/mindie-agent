@@ -32,11 +32,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
-from mindie_agent.sim.catalog.cache_format import _layer_quant, _lookup_region_decl, cache_format
+from mindie_agent.sim.catalog.cache_format import _layer_quant, _lookup_region_decl, _parse_format_dict
 from mindie_agent.sim.catalog.cache_sizes import exact_element_bytes
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+from mindie_agent.sim.schema.model_types import QuantSpec
 
 #: V4/V4.1 lightning-indexer CP interleave.  The kernel interleaves the
 #: compressed index-K cache in 128-token groups where one group is a whole
@@ -142,110 +144,82 @@ def index_k_store_rows(
     return int(max(owned) if owned else 0)
 
 
-def _quant(model: Any) -> Any:
-    return getattr(model, "quant", None)
+def _index_dtype(quant: Slot[QuantSpec]) -> str:
+    dtype = quant.value.index_dtype.strip().lower() if quant.present else ""
+    if not dtype:
+        raise ModelingError("catalog_index_k_dtype_required")
+    return dtype
 
 
-def index_element_bytes(model: Any) -> float:
-    quant = _quant(model)
-    dtype = getattr(quant, "index_dtype", "") if quant is not None else ""
-    return dtype_bytes(str(dtype or "bf16"))
+def index_element_bytes(model: ModelSpec) -> float:
+    return dtype_bytes(_index_dtype(model.quant))
 
 
-def index_scale_bytes(model: Any) -> float:
-    quant = _quant(model)
-    scale = getattr(quant, "index_scale_dtype", "") if quant is not None else ""
+def index_scale_bytes(model: ModelSpec) -> float:
+    scale = model.quant.value.index_scale_dtype if model.quant.present else ""
     if not scale or str(scale) == "none":
         return 0.0
     return dtype_bytes(str(scale))
 
 
-def _resolve_layer_plan(
-    model: Any,
-    layer_id: int,
-    *,
-    scope: str | None = None,
-    fallback: Any = None,
-) -> Any:
-    """Resolve a layer plan by ``index`` or ``native_layer_id`` (safe on sliced models)."""
-    target = int(layer_id)
-    if target < 0:
-        return fallback
-    layer_plans = getattr(model, "layer_plans", ()) or ()
-    for attr in ("index", "native_layer_id"):
-        same_scope = next(
-            (cand for cand in layer_plans
-             if int(getattr(cand, attr, -1)) == target
-             and (scope is None or getattr(cand, "scope", None) == scope)),
-            None,
-        )
-        if same_scope is not None:
-            return same_scope
-    for attr in ("index", "native_layer_id"):
-        any_scope = next(
-            (cand for cand in layer_plans if int(getattr(cand, attr, -1)) == target),
-            None,
-        )
-        if any_scope is not None:
-            return any_scope
-    if 0 <= target < len(layer_plans):
-        return layer_plans[target]
-    return fallback
+def _resolve_layer_plan(model: ModelSpec, layer_id: int, *, scope: str) -> LayerPlan:
+    """Resolve declared layer edges in the scoped LayerPlan.index namespace."""
+    matches = tuple(
+        plan for plan in model.layer_plans if plan.scope == scope and plan.index == layer_id
+    )
+    if len(matches) != 1:
+        status = "missing" if not matches else "ambiguous"
+        raise ModelingError(f"catalog_index_layer_reference_{status}:{scope}:{layer_id}")
+    return matches[0]
 
 
-def _resolve_index_k_owner_plan(model: Any, plan: Any) -> Any:
-    """Resolve the owning layer plan for ``index_k`` via ``index_k_owner_layer_id``."""
-    if plan is None:
-        return None
-    cur = plan
+def _resolve_index_k_owner_plan(model: ModelSpec, plan: LayerPlan) -> LayerPlan:
+    """An undeclared edge or an exact self-edge terminates index-K ownership."""
+    current = plan
     seen: set[int] = set()
-    while cur is not None and id(cur) not in seen:
-        seen.add(id(cur))
-        owner_id = int(getattr(cur, "index_k_owner_layer_id", -1))
-        if owner_id < 0:
-            return cur
-        nxt = _resolve_layer_plan(
-            model, owner_id, scope=getattr(cur, "scope", None), fallback=cur,
-        )
-        if nxt is cur or nxt is None:
-            return cur
-        cur = nxt
-    return cur
+    while True:
+        if current.index in seen:
+            raise ModelingError(f"catalog_index_k_owner_cycle:{current.scope}:{current.index}")
+        seen.add(current.index)
+        owner_id = current.index_k_owner_layer_id
+        if owner_id < 0 or owner_id == current.index:
+            return current
+        current = _resolve_layer_plan(model, owner_id, scope=current.scope)
 
 
 def index_row_parts(
-    model: Any,
+    model: ModelSpec,
     index_dim: int,
     *,
-    plan: Any = None,
-    phase: str | None = None,
+    plan: Slot[LayerPlan] = EMPTY_SLOT,
+    phase: str = "",
 ) -> tuple[int, int, int]:
     """Exact ``(payload_bytes, scale_bytes, padding_bytes)`` per index-K row."""
-    owner_plan = _resolve_index_k_owner_plan(model, plan) if plan is not None else None
-    metadata = dict(getattr(model, "metadata", ()) or ())
-    if _lookup_region_decl(metadata, "index_k", plan=owner_plan, phase=phase) is not None:
-        return cache_format(model, "index_k", plan=owner_plan, phase=phase).row_parts(int(index_dim))
-    quant = _layer_quant(model, owner_plan)[0] if owner_plan is not None else _quant(model)
-    idx_dtype = str((getattr(quant, "index_dtype", "") if quant is not None else "") or "bf16").strip().lower()
-    idx_scale = str((getattr(quant, "index_scale_dtype", "") if quant is not None else "") or "none").strip().lower()
+    owner_plan = Slot.of(_resolve_index_k_owner_plan(model, plan.value)) if plan.present else EMPTY_SLOT
+    declaration = _lookup_region_decl(model, "index_k", plan=owner_plan, phase=phase)
+    if declaration.present:
+        return _parse_format_dict(declaration.value, "index_k").row_parts(int(index_dim))
+    quant = _layer_quant(model, owner_plan)[0] if owner_plan.present else model.quant
+    idx_dtype = _index_dtype(quant)
+    idx_scale = quant.value.index_scale_dtype.strip().lower() if quant.present else "none"
     payload = exact_element_bytes(int(index_dim), idx_dtype)
     scale = exact_element_bytes(1, idx_scale) if (idx_scale and idx_scale != "none") else 0
     return int(payload), int(scale), 0
 
 
 def index_row_bytes(
-    model: Any,
+    model: ModelSpec,
     index_dim: int,
     *,
-    plan: Any = None,
-    phase: str | None = None,
+    plan: Slot[LayerPlan] = EMPTY_SLOT,
+    phase: str = "",
 ) -> float:
     """Physical index row bytes from an explicit per-layer or global representation."""
     payload, scale, padding = index_row_parts(model, index_dim, plan=plan, phase=phase)
     return float(payload + scale + padding)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class IndexReadCost:
     scored_rows: int
     selected_rows: int
@@ -259,13 +233,13 @@ class IndexReadCost:
 
 
 def index_selection_cost(
-    model: Any,
-    plan: Any,
-    sequence_tokens: int | None = None,
+    model: ModelSpec,
+    plan: LayerPlan,
+    sequence_tokens: Slot[int] = EMPTY_SLOT,
     *,
-    context_tokens: int | None = None,
-    query_tokens: int | None = None,
-    phase: str | None = None,
+    context_tokens: Slot[int] = EMPTY_SLOT,
+    query_tokens: Slot[int] = EMPTY_SLOT,
+    phase: str = "",
 ) -> IndexReadCost:
     """Compute index scoring reads and incremental compressed append/tail writes.
 
@@ -278,16 +252,16 @@ def index_selection_cost(
         return IndexReadCost(0, 0, 0, 0.0, 0.0, 0, 0.0, 0, 0.0)
     producer = _resolve_index_k_owner_plan(model, plan)
     ratio = max(1, int(producer.compress_ratio or 1), int(producer.index_kpool or 1))
-    if context_tokens is not None or query_tokens is not None:
-        q = max(0, int(query_tokens if query_tokens is not None else 0))
-        if context_tokens is not None:
-            ctx = max(0, int(context_tokens))
-            seq = ctx + q if sequence_tokens is None else max(0, int(sequence_tokens))
+    if context_tokens.present or query_tokens.present:
+        q = max(0, query_tokens.value_or(0))
+        if context_tokens.present:
+            ctx = max(0, context_tokens.value)
+            seq = max(0, sequence_tokens.value_or(ctx + q))
         else:
-            seq = max(0, int(sequence_tokens or 0))
+            seq = max(0, sequence_tokens.value_or(0))
             ctx = max(0, seq - q)
     else:
-        seq = max(0, int(sequence_tokens or 0))
+        seq = max(0, sequence_tokens.value_or(0))
         ctx = 0
         q = seq
     rows = completed_rows(seq, ratio)
@@ -295,8 +269,10 @@ def index_selection_cost(
     if plan.candidate_filter:
         source = _resolve_layer_plan(
             model, plan.candidate_source_layer_id,
-            scope=getattr(plan, "scope", None), fallback=producer,
+            scope=plan.scope,
         )
+        if not source.owns_candidate_blocks or source.compress_ratio <= 0:
+            raise ModelingError(f"catalog_index_candidate_source_incompatible:{source.scope}:{source.index}")
         candidates = candidate_valid_rows(
             completed_rows(seq, max(1, source.compress_ratio)),
             blocks=plan.candidate_topk_blocks, block_size=plan.candidate_block_size)
@@ -306,7 +282,7 @@ def index_selection_cost(
     limit = eff_topk // eff_kpool
     selected = min(scored, limit) if eff_topk else scored
     eff_index_dim = int(producer.index_dim or plan.index_dim or 0)
-    width = index_row_bytes(model, eff_index_dim, plan=producer, phase=phase)
+    width = index_row_bytes(model, eff_index_dim, plan=Slot.of(producer), phase=phase)
     writes = new_completed_rows(ctx, q, ratio) if plan.owns_index_k else 0
     tail_rows = 0
     tail_bytes = 0.0

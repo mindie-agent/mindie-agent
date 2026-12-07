@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Literal
 
 from mindie_agent.core.api import resolve_config_home
+from mindie_agent.core.observability import record_degraded
 
 __all__ = (
     "IdentityInfo",
@@ -79,15 +80,13 @@ def normalize_owner_slug(raw: str, *, max_len: int = 32) -> str:
 
 def _read_config_user(config_home: Path) -> str | None:
     config_path = config_home / "config.json"
-    try:
-        raw_text = config_path.read_text(encoding="utf-8")
-    except TimeoutError:
-        raise
-    except OSError:
+    if not config_path.exists():
         return None
+    raw_text = config_path.read_text(encoding="utf-8-sig")
     try:
         payload = json.loads(raw_text)
-    except ValueError:
+    except ValueError as exc:
+        record_degraded("owner_config_invalid", type(exc).__name__)
         return None
     if not isinstance(payload, dict):
         return None
@@ -99,12 +98,9 @@ def _read_config_user(config_home: Path) -> str | None:
 
 
 def _parse_gitconfig_user_name(path: Path) -> str | None:
-    try:
-        content = path.read_text(encoding="utf-8", errors="replace")
-    except TimeoutError:
-        raise
-    except OSError:
+    if not path.exists():
         return None
+    content = path.read_text(encoding="utf-8-sig", errors="replace")
 
     in_user_section = False
     found: str | None = None
@@ -168,8 +164,8 @@ def _resolve_os_user(env: Mapping[str, str]) -> str | None:
                 return name.strip()
         except TimeoutError:
             raise
-        except (KeyError, OSError):
-            pass
+        except (KeyError, OSError) as exc:
+            record_degraded("os_user_lookup_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
     for key in ("USER", "LOGNAME", "USERNAME"):
         val = env.get(key, "").strip()
         if val:
@@ -180,7 +176,8 @@ def _resolve_os_user(env: Mapping[str, str]) -> str | None:
             return name.strip()
     except TimeoutError:
         raise
-    except (KeyError, OSError):
+    except (KeyError, OSError) as exc:
+        record_degraded("os_user_lookup_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return None
     return None
 

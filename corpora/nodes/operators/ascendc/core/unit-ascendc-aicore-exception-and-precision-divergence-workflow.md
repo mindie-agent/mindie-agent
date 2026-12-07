@@ -1,7 +1,7 @@
 ---
 schema: mindie-graded-unit/1
 id: unit-ascendc-aicore-exception-and-precision-divergence-workflow
-revision: 2
+revision: 3
 tier: L3
 category: workflow
 domain_path: ascendc/core
@@ -31,7 +31,7 @@ provenance:
   supersedes: []
 triggers:
   error_signatures:
-  - aclrtSynchronizeStream returns 507015 (AICore timeout or trap) or 507035 (vector core exception)
+  - aclrtSynchronizeStream returns 507015 (AICore exception), 507014 (AICore timeout), 507016 (AICore trap), or 507035 (vector core exception)
   - the kernel hangs in EnQue, DeQue, WaitFlag or CrossCoreWaitFlag and never reaches the next PRINTF
   - the first tile is correct and later tiles contain garbage, inf or NaN
   - the aligned prefix is correct but the tail is wrong near a 32 B or 256 B boundary
@@ -73,7 +73,7 @@ triggers:
 
 Use when a custom AscendC kernel on Ascend 910B, 910_93 or 950 exhibits one of:
 
-- a runtime error code `507015` (`ACL_ERROR_RT_AICORE_TIMEOUT` or an AICore trap) or `507035` (`ACL_ERROR_RT_VECTOR_CORE_EXCEPTION`);
+- a runtime error code `507015` (`ACL_ERROR_RT_AICORE_EXCEPTION`), `507014` (`ACL_ERROR_RT_AICORE_TIMEOUT`), `507016` (`ACL_ERROR_RT_AICORE_TRAP_EXCEPTION`), or `507035` (`ACL_ERROR_RT_VECTOR_CORE_EXCEPTION`);
 - a hang in `AllocTensor`, `EnQue`/`DeQue`, `WaitFlag`, `CrossCoreWaitFlag` or a `SyncAll`;
 - a numerical divergence: `NaN`/`Inf`, tail corruption near a 32 B or 256 B boundary, bf16 accumulation drift, or a first-tile-correct/later-tile-garbage pattern;
 - an observer-perturbation symptom where enabling `DumpTensor`, `PRINTF`, `mssanitizer`, or stream synchronization causes the error to vanish while the identical uninstrumented run still fails (or where a candidate patch branch execution count is `0` under a dump-enabled pass);
@@ -141,8 +141,8 @@ Use this differential before touching the kernel:
 | `507035` + `errcode:(263, 82)` | Scalar/GM address out of range; check the source base and the 48-bit address arithmetic. |
 | `507015` + `L0 read/write conflict in the MTE (same address)` on a Mix catlass kernel | Check `Arch::Resource` lifetime before geometry. A function-scoped Resource double-construction can corrupt the TPipe/event environment. |
 | `507015` + `The configuration of FIXP is illegal` | Fixpipe layout/stride, not a hang. Audit degenerate `RowMajor` strides and zero extents. |
-| `507015` + fast return, no watchdog expiry | A hardware trap, not a hang. It is statically inspectable; read the faulting instruction and the Fixpipe/L0/MTE configuration. |
-| `507015` with a 90 s watchdog expiry | A true hang; go to the queue/sync branch. |
+| `507015` / `507016` + fast return, no watchdog expiry | An AICore exception or hardware trap, not a hang. It is statically inspectable; read the faulting instruction and the Fixpipe/L0/MTE configuration. |
+| `507014` (or `507015` accompanied by a 90 s watchdog expiry in plog) | A true hang/timeout; go to the queue/sync branch. |
 | `EZ9999` at tiling/compile, no device crash | Shape/attribute constraint. Check the operator's documented set (for example MLA graph-mode `num_heads/num_kv_heads ∈ {32,64,128}` or FIA MLA `group_num` power-of-two) before editing the kernel. |
 | `core_id >= blockDim` or a core id outside the launch extent | Launch/config mismatch or a stale binary; verify the arch directory and the compiled binary. |
 | `507035` immediately on every case, with an arch35/SIMT binary on an arch22 board | Arch mismatch. Rebuild for the actual SOC or change the implementation route; kernel math is not the cause. |

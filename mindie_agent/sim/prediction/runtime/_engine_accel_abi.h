@@ -53,6 +53,18 @@ MSIM_EXPORT int32_t msim_abi_probe(uint64_t *out, size_t nout)
     return 0;
 }
 
+/* Values whose unfused product rounds to 1.0 but whose FMA is nonzero. */
+#ifndef msim_abi_version
+MSIM_EXPORT int32_t msim_fp_probe(uint64_t *out, size_t n)
+{
+    volatile double a = 0x1.0000002p0, b = 0x1.ffffffcp-1, c = -1.0;
+    if (out == NULL || n < 2) return MSIM_E_RANGE;
+    out[0] = msim_to_bits(a * b + c);
+    out[1] = FLT_EVAL_METHOD;
+    return 0;
+}
+#endif
+
 MSIM_EXPORT void *msim_ctx_create(void)
 {
     msim_ctx *c = (msim_ctx *)calloc(1, sizeof(msim_ctx));
@@ -76,15 +88,15 @@ MSIM_EXPORT int32_t msim_ctx_reset(void *ctx)
     msim_ctx *c = (msim_ctx *)ctx;
     int32_t i;
     if (!ctx_ok(c)) return -1;
+    c->interval_open = false;
     c->nl = 0; c->nu = 0; c->live_n = 0; c->free_n = 0; c->sn = 0; c->sfree_n = 0;
     c->heap_n = 0; c->rheap_n = 0; c->cheap_n = 0; c->act_n = 0;
     c->new_ready_n = 0;
     c->resume_compl = 0;
     c->pending_hold = 0;
-    c->obs_count = 0; c->obs_overflow = 0;
+    c->obs_count = c->obs_overflow = c->obs_emitted = 0;
+    c->obs_pending_count = c->obs_cursor = 0;
     c->pt_nprogs = 0; c->pt_nterms = 0; c->pt_ndels = 0; c->pt_nctrs = 0;
-    if (!msim_grow((void **)&c->free, &c->free_cap, c->task_cap, sizeof(int32_t)))
-        return -1;
     for (i = 0; i < c->task_cap; i++) {
         c->task[i].state = 2;
         c->task[i].link_block = -1;
@@ -114,6 +126,7 @@ MSIM_EXPORT int32_t msim_ctx_config(void *ctx, const double *rates, const int32_
     }
     if (!msim_res_reserve(c, (int32_t)nres))
         return reject(st, nst, MSIM_E_RANGE);
+    c->interval_open = false;
     msim_reset_epochs(c);
     for (i = 0; i < nres; i++) {
         c->res[i].rate = rates[i];
@@ -131,7 +144,7 @@ MSIM_EXPORT int32_t msim_ctx_seed(void *ctx, const double *busy, const double *s
 {
     msim_ctx *c = (msim_ctx *)ctx;
     size_t i;
-    if (!ctx_ok(c) || (int32_t)nres != c->nres) return -1;
+    if (!ctx_ok(c) || nres != (size_t)c->nres) return -1;
     if (busy == NULL || serv == NULL) return -1;
     for (i = 0; i < nres; i++) {
         if (!isfinite(busy[i]) || !isfinite(serv[i])) return -1;
@@ -145,7 +158,7 @@ MSIM_EXPORT int32_t msim_ctx_counters(void *ctx, double *busy, double *serv, siz
 {
     msim_ctx *c = (msim_ctx *)ctx;
     size_t i;
-    if (!ctx_ok(c) || (int32_t)nres != c->nres) return -1;
+    if (!ctx_ok(c) || nres != (size_t)c->nres) return -1;
     if (busy == NULL || serv == NULL) return -1;
     for (i = 0; i < nres; i++) { busy[i] = c->busy[i]; serv[i] = c->serv[i]; }
     return 0;
@@ -161,16 +174,19 @@ MSIM_EXPORT int32_t msim_ctx_activate(void *ctx, const int32_t *slots, size_t n,
     if (!ctx_ok(c)) return reject(st, nst, MSIM_E_STATE);
     if (!isfinite(now)) return reject(st, nst, MSIM_E_VALUE);
     if (n > 0 && slots == NULL) return reject(st, nst, MSIM_E_RANGE);
+    if (!msim_fits((size_t)c->act_n, n, INT32_MAX)
+        || !msim_grow(&c->act, &c->act_cap, c->act_n + (int32_t)n, sizeof(int32_t)))
+        return reject(st, nst, MSIM_E_RANGE);
     for (i = 0; i < n; i++) {
         msim_task *t;
         if (!slot_ok(c, slots[i])) continue;
         t = &c->task[slots[i]];
         if (t->state != 0) continue;
+        c->interval_open = false;
         t->state = 1;
         t->start = now;
-        t->act_slot = -1;
-        if (!msim_grow((void **)&c->act, &c->act_cap, c->act_n + 1, sizeof(int32_t)))
-            return reject(st, nst, MSIM_E_RANGE);
+        if ((t->flags & MSIM_F_FIRST_SERVICE) && t->nlink == 0 && isnan(t->first_service))
+            t->first_service = now;
         t->act_slot = c->act_n;
         c->act[c->act_n++] = slots[i];
     }
@@ -271,7 +287,7 @@ MSIM_EXPORT int32_t msim_ctx_drop(void *ctx, const int32_t *slots, size_t n, int
         t->ready = 0;
         t->compl = 0;
         if (c->live_n > 0) c->live_n--;
-        if (!msim_grow((void **)&c->free, &c->free_cap, c->free_n + 1, sizeof(int32_t)))
+        if (!msim_grow(&c->free, &c->free_cap, c->free_n + 1, sizeof(int32_t)))
             return reject(st, nst, MSIM_E_RANGE);
         c->free[c->free_n++] = slot;
     }
@@ -322,13 +338,33 @@ MSIM_EXPORT int32_t msim_ctx_export(void *ctx, int32_t slot, double *out, size_t
     }
 }
 
+/* A completion publication can still read the retired slot until the next
+ * submission. Match its sequence so a recycled slot cannot supply its anchor. */
+#ifndef msim_abi_version
+MSIM_EXPORT double msim_ctx_first_service(void *ctx, int32_t slot, uint64_t seq)
+{
+    const msim_ctx *c = (const msim_ctx *)ctx;
+    const msim_task *t;
+    if (!ctx_ok(c) || slot < 0 || slot >= c->task_cap) return NAN;
+    t = &c->task[slot];
+    if (t->seq != seq || !(t->flags & MSIM_F_FIRST_SERVICE)) return NAN;
+    return t->first_service;
+}
+#endif
+
+static double task_latency_end(const msim_task *t)
+{
+    double anchor = (t->flags & MSIM_F_FIRST_SERVICE) ? t->first_service : t->start;
+    return anchor + t->latency;
+}
+
 static bool task_completable(const msim_ctx *c, const msim_task *t, double now)
 {
     int32_t k;
     if (t->state != 1) return false;
     for (k = 0; k < (int32_t)t->nlink; k++)
         if (c->link[t->lstart + k].rem != 0.0) return false;
-    return t->start + t->latency <= now;
+    return task_latency_end(t) <= now;
 }
 
 static bool emit_completion(msim_ctx *c, int32_t idx, double now,
@@ -358,6 +394,7 @@ static void remove_active(msim_ctx *c, msim_task *t)
 {
     int32_t slot = t->act_slot, last;
     if (slot < 0) return;
+    c->interval_open = false;
     last = c->act_n - 1;
     if (slot != last) {
         int32_t moved = c->act[last];
@@ -420,12 +457,14 @@ MSIM_EXPORT int32_t msim_ctx_run(void *ctx, uint64_t *hdr, size_t nhdr, int32_t 
     hold = c->pending_hold;
     now = io[0]; horizon = io[1]; next_rel = io[3];
     initial_now = now;
+    if (c->interval_last != now) c->interval_open = false;
     budget = (int64_t)hdr[2];
     if (!isfinite(now) || isnan(horizon) || isnan(next_rel))
         return reject(st, nst, MSIM_E_VALUE);
     if (next_rel < now) next_rel = now;
     if (budget < 0) budget = 0;
     if (budget > 1000000) budget = 1000000;
+    if (!msim_flush_obs_pending(c)) { boundary = MSIM_B_OUTPUT; goto done; }
     for (i = 0; i < c->new_ready_n; i++) {
         int32_t slot = c->new_ready[i];
         msim_task *t = &c->task[slot];
@@ -475,13 +514,16 @@ MSIM_EXPORT int32_t msim_ctx_run(void *ctx, uint64_t *hdr, size_t nhdr, int32_t 
                     boundary = MSIM_B_OUTPUT;
                     goto done;
                 }
-                if (!msim_grow((void **)&c->act, &c->act_cap, c->act_n + 1, sizeof(int32_t))) {
+                if (!msim_grow(&c->act, &c->act_cap, c->act_n + 1, sizeof(int32_t))) {
                     if (!heap_push(c, HEAP_READY, idx))
                         { rc = MSIM_E_RANGE; goto fail; }
                     { rc = MSIM_E_RANGE; goto fail; }
                 }
+                c->interval_open = false;
                 t->state = 1;
                 t->start = now;
+                if ((t->flags & MSIM_F_FIRST_SERVICE) && t->nlink == 0)
+                    t->first_service = now;
                 t->act_slot = c->act_n;
                 c->act[c->act_n++] = idx;
                 started[(size_t)nstart * 2 + 0] = t->seq;
@@ -531,7 +573,7 @@ drain_compl_snapshot:
                 if ((t->flags & MSIM_F_CALLBACK) != 0) hold = 1;
                 remove_active(c, t);
                 t->state = 2;
-                if (!msim_grow((void **)&c->free, &c->free_cap, c->free_n + 1,
+                if (!msim_grow(&c->free, &c->free_cap, c->free_n + 1,
                                sizeof(int32_t)))
                     { rc = MSIM_E_RANGE; goto fail; }
                 c->free[c->free_n++] = ci;
@@ -606,29 +648,33 @@ drain_compl_snapshot:
             }
         }
         if (steps >= (int32_t)budget) { boundary = MSIM_B_BUDGET; break; }
-        rc = compute_rates(c);
-        if (rc != 0) goto fail;
+        if (!c->interval_open) {
+            rc = compute_rates(c);
+            if (rc != 0) goto fail;
+        }
         {
-            double dt = horizon - now, rel = next_rel, next_time;
+            bool continuing = c->interval_open, clipped;
+            double base = continuing ? c->interval_t0 : now;
+            double dt = INFINITY, rel = next_rel, next_time;
             int32_t a, k, n_act_res = 0, bad_li = -1, bad_res = 0;
             for (i = 0; i < c->rheap_n; i++) {
                 msim_task *t = &c->task[c->rheap[i]];
                 if (t->waiting == 0 && t->state == 0 && t->release < rel) rel = t->release;
             }
-            if (rel - now < dt) dt = rel - now;
+            if (rel - base < dt) dt = rel - base;
             for (a = 0; a < c->act_n; a++) {
                 msim_task *t = &c->task[c->act[a]];
                 if (t->state != 1) continue;
                 for (k = 0; k < (int32_t)t->nlink; k++) {
                     msim_link *l = &c->link[t->lstart + k];
                     if (l->rate > 0.0 && l->rem > 0.0) {
-                        double b = l->rem / l->rate;
+                        double b = (continuing ? l->interval_rem : l->rem) / l->rate;
                         if (b < dt) dt = b;
                     }
                 }
-                if ((t->flags & MSIM_F_LATENCY) && t->start + t->latency > now) {
-                    double b = t->start + t->latency - now;
-                    if (b < dt) dt = b;
+                if (t->flags & MSIM_F_LATENCY) {
+                    double end = task_latency_end(t);
+                    if (end > now && end - base < dt) dt = end - base;
                 }
             }
             /* Python's representability rule is checked per consumer, never as a
@@ -657,35 +703,13 @@ drain_compl_snapshot:
                 rc = MSIM_E_ARITH;
                 goto fail;
             }
+            clipped = horizon - base < dt;
+            if (clipped) dt = horizon - base;
             if (!isfinite(dt)) { rc = MSIM_E_STALL; goto fail; }
-            next_time = now + dt;
+            next_time = clipped ? horizon : base + dt;
             if (dt > 0.0 && next_time == now) next_time = nextafter(now, INFINITY);
             if (!(next_time > now)) { rc = MSIM_E_STALL; goto fail; }
-            if (c->obs_buf != NULL && dt > 0.0) {
-                uint32_t need_obs = 0;
-                for (a = 0; a < c->act_n; a++) {
-                    msim_task *t = &c->task[c->act[a]];
-                    if (t->state != 1) continue;
-                    for (k = 0; k < (int32_t)t->nlink; k++) {
-                        msim_link *l = &c->link[t->lstart + k];
-                        if (l->rate > 0.0 && l->rem > 0.0) {
-                            uint32_t emit_n = l->plen > 0
-                                ? (uint32_t)l->plen
-                                : (c->res[l->res].units > 0 ? (uint32_t)c->res[l->res].units : 1u);
-                            if (emit_n > UINT32_MAX - need_obs) {
-                                rc = MSIM_E_RANGE;
-                                goto fail;
-                            }
-                            need_obs += emit_n;
-                        }
-                    }
-                }
-                if (need_obs > c->obs_cap || c->obs_count > c->obs_cap - need_obs) {
-                    if (need_obs > c->obs_cap) c->obs_overflow = need_obs;
-                    boundary = MSIM_B_OUTPUT; goto done;
-                }
-            }
-            if (c->nl > 0 && !msim_grow((void **)&c->link_rnext, &c->link_rnext_cap,
+            if (c->nl > 0 && !msim_grow(&c->link_rnext, &c->link_rnext_cap,
                                         c->nl, sizeof(int32_t))) {
                 rc = MSIM_E_RANGE;
                 goto fail;
@@ -703,6 +727,13 @@ drain_compl_snapshot:
                     r = l->res;
                     if (c->res_seen_ep[r] != c->seen_epoch) {
                         c->res_seen_ep[r] = c->seen_epoch;
+                        if (continuing) {
+                            c->busy[r] = c->res[r].interval_busy;
+                            c->serv[r] = c->res[r].interval_serv;
+                        } else if (clipped) {
+                            c->res[r].interval_busy = c->busy[r];
+                            c->res[r].interval_serv = c->serv[r];
+                        }
                         c->busy[r] += dt;
                         c->act_res[n_act_res++] = r;
                     }
@@ -724,68 +755,43 @@ drain_compl_snapshot:
                 if (rc != 0) goto fail;
                 for (k2 = 0; k2 < n; k2++) {
                     msim_link *l = &c->link[c->idx[k2]];
-                    double remaining, scaled, used, residual;
+                    double remaining, scaled, used, residual, svc_before = l->svc;
                     if (l->rate <= 0.0 || l->rem <= 0.0) continue;
-                    remaining = l->rem;
+                    if (clipped && !continuing) {
+                        l->interval_rem = l->rem;
+                        l->interval_svc = l->svc;
+                    }
+                    remaining = continuing ? l->interval_rem : l->rem;
                     scaled = dt * l->rate;
                     if (scaled >= remaining) { used = remaining; residual = 0.0; }
                     else {
                         residual = remaining - scaled;
-                        if (residual <= 4.0 * msim_ulp(remaining)) {
+                        if (!clipped && residual <= 4.0 * msim_ulp(remaining)) {
                             used = remaining; residual = 0.0;
                         } else used = scaled;
                     }
-                    l->svc += used;
+                    if (used > 0.0) {
+                        msim_task *t = &c->task[l->task];
+                        if ((t->flags & MSIM_F_FIRST_SERVICE) && isnan(t->first_service))
+                            t->first_service = now;
+                    }
+                    l->svc = (continuing ? l->interval_svc : svc_before) + used;
                     c->serv[l->res] += used;
                     l->rem = residual;
-                    if (c->obs_buf != NULL && dt > 0.0) {
-                        uint64_t seq = c->task[l->task].seq;
-                        uint32_t rid = (uint32_t)l->res;
-                        if (l->plen > 1) {
-                            double prev = 0.0;
-                            double denom = (double)l->plen;
-                            int32_t u;
-                            for (u = 0; u < l->plen; u++) {
-                                double cur = (u + 1 == l->plen)
-                                    ? used
-                                    : used * ((double)(u + 1) / denom);
-                                double share = cur - prev;
-                                prev = cur;
-                                msim_emit_obs_service(
-                                    c, now, next_time, seq, rid,
-                                    c->units[l->pstart + u], share);
-                            }
-                        } else if (l->plen == 1) {
-                            msim_emit_obs_service(
-                                c, now, next_time, seq, rid,
-                                c->units[l->pstart], used);
-                        } else {
-                            uint32_t nu = c->res[rid].units > 0
-                                ? (uint32_t)c->res[rid].units : 1u;
-                            if (nu > 1u) {
-                                double prev = 0.0;
-                                double denom = (double)nu;
-                                uint32_t u;
-                                for (u = 0u; u < nu; u++) {
-                                    double cur = (u + 1u == nu)
-                                        ? used
-                                        : used * ((double)(u + 1u) / denom);
-                                    double share = cur - prev;
-                                    prev = cur;
-                                    msim_emit_obs_service(
-                                        c, now, next_time, seq, rid, u, share);
-                                }
-                            } else {
-                                msim_emit_obs_service(
-                                    c, now, next_time, seq, rid, 0u, used);
-                            }
-                        }
-                    }
+                    if (c->obs_buf != NULL && dt > 0.0)
+                        msim_emit_link_service(c, l, now, next_time, continuing ? l->svc - svc_before : used);
                 }
             }
+            c->interval_open = clipped;
+            c->interval_t0 = base;
+            c->interval_last = next_time;
+            io[2] = continuing ? next_time - now : dt;
             now = next_time;
-            io[2] = dt;
             steps++;
+            if (c->obs_pending_count > 0) {
+                boundary = MSIM_B_OUTPUT;
+                goto done;
+            }
         }
     }
 done:
@@ -877,6 +883,7 @@ typedef struct {
     const int32_t *deliv_ctr;
     const double *deliv_amt;
 } msim_wave_plan;
+_Static_assert(sizeof(void *) != 8 || sizeof(msim_wave_plan) == 304, "wave plan ABI");
 
 typedef struct {
     uint8_t active;
@@ -964,7 +971,7 @@ static int32_t msim_wave_submit_task(
     if (nlink > 0 && (block < 0 || block_len < nlink)) {
         int32_t alloc_len = nlink < 4 ? 4 : nlink;
         if (!msim_fits((size_t)c->nl, (size_t)alloc_len, (size_t)MSIM_MAX_L)) return -1;
-        if (!msim_grow((void **)&c->link, &c->link_cap, c->nl + alloc_len, sizeof(msim_link)))
+        if (!msim_grow(&c->link, &c->link_cap, c->nl + alloc_len, sizeof(msim_link)))
             return -1;
         block = c->nl;
         block_len = alloc_len;
@@ -1217,7 +1224,7 @@ static int32_t msim_wave_launch_cohort(
                 if (!msim_ubits_test(&seen, u)) {
                     msim_ubits_set(&seen, u);
                     if (!msim_fits((size_t)c->nu, (size_t)1, (size_t)INT32_MAX)) return -1;
-                    if (!msim_grow((void **)&c->units, &c->units_cap, c->nu + 1, sizeof(uint32_t)))
+                    if (!msim_grow(&c->units, &c->units_cap, c->nu + 1, sizeof(uint32_t)))
                         return -1;
                     c->units[c->nu++] = (uint32_t)u;
                     cnt++;
@@ -1348,6 +1355,7 @@ static bool msim_wave_plan_valid(const msim_ctx *c, const msim_wave_plan *p)
     if (p->n_pruns < 0 || p->n_phase_stages < 0 || p->n_plinks < 0) return false;
     if (p->n_pafter < 0 || p->n_pprev < 0 || p->n_pdelivs < 0 || p->n_core_units < 0) return false;
     if (p->n_waves > 0 && p->wave_wsig == NULL) return false;
+    if ((size_t)p->n_name_ids > SIZE_MAX / sizeof(uint64_t)) return false;
     if (p->core_res_off == NULL || (p->n_core_units > 0 && p->core_res_units == NULL)) return false;
     if (p->n_wsigs > 0 && (!p->wsig_prun_off || !p->wsig_prun_len || !p->wsig_drain_phase)) return false;
     if (p->n_pruns > 0 && (!p->prun_phase || !p->prun_count)) return false;
@@ -1361,6 +1369,7 @@ static bool msim_wave_plan_valid(const msim_ctx *c, const msim_wave_plan *p)
     if (p->n_pafter > 0 && !p->after_local) return false;
     if (p->n_pprev > 0 && !p->prev_name_id) return false;
     if (p->n_pdelivs > 0 && (!p->deliv_ctr || !p->deliv_amt)) return false;
+    if ((size_t)p->n_waves > INT32_MAX / (size_t)p->n_cores) return false;
     for (i = 0; i < p->n_cores * c->nres; i++) {
         if (p->core_res_off[i] < 0 || p->core_res_off[i] > p->core_res_off[i + 1]
                 || p->core_res_off[i + 1] > p->n_core_units)
@@ -1374,9 +1383,15 @@ static bool msim_wave_plan_valid(const msim_ctx *c, const msim_wave_plan *p)
         if (ws < -1 || ws >= p->n_wsigs) return false;
     }
     for (i = 0; i < p->n_wsigs; i++) {
+        size_t tiles = 0;
         if (p->wsig_prun_off[i] < 0 || p->wsig_prun_len[i] < 0
-                || p->wsig_prun_off[i] + p->wsig_prun_len[i] > p->n_pruns)
+                || !msim_fits((size_t)p->wsig_prun_off[i], (size_t)p->wsig_prun_len[i], (size_t)p->n_pruns))
             return false;
+        for (j = 0; j < p->wsig_prun_len[i]; j++) {
+            int32_t count = p->prun_count[p->wsig_prun_off[i] + j];
+            if (count < 0 || !msim_fits(tiles, (size_t)count, INT32_MAX)) return false;
+            tiles += (size_t)count;
+        }
         if (p->wsig_drain_phase[i] < -1 || p->wsig_drain_phase[i] >= p->n_phases) return false;
     }
     for (i = 0; i < p->n_pruns; i++) {
@@ -1385,7 +1400,7 @@ static bool msim_wave_plan_valid(const msim_ctx *c, const msim_wave_plan *p)
     }
     for (i = 0; i < p->n_phases; i++) {
         if (p->phase_stage_off[i] < 0 || p->phase_stage_len[i] < 0
-                || p->phase_stage_off[i] + p->phase_stage_len[i] > p->n_phase_stages)
+                || !msim_fits((size_t)p->phase_stage_off[i], (size_t)p->phase_stage_len[i], (size_t)p->n_phase_stages))
             return false;
         for (j = 0; j < p->phase_stage_len[i]; j++) {
             int32_t sid = p->phase_stages[p->phase_stage_off[i] + j];
@@ -1393,7 +1408,7 @@ static bool msim_wave_plan_valid(const msim_ctx *c, const msim_wave_plan *p)
             if (sid < 0 || sid >= p->n_stages) return false;
             aoff = p->st_after_off[sid];
             alen = p->st_after_len[sid];
-            if (aoff < 0 || alen < 0 || aoff + alen > p->n_pafter) return false;
+            if (aoff < 0 || alen < 0 || !msim_fits((size_t)aoff, (size_t)alen, (size_t)p->n_pafter)) return false;
             for (ak = 0; ak < alen; ak++) {
                 if (p->after_local[aoff + ak] < 0 || p->after_local[aoff + ak] >= j) return false;
             }
@@ -1403,13 +1418,13 @@ static bool msim_wave_plan_valid(const msim_ctx *c, const msim_wave_plan *p)
         if (p->st_name_id[i] < 0 || p->st_name_id[i] >= p->n_name_ids) return false;
         if (!isfinite(p->st_latency[i]) || p->st_latency[i] < 0.0) return false;
         if (p->st_link_off[i] < 0 || p->st_link_len[i] < 0
-                || p->st_link_off[i] + p->st_link_len[i] > p->n_plinks)
+                || !msim_fits((size_t)p->st_link_off[i], (size_t)p->st_link_len[i], (size_t)p->n_plinks))
             return false;
         if (p->st_prev_off[i] < 0 || p->st_prev_len[i] < 0
-                || p->st_prev_off[i] + p->st_prev_len[i] > p->n_pprev)
+                || !msim_fits((size_t)p->st_prev_off[i], (size_t)p->st_prev_len[i], (size_t)p->n_pprev))
             return false;
         if (p->st_deliv_off[i] < 0 || p->st_deliv_len[i] < 0
-                || p->st_deliv_off[i] + p->st_deliv_len[i] > p->n_pdelivs)
+                || !msim_fits((size_t)p->st_deliv_off[i], (size_t)p->st_deliv_len[i], (size_t)p->n_pdelivs))
             return false;
     }
     for (i = 0; i < p->n_plinks; i++) {
@@ -1444,7 +1459,7 @@ MSIM_EXPORT int32_t msim_ctx_run_periodic_waves(
     memset(&rt, 0, sizeof rt);
     if (!ctx_ok(c) || c->nres < 1 || c->live_n != 0) return -1;
     if (io == NULL || counters == NULL) return -1;
-    if (!msim_wave_plan_valid(c, plan)) return -1;
+    if (!msim_wave_plan_valid(c, plan)) return MSIM_E_RANGE;
     if (plan->n_counters > 0 && deliv_totals == NULL) return -1;
     now = io[0];
     horizon = io[1];
@@ -1458,9 +1473,19 @@ MSIM_EXPORT int32_t msim_ctx_run_periodic_waves(
     for (i = 0; i < plan->n_phases; i++) {
         if (plan->phase_stage_len[i] > max_ps) max_ps = plan->phase_stage_len[i];
     }
+    {
+        size_t tiles = (size_t)plan->slots_depth + 1u;
+        size_t per_tile;
+        if ((size_t)max_ps > MSIM_MAX_T / (size_t)plan->n_cores) return MSIM_E_RANGE;
+        per_tile = (size_t)max_ps * (size_t)plan->n_cores;
+        if (tiles > MSIM_MAX_T / per_tile) return MSIM_E_RANGE;
+        if (!msim_tasks_reserve(c, (int32_t)(tiles * per_tile))) return MSIM_E_ARITH;
+    }
     for (i = 0; i < plan->n_stages; i++) {
         if (plan->st_deliv_len[i] > rt.max_delivs) rt.max_delivs = plan->st_deliv_len[i];
     }
+    if (!msim_fits((size_t)max_ps, (size_t)plan->n_name_ids, INT32_MAX - 16u))
+        return MSIM_E_RANGE;
     max_deps = max_ps + plan->n_name_ids + 16;
     rt.c = c;
     rt.plan = plan;
@@ -1473,7 +1498,11 @@ MSIM_EXPORT int32_t msim_ctx_run_periodic_waves(
     rt.slot_hook = (uint8_t *)calloc((size_t)c->task_cap, sizeof(uint8_t));
     rt.slot_coh = (int32_t *)calloc((size_t)c->task_cap, sizeof(int32_t));
     if (rt.max_delivs > 0) {
-        rt.slot_deliv_acc = (double *)calloc((size_t)c->task_cap * (size_t)rt.max_delivs, sizeof(double));
+        if ((size_t)rt.max_delivs > SIZE_MAX / sizeof(double) / (size_t)c->task_cap) {
+            rc = MSIM_E_RANGE;
+            goto cleanup;
+        }
+        rt.slot_deliv_acc = msim_zalloc((size_t)c->task_cap * (size_t)rt.max_delivs, sizeof(double));
         rt.deliv_touched = (int32_t *)malloc((size_t)c->task_cap * sizeof(int32_t));
         rt.slot_deliv_ep = (uint32_t *)calloc((size_t)c->task_cap, sizeof(uint32_t));
         if (!rt.slot_deliv_acc || !rt.deliv_touched || !rt.slot_deliv_ep) goto cleanup;
@@ -1515,7 +1544,7 @@ MSIM_EXPORT int32_t msim_ctx_run_periodic_waves(
             while ((idx = heap_pop(c, HEAP_READY)) >= 0) {
                 msim_task *t = &c->task[idx];
                 if (t->state != 0 || t->waiting != 0) { t->ready = 0; continue; }
-                if (!msim_grow((void **)&c->act, &c->act_cap, c->act_n + 1, sizeof(int32_t)))
+                if (!msim_grow(&c->act, &c->act_cap, c->act_n + 1, sizeof(int32_t)))
                     goto cleanup;
                 t->state = 1;
                 t->start = now;
@@ -1577,7 +1606,7 @@ MSIM_EXPORT int32_t msim_ctx_run_periodic_waves(
                 }
                 remove_active(c, t);
                 t->state = 2;
-                if (!msim_grow((void **)&c->free, &c->free_cap, c->free_n + 1, sizeof(int32_t)))
+                if (!msim_grow(&c->free, &c->free_cap, c->free_n + 1, sizeof(int32_t)))
                     goto cleanup;
                 c->free[c->free_n++] = ci;
                 if (c->live_n > 0) c->live_n--;
@@ -1662,7 +1691,7 @@ MSIM_EXPORT int32_t msim_ctx_run_periodic_waves(
             next_time = now + dt;
             if (dt > 0.0 && next_time == now) next_time = nextafter(now, INFINITY);
             if (!(next_time > now)) goto cleanup;
-            if (c->nl > 0 && !msim_grow((void **)&c->link_rnext, &c->link_rnext_cap,
+            if (c->nl > 0 && !msim_grow(&c->link_rnext, &c->link_rnext_cap,
                                         c->nl, sizeof(int32_t)))
                 goto cleanup;
             msim_next_epoch(&c->seen_epoch, c->res_seen_ep, c->nres);
@@ -1728,6 +1757,8 @@ MSIM_EXPORT int32_t msim_ctx_run_periodic_waves(
                         l->svc += used;
                         c->serv[l->res] += used;
                         l->rem = residual;
+                        if (c->obs_buf != NULL && dt > 0.0)
+                            msim_emit_link_service(c, l, now, next_time, used);
                         if (residual == 0.0) {
                             int32_t ti2 = l->task;
                             msim_task *t2 = &c->task[ti2];

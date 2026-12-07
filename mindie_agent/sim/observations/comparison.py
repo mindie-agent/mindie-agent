@@ -17,63 +17,175 @@
 [Side-Effect Policy] Read-only."""
 from __future__ import annotations
 
-from collections import Counter
+import json
 import math
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from copy import deepcopy
+from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
+from typing import TypeAlias, TypeGuard
 
+from ..cohort_accuracy import (
+    NATIVE_COMPARISON_SCHEMA,
+    native_acceptance,
+    native_acceptance_policy,
+)
+from ..schema.json_wire import JsonNull, JsonObject, JsonValue, PlainJsonValue
 from .captures import digest_file, json_items, json_top_fields
 
+# Reports predate wire null tokens and retain Python nulls and tuples.
+_Scalar: TypeAlias = JsonNull | None | bool | int | float | str
+AccuracyValue: TypeAlias = _Scalar | Sequence["AccuracyValue"] | Mapping[str, "AccuracyValue"]
+AccuracyRecord: TypeAlias = Mapping[str, AccuracyValue]
+AccuracyReport: TypeAlias = dict[str, AccuracyValue]
+ReportValue: TypeAlias = (
+    _Scalar | Sequence["ReportValue"] | Mapping[str, "ReportValue"] | dict[str | None, int]
+)
+ReportRecord: TypeAlias = Mapping[str, ReportValue]
+Report: TypeAlias = dict[str, ReportValue]
+Campaign: TypeAlias = Mapping[str, ReportValue | Iterable[ReportRecord]]
+_SortKey: TypeAlias = str | int | float
+_Identifier: TypeAlias = _SortKey | JsonNull | None
+_NativeIssueValue: TypeAlias = ReportValue | list[set[_SortKey]] | dict[_Identifier, list[str]]
+_NativeIssue: TypeAlias = dict[str, _NativeIssueValue]
 
-def _header(path):
+
+def _is_record(value: ReportValue | Iterable[ReportValue]) -> TypeGuard[ReportRecord]:
+    return isinstance(value, Mapping)
+
+
+def _record(value: ReportValue) -> ReportRecord:
+    if _is_record(value):
+        return value
+    raise TypeError("expected a report mapping")
+
+
+def _is_dict(value: ReportValue) -> TypeGuard[Report]:
+    return isinstance(value, dict)
+
+
+def _dict(value: ReportValue) -> Report:
+    if _is_dict(value):
+        return value
+    raise TypeError("expected a mutable report mapping")
+
+
+def _is_sequence(value: ReportValue | Iterable[ReportValue]) -> TypeGuard[Sequence[ReportValue]]:
+    return isinstance(value, Sequence)
+
+
+def _items(value: ReportValue) -> Sequence[ReportValue]:
+    if _is_sequence(value):
+        return value
+    raise TypeError("expected a report sequence")
+
+
+def _records(value: ReportValue | Iterable[ReportValue]) -> Iterator[ReportRecord]:
+    if isinstance(value, Iterable):
+        for item in value:
+            yield _record(item)
+        return
+    raise TypeError("expected report rows")
+
+
+def _number(value: ReportValue) -> int | float:
+    if isinstance(value, (int, float)):
+        return value
+    raise TypeError("expected a numeric report value")
+
+
+def _integer(value: _NativeIssueValue) -> int:
+    if isinstance(value, int):
+        return value
+    raise TypeError("expected an integer report value")
+
+
+def _text(value: ReportValue) -> str:
+    if isinstance(value, str):
+        return value
+    raise TypeError("expected a text report value")
+
+
+def _campaign_value(
+    campaign: Campaign, key: str, default: ReportValue = None,
+) -> ReportValue:
+    value = campaign.get(key, default)
+    if value is None or isinstance(value, (int, float, str, JsonNull)):
+        return value
+    if _is_record(value) or _is_sequence(value):
+        return value
+    raise TypeError(f"expected a report value for {key}")
+
+
+def _sort_key(value: ReportValue) -> _SortKey:
+    if isinstance(value, (str, int, float)):
+        return value
+    raise TypeError("expected an ordered report value")
+
+
+def _identifier(value: ReportValue) -> _Identifier:
+    if value is None or isinstance(value, (str, int, float, JsonNull)):
+        return value
+    raise TypeError("expected a scalar identifier")
+
+
+def _header(path: Path | str) -> ReportRecord:
     wanted = {"schema", "env", "geometry", "trials", "samples_per_condition", "warmup"}
-    return json_top_fields(path, wanted)
+    header: ReportRecord = json_top_fields(path, wanted)
+    return header
 
 
-def _checked_source(root, reference):
-    path = Path(root) / reference["path"]
-    actual = digest_file(path)
+def _checked_source(root: Path | str, reference: ReportRecord) -> Path:
+    path = Path(root) / _text(reference["path"])
+    actual: str = digest_file(path)
     if actual != reference["sha256"]:
         raise ValueError(f"historical_source_changed:{path}")
     return path
 
 
-def call_observations(protocol, *, root="."):
+def call_observations(protocol: ReportRecord, *, root: Path | str = ".") -> Iterator[Report]:
     """Yield actual call rows under a reviewed producer protocol, including failures.
 
     A protocol supplies interpretation absent from the capture, tied to the
     exact producer hash. It never supplies timing, model correction or split.
     """
-    path = _checked_source(root, protocol["capture"])
-    _checked_source(root, protocol["producer"])
-    for reference in protocol.get("metadata_sources", ()):
+    capture = _record(protocol["capture"])
+    producer = _record(protocol["producer"])
+    path = _checked_source(root, capture)
+    _checked_source(root, producer)
+    for reference in _records(protocol.get("metadata_sources", ())):
         _checked_source(root, reference)
     header = _header(path)
     if header.get("schema") != protocol["capture_schema"]:
         raise ValueError("historical_capture_schema_does_not_match_protocol")
-    trials = header["trials"]
-    for index, row in enumerate(json_items(path, "rows.item")):
-        role = row["role"]
-        contract = protocol["calls"][role]
+    trials = _integer(header["trials"])
+    capture_rows: Iterator[JsonValue | PlainJsonValue] = json_items(path, "rows.item")
+    for index, row in enumerate(_records(capture_rows)):
+        role = _text(row["role"])
+        contract = _record(protocol["calls"])[role]
         conditions = {key: value for key, value in row.items()
                       if key not in {"samples_ms", "canary", "model_geometry", "status",
                                      "error_type", "error_first_line", "trace_tail"}
                       and not key.startswith("stat_")}
-        geometry = header["geometry"].get(row.get("model_geometry"))
+        geometry_label = row.get("model_geometry")
+        geometries = _record(header["geometry"])
+        geometry = geometries.get(_text(geometry_label)) if geometry_label is not None else None
         identity = {
             "hardware": protocol["hardware"],
             "implementation": row["impl"],
-            "producer_sha256": protocol["producer"]["sha256"],
+            "producer_sha256": producer["sha256"],
             "conditions": conditions,
             "geometry": geometry,
             "call_contract": contract,
         }
-        observation = {
+        observation: Report = {
             "schema": "mindie-sim.operator-call-observation/1",
-            "observation_id": f"{protocol['capture']['sha256']}:{index}",
+            "observation_id": f"{capture['sha256']}:{index}",
             "source": f"{path}#/rows/{index}",
-            "source_sha256": protocol["capture"]["sha256"],
-            "producer": protocol["producer"],
+            "source_sha256": capture["sha256"],
+            "producer": producer,
             "boundary": protocol["boundary"],
             "identity": identity,
             "capture_environment": header["env"],
@@ -90,7 +202,7 @@ def call_observations(protocol, *, root="."):
             observation["statistics"] = None
             yield observation
             continue
-        samples = row["samples_ms"]
+        samples = [_number(value) for value in _items(row["samples_ms"])]
         if (not samples or any(not math.isfinite(value) or value <= 0 for value in samples)
                 or len(samples) != row["stat_n"] or len(samples) % trials):
             raise ValueError(f"historical_event_samples_conflict:{path}#/rows/{index}")
@@ -118,25 +230,25 @@ def call_observations(protocol, *, root="."):
         yield observation
 
 
-def compare_call(prediction, observation):
+def compare_call(prediction: ReportRecord, observation: ReportRecord) -> Report:
     """Compare an explicitly paired program only at an identical call boundary."""
-    differences = []
+    differences: list[str] = []
     for field in ("observation_id", "boundary", "identity"):
         if prediction.get(field) != observation[field]:
             differences.append(field)
     if observation["status"] != "measured":
         differences.append("observation_not_measured")
-    result = {
+    result: Report = {
         "observation_id": observation["observation_id"], "source": observation["source"],
         "comparable": not differences, "mismatches": differences,
         "statistic": "median_of_trial_medians_ms", "comparison": None,
     }
     if differences:
         return result
-    predicted = prediction["duration_ms"]
+    predicted = _number(prediction["duration_ms"])
     if not math.isfinite(predicted) or predicted < 0:
         raise ValueError("historical_comparison_requires_finite_nonnegative_prediction")
-    observed = observation["statistics"]["median_of_trial_medians_ms"]
+    observed = _number(_record(observation["statistics"])["median_of_trial_medians_ms"])
     result["comparison"] = {
         "predicted_ms": predicted, "observed_ms": observed,
         "error_ms": predicted - observed, "relative_error": predicted / observed - 1,
@@ -144,47 +256,40 @@ def compare_call(prediction, observation):
     return result
 
 
-def call_inventory(protocol, *, root=".", preview_limit=5):
+def call_inventory(
+    protocol: ReportRecord, *, root: Path | str = ".", preview_limit: int = 5,
+) -> Report:
     """Summarize readable conditions without accepting calibration or accuracy."""
-    roles, statuses, canaries = Counter(), Counter(), Counter()
+    roles: Counter[str] = Counter()
+    statuses: Counter[str] = Counter()
+    canaries: Counter[str] = Counter()
     events = conditions = 0
-    rows = []
+    rows: list[Report] = []
     for row in call_observations(protocol, root=root):
         conditions += 1
-        roles[row["identity"]["conditions"]["role"]] += 1
-        statuses[row["status"]] += 1
-        canary = row["canary"]
+        role = _text(_record(_record(row["identity"])["conditions"])["role"])
+        roles[role] += 1
+        statuses[_text(row["status"])] += 1
+        canary = _record(row["canary"]) if row["canary"] else {}
         canaries["unknown" if not canary or "ok" not in canary
                  else "passed" if canary["ok"] else "failed"] += 1
-        events += len(row["samples"])
+        events += len(_items(row["samples"]))
         if len(rows) < preview_limit:
             rows.append({
                 "observation_id": row["observation_id"], "source": row["source"],
-                "role": row["identity"]["conditions"]["role"],
+                "role": role,
                 "status": row["status"], "boundary": row["boundary"],
                 "statistics": row["statistics"],
-                "reported_median_ms": row.get("reported_statistics", {}).get("median"),
+                "reported_median_ms": _record(row.get("reported_statistics", {})).get("median"),
             })
     return {
         "capture": protocol["capture"], "condition_rows": conditions,
         "event_samples": events, "roles": dict(roles), "statuses": dict(statuses),
         "original_canary_outcomes": dict(canaries), "observation_preview": rows,
-        "unobserved_roles": sorted(set(protocol["calls"]) - set(roles)),
+        "unobserved_roles": sorted(set(_record(protocol["calls"])) - set(roles)),
         "calibration_bindings": 0, "prediction_comparisons": 0,
         "acceptance": "reader_and_call_boundary_only",
     }
-
-
-from collections import Counter, defaultdict
-from collections.abc import Mapping
-from copy import deepcopy
-import json
-import math
-from statistics import median
-
-from ..cohort_accuracy import (
-    NATIVE_COMPARISON_SCHEMA, native_acceptance, native_acceptance_policy,
-)
 
 
 IDENTITY_FIELDS = (
@@ -193,50 +298,54 @@ IDENTITY_FIELDS = (
 )
 
 
-def _canonical(value):
+def _canonical(value: ReportValue) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
-def _identity_key(identity):
+def _identity_key(identity: ReportRecord) -> tuple[str | None, list[str]]:
     absent = [field for field in IDENTITY_FIELDS if not identity.get(field)]
     if absent:
         return None, sorted(set(absent))
-    if identity["level"] not in {"operator", "subgraph", "model"}:
+    if _identifier(identity["level"]) not in {"operator", "subgraph", "model"}:
         raise ValueError("accuracy_level_requires_operator_subgraph_or_model")
     return _canonical(identity), []
 
 
-def _tolerance(values):
-    for name, value in values.items():
+def _tolerance(values: ReportRecord) -> dict[str, int | float]:
+    tolerances: dict[str, int | float] = {}
+    for name, raw in values.items():
         if name not in {"absolute_ms", "relative", "order_absolute_ms", "order_relative"}:
             raise ValueError(f"unknown_accuracy_tolerance:{name}")
+        value = _number(raw)
         if not math.isfinite(value) or value < 0:
             raise ValueError("accuracy_tolerances_must_be_finite_nonnegative")
-    return dict(values)
+        tolerances[name] = value
+    return tolerances
 
 
-def _duration(value, *, observation=False):
+def _duration(raw: ReportValue, *, observation: bool = False) -> int | float:
+    value = _number(raw)
     if not math.isfinite(value) or value < 0 or (observation and value == 0):
         raise ValueError("accuracy_duration_must_be_finite_and_positive_for_observations")
     return value
 
 
-def _bound(observed, tolerance):
+def _bound(observed: float, tolerance: Mapping[str, float]) -> float | None:
     if not {"absolute_ms", "relative"} & tolerance.keys():
         return None
     return max(tolerance.get("absolute_ms", 0), tolerance.get("relative", 0) * observed)
 
 
-def _direction(first, second, tolerance):
+def _direction(first: float, second: float, tolerance: Mapping[str, float]) -> int:
     tie = max(tolerance.get("order_absolute_ms", 0),
               tolerance.get("order_relative", 0) * max(first, second))
     delta = second - first
     return 0 if abs(delta) <= tie else (1 if delta > 0 else -1)
 
 
-def _order_pair(first, second, tolerance):
-    observed = _direction(first["observed_ms"], second["observed_ms"], tolerance)
-    predicted = _direction(first["predicted_ms"], second["predicted_ms"], tolerance)
+def _order_pair(first: ReportRecord, second: ReportRecord, tolerance: Mapping[str, float]) -> Report:
+    observed = _direction(_number(first["observed_ms"]), _number(second["observed_ms"]), tolerance)
+    predicted = _direction(_number(first["predicted_ms"]), _number(second["predicted_ms"]), tolerance)
     status = ("observed_tie" if not observed else "predicted_tie" if not predicted
               else "agrees" if observed == predicted else "reversed")
     return {
@@ -246,28 +355,30 @@ def _order_pair(first, second, tolerance):
     }
 
 
-def _at(identity, path):
-    value = identity
+def _at(identity: ReportRecord, path: str) -> ReportValue:
+    value: ReportValue = identity
     for name in path.split("."):
-        value = value[name]
+        value = _record(value)[name]
     return value
 
 
-def _fixed_domain(identity, axes):
+def _fixed_domain(identity: ReportRecord, axes: Sequence[str]) -> str:
     value = deepcopy(identity)
     for path in axes:
         parts = path.split(".")
-        parent = value
+        parent = _dict(value)
         for name in parts[:-1]:
-            parent = parent[name]
+            parent = _dict(parent[name])
         del parent[parts[-1]]
     return _canonical(value)
 
 
-def _relation(specification, points, tolerance):
+def _relation(
+    specification: ReportRecord, points: Mapping[_Identifier, Report], tolerance: Mapping[str, float],
+) -> Report:
     ids = specification["points"]
-    rows = [points[name] for name in ids]
-    result = {
+    rows = [points[_identifier(name)] for name in _items(ids)]
+    result: Report = {
         "id": specification["id"], "kind": specification["kind"], "points": ids,
         "order_tolerance": {name: tolerance.get(name, 0)
                             for name in ("order_absolute_ms", "order_relative")},
@@ -277,27 +388,29 @@ def _relation(specification, points, tolerance):
         return {**result, "status": "not_assessed", "unpaired_points": missing,
                 "reason": "requires_at_least_two_fully_paired_heldout_points"}
     kind = specification["kind"]
-    axes = [specification["axis"]] if kind == "trend" else specification["vary"]
+    varying_axes = [specification["axis"]] if kind == "trend" else _items(specification["vary"])
+    axes = [_text(axis) for axis in varying_axes]
     if (not axes or any(axis.split(".")[0] in {"level", "boundary", "phase"} for axis in axes)
             or (kind == "trend" and not axes[0].startswith("shape."))
             or (kind == "ranking" and any(axis == "shape" or axis.startswith("shape.")
                                           for axis in axes))):
         raise ValueError("accuracy_relation_axes_must_preserve_boundary_phase_and_ranking_workload")
-    if len({_fixed_domain(row["identity"], axes) for row in rows}) != 1:
-        return {**result, "status": "domain_mismatch", "varying_axes": axes,
+    if len({_fixed_domain(_record(row["identity"]), axes) for row in rows}) != 1:
+        return {**result, "status": "domain_mismatch", "varying_axes": varying_axes,
                 "reason": "identities_differ_outside_declared_axes"}
-    result["varying_axes"] = axes
+    result["varying_axes"] = varying_axes
     if kind == "trend":
-        rows = sorted(rows, key=lambda row: _at(row["identity"], axes[0]))
-        coordinates = [_at(row["identity"], axes[0]) for row in rows]
+        rows.sort(key=lambda row: _sort_key(_at(_record(row["identity"]), axes[0])))
+        coordinates = [_at(_record(row["identity"]), axes[0]) for row in rows]
         if (any(not isinstance(value, (int, float)) or not math.isfinite(value)
-                for value in coordinates) or len(set(coordinates)) != len(coordinates)):
+                for value in coordinates)
+                or len({_identifier(value) for value in coordinates}) != len(coordinates)):
             raise ValueError("accuracy_trend_requires_distinct_finite_numeric_coordinates")
-        comparisons = []
-        for left, right in zip(rows, rows[1:]):
+        comparisons: list[Report] = []
+        for left, right in zip(rows[:-1], rows[1:], strict=True):
             pair = _order_pair(left, right, tolerance)
-            observed_ratio = right["observed_ms"] / left["observed_ms"]
-            predicted_ratio = (right["predicted_ms"] / left["predicted_ms"]
+            observed_ratio = _number(right["observed_ms"]) / _number(left["observed_ms"])
+            predicted_ratio = (_number(right["predicted_ms"]) / _number(left["predicted_ms"])
                                if left["predicted_ms"] else None)
             pair.update({
                 "observed_ratio": observed_ratio, "predicted_ratio": predicted_ratio,
@@ -305,19 +418,24 @@ def _relation(specification, points, tolerance):
                                          if predicted_ratio is not None else None),
             })
             comparisons.append(pair)
-        counts = Counter(pair["status"] for pair in comparisons)
+        counts = Counter(_text(pair["status"]) for pair in comparisons)
         result["segments"] = comparisons
     elif kind == "ranking":
-        counts, differences = Counter(), []
+        counts = Counter[str]()
+        differences: list[Report] = []
         for index, left in enumerate(rows):
             for right in rows[index + 1:]:
                 pair = _order_pair(left, right, tolerance)
-                counts[pair["status"]] += 1
+                counts[_text(pair["status"])] += 1
                 if pair["status"] != "agrees" and len(differences) < 20:
                     differences.append(pair)
+        observed_order = rows.copy()
+        observed_order.sort(key=lambda row: _number(row["observed_ms"]))
+        predicted_order = rows.copy()
+        predicted_order.sort(key=lambda row: _number(row["predicted_ms"]))
         result.update({
-            "observed_order": [row["point_id"] for row in sorted(rows, key=lambda row: row["observed_ms"])],
-            "predicted_order": [row["point_id"] for row in sorted(rows, key=lambda row: row["predicted_ms"])],
+            "observed_order": [row["point_id"] for row in observed_order],
+            "predicted_order": [row["point_id"] for row in predicted_order],
             "counterexample_preview": differences,
         })
     else:
@@ -331,16 +449,17 @@ def _relation(specification, points, tolerance):
 NATIVE_ACCURACY_SCHEMA = "mindie-sim.native-accuracy-report/1"
 
 
-def native_accuracy_report(comparison):
+def native_accuracy_report(comparison: AccuracyRecord) -> Report:
     """Project the profiler's independent native comparison into accuracy rows.
 
     Every point keeps the source prediction, observation range, per-sample
     verdicts and failure status.  A mean or a median cannot replace a sample.
     """
-    acceptance = native_acceptance(comparison)
-    counts = acceptance["counts"]
-    points = []
-    for item in acceptance["items"]:
+    acceptance: AccuracyReport = native_acceptance(comparison)
+    counts = _record(acceptance["counts"])
+    policy: JsonObject = native_acceptance_policy()
+    points: list[Report] = []
+    for item in _records(acceptance["items"]):
         if item["status"] == "work_only":
             points.append({
                 "point_id": item["item_id"],
@@ -360,7 +479,7 @@ def native_accuracy_report(comparison):
                 "condition_gaps": item["condition_gaps"],
                 "samples": [],
                 "work": deepcopy(item.get("work")),
-                "unresolved_reason": item.get("comparison", {}).get("reason"),
+                "unresolved_reason": _record(item.get("comparison", {})).get("reason"),
                 "interpretation": "work_only_retained_not_scored_no_duration_or_error",
             })
             continue
@@ -388,7 +507,7 @@ def native_accuracy_report(comparison):
         "source_schema": acceptance["source_schema"],
         "source_status": acceptance["source_status"],
         "status": acceptance["status"],
-        "policy": native_acceptance_policy(),
+        "policy": policy,
         "tolerances": acceptance["tolerance"],
         "coverage": {
             "paired_items": counts["paired_items"],
@@ -406,7 +525,7 @@ def native_accuracy_report(comparison):
             "coverage_reconciled": acceptance["coverage_reconciled"],
             "subset_scope": deepcopy(acceptance["subset_scope"]),
             "parent_capture": acceptance["parent_capture"],
-            "window_count": len(acceptance.get("windows") or ()),
+            "window_count": len(_items(acceptance.get("windows") or ())),
             "source_identity": acceptance["source_identity"],
             "structure_accuracy": "not_computed",
         },
@@ -430,7 +549,7 @@ def native_accuracy_report(comparison):
         "unpaired_predictions": acceptance["unpaired_predictions"],
         "ambiguous": acceptance["ambiguous"],
         "failure_matrix": acceptance["failure_matrix"],
-        "non_claims": list(acceptance["non_claims"]) + [
+        "non_claims": list(_items(acceptance["non_claims"])) + [
             "this_report_is_not_a_7337_record_or_heldout_generalization_result",
             "work_only_items_have_no_predicted_duration_or_numerical_error",
         ],
@@ -448,18 +567,26 @@ def native_accuracy_report(comparison):
     }
 
 
-def accuracy_report(campaign):
+def _is_native_campaign(campaign: Campaign) -> TypeGuard[AccuracyRecord]:
+    return campaign.get("schema") == NATIVE_COMPARISON_SCHEMA
+
+
+def accuracy_report(campaign: Campaign) -> Report:
     """Compare independent records; input acceptance flags are never consumed."""
-    if isinstance(campaign, Mapping) and campaign.get("schema") == NATIVE_COMPARISON_SCHEMA:
+    if _is_native_campaign(campaign):
         return native_accuracy_report(campaign)
-    tolerance = _tolerance(campaign.get("tolerances", {}))
-    trained = set(campaign.get("training_sample_ids", ()))
-    observations, excluded, seen = defaultdict(list), Counter(), {}
-    observed_keys, heldout_keys = Counter(), set()
-    for sample in campaign.get("observations", ()):
-        key, absent = _identity_key(sample["identity"])
-        sample_id = sample["sample_id"]
-        unresolved = tuple(sorted(sample.get("metadata", {}).get("unresolved_semantics") or ()))
+    tolerance = _tolerance(_record(_campaign_value(campaign, "tolerances", {})))
+    trained = {_identifier(value) for value in _items(_campaign_value(campaign, "training_sample_ids", ()))}
+    observations: defaultdict[str | None, list[ReportRecord]] = defaultdict(list)
+    excluded: Counter[str] = Counter()
+    seen: dict[_Identifier, tuple[ReportValue, ...]] = {}
+    observed_keys: Counter[str | None] = Counter()
+    heldout_keys: set[str | None] = set()
+    for sample in _records(campaign.get("observations", ())):
+        key, absent = _identity_key(_record(sample["identity"]))
+        sample_id = _identifier(sample["sample_id"])
+        qualifiers = _record(sample.get("metadata", {}))
+        unresolved = tuple(sorted(_text(value) for value in _items(qualifiers.get("unresolved_semantics") or ())))
         signature = (key, sample["duration_ms"], sample["run_id"], sample["split"],
                      sample["source"], unresolved)
         if sample_id in seen:
@@ -471,7 +598,7 @@ def accuracy_report(campaign):
             observed_keys[key] += 1
         if absent:
             excluded["incomplete_identity"] += 1
-        elif sample.get("metadata", {}).get("unresolved_semantics"):
+        elif qualifiers.get("unresolved_semantics"):
             excluded["unresolved_semantics"] += 1
         elif sample["split"] != "heldout":
             excluded[f"split_{sample['split']}"] += 1
@@ -481,9 +608,11 @@ def accuracy_report(campaign):
             _duration(sample["duration_ms"], observation=True)
             observations[key].append(sample)
             heldout_keys.add(key)
-    points, domains, selected_keys = {}, {}, set()
-    for prediction in campaign["predictions"]:
-        point_id, identity = prediction["point_id"], prediction["identity"]
+    points: dict[_Identifier, Report] = {}
+    domains: dict[str, Report] = {}
+    selected_keys: set[str | None] = set()
+    for prediction in _records(campaign["predictions"]):
+        point_id, identity = _identifier(prediction["point_id"]), _record(prediction["identity"])
         if point_id in points:
             raise ValueError(f"duplicate_accuracy_prediction_point:{point_id}")
         key, absent = _identity_key(identity)
@@ -492,7 +621,7 @@ def accuracy_report(campaign):
         if not isinstance(occurrences, int) or occurrences < 1:
             raise ValueError("accuracy_occurrences_must_be_positive_integer")
         paired = observations.get(key, ())
-        point = {
+        point: Report = {
             "point_id": point_id, "identity": identity, "predicted_ms": predicted,
             "occurrences": occurrences, "status": "paired" if paired else "unpaired",
             "comparison": None,
@@ -505,9 +634,9 @@ def accuracy_report(campaign):
             point["missing_identity_fields"] = absent
             continue
         selected_keys.add(key)
-        runs = defaultdict(list)
+        runs: defaultdict[str, list[int | float]] = defaultdict(list)
         for sample in paired:
-            runs[sample["run_id"]].append(sample["duration_ms"])
+            runs[_text(sample["run_id"])].append(_number(sample["duration_ms"]))
         run_medians = {run: median(values) for run, values in runs.items()}
         observed = median(run_medians.values())
         error = predicted - observed
@@ -521,8 +650,8 @@ def accuracy_report(campaign):
                 max(predicted / duration - 1 for duration in run_medians.values()),
             ],
             "sample_relative_error_range": [
-                min(predicted / sample["duration_ms"] - 1 for sample in paired),
-                max(predicted / sample["duration_ms"] - 1 for sample in paired),
+                min(predicted / _number(sample["duration_ms"]) - 1 for sample in paired),
+                max(predicted / _number(sample["duration_ms"]) - 1 for sample in paired),
             ],
             "comparison": {
                 "signed_residual_ms": error, "absolute_residual_ms": abs(error),
@@ -543,13 +672,13 @@ def accuracy_report(campaign):
             "signed_residual_ms": 0.0, "absolute_residual_ms": 0.0,
             "selected_observed_sum_ms": 0.0,
         })
-        aggregate["paired_points"] += 1
-        aggregate["occurrences"] += occurrences
-        aggregate["signed_residual_ms"] += occurrences * error
-        aggregate["absolute_residual_ms"] += occurrences * abs(error)
-        aggregate["selected_observed_sum_ms"] += occurrences * observed
+        aggregate["paired_points"] = _integer(aggregate["paired_points"]) + 1
+        aggregate["occurrences"] = _integer(aggregate["occurrences"]) + occurrences
+        aggregate["signed_residual_ms"] = _number(aggregate["signed_residual_ms"]) + occurrences * error
+        aggregate["absolute_residual_ms"] = _number(aggregate["absolute_residual_ms"]) + occurrences * abs(error)
+        aggregate["selected_observed_sum_ms"] = _number(aggregate["selected_observed_sum_ms"]) + occurrences * observed
     paired_points = [row for row in points.values() if row["status"] == "paired"]
-    verdicts = Counter(row["comparison"]["within_tolerance"] for row in paired_points)
+    verdicts = Counter(_identifier(_record(row["comparison"])["within_tolerance"]) for row in paired_points)
     return {
         "schema": "mindie-sim.accuracy-report/1",
         "tolerances": tolerance,
@@ -564,14 +693,14 @@ def accuracy_report(campaign):
         },
         "points": list(points.values()), "domain_residuals": list(domains.values()),
         "relations": [_relation(specification, points, tolerance)
-                      for specification in campaign.get("relations", ())],
+                      for specification in _records(campaign.get("relations", ()))],
         "interpretation": (
             "Residual sums cover only selected paired cases and declared occurrences; "
             "they are not whole-model accuracy, a confidence interval or graph critical-path error. "
             "No prediction is disabled and no fitting occurs."
         ),
-        "provenance": campaign.get("provenance", {}),
-        "limits": campaign.get("limits", []),
+        "provenance": _campaign_value(campaign, "provenance", {}),
+        "limits": _campaign_value(campaign, "limits", []),
     }
 
 
@@ -583,24 +712,24 @@ _CLOCK_TELEMETRY_KEYS = (
 )
 
 
-def extract_observed_aicore_freq_mhz(envelope: Mapping | None) -> float | None:
+def extract_observed_aicore_freq_mhz(envelope: ReportRecord | None) -> float | None:
     """Extract observed AICore clock (MHz) from a silicon capture or campaign envelope."""
     if not isinstance(envelope, Mapping):
         return None
     payload = envelope.get("payload")
-    silicon = payload.get("observed_silicon") if isinstance(payload, Mapping) else None
-    containers = [container for container in (silicon, envelope, payload) if isinstance(container, Mapping)]
+    silicon = payload.get("observed_silicon") if _is_record(payload) else None
+    containers = [container for container in (silicon, envelope, payload) if _is_record(container)]
     for sub in (
         "observed_silicon", "version_fingerprint", "clock_start", "clock_end",
         "device", "hardware", "metadata", "boundary", "telemetry", "clock",
     ):
         nested = envelope.get(sub)
-        if isinstance(nested, Mapping):
+        if _is_record(nested):
             containers.append(nested)
     for container in containers:
         for key in _CLOCK_TELEMETRY_KEYS:
             raw = container.get(key)
-            if raw is None or isinstance(raw, bool):
+            if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
                 continue
             try:
                 val = float(raw)
@@ -612,8 +741,8 @@ def extract_observed_aicore_freq_mhz(envelope: Mapping | None) -> float | None:
 
 
 def apply_capture_observed_clock(
-    case_dict: Mapping, envelope: Mapping | None,
-) -> dict:
+    case_dict: ReportRecord, envelope: ReportRecord | None,
+) -> Report:
     """Return a copy of ``case_dict`` aligned with any capture-observed AICore clock."""
     out = deepcopy(dict(case_dict))
     observed = extract_observed_aicore_freq_mhz(envelope)
@@ -621,65 +750,70 @@ def apply_capture_observed_clock(
         return out
     for section_key in ("machine", "hardware"):
         section = out.get(section_key)
-        if not isinstance(section, dict):
+        if not _is_dict(section):
             continue
         device = section.setdefault("device", {})
-        if not isinstance(device, dict) or "observed_aicore_freq_mhz" in device:
+        if not _is_dict(device) or "observed_aicore_freq_mhz" in device:
             return out
         device["observed_aicore_freq_mhz"] = observed
         return out
-    if isinstance(out.get("device"), dict) and "observed_aicore_freq_mhz" not in out["device"]:
-        out["device"]["observed_aicore_freq_mhz"] = observed
+    device = out.get("device")
+    if _is_dict(device) and "observed_aicore_freq_mhz" not in device:
+        device["observed_aicore_freq_mhz"] = observed
     return out
 
 
-from collections import Counter, defaultdict
-from collections.abc import Mapping
-import json
-from statistics import median
+@dataclass(frozen=True, slots=True)
+class _DescriptiveGroup:
+    runs: defaultdict[str, list[int | float]]
+    splits: Counter[str]
+    source_preview: list[Report]
+    unresolved_semantics: Counter[str]
 
 
-
-def comparison_report(campaign):
+def comparison_report(campaign: Campaign) -> Report:
     """Keep all-split descriptive residuals distinct from heldout validation.
 
     Observations may be an iterator. An explicit prediction identity is the
     only join key; this function never finds a neighboring shape or recipe.
     """
-    predictions = list(campaign["predictions"])
-    selected = {_identity_key(point["identity"])[0] for point in predictions}
-    groups, seen, boundaries = {}, set(), set()
+    predictions = list(_records(campaign["predictions"]))
+    selected = {_identity_key(_record(point["identity"]))[0] for point in predictions}
+    groups: dict[str | None, _DescriptiveGroup] = {}
+    seen: set[_Identifier] = set()
+    boundaries: set[_SortKey] = set()
 
-    def collect():
-        for sample in campaign.get("observations", ()):
-            key, absent = _identity_key(sample["identity"])
-            boundaries.add(sample["identity"].get("boundary"))
-            if key in selected and not absent and sample["sample_id"] not in seen:
-                seen.add(sample["sample_id"])
-                group = groups.setdefault(key, {
-                    "runs": defaultdict(list), "splits": Counter(), "source_preview": [],
-                    "unresolved_semantics": Counter(),
-                })
-                unresolved = sample.get("metadata", {}).get("unresolved_semantics", ())
+    def collect() -> Iterator[ReportRecord]:
+        for sample in _records(campaign.get("observations", ())):
+            identity = _record(sample["identity"])
+            key, absent = _identity_key(identity)
+            boundary = identity.get("boundary")
+            if boundary is not None:
+                boundaries.add(_sort_key(boundary))
+            sample_id = _identifier(sample["sample_id"])
+            if key in selected and not absent and sample_id not in seen:
+                seen.add(sample_id)
+                group = groups.setdefault(key, _DescriptiveGroup(defaultdict(list), Counter(), [], Counter()))
+                unresolved = _record(sample.get("metadata", {})).get("unresolved_semantics", ())
                 if unresolved:
-                    group["unresolved_semantics"].update(unresolved)
+                    group.unresolved_semantics.update(_text(value) for value in _items(unresolved))
                 else:
                     _duration(sample["duration_ms"], observation=True)
-                    group["runs"][sample["run_id"]].append(sample["duration_ms"])
-                    group["splits"][sample["split"]] += 1
-                    if len(group["source_preview"]) < 5:
-                        group["source_preview"].append({
+                    group.runs[_text(sample["run_id"])].append(_number(sample["duration_ms"]))
+                    group.splits[_text(sample["split"])] += 1
+                    if len(group.source_preview) < 5:
+                        group.source_preview.append({
                             "sample_id": sample["sample_id"], "source": sample["source"],
                             "split": sample["split"],
                         })
             yield sample
 
     validation = accuracy_report({**campaign, "predictions": predictions, "observations": collect()})
-    points = []
+    points: list[Report] = []
     for prediction in predictions:
-        key, absent = _identity_key(prediction["identity"])
+        key, absent = _identity_key(_record(prediction["identity"]))
         group = groups.get(key)
-        point = {
+        point: Report = {
             "point_id": prediction["point_id"], "identity": prediction["identity"],
             "predicted_ms": prediction["duration_ms"], "status": "unpaired",
             "comparison": None,
@@ -689,20 +823,20 @@ def comparison_report(campaign):
             point.update(reason="incomplete_identity", missing_identity_fields=absent)
         elif not group:
             point["reason"] = "no_exact_observation_identity"
-        elif not group["runs"]:
+        elif not group.runs:
             point.update(reason="unresolved_observation_semantics",
-                         unresolved_semantics=dict(group["unresolved_semantics"]))
+                         unresolved_semantics=dict(group.unresolved_semantics))
         else:
-            medians = {run: median(values) for run, values in group["runs"].items()}
+            medians = {run: median(values) for run, values in group.runs.items()}
             observed = median(medians.values())
-            residual = prediction["duration_ms"] - observed
+            residual = _number(prediction["duration_ms"]) - observed
             point.update(
                 status="descriptive_match", observed_ms=observed,
                 statistic="median_of_run_medians",
-                acquisition_runs=len(medians), samples=sum(group["splits"].values()),
-                sample_splits=dict(group["splits"]), run_medians_ms=medians,
-                observation_preview=group["source_preview"],
-                unresolved_semantics=dict(group["unresolved_semantics"]),
+                acquisition_runs=len(medians), samples=sum(group.splits.values()),
+                sample_splits=dict(group.splits), run_medians_ms=medians,
+                observation_preview=group.source_preview,
+                unresolved_semantics=dict(group.unresolved_semantics),
                 comparison={
                     "signed_residual_ms": residual, "absolute_residual_ms": abs(residual),
                     "relative_error": residual / observed,
@@ -714,7 +848,7 @@ def comparison_report(campaign):
         "descriptive": {
             "matched_points": sum(point["status"] == "descriptive_match" for point in points),
             "unpaired_points": sum(point["status"] == "unpaired" for point in points),
-            "available_boundaries": sorted(value for value in boundaries if value is not None),
+            "available_boundaries": sorted(boundaries),
             "points": points,
             "interpretation": (
                 "Descriptive residuals include original unassigned/training observations. "
@@ -739,29 +873,26 @@ _NATIVE_STRUCTURAL_FIELDS = (
 )
 
 
-def _native_conditions(identity):
-    """Return the full declared condition mapping, including new keys/null.
-
-    New campaign records carry ``identity.conditions``.  The legacy top-level
-    fields are accepted as a fallback and are merged only when the complete
-    mapping does not already declare that key, so an explicit null survives.
-    """
+def _native_conditions(identity: ReportRecord, *, legacy: bool = False) -> tuple[Report, list[str]]:
+    """Read canonical conditions or migrate a flat legacy identity explicitly."""
+    if "conditions" not in identity and legacy:
+        return {key: identity[key] for key in NATIVE_CONDITION_FIELDS if key in identity}, []
     raw = identity.get("conditions")
-    conditions = dict(raw) if isinstance(raw, Mapping) else {}
-    # Legacy callers express a condition at top level; an explicit top-level
-    # value (including null) is the caller's declared fact and overrides the
-    # frozen mapping rather than being silently ignored.
-    for key in NATIVE_CONDITION_FIELDS:
-        if key in identity:
-            conditions[key] = identity[key]
-    return conditions
+    if not _is_record(raw):
+        return {}, ["conditions"]
+    conflicts = [
+        f"conditions.{key}"
+        for key in NATIVE_CONDITION_FIELDS
+        if key in identity and (key not in raw or _canonical(identity[key]) != _canonical(raw[key]))
+    ]
+    return dict(raw), conflicts
 
 
-def _native_flat_conditions(value):
-    flat = {}
+def _native_flat_conditions(value: ReportValue) -> Report:
+    flat: Report = {}
 
-    def visit(item, path):
-        if isinstance(item, Mapping):
+    def visit(item: ReportValue, path: str) -> None:
+        if _is_record(item):
             if not item:
                 flat[path or "conditions"] = {}
                 return
@@ -770,22 +901,24 @@ def _native_flat_conditions(value):
             return
         flat[path or "conditions"] = item
 
-    visit(dict(value or {}), "")
+    visit(dict(_record(value or {})), "")
     return flat
 
 
-def _native_identity(record):
+def _native_identity(record: ReportRecord, *, legacy: bool = False) -> tuple[Report | None, list[str]]:
     identity = record.get("identity")
-    if not isinstance(identity, Mapping):
+    if not _is_record(identity):
         return None, ["identity"]
     raw_boundary = identity.get("boundary")
-    boundary = raw_boundary.get("kind") if isinstance(raw_boundary, Mapping) else raw_boundary
+    boundary = raw_boundary.get("kind") if _is_record(raw_boundary) else raw_boundary
     fusion_members = identity.get("fusion_members")
-    if fusion_members is None and isinstance(raw_boundary, Mapping):
+    if fusion_members is None and _is_record(raw_boundary):
         fusion = raw_boundary.get("fusion")
-        fusion_members = fusion.get("members") if isinstance(fusion, Mapping) else ()
-    conditions = _native_conditions(identity)
-    values = {
+        fusion_members = fusion.get("members") if _is_record(fusion) else ()
+    conditions, invalid = _native_conditions(identity, legacy=legacy)
+    if invalid:
+        return None, invalid
+    values: Report = {
         "native_operator": identity.get("native_operator"),
         "native_abi_sha256": identity.get("native_abi_sha256"),
         "boundary": boundary,
@@ -797,7 +930,7 @@ def _native_identity(record):
         "clock_domain": identity.get("clock_domain"),
         "window_id": identity.get("window_id"),
         "conditions": conditions,
-        "fusion_members": tuple(sorted(fusion_members or ())),
+        "fusion_members": tuple(sorted(_sort_key(member) for member in _items(fusion_members or ()))),
     }
     for key in NATIVE_CONDITION_FIELDS:
         values[key] = conditions.get(key)
@@ -810,23 +943,22 @@ def _native_identity(record):
     return values, []
 
 
-def _native_key(identity):
-    conditions = _native_conditions(identity)
+def _native_key(identity: ReportRecord) -> str:
     payload = {
         key: identity.get(key) for key in _NATIVE_STRUCTURAL_FIELDS
     }
-    payload["conditions"] = conditions
+    payload["conditions"] = identity["conditions"]
     return json.dumps(payload, sort_keys=True, separators=(",", ":"),
                       allow_nan=False)
 
 
-def _native_identity_differences(left, right):
-    differences = []
+def _native_identity_differences(left: ReportRecord, right: ReportRecord) -> list[str]:
+    differences: list[str] = []
     for field in _NATIVE_STRUCTURAL_FIELDS:
         if left.get(field) != right.get(field):
             differences.append(field)
-    left_flat = _native_flat_conditions(_native_conditions(left))
-    right_flat = _native_flat_conditions(_native_conditions(right))
+    left_flat = _native_flat_conditions(left["conditions"])
+    right_flat = _native_flat_conditions(right["conditions"])
     for path in sorted(set(left_flat) | set(right_flat)):
         if (path not in left_flat or path not in right_flat
                 or left_flat[path] != right_flat[path]):
@@ -835,20 +967,36 @@ def _native_identity_differences(left, right):
                 differences.append(name)
     return sorted(differences)
 
+@dataclass(frozen=True, slots=True)
+class _NativeObservationGroup:
+    identity: Report
+    samples: list[ReportRecord]
+    request_ids: set[_SortKey]
 
-def _native_observation_detail(group):
-    durations = [sample["duration_ms"] for sample in group["samples"]]
+@dataclass(frozen=True, slots=True)
+class _NativePrediction:
+    prediction_id: _Identifier
+    request_id: ReportValue
+    identity: Report
+    duration_ms: int | float
+    evidence: list[ReportValue]
+
+
+def _native_observation_detail(group: _NativeObservationGroup) -> Report:
+    durations = [_number(sample["duration_ms"]) for sample in group.samples]
     return {
-        "identity": group["identity"],
-        "request_ids": sorted(group["request_ids"]),
-        "observation_ids": [sample["sample_id"] for sample in group["samples"]],
+        "identity": group.identity,
+        "request_ids": sorted(group.request_ids),
+        "observation_ids": [sample["sample_id"] for sample in group.samples],
         "observed_ms": median(durations),
-        "samples": len(group["samples"]),
+        "samples": len(group.samples),
         "observation_range_ms": [min(durations), max(durations)],
     }
 
 
-def native_comparison_report(campaign):
+def native_comparison_report(
+    campaign: Campaign, *, legacy_conditions: bool = False,
+) -> dict[str, ReportValue | list[_NativeIssue]]:
     """Descriptive same-boundary native residuals with both unpaired sides.
 
     This report never assigns a tolerance verdict.  Pairing requires the exact
@@ -856,19 +1004,21 @@ def native_comparison_report(campaign):
     conditions.  A kernel or API name is not a key, and a fused observation is
     not split among its semantic members.
     """
-    observations = list(campaign.get("observations", ()))
-    predictions = list(campaign.get("predictions", ()))
-    groups, missing_observations, seen_samples = {}, [], {}
+    observations = list(_records(campaign.get("observations", ())))
+    predictions = list(_records(campaign.get("predictions", ())))
+    groups: dict[str, _NativeObservationGroup] = {}
+    missing_observations: list[Report] = []
+    seen_samples: dict[_Identifier, tuple[ReportValue, ...]] = {}
     for sample in observations:
-        identity, missing = _native_identity(sample)
-        if missing:
+        identity, missing = _native_identity(sample, legacy=legacy_conditions)
+        if identity is None:
             missing_observations.append({
                 "sample_id": sample.get("sample_id"), "reason": "incomplete_identity",
                 "missing_identity_fields": missing,
             })
             continue
-        metadata = sample.get("metadata")
-        if isinstance(metadata, Mapping) and metadata.get("unresolved_semantics"):
+        qualifiers = sample.get("metadata")
+        if _is_record(qualifiers) and qualifiers.get("unresolved_semantics"):
             missing_observations.append({
                 "sample_id": sample.get("sample_id"),
                 "reason": "unresolved_observation_semantics",
@@ -876,7 +1026,7 @@ def native_comparison_report(campaign):
             continue
         _duration(sample["duration_ms"], observation=True)
         key = _native_key(identity)
-        sample_id = sample.get("sample_id")
+        sample_id = _identifier(sample.get("sample_id"))
         signature = (key, sample["duration_ms"], sample.get("run_id"),
                      sample.get("source"))
         if sample_id in seen_samples:
@@ -887,28 +1037,29 @@ def native_comparison_report(campaign):
                 })
             continue
         seen_samples[sample_id] = signature
-        group = groups.setdefault(key, {
-            "identity": identity, "samples": [],
-            "request_ids": set(), "fusion_members": identity["fusion_members"],
-        })
-        group["samples"].append(sample)
-        if sample.get("request_id"):
-            group["request_ids"].add(sample["request_id"])
-    by_request = {}
+        group = groups.setdefault(key, _NativeObservationGroup(identity, [], set()))
+        group.samples.append(sample)
+        request_id = sample.get("request_id")
+        if request_id:
+            group.request_ids.add(_sort_key(request_id))
+    by_request: dict[_SortKey, set[str]] = {}
     for key, group in groups.items():
-        for request_id in group["request_ids"]:
+        for request_id in group.request_ids:
             by_request.setdefault(request_id, set()).add(key)
     ambiguous_requests = {
         request_id for request_id, keys in by_request.items() if len(keys) > 1
     }
-    groups_by_key = {}
+    groups_by_key: dict[str, list[_NativeObservationGroup]] = {}
     for key, group in groups.items():
         groups_by_key.setdefault(key, []).append(group)
-    predictions_by_key, predictions_by_request, unpaired_predictions = {}, {}, []
+    predictions_by_key: dict[str, list[_NativePrediction]] = {}
+    predictions_by_request: dict[_SortKey, list[_NativePrediction]] = {}
+    unpaired_predictions: list[Report] = []
     for prediction in predictions:
-        identity, missing = _native_identity(prediction)
-        request_id = prediction.get("request_id")
-        if missing:
+        identity, missing = _native_identity(prediction, legacy=legacy_conditions)
+        raw_request_id = prediction.get("request_id")
+        request_id = _sort_key(raw_request_id) if raw_request_id else None
+        if identity is None:
             unpaired_predictions.append({
                 "prediction_id": prediction.get("prediction_id"),
                 "reason": "incomplete_identity",
@@ -931,21 +1082,22 @@ def native_comparison_report(campaign):
                 "reason": "invalid_prediction_duration",
             })
             continue
-        row = {
-            "prediction_id": prediction.get("prediction_id"),
-            "request_id": request_id, "identity": identity,
-            "duration_ms": duration,
-            "evidence": list(prediction.get("evidence") or ()),
-        }
+        row = _NativePrediction(
+            _identifier(prediction.get("prediction_id")), raw_request_id, identity, duration,
+            list(_items(prediction.get("evidence") or ())),
+        )
         if request_id:
             predictions_by_request.setdefault(request_id, []).append(row)
         else:
             predictions_by_key.setdefault(_native_key(identity), []).append(row)
-    points, not_comparable, used = [], [], set()
-    paired_keys, not_comparable_keys = set(), set()
+    points: list[Report] = []
+    not_comparable: list[_NativeIssue] = []
+    used: set[_Identifier] = set()
+    paired_keys: set[str] = set()
+    not_comparable_keys: set[str] = set()
     for key, group in groups.items():
-        identity = group["identity"]
-        if group["request_ids"] & ambiguous_requests:
+        identity = group.identity
+        if group.request_ids & ambiguous_requests:
             not_comparable.append({
                 "reason": "ambiguous_request_identity",
                 **_native_observation_detail(group),
@@ -953,7 +1105,7 @@ def native_comparison_report(campaign):
             not_comparable_keys.add(key)
             continue
         by_id = [
-            row for request_id in group["request_ids"]
+            row for request_id in group.request_ids
             for row in predictions_by_request.get(request_id, ())
         ]
         if not by_id and len(groups_by_key.get(key, [])) > 1:
@@ -961,7 +1113,7 @@ def native_comparison_report(campaign):
                 "reason": "ambiguous_observation_candidates",
                 **_native_observation_detail(group),
                 "candidate_request_ids": [
-                    candidate["request_ids"] for candidate in groups_by_key[key]
+                    candidate.request_ids for candidate in groups_by_key[key]
                 ],
             })
             not_comparable_keys.add(key)
@@ -970,11 +1122,11 @@ def native_comparison_report(campaign):
         if not candidates:
             continue
         exact = [row for row in candidates
-                 if _native_key(row["identity"]) == key]
+                 if _native_key(row.identity) == key]
         if not exact:
             differences = {
-                row["prediction_id"]: _native_identity_differences(
-                    identity, row["identity"])
+                row.prediction_id: _native_identity_differences(
+                    identity, row.identity)
                 for row in candidates
             }
             fields = sorted({
@@ -984,7 +1136,7 @@ def native_comparison_report(campaign):
             not_comparable.append({
                 "reason": reason,
                 **_native_observation_detail(group),
-                "prediction_ids": [row["prediction_id"] for row in candidates],
+                "prediction_ids": [row.prediction_id for row in candidates],
                 "identity_differences": differences,
             })
             not_comparable_keys.add(key)
@@ -994,39 +1146,40 @@ def native_comparison_report(campaign):
             not_comparable.append({
                 "reason": "ambiguous_predictions",
                 **_native_observation_detail(group),
-                "prediction_ids": [row["prediction_id"] for row in candidates],
+                "prediction_ids": [row.prediction_id for row in candidates],
             })
             not_comparable_keys.add(key)
-            used.update(row["prediction_id"] for row in candidates)
+            used.update(row.prediction_id for row in candidates)
             continue
-        prediction = candidates[0]
-        used.add(prediction["prediction_id"])
-        observed = median(sample["duration_ms"] for sample in group["samples"])
-        residual = prediction["duration_ms"] - observed
-        sample_differences = []
-        for sample in group["samples"]:
-            sample_residual = prediction["duration_ms"] - sample["duration_ms"]
+        paired_prediction = candidates[0]
+        used.add(paired_prediction.prediction_id)
+        observed = median(_number(sample["duration_ms"]) for sample in group.samples)
+        residual = paired_prediction.duration_ms - observed
+        sample_differences: list[Report] = []
+        for sample in group.samples:
+            sample_ms = _number(sample["duration_ms"])
+            sample_residual = paired_prediction.duration_ms - sample_ms
             sample_differences.append({
                 "sample_id": sample["sample_id"],
                 "observed_ms": sample["duration_ms"],
                 "signed_residual_ms": sample_residual,
                 "absolute_residual_ms": abs(sample_residual),
-                "relative_error": sample_residual / sample["duration_ms"],
+                "relative_error": sample_residual / sample_ms,
                 "denominator": "observed_ms",
             })
         points.append({
             "point_id": "native-point:" + _native_key(identity)[:32],
-            "request_id": prediction.get("request_id"),
+            "request_id": paired_prediction.request_id,
             "identity": identity,
-            "prediction_id": prediction["prediction_id"],
+            "prediction_id": paired_prediction.prediction_id,
             "observed_ms": observed,
-            "predicted_ms": prediction["duration_ms"],
+            "predicted_ms": paired_prediction.duration_ms,
             "statistic": "median_of_observations",
-            "samples": len(group["samples"]),
-            "runs": len({sample.get("run_id") for sample in group["samples"]}),
+            "samples": len(group.samples),
+            "runs": len({sample.get("run_id") for sample in group.samples}),
             "observation_range_ms": [
-                min(sample["duration_ms"] for sample in group["samples"]),
-                max(sample["duration_ms"] for sample in group["samples"]),
+                min(_number(sample["duration_ms"]) for sample in group.samples),
+                max(_number(sample["duration_ms"]) for sample in group.samples),
             ],
             "comparison": {
                 "signed_residual_ms": residual,
@@ -1035,32 +1188,32 @@ def native_comparison_report(campaign):
                 "denominator": "observed_ms",
                 "sample_differences": sample_differences,
                 "worst_absolute_relative_error": max(
-                    abs(row["relative_error"]) for row in sample_differences),
+                    abs(_number(row["relative_error"])) for row in sample_differences),
             },
-            "prediction_evidence": prediction["evidence"],
+            "prediction_evidence": paired_prediction.evidence,
             "interpretation": "descriptive_same_boundary_difference_not_acceptance",
         })
         paired_keys.add(key)
-    unpaired_observations = []
+    unpaired_observations: list[Report] = []
     for key, group in groups.items():
         if key in paired_keys or key in not_comparable_keys:
             continue
         unpaired_observations.append({
-            "request_ids": sorted(group["request_ids"]),
-            "identity": group["identity"],
-            "observation_ids": [sample["sample_id"] for sample in group["samples"]],
-            "observed_ms": median(sample["duration_ms"] for sample in group["samples"]),
-            "samples": len(group["samples"]),
+            "request_ids": sorted(group.request_ids),
+            "identity": group.identity,
+            "observation_ids": [sample["sample_id"] for sample in group.samples],
+            "observed_ms": median(_number(sample["duration_ms"]) for sample in group.samples),
+            "samples": len(group.samples),
             "reason": "no_exact_prediction_identity",
         })
-    for rows in (*predictions_by_key.values(), *predictions_by_request.values()):
-        for row in rows:
-            if row["prediction_id"] not in used:
+    for candidates in (*predictions_by_key.values(), *predictions_by_request.values()):
+        for row in candidates:
+            if row.prediction_id not in used:
                 unpaired_predictions.append({
-                    "prediction_id": row["prediction_id"],
-                    "request_id": row.get("request_id"),
-                    "identity": row["identity"],
-                    "predicted_ms": row["duration_ms"],
+                    "prediction_id": row.prediction_id,
+                    "request_id": row.request_id,
+                    "identity": row.identity,
+                    "predicted_ms": row.duration_ms,
                     "reason": "no_exact_observation_identity",
                 })
     status = ("completed" if points and not not_comparable and not unpaired_observations
@@ -1069,7 +1222,7 @@ def native_comparison_report(campaign):
     return {
         "schema": "mindie-sim.native-comparison/1",
         "status": status,
-        "cohort_role": campaign.get("cohort_role", "unspecified"),
+        "cohort_role": _campaign_value(campaign, "cohort_role", "unspecified"),
         "fixed_boundary": {
             "join": "native_operator+native_abi_sha256+boundary+rank/stream+conditions",
             "denominator": "observed_ms",
@@ -1083,7 +1236,7 @@ def native_comparison_report(campaign):
             "paired": len(points),
             "not_comparable": len(not_comparable),
             "not_comparable_observation_samples": sum(
-                int(entry.get("samples", 0)) for entry in not_comparable),
+                _integer(entry.get("samples", 0)) for entry in not_comparable),
             "unpaired_observations": len(unpaired_observations),
             "unpaired_predictions": len(unpaired_predictions),
             "excluded_observations": len(missing_observations),

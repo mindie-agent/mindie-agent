@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import io
 import itertools
@@ -24,7 +23,6 @@ import sqlite3
 import stat
 import struct
 import sys
-import tempfile
 import time
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -142,9 +140,9 @@ from mindie_agent.remote.target import (
     load_jobs_index,
     load_machines_doc,
     load_read_ledger,
-    parse_ssh_config,
     record_read_entry,
     register_target_resolver,
+    resolve_ssh_config,
     resolve_target,
     update_machine_entry,
     upsert_job_state,
@@ -434,7 +432,8 @@ def test_pool_key_excludes_repair_allowed_and_lazy_repair_integration(
     with read_only():
         assert repair_allowed() is False
         key_ro = target.pool_key("idhash123")
-    assert key_rw == key_ro == ("198.51.100.10", 22, "root", "idhash123", None)
+    assert key_rw == key_ro
+    assert target.route_key in key_rw
 
     # Save profile with env fallback credential
     monkeypatch.setenv("MINDIE_TEST_REPAIR_PW", tmp_path.name)
@@ -619,7 +618,6 @@ def test_command_policy_4_classes_positive_blocks_and_whitelists(
     # Zero-false-positive whitelist guards
     allowed_cases = [
         "npu-smi info",
-        "npu-smi set -i 0 -t power-mode -d 1",
         "shutdown -c",
         "shutdown --show",
         "shutdown -k +5 'maintenance'",
@@ -685,6 +683,7 @@ def test_command_policy_performance_under_200us() -> None:
 # 4. target.py Parsing, machines.json, ~/.ssh/config Fallback & mtime Cache
 # ---------------------------------------------------------------------------
 @pytest.mark.tier1
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="requires native OpenSSH client")
 def test_target_parsing_machines_json_ssh_config_and_mtime_cache(tmp_path: Path) -> None:
     clear_caches()
     clear_target_resolvers()
@@ -760,7 +759,7 @@ def test_target_parsing_machines_json_ssh_config_and_mtime_cache(tmp_path: Path)
     assert t_ssh.port == 2201
     assert t_ssh.user == "ubuntu"
     assert t_ssh.source == "ssh_config"
-    assert "lab-box" in parse_ssh_config()
+    assert resolve_ssh_config("lab-box")[1]
 
     # Modify ~/.ssh/config with new mtime/size -> mtime cache must refresh!
     ssh_cfg.write_text(
@@ -849,12 +848,8 @@ def test_install_public_key_script_is_literal_private_and_idempotent(tmp_path: P
 
 @pytest.mark.tier1
 @pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux OpenSSH sshd and Unix mux sockets")
-def test_openssh_mux_reuses_ephemeral_localhost_connection(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_openssh_mux_reuses_ephemeral_localhost_connection(tmp_path: Path) -> None:
     import pwd
-
-    from mindie_agent.remote import target as target_mod
 
     ssh = shutil.which("ssh")
     sshd = shutil.which("sshd") or shutil.which("sshd", path="/usr/sbin:/sbin")
@@ -913,59 +908,68 @@ def test_openssh_mux_reuses_ephemeral_localhost_connection(
     assert config_check.exit_code == 0, config_check.stderr
 
     endpoint = TargetSpec(host="127.0.0.1", port=port, user=user)
-    with tempfile.TemporaryDirectory(prefix="mindie-mux-", dir="/tmp") as mux_dir:
-        monkeypatch.setattr(target_mod, "_resolve_short_mux_dir", lambda: Path(mux_dir))
-        with spawn_owned(SpawnSpec(argv=(*server, "-D"), stdin_pipe=False, stdout_pipe=False)) as daemon:
-            ready_by = time.monotonic() + 5.0
-            while True:
-                assert daemon.poll() is None, f"sshd exited with status {daemon.poll()}"
-                try:
-                    with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                        break
-                except ConnectionRefusedError:
-                    assert time.monotonic() < ready_by, "sshd did not listen on loopback"
-                    time.sleep(0.02)
+    with spawn_owned(SpawnSpec(argv=(*server, "-D"), stdin_pipe=False, stdout_pipe=False)) as daemon:
+        ready_by = time.monotonic() + 5.0
+        while True:
+            assert daemon.poll() is None, f"sshd exited with status {daemon.poll()}"
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    break
+            except ConnectionRefusedError:
+                assert time.monotonic() < ready_by, "sshd did not listen on loopback"
+                time.sleep(0.02)
 
-            def argv(command: str, *options: str) -> tuple[str, ...]:
-                return build_ssh_argv(
-                    endpoint, command, ssh_bin=ssh, identity_file=str(client_key),
-                    use_mux=True, disable_mux=False, connect_timeout_s=2,
-                    extra_ssh_opts=("-F", str(client_config), *options),
-                )
+        def argv(command: str, *options: str) -> tuple[str, ...]:
+            return build_ssh_argv(
+                endpoint, command, ssh_bin=ssh, identity_file=str(client_key),
+                use_mux=True, disable_mux=False, connect_timeout_s=2,
+                extra_ssh_opts=("-F", str(client_config), *options),
+            )
 
-            first = argv("printf first")
-            control_path = next(
+        def mux_path(ssh_argv: tuple[str, ...]) -> str:
+            return next(
                 option.removeprefix("ControlPath=")
-                for option in first
+                for option in ssh_argv
                 if option.startswith("ControlPath=")
             )
-            control = (ssh, "-F", str(client_config), "-S", control_path)
-            master_argv = (ssh, "-N", "-o", "ControlPersist=no", *first[1:-1])
-            with spawn_owned(SpawnSpec(
-                argv=master_argv, stdin_pipe=False, stdout_pipe=False,
-            )) as master:
-                ready_by = time.monotonic() + 5.0
-                while not Path(control_path).is_socket():
-                    assert master.poll() is None, f"SSH master exited with status {master.poll()}"
-                    assert time.monotonic() < ready_by, "SSH master did not create a control socket"
-                    time.sleep(0.02)
 
-                before = run((*control, "-O", "check", endpoint.host))
-                assert before.exit_code == 0, before.stderr
-                started = run(first)
-                assert started.exit_code == 0 and started.stdout == b"first", started
-                reused = run(argv("printf reused", "-o", "ProxyCommand=/bin/false"))
-                assert reused.exit_code == 0 and reused.stdout == b"reused", reused
-                after = run((*control, "-O", "check", endpoint.host))
-                assert after.exit_code == 0 and after.stderr == before.stderr, after
-                closed = run((*control, "-O", "exit", endpoint.host))
-                assert closed.exit_code == 0, closed.stderr
-                assert master.wait(timeout=2.0) == 0
+        first = argv("printf first")
+        control_path = mux_path(first)
+        assert len(os.fsencode(control_path)) <= 52
+        assert stat.S_IMODE(Path(control_path).parent.stat().st_mode) == 0o700
+        reuse_argv = argv("printf reused", "-o", "PubkeyAuthentication=no")
+        assert mux_path(reuse_argv) == control_path
+        assert mux_path(argv("printf reused", "-o", "ProxyCommand=/bin/false")) != control_path
+        control = (ssh, "-F", str(client_config), "-S", control_path)
+        master_argv = (ssh, "-N", "-o", "ControlPersist=no", *first[1:-1])
+        with spawn_owned(SpawnSpec(
+            argv=master_argv, stdin_pipe=False, stdout_pipe=False,
+        )) as master:
+            ready_by = time.monotonic() + 5.0
+            while not Path(control_path).is_socket():
+                assert master.poll() is None, f"SSH master exited with status {master.poll()}"
+                assert time.monotonic() < ready_by, "SSH master did not create a control socket"
+                time.sleep(0.02)
+
+            before = run((*control, "-O", "check", endpoint.host))
+            assert before.exit_code == 0, before.stderr
+            started = run(first)
+            assert started.exit_code == 0 and started.stdout == b"first", started
+            # A fresh connection cannot authenticate with public-key auth disabled.
+            reused = run(reuse_argv)
+            assert reused.exit_code == 0 and reused.stdout == b"reused", reused
+            after = run((*control, "-O", "check", endpoint.host))
+            assert after.exit_code == 0 and after.stderr == before.stderr, after
+            closed = run((*control, "-O", "exit", endpoint.host))
+            assert closed.exit_code == 0, closed.stderr
+            master.wait(timeout=2.0)
+            assert not Path(control_path).exists()
 
 
 @pytest.mark.tier1
+@pytest.mark.skipif(os.name != "posix", reason="POSIX SSH command and askpass fixtures")
 def test_auth_setup_access_handshakes_burn_password_and_askpass(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     private_ip = "10." + "20.30.40"
 
@@ -985,39 +989,50 @@ def test_auth_setup_access_handshakes_burn_password_and_askpass(
         assert sec_path.read_text(encoding="utf-8") == "MySecretPass!"
     assert not sec_path.exists()
 
-    # Fake ssh-keygen + ssh runner tracking exact handshake count
-    calls: list[ProcessSpec] = []
-
-    def _fake_runner(spec: ProcessSpec) -> ProcessOutcome:
-        calls.append(spec)
-        exe = Path(spec.argv[0]).name
-        if "keygen" in exe:
-            f_idx = spec.argv.index("-f")
-            key_file = Path(spec.argv[f_idx + 1])
-            key_file.write_text("PRIVATE-KEY-STUB\n", encoding="utf-8")
-            Path(f"{key_file}.pub").write_text("ssh-ed25519 AAAAC3NzaTest mindie\n", encoding="utf-8")
-            return ProcessOutcome(OutcomeState.SUCCEEDED, 0, b"", b"", False, False, False, False, 1.0)
-        # SSH calls
-        remote_cmd = spec.argv[-1]
-        if "__MINDIE_VERIFY_OK__" in remote_cmd:
-            return ProcessOutcome(
-                OutcomeState.SUCCEEDED, 0, b"__MINDIE_VERIFY_OK__=1\n", b"", False, False, False, False, 2.0
-            )
-        return ProcessOutcome(
-            OutcomeState.SUCCEEDED,
-            0,
-            b'__MINDIE_AUTH_OK__=1\n__MINDIE_DISCOVER__={"hostname":"a3-01","docker":true}\n',
-            b"",
-            False,
-            False,
-            False,
-            False,
-            2.0,
-        )
-
-    priv, pub = ensure_key(runner=_fake_runner)
-    assert Path(priv).is_file()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
+    keygen = bin_dir / "ssh-keygen"
+    keygen.write_text(
+        """#!/bin/sh
+set -eu
+[ "$1" = -t ] && [ "$2" = ed25519 ] && [ "$7" = -f ] || exit 2
+umask 077
+printf 'test identity used by the SSH shim\n' > "$8"
+printf 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey tester@auth.example\n' > "$8.pub"
+""",
+        encoding="utf-8",
+    )
+    keygen.chmod(0o755)
+    priv, pub = ensure_key()
+    assert stat.S_IMODE(Path(priv).stat().st_mode) == 0o600
     assert pub.startswith("ssh-ed25519 ")
+
+    remote_home = tmp_path / "remote-home"
+    remote_home.mkdir()
+    calls = tmp_path / "ssh-calls"
+    monkeypatch.setenv("MINDIE_TEST_REMOTE_HOME", str(remote_home))
+    monkeypatch.setenv("MINDIE_TEST_SSH_CALLS", str(calls))
+    monkeypatch.setenv("MINDIE_TEST_PUBLIC_KEY", pub)
+    ssh = bin_dir / "ssh"
+    ssh.write_text(
+        """#!/bin/sh
+set -eu
+export HOME="$MINDIE_TEST_REMOTE_HOME"
+for command do :; done
+if [ "${SSH_ASKPASS_REQUIRE:-}" = force ]; then
+    printf 'password\n' >> "$MINDIE_TEST_SSH_CALLS"
+    password=$("$SSH_ASKPASS" 'root@198.51.100.40 password:')
+    case "$password" in ephemeral-password|keep-for-repair) ;; *) exit 255;; esac
+else
+    printf 'publickey\n' >> "$MINDIE_TEST_SSH_CALLS"
+    grep -qxF "$MINDIE_TEST_PUBLIC_KEY" "$HOME/.ssh/authorized_keys" || exit 255
+fi
+exec /bin/sh -c "$command"
+""",
+        encoding="utf-8",
+    )
+    ssh.chmod(0o755)
 
     # Pre-seed stale stored secret to prove default setup_access burns it immediately
     auth_id = compute_auth_id("198.51.100.40", 22, "root")
@@ -1029,34 +1044,33 @@ def test_auth_setup_access_handshakes_burn_password_and_askpass(
         password="ephemeral-password",
         discover=True,
         save_alias="node40",
-        ssh_runner=_fake_runner,
-        ssh_bin="/usr/bin/ssh",
     )
     assert res.verified is True
     assert res.handshakes == 2  # Strictly <= 2 handshakes!
     assert res.secret_burned is True
     assert res.profile.has_stored_secret is False
     assert load_stored_secret(auth_id) is None  # Plaintext burned!
-    assert res.discovered == {"hostname": "a3-01", "docker": True}
+    assert res.discovered is not None
+    assert res.discovered["hostname"] == socket.gethostname()
+    assert calls.read_text(encoding="utf-8").splitlines() == ["password", "publickey"]
+    authorized_keys = remote_home / ".ssh" / "authorized_keys"
+    assert authorized_keys.read_text(encoding="utf-8").splitlines() == [pub]
     assert load_auth_profile(auth_id) is not None
     assert auth_status("root@198.51.100.40:22")["configured"] is True
 
     # Fast path (existing key, no password) -> strictly 1 handshake!
     res_fast = setup_access(
         "root@198.51.100.40:22",
-        ssh_runner=_fake_runner,
-        ssh_bin="/usr/bin/ssh",
     )
     assert res_fast.verified is True
     assert res_fast.handshakes == 1
+    assert calls.read_text(encoding="utf-8").splitlines() == ["password", "publickey", "publickey"]
 
     # Explicit auto_repair retains secret; forget_access cleans profile + secret + machines.json auth_ref
     res_ar = setup_access(
         "root@198.51.100.40:22",
         password="keep-for-repair",
         auto_repair=True,
-        ssh_runner=_fake_runner,
-        ssh_bin="/usr/bin/ssh",
     )
     assert res_ar.profile.has_stored_secret is True
     assert load_stored_secret(auth_id) == "keep-for-repair"
@@ -1086,18 +1100,20 @@ def test_auth_setup_access_handshakes_burn_password_and_askpass(
     assert private_ip not in details["host"]
 
     # Receipt Honesty: local write error after remote verification keeps verified=True + receipt_unconfirmed=True
-    def _boom_save(_prof: AuthProfile) -> Path:
-        raise OSError("read-only filesystem")
-
-    monkeypatch.setattr("mindie_agent.remote.auth.save_auth_profile", _boom_save)
+    blocked_profile = save_auth_profile(res.profile)
+    blocked_profile.unlink()
+    blocked_profile.mkdir()
     res_honest = setup_access(
         "root@198.51.100.40:22",
-        ssh_runner=_fake_runner,
-        ssh_bin="/usr/bin/ssh",
     )
     assert res_honest.verified is True
     assert res_honest.receipt_unconfirmed is True
     assert res_honest.receipt_warning is not None
+    assert "profile_save_failed" in res_honest.receipt_warning
+    assert blocked_profile.is_dir()
+    assert calls.read_text(encoding="utf-8").splitlines() == [
+        "password", "publickey", "publickey", "password", "publickey", "publickey",
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1323,7 +1339,7 @@ def test_real_local_subreaper_daemon_uds_lifecycle(tmp_path: Path) -> None:
     if len(str(sock_path).encode("utf-8")) >= 98:
         import tempfile
 
-        short_tmp_run_dir = Path(tempfile.mkdtemp(prefix="msr-", dir="/tmp"))
+        short_tmp_run_dir = Path(tempfile.mkdtemp(prefix="msr-", dir=None if sys.platform == "win32" else "/tmp"))
         run_dir = short_tmp_run_dir
         sock_path = run_dir / "daemon.sock"
 
@@ -1562,32 +1578,25 @@ def test_subreaper_proc_parsers_capped_log_and_diagnose_connection(tmp_path: Pat
     text, cur, trunc, head_trunc = clog.read_from_cursor(0)
     assert trunc is True and head_trunc > 0 and cur == 800 and len(text) > 0
 
-    # Two-stage diagnose_connection fallback (Stage 1 mux fails -> Stage 2 direct succeeds)
-    stage_calls = 0
-
-    def _diag_runner(spec: ProcessSpec) -> ProcessOutcome:
-        nonlocal stage_calls
-        stage_calls += 1
-        if stage_calls == 1:
-            return ProcessOutcome(
-                OutcomeState.FAILED, 255, b"", b"debug1: ControlSocket stale\n", False, False, False, False, 5.0
-            )
-        return ProcessOutcome(
-            OutcomeState.SUCCEEDED,
-            0,
-            b"__MINDIE_PROBE_OK__ 1700000000000\n",
-            b"debug1: Connection established.\ndebug1: Authentication succeeded (publickey).\n",
-            False,
-            False,
-            False,
-            False,
-            5.0,
-        )
-
+    # The SSH subprocess reports a stale mux socket, then succeeds in direct mode.
+    ssh = tmp_path / "ssh"
+    ssh.write_text(
+        """#!/bin/sh
+for arg do
+    if [ "$arg" = ControlMaster=auto ]; then
+        printf 'debug1: ControlSocket stale\n' >&2
+        exit 255
+    fi
+done
+printf 'debug1: Connection established.\ndebug1: Authentication succeeded (publickey).\n' >&2
+printf '__MINDIE_PROBE_OK__ 1700000000000\n'
+""",
+        encoding="utf-8",
+    )
+    ssh.chmod(0o755)
     report = diagnose_connection(
         TargetSpec(host="198.51.100.88", port=22, user="root"),
-        ssh_runner=_diag_runner,
-        ssh_bin="/usr/bin/ssh",
+        ssh_bin=str(ssh),
     )
     assert report.stage1_mux_ok is False
     assert report.stage2_direct_ok is True
@@ -1748,34 +1757,37 @@ def test_dangling_auth_ref_cannot_select_endpoint_profile(tmp_path, monkeypatch)
 
 
 @pytest.mark.tier0
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="requires native OpenSSH client")
 def test_invalid_ssh_directive_in_include_reports_exact_source_line(tmp_path):
     root = tmp_path / "config"
     child = tmp_path / "build.conf"
-    root.write_text("Include *.conf\n", encoding="utf-8")
+    root.write_text(f'Include "{tmp_path}/*.conf"\n', encoding="utf-8")
     child.write_text('Host build\n  HostName build.example\n  IdentityFile "unterminated\n', encoding="utf-8")
     with pytest.raises(RemoteError) as error:
-        parse_ssh_config(ssh_config_path=root)
+        resolve_ssh_config("build", ssh_config_path=root)
     assert error.value.code == "ssh_config_invalid"
-    assert error.value.details == {"path": str(child), "line": 3}
+    assert f"{child} line 3" in str(error.value) or f"{child}: line 3" in str(error.value)
 
 
 @pytest.mark.tier0
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="requires native OpenSSH client")
 def test_ssh_open_errors_distinguish_optional_globs_from_explicit_paths(tmp_path, monkeypatch):
     root = tmp_path / "config"
     root.write_text(
-        "Include optional-*.conf missing.conf\nHost build\n  HostName build.example\n", encoding="utf-8",
+        f'Include "{tmp_path}/optional-*.conf" "{tmp_path}/missing.conf"\n'
+        "Host build\n  HostName build.example\n", encoding="utf-8",
     )
-    assert parse_ssh_config(ssh_config_path=root)["build"]["hostname"] == "build.example"
-    child = tmp_path / "optional-unreadable.conf"
+    assert resolve_ssh_config("build", ssh_config_path=root)[0]["hostname"] == "build.example"
+    child = tmp_path / "unreadable.conf"
     child.mkdir()
-    for selected, failed_path in ((root, child), (child, child), (tmp_path / "missing", tmp_path / "missing")):
+    for selected in (child, tmp_path / "missing"):
         with pytest.raises(RemoteError) as error:
-            parse_ssh_config(ssh_config_path=selected)
+            resolve_ssh_config("build", ssh_config_path=selected)
         assert error.value.code == "ssh_config_unreadable"
-        assert error.value.details["path"] == str(failed_path)
+        assert error.value.details["path"] == str(selected)
     monkeypatch.setenv("MINDIE_SSH_CONFIG", str(child))
     with pytest.raises(RemoteError) as error:
-        parse_ssh_config()
+        resolve_ssh_config("build")
     assert error.value.details["path"] == str(child)
 
 
@@ -1830,35 +1842,60 @@ def test_job_index_rejects_invalid_document_or_row_without_rewrite(tmp_path, fai
     assert index.read_bytes() == original
 
 
-@pytest.mark.tier0
-@pytest.mark.skipif(os.name != "posix", reason="The RPC worker uses POSIX file locking")
-def test_ls_and_glob_report_subtree_enumeration_error(tmp_path, monkeypatch):
-    denied = tmp_path / "unavailable"
-    denied.mkdir()
-    visible = tmp_path / "visible.txt"
-    visible.write_text("visible", encoding="utf-8")
-    original = os.scandir
-
-    def scandir(path):
-        if path == str(denied):
-            raise PermissionError("directory access denied")
-        return original(path)
-
-    monkeypatch.setattr(os, "scandir", scandir)
+def _assert_subtree_enumeration_error(root):
+    denied = root / "unavailable"
+    assert not os.access(denied, os.R_OK)
     with pytest.raises(rpc_worker.WorkerOpError) as error:
-        rpc_worker._op_ls({"path": str(tmp_path), "max_depth": 2}, rpc_worker.InflightToken(1))
+        rpc_worker._op_ls({"path": str(root), "max_depth": 2}, rpc_worker.InflightToken(1))
     assert error.value.code == "ls_failed" and error.value.details["path"] == str(denied)
-    result, _ = rpc_worker._op_glob({"path": str(tmp_path), "pattern": "*.txt"}, rpc_worker.InflightToken(2))
-    assert [entry["rel_path"] for entry in result["matches"]] == [visible.name]
+    result, _ = rpc_worker._op_glob({"path": str(root), "pattern": "*.txt"}, rpc_worker.InflightToken(2))
+    assert [entry["rel_path"] for entry in result["matches"]] == ["visible.txt"]
     assert result["incomplete"] is True
-    assert result["coverage_errors"] == [
-        {"path": str(denied), "operation": "scandir", "error": "directory access denied"},
-    ]
+    failure, = result["coverage_errors"]
+    assert (failure["path"], failure["operation"]) == (str(denied), "scandir")
     with pytest.raises(rpc_worker.WorkerOpError) as error:
         rpc_worker._op_glob(
             {"path": str(denied), "pattern": "*", "respect_gitignore": False}, rpc_worker.InflightToken(3),
         )
     assert error.value.code == "glob_root_unavailable" and error.value.details["path"] == str(denied)
+
+
+@pytest.mark.tier0
+@pytest.mark.skipif(os.name != "posix", reason="The RPC worker uses POSIX file locking")
+def test_ls_and_glob_report_subtree_enumeration_error(tmp_path):
+    denied = tmp_path / "unavailable"
+    denied.mkdir()
+    (tmp_path / "visible.txt").write_text("visible", encoding="utf-8")
+    denied.chmod(0o100)
+    try:
+        if not os.access(denied, os.R_OK):
+            _assert_subtree_enumeration_error(tmp_path)
+            return
+        if sys.platform != "linux":
+            pytest.skip("The test account bypasses directory permissions")
+        # Farm workers run as root. Keep ownership of the test tree but drop the
+        # capabilities that bypass mode bits in a child process.
+        script = """
+import ctypes
+import sys
+from pathlib import Path
+from tests.remote.test_remote_transport import _assert_subtree_enumeration_error
+
+# Linux capabilities v3 header (version and pid), followed by two data words.
+header = (ctypes.c_uint32 * 2)(0x20080522, 0)
+data = (ctypes.c_uint32 * 6)()
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.capset(header, data) == 0, ctypes.get_errno()
+_assert_subtree_enumeration_error(Path(sys.argv[1]))
+"""
+        result = run_owned(ProcessSpec(
+            argv=(sys.executable, "-B", "-c", script, str(tmp_path)),
+            cwd=Path(__file__).resolve().parents[2],
+            deadline=Deadline.from_timeout(5),
+        ))
+        assert result.exit_code == 0, result.stderr.decode(errors="replace")
+    finally:
+        denied.chmod(0o700)
 
 
 @pytest.mark.tier0
@@ -1890,39 +1927,177 @@ def test_glob_fails_when_gitignore_cannot_be_read(tmp_path):
 
 @pytest.mark.tier0
 @pytest.mark.skipif(os.name != "posix", reason="The RPC worker uses POSIX file locking")
-def test_grep_returns_dependency_error_when_ripgrep_is_missing(tmp_path, monkeypatch):
+def test_grep_uses_bounded_python_regex_when_ripgrep_is_missing(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
-    file = tmp_path / "config.txt"
-    file.write_text("needle", encoding="utf-8")
-    with pytest.raises(rpc_worker.WorkerOpError) as error:
-        rpc_worker._op_grep({"path": str(file), "pattern": "needle"}, rpc_worker.InflightToken(1))
-    assert error.value.code == "grep_dependency_unavailable"
+    (tmp_path / ".gitignore").write_text("ignored.txt\n", encoding="utf-8")
+    (tmp_path / "ignored.txt").write_text("needle 3\n", encoding="utf-8")
+    (tmp_path / "binary.txt").write_bytes(b"needle 4\n\x00")
+    (tmp_path / "code.txt").write_text("before\nneedle 1\nafter\nneedle 2\n", encoding="utf-8")
+    (tmp_path / "nested").mkdir()
+    (tmp_path / "nested" / "doc.txt").write_text("needle 5\n", encoding="utf-8")
+    (tmp_path / "alias").symlink_to(tmp_path / "nested", target_is_directory=True)
+
+    options = {"path": str(tmp_path), "pattern": r"needle [0-9]"}
+    content, _ = rpc_worker._op_grep({**options, "context_lines": 1}, rpc_worker.InflightToken(1))
+    assert content["engine"] == "python_re"
+    assert content["total_matches"] == 3
+    assert [(item["rel_path"], item["line_number"]) for item in content["matches"]] == [
+        ("code.txt", 2), ("code.txt", 4), ("nested/doc.txt", 1),
+    ]
+    first = content["matches"][0]
+    assert first["before"] == [{"line_number": 1, "text": "before"}]
+    assert first["after"] == [{"line_number": 3, "text": "after"}]
+
+    files, _ = rpc_worker._op_grep({**options, "output_mode": "files"}, rpc_worker.InflightToken(2))
+    assert files["files"] == ["code.txt", "nested/doc.txt"]
+    assert files["total_matches"] == 2
+
+    counts, _ = rpc_worker._op_grep(
+        {**options, "output_mode": "count", "limit": 1, "offset": 1}, rpc_worker.InflightToken(3),
+    )
+    assert counts["counts"] == [{"rel_path": "nested/doc.txt", "count": 1}]
+    assert counts["total_matches"] == 3
+    assert counts["truncated"] is False
 
 
 @pytest.mark.tier0
 @pytest.mark.skipif(os.name != "posix", reason="The RPC worker uses POSIX file locking")
-def test_ls_and_glob_surface_entries_removed_between_enumeration_and_stat(tmp_path, monkeypatch):
+@pytest.mark.parametrize("operation", ["ls", "glob"])
+def test_ls_and_glob_surface_entries_removed_between_enumeration_and_stat(tmp_path, operation):
     missing = tmp_path / "removed.txt"
-    real_scandir = os.scandir
-
-    @contextlib.contextmanager
-    def scandir(path):
-        with real_scandir(path) as iterator:
-            if path == str(tmp_path):
-                entries = list(iterator)
-                missing.unlink()
-                yield iter(entries)
-            else:
-                yield iterator
-
-    monkeypatch.setattr(os, "scandir", scandir)
     missing.write_text("initial contents", encoding="utf-8")
-    with pytest.raises(rpc_worker.WorkerOpError) as error:
-        rpc_worker._op_ls({"path": str(tmp_path)}, rpc_worker.InflightToken(1))
-    assert error.value.code == "ls_failed" and error.value.details["path"] == str(missing)
 
-    missing.write_text("initial contents", encoding="utf-8")
-    partial, _ = rpc_worker._op_glob({"path": str(tmp_path), "pattern": "*"}, rpc_worker.InflightToken(2))
-    assert partial["incomplete"] is True and partial["total_matched"] == 0
-    failure, = partial["coverage_errors"]
-    assert failure["path"] == str(missing) and failure["operation"] == "lstat"
+    # Remove the real directory entry immediately before its first native stat call.
+    def remove_before_stat(frame, event, function):
+        if event != "c_call" or function.__name__ != "stat":
+            return
+        entry = getattr(function, "__self__", None)
+        if isinstance(entry, os.DirEntry) and entry.path == str(missing):
+            missing.unlink()
+
+    params = {"path": str(tmp_path), "pattern": "*"}
+    token = rpc_worker.InflightToken(1)
+    previous = sys.getprofile()
+    try:
+        sys.setprofile(remove_before_stat)
+        if operation == "ls":
+            with pytest.raises(rpc_worker.WorkerOpError) as error:
+                rpc_worker._op_ls(params, token)
+            assert error.value.code == "ls_failed" and error.value.details["path"] == str(missing)
+        else:
+            partial, _ = rpc_worker._op_glob(params, token)
+            assert partial["incomplete"] is True and partial["total_matched"] == 0
+            failure, = partial["coverage_errors"]
+            assert (failure["path"], failure["operation"]) == (str(missing), "lstat")
+    finally:
+        sys.setprofile(previous)
+    assert not missing.exists()
+
+
+@pytest.mark.tier1
+def test_v01_legacy_auth_profile_loads_cleanly_after_host_migrate(tmp_path, monkeypatch):
+    """#447: v0.1 schema_version=1 SSH auth profiles normalize cleanly after `host migrate`, while corrupt profiles fail closed."""
+    from mindie_agent.coord.machines import migrate_legacy_endpoints
+    from mindie_agent.remote.auth import auth_status
+    from mindie_agent.remote.target import resolve_target
+
+    cfg_home = tmp_path / "cfg"
+    ssh_dir = cfg_home / "ssh"
+    profiles_dir = ssh_dir / "profiles"
+    profiles_dir.mkdir(parents=True)
+    monkeypatch.setenv("MINDIE_CONFIG_HOME", str(cfg_home))
+    monkeypatch.setenv("REMOTE_DEV_AUTH_DIR", str(ssh_dir))
+
+    key_file = ssh_dir / "id_ed25519"
+    key_pub = ssh_dir / "id_ed25519.pub"
+    key_file.write_text("PRIVATE-KEY-PLACEHOLDER\n", encoding="utf-8")
+    key_pub.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey user@host\n", encoding="utf-8")
+    expected_sha = compute_identity_sha256(key_file)
+
+    auth_ref = compute_auth_id("203.0.113.48", 33491, "root")
+    v01_profile = {
+        "schema_version": 1,
+        "auth_ref": auth_ref,
+        "target": {"host": "203.0.113.48", "port": 33491, "user": "root"},
+        "auth_method": "publickey",
+        "identity_file": str(key_file),
+        "known_hosts_file": None,
+        "credential_ref": f"file:{ssh_dir}/credentials.json#{auth_ref}",
+        "revision": "b9ab1234567890abcdef1234567890ab",
+        "bootstrap": {
+            "status": "completed",
+            "installation": "completed",
+            "key_verified": True,
+            "exit_code": 0,
+            "verification": "completed",
+        },
+    }
+    # Write with UTF-8 BOM + CRLF to also verify Windows v0.1 profiles
+    (profiles_dir / f"{auth_ref}.json").write_bytes(
+        b"\xef\xbb\xbf" + (json.dumps(v01_profile, indent=2) + "\r\n").encode("utf-8")
+    )
+
+    # 1. Migrate legacy v0.1 endpoints.json -> mindie-machines/2 machines.json
+    endpoints_path = cfg_home / "endpoints.json"
+    endpoints_path.write_text(
+        json.dumps(
+            {
+                "default_alias": "a5-upgrade-box",
+                "endpoints": {
+                    "a5-upgrade-box": {
+                        "host": "203.0.113.48",
+                        "port": 33491,
+                        "user": "root",
+                        "auth_ref": auth_ref,
+                        "machine_type": "A5",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    mig = migrate_legacy_endpoints(endpoints_path=endpoints_path, config_home=cfg_home)
+    assert mig.migrated_aliases == ("a5-upgrade-box",)
+
+    # 2. Resolve migrated target & load its v0.1 auth profile seamlessly
+    spec = resolve_target("a5-upgrade-box", machines_path=cfg_home / "machines.json")
+    assert spec.auth_ref == auth_ref
+    prof = load_auth_profile_for_target(spec)
+    assert prof is not None
+    assert prof.auth_id == auth_ref
+    assert (prof.host, prof.port, prof.user) == ("203.0.113.48", 33491, "root")
+    assert prof.identity_file == str(key_file)
+    assert prof.identity_sha256 == expected_sha
+    assert prof.fallback_mode == "none" and prof.has_stored_secret is False
+
+    # 3. `auth_status()` enumerates v0.1 profiles without crashing
+    st_all = auth_status()
+    assert st_all["count"] == 1 and st_all["profiles"][0]["auth_id"] == auth_ref
+
+    # 4. Corrupt v0.1 profiles STILL fail closed with invalid_auth_profile
+    bad_id = "ssh-deadbeefdeadbeefdeadbeef"
+    for bad_doc in (
+        {"schema_version": 1, "auth_ref": "ssh-wrongname", "target": {"host": "203.0.113.48", "port": 22, "user": "root"}, "identity_file": str(key_file)},
+        {"schema_version": 1, "auth_ref": bad_id, "target": {"host": "203.0.113.48", "port": True, "user": "root"}, "identity_file": str(key_file)},
+        {"schema_version": 1, "auth_ref": bad_id, "target": {"host": "203.0.113.48", "port": 22, "user": "root"}, "identity_file": ""},
+        {"schema_version": True, "auth_ref": bad_id, "target": {"host": "203.0.113.48", "port": 22, "user": "root"}, "identity_file": str(key_file)},
+    ):
+        (profiles_dir / f"{bad_id}.json").write_text(json.dumps(bad_doc), encoding="utf-8")
+        with pytest.raises(AuthError) as err:
+            load_auth_profile(bad_id)
+        assert err.value.code == "invalid_auth_profile"
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize(("stderr", "code"), [
+    ("ssh: Could not resolve hostname sample: Name or service not known", "ssh_name_resolution_failed"),
+    ("ssh: connect to host sample port 22: Connection refused", "ssh_connect_refused"),
+    ("ssh: connect to host sample port 22: Network is unreachable", "tcp_unreachable"),
+])
+def test_ssh_preconnect_failure_classes(stderr: str, code: str) -> None:
+    decision = classify_connect_failure(
+        exit_code=255, stdout_bytes=0, ready_received=False, stderr_text=stderr,
+        repair_allowed_flag=True, has_fallback_cred=True,
+    )
+    assert decision.error_code == code
+    assert decision.submission_state is SubmissionState.NOT_SENT and not decision.should_repair

@@ -55,7 +55,7 @@ SUBREAPER_SEGMENT_BYTES: int = 128 * 1024 * 1024
 SUBREAPER_IDLE_EXIT_S: float = 300.0
 SUBREAPER_STOP_GRACE_S: float = 10.0
 SUBREAPER_STOP_DRAIN_S: float = 15.0  # Must satisfy STOP_DRAIN >= STOP_GRACE + 3.0
-SUBREAPER_EXIT_HOOK_TIMEOUT_MS: int = 5000
+SUBREAPER_EXIT_HOOK_TIMEOUT_MS: int = 15000  # >= 8.0s (npu-smi) + 3.0s (ss) + 4.0s grace
 SUBREAPER_HEARTBEAT_INTERVAL_S: float = 30.0
 
 PREVIEW_HEAD_BYTES: int = 16 * 1024
@@ -140,6 +140,10 @@ class ContainerMode(StrEnum):
 # ---------------------------------------------------------------------------
 # 15 Frozen Core Dataclass Contracts
 # ---------------------------------------------------------------------------
+SshRouteKey = tuple[str, str | None, str | None]
+RpcPoolKey = tuple[str, int, str, str, str | None, SshRouteKey, str, str | None]
+
+
 @dataclass(frozen=True, slots=True)
 class TargetSpec:
     """Resolved immutable execution endpoint from single `target` + machines.json / ssh_config."""
@@ -160,10 +164,25 @@ class TargetSpec:
     default_python: str | None = None
     source: Literal["explicit", "machines_json", "ssh_config", "resolver"] = "explicit"
     proxy_jump: str | None = None
+    effective_host: str | None = None
+    config_proxy_jump: str | None = None
+    proxy_command: str | None = None
+    ssh_config_file: str | None = None
 
-    def pool_key(self, auth_identity_hash: str) -> tuple[str, int, str, str, str | None]:
+    @property
+    def ssh_token(self) -> str:
+        return self.alias if self.source == "ssh_config" and self.alias else self.host
+
+    @property
+    def route_key(self) -> SshRouteKey:
+        return (self.effective_host or self.host, self.proxy_jump or self.config_proxy_jump, self.proxy_command)
+
+    def pool_key(self, auth_identity_hash: str) -> RpcPoolKey:
         """Canonical 32-slot RpcConnection pool key (explicitly excludes repair_allowed())."""
-        return (self.host, self.port, self.user, auth_identity_hash, self.container_id)
+        return (
+            self.host, self.port, self.user, auth_identity_hash, self.container_id,
+            self.route_key, self.ssh_token, self.ssh_config_file,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,7 +253,7 @@ class LeaseAttachment:
     coordination_epoch: str
     fence_token: int
     protocol_version: int = 2
-    heartbeat_interval_s: int = 30
+    heartbeat_interval_s: float = 30.0
     service_ports: tuple[int, ...] = ()
     allow_external_busy: bool = False
     stop_grace_s: int = 10

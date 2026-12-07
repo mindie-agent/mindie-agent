@@ -79,7 +79,12 @@ def test_model_lowered_node_sequence_and_collective_bindings(workload, expected_
             perf.check("recurrent_node_count", workload.layers, len(recurrent),
                        culprit=f"topology: {state_family}")
             for node in recurrent:
-                perf.check("heads", heads, node["operator"]["metadata"].get("heads"),
+                execution = node["operator"]["execution"]
+                declared_heads = (
+                    execution["kernels"]["recurrent"]["kda"]["heads"]
+                    if state_family == "recurrent_scan" else execution["attention"]["heads"]
+                )
+                perf.check("heads", heads, declared_heads,
                            culprit=f"topology: {node['node_id']} recurrent state")
                 perf.check("state_head_axis", heads, node["operator"]["local_shape"][1],
                            culprit=f"topology: {node['node_id']} state tensor")
@@ -93,10 +98,10 @@ def test_model_lowered_node_sequence_and_collective_bindings(workload, expected_
             if op is None or op.family not in {"allreduce", "allgather", "alltoall", "reduce_scatter"}:
                 continue
             collective = f"comm: {row.occurrence.op_id} ({op.family})"
-            meta = dict(op.metadata)
-            axis = meta.get("group_axis") or meta.get("comm_axis")
+            axis_slot = op.sharding.group_axis if op.sharding.group_axis.present else op.sharding.comm_axis
+            axis = axis_slot.value.value if axis_slot.present else ""
             widths = {"tp": workload.tp, "ep": workload.ep, "etp": case.runtime.parallel.etp,
-                      "dp": workload.dp, "lm_head_tp": case.runtime.parallel.lm_head_tp}
+                      "dp": workload.dp, "linear_sharding": case.runtime.parallel.linear_sharding.to_dict()}
             if axis in widths:
                 _, actual = resolve_op_comm_group_spec(op, case.runtime.parallel)
                 perf.check("group_size", widths[axis], actual, culprit=collective,

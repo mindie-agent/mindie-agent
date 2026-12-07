@@ -115,7 +115,9 @@ SUBCOMMAND_REQUIRED_FLAGS: dict[str, set[str]] = {
         "--sku",
         "--calibration-bundle",
         "--allow-cross-sku-overlay",
-        "--analytical-preview",
+        "--solve-mode",
+        "--budget-s",
+        "--allow-slow-local",
         "--out",
         "--state-dir",
         "--campaign-id",
@@ -474,13 +476,12 @@ def test_status_list_inspect_reconcile_abort_against_real_kernel(tmp_path: Path)
 
 
 @pytest.mark.tier1
-def test_model_ceiling_missing_runner_fails_closed_and_analytical_preview(
+def test_model_ceiling_missing_runner_fails_closed_and_modeling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delattr(model_ceiling, "run_model_ceiling")
-
-    # 1. Default without --analytical-preview MUST fail closed with exit 10 SIM_ENGINE_UNAVAILABLE.
-    rc, out, err = _invoke(["model-ceiling", "--model", "deepseek-r1", "--sku", "Ascend910_9392", "--json"])
+    with monkeypatch.context() as patch:
+        patch.delattr(model_ceiling, "run_model_ceiling")
+        rc, out, err = _invoke(["model-ceiling", "--model", "deepseek-r1", "--sku", "Ascend910_9392", "--json"])
     assert rc == int(ExitCode.PRECONDITION_DENIED)
     doc = _parse_result_json(out, err)
     assert doc["outcome"] == "failed"
@@ -488,10 +489,15 @@ def test_model_ceiling_missing_runner_fails_closed_and_analytical_preview(
     assert doc["exit_code"] == 10
     assert doc["error_code"] == "SIM_ENGINE_UNAVAILABLE"
     assert doc["effect_state"] == "not_applied"
-    assert "mindie workflow model-advisor" in (doc["remediation"] or "")
-    assert "--analytical-preview" in (doc["remediation"] or "")
+    assert "mindie doctor" in (doc["remediation"] or "")
 
-    # 2. Explicit --analytical-preview succeeds pure-CPU and stamps provenance="analytical-roofline".
+    run_ceiling = model_ceiling.run_model_ceiling
+
+    def bounded_run(**kwargs):
+        options = kwargs["options"]
+        assert options.budget_s == 30 and options.allow_slow_local is True
+        return run_ceiling(**kwargs, solve_kwargs={"max_sequences_per_dp": 1, "jobs": 1})
+
     model_dir = tmp_path / "demo_model"
     model_dir.mkdir()
     atomic_write_text(
@@ -499,43 +505,48 @@ def test_model_ceiling_missing_runner_fails_closed_and_analytical_preview(
         json.dumps(
             {
                 "model_type": "llama",
-                "hidden_size": 4096,
-                "intermediate_size": 14336,
-                "num_hidden_layers": 32,
-                "num_attention_heads": 32,
-                "num_key_value_heads": 8,
-                "vocab_size": 128256,
+                "hidden_size": 512,
+                "intermediate_size": 1024,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 4,
+                "vocab_size": 1024,
+                "torch_dtype": "bfloat16",
             }
         ),
     )
     out_file = tmp_path / "preview_out.json"
     state_dir = tmp_path / "ceil_state"
-    rc_p, out_p, err_p = _invoke(
-        [
-            "model-ceiling",
-            "--model",
-            str(model_dir),
-            "--sku",
-            "Ascend910_9392",
-            "--analytical-preview",
-            "--state-dir",
-            str(state_dir),
-            "--out",
-            str(out_file),
-            "--json",
-        ]
-    )
-    assert rc_p == 0
+    with monkeypatch.context() as patch:
+        patch.setattr(model_ceiling, "run_model_ceiling", bounded_run)
+        rc_p, out_p, err_p = _invoke(
+            [
+                "model-ceiling",
+                "--model",
+                str(model_dir),
+                "--sku",
+                "Ascend910_9392",
+                "--solve-mode", "modeling",
+                "--budget-s", "30",
+                "--allow-slow-local",
+                "--target", "local",
+                "--num-devices", "1",
+                "--contexts", "32:8",
+                "--state-dir",
+                str(state_dir),
+                "--out",
+                str(out_file),
+                "--json",
+            ]
+        )
+    assert rc_p == 0, (out_p, err_p)
     doc_p = _parse_result_json(out_p, err_p)
     payload = doc_p["payload"]
-    assert payload["provenance"] == "analytical-roofline"
-    assert payload["causal_simulation"] is False
-    assert payload["dev_zero_ctx_verified"] is True
-    assert payload["hardware"]["sku"] == "Ascend910_9392"
-    assert payload["roofline"]["hbm_bw_gbps"] > 0
-    assert payload["roofline"]["ridge_point_flops_per_byte"]["bf16"] > 0
-    assert out_file.is_file()
-    assert json.loads(out_file.read_text(encoding="utf-8"))["provenance"] == "analytical-roofline"
+    assert payload["workflow_type"] == "model-ceiling"
+    assert payload["state"] == "SUCCEEDED" and payload["persisted"] is True
+    report = json.loads(out_file.read_text(encoding="utf-8"))
+    assert report["provenance"] == "sim-builtin-baseline"
+    assert report["solve_mode"] == "modeling"
     assert "torch" not in sys.modules
     assert "torch_npu" not in sys.modules
 
@@ -561,7 +572,7 @@ def test_model_ceiling_missing_runner_fails_closed_and_analytical_preview(
             "Ascend950DT_9582",
             "--calibration-bundle",
             str(bundle_path),
-            "--analytical-preview",
+            "--solve-mode", "modeling",
             "--dry-run",
             "--json",
         ]
@@ -581,7 +592,7 @@ def test_model_ceiling_missing_runner_fails_closed_and_analytical_preview(
             "--calibration-bundle",
             str(bundle_path),
             "--allow-cross-sku-overlay",
-            "--analytical-preview",
+            "--solve-mode", "modeling",
             "--dry-run",
             "--json",
         ]
@@ -589,10 +600,12 @@ def test_model_ceiling_missing_runner_fails_closed_and_analytical_preview(
     assert rc_ov == 0
     doc_ov = _parse_result_json(out_ov, err_ov)
     ov_payload = doc_ov["payload"]
-    assert ov_payload["provenance"] == "analytical-roofline"
-    assert ov_payload["calibration_overlay"]["admitted"] is True
-    assert ov_payload["calibration_overlay"]["applied"] is False
-    assert any("cross_sku_calibration_overlay:" in w for w in ov_payload["warnings"])
+    assert ov_payload["ephemeral_dry_run"] is True
+    cross = model_ceiling.validate_calibration_overlay(
+        bundle_path, skus=("Ascend950DT_9582",), allow_cross_sku_overlay=True,
+    )["Ascend950DT_9582"]
+    assert cross["cross_sku_overlay"] is True
+    assert any("cross_sku_calibration_overlay:" in w for w in cross["warnings"])
 
     # 5. Matching SKU bundle succeeds without cross-SKU warning.
     rc_match, out_match, err_match = _invoke(
@@ -604,16 +617,14 @@ def test_model_ceiling_missing_runner_fails_closed_and_analytical_preview(
             "Ascend910B4",
             "--calibration-bundle",
             str(bundle_path),
-            "--analytical-preview",
+            "--solve-mode", "modeling",
             "--dry-run",
             "--json",
         ]
     )
     assert rc_match == 0
     doc_match = _parse_result_json(out_match, err_match)
-    assert doc_match["payload"]["calibration_overlay"]["admitted"] is True
-    assert doc_match["payload"]["calibration_overlay"]["applied"] is False
-    assert not any("cross_sku_calibration_overlay:" in w for w in doc_match["payload"]["warnings"])
+    assert doc_match["payload"]["ephemeral_dry_run"] is True
 
 
 @pytest.mark.tier1

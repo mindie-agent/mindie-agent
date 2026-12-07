@@ -28,7 +28,7 @@ provenance:
   source_revision: be5882ef29fa9943305085652d2025a038ba491c
   source_type: public_software_contract_review
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L2
 title: 'HIVM Vector SIMD and synchronization SOP: PIPE_V ops, OTF broadcast/transpose,
@@ -103,4 +103,4 @@ HIVM manages concurrency via two synchronization mechanisms injected by `InjectS
    - Use `--hivm-compile-args=bishengir-sync-mode=BARRIERALL` (inserts `hir.pipe_barrier <PIPE_ALL>` between every op) to bisect whether a numerical corruption bug is caused by missing pipeline synchronization.
 2. **Cross-Core FFTS Synchronization (`sync_block` / `sync_block_set` / `sync_block_wait`)**:
    - Uses the Fast Flag Transfer System (`FFTS`) hardware register (`hir.set_ffts_base_addr` added by `AddFFTSAddr` pass on 910B+).
-   - `SyncBlockMode` must match the participating core domain: `ALL_CUBE (0)`, `ALL_VECTOR (1)`, `ALL_SUB_VECTOR (2)`, `BARRIER_CUBE (3)`, `BARRIER_VECTOR (4)`, `ALL (5)`. Joining an `ALL_VECTOR` barrier from an AIC function or letting a subset of cores early-return before `hir.sync_block` causes a deterministic hardware hang (`507015`).
+   - `SyncBlockMode` must match the participating core domain: `ALL_CUBE (0)`, `ALL_VECTOR (1)`, `ALL_SUB_VECTOR (2)`, `BARRIER_CUBE (3)`, `BARRIER_VECTOR (4)`, `ALL (5)`. Joining an `ALL_VECTOR` barrier from an AIC function or letting a subset of cores early-return before `hir.sync_block` causes a hardware deadlock (record the actual watchdog/runtime result such as `507014` AICore timeout, `507015` AICore exception, or `507046` stream sync timeout).

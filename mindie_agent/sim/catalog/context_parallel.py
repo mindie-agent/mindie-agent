@@ -26,11 +26,17 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Any
+from typing import TYPE_CHECKING
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError, normal_max_order_z
-from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.json_codec import declared_field
+from mindie_agent.sim.schema.json_wire import is_wire_null, wire_array, wire_integer, wire_number
+from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.schema.case import Software
 
 #: DCP strategy (kept as the historical string because plan consumers already
 #: report it).  It shards KV and merges (out, LSE); DSA indexers are replicated.
@@ -114,15 +120,6 @@ class CpSplit:
         balanced = self.total / self.cp if self.cp else 0.0
         return self.max_rank / balanced if balanced > 0 else 1.0
 
-    def metadata(self, prefix: str = "cp") -> tuple[tuple[str, Any], ...]:
-        return (
-            (f"{prefix}", self.cp),
-            (f"{prefix}_strategy", CP_STRATEGY),
-            (f"{prefix}_{self.unit}_total", float(self.total)),
-            (f"{prefix}_{self.unit}_max_rank", float(self.max_rank)),
-            (f"{prefix}_{self.unit}_per_rank", tuple(float(v) for v in self.per_rank)),
-            (f"{prefix}_imbalance", float(self.imbalance)),
-        )
 
 
 def _block_stats(
@@ -349,20 +346,21 @@ def sparse_dcp_sequence_for_total(
     return SparseDcpSequence(raw_kv, float(eff_rows), total / float(eff_rows), ratio, tail)
 
 
-def dcp_sparse_imbalance_override(runtime: Any) -> float | None:
+def dcp_sparse_imbalance_override(runtime: Slot[Software]) -> Slot[float]:
     """Resolve optional explicit sparse DCP imbalance multiplier (>= 1.0)."""
-    raw = runtime_cp_flag(runtime, "dcp_sparse_imbalance", "sfa_dcp_imbalance")
-    if raw is None:
-        return None
+    declared = runtime_cp_flag(runtime, "dcp_sparse_imbalance", "sfa_dcp_imbalance")
+    if not declared.present:
+        return EMPTY_SLOT
+    raw = declared.value
     if isinstance(raw, bool):
         raise ModelingError(f"dcp_sparse_imbalance_invalid:{raw!r}")
     try:
-        value = float(raw)
+        value = wire_number(raw, f"dcp_sparse_imbalance_invalid:{raw!r}")
     except (TypeError, ValueError) as exc:
         raise ModelingError(f"dcp_sparse_imbalance_invalid:{raw!r}") from exc
     if not math.isfinite(value) or value < 1.0:
         raise ModelingError(f"dcp_sparse_imbalance_invalid:{raw!r}")
-    return value
+    return Slot.of(value)
 
 
 def _sparse_sequence_moments(
@@ -466,7 +464,7 @@ def _find_rebalance_path(
     active_ranks: tuple[int, ...],
     src: int,
     target_max: float,
-) -> tuple[int, dict[int, tuple[int, int, float]]] | None:
+) -> Slot[tuple[int, dict[int, tuple[int, int, float]]]]:
     """Find a residual augmenting path from peak rank ``src`` to a lower-load rank."""
     parent: dict[int, tuple[int, int, float]] = {}
     visited = {src}
@@ -487,9 +485,9 @@ def _find_rebalance_path(
                 visited.add(v)
                 parent[v] = (u, seq_idx, edge_cap)
                 if batch_load[v] < target_max - _SPARSE_EPS:
-                    return v, parent
+                    return Slot.of((v, parent))
                 queue.append(v)
-    return None
+    return EMPTY_SLOT
 
 
 def _minimax_balance_batch(
@@ -504,28 +502,26 @@ def _minimax_balance_batch(
     batch_load = [sum(row[r] for row in allocs) for r in range(cp)]
     if not active_ranks:
         return batch_load
-    order = sorted(
-        range(len(allocs)),
-        key=lambda i: (
-            sum(max(0.0, float(caps[i][r]) - allocs[i][r]) for r in active_ranks) - float(rems[i]),
-            i,
-        ),
-    )
+    def slack(index: int) -> tuple[float, int]:
+        free = sum(max(0.0, float(caps[index][rank]) - allocs[index][rank]) for rank in active_ranks)
+        return free - rems[index], index
+
+    order = sorted(range(len(allocs)), key=slack)
     for i in order:
         if rems[i] > _SPARSE_EPS:
             _waterfill_sequence_on_batch(allocs[i], batch_load, caps[i], rems[i], active_ranks)
     max_iters = len(active_ranks) * max(1, len(allocs)) * _BALANCE_ITER_FACTOR
     for _ in range(max_iters):
-        hi = max(active_ranks, key=lambda r: batch_load[r])
+        hi = max(active_ranks, key=batch_load.__getitem__)
         lo_val = min(batch_load[r] for r in active_ranks)
         if batch_load[hi] - lo_val <= _SPARSE_EPS:
             break
         found = _find_rebalance_path(
             allocs, hard_floors, caps, batch_load, active_ranks, hi, batch_load[hi],
         )
-        if found is None:
+        if not found.present:
             break
-        dst, parent = found
+        dst, parent = found.value
         path: list[tuple[int, int, int, float]] = []
         cur = dst
         while cur != hi:
@@ -568,7 +564,10 @@ def _apply_sparse_imbalance_override(
         for r in range(cp)
     ]
     raw_caps = [sum(m[0][r] for m in moments) for r in range(cp)]
-    r_star = max(range(cp), key=lambda r: (eff_caps[r], raw_caps[r]))
+    def capacity(rank: int) -> tuple[float, float]:
+        return eff_caps[rank], raw_caps[rank]
+
+    r_star = max(range(cp), key=capacity)
     bounds: list[tuple[float, float]] = []
     for caps_i, _, _, _, _, tot_i, hard_i in moments:
         rem_tot_i = max(0.0, tot_i - sum(hard_i))
@@ -607,10 +606,10 @@ def _apply_sparse_default_skew(
     batch_caps = [sum(m[0][r] for m in moments) for r in range(cp)]
     active_ranks = sum(1 for r in range(cp) if batch_res[r] > 1e-12)
     z_factor = normal_max_order_z(active_ranks)
-    r_star = max(
-        range(cp),
-        key=lambda r: (batch_mean[r] + z_factor * math.sqrt(max(0.0, batch_var[r])), batch_caps[r]),
-    )
+    def upper_load(rank: int) -> tuple[float, float]:
+        return batch_mean[rank] + z_factor * math.sqrt(max(0.0, batch_var[rank])), batch_caps[rank]
+
+    r_star = max(range(cp), key=upper_load)
     seq_shifts: list[tuple[float, float]] = []
     for caps_i, pinned_i, sem_i, _, _, _, _ in moments:
         mu_star = pinned_i[r_star] + sem_i[r_star]
@@ -640,8 +639,8 @@ def split_sparse_dcp_batch_per_sequence(
     cp: int,
     interleave: int,
     *,
-    imbalance_override: float | None = None,
-    runtime: Any = None,
+    imbalance_override: Slot[float] = EMPTY_SLOT,
+    runtime: Slot[Software] = EMPTY_SLOT,
     unit: str = "pairs",
 ) -> tuple[CpSplit, tuple[tuple[float, ...], ...]]:
     """Batch-pooled sparse Top-K DCP rank partition with per-sequence breakdown."""
@@ -650,13 +649,13 @@ def split_sparse_dcp_batch_per_sequence(
     seq_list = tuple(sequences)
     override = (
         dcp_sparse_imbalance_override(runtime)
-        if imbalance_override is None
-        else float(imbalance_override)
+        if not imbalance_override.present
+        else imbalance_override
     )
-    if override is not None and (not math.isfinite(override) or override < 1.0):
-        raise ModelingError(f"dcp_sparse_imbalance_invalid:{override!r}")
+    if override.present and (not math.isfinite(override.value) or override.value < 1.0):
+        raise ModelingError(f"dcp_sparse_imbalance_invalid:{override.value!r}")
     if degree <= 1:
-        per_seq = tuple(
+        local_rows = tuple(
             (max(0.0, float(s.q_weight)) * min(
                 float((max(0, int(s.kv_len)) + max(1, int(s.compress_ratio)) - 1)
                       // max(1, int(s.compress_ratio)))
@@ -665,8 +664,8 @@ def split_sparse_dcp_batch_per_sequence(
             ),)
             for s in seq_list
         )
-        total = float(sum(row[0] for row in per_seq))
-        return CpSplit(1, total, (total,), total, unit), per_seq
+        total = float(sum(row[0] for row in local_rows))
+        return CpSplit(1, total, (total,), total, unit), local_rows
     if not seq_list:
         zeros = (0.0,) * degree
         return CpSplit(degree, 0.0, zeros, 0.0, unit), ()
@@ -675,8 +674,8 @@ def split_sparse_dcp_batch_per_sequence(
     if total <= 0.0:
         zeros = (0.0,) * degree
         return CpSplit(degree, 0.0, zeros, 0.0, unit), tuple(zeros for _ in seq_list)
-    if override is not None:
-        batch_per_rank, per_seq = _apply_sparse_imbalance_override(moments, degree, override, total)
+    if override.present:
+        batch_per_rank, per_seq = _apply_sparse_imbalance_override(moments, degree, override.value, total)
     else:
         batch_per_rank, per_seq = _apply_sparse_default_skew(moments, degree)
     return (
@@ -690,8 +689,8 @@ def split_sparse_dcp_batch(
     cp: int,
     interleave: int,
     *,
-    imbalance_override: float | None = None,
-    runtime: Any = None,
+    imbalance_override: Slot[float] = EMPTY_SLOT,
+    runtime: Slot[Software] = EMPTY_SLOT,
     unit: str = "pairs",
 ) -> CpSplit:
     """Batch-pooled sparse Top-K DCP rank partition across ``sequences``."""
@@ -710,8 +709,8 @@ def split_sparse_dcp_ranks(
     compress_ratio: int = 1,
     always_select_tail: int = 0,
     q_weight: float = 1.0,
-    imbalance_override: float | None = None,
-    runtime: Any = None,
+    imbalance_override: Slot[float] = EMPTY_SLOT,
+    runtime: Slot[Software] = EMPTY_SLOT,
     unit: str = "pairs",
 ) -> CpSplit:
     """First-principles sparse Top-K DCP rank skew for one sequence."""
@@ -749,7 +748,7 @@ def sparse_dcp_capacities(
 def round_sparse_dcp_counts(
     per_rank: Sequence[float],
     total: int,
-    capacities: Sequence[int] | None = None,
+    capacities: Slot[Sequence[int]] = EMPTY_SLOT,
 ) -> list[int]:
     """Largest-remainder integer rounding conserving ``total`` within ``capacities``."""
     cp = len(per_rank)
@@ -757,16 +756,19 @@ def round_sparse_dcp_counts(
     if cp == 0:
         return []
     caps = (
-        [max(0, int(c)) for c in capacities]
-        if capacities is not None
+        [max(0, int(c)) for c in capacities.value]
+        if capacities.present
         else [target] * cp
     )
     base = [min(caps[r], max(0, int(math.floor(per_rank[r])))) for r in range(cp)]
     rem = min(target, sum(caps)) - sum(base)
     if rem > 0:
+        def remainder(rank: int) -> tuple[float, float, int]:
+            return per_rank[rank] - base[rank], per_rank[rank], -rank
+
         order = sorted(
             (r for r in range(cp) if base[r] < caps[r]),
-            key=lambda r: (per_rank[r] - base[r], per_rank[r], -r),
+            key=remainder,
             reverse=True,
         )
         for r in order:
@@ -834,46 +836,38 @@ def _solve_dag_min_cost_flow(
     """Exact integer successive-shortest-path min-cost flow on a DAG-ordered network."""
     if target_flow <= 0:
         return 0
-    pot: list[int | None] = [None] * n_nodes
-    pot[src] = 0
+    pot = {src: 0}
     for u in range(n_nodes):
-        pu = pot[u]
-        if pu is None:
+        if u not in pot:
             continue
+        pu = pot[u]
         for v, _, cap, cost in adj[u]:
-            if cap > 0 and (pot[v] is None or pu + cost < pot[v]):
+            if cap > 0 and (v not in pot or pu + cost < pot[v]):
                 pot[v] = pu + cost
     pushed = 0
     while pushed < target_flow:
-        dist: list[int | None] = [None] * n_nodes
+        dist = {src: 0}
         parent_u = [-1] * n_nodes
         parent_e = [-1] * n_nodes
-        dist[src] = 0
         heap: list[tuple[int, int]] = [(0, src)]
         while heap:
             du, u = heapq.heappop(heap)
-            if dist[u] is None or du != dist[u]:
+            if du != dist[u]:
                 continue
             pu = pot[u]
-            assert pu is not None
             for ei, (v, _, cap, cost) in enumerate(adj[u]):
-                if cap <= 0:
+                if cap <= 0 or v not in pot:
                     continue
-                pv = pot[v]
-                if pv is None:
-                    continue
-                nd = du + cost + pu - pv
-                if dist[v] is None or nd < dist[v]:
+                nd = du + cost + pu - pot[v]
+                if v not in dist or nd < dist[v]:
                     dist[v] = nd
                     parent_u[v] = u
                     parent_e[v] = ei
                     heapq.heappush(heap, (nd, v))
-        if dist[snk] is None:
+        if snk not in dist:
             break
-        for v in range(n_nodes):
-            dv = dist[v]
-            if dv is not None and pot[v] is not None:
-                pot[v] += dv
+        for v, distance in dist.items():
+            pot[v] += distance
         flow = target_flow - pushed
         cur = snk
         while cur != src:
@@ -962,7 +956,7 @@ def round_sparse_dcp_matrix(
     seq_totals: Sequence[int],
     seq_caps: Sequence[Sequence[int]],
     *,
-    column_targets: Sequence[int] | None = None,
+    column_targets: Slot[Sequence[int]] = EMPTY_SLOT,
 ) -> list[list[int]]:
     """Round per-sequence rank counts via bounded Hoffman min-cost integral circulation.
 
@@ -990,8 +984,8 @@ def round_sparse_dcp_matrix(
         _normalize_feasible_row_fractions(per_seq[i], row_targets[i], caps[i])
         for i in range(rows)
     ]
-    if column_targets is not None:
-        return _round_sparse_dcp_prescribed_columns(exact_rows, row_targets, caps, column_targets)
+    if column_targets.present:
+        return _round_sparse_dcp_prescribed_columns(exact_rows, row_targets, caps, column_targets.value)
 
     floors = [[int(math.floor(exact_rows[i][r])) for r in range(cols)] for i in range(rows)]
     col_fracs = [sum((exact_rows[i][r] for i in range(rows)), Fraction(0)) for r in range(cols)]
@@ -1080,19 +1074,6 @@ class PcpSplit:
             if owner == int(rank) and length > 0
         )
 
-    def metadata(self, prefix: str = "pcp") -> tuple[tuple[str, Any], ...]:
-        return (
-            (prefix, self.pcp),
-            (f"{prefix}_strategy", self.strategy),
-            (f"{prefix}_split", "replicated_query" if self.strategy == "replicated_query" else "dual_chunk_swap"),
-            (f"{prefix}_chunks", int(2 * self.pcp)),
-            (f"{prefix}_pairs_total", float(self.total)),
-            (f"{prefix}_pairs_max_rank", float(self.max_rank)),
-            (f"{prefix}_pairs_per_rank", tuple(float(v) for v in self.per_rank)),
-            (f"{prefix}_tokens_per_rank", tuple(int(v) for v in self.per_rank_tokens)),
-            (f"{prefix}_max_tokens", int(self.max_tokens)),
-            (f"{prefix}_imbalance", float(self.imbalance)),
-        )
 
 
 def _pcp_chunk_bounds(q_len: int, pcp: int) -> tuple[int, ...]:
@@ -1197,7 +1178,7 @@ def dsa_cp_token_ranges(tokens: int, tp: int, rank: int) -> tuple[int, int, int,
     return start, start + per_rank, per_rank, padded
 
 
-def dcp_indexer_sharded(model: Any, runtime: Any = None) -> bool:
+def dcp_indexer_sharded(model: ModelSpec, runtime: Slot[Software] = EMPTY_SLOT) -> bool:
     """True when sparse LightningIndexer cache is sharded across DCP ranks.
 
     By default ``vllm-ascend`` replicates the LightningIndexer cache across DCP
@@ -1205,41 +1186,37 @@ def dcp_indexer_sharded(model: Any, runtime: Any = None) -> bool:
     Sharding is opt-in via model execution policy or runtime
     ``enable_sfa_dcp_sharded_indexer`` / ``dcp_indexer_sharded``.
     """
-    if runtime is not None:
-        meta = dict(getattr(runtime, "metadata", ()) or ())
-        extra = dict(meta.get("additional_config") or ()) if isinstance(meta.get("additional_config"), dict) else {}
-        for source in (meta, extra):
-            for key in ("enable_sfa_dcp_sharded_indexer", "dcp_indexer_sharded"):
-                if key in source and source[key] is not None:
-                    return bool(source[key])
-    from .cache_traits import execution
-    return bool(execution(model).get("dcp_indexer_sharded"))
+    flag = runtime_cp_flag(runtime, "enable_sfa_dcp_sharded_indexer", "dcp_indexer_sharded")
+    if flag.present:
+        return bool(flag.value)
+    from .cache_traits import declared_dcp_indexer_sharded
+    return declared_dcp_indexer_sharded(model)
 
 
-def cp_interleave(runtime: Any) -> int:
+def cp_interleave(runtime: Slot[Software]) -> int:
     """Declared KV block interleave; defaults to the KV block size."""
-    raw = dict(getattr(runtime, "metadata", ()) or ()).get(
-        "cp_kv_cache_interleave_size"
-    )
-    if raw is not None:
+    if not runtime.present:
+        return DEFAULT_CP_INTERLEAVE
+    raw = declared_field(runtime.value.metadata, "cp_kv_cache_interleave_size").value_or(JsonNull.NULL)
+    if not is_wire_null(raw):
         try:
-            value = int(raw)
+            value = wire_integer(raw, f"cp_interleave_invalid:{raw}")
         except (TypeError, ValueError) as exc:
             raise ModelingError(f"cp_interleave_invalid:{raw}") from exc
         if value < 1:
             raise ModelingError(f"cp_interleave_invalid:{raw}")
         return value
-    block = int(getattr(runtime, "kv_block_size", 0) or 0)
+    block = runtime.value.kv_block_size
     return block if block > 0 else DEFAULT_CP_INTERLEAVE
 
 
 def cp_requested(parallel: ParallelSpec) -> bool:
-    return int(getattr(parallel, "cp", 1) or 1) > 1
+    return int(parallel.cp or 1) > 1
 
 
 def cp_plan_kind(parallel: ParallelSpec) -> str:
     """The declared plan, resolved defensively for objects built before this field."""
-    plan = str(getattr(parallel, "cp_plan", CP_PLAN_NONE) or CP_PLAN_NONE)
+    plan = parallel.cp_plan
     if plan in CP_PLAN_KINDS or plan == CP_PLAN_NONE:
         return plan
     return CP_PLAN_DCP if cp_requested(parallel) else CP_PLAN_NONE
@@ -1250,10 +1227,10 @@ def dcp_axis_factors(parallel: ParallelSpec) -> tuple[int, int, int]:
     from mindie_agent.sim.schema.parallel import factor_dcp_axes
 
     return factor_dcp_axes(
-        int(getattr(parallel, "cp", 1) or 1),
-        pcp=int(getattr(parallel, "pcp", 1) or 1),
-        tp=int(getattr(parallel, "tp", 1) or 1),
-        dp=int(getattr(parallel, "dp", 1) or 1),
+        int(parallel.cp or 1),
+        pcp=int(parallel.pcp or 1),
+        tp=int(parallel.tp or 1),
+        dp=int(parallel.dp or 1),
     )
 
 
@@ -1264,36 +1241,36 @@ def is_v41_replicated_cache_model(model: ModelSpec) -> bool:
     ``AscendDSAV41PCPMetadataBuilder`` requiring ``DCP=1`` at backend
     construction regardless of how many leading layers are sliced.
     """
-    plans = tuple(getattr(model, "layer_plans", ()) or ()) or (model,)
+    plans = model.layer_plans
     if any(
-        str(getattr(plan, "mla_variant", "") or "") == "latent_mqa"
-        and str(getattr(plan, "cache_kind", "") or "") == "window_compressed"
-        and (int(getattr(plan, "compress_ratio", 0) or 0) == 2
-             or str(getattr(plan, "compressor_kind", "") or "") == "gated_ring")
+        str(plan.mla_variant or "") == "latent_mqa"
+        and str(plan.cache_kind or "") == "window_compressed"
+        and (int(plan.compress_ratio) == 2
+             or str(plan.compressor_kind or "") == "gated_ring")
         for plan in plans
     ):
         return True
-    facts = dict(getattr(model, "catalog_facts", ()) or ())
+    facts = dict(model.catalog_facts)
     ratios = tuple(
-        int(r)
+        wire_integer(r, "catalog_numeric_value_invalid")
         for key in ("compress_ratios", "full_model_compress_ratios")
-        for r in (facts.get(key) or ())
+        for r in (wire_array(facts.get(key) or [], "catalog_array_value_invalid"))
         if r is not None
     )
-    attn_types = dict(facts.get("attention_types") or ())
-    full_attn_types = dict(facts.get("full_model_attention_types") or ())
-    has_latent_mqa = any(str(getattr(plan, "mla_variant", "") or "") == "latent_mqa" for plan in plans)
+    attn_types = facts.get("attention_types")
+    full_attn_types = facts.get("full_model_attention_types")
+    has_latent_mqa = any(str(plan.mla_variant or "") == "latent_mqa" for plan in plans)
     return bool(
         has_latent_mqa
         and (
             2 in ratios
-            or int(attn_types.get("csa2", 0) or 0) > 0
-            or int(full_attn_types.get("csa2", 0) or 0) > 0
+            or (isinstance(attn_types, dict) and wire_integer(attn_types.get("csa2", 0) or 0, "invalid_csa2") > 0)
+            or (isinstance(full_attn_types, dict) and wire_integer(full_attn_types.get("csa2", 0) or 0, "invalid_csa2") > 0)
         )
     )
 
 
-def layer_dcp_factors(plan: Any, parallel: ParallelSpec) -> tuple[int, int, int]:
+def layer_dcp_factors(plan: LayerPlan, parallel: ParallelSpec) -> tuple[int, int, int]:
     """Effective ``(pcp_factor, layer_tp_gather, dp_width)`` KV-sharding factors for one layer.
 
     MLA/DSA/CSA/CSA2/SWA/HCA layers hold 1 compressed latent KV head regardless
@@ -1303,17 +1280,21 @@ def layer_dcp_factors(plan: Any, parallel: ParallelSpec) -> tuple[int, int, int]
     (such as sliding layers with ``num_kv_heads >= tp``) keep
     ``layer_tp_gather = 1`` rather than double-dividing KV cache or FLOPs.
     """
-    cp = int(getattr(parallel, "cp", 1) or 1)
+    return _attention_dcp_factors(plan.attention, plan.num_kv_heads, parallel)
+
+
+def _attention_dcp_factors(attention: str, num_kv_heads: int, parallel: ParallelSpec) -> tuple[int, int, int]:
+    cp = int(parallel.cp or 1)
     if cp <= 1:
         return (1, 1, 1)
-    attn = str(getattr(plan, "attention", "") or "").strip().lower()
+    attn = str(attention or "").strip().lower()
     if attn not in _CP_CONTEXT_FAMILIES:
         return (1, 1, 1)
     pcp_factor, tp_gather, dp_width = dcp_axis_factors(parallel)
     if attn != "gqa":
         return (pcp_factor, tp_gather, dp_width)
-    tp = max(1, int(getattr(parallel, "tp", 1) or 1))
-    kv_heads = max(1, int(getattr(plan, "num_kv_heads", 1) or 1))
+    tp = max(1, int(parallel.tp or 1))
+    kv_heads = max(1, int(num_kv_heads or 1))
     kv_rep = (tp // kv_heads) if (tp >= kv_heads and tp % kv_heads == 0) else 1
     if tp_gather <= 1:
         layer_tp_gather = 1
@@ -1328,7 +1309,7 @@ def layer_dcp_factors(plan: Any, parallel: ParallelSpec) -> tuple[int, int, int]
     return (pcp_factor, layer_tp_gather, dp_width)
 
 
-def layer_dcp_degree(plan: Any, parallel: ParallelSpec) -> int:
+def layer_dcp_degree(plan: LayerPlan, parallel: ParallelSpec) -> int:
     """Effective KV-cache and decode attention DCP shard count for one layer."""
     pcp_factor, layer_tp_gather, dp_width = layer_dcp_factors(plan, parallel)
     return int(pcp_factor * layer_tp_gather * dp_width)
@@ -1336,23 +1317,23 @@ def layer_dcp_degree(plan: Any, parallel: ParallelSpec) -> int:
 
 def kv_cache_replication_info(
     model: ModelSpec, parallel: ParallelSpec,
-) -> dict[str, Any]:
+) -> JsonObject:
     """Diagnostic KV-cache replication metadata (informational only, never a ban)."""
-    tp = max(1, int(getattr(parallel, "tp", 1) or 1))
-    cp = max(1, int(getattr(parallel, "cp", 1) or 1))
-    pcp = max(1, int(getattr(parallel, "pcp", 1) or 1))
-    plans = tuple(getattr(model, "layer_plans", ()) or ()) or (model,)
+    tp = max(1, int(parallel.tp or 1))
+    cp = max(1, int(parallel.cp or 1))
+    pcp = max(1, int(parallel.pcp or 1))
+    geometry = tuple((plan.attention, plan.num_kv_heads) for plan in model.layer_plans)
     max_rep = 1
-    for plan in plans:
-        attn = str(getattr(plan, "attention", "") or "").strip().lower()
+    for attention, heads in geometry or ((model.attention, model.num_kv_heads),):
+        attn = attention.strip().lower()
         if attn not in _CP_CONTEXT_FAMILIES:
             continue
         if attn == "gqa":
-            kv_heads = max(1, int(getattr(plan, "num_kv_heads", 1) or 1))
+            kv_heads = max(1, int(heads or 1))
             raw_tp_rep = (tp // kv_heads) if (tp >= kv_heads and tp % kv_heads == 0) else 1
         else:
             raw_tp_rep = tp
-        _, layer_tp_gather, _ = layer_dcp_factors(plan, parallel)
+        _, layer_tp_gather, _ = _attention_dcp_factors(attention, heads, parallel)
         residual = max(1, raw_tp_rep // max(1, layer_tp_gather))
         if residual > max_rep:
             max_rep = residual
@@ -1377,12 +1358,12 @@ def kv_cache_replication_info(
 
 def validate_cp_geometry(parallel: ParallelSpec) -> None:
     """Algebraic-only CP guards across PCP, TP, and DP axes."""
-    cp = int(getattr(parallel, "cp", 1) or 1)
+    cp = int(parallel.cp or 1)
     if cp <= 1:
         return
-    dp = max(1, int(getattr(parallel, "dp", 1) or 1))
-    tp = max(1, int(getattr(parallel, "tp", 1) or 1))
-    pcp = max(1, int(getattr(parallel, "pcp", 1) or 1))
+    dp = max(1, int(parallel.dp or 1))
+    tp = max(1, int(parallel.tp or 1))
+    pcp = max(1, int(parallel.pcp or 1))
     max_domain = dp * tp * pcp
     if cp > max_domain:
         raise ModelingError(
@@ -1400,9 +1381,9 @@ def validate_cp_geometry(parallel: ParallelSpec) -> None:
 
 def validate_pcp_geometry(parallel: ParallelSpec) -> None:
     """PCP adds a rank axis and owns a prefill-only schedule."""
-    if int(getattr(parallel, "pcp", 1) or 1) <= 1:
+    if int(parallel.pcp or 1) <= 1:
         return
-    if int(getattr(parallel, "cp", 1) or 1) > 1:
+    if int(parallel.cp or 1) > 1:
         validate_cp_geometry(parallel)
 
 
@@ -1410,16 +1391,16 @@ def validate_parallel(
     parallel: ParallelSpec,
     model: ModelSpec,
     *,
-    layer_partition: Sequence[int] | None = None,
+    layer_partition: Slot[Sequence[int]] = EMPTY_SLOT,
 ) -> None:
     """Validate parallel topology, PP partition, head divisibility, and CP plan against ``model``."""
     parallel.validate_expert_placement()
     validate_cp_geometry(parallel)
-    if layer_partition is None:
+    if not layer_partition.present:
         if model.layers % parallel.pp != 0:
             raise ModelingError(f"layers_not_divisible_by_pp:{model.layers}%{parallel.pp}")
     else:
-        counts = tuple(int(value) for value in layer_partition)
+        counts = tuple(int(value) for value in layer_partition.value)
         if len(counts) != parallel.pp:
             raise ModelingError(f"pp_partition_count:{len(counts)}!={parallel.pp}")
         if sum(counts) != model.layers:
@@ -1440,13 +1421,13 @@ def validate_cp_plan(model: ModelSpec, parallel: ParallelSpec) -> None:
     if plan in {CP_PLAN_PCP, CP_PLAN_PCP_DCP}:
         validate_pcp_geometry(parallel)
         verify_pcp_model(model, parallel)
-        if int(getattr(parallel, "cp", 1) or 1) > 1:
+        if int(parallel.cp or 1) > 1:
             verify_cp_model(model, parallel)
     elif plan == CP_PLAN_DSA_CP:
         # DSA-CP is query-token SP over the TP group, not DCP over `cp`.
-        if int(getattr(parallel, "cp", 1) or 1) != 1:
+        if int(parallel.cp or 1) != 1:
             raise ModelingError("dsa_cp_query_token_sp_excludes_dcp")
-        if int(getattr(parallel, "pcp", 1) or 1) > 1:
+        if int(parallel.pcp or 1) > 1:
             raise ModelingError("dsa_cp_query_token_sp_excludes_pcp")
         verify_dsa_cp_model(model, parallel)
     elif plan == CP_PLAN_DCP:
@@ -1458,13 +1439,12 @@ def validate_cp_plan(model: ModelSpec, parallel: ParallelSpec) -> None:
 
 def has_kpool_indexer(model: ModelSpec) -> bool:
     """True when any layer declares a pooled-key indexer (``index_kpool > 1``)."""
-    plans = tuple(getattr(model, "layer_plans", ()) or ()) or (model,)
-    return any(int(getattr(lp, "index_kpool", 1) or 1) > 1 for lp in plans)
+    return any(lp.index_kpool > 1 for lp in model.layer_plans)
 
 
 def verify_cp_model(model: ModelSpec, parallel: ParallelSpec) -> None:
     """Refuse a model/strategy CP cannot express.  Called by ``validate``."""
-    cp = int(getattr(parallel, "cp", 1) or 1)
+    cp = int(parallel.cp or 1)
     if cp <= 1:
         return
     if is_v41_replicated_cache_model(model):
@@ -1472,13 +1452,16 @@ def verify_cp_model(model: ModelSpec, parallel: ParallelSpec) -> None:
     kinds = _attention_families(model)
     if not kinds & _CP_CONTEXT_FAMILIES:
         raise ModelingError(f"cp_requires_context_attention:{'+'.join(sorted(kinds))}")
-    plans = tuple(getattr(model, "layer_plans", ()) or ()) or (model,)
+    plans = model.layer_plans
     kv_degrees = [
         layer_dcp_degree(plan, parallel)
         for plan in plans
-        if str(getattr(plan, "attention", "") or "").strip().lower()
+        if str(plan.attention or "").strip().lower()
         in _CP_CONTEXT_FAMILIES
     ]
+    if not plans and model.attention.strip().lower() in _CP_CONTEXT_FAMILIES:
+        pcp_factor, tp_gather, dp_width = _attention_dcp_factors(model.attention, model.num_kv_heads, parallel)
+        kv_degrees.append(pcp_factor * tp_gather * dp_width)
     max_layer_dcp = max(kv_degrees, default=1)
     if max_layer_dcp < cp:
         raise ModelingError(
@@ -1486,35 +1469,35 @@ def verify_cp_model(model: ModelSpec, parallel: ParallelSpec) -> None:
         )
 
 
-def _cp_attention_family(plan: Any) -> str:
+def _cp_attention_family(plan: LayerPlan) -> str:
     """The CP schedule family a declared layer plan executes.
 
     Window/compressed layers are named by their compression schedule, a
     sparse latent layer by ``dsa``, and every other layer by its declared
     attention mechanism.  Only declared plan fields participate.
     """
-    if str(getattr(plan, "cache_kind", "") or "") == "window_compressed":
-        ratio = int(getattr(plan, "compress_ratio", 0) or 0)
+    if str(plan.cache_kind or "") == "window_compressed":
+        ratio = int(plan.compress_ratio)
         if ratio <= 0:
             return "swa"
-        declared = str(getattr(plan, "architecture", "") or "").strip().lower()
+        declared = str(plan.architecture or "").strip().lower()
         if declared in {"swa", "csa", "csa2", "hca"}:
             return declared
         return "hca" if ratio >= 128 else "csa"
-    if str(getattr(plan, "attention", "") or "") == "mla":
-        sparse = (bool(getattr(plan, "indexer", False))
-                  or bool(getattr(plan, "owns_topk", False))
-                  or int(getattr(plan, "topk_owner_layer_id", -1) or -1) >= 0
-                  or int(getattr(plan, "index_k_owner_layer_id", -1) or -1) >= 0)
+    if str(plan.attention or "") == "mla":
+        sparse = (bool(plan.indexer)
+                  or bool(plan.owns_topk)
+                  or int(plan.topk_owner_layer_id) >= 0
+                  or int(plan.index_k_owner_layer_id or -1) >= 0)
         return "dsa" if sparse else "mla"
-    return str(getattr(plan, "attention", "") or "unmodeled")
+    return str(plan.attention or "unmodeled")
 
 
 def _attention_families(model: ModelSpec) -> set[str]:
-    plans = getattr(model, "layer_plans", ()) or ()
+    plans = model.layer_plans or ()
     if plans:
         return {_cp_attention_family(plan) for plan in plans}
-    return {_cp_attention_family(model)}
+    return {model.attention or "unmodeled"}
 
 
 def verify_pcp_model(model: ModelSpec, parallel: ParallelSpec) -> None:
@@ -1533,17 +1516,17 @@ def verify_pcp_model(model: ModelSpec, parallel: ParallelSpec) -> None:
 
 def verify_dsa_cp_model(model: ModelSpec, parallel: ParallelSpec) -> None:
     """DSA-CP is query-token SP: TP group, sparse indexer, declared top-k."""
-    tp = int(getattr(parallel, "tp", 1) or 1)
-    cp = int(getattr(parallel, "cp", 1) or 1)
+    tp = int(parallel.tp or 1)
+    cp = int(parallel.cp or 1)
     if cp != 1:
         raise ModelingError("dsa_cp_query_token_sp_excludes_dcp")
     if tp <= 1:
         raise ModelingError("dsa_cp_query_token_sp_requires_tp")
-    plans = tuple(getattr(model, "layer_plans", ()) or ())
+    plans = tuple(model.layer_plans or ())
     if not plans:
         raise ModelingError("dsa_cp_requires_catalog_sparse_model")
     topk = max((plan.index_topk for plan in plans), default=0)
-    indexers = [plan for plan in plans if bool(getattr(plan, "indexer", False))]
+    indexers = [plan for plan in plans if bool(plan.indexer)]
     if not indexers:
         raise ModelingError("dsa_cp_requires_sparse_indexer")
     if topk <= 0:
@@ -1573,35 +1556,38 @@ def merge_update_elements(
                  * max(1, int(v_dim)) * cp)
 
 
-def runtime_cp_flag(runtime: Any, *keys: str) -> Any:
-    """Resolve a boolean/scalar CP flag from ``runtime.metadata`` or ``additional_config``."""
-    if runtime is None:
-        return None
-    meta = dict(getattr(runtime, "metadata", ()) or ())
-    extra = meta.get("additional_config")
-    extra_map = dict(extra) if isinstance(extra, dict) else {}
-    for source in (meta, extra_map):
+def runtime_cp_flag(runtime: Slot[Software], *keys: str) -> Slot[JsonValue]:
+    """Resolve declared CP flags, preferring runtime fields to stack extras."""
+    if not runtime.present:
+        return EMPTY_SLOT
+    return runtime_cp_metadata_flag(runtime.value.metadata, *keys)
+
+
+def runtime_cp_metadata_flag(fields: Sequence[tuple[str, JsonValue]], *keys: str) -> Slot[JsonValue]:
+    """Resolve declared CP flags from a runtime metadata record."""
+    for key in keys:
+        value = declared_field(fields, key).value_or(JsonNull.NULL)
+        if not is_wire_null(value):
+            return Slot.of(value)
+    extra = declared_field(fields, "stack_extra_config").value_or(JsonNull.NULL)
+    if isinstance(extra, dict):
         for key in keys:
-            if key in source and source[key] is not None:
-                return source[key]
-    return None
+            value = extra.get(key, JsonNull.NULL)
+            if not is_wire_null(value):
+                return Slot.of(value)
+    return EMPTY_SLOT
 
 
 def dcp_q_replicate_enabled(
-    runtime: Any, *, pcp_factor: int, dp_width: int, sparse: bool,
+    runtime: Slot[Software], *, pcp_factor: int, dp_width: int, sparse: bool,
 ) -> bool:
     """Resolve replicated Q projection on dense MLA with single-axis TP DCP."""
     if pcp_factor != 1 or dp_width != 1 or sparse:
         return False
     return (
-        runtime_cp_flag(runtime, "universal_dcp_query_gather") is False
-        or bool(runtime_cp_flag(runtime, "dcp_q_replicate", "enable_dcp_q_replicate"))
+        runtime_cp_flag(runtime, "universal_dcp_query_gather").value_or(True) is False
+        or bool(runtime_cp_flag(runtime, "dcp_q_replicate", "enable_dcp_q_replicate").value_or(False))
     )
-
-
-def _has_non_negative_id(obj: Any, attr: str) -> bool:
-    raw = getattr(obj, attr, None)
-    return raw is not None and not isinstance(raw, bool) and int(raw) >= 0
 
 
 def _model_dcp_attention_class(model: ModelSpec) -> str:
@@ -1610,16 +1596,23 @@ def _model_dcp_attention_class(model: ModelSpec) -> str:
         return "replicated_cache"
     if has_kpool_indexer(model):
         return "kpool_indexer"
-    plans = tuple(getattr(model, "layer_plans", ()) or ()) or (model,)
+    plans = model.layer_plans
+    if not plans:
+        attention = model.attention.lower()
+        if attention == "dsa":
+            return "sfa_dsa"
+        if attention == "mla":
+            return "mla"
+        return "gqa" if attention in {"gqa", "mha", "mqa"} else "non_kv"
     has_sfa_dsa = any(
-        str(getattr(lp, "attention", "") or "").lower() == "dsa"
+        str(lp.attention or "").lower() == "dsa"
         or (
-            str(getattr(lp, "attention", "") or "").lower() == "mla"
+            str(lp.attention or "").lower() == "mla"
             and (
-                bool(getattr(lp, "indexer", False))
-                or bool(getattr(lp, "owns_topk", False))
-                or _has_non_negative_id(lp, "topk_owner_layer_id")
-                or _has_non_negative_id(lp, "index_k_owner_layer_id")
+                bool(lp.indexer)
+                or bool(lp.owns_topk)
+                or lp.topk_owner_layer_id >= 0
+                or lp.index_k_owner_layer_id >= 0
             )
         )
         for lp in plans
@@ -1627,25 +1620,25 @@ def _model_dcp_attention_class(model: ModelSpec) -> str:
     if has_sfa_dsa:
         return "sfa_dsa"
     has_mla = any(
-        str(getattr(lp, "attention", "") or "").lower() == "mla"
-        or str(getattr(lp, "cache_kind", "") or "").lower() == "window_compressed"
+        str(lp.attention or "").lower() == "mla"
+        or str(lp.cache_kind or "").lower() == "window_compressed"
         for lp in plans
     )
     if has_mla:
         return "mla"
     has_gqa = any(
-        str(getattr(lp, "attention", "") or "").lower() in {"gqa", "mha", "mqa"}
+        str(lp.attention or "").lower() in {"gqa", "mha", "mqa"}
         for lp in plans
     )
     return "gqa" if has_gqa else "non_kv"
 
 
-def legal_vllm_ascend_dcp_values(
+def legal_dcp_values(
     model: ModelSpec, *, tp: int, pcp: int = 1,
 ) -> tuple[int, ...]:
-    """Structural ``vllm-ascend`` legal DCP degrees reusing TP (and optional PCP) ranks.
+    """Structural DCP degrees reusing TP and optional PCP ranks.
 
-    Canonical single truth table shared with ``validate_vllm_ascend_dcp_codomain``:
+    Canonical single truth table shared with ``validate_dcp_codomain``:
     - ``dcp == 1`` is always legal (including PCP-only ``pcp > 1, dcp == 1``).
     - Replicated cache (DS-V4.1 latent-MQA C2), KPool/QSA (``index_kpool > 1``),
       and non-KV models: ``dcp == 1`` only.
@@ -1664,57 +1657,57 @@ def legal_vllm_ascend_dcp_values(
         return tuple(d for d in range(1, tp_n + 1) if tp_n % d == 0)
     if kind == "sfa_dsa":
         if pcp_n > 1:
-            return tuple(dict.fromkeys((1, pcp_n, pcp_n * tp_n)))
+            return (1, pcp_n, pcp_n * tp_n) if tp_n > 1 else (1, pcp_n)
         return (1, tp_n) if tp_n > 1 else (1,)
     domain = tp_n * pcp_n
     return tuple(d for d in range(1, domain + 1) if domain % d == 0)
 
 
-def validate_vllm_ascend_dcp_codomain(
-    model: ModelSpec, parallel: ParallelSpec, *, runtime: Any = None,
-) -> tuple[bool, str | None]:
+def validate_dcp_codomain(
+    model: ModelSpec, parallel: ParallelSpec, *, runtime: Slot[Software] = EMPTY_SLOT,
+) -> tuple[bool, Slot[str]]:
     """Check whether ``parallel`` obeys structural DCP <-> TP co-domain rules."""
-    dcp = max(1, int(getattr(parallel, "cp", 1) or 1))
-    tp = max(1, int(getattr(parallel, "tp", 1) or 1))
-    pcp = max(1, int(getattr(parallel, "pcp", 1) or 1))
+    dcp = max(1, int(parallel.cp or 1))
+    tp = max(1, int(parallel.tp or 1))
+    pcp = max(1, int(parallel.pcp or 1))
     if dcp <= 1:
-        return True, None
+        return True, EMPTY_SLOT
     kind = _model_dcp_attention_class(model)
-    legal = legal_vllm_ascend_dcp_values(model, tp=tp, pcp=pcp)
+    legal = legal_dcp_values(model, tp=tp, pcp=pcp)
     if dcp not in legal:
         if kind == "replicated_cache":
-            return False, "vllm_ascend_replicated_cache_requires_dcp_1"
+            return False, Slot.of("replicated_cache_requires_dcp_1")
         if kind == "kpool_indexer":
-            return False, "kpool_indexer_requires_dcp_1"
+            return False, Slot.of("kpool_indexer_requires_dcp_1")
         if kind == "non_kv":
-            return False, "vllm_ascend_non_kv_model_requires_dcp_1"
+            return False, Slot.of("non_kv_model_requires_dcp_1")
         if kind == "gqa":
             if pcp > 1:
-                return False, f"vllm_ascend_gqa_pcp_dcp_must_match:pcp={pcp},dcp={dcp}"
-            return False, f"vllm_ascend_gqa_dcp_must_divide_tp:dcp={dcp},tp={tp}"
+                return False, Slot.of(f"gqa_pcp_dcp_must_match:pcp={pcp},dcp={dcp}")
+            return False, Slot.of(f"gqa_dcp_must_divide_tp:dcp={dcp},tp={tp}")
         if kind == "sfa_dsa":
             if pcp > 1:
                 return (
                     False,
-                    f"vllm_ascend_sfa_pcp_dcp_must_be_pcp_or_pcp_times_tp:"
-                    f"dcp={dcp},pcp={pcp},tp={tp}",
+                    Slot.of(f"sfa_pcp_dcp_must_be_pcp_or_pcp_times_tp:"
+                    f"dcp={dcp},pcp={pcp},tp={tp}"),
                 )
-            return False, f"vllm_ascend_sfa_dcp_must_equal_tp:dcp={dcp},tp={tp}"
+            return False, Slot.of(f"sfa_dcp_must_equal_tp:dcp={dcp},tp={tp}")
         if pcp > 1:
             return (
                 False,
-                f"vllm_ascend_mla_pcp_dcp_must_divide_tp_times_pcp:"
-                f"dcp={dcp},pcp={pcp},tp={tp}",
+                Slot.of(f"mla_pcp_dcp_must_divide_tp_times_pcp:"
+                f"dcp={dcp},pcp={pcp},tp={tp}"),
             )
-        return False, f"vllm_ascend_mla_dcp_must_divide_tp:dcp={dcp},tp={tp}"
+        return False, Slot.of(f"mla_dcp_must_divide_tp:dcp={dcp},tp={tp}")
     if kind == "gqa":
-        return True, "vllm_ascend_gqa_dcp_deprecated"
-    if kind == "sfa_dsa" and runtime is not None and not dcp_indexer_sharded(model, runtime):
+        return True, Slot.of("gqa_dcp_deprecated")
+    if kind == "sfa_dsa" and runtime.present and not dcp_indexer_sharded(model, runtime):
         interleave = cp_interleave(runtime)
         if interleave % DEFAULT_CP_INTERLEAVE != 0:
             return (
                 False,
-                f"vllm_ascend_sfa_replicated_dcp_interleave_not_multiple_of_128:"
-                f"interleave={interleave}",
+                Slot.of(f"sfa_replicated_dcp_interleave_not_multiple_of_128:"
+                f"interleave={interleave}"),
             )
-    return True, None
+    return True, EMPTY_SLOT

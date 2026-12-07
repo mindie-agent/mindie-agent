@@ -27,12 +27,35 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import replace
-from typing import Any
+import re
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from types import MappingProxyType
+from typing import Literal
 
-from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.model_types import QuantSpec, merge_source
+from mindie_agent.sim.catalog.config import config_mapping, config_sequence
+from mindie_agent.sim.catalog.hardware_family import normalize_hw_family
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, LookupResult, Slot
+from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.json_codec import FrozenJsonValue
+from mindie_agent.sim.schema.json_wire import (
+    JsonNull,
+    JsonObject,
+    JsonValue,
+    is_wire_null,
+    wire_integer,
+)
+from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+from mindie_agent.sim.schema.model_types import (
+    _CATEGORY_OVERRIDE_ALLOWED,
+    OverrideFields,
+    QuantSpec,
+    _normalize_override_fields,
+    _quant_changes,
+    _serialize_category_fields,
+    category_overrides_from_mapping,
+    merge_source,
+)
 
 BF16_SCALE_BYTES = 2.0
 FP32_SCALE_BYTES = 4.0
@@ -48,71 +71,81 @@ _LAYER_QUANT_OVERRIDE_FIELDS = (
 )
 
 
-def merge_layer_quant_override(base: QuantSpec, raw: Any) -> QuantSpec:
-    """Apply one per-layer quant override (``QuantSpec`` or mapping) onto ``base``."""
+def merge_layer_quant_override(base: QuantSpec, raw: JsonValue | QuantSpec) -> QuantSpec:
+    """Apply one per-layer quant override onto the base quantization contract."""
     if isinstance(raw, QuantSpec):
         return raw
-    if not isinstance(raw, Mapping):
+    if not isinstance(raw, dict):
         return base
-    updates: dict[str, Any] = {}
-    for field in _LAYER_QUANT_OVERRIDE_FIELDS:
-        if field in raw and raw[field] is not None:
-            updates[field] = raw[field]
-    if "exclusions" in raw and raw["exclusions"] is not None:
-        updates["exclusions"] = tuple(dict.fromkeys((*base.exclusions, *raw["exclusions"])))
-    if "category_overrides" in raw and isinstance(raw["category_overrides"], Mapping):
-        merged = {k: dict(v) for k, v in base.category_overrides}
-        for cat, fields in raw["category_overrides"].items():
-            cur = dict(merged.get(str(cat), {}))
-            cur.update(dict(fields))
-            merged[str(cat)] = cur
-        updates["category_overrides"] = merged
-    return replace(base, **updates) if updates else base
+    updates = {field: raw[field] for field in _LAYER_QUANT_OVERRIDE_FIELDS
+               if field in raw and not is_wire_null(raw[field])}
+    exclusions = base.exclusions
+    extra = raw.get("exclusions", JsonNull.NULL)
+    if not is_wire_null(extra):
+        exclusions = tuple(dict.fromkeys((*exclusions, *(
+            str(item) for item in config_sequence(extra, "quant_exclusions")
+        )), False))
+    categories: JsonObject = {name: _serialize_category_fields(fields) for name, fields in base.category_overrides}
+    for name, fields in config_mapping(raw.get("category_overrides", JsonNull.NULL)).items():
+        categories[name] = {**config_mapping(categories.get(name, JsonNull.NULL)),
+                            **config_mapping(fields)}
+
+    def text_field(name: str, default: str) -> str:
+        value = updates.get(name, default)
+        if not isinstance(value, str):
+            raise ModelingError(f"quant_{name}_invalid")
+        return value
+
+    changes = _quant_changes(updates)
+    changes["exclusions"] = exclusions
+    changes["expert_weight_format"] = text_field("expert_weight_format", base.expert_weight_format)
+    return replace(
+        base, **changes,
+        category_overrides=tuple((name, _normalize_override_fields(fields, _CATEGORY_OVERRIDE_ALLOWED))
+                                 for name, fields in sorted(categories.items())),
+        kv_dtype=text_field("kv_dtype", base.kv_dtype),
+        index_dtype=text_field("index_dtype", base.index_dtype),
+        index_scale_dtype=text_field("index_scale_dtype", base.index_scale_dtype),
+        native_format=text_field("native_format", base.native_format),
+    )
 
 
-def lookup_layer_quant_override(overrides: Mapping[str, Any] | None, plan: Any) -> Any | None:
-    """Resolve one per-layer override entry from ``layers`` / ``native_layers``."""
-    if not isinstance(overrides, Mapping) or plan is None:
-        return None
-    raw_idx = getattr(plan, "index", None)
-    if raw_idx is None:
-        raw_idx = getattr(plan, "layer", None)
-    layers_map = overrides.get("layers") if isinstance(overrides.get("layers"), Mapping) else overrides
-    if raw_idx is not None:
-        idx = int(raw_idx)
-        for key in (str(idx), idx):
-            if key in layers_map and layers_map[key] is not None:
-                return layers_map[key]
-    native_id = int(getattr(plan, "native_layer_id", -1))
-    native_map = overrides.get("native_layers")
-    if isinstance(native_map, Mapping) and native_id >= 0:
-        for key in (str(native_id), native_id):
-            if key in native_map and native_map[key] is not None:
-                return native_map[key]
-    return None
+def lookup_layer_quant_override(
+    overrides: Mapping[str, JsonValue], plan: LayerPlan,
+) -> LookupResult[JsonValue]:
+    """Resolve one per-layer override entry from logical or native layer IDs."""
+    layers = overrides.get("layers")
+    logical = layers if isinstance(layers, dict) else overrides
+    raw = logical.get(str(plan.index), JsonNull.NULL)
+    if not is_wire_null(raw):
+        return LookupResult.hit(raw)
+    native = config_mapping(overrides.get("native_layers", JsonNull.NULL))
+    if plan.native_layer_id >= 0:
+        raw = native.get(str(plan.native_layer_id), JsonNull.NULL)
+        if not is_wire_null(raw):
+            return LookupResult.hit(raw)
+    return LookupResult.miss()
 
 
-def apply_layer_quant_override(quant: QuantSpec, plan: Any) -> QuantSpec:
+def apply_layer_quant_override(quant: QuantSpec, plan: LayerPlan) -> QuantSpec:
     """Merge any matching ``quant.layer_quant_overrides`` entry for ``plan``."""
-    if quant is None or plan is None or not getattr(quant, "layer_quant_overrides", ()):
+    if not quant.layer_quant_overrides:
         return quant
     ov_dict = quant.layer_quant_overrides_dict()
     matched = lookup_layer_quant_override(ov_dict, plan)
-    return merge_layer_quant_override(quant, matched) if matched is not None else quant
+    return merge_layer_quant_override(quant, matched.value) if matched.found else quant
 
 
-def projection_quant(quant: QuantSpec, plan) -> QuantSpec:
+def projection_quant(quant: QuantSpec, plan: LayerPlan) -> QuantSpec:
     """Resolve per-layer native projection defaults before explicit roles.
 
     A global quantization preset describes the default representation. Native
     source modules may opt out; user parent and child category declarations
     still win. This same record is used by execution and resident weights.
     """
-    if quant is None:
-        return quant
-    if plan is not None and getattr(quant, "layer_quant_overrides", ()):
+    if quant.layer_quant_overrides:
         quant = apply_layer_quant_override(quant, plan)
-    defaults = {}
+    defaults: dict[str, dict[str, FrozenJsonValue]] = {}
     if plan.attention == "mla":
         # Historically the index weighting projection stayed native while
         # index Q/K may be quantized. Give that matrix its own override role.
@@ -121,7 +154,7 @@ def projection_quant(quant: QuantSpec, plan) -> QuantSpec:
             "activation_format": quant.native_format,
         }
     if plan.projection_dtype:
-        fields = {"weight_format": plan.projection_dtype,
+        fields: dict[str, FrozenJsonValue] = {"weight_format": plan.projection_dtype,
                   "activation_format": plan.projection_dtype}
         defaults[plan.attention] = fields
         if plan.attention == "mla":
@@ -137,14 +170,14 @@ def projection_quant(quant: QuantSpec, plan) -> QuantSpec:
     explicit = {key: dict(value) for key, value in quant.category_overrides}
     # Apply explicit ancestors after *all* source defaults: an explicit
     # indexer parent must override the native indexer.weights child default.
-    merged = {}
+    merged: dict[str, OverrideFields] = {}
     for category in defaults.keys() | explicit.keys():
         values = dict(defaults.get(category, {}))
         names = category.split(".")
         for i in range(len(names)):
             values.update(explicit.get(".".join(names[:i + 1]), {}))
-        merged[category] = values
-    return replace(quant, category_overrides=merged) if merged else quant
+        merged[category] = tuple(sorted(values.items()))
+    return replace(quant, category_overrides=tuple(sorted(merged.items()))) if merged else quant
 
 
 #: Routed MXFP4 experts keep the 32-element group regardless of the plain
@@ -157,36 +190,47 @@ _STANDARD_MXFP4_EXCLUSIONS: tuple[str, ...] = (
     "compressor", "vision", "projector", "conv_weight_f32", "conv_weight_bf16",
 )
 _STANDARD_MXFP8_EXCLUSIONS: tuple[str, ...] = ("gdn", *_STANDARD_MXFP4_EXCLUSIONS)
-_MXFP4_ROUTED_ACTIVATION = {
+_MXFP4_ROUTED_ACTIVATION = _normalize_override_fields({
     "activation_format": "fp8_e4m3",
     "activation_group_size": MX_EXPERT_BLOCK,
     "activation_scale_format": "fp8_e8m0",
     "activation_scale_pack": MX_EXPERT_SCALE_PACK,
-}
-_MXFP8_LINEAR_OVERRIDE = {
-    "weight_format": "fp8_e4m3",
-    "weight_block": (1, MX_EXPERT_BLOCK),
-    "expert_block": MX_EXPERT_BLOCK,
-    "scale_format": "fp8_e8m0",
-    "scale_bytes": 1.0,
-    **_MXFP4_ROUTED_ACTIVATION,
-}
+}, _CATEGORY_OVERRIDE_ALLOWED)
+_MXFP4_ROUTED_OVERRIDES = (
+    ("dspark_routed_expert", _MXFP4_ROUTED_ACTIVATION),
+    ("routed_expert", _MXFP4_ROUTED_ACTIVATION),
+)
+_MXFP8_LINEAR_OVERRIDE = tuple(sorted((
+    *_MXFP4_ROUTED_ACTIVATION,
+    *_normalize_override_fields({
+        "weight_format": "fp8_e4m3",
+        "weight_block": [1, MX_EXPERT_BLOCK],
+        "expert_block": MX_EXPERT_BLOCK,
+        "scale_format": "fp8_e8m0",
+        "scale_bytes": 1.0,
+    }, _CATEGORY_OVERRIDE_ALLOWED),
+)))
+_MXFP8_LINEAR_MXFP4_EXPERTS = (
+    _MXFP4_ROUTED_OVERRIDES[0],
+    ("latent_moe", _MXFP8_LINEAR_OVERRIDE),
+    _MXFP4_ROUTED_OVERRIDES[1],
+)
 
 
-_DEEPSEEK_EXPERT_FORMAT_MAP: dict[str, str] = {
+_DEEPSEEK_EXPERT_FORMAT_MAP: Mapping[str, str] = MappingProxyType({
     "fp4": "mxfp4", "mxfp4": "mxfp4", "fp4_e2m1": "mxfp4",
     "fp8": "fp8_e4m3", "fp8_e4m3": "fp8_e4m3", "fp8_e5m2": "fp8_e5m2",
     "bf16": "bf16", "bfloat16": "bf16",
     "fp16": "fp16", "float16": "fp16",
     "fp32": "fp32", "float32": "fp32",
-}
+})
 
 
-def _quant_deepseek(c: Mapping[str, Any], *, v41: bool) -> QuantSpec:
-    q = c.get("quantization_config")
-    q = q if isinstance(q, Mapping) else {}
-    block = q.get("weight_block_size", [32, 32] if v41 else [128, 128])
-    block = (int(block[0]), int(block[1]))
+def _quant_deepseek(c: Mapping[str, JsonValue], *, v41: bool) -> QuantSpec:
+    q = config_mapping(c.get("quantization_config", JsonNull.NULL))
+    raw_block = q.get("weight_block_size", [32, 32] if v41 else [128, 128])
+    block_values = config_sequence(raw_block, "weight_block_size")
+    block = (wire_integer(block_values[0], "weight_block_size"), wire_integer(block_values[1], "weight_block_size"))
     scale_fmt = str(q.get("scale_fmt", "ue8m0")).lower()
     scale_bytes = 1.0 if "e8m0" in scale_fmt else FP32_SCALE_BYTES
     raw_expert = str(q.get("expert_dtype") or c.get("expert_dtype") or "fp4").strip().lower()
@@ -195,12 +239,7 @@ def _quant_deepseek(c: Mapping[str, Any], *, v41: bool) -> QuantSpec:
     if is_mxfp4_experts:
         name = "fp8_dynamic+mxfp4_experts"
         expert_block = MX_EXPERT_BLOCK
-        category_overrides: dict[str, Any] = (
-            {} if v41 else {
-                "routed_expert": dict(_MXFP4_ROUTED_ACTIVATION),
-                "dspark_routed_expert": dict(_MXFP4_ROUTED_ACTIVATION),
-            }
-        )
+        category_overrides: tuple[tuple[str, OverrideFields], ...] = () if v41 else _MXFP4_ROUTED_OVERRIDES
         notes = (
             "ordinary linears use FP8 weights with the declared block scales; "
             "routed experts use FP4 group32 with E8M0 scales",
@@ -213,13 +252,10 @@ def _quant_deepseek(c: Mapping[str, Any], *, v41: bool) -> QuantSpec:
             else f"fp8_dynamic+{expert_fmt}_experts"
         )
         expert_block = block[1]
-        category_overrides = (
-            {
-                "routed_expert": {"activation_format": expert_fmt},
-                "dspark_routed_expert": {"activation_format": expert_fmt},
-            }
-            if expert_fmt in {"bf16", "fp16", "fp32"} else {}
-        )
+        category_overrides = category_overrides_from_mapping({
+            "routed_expert": {"activation_format": expert_fmt},
+            "dspark_routed_expert": {"activation_format": expert_fmt},
+        }) if expert_fmt in {"bf16", "fp16", "fp32"} else ()
         notes = (
             f"ordinary linears use FP8 weights with the declared block scales; "
             f"routed experts use declared {expert_fmt}",
@@ -250,16 +286,17 @@ def _quant_deepseek(c: Mapping[str, Any], *, v41: bool) -> QuantSpec:
     )
 
 
-def _quant_glm(c: Mapping[str, Any]) -> QuantSpec:
-    q = c.get("quantization_config")
-    if not isinstance(q, Mapping) or not q:
+def _quant_glm(c: Mapping[str, JsonValue]) -> QuantSpec:
+    q = config_mapping(c.get("quantization_config", JsonNull.NULL))
+    if not q:
         # The A5 Flash release is served as the dequantised BF16 checkpoint:
         # the serve log reports no quantization signature and the 642.65 GB
         # shard set is exactly two bytes per logical parameter.
         return _quant_bf16(c, name="bf16_glm")
-    block = q.get("weight_block_size", [128, 128])
-    block = (int(block[0]), int(block[1]))
-    excludes = tuple(str(v) for v in (q.get("modules_to_not_convert") or ()))
+    raw_block = q.get("weight_block_size", [128, 128])
+    block_values = config_sequence(raw_block, "weight_block_size")
+    block = (wire_integer(block_values[0], "weight_block_size"), wire_integer(block_values[1], "weight_block_size"))
+    excludes = tuple(str(v) for v in config_sequence(q.get("modules_to_not_convert", JsonNull.NULL), "modules_to_not_convert"))
     return QuantSpec(
         name="fp8_dynamic",
         weight_format="fp8_e4m3", activation_format="fp8_e4m3",
@@ -278,9 +315,8 @@ def _quant_glm(c: Mapping[str, Any]) -> QuantSpec:
     )
 
 
-def _quant_kimi(c: Mapping[str, Any]) -> QuantSpec:
-    q = c.get("quantization_config")
-    q = q if isinstance(q, Mapping) else {}
+def _quant_kimi(c: Mapping[str, JsonValue]) -> QuantSpec:
+    q = config_mapping(c.get("quantization_config", JsonNull.NULL))
     return QuantSpec(
         name="mxfp4_routed_only",
         weight_format="bf16", activation_format="bf16",
@@ -288,10 +324,7 @@ def _quant_kimi(c: Mapping[str, Any]) -> QuantSpec:
         weight_block=(0, 0), expert_block=MX_EXPERT_BLOCK,
         scale_format="fp8_e8m0", scale_bytes=1.0,
         kv_dtype="bf16", index_dtype="bf16", index_scale_dtype="none",
-        category_overrides={
-            "routed_expert": _MXFP4_ROUTED_ACTIVATION,
-            "dspark_routed_expert": _MXFP4_ROUTED_ACTIVATION,
-        },
+        category_overrides=_MXFP4_ROUTED_OVERRIDES,
         exclusions=("attn", "mla", "kda", "shared_expert", "dense_mlp",
                     "latent_moe", "attn_res_proj",
                     "router", "lm_head", "embedding", "norm", "mhc",
@@ -337,122 +370,6 @@ def _quant_mxfp8() -> QuantSpec:
 
 
 
-def _quant_w8a8_dynamic() -> QuantSpec:
-    """Declared W8A8-DYNAMIC int8 recipe of the Qwen3.5-35B-A3B A5 checkpoint.
-
-    The checkpoint's ``quant_model_description.json`` marks every body layer's
-    attention projections and every routed expert gate/up/down as
-    ``W8A8_DYNAMIC`` (int8 weights, per-channel float32 ``weight_scale``,
-    dynamic per-token int8 activation quant).  Norms, embedding, ``lm_head``,
-    the GDN depthwise conv, vision and the whole MTP draft layer are ``FLOAT``
-    (bf16/fp32), so they must not be priced on an int8 GEMM row.
-
-    This is the declared runtime representation, not a kernel claim.  The int8
-    cube row is reached only when the op's *physical* identity is its compute
-    dtype (see :func:`mindie_sim.catalog.ops.compute_dtype_for`), so the
-    artifact's ``npu_quant_matmul_int8_w8a8_dynamic`` rows are asked for a W8A8
-    case and never for a bf16/mxfp8 one.
-    """
-    return QuantSpec(
-        name="W8A8_DYNAMIC",
-        weight_format="int8", activation_format="int8",
-        expert_weight_format="int8",
-        weight_block=(1, 1), expert_block=1,
-        scale_format="fp32", scale_bytes=FP32_SCALE_BYTES,
-        # QuantBatchMatmulV3 normal-caller execution ABI: one BF16 weight
-        # scale per output channel and one FLOAT dynamic scale per activation
-        # row.  The checkpoint storage remains per-channel FP32 (above); this
-        # runtime separation is not a general "all W8A8 is 2-byte" rule.
-        runtime_weight_scale_format="bf16", runtime_weight_scale_bytes=2.0,
-        runtime_activation_scale_format="fp32",
-        runtime_int8_weight_metadata="scale_only",
-        # The five INT8xINT8 QuantBatchMatmulV3 families return BF16; this is
-        # declared per source role, not a blanket quantized-projection rule.
-        category_overrides={
-            "gdn": {"output_format": "bf16"},
-            "dense_mlp": {"output_format": "bf16"},
-            "attn.qkv": {"output_format": "bf16"},
-            "attn.o": {"output_format": "bf16"},
-        },
-        kv_dtype="bf16", index_dtype="bf16", index_scale_dtype="none",
-        exclusions=("mtp", "norm", "router", "lm_head", "embedding", "mhc", "attn_res_proj",
-                    "compressor", "vision", "projector",
-                    "conv_weight_f32", "conv_weight_bf16"),
-        source=merge_source({
-            "quant_method": "w8a8_dynamic",
-            "activation_scheme": "dynamic",
-            "weight_scale": "per_channel_fp32",
-            "checkpoint": "Qwen3.5-35B-A3B-w8a8-mtp",
-        }),
-        notes=(
-            "measured A5 recipe: W8A8 int8 dynamic (per-channel fp32 weight scale, "
-            "per-token int8 activations)",
-            "body attention + routed expert projections are int8; MTP, norms, "
-            "embedding, LM head, conv and vision stay BF16/FP32",
-        ),
-    )
-
-def _quant_w4a8_dynamic() -> QuantSpec:
-    """Declared W4A8-DYNAMIC expert + W8A8-DYNAMIC linear recipe of GLM-5.3-W4A8.
-
-    The measured A3 checkpoint's ``quant_model_description.json`` carries three
-    classes: ``W4A8_DYNAMIC`` (233 472 entries) on the routed expert
-    gate/up/down matrices, ``W8A8_DYNAMIC`` (1 726 entries) on the attention,
-    shared-expert and first-dense matrices, and ``FLOAT`` (644 entries) on the
-    norms, router gates, embedding and LM head.  This is the declared runtime
-    representation of the *served* checkpoint, not a kernel claim: the int4
-    expert stream is priced through the measured W4A8 grouped/MC2 row when one
-    exists, and the int8 projections through the W8A8 row.
-
-    The per-channel FP32 weight scale is one value per output row, which is why
-    ``expert_block=1`` and the int4 byte model charges ``rows`` scales rather
-    than a 2-D block grid.
-    """
-    return QuantSpec(
-        name="W4A8_DYNAMIC",
-        weight_format="int8", activation_format="int8",
-        expert_weight_format="int4",
-        weight_block=(1, 1), expert_block=1,
-        scale_format="fp32", scale_bytes=FP32_SCALE_BYTES,
-        runtime_weight_scale_format="bf16",
-        runtime_weight_scale_bytes=BF16_SCALE_BYTES,
-        runtime_activation_scale_format="fp32",
-        runtime_int8_weight_metadata="scale_only",
-        category_overrides={
-            "routed_expert": {
-                "runtime_weight_scale_format": "fp32",
-                "runtime_weight_scale_bytes": FP32_SCALE_BYTES,
-            },
-        },
-        kv_dtype="bf16", index_dtype="bf16", index_scale_dtype="none",
-        exclusions=("mtp", "norm", "router", "lm_head", "embedding", "mhc", "attn_res_proj",
-                    "compressor", "vision", "projector",
-                    "conv_weight_f32", "conv_weight_bf16"),
-        source=merge_source({
-            "quant_method": "w4a8_dynamic",
-            "activation_scheme": "dynamic",
-            "expert_weight_scale": "per_channel_fp32",
-            "linear_weight_scale": "per_channel_fp32",
-            "checkpoint": "GLM-5.3-W4A8-INT",
-        }),
-        notes=(
-            "measured A3 recipe: W4A8_DYNAMIC routed experts (packed int4, "
-            "per-channel fp32 scale) + W8A8_DYNAMIC attention/shared/dense",
-            "MTP, norms, router, embedding and LM head stay BF16/FP32",
-        ),
-    )
-
-
-def _quant_fp16() -> QuantSpec:
-    return QuantSpec(
-        name="fp16", weight_format="fp16", activation_format="fp16",
-        expert_weight_format="fp16", kv_dtype="fp16", index_dtype="fp16",
-        index_scale_dtype="none", native_format="fp16",
-        exclusions=(), source=merge_source({"quantization": "none"}),
-        notes=("no weight quantization declared; compute and activation are FP16",),
-    )
-
-
 def _quant_w4a4_mxfp4(
     *, exclusions: tuple[str, ...] = _STANDARD_MXFP4_EXCLUSIONS,
 ) -> QuantSpec:
@@ -482,7 +399,7 @@ def _quant_w4a4_mxfp4(
 def _quant_mxfp4_all(
     *,
     exclusions: tuple[str, ...] = _STANDARD_MXFP4_EXCLUSIONS,
-    category_overrides: Mapping[str, Any] = (),
+    category_overrides: Slot[Mapping[str, JsonValue]] = EMPTY_SLOT,
 ) -> QuantSpec:
     return QuantSpec(
         name="MXFP4", weight_format="mxfp4", activation_format="fp8_e4m3",
@@ -494,7 +411,7 @@ def _quant_mxfp4_all(
         activation_scale_format="fp8_e8m0",
         activation_scale_pack=MX_EXPERT_SCALE_PACK,
         kv_dtype="bf16", index_dtype="bf16", index_scale_dtype="none",
-        category_overrides=category_overrides,
+        category_overrides=category_overrides_from_mapping(category_overrides.value_or({})),
         exclusions=exclusions,
         source=merge_source({
             "quant_method": "mxfp4",
@@ -521,11 +438,7 @@ def _quant_w4a8_mxfp() -> QuantSpec:
         activation_scale_format="fp8_e8m0",
         activation_scale_pack=MX_EXPERT_SCALE_PACK,
         kv_dtype="bf16", index_dtype="bf16", index_scale_dtype="none",
-        category_overrides={
-            "routed_expert": _MXFP4_ROUTED_ACTIVATION,
-            "dspark_routed_expert": _MXFP4_ROUTED_ACTIVATION,
-            "latent_moe": _MXFP8_LINEAR_OVERRIDE,
-        },
+        category_overrides=_MXFP8_LINEAR_MXFP4_EXPERTS,
         exclusions=_STANDARD_MXFP4_EXCLUSIONS,
         source=merge_source({
             "quant_method": "w4a8_mxfp",
@@ -553,11 +466,7 @@ def _quant_mxfp8_mxfp4() -> QuantSpec:
         activation_scale_format="fp8_e8m0",
         activation_scale_pack=MX_EXPERT_SCALE_PACK,
         kv_dtype="fp8_e4m3", index_dtype="fp8_e4m3", index_scale_dtype="fp8_e8m0",
-        category_overrides={
-            "routed_expert": _MXFP4_ROUTED_ACTIVATION,
-            "dspark_routed_expert": _MXFP4_ROUTED_ACTIVATION,
-            "latent_moe": _MXFP8_LINEAR_OVERRIDE,
-        },
+        category_overrides=_MXFP8_LINEAR_MXFP4_EXPERTS,
         exclusions=_STANDARD_MXFP4_EXCLUSIONS,
         source=merge_source({
             "quant_method": "quarot_msmodelslim_mxfp8_mxfp4",
@@ -574,97 +483,284 @@ def _quant_mxfp8_mxfp4() -> QuantSpec:
 
 
 def resolve_auto_va_quant(
-    model_spec: Any,
+    model_spec: ModelSpec,
     hardware_sku: str,
     *,
     context_tokens: int = 0,
 ) -> tuple[str, str, str]:
     """Resolve chip-matched structural ``(weight_quant, kv_dtype, indexer_dtype)``.
 
-    Window-compressed latent-MQA models (e.g. CSA2 compressed-KV) never coerce
-    target KV to INT8 on A2/A3; they retain their declared native float KV
-    format. K-pool indexers also retain native float on A2/A3. Missing native
-    dtypes fail closed rather than silently coercing to BF16.
+    Direct cache writers and the two-plane MLA prolog use the model stream's
+    dtype. Sparse MLA can use a quantizing cache writer. K-pool and
+    window-compressed indexers retain their native dtype on A2/A3.
     """
-    from mindie_agent.sim.catalog.hardware_family import normalize_hw_family
-
     del context_tokens
     hw = normalize_hw_family(str(hardware_sku or ""))
-    plans = tuple(getattr(model_spec, "layer_plans", ()) or ())
+    plans = tuple(model_spec.layer_plans or ())
     raw_native = str(
-        getattr(model_spec, "activation_dtype", None)
-        or getattr(model_spec, "weight_dtype", None)
+        model_spec.activation_dtype
+        or model_spec.weight_dtype
         or ""
     ).strip().lower()
     if not raw_native:
         raise ModelingError("auto_quant_native_dtype_missing")
     is_moe = (
-        int(getattr(model_spec, "num_experts", 0) or 0) > 1
-        or any(str(getattr(lp, "ffn", "")).lower() == "moe" for lp in plans)
+        int(model_spec.num_experts or 0) > 1
+        or any(str(lp.ffn).lower() == "moe" for lp in plans)
     )
-    has_kpool = any(int(getattr(lp, "index_kpool", 1) or 1) > 1 for lp in plans)
+    has_kpool = any(int(lp.index_kpool or 1) > 1 for lp in plans)
     is_window_compressed = any(
-        str(getattr(lp, "cache_kind", "")).lower() == "window_compressed"
-        or str(getattr(lp, "mla_variant", "")).lower() == "latent_mqa"
+        str(lp.cache_kind).lower() == "window_compressed"
+        or str(lp.mla_variant).lower() == "latent_mqa"
         for lp in plans
     )
+    has_direct_cache = any(
+        lp.attention == "gqa"
+        or (lp.attention == "mla" and not lp.mla_do_rope and lp.cache_kind == "dense")
+        for lp in plans
+    )
+    has_indexed_mla = any(lp.attention == "mla" and lp.owns_index_k for lp in plans)
+    has_quantized_kv_writer = not has_direct_cache and (has_indexed_mla or is_window_compressed)
     if hw == "a5":
-        return ("mxfp8_mxfp4" if is_moe else "mxfp8", "fp8_e4m3", "fp8_e4m3")
+        kv_dtype = "fp8_e4m3" if has_quantized_kv_writer else raw_native
+        # QSA writes pooled GQA keys without conversion. Region CSA, identified
+        # by its candidate-block geometry, can convert keys for its own cache.
+        has_direct_pooled_index_writer = any(
+            lp.attention == "gqa"
+            and (lp.indexer or lp.owns_index_k)
+            and lp.index_kpool_compress
+            and lp.index_kpool > 1
+            and not (
+                lp.candidate_block_size == lp.index_kpool
+                and lp.candidate_topk_blocks > 0
+                and (lp.index_topk <= 0
+                     or lp.candidate_topk_blocks * lp.candidate_block_size == lp.index_topk)
+            )
+            for lp in plans
+        )
+        idx_dtype = raw_native if has_direct_pooled_index_writer else "fp8_e4m3"
+        return ("mxfp8_mxfp4" if is_moe else "mxfp8", kv_dtype, idx_dtype)
     if hw in {"a2", "a3"}:
-        # Window-compressed latent MQA (CSA2) does NOT support INT8 KV on A2/A3.
-        kv_dtype = raw_native if is_window_compressed else "int8"
+        kv_dtype = "int8" if has_quantized_kv_writer and not is_window_compressed else raw_native
         idx_dtype = raw_native if (has_kpool or is_window_compressed) else "int8"
         return ("w4a8" if is_moe else "w8a8", kv_dtype, idx_dtype)
     return (raw_native, raw_native, raw_native)
 
 
-#: Explicit quantization presets a case may declare on a catalog model.
-QUANTIZATION_PRESETS: dict[str, Any] = {
-    "fp8": _quant_mxfp8,
-    "w8a8_mxfp8": _quant_mxfp8,
-    "w8a8-mxfp8": _quant_mxfp8,
-    "mxfp8": _quant_mxfp8,
-    "fp8_mxfp8": _quant_mxfp8,
-    "mxfp8_mxfp4": _quant_mxfp8_mxfp4,
-    "mxfp8+mxfp4": _quant_mxfp8_mxfp4,
-    "quarot_mxfp8_mxfp4": _quant_mxfp8_mxfp4,
-    "w4a8_mxfp": _quant_w4a8_mxfp,
-    "w4a8-mxfp": _quant_w4a8_mxfp,
-    "w4a8_mxfp4": _quant_w4a8_mxfp,
-    "w4a8-mxfp4": _quant_w4a8_mxfp,
-    "mxfp4_w4a8": _quant_w4a8_mxfp,
-    "mxfp4": _quant_mxfp4_all,
-    "w4a4_mxfp4": _quant_w4a4_mxfp4,
-    "w4a4-mxfp4": _quant_w4a4_mxfp4,
-    "mxfp4_all": lambda: _quant_mxfp4_all(
+QuantNumericFamily = Literal["float", "int", "fp8", "mxfp4", "mxfp8", "mxfp8_mxfp4"]
+_INT4_BITS = 4
+_INT8_BITS = 8
+_FLOAT16_BITS = 16
+_FP8_BLOCK = 128
+_PACKED_INT_GROUP = 128
+_RECIPE_AXES = re.compile(r"w([1-9][0-9]?)a([1-9][0-9]?)(?:c([1-9][0-9]?))?(?:_([a-z0-9]+))?")
+_FLOAT_RECIPES = frozenset({"bf16", "fp16", "fp32"})
+
+# These aliases describe named recipes whose geometry includes more than bit widths.
+_RECIPE_ALIASES = MappingProxyType({
+    "int8": "w8a8",
+    "c8": "w8a8",
+    "fp8_dynamic": "fp8",
+    "w8a8_mxfp": "mxfp8",
+    "w8a8_mxfp8": "mxfp8",
+    "mxfp8+mxfp4": "mxfp8_mxfp4",
+    "quarot_mxfp8_mxfp4": "mxfp8_mxfp4",
+    "w4a8_mxfp4": "w4a8_mxfp",
+    "mxfp4_w4a8": "w4a8_mxfp",
+})
+_MX_RECIPES: Mapping[str, tuple[QuantNumericFamily, Callable[[], QuantSpec]]] = MappingProxyType({
+    "mxfp8": ("mxfp8", _quant_mxfp8),
+    "mxfp8_mxfp4": ("mxfp8_mxfp4", _quant_mxfp8_mxfp4),
+    "w4a8_mxfp": ("mxfp8_mxfp4", _quant_w4a8_mxfp),
+    "mxfp4": ("mxfp4", _quant_mxfp4_all),
+    "w4a4_mxfp4": ("mxfp4", _quant_w4a4_mxfp4),
+    "mxfp4_all": ("mxfp4", lambda: _quant_mxfp4_all(
         exclusions=(),
-        category_overrides={"lm_head": {"weight_format": "bf16", "activation_format": "bf16"}},
-    ),
-    "fp8_dynamic+mxfp4_experts": lambda: _quant_deepseek({}, v41=True),
-    "mxfp4_routed_only": lambda: _quant_kimi({}),
-    "w8a8_dynamic": _quant_w8a8_dynamic,
-    "w8a8": _quant_w8a8_dynamic,
-    "w8a8_int8": _quant_w8a8_dynamic,
-    "int8": _quant_w8a8_dynamic,
-    "w4a8_dynamic": _quant_w4a8_dynamic,
-    "w4a8": _quant_w4a8_dynamic,
-    "w4a8-int8": _quant_w4a8_dynamic,
-    "bf16": lambda: _quant_bf16({}, name="bf16"),
-    "fp16": _quant_fp16,
-}
+        category_overrides=Slot.of({"lm_head": {"weight_format": "bf16", "activation_format": "bf16"}}),
+    )),
+    "mxfp4_routed_only": ("mxfp4", lambda: _quant_kimi({})),
+})
+
+# Display examples and stable spellings for the catalog serialization and CLI.
+# Parsing uses the grammar and the recipe's stack support.
+QUANTIZATION_PRESETS = frozenset({
+    *_FLOAT_RECIPES, *_RECIPE_ALIASES, *_MX_RECIPES,
+    "w4a4", "w4a8", "w4a8_dynamic", "w4a8c8", "w4a16", "w8a16",
+    "w8a8", "w8a8_dynamic", "w8a8_static", "w8a8_int8", "w8a8c8", "fp8",
+    "w8a8-mxfp8", "w4a8-mxfp", "w4a8-mxfp4", "w4a4-mxfp4", "w4a8-int8",
+})
 
 
-def quant_preset(name: str, *, model=None) -> QuantSpec:
-    """Resolve a case-declared quantization preset; unknown names are refused."""
-    del model
-    key = str(name or "").strip().lower()
-    builder = QUANTIZATION_PRESETS.get(key)
-    if builder is None:
-        raise ValueError(f"quantization_preset_unknown:{name}")
-    return builder()
+@dataclass(frozen=True, slots=True)
+class QuantRecipe:
+    """Tensor representation declared by a recipe and its projection policy key."""
+
+    spec: QuantSpec
+    numeric_family: QuantNumericFamily
+    projection_preset: str
+    cache_bits: Slot[int] = EMPTY_SLOT
+
+    @property
+    def weight_dtype(self) -> str:
+        return self.spec.weight_format
+
+    @property
+    def activation_dtype(self) -> str:
+        return self.spec.activation_format
+
+    @property
+    def kv_dtype(self) -> str:
+        return self.spec.kv_dtype
+
+    @property
+    def weight_bytes(self) -> float:
+        return dtype_bytes(self.weight_dtype)
+
+    @property
+    def activation_bytes(self) -> float:
+        return dtype_bytes(self.activation_dtype)
+
+    @property
+    def kv_bytes(self) -> float:
+        return dtype_bytes(self.kv_dtype)
 
 
-def _quant_bf16(c: Mapping[str, Any], *, name: str) -> QuantSpec:
+def _float_quant(dtype: str) -> QuantSpec:
+    return QuantSpec(
+        name=dtype, weight_format=dtype, activation_format=dtype, expert_weight_format=dtype,
+        kv_dtype=dtype, index_dtype=dtype, index_scale_dtype="none", native_format=dtype,
+        source=merge_source({"quantization": "none"}),
+    )
+
+
+def _fp8_quant() -> QuantSpec:
+    return QuantSpec(
+        name="fp8", weight_format="fp8_e4m3", activation_format="fp8_e4m3",
+        expert_weight_format="fp8_e4m3", weight_block=(_FP8_BLOCK, _FP8_BLOCK),
+        expert_block=_FP8_BLOCK, scale_format="fp32", scale_bytes=FP32_SCALE_BYTES,
+        activation_group_size=_FP8_BLOCK, activation_scale_format="fp32",
+        kv_dtype="bf16", index_dtype="bf16", index_scale_dtype="none",
+        exclusions=_STANDARD_MXFP4_EXCLUSIONS,
+        source=merge_source({"quant_method": "fp8_dynamic"}),
+    )
+
+
+def _integer_recipe(
+    widths: tuple[int, int], mode: str, native_dtype: str,
+) -> LookupResult[QuantRecipe]:
+    w, a = widths
+    if (
+        w not in {_INT4_BITS, _INT8_BITS}
+        or a not in {_INT4_BITS, _INT8_BITS, _FLOAT16_BITS}
+        or (a == _INT4_BITS and w != _INT4_BITS)
+        or (mode == "static" and widths != (_INT8_BITS, _INT8_BITS))
+        or (mode == "laos" and widths != (_INT4_BITS, _INT4_BITS))
+        or mode not in {"", "static", "dynamic", "laos", "int8"}
+    ):
+        return LookupResult.miss()
+
+    weight_only = a == _FLOAT16_BITS
+    if weight_only and native_dtype not in {"bf16", "fp16"}:
+        return LookupResult.miss()
+    weight_dtype = f"int{w}"
+    activation_dtype = native_dtype if weight_only else f"int{a}"
+    base = f"w{w}a{a}"
+    # The stack uses the W4A16 projection family for weight-only kernels.
+    projection = "w4a16" if weight_only else base
+    if mode == "static":
+        projection = f"{base}_static"
+    group = 1 if widths == (_INT8_BITS, _INT8_BITS) else _PACKED_INT_GROUP
+    scale_dtype = native_dtype if weight_only else "fp32"
+    name = base
+    if a == _INT8_BITS:
+        name = f"{base}_static" if mode == "static" else f"{base}_dynamic"
+    per_channel = group == 1
+    spec = QuantSpec(
+        name=name.upper(), weight_format=weight_dtype, activation_format=activation_dtype,
+        expert_weight_format=weight_dtype, native_format=native_dtype,
+        weight_block=(1, group), expert_block=group,
+        scale_format=scale_dtype, scale_bytes=dtype_bytes(scale_dtype),
+        kv_dtype=native_dtype, index_dtype=native_dtype, index_scale_dtype="none",
+        exclusions=_STANDARD_MXFP4_EXCLUSIONS,
+        activation_scale_format="" if weight_only else "fp32",
+        runtime_weight_scale_format=native_dtype if per_channel else "",
+        runtime_weight_scale_bytes=dtype_bytes(native_dtype) if per_channel else 0.0,
+        runtime_activation_scale_format="fp32" if per_channel else "",
+        runtime_int8_weight_metadata="scale_only" if per_channel else "",
+        source=merge_source({"quant_method": projection, "recipe_source": "explicit_preset"}),
+    )
+    return LookupResult.hit(QuantRecipe(spec, "int", projection))
+
+
+def lookup_quant_recipe(raw: str, *, native_dtype: str = "bf16") -> LookupResult[QuantRecipe]:
+    """Recognize recipe labels in metadata that can also carry arbitrary names."""
+    key = raw.strip().lower().replace("-", "_")
+    key = _RECIPE_ALIASES.get(key, key)
+    match = _RECIPE_AXES.fullmatch(key)
+    cache_bits = None
+    if match is not None and match[3] is not None:
+        cache_bits = int(match[3])
+        if cache_bits != _INT8_BITS:
+            return LookupResult.miss()
+        base = f"w{match[1]}a{match[2]}"
+        key = f"{base}_{match[4]}" if match[4] else base
+        key = _RECIPE_ALIASES.get(key, key)
+
+    if key in _FLOAT_RECIPES:
+        return LookupResult.hit(QuantRecipe(_float_quant(key), "float", ""))
+    if key == "fp8":
+        recipe = QuantRecipe(_fp8_quant(), "fp8", key)
+    elif key in _MX_RECIPES:
+        family, build = _MX_RECIPES[key]
+        recipe = QuantRecipe(build(), family, key)
+    elif match is not None:
+        result = _integer_recipe((int(match[1]), int(match[2])), match[4] or "", native_dtype)
+        if not result.found:
+            return result
+        recipe = result.value
+    else:
+        return LookupResult.miss()
+
+    if cache_bits is None:
+        return LookupResult.hit(recipe)
+    cache_tag = f"C{cache_bits}"
+    source = dict(recipe.spec.source)
+    source.update(kv_cache_tag=cache_tag, kv_scale_dtype="fp32", kv_offset_dtype="int8")
+    return LookupResult.hit(replace(
+        recipe, cache_bits=Slot.of(cache_bits),
+        spec=replace(
+            recipe.spec, name=raw.strip().upper().replace("-", "_"),
+            kv_dtype="int8", source=merge_source(source),
+        ),
+    ))
+
+
+def parse_quant_recipe(
+    raw: str, *, hardware: str = "", native_dtype: str = "bf16",
+) -> QuantRecipe:
+    """Parse the declared precision axes and validate their stack support."""
+    result = lookup_quant_recipe(raw, native_dtype=native_dtype)
+    if not result.found:
+        key = raw.strip().lower().replace("-", "_")
+        code = "quantization_recipe_unsupported" if _RECIPE_AXES.fullmatch(key) else "quantization_preset_unknown"
+        raise ValueError(f"{code}:{raw}")
+    recipe = result.value
+    if (
+        recipe.numeric_family not in {"float", "int"}
+        and hardware
+        and normalize_hw_family(hardware) in {"a2", "a3"}
+    ):
+        raise ModelingError(f"quant_unsupported_on_hardware:{hardware}:{raw}")
+    return recipe
+
+
+def quant_preset(name: str, *, model: Slot[ModelSpec] = EMPTY_SLOT) -> QuantSpec:
+    """Build a quantization specification from a declared recipe."""
+    native_dtype = model.value.quant.value.native_format if model.present and model.value.quant.present else "bf16"
+    return parse_quant_recipe(name, native_dtype=native_dtype).spec
+
+
+def _quant_bf16(c: Mapping[str, JsonValue], *, name: str) -> QuantSpec:
     return QuantSpec(
         name=name, weight_format="bf16", activation_format="bf16",
         expert_weight_format="bf16", kv_dtype="bf16",

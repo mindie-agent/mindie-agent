@@ -18,6 +18,11 @@
 """
 from dataclasses import dataclass, field
 
+from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import JsonTree
+
+from ..runtime.host_submission import ScheduledIteration
+
 
 @dataclass
 class StepTotals:
@@ -46,8 +51,11 @@ class StepTotals:
     first_delivery_ms: float | None = None
     last_delivery_ms: float | None = None
 
-    def record(self, step):
-        duration = step.completion.time - step.start_ms
+    def record(self, step: ScheduledIteration) -> None:
+        ready_ms, device_ms = step.completion.time, step.device_complete.time
+        if ready_ms is None or device_ms is None:
+            raise ModelingError("scheduled_iteration_incomplete")
+        duration = ready_ms - step.start_ms
         self.steps += 1
         self.valid_tokens += step.valid_tokens
         self.padded_tokens += step.padded_tokens
@@ -55,31 +63,18 @@ class StepTotals:
         self.duration_sum_ms += duration
         self.duration_min_ms = min(self.duration_min_ms, duration)
         self.duration_max_ms = max(self.duration_max_ms, duration)
-        self.device_duration_sum_ms += step.device_complete.time - step.start_ms
+        self.device_duration_sum_ms += device_ms - step.start_ms
         # Execution.add writes two per-request Event maps. Consume their
         # sources directly; never infer a split from event names or from an
         # assembly-side graph scan. The merged ``commits`` mapping is retained
         # only as a compatibility view, and any request present only there is
         # explicitly unclassified rather than guessed.
-        declared_map = getattr(step, "declared_commits", None)
-        fallback_map = getattr(step, "fallback_commits", None)
-        if declared_map is None or fallback_map is None:
-            declared_items = []
-            fallback_items = []
-            unclassified_items = list(step.commits.items())
-        else:
-            declared_items = list(declared_map.items())
-            fallback_items = list(fallback_map.items())
-            known = set(declared_map) | set(fallback_map)
-            unclassified_items = [
-                (request, event) for request, event in step.commits.items()
-                if request not in known]
-        declared = [event for _, event in declared_items]
-        fallback = [event for _, event in fallback_items]
-        unclassified = [event for _, event in unclassified_items]
-        commits = [event.time for event in declared]
-        completions = [event.time for event in fallback]
-        unclassified_times = [event.time for event in unclassified]
+        declared_map, fallback_map = step.declared_commits, step.fallback_commits
+        known = declared_map.keys() | fallback_map.keys()
+        commits = [event.time for event in declared_map.values()]
+        completions = [event.time for event in fallback_map.values()]
+        unclassified_times = [event.time for request, event in step.commits.items()
+                              if request not in known]
         commit_sequences = {event.sequence for event in step.commits.values()}
         host_events = [
             event for event in step.host_results.values()
@@ -88,7 +83,7 @@ class StepTotals:
         deliveries = [event.time for event in step.client_deliveries.values()]
         self.request_commits += len(commits)
         self.fallback_completions += len(completions)
-        self.unclassified_commits += len(unclassified)
+        self.unclassified_commits += len(unclassified_times)
         self.merged_commits += len(step.commits)
         self.host_results += len(host)
         self.client_deliveries += len(deliveries)
@@ -101,22 +96,18 @@ class StepTotals:
             event.time is not None for event in step.commits.values())
         self.completed_host_results += sum(value is not None for value in host)
         self.completed_client_deliveries += sum(value is not None for value in deliveries)
-        commits = [value for value in commits if value is not None]
-        completions = [value for value in completions if value is not None]
-        host = [value for value in host if value is not None]
-        deliveries = [value for value in deliveries if value is not None]
-        for value in commits:
+        for value in (time for time in commits if time is not None):
             self.first_commit_ms = (value if self.first_commit_ms is None
                                     else min(self.first_commit_ms, value))
             self.last_commit_ms = (value if self.last_commit_ms is None
                                    else max(self.last_commit_ms, value))
-        for value in deliveries:
+        for value in (time for time in deliveries if time is not None):
             self.first_delivery_ms = (value if self.first_delivery_ms is None
                                       else min(self.first_delivery_ms, value))
             self.last_delivery_ms = (value if self.last_delivery_ms is None
                                      else max(self.last_delivery_ms, value))
 
-    def to_dict(self):
+    def to_dict(self) -> dict[str, JsonTree]:
         return {"steps": self.steps, "valid_tokens": self.valid_tokens,
                 "padded_tokens": self.padded_tokens, "operators": self.operators,
                 "duration_ms": {"sum": self.duration_sum_ms,
@@ -151,23 +142,27 @@ class StepTotals:
 @dataclass
 class StepSummary:
     total: StepTotals = field(default_factory=StepTotals)
-    groups: dict = field(default_factory=dict)
-    selections: dict = field(default_factory=dict)
+    groups: dict[tuple[str, str, int | None], StepTotals] = field(default_factory=dict)
+    selections: dict[tuple[str, int | str, str, str, str], tuple[int, int]] = field(default_factory=dict)
 
-    def record(self, step):
+    def record(self, step: ScheduledIteration) -> None:
         self.total.record(step)
-        key = step.mode, step.replay_scope, step.graph_bucket
-        self.groups.setdefault(key, StepTotals()).record(step)
-        seen = set()
+        bucket = step.graph_bucket.value if step.graph_bucket.present else None
+        group = step.mode, step.replay_scope, bucket
+        self.groups.setdefault(group, StepTotals()).record(step)
+        seen: set[tuple[str, int | str, str, str, str]] = set()
         for decision in step.implementation_selections:
-            key = (decision["selector"], decision["case"], decision["implementation"],
-                   decision["coverage"], decision["model_scope"])
-            counts = self.selections.setdefault(key, [0, 0])
-            counts[0] += key not in seen
-            counts[1] += 1
+            match (decision["selector"], decision["case"], decision["implementation"],
+                   decision["coverage"], decision["model_scope"]):
+                case (str(selector), (int() | str()) as case_id, str(implementation), str(coverage), str(model_scope)):
+                    key = selector, case_id, implementation, coverage, model_scope
+                case _:
+                    raise ModelingError("implementation_selection_identity_invalid")
+            steps, calls = self.selections.get(key, (0, 0))
+            self.selections[key] = (steps + int(key not in seen), calls + 1)
             seen.add(key)
 
-    def to_dict(self):
+    def to_dict(self) -> dict[str, JsonTree]:
         return {"unit": "replica_microbatch", "total": self.total.to_dict(),
                 "groups": [{"mode": mode, "replay_scope": scope, "graph_bucket": bucket,
                             **totals.to_dict()}

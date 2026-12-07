@@ -18,7 +18,12 @@
 [Timeouts & Locks] Virtual events only; O(outstanding requests) live address state.
 [Side-Effect Policy] Submits tasks only to the caller's engine.
 """
+from __future__ import annotations
+
+from collections.abc import Sequence
 from dataclasses import dataclass
+
+from .engine import Engine, Event
 
 
 @dataclass(frozen=True)
@@ -36,10 +41,10 @@ class QueuedStore:
     outstanding: int
     response_ms: float
     row_control_ms: float = 0.0
-    issue_placement: tuple[int, ...] = ()
+    issue_placement: Sequence[int] = ()
     issue_quota_resource: str = ""
 
-    def start(self, engine, name, ready, *, owner=""):
+    def start(self, engine: Engine, name: str, ready: Event, *, owner: str = "") -> Event:
         outstanding = int(self.outstanding)
         granule = int(self.granule_bytes)
         rows = int(self.rows)
@@ -53,11 +58,14 @@ class QueuedStore:
         if not count:
             return engine.submit(name + ":empty", after=(ready,), owner=owner)
         complete = engine.future(name + ":queue_complete")
-        last_by_granule = {}
+        last_by_granule: dict[int, Event] = {}
         issue_tail = ready
         issued, pending = 0, 0
 
-        def issue():
+        def drain(_event: Event) -> None:
+            engine.resolve(complete)
+
+        def issue() -> None:
             nonlocal issued, pending, issue_tail
             index = issued
             issued += 1
@@ -72,7 +80,7 @@ class QueuedStore:
             submitted = engine.submit(
                 f"{name}:request{index}:issue", issue_work,
                 after=(issue_tail,), caps={self.issue_resource: self.issue_rate * self.participants},
-                placement={self.issue_resource: self.issue_placement} if self.issue_placement else None,
+                placement={self.issue_resource: self.issue_placement} if self.issue_placement else {},
                 coupled=bool(self.issue_quota_resource),
                 owner=owner,
             )
@@ -83,7 +91,7 @@ class QueuedStore:
             dependencies = (submitted,) + tuple(last_by_granule[key] for key in keys
                                                if key in last_by_granule)
 
-            def retire(event):
+            def retire(event: Event) -> None:
                 nonlocal pending
                 pending -= 1
                 for key in keys:
@@ -93,7 +101,7 @@ class QueuedStore:
                     issue()
                 elif not pending:
                     engine.submit(name + ":drain", after=(issue_tail,),
-                                  on_complete=lambda _: engine.resolve(complete), owner=owner)
+                                  on_complete=drain, owner=owner)
 
             response = engine.submit(
                 f"{name}:store:request{index}:response",

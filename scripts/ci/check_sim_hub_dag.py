@@ -34,7 +34,7 @@ LAYER_PATHS = (
     ("ir/", "schema/"),
     (
         "catalog/", "backends/", "primitives/", "coverage/", "model_catalog.py",
-        "hardware_derivation.py", "custom_hardware.py", "feature_mechanisms.py",
+        "hardware_derivation.py", "custom_hardware.py", "feature_mechanisms.py", "workload/",
     ),
     (
         "hub/__init__.py", "hub/hardware_env.py", "hub/abi_resolver.py", "hub/quant_resolver.py",
@@ -77,6 +77,7 @@ SINGLETON_NAMES = {
 }
 RULE_NAMES = {
     "D1": "UPWARD_LAYER_VIOLATION",
+    "D1_IR_SCHEMA_VIOLATION": "D1_IR_SCHEMA_VIOLATION",
     "D2": "LEAF_UPWARD_SINGLETON_VIOLATION",
     "D3": "REWRITE_OPT_ISOLATION_VIOLATION",
     "D4": "ORIGIN_PURITY_VIOLATION",
@@ -86,6 +87,7 @@ RULE_NAMES = {
     "D8": "CALIBRATION_FIREWALL_VIOLATION",
     "D9": "SINGLE_ABI_BINDING_OWNER",
     "A1": "ABI_DATA_PURITY",
+    "SIM-PURITY-01": "OBLIGATION_DERIVER_FRONTEND_IMPORT",
 }
 
 PROFILER = "mindie_agent.profiler"
@@ -98,44 +100,7 @@ OFFLINE_PACKAGES = tuple(f"{SIM}.{name}" for name in (
 ))
 LEGACY_ABI_NAMES = {"bind_native_call", "IMPLEMENTATIONS", "physical_recipe_registry", "RecipeBook"}
 LEGACY_ABI_TOKENS = tuple(name.encode() for name in LEGACY_ABI_NAMES)
-# Decrease these call-site budgets as each consumer migrates.
-ABI_BINDING_ALLOWLIST: dict[str, dict[str, int]] = {
-    "hub.lowering": {"bind_native_call": 2},
-    "hub.spine": {"RecipeBook": 2},
-    "prediction.api": {"RecipeBook": 2},
-    "prediction.call_builders": {"RecipeBook": 2},
-    "prediction.execution.layer_runs": {"bind_native_call": 2},
-    "prediction.execution.runner": {"RecipeBook": 3},
-    "prediction.fusion.bridge": {"RecipeBook": 2},
-    "prediction.fusion.pool": {"RecipeBook": 4},
-    "prediction.graph_analysis": {"bind_native_call": 2},
-    "prediction.native_binding": {"bind_native_call": 2},
-    "prediction.network.peaks": {"bind_native_call": 2},
-    "prediction.operators.contracts": {"RecipeBook": 2},
-    "prediction.operators.diffusion.registry": {"IMPLEMENTATIONS": 2},
-    "prediction.operators.grouped_moe.call_grouped": {"RecipeBook": 2},
-    "prediction.operators.grouped_moe.call_grouped_source": {"RecipeBook": 1},
-    "prediction.operators.hyper_connections.lowrank_hc_vector": {"physical_recipe_registry": 1},
-    "prediction.operators.hyper_connections.native_fusion": {"RecipeBook": 1},
-    "prediction.operators.linear_attention": {"physical_recipe_registry": 1},
-    "prediction.operators.linear_attention.call_gdn": {"RecipeBook": 2},
-    "prediction.operators.moe_routing.moe_gating_fusion": {"physical_recipe_registry": 1},
-    "prediction.operators.moe_routing.moe_init_instructions": {"physical_recipe_registry": 1},
-    "prediction.operators.mx_quant_matrix.family_gate_up_situ_mxfp4": {"RecipeBook": 1},
-    "prediction.operators.mx_quant_matrix.mxfp4_supply": {"RecipeBook": 1},
-    "prediction.operators.mx_quant_matrix.mxfp8_grouped": {"physical_recipe_registry": 1},
-    "prediction.operators.recipe_book": {"RecipeBook": 9, "physical_recipe_registry": 1},
-    "prediction.operators.recurrent.recover_ssm_commit": {"bind_native_call": 2},
-    "prediction.program": {"RecipeBook": 1},
-    "prediction.program.implementation_registry": {"IMPLEMENTATIONS": 6},
-    "prediction.program.recipes": {"RecipeBook": 1},
-    "prediction.rewrite": {"RecipeBook": 2},
-    "prediction.spine": {"IMPLEMENTATIONS": 2, "RecipeBook": 2},
-    "prediction.structure_graph": {"bind_native_call": 3},
-    "public.environment": {"RecipeBook": 9},
-    "public.formula_sdk": {"RecipeBook": 2},
-    "rewrite.oracle": {"RecipeBook": 5},
-}
+ABI_BINDING_ALLOWLIST: dict[str, dict[str, int]] = {}
 ABI_TIMING_KEY = re.compile(
     r"latency|duration|elapsed|time_us|time_ms|cost_ms|bw_gbps|bandwidth|throughput|"
     r"tflops|tops|rate|slope|intercept|alpha|beta|fit|calibrat|p50|p95|p99|"
@@ -147,12 +112,12 @@ ALL_LEAF_FAMILIES: frozenset[str] = frozenset({
     "attention", "causal_conv", "collectives", "diffusion", "grouped_moe",
     "hyper_connections", "kda", "linear_attention", "matrix", "mc2",
     "mla", "mla_prolog", "moe_routing", "moe_transport", "mx_quant_matrix",
-    "paged_mla", "recurrent", "rotary", "sharedkv", "sparse_indexer", "vector",
+    "paged_mla", "recurrent", "rotary", "sharedkv", "sparse_indexer", "triton", "vector",
 })
 
 # Monotonic Gate-Ratchet set: grows as each Phase 2 shard (L1a..L4c) lands.
 # Never shrink; `--strict-leaf-purity` requires REFACTORED_LEAF_FAMILIES == ALL_LEAF_FAMILIES.
-REFACTORED_LEAF_FAMILIES: frozenset[str] = frozenset({"rotary"})
+REFACTORED_LEAF_FAMILIES: frozenset[str] = ALL_LEAF_FAMILIES
 
 _FORBIDDEN_LEAF_ATTRS = frozenset({"metadata", "kernel_params", "additional_config"})
 _FORBIDDEN_LEAF_RECEIVERS = frozenset({"metadata", "meta", "additional_config", "kernel_params"})
@@ -372,17 +337,32 @@ def extract(
     nodes: list[ast.AST] = [tree]
     parents: dict[ast.AST, ast.AST] = {}
     imports = []
+    ast_type = ast.AST
+    list_type = list
+    leaves = _AST_LEAVES
+    tokens = _AST_TOKENS
+    imp_types = _AST_IMPORTS
     for parent in nodes:
-        if type(parent) in _AST_LEAVES:
+        if type(parent) in leaves:
             continue
-        for child in ast.iter_child_nodes(parent):
-            kind = type(child)
-            if kind in _AST_TOKENS:
-                continue
-            nodes.append(child)
-            parents[child] = parent
-            if kind in _AST_IMPORTS:
-                imports.append(child)
+        for field_name in parent._fields:
+            field_val = getattr(parent, field_name, None)
+            if type(field_val) is list_type:
+                for child in field_val:
+                    if isinstance(child, ast_type):
+                        kind = type(child)
+                        if kind not in tokens:
+                            nodes.append(child)
+                            parents[child] = parent
+                            if kind in imp_types:
+                                imports.append(child)
+            elif isinstance(field_val, ast_type):
+                kind = type(field_val)
+                if kind not in tokens:
+                    nodes.append(field_val)
+                    parents[field_val] = parent
+                    if kind in imp_types:
+                        imports.append(field_val)
     aliases = import_names(imports, package)
     allow_relative_table = path.name in {"__init__.py", "implementation_registry.py"}
     scan_singletons = within(module, f"{SIM}.prediction.operators")
@@ -391,6 +371,12 @@ def extract(
     importer_names.update({"__import__", "import_module"})
     edges: set[Edge] = set()
     singletons: set[Edge] = set()
+    phase_inventory = {
+        item for stmt in tree.body
+        if module == f"{SIM}.schema.export_format" and isinstance(stmt, ast.AnnAssign)
+        and dotted(stmt.target) == "PHASE_WIDE_MODULES" and isinstance(stmt.value, ast.Tuple)
+        for item in stmt.value.elts if isinstance(item, ast.Constant)
+    }
     for node in nodes:
         match node:
             case ast.Import() | ast.ImportFrom():
@@ -416,6 +402,8 @@ def extract(
             case ast.Constant(value=str() as value) if value.startswith(SIM) or (
                 allow_relative_table and value.startswith(".")
             ):
+                if node in phase_inventory:
+                    continue
                 if target := table_target(node, parents[node], package, modules, allow_relative_table):
                     checking = contexts(node, parents, aliases)[1]
                     edges.add(Edge(module, node.lineno, target, "module_table", checking))
@@ -638,8 +626,11 @@ def forbidden_rules(edge: Edge, layers: dict[str, int]) -> list[str]:
         within(edge.src, PROFILER) and within(target, SIM)
         or src in range(6) and any(within(target, package) for package in OFFLINE_PACKAGES)
     )
+    firewall |= within(edge.src, f"{SIM}.schema") and within(target, PROFILER)
     rules = ["D8"] if firewall else []
-    if impure_ir or (src is not None and dst is not None and src < dst):
+    if within(edge.src, f"{SIM}.ir") and within(target, f"{SIM}.schema"):
+        rules.append("D1_IR_SCHEMA_VIOLATION")
+    elif impure_ir or (src is not None and dst is not None and src < dst):
         rules.append("D1")
     if src is not None and dst is not None:
         rules.extend(special_rules(edge, src, dst))
@@ -682,6 +673,33 @@ def ancestor_packages(module: str, packages: set[str]) -> list[str]:
         candidate for idx in range(3, len(parts))
         if (candidate := ".".join(parts[:idx])) in packages
     ]
+
+
+def obligation_deriver_imports(root: Path) -> Iterator[Edge]:
+    """Follow local imports reachable from the source-obligation owner."""
+    owner = f"{SIM}.catalog.obligation_deriver"
+    banned = tuple(f"{SIM}.{part}" for part in (
+        "prediction", "hub", "rewrite", "optimization", "public", "export", "cli",
+    ))
+    modules = {module_name(path, root): path for path in (root / "mindie_agent").rglob("*.py")}
+    if owner not in modules:
+        return
+    packages = {name for name, path in modules.items() if path.name == "__init__.py"}
+    pending = [owner, *ancestor_packages(owner, packages)]
+    visited = set(pending)
+    while pending:
+        source = pending.pop()
+        path = modules[source]
+        edges, _ = extract(ast.parse(path.read_bytes(), filename=str(path)), source, path, modules.keys())
+        for edge in sorted(edges):
+            target = f"{edge.dst}.{edge.member}" if edge.member else edge.dst
+            if any(within(target, package) for package in banned):
+                yield edge
+                continue
+            for dependency in (edge.dst, *ancestor_packages(edge.dst, packages)):
+                if dependency in modules and dependency not in visited:
+                    visited.add(dependency)
+                    pending.append(dependency)
 
 
 def audit(root: Path, phase: Literal["hub", "all"], strict_leaf_purity: bool = False) -> dict:
@@ -748,6 +766,10 @@ def audit(root: Path, phase: Literal["hub", "all"], strict_leaf_purity: bool = F
     if strict_leaf_purity and remaining_leaf_families:
         errors.append("D7 ratchet incomplete: " + ", ".join(remaining_leaf_families))
     forbidden.extend(abi_binding_findings(abi_uses, strict_leaf_purity))
+    try:
+        forbidden.extend(finding(edge, "SIM-PURITY-01") for edge in obligation_deriver_imports(root))
+    except (SyntaxError, ImportError) as error:
+        errors.append(str(error))
     data = root / SIM_PATH / "_data"
     if data.is_dir():
         forbidden.extend(abi_data_findings(data / "abi"))
@@ -834,7 +856,8 @@ def self_test() -> None:
             path = root / SIM_PATH / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(source, encoding="utf-8")
-        hub = audit(root, "hub")
+        with patch(f"{__name__}.REFACTORED_LEAF_FAMILIES", frozenset({"rotary"})):
+            hub = audit(root, "hub")
         all_layers = audit(root, "all", strict_leaf_purity=True)
         assert hub["status"] == "FAIL" and all_layers["status"] == "FAIL"
         assert hub["hub_sccs"] == [(f"{SIM}.export.wire", f"{SIM}.hub", f"{SIM}.hub.spine")]
@@ -894,11 +917,11 @@ def self_test() -> None:
         for name in set(fixtures) - {"ir/clean.py", "prediction/operators/vector/clean.py"}:
             (root / SIM_PATH / name).unlink()
         assert audit(root, "all")["status"] == "PASS"
-        incomplete = audit(root, "all", strict_leaf_purity=True)
+        with patch(f"{__name__}.REFACTORED_LEAF_FAMILIES", frozenset({"matrix"})):
+            incomplete = audit(root, "all", strict_leaf_purity=True)
         assert incomplete["status"] == "FAIL" and not incomplete["d7_violations"]
         assert incomplete["scan_errors"][0].startswith("D7 ratchet incomplete:")
-        with patch(f"{__name__}.REFACTORED_LEAF_FAMILIES", ALL_LEAF_FAMILIES):
-            assert audit(root, "all", strict_leaf_purity=True)["status"] == "PASS"
+        assert audit(root, "all", strict_leaf_purity=True)["status"] == "PASS"
 
 
 def main() -> int:

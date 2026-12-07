@@ -35,6 +35,7 @@ from mindie_agent.coord.api import (
     SubmissionState,
 )
 from mindie_agent.core.api import emit_event, generate_op_id, resolve_data_home
+from mindie_agent.core.observability import record_degraded
 from mindie_agent.remote.api import TargetSpec
 from mindie_agent.remote.ssh_pool import render_shell_ssh_cmd
 
@@ -243,18 +244,19 @@ def lazy_cleanup_stale_files(
                     st = entry.stat(follow_symlinks=False)
                 except TimeoutError:
                     raise
-                except OSError:
+                except OSError as exc:
+                    record_degraded("continuation_stat_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
                     continue
                 if st.st_mtime < cutoff:
                     try:
-                        os.unlink(entry.path)
+                        Path(entry.path).unlink(missing_ok=True)
                         removed += 1
                     except TimeoutError:
                         raise
-                    except OSError:
-                        continue
+                    except OSError as exc:
+                        record_degraded("continuation_unlink_failed", f"{entry.name}: errno={exc.errno}")
     except TimeoutError:
         raise
-    except OSError:
-        return removed
+    except OSError as exc:
+        record_degraded("continuation_scan_failed", f"errno={exc.errno}")
     return removed

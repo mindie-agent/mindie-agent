@@ -18,6 +18,7 @@ from mindie_agent.sim.backends.abi_registry import default_abi_registry
 from mindie_agent.sim.catalog.cache import layer_cache_components
 from mindie_agent.sim.catalog.speculative_state import speculative_state_plan
 from mindie_agent.sim.compose.runtime import resolve_case_contracts
+from mindie_agent.sim.rewrite.template_calibration import SEALED_TILELANG_CALIBRATION
 from mindie_agent.sim.schema.datapath import datapath_for_die
 from mindie_agent.sim.stacks.vllm_ascend.adapter import _GDN_A5_MAX_QUERY_TOKENS
 from mindie_agent.sim.stacks.vllm_ascend.speculative import (
@@ -103,18 +104,18 @@ def test_a5_production_checkpoints_and_hybrid_cache():
             gate = ops["s0.l0.linear_beta_alpha"]
             # The Qwen3.6 descriptor explicitly packs A/B weights with W4A8_MXFP.
             # Its standalone recurrence gate still consumes BF16, as do all other cases.
-            assert dict(gate.metadata)["weight_dtype"] == ("mxfp4" if name == QWEN36_MX else "bf16"), name
+            assert gate.quant.weight_dtype.value == ("mxfp4" if name == QWEN36_MX else "bf16"), name
             assert ops["s0.l0.delta_gates"].dtype == "bf16", name
             assert gate.op_id != ops["s0.l0.linear_qkvz"].op_id, name
             expert = ops["s0.l0.expert_up"]
             expected = ("mxfp4" if name.endswith("mxfp") else "int4" if "-w4a8" in name
                         else "int8" if checkpoints else "bf16")
-            assert dict(expert.metadata)["weight_dtype"] == expected, (name, expected)
+            assert expert.quant.weight_dtype.value == expected, (name, expected)
             if name == QWEN397:
-                assert dict(expert.metadata)["weight_scale_format"] == "fp8_e8m0", name
+                assert expert.quant.weight_scale_format.value == "fp8_e8m0", name
                 for plane in ("key", "value"):
-                    fmt = dict(ops[f"s0.l3.cache_{plane}"].metadata)["cache_format"]
-                    assert (fmt["dtype"], fmt["scale_dtype"], fmt["group_size"]) == (
+                    fmt = ops[f's0.l3.cache_{plane}'].execution.attention.cache_format.value
+                    assert (fmt.dtype.value, fmt.scale_dtype.value.value, fmt.group_size.value) == (
                         "fp8_e4m3", "fp8_e8m0", 32,
                     ), (name, plane, fmt)
                 _, quant, _ = resolve_case_contracts(raw)
@@ -141,10 +142,10 @@ def test_a5_sku_quant_isa_and_tilelang_calibration():
             assert all(peaks[dtype] > 0 for dtype in ("mxfp8", "mxfp4", "fp8_e4m3")), sku
             mx = balanced_case(QWEN397, sku)
             by_id = {op.op_id: op for op in layer_graph(mx)[0]}
-            assert dict(by_id["s0.l0.expert_up"].metadata)["weight_dtype"] == "mxfp4", sku
+            assert by_id["s0.l0.expert_up"].quant.weight_dtype.value == "mxfp4", sku
             qkv = by_id["s0.l3.qkv"]
             assert qkv.matrix_flops[0][0] == "fp8_e4m3", (sku, qkv.matrix_flops)
-            assert dict(qkv.metadata)["weight_scale_format"] == "fp8_e8m0", sku
+            assert qkv.quant.weight_scale_format.value == "fp8_e8m0", sku
         else:
             assert not {"mxfp8", "mxfp4", "fp8_e4m3"} & peaks.keys(), (sku, peaks)
             try:
@@ -160,7 +161,9 @@ def test_a5_sku_quant_isa_and_tilelang_calibration():
             else:
                 raise AssertionError(f"{sku} accepted a native FP8 cache")
     dt = sim.parse_case(balanced_case(hardware=DT)).machine.dies[0]
-    lowering, calibration = resolve_tilelang_profile(datapath_for_die(dt), backend="tilelang_simd")
+    lowering, calibration_slot = resolve_tilelang_profile(datapath_for_die(dt), calibration_source=SEALED_TILELANG_CALIBRATION, backend="tilelang_simd")
+    assert calibration_slot.present
+    calibration = calibration_slot.value
     assert lowering.api_tier == "tilelang_simd" and lowering.ub_ceiling_bytes > 0, lowering
     assert calibration.arch_preset == "npu_arch_3510", "Ascend950DT_tilelang architecture"
     assert lowering.calibration_sha256 == calibration.envelope_sha256, "Ascend950DT_tilelang provenance"
@@ -180,19 +183,18 @@ def test_a5_dp_tp_ep_forced_lb_and_state_sharding():
             assert recurrence.local_shape == (batch // dp, heads // tp, 128, 128), label
             assert ops["s0.l3.attention"].local_shape[0] == batch // dp, (label, "GQA query batch")
             reductions = [op for op in ops.values() if op.family == "allreduce"
-                          and dict(op.metadata).get("structure_block") == "attention"]
+                          and op.execution.lowering.structure_block.value_or(None) == "attention"]
             assert bool(reductions) == (tp > 1), (label, reductions)
             if tp > 1:
-                assert dict(ops["s0.l3.tp_attn"].metadata)["comm_group_size"] == tp, label
-                assert all(dict(op.metadata)["group_axis"] == "tp" for op in reductions), label
+                assert ops["s0.l3.tp_attn"].sharding.comm_group_size.value == tp, label
+                assert all(op.sharding.group_axis.value.value == "tp" for op in reductions), label
             for name in ("dispatch", "combine"):
-                info = dict(ops[f"s0.l0.{name}"].metadata)
-                assert (info["group_axis"], info["comm_group_size"]) == ("ep", ep), (label, name)
-            routing = dict(ops["s0.l0.pack"].metadata)["routing_realization"]
-            assert routing["basis"] == "forced_balanced_integer_counts", label
-            rows = routing["global_expert_rows"]
-            rank_rows = routing["rank_assignment_rows"]
-            assert routing["global_tokens"] == batch and len(rows) == experts, label
+                assert (ops[f's0.l0.{name}'].sharding.group_axis.value.value, ops[f's0.l0.{name}'].sharding.comm_group_size.value) == ("ep", ep), (label, name)
+            routing = ops["s0.l0.pack"].execution.moe.assignment_ledger.value
+            assert routing.basis == "forced_balanced_integer_counts", label
+            rows = routing.global_expert_rows
+            rank_rows = routing.rank_assignment_rows
+            assert routing.global_tokens == batch and len(rows) == experts, label
             assert all(type(row) is int and row >= 0 for row in rows), label
             assert sum(rows) == sum(rank_rows) == batch * top_k, (label, sum(rows), sum(rank_rows))
             eplb_peak_to_avg = max(rank_rows) / (sum(rank_rows) / ep)
@@ -235,9 +237,14 @@ def test_a5_speculative_verify_and_recover_ssm_boundary():
             assert ops["s0.l3.cache"].local_shape[0] == 2 * query, (label, "transient KV writes")
             draft_steps = {key.split(".")[0] for key in ops if key.startswith("draft")}
             assert draft_steps == {f"draft{i}" for i in range(proposals)}, (label, draft_steps)
-            commit = dict(ops["s0.recover_ssm_commit"].metadata)
-            assert commit["accepted_per_request"] == (accepted, accepted), (label, commit["accepted_per_request"])
-            assert commit["covered_layers"] == (0, 1, 2), (label, commit["covered_layers"])
+            commit_op = ops["s0.recover_ssm_commit"]
+            accepted_counts = tuple(row.tokens for row in commit_op.execution.token_work.selected_tokens_by_request)
+            assert accepted_counts == (accepted, accepted), (label, accepted_counts)
+            covered_layers = tuple(
+                op.layer for op in ops.values()
+                if commit_op.op_id in op.deps and op.execution.recurrent.state_contract.value_or("") == "state_publish"
+            )
+            assert covered_layers == (0, 1, 2), (label, covered_layers)
             case = sim.parse_case(raw)
             plan = case.model.layer_plans[0]
             state = speculative_state_plan(case.model, plan, case.runtime.parallel, query_tokens=query,
@@ -284,7 +291,7 @@ def test_a5_sp_mc2_megamoe_and_aclgraph_switches():
             assert (gather in ops, scatter in ops) == (sp, sp), (sp, prefix)
             if sp:
                 assert (ops[gather].family, ops[scatter].family) == ("allgather", "reduce_scatter"), prefix
-                assert all(dict(ops[key].metadata)["comm_group_size"] == 4 for key in (gather, scatter)), prefix
+                assert all(ops[key].sharding.comm_group_size.value == 4 for key in (gather, scatter)), prefix
             else:
                 assert ops[f"{prefix}.{reduction}"].family == "allreduce", prefix
     alltoall = layer_graph(balanced_case(QWEN24T), layers=1)[0]
@@ -320,7 +327,7 @@ def test_a5_gdn_prefill_and_decode_fusion_switches():
             assert (recipe in recipes) == on, (feature, on, recipes)
             if phase == "decode":
                 conv = next(op for op in ops if op.op_id == "s0.l0.short_convolution")
-                assert dict(conv.metadata)["state_layout"] == "slots_history_channels", phase
+                assert conv.execution.recurrent.state_layout.value == "slots_history_channels", phase
 
 
 def test_a5_asymmetric_pd_conserves_kv_and_recurrent_state():

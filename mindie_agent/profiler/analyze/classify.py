@@ -8,32 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Deterministic semantic-block and execution-engine classification.
-
-[Role]
-  Map every kernel/communication event to exactly one of the six event
-  blocks (Attention, MoE, Comm, Norm, Copy_Layout, Unclassified) and to a
-  separate execution engine (aic / aiv / mix / aicpu / hccl / host).  The
-  engine is a hardware execution fact, never a resource-bottleneck verdict.
-
-[Invariants]
-  * Classification is pure and order-independent; every event receives a
-    block, an engine, and a human-readable mapping rule.
-  * ``execution_engine`` and ``bound_family`` are orthogonal.  ``bound_family``
-    stays ``unknown`` unless a caller later binds measured PMU/wait evidence;
-    an AIC/AIV engine string alone never becomes ``cube_bound``/``vector_bound``.
-  * Fused MoE communication kernels are MoE, not Comm, so their AIV work is
-    not counted twice as exposed communication.
-  * A missing/blank name is Unclassified, never a fabricated category.
-  * Token lists below are the compact, source-verified subset of the old
-    ``kernel_signatures.yaml``; they use no unverified database columns.
-
-[Timeouts & Locks]
-  Pure string matching, O(len(text)); no locks.
-
-[Side-Effect Policy]
-  No I/O and no mutation outside the returned frozen record.
-"""
+"""Project the canonical CANN taxonomy onto profiler accounting blocks."""
 
 from __future__ import annotations
 
@@ -41,6 +16,10 @@ import re
 from collections import deque
 from dataclasses import dataclass
 from functools import lru_cache
+
+from mindie_agent.contracts.abi_registry import resolve_captured_signature
+from mindie_agent.contracts.abi_signatures import DEFAULT_ABI_REGISTRY
+from mindie_agent.contracts.cann_op_taxonomy import CannOpFamily, classify_cann_op
 
 EVENT_BLOCKS: tuple[str, ...] = (
     "Attention",
@@ -54,57 +33,53 @@ SEMANTIC_BLOCKS: tuple[str, ...] = EVENT_BLOCKS + ("Host_Gap",)
 ALL_BLOCKS = SEMANTIC_BLOCKS
 MODEL_BLOCKS = ("Attention", "FFN", "Norm", "Comm", "Copy_Layout", "Unclassified")
 EXECUTION_ENGINES: tuple[str, ...] = ("aic", "aiv", "mix", "aicpu", "sdma", "hccl", "host", "unknown")
-MAPPING_RULES = {
-    "Attention": "op_name_prefix+layer_scope",
-    "MoE": "grouped_matmul+dispatch_combine",
+MAPPING_RULES = dict.fromkeys(EVENT_BLOCKS, "cann_op_taxonomy") | {
     "Comm": "hccl_communication_op",
-    "Norm": "rmsnorm+layernorm",
-    "Copy_Layout": "transdata+cast+d2d",
+    "SDMA": "cann_op_taxonomy",
     "Host_Gap": "stream_idle_gap",
     "Unclassified": "residual_unmapped",
 }
-
-_ATTENTION = (
-    "flashattention", "fusedinferattentionscore", "pagedattention",
-    "sparseattn", "sparseflash", "mla", "mlaprolog", "mlapreprocess",
-    "lightningindex", "compressor", "kvrmsnormropecache", "attention",
-    "causalconv", "gdn", "mamba", "deltanet", "qkv", "sharedkv",
-    "gateddeltarule", "chunkkda", "recurrentkda", "fusedrecurrentkda",
-    "attnres", "pamla", "smla", "mqsmla", "megagdndecode",
-    # CANN 9.2.x attention / indexer / KV-cache fused kernels & RoPE kernels.
-    "keypool", "poolkeyindexer", "indexerquantcache", "kvcompress",
-    "scatterpakvcache", "dynamicblockquant", "mixedquantsparseflashmla",
-    "partialrotarymul", "rotarymul", "mlaprologv4weightnz",
-    "tritonrope", "precomputerope", "interleaverope", "mrope", "applyrope", "rotary",
-)
-_MOE = (
-    "groupedmatmul", "groupedmm", "gmm", "moe", "expert", "dispatch",
-    "combine", "gating", "router", "topk", "swiglu",
-    "groupmatmul", "quantgroupmatmul", "dispatchffncombine",
-    "dispatchgmmcombine", "megamoe",
-)
-_FUSED_MOE_COMM = (
-    "dispatchffncombine", "ffncombine", "dispatchgmmcombine",
-    "moedistribute", "dispatchgmm", "combinegmm",
-)
-_COMM = (
-    "hccl", "hcom", "allreduce", "allgather", "reducescatter", "alltoall",
-    "broadcast", "sendrecv",
-)
-_NORM = (
-    "rmsnorm", "layernorm", "l2norm", "normalization", "norm",
-    "hcpre", "hcpost", "hcgatemix", "hccombine", "hyperconnection", "streammix",
-    "foreachadd", "foreachmul", "foreachsub",
-)
-_COPY = (
-    "transdata", "transpose", "cast", "copy", "concat", "reshape", "slice",
-    "d2d", "memcpy", "gather", "scatter", "pad", "permute", "split", "view",
-    "layout", "contiguous", "strided",
-    "memset", "fill", "tensormove",
-)
-_QUANT_COPY = ("dynamicmxquant", "dynamicquant", "ascendquant", "quantize", "dequant")
+_BLOCK_BY_FAMILY: dict[CannOpFamily, str] = {
+    "GEMM_FFN": "Unclassified",
+    "Attention_MLA_LinearAttn": "Attention",
+    "MoE_GMM": "MoE",
+    "MoE_MC2": "MoE",
+    "MoE_Routing": "MoE",
+    "Norm_Quant": "Norm",
+    "HCCL_Comm": "Comm",
+    "HCCL_AICPU_Sched": "Comm",
+    "Copy_Layout": "Copy_Layout",
+    "SDMA": "SDMA",
+    "Framework_Overhead": "Unclassified",
+}
+# Some ABI spellings are exact registry aliases. Map the declared ABI family
+# when B0a's prefix taxonomy has no entry for either capture label.
+_REGISTERED_FAMILIES: dict[str, CannOpFamily] = {
+    "matrix": "GEMM_FFN",
+    "attention": "Attention_MLA_LinearAttn",
+    "linear_attention": "Attention_MLA_LinearAttn",
+    "mla": "Attention_MLA_LinearAttn",
+    "mla_prolog": "Attention_MLA_LinearAttn",
+    "sparse_indexer": "Attention_MLA_LinearAttn",
+    "recurrent": "Attention_MLA_LinearAttn",
+    "cache_store": "Attention_MLA_LinearAttn",
+    "sharedkv": "Attention_MLA_LinearAttn",
+    "grouped_moe": "MoE_GMM",
+    "moe_transport": "MoE_MC2",
+    "moe_routing": "MoE_Routing",
+    "collectives": "HCCL_Comm",
+    "norm": "Norm_Quant",
+    "quant": "Norm_Quant",
+    "hyper_connections": "Norm_Quant",
+    "vector": "Copy_Layout",
+    "layout": "Copy_Layout",
+    "rotary": "Copy_Layout",
+}
 
 _FOLD_RE = re.compile(r"[^a-z0-9]+")
+_ATTENTION_REPORT_PREFIXES = ("dynamicblockquant", "tritonrope", "rotarymul", "ropewithsincoscache",
+                              "roepwithsincoscache", "rotarypositionembedding")
+_QUANT_COPY_PREFIXES = ("dynamicquant", "dynamicmxquant", "ascendquant", "quantize", "dequant")
 
 
 def fold_text(value: str | None) -> str:
@@ -119,10 +94,7 @@ class Classification:
     bound_family: str
     is_comm: bool
     is_aicpu: bool
-
-
-def _contains(text: str, tokens: tuple[str, ...]) -> bool:
-    return any(token in text for token in tokens)
+    cann_family: CannOpFamily | None = None
 
 
 def _execution_engine(
@@ -137,10 +109,10 @@ def _execution_engine(
 
     if table in {"PYTORCH_API", "CANN_API", "MSTX_EVENTS"}:
         return "host"
+    if is_aicpu:
+        return "aicpu"
     if is_comm or "communication" in folded_core or "hccl" in folded_core:
         return "hccl"
-    if is_aicpu or "aicpu" in folded_core or "ai_cpu" in folded_core or "aicpu" in folded_task_type:
-        return "aicpu"
     if any(token in folded_core + folded_task_type for token in ("sdma", "memcpyasync")):
         return "sdma"
     if "mix" in folded_core or "mix" in folded_task_type:
@@ -170,58 +142,43 @@ def classify_event(
 ) -> Classification:
     """Classify one event using only its exported string fields."""
 
-    text = fold_text(" ".join((name, op_type, task_type, core)))
     folded_core = fold_text(core)
     folded_task_type = fold_text(task_type)
-    is_aicpu = "aicpu" in text or "ai_cpu" in folded_core
+    tokens = (fold_text(op_type).removeprefix("aclnn"), fold_text(name).removeprefix("aclnn"))
     is_comm_source = (
-        table == "COMMUNICATION_OP"
-        or table == "COMMUNICATION_SCHEDULE_TASK_INFO"
-        or "communication" in folded_core
-        or "hccl" in folded_core
-        or bool(transport)
+        table in {"COMMUNICATION_OP", "COMMUNICATION_SCHEDULE_TASK_INFO"}
+        or "communication" in folded_core or "hccl" in folded_core or bool(transport)
     )
-    is_fused_moe = _contains(text, _FUSED_MOE_COMM)
-    explicit_collective = any(
-        fold_text(value).startswith(("moedistributedispatch", "moedistributecombine"))
-        or fold_text(value) in {"send", "recv", "receive"}
-        for value in (name, op_type)
+    taxonomy_type = "SDMA" if "sdma" in folded_core + folded_task_type else op_type
+    family = classify_cann_op(name, taxonomy_type).family
+    if (family == "HCCL_Comm" and not is_comm_source
+            and any(token == "broadcast" or token.startswith("broadcastto") for token in tokens)
+            and not any(token.startswith(("hcom", "hccl")) for token in tokens)):
+        family = "Copy_Layout"
+    if family is None:
+        template = resolve_captured_signature(DEFAULT_ABI_REGISTRY, name=name, op_type=op_type)
+        if template is not None:
+            family = classify_cann_op(template.abi_id).family or _REGISTERED_FAMILIES.get(template.family)
+    is_aicpu = family == "HCCL_AICPU_Sched" or any(
+        "aicpu" in fold_text(value) for value in (name, op_type, core, task_type)
     )
-    is_comm = bool(
-        is_comm_source
-        or explicit_collective
-        or _contains(text, _COMM)
-        or (op_type.lower().startswith("hcom") if op_type else False)
-    )
-    if is_fused_moe and not (is_comm_source or explicit_collective):
-        is_comm = False
-
-    if is_comm:
-        block, rule = "Comm", (MAPPING_RULES["Comm"] if is_comm_source else "collective_operator_name")
-    elif not text:
-        block, rule = "Unclassified", MAPPING_RULES["Unclassified"]
-    elif _contains(text, ("gdn", "chunkkda", "recurrentkda", "fusedrecurrentkda", "fusedkda", "kdagat", "gateddeltarule", "deltanet", "mamba", "causalconv")):
-        block, rule = "Attention", MAPPING_RULES["Attention"]
-    # Hyper-connection combines belong to Norm and contain the generic MoE token.
-    elif is_fused_moe or _contains(text.replace("hccombine", " "), _MOE):
-        block, rule = "MoE", MAPPING_RULES["MoE"]
-    elif _contains(text, _ATTENTION) or (
-        "rope" in text and not any(fp in text for fp in ("proper", "europe", "interoper"))
+    is_comm = is_comm_source or family in {"HCCL_Comm", "HCCL_AICPU_Sched"}
+    if is_comm_source and family is None:
+        family = "HCCL_AICPU_Sched" if is_aicpu else "HCCL_Comm"
+    block = _BLOCK_BY_FAMILY[family] if family is not None else "Unclassified"
+    if is_comm_source and family != "SDMA":
+        block = "Comm"
+    elif family in {"Norm_Quant", "Copy_Layout"} and any(
+        token.startswith(_ATTENTION_REPORT_PREFIXES) for token in tokens
     ):
-        block, rule = "Attention", MAPPING_RULES["Attention"]
-    elif _contains(text, _NORM):
-        block, rule = "Norm", MAPPING_RULES["Norm"]
-    elif _contains(text, _COPY) or (
-        _contains(text, _QUANT_COPY) and "matmul" not in text and "gemm" not in text
-    ):
-        block, rule = "Copy_Layout", MAPPING_RULES["Copy_Layout"]
-    else:
-        block, rule = "Unclassified", MAPPING_RULES["Unclassified"]
-
+        block = "Attention"
+    elif family == "Norm_Quant" and any(token.startswith(_QUANT_COPY_PREFIXES) for token in tokens):
+        block = "Copy_Layout"
+    rule = MAPPING_RULES[block]
     return Classification(
         block=block,
         mapping_rule=rule,
-        execution_engine=_execution_engine(
+        execution_engine="sdma" if family == "SDMA" else _execution_engine(
             folded_core=folded_core,
             folded_task_type=folded_task_type,
             table=table,
@@ -232,6 +189,7 @@ def classify_event(
         bound_family="unknown",
         is_comm=is_comm,
         is_aicpu=is_aicpu,
+        cann_family=family,
     )
 
 
@@ -245,6 +203,11 @@ _PATTERNS = (
     ("FFN", ("matmul", "gelu", "matmul")),
     ("FFN", ("matmul", "mul", "matmul")),
 )
+_PATTERN_BLOCKS = {pattern: block for block, pattern in _PATTERNS}
+_PATTERN_LENGTHS = {
+    end: tuple(dict.fromkeys(len(pattern) for _, pattern in _PATTERNS if pattern[-1] == end))
+    for end in {pattern[-1] for _, pattern in _PATTERNS}
+}
 _FAMILIES = (
     "batchmatmul", "matmul", "softmax", "reducemean", "rsqrt",
     "swiglu", "geglu", "silu", "swish", "gelu", "pow", "add", "mul",
@@ -252,7 +215,12 @@ _FAMILIES = (
 
 
 def operator_family(event) -> str:
-    for value in (event.op_type, event.name):
+    return _operator_family(event.op_type, event.name)
+
+
+@lru_cache(maxsize=4096)
+def _operator_family(op_type: str, name: str) -> str:
+    for value in (op_type, name):
         text = fold_text(value)
         if text.startswith("aclnnop"):
             text = text[7:]
@@ -286,7 +254,10 @@ def model_block(block: str) -> str:
 
 
 def _finalize_pending(member):
-    if member.block == "Unclassified" and not member.in_ffn_pattern and operator_family(member) in {"matmul", "mul"}:
+    if member.block == "Unclassified" and not member.in_ffn_pattern and (
+        operator_family(member) in {"matmul", "mul"}
+        or classify_cann_op(member.name, member.op_type).family == "GEMM_FFN"
+    ):
         member.in_ffn_pattern = True
     return member
 
@@ -301,7 +272,7 @@ def classify_ordered(events):
             core=event.core, table=event.table,
             transport=str(event.locator.get("transport") or ""),
         )
-        event.block = result.block
+        event.block = "Copy_Layout" if result.block == "SDMA" else result.block
         event.mapping_rule = result.mapping_rule
         event.execution_engine = result.execution_engine
         event.bound_family = result.bound_family
@@ -317,15 +288,16 @@ def classify_ordered(events):
         if event.block != "Copy_Layout":
             family_now = operator_family(event)
             compute_pending.append((event, family_now))
-            for block, pattern in _PATTERNS:
-                if len(pattern) > len(compute_pending) or compute_pending[-1][1] != pattern[-1]:
+            for size in _PATTERN_LENGTHS.get(family_now, ()):
+                if size > len(compute_pending):
                     continue
-                tail = list(compute_pending)[-len(pattern):]
-                if tuple(family for _, family in tail) != pattern:
+                tail = [compute_pending[index] for index in range(-size, 0)]
+                block = _PATTERN_BLOCKS.get(tuple(family for _, family in tail))
+                if block is None:
                     continue
                 region = tail
                 if block == "Attention":
-                    region = list(reversed(list(compute_pending)[:-len(pattern)]))
+                    region = list(reversed(list(compute_pending)[:-size]))
                     projections = []
                     for previous, family in region:
                         if (family != "matmul" or previous.block not in {"Attention", "Unclassified"}
@@ -334,11 +306,11 @@ def classify_ordered(events):
                         projections.append((previous, family))
                     region = projections + tail
                 for member, _ in region:
-                    if member.block != "Unclassified" or member.in_ffn_pattern:
+                    if member.in_ffn_pattern:
                         continue
-                    if block == "FFN":
+                    if block == "FFN" and member.block == "Unclassified":
                         member.in_ffn_pattern = True
-                    else:
+                    elif block != "FFN" and member.block == "Unclassified":
                         member.block = block
                         member.mapping_rule = "ordered_operator_pattern"
                 break

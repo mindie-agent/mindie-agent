@@ -24,8 +24,8 @@
 [Invariants]
   * ``span_page`` emits deterministic depth-first ``[path, value]`` fragments
     whose reassembly reconstructs the full entry without loss.
-  * Every emitted page (receipt included) satisfies
-    ``estimate_tokens(page) <= PAGE_LIMIT`` (250 tokens).
+  * Span pages and default list pages fit within 250 tokens, receipt included.
+    Explicit larger list pages report whether they fit the same budget.
   * Byte offsets are deterministic UTF-8 byte indices over sorted/ordered
     compact NDJSON rows; ``--family`` filtering produces contiguous filtered
     spans without ever mutating the underlying registry.
@@ -44,18 +44,21 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Mapping, Sequence
-from typing import Any, Iterator
+from collections.abc import Iterator, Mapping, Sequence
+from typing import Any
 
 from mindie_agent.profiler.sources.events import ProfilerUsageError
 from mindie_agent.profiler.sources.values import bounded_mapping
+
 from .token_budget import (
-    TOKENIZER_ID, bounded_envelope, estimate_tokens,
+    TOKENIZER_ID,
+    bounded_envelope,
+    estimate_tokens,
 )
 
 CARD_SCHEMA = "mindie-op-abi-card/2"
 PAGE_LIMIT = 250
-DEFAULT_LIST_PAGE_SIZE = 25
+DEFAULT_LIST_PAGE_SIZE = 1
 _UNIT_LIMIT = 64
 _STRING_BYTES = 44
 _MAX_ITEMS = 8
@@ -231,19 +234,21 @@ def _filter_ndjson(
 
 
 def _attach_registry_receipt(body: dict[str, Any], limit: int) -> tuple[bool, dict[str, Any]]:
-    estimate = estimate_tokens(body)
     candidate = {
         **body,
         "receipt": {
             "tokenizer": TOKENIZER_ID,
-            "token_estimate": estimate,
+            "token_estimate": estimate_tokens(body),
             "within_budget": True,
         },
     }
+    receipt = candidate["receipt"]
     full = estimate_tokens(candidate)
-    fits = full <= int(limit)
-    candidate["receipt"]["within_budget"] = fits
-    return fits, candidate
+    while full != receipt["token_estimate"]:
+        receipt["token_estimate"] = full
+        receipt["within_budget"] = full <= limit
+        full = estimate_tokens(candidate)
+    return receipt["within_budget"], candidate
 
 
 def _compact_list_row(row: Mapping[str, Any], *, include_pipe: bool = False) -> dict[str, Any]:
@@ -385,7 +390,7 @@ def list_registry_page(
         if not ok:
             raise ProfilerUsageError("registry list page exceeds token budget")
         return result
-    _, result = _attach_registry_receipt(body, max(PAGE_LIMIT, estimate_tokens(body) + 64))
+    _, result = _attach_registry_receipt(body, PAGE_LIMIT)
     return result
 
 

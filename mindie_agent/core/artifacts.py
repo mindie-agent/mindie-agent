@@ -11,9 +11,9 @@
 """Tier-2 shared L1 artifact manifests enabling zero-cycle closed-loop sim -> profiler -> exp -> kb.
 
 [Role] Defines frozen RunArtifactRef & RunManifest contracts and atomic CRUD under
-$MINDIE_DATA_HOME/runs/<exp_id>/manifest.json (+ active-campaign.json).
+$MINDIE_DATA_HOME/runs/campaigns/<campaign_id>/<exp_id>/manifest.json (+ active-campaign.json).
 [Invariants]
-- Imports strictly core.{outcome, io, locks, platform} and stdlib (adds 0 new heavy imports to core/api.py).
+- Reads artifacts into bounded byte snapshots and checks the digest on those bytes.
 - All exported dataclasses are @dataclass(frozen=True, slots=True).
 - Corrupt manifest/campaign JSON raises StateCorruptError loudly (never silently overwrites).
 - Validates exp_id against path traversal before resolving filesystem paths.
@@ -23,13 +23,14 @@ $MINDIE_DATA_HOME/runs/<exp_id>/manifest.json (+ active-campaign.json).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Literal
 
-from mindie_agent.core.io import atomic_write_text, read_text_utf8
+from mindie_agent.core.io import atomic_write_text, read_text_utf8_sig, safe_read_bounded
 from mindie_agent.core.locks import FileLock
 from mindie_agent.core.outcome import Deadline, StateCorruptError
 from mindie_agent.core.platform import is_subpath, resolve_data_home
@@ -37,10 +38,13 @@ from mindie_agent.core.platform import is_subpath, resolve_data_home
 __all__ = (
     "RunArtifactRef",
     "RunManifest",
+    "VerifiedRunArtifact",
     "read_active_campaign",
     "read_run_manifest",
+    "read_verified_run_artifact",
     "register_run_artifact",
     "resolve_run_manifest_path",
+    "validate_artifact_id",
     "write_active_campaign",
     "write_run_manifest",
 )
@@ -74,8 +78,8 @@ class RunManifest:
     schema: Literal["mindie-run-manifest/1"] = "mindie-run-manifest/1"
 
 
-def _validate_exp_id(exp_id: str) -> str:
-    cleaned = exp_id.strip() if isinstance(exp_id, str) else ""
+def validate_artifact_id(exp_id: str) -> str:
+    cleaned = exp_id.strip()
     if not cleaned or not _SAFE_EXP_ID_RE.match(cleaned) or ".." in cleaned:
         raise ValueError(f"Invalid exp_id for artifact manifest path: {exp_id!r}")
     return cleaned
@@ -86,11 +90,14 @@ def _runs_root(data_home: Path | None) -> Path:
     return base / "runs"
 
 
-def resolve_run_manifest_path(exp_id: str, *, data_home: Path | None = None) -> Path:
-    """Return canonical `$MINDIE_DATA_HOME/runs/<exp_id>/manifest.json` after traversal validation."""
-    safe_id = _validate_exp_id(exp_id)
+def resolve_run_manifest_path(
+    exp_id: str, *, campaign_id: str | None = None, data_home: Path | None = None,
+) -> Path:
+    """Resolve a manifest in the campaign's artifact namespace."""
+    safe_id = validate_artifact_id(exp_id)
     root = _runs_root(data_home)
-    manifest_path = root / safe_id / "manifest.json"
+    folder = root / safe_id if campaign_id is None else root / "campaigns" / validate_artifact_id(campaign_id) / safe_id
+    manifest_path = folder / "manifest.json"
     if not is_subpath(manifest_path, root):
         raise ValueError(f"Resolved manifest path escapes runs root: {manifest_path}")
     return manifest_path
@@ -137,13 +144,31 @@ def _parse_manifest(raw: object, path: Path) -> RunManifest:
     )
 
 
-def read_run_manifest(exp_id: str, *, data_home: Path | None = None) -> RunManifest | None:
-    """Read RunManifest for exp_id; return None when absent or raise StateCorruptError if corrupt."""
-    manifest_path = resolve_run_manifest_path(exp_id, data_home=data_home)
-    if not manifest_path.exists():
+def read_run_manifest(
+    exp_id: str, *, campaign_id: str | None = None, data_home: Path | None = None,
+) -> RunManifest | None:
+    """Read a manifest, falling back to a unique campaign match for an unscoped ID."""
+    manifest_path = resolve_run_manifest_path(exp_id, campaign_id=campaign_id, data_home=data_home)
+    manifest = _read_run_manifest(manifest_path, exp_id, campaign_id)
+    if manifest is not None or campaign_id is not None:
+        return manifest
+
+    matches = [
+        path for path in manifest_path.parents[1].glob(f"campaigns/*/{manifest_path.parent.name}/manifest.json")
+        if path.exists()
+    ]
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous run manifest for {exp_id!r}; specify campaign_id")
+    if not matches:
         return None
+    campaign_id = matches[0].parents[1].name
+    manifest_path = resolve_run_manifest_path(exp_id, campaign_id=campaign_id, data_home=data_home)
+    return _read_run_manifest(manifest_path, exp_id, campaign_id)
+
+
+def _read_run_manifest(manifest_path: Path, exp_id: str, campaign_id: str | None) -> RunManifest | None:
     try:
-        raw_text = read_text_utf8(manifest_path)
+        raw_text = read_text_utf8_sig(manifest_path)
     except TimeoutError:
         raise
     except FileNotFoundError:
@@ -154,7 +179,10 @@ def read_run_manifest(exp_id: str, *, data_home: Path | None = None) -> RunManif
         parsed = json.loads(raw_text)
     except json.JSONDecodeError as exc:
         raise StateCorruptError(manifest_path, f"JSONDecodeError: {exc}") from exc
-    return _parse_manifest(parsed, manifest_path)
+    manifest = _parse_manifest(parsed, manifest_path)
+    if manifest.exp_id != exp_id or (campaign_id is not None and manifest.campaign_id != campaign_id):
+        raise StateCorruptError(manifest_path, "Run manifest identity does not match its path")
+    return manifest
 
 
 def write_run_manifest(
@@ -164,7 +192,7 @@ def write_run_manifest(
     deadline: Deadline | None = None,
 ) -> Path:
     """Atomically persist RunManifest under a bounded FileLock."""
-    manifest_path = resolve_run_manifest_path(manifest.exp_id, data_home=data_home)
+    manifest_path = resolve_run_manifest_path(manifest.exp_id, campaign_id=manifest.campaign_id, data_home=data_home)
     lock_path = manifest_path.with_suffix(".lock")
     payload = json.dumps(asdict(manifest), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
     with FileLock(lock_path, deadline=deadline):
@@ -182,22 +210,28 @@ def register_run_artifact(
     deadline: Deadline | None = None,
 ) -> RunManifest:
     """Atomically append/update a RunArtifactRef inside exp_id's RunManifest."""
-    manifest_path = resolve_run_manifest_path(exp_id, data_home=data_home)
+    if ref.exp_id is not None and ref.exp_id != exp_id:
+        raise ValueError("Artifact reference belongs to a different experiment")
+    manifest_path = resolve_run_manifest_path(exp_id, campaign_id=campaign_id, data_home=data_home)
     lock_path = manifest_path.with_suffix(".lock")
     with FileLock(lock_path, deadline=deadline):
-        existing = read_run_manifest(exp_id, data_home=data_home)
+        existing = _read_run_manifest(manifest_path, exp_id, campaign_id)
         prior_refs = list(existing.refs) if existing is not None else []
-        deduped = [r for r in prior_refs if not (r.kind == ref.kind and r.path == ref.path and r.sha256 == ref.sha256)]
-        deduped.append(ref)
+        if not any(
+            (item.kind, item.schema, item.path, item.sha256, item.run_id)
+            == (ref.kind, ref.schema, ref.path, ref.sha256, ref.run_id)
+            for item in prior_refs
+        ):
+            prior_refs.append(ref)
         updated = RunManifest(
-            exp_id=_validate_exp_id(exp_id),
+            exp_id=validate_artifact_id(exp_id),
             campaign_id=campaign_id if campaign_id is not None else (existing.campaign_id if existing else None),
             active_run_id=(
                 active_run_id
                 if active_run_id is not None
                 else (existing.active_run_id if existing else None)
             ),
-            refs=tuple(deduped),
+            refs=tuple(prior_refs),
             schema=_MANIFEST_SCHEMA,
         )
         payload = json.dumps(asdict(updated), ensure_ascii=False, indent=2, sort_keys=True) + "\n"
@@ -211,7 +245,7 @@ def read_active_campaign(*, data_home: Path | None = None) -> dict[str, str] | N
     if not camp_path.exists():
         return None
     try:
-        raw_text = read_text_utf8(camp_path)
+        raw_text = read_text_utf8_sig(camp_path)
     except TimeoutError:
         raise
     except FileNotFoundError:
@@ -236,7 +270,7 @@ def write_active_campaign(
     deadline: Deadline | None = None,
 ) -> Path:
     """Atomically record the active experiment/campaign pointer under `$MINDIE_DATA_HOME/runs/`."""
-    safe_id = _validate_exp_id(exp_id)
+    safe_id = validate_artifact_id(exp_id)
     root = _runs_root(data_home)
     camp_path = root / "active-campaign.json"
     lock_path = root / "active-campaign.lock"
@@ -252,3 +286,20 @@ def write_active_campaign(
             mode=0o600,
         )
     return camp_path
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedRunArtifact:
+    ref: RunArtifactRef
+    content: bytes
+
+
+def read_verified_run_artifact(ref: RunArtifactRef, *, max_bytes: int) -> VerifiedRunArtifact:
+    """Check the digest on the exact bounded byte snapshot returned to the caller."""
+    path = Path(ref.path)
+    read = safe_read_bounded(path, root=path.parent, max_bytes=max_bytes)
+    if read.truncated:
+        raise ValueError(f"artifact_too_large:{ref.kind}")
+    if hashlib.sha256(read.data).hexdigest() != ref.sha256:
+        raise ValueError(f"sha256_mismatch:{ref.kind}")
+    return VerifiedRunArtifact(ref, read.data)

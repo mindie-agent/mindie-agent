@@ -13,7 +13,7 @@
 [Role] Export `main` for `[project.scripts]` (`mindie-agent = "mindie_agent.cli:main"`) without
 importing any heavy modules at package import time.
 [Invariants]
-- Imports ONLY `mindie_agent.cli.main.main` (which imports only `importlib`, `os`, `sys`).
+- Resolves the CLI dispatcher when the package callable is invoked.
 - Zero torch/torch_npu/SQLite/json/argparse/network imports on `--version`/`--help`.
 [Timeouts & Locks] None.
 [Side-Effect Policy] Zero side effects on import.
@@ -21,6 +21,11 @@ importing any heavy modules at package import time.
 
 from __future__ import annotations
 
-from mindie_agent.cli.main import main
+
+def main(argv: list[str] | None = None) -> int:
+    from mindie_agent.cli.main import main as dispatch
+
+    return dispatch(argv)
+
 
 __all__ = ("main",)

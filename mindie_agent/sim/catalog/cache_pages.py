@@ -22,14 +22,18 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
-from typing import Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 
+from mindie_agent.sim.ir.memory_ledger import RankKVPageLease
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
+from mindie_agent.sim.ir.workload_distribution import CacheOwnershipSpec
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import decode_slot, slot_wire_value, wire_array, wire_integer, wire_mapping
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class KVPageAllocation:
     """Physical KV pages and their separately charged bytes.
 
@@ -51,25 +55,23 @@ class KVPageAllocation:
     scale_bytes_per_page: float = 0.0
     metadata_bytes_per_page: float = 0.0
 
-    def __post_init__(self):
-        raw_spans = tuple(self.token_spans)
+    def __post_init__(self) -> None:
         if any(isinstance(value, bool) or not isinstance(value, int)
-               for value in raw_spans):
+               for value in self.token_spans):
             raise ModelingError("kv_page_allocation_requires_integer_tokens")
-        spans = tuple(raw_spans)
-        if any(value < 0 for value in spans):
+        if any(value < 0 for value in self.token_spans):
             raise ModelingError("kv_page_allocation_requires_nonnegative_tokens")
-        object.__setattr__(self, "token_spans", spans)
-        for name in ("page_tokens", "local_kv_heads", "head_dim", "kv_count"):
-            value = getattr(self, name)
+        for value in (self.page_tokens, self.local_kv_heads, self.head_dim, self.kv_count):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ModelingError("kv_page_allocation_requires_positive_geometry")
-        for name in ("element_bytes", "scale_bytes_per_page", "metadata_bytes_per_page"):
-            value = getattr(self, name)
-            if (isinstance(value, bool) or not math.isfinite(float(value))
-                    or float(value) < 0.0):
+        for name, element_size in (
+            ("element_bytes", self.element_bytes),
+            ("scale_bytes_per_page", self.scale_bytes_per_page),
+            ("metadata_bytes_per_page", self.metadata_bytes_per_page),
+        ):
+            if (isinstance(element_size, bool) or not math.isfinite(float(element_size))
+                    or float(element_size) < 0.0):
                 raise ModelingError(f"kv_page_allocation_invalid:{name}")
-            object.__setattr__(self, name, float(value))
 
     @property
     def logical_tokens(self) -> int:
@@ -133,7 +135,26 @@ class KVPageAllocation:
         return (self.access_payload_bytes + self.access_scale_bytes
                 + self.access_metadata_bytes)
 
-    def to_dict(self) -> dict:
+    def rank_lease(
+        self, ownership: CacheOwnershipSpec, *, rank: int,
+        physical_page_ids: tuple[int, ...], shared_page_count: int = 0,
+    ) -> RankKVPageLease:
+        pages = self.pages
+        if (rank not in ownership.producer_ranks or self.page_tokens != ownership.page_size_tokens
+                or pages > ownership.capacity_pages_per_rank or len(set(physical_page_ids)) != pages
+                or len(physical_page_ids) != pages or not 0 <= shared_page_count <= pages):
+            raise ModelingError("kv_page_lease_geometry_mismatch")
+        bytes_per_page = math.ceil(
+            self.page_tokens * self.elements_per_token * self.element_bytes
+            + self.scale_bytes_per_page + self.metadata_bytes_per_page
+        )
+        return RankKVPageLease(
+            rank, ownership.pool_id, ownership.instance_id, self.page_tokens,
+            physical_page_ids, bytes_per_page, shared_page_count, pages - shared_page_count,
+            pages * bytes_per_page,
+        )
+
+    def to_dict(self) -> JsonObject:
         return {
             "token_spans": list(self.token_spans),
             "logical_tokens": self.logical_tokens,
@@ -155,7 +176,7 @@ class KVPageAllocation:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Allocation:
     """One named physical allocation in a capacity plan.
 
@@ -170,20 +191,20 @@ class Allocation:
     name: str
     bytes: float
     category: str = "workspace"
-    alias_of: str | None = None
-    pool: str | None = None
+    alias_of: Slot[str] = EMPTY_SLOT
+    pool: Slot[str] = EMPTY_SLOT
     live: bool = True
     note: str = ""
-    physical_key: str | None = None
+    physical_key: Slot[str] = EMPTY_SLOT
     #: Physical placement facts supplied by the selected program.  They are
     #: optional so existing plans keep their name/bytes/alias/pool semantics.
-    rank: int | None = None
-    storage: str | None = None
+    rank: Slot[int] = EMPTY_SLOT
+    storage: Slot[str] = EMPTY_SLOT
     tier: str = "hbm"
-    generation: object | None = None
-    ranges: tuple | None = None
+    generation: Slot[int] = EMPTY_SLOT
+    ranges: Slot[tuple[tuple[float, float], ...]] = EMPTY_SLOT
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not self.name:
             raise ValueError("allocation_name_required")
         if isinstance(self.bytes, bool) or not isinstance(self.bytes, (int, float)):
@@ -191,47 +212,44 @@ class Allocation:
         value = float(self.bytes)
         if not math.isfinite(value) or value < 0.0:
             raise ValueError(f"allocation_bytes_invalid:{self.name}")
-        object.__setattr__(self, "bytes", value)
-        if self.alias_of == self.name:
+        if self.alias_of.present and self.alias_of.value == self.name:
             raise ValueError(f"allocation_self_alias:{self.name}")
-        if self.alias_of and self.pool:
+        if self.alias_of.present and self.pool.present:
             raise ValueError(f"allocation_alias_and_pool_mutually_exclusive:{self.name}")
         if not self.category:
             raise ValueError(f"allocation_category_required:{self.name}")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AllocationPlan:
     """A peak-point allocation union with alias and reserved-pool accounting."""
 
     allocations: tuple[Allocation, ...]
-    capacity_bytes: float | None = None
+    capacity_bytes: Slot[float] = EMPTY_SLOT
     basis: str = "declared_physical_allocations"
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         allocations = tuple(self.allocations)
         names = [item.name for item in allocations]
         if len(set(names)) != len(names):
             raise ValueError("allocation_names_must_be_unique")
-        object.__setattr__(self, "allocations", allocations)
-        if self.capacity_bytes is not None:
-            if isinstance(self.capacity_bytes, bool) or not isinstance(
-                    self.capacity_bytes, (int, float)):
+        if self.capacity_bytes.present:
+            capacity = self.capacity_bytes.value
+            if isinstance(capacity, bool) or not isinstance(capacity, (int, float)):
                 raise ValueError("allocation_capacity_invalid")
-            value = float(self.capacity_bytes)
+            value = float(capacity)
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError("allocation_capacity_invalid")
-            object.__setattr__(self, "capacity_bytes", value)
 
     def _root(self, allocation: Allocation) -> str:
         by_name = {item.name: item for item in self.allocations}
         seen = set()
         current = allocation
-        while current.alias_of:
+        while current.alias_of.present:
             if current.name in seen:
                 raise ValueError(f"allocation_alias_cycle:{current.name}")
             seen.add(current.name)
-            target = by_name.get(current.alias_of)
+            target = by_name.get(current.alias_of.value)
             if target is None:
                 raise ValueError(f"allocation_alias_target_missing:{current.name}")
             if not target.live:
@@ -241,11 +259,10 @@ class AllocationPlan:
 
     @staticmethod
     def _normalise_item_ranges(item: Allocation) -> tuple[tuple[float, float], ...]:
-        raw = item.ranges
-        if raw is None:
+        if not item.ranges.present:
             return ((0.0, item.bytes),) if item.bytes > 0.0 else ()
         pairs: list[tuple[float, float]] = []
-        for entry in raw:
+        for entry in item.ranges.value:
             lo, hi = entry
             lo_f, hi_f = float(lo), float(hi)
             if hi_f > lo_f:
@@ -263,61 +280,55 @@ class AllocationPlan:
                 merged.append((lo, hi))
         return float(sum(hi - lo for lo, hi in merged))
 
-    def resolve(self) -> dict:
+    def resolve(self) -> JsonObject:
         by_name = {item.name: item for item in self.allocations}
         pools = {item.name for item in self.allocations if item.category == "pool"}
         top: dict[str, Allocation] = {}
-        phys_groups: dict[tuple, list[Allocation]] = {}
-        aliases = {}
+        phys_groups: dict[tuple[str, Slot[int], str, str, Slot[int]], list[Allocation]] = {}
+        aliases: dict[str, list[Allocation]] = {}
         pool_requests: dict[str, float] = {}
         retired = 0.0
         for item in self.allocations:
             if not item.live:
                 retired += item.bytes
                 continue
-            if item.alias_of:
+            if item.alias_of.present:
                 root = self._root(item)
-                aliases.setdefault(root, []).append({
-                    "name": item.name, "bytes": item.bytes, "category": item.category,
-                })
+                aliases.setdefault(root, []).append(item)
                 continue
-            if item.pool:
-                if item.pool not in pools:
-                    raise ValueError(f"allocation_pool_target_missing:{item.pool}")
-                if not by_name[item.pool].live:
-                    raise ValueError(f"allocation_pool_target_not_live:{item.pool}")
-                pool_requests[item.pool] = pool_requests.get(item.pool, 0.0) + item.bytes
+            if item.pool.present:
+                pool = item.pool.value
+                if pool not in pools:
+                    raise ValueError(f"allocation_pool_target_missing:{pool}")
+                if not by_name[pool].live:
+                    raise ValueError(f"allocation_pool_target_not_live:{pool}")
+                pool_requests[pool] = pool_requests.get(pool, 0.0) + item.bytes
                 continue
-            if item.physical_key:
+            if item.physical_key.present:
                 g_key = (
-                    item.physical_key,
+                    item.physical_key.value,
                     item.rank,
-                    str(item.storage or ""),
+                    item.storage.value_or(""),
                     str(item.tier or "hbm").lower(),
                     item.generation,
                 )
                 phys_groups.setdefault(g_key, []).append(item)
             else:
                 top[item.name] = item
+        def size(allocation: Allocation) -> float:
+            return allocation.bytes
+
         phys_not_added = 0.0
         for group_items in phys_groups.values():
-            winner = max(group_items, key=lambda v: v.bytes)
-            if any(it.ranges is not None for it in group_items):
+            winner = max(group_items, key=size)
+            if any(it.ranges.present for it in group_items):
                 all_ranges = [
                     span for it in group_items for span in self._normalise_item_ranges(it)
                 ]
                 union_b = self._union_interval_bytes(all_ranges)
                 raw_sum = float(sum(it.bytes for it in group_items))
                 phys_not_added += max(0.0, raw_sum - union_b)
-                if union_b != winner.bytes:
-                    top[winner.name] = Allocation(
-                        winner.name, union_b, winner.category,
-                        live=True, note=winner.note, physical_key=winner.physical_key,
-                        rank=winner.rank, storage=winner.storage, tier=winner.tier,
-                        generation=winner.generation, ranges=winner.ranges,
-                    )
-                else:
-                    top[winner.name] = winner
+                top[winner.name] = replace(winner, bytes=union_b) if union_b != winner.bytes else winner
             else:
                 top[winner.name] = winner
                 phys_not_added += float(sum(it.bytes for it in group_items)) - winner.bytes
@@ -326,7 +337,7 @@ class AllocationPlan:
             if requested > reserve + max(1e-9, reserve * 1e-12):
                 raise ValueError(
                     f"allocation_pool_overcommitted:{pool_name}:{requested}>{reserve}")
-        pool_report = {
+        pool_report: JsonObject = {
             name: {
                 "reserved_bytes": by_name[name].bytes,
                 "requested_bytes": pool_requests.get(name, 0.0),
@@ -338,35 +349,36 @@ class AllocationPlan:
         for item in top.values():
             categories[item.category] = categories.get(item.category, 0.0) + item.bytes
         peak = float(sum(item.bytes for item in top.values()))
-        result = {
+        capacity = self.capacity_bytes
+        return {
             "basis": self.basis,
             "peak_bytes": peak,
-            "capacity_bytes": self.capacity_bytes,
-            "feasible": (None if self.capacity_bytes is None
-                         else peak <= self.capacity_bytes),
-            "headroom_bytes": (None if self.capacity_bytes is None
-                              else self.capacity_bytes - peak),
+            "capacity_bytes": slot_wire_value(capacity),
+            "feasible": peak <= capacity.value if capacity.present else JsonNull.NULL,
+            "headroom_bytes": capacity.value - peak if capacity.present else JsonNull.NULL,
             "retired_sequential_bytes": retired,
-            "categories": dict(sorted(categories.items())),
+            "categories": {key: value for key, value in sorted(categories.items())},
             "allocations": [
                 {"name": item.name, "bytes": item.bytes, "category": item.category,
                  "note": item.note}
-                for item in sorted(top.values(), key=lambda value: value.name)
+                for _, item in sorted(top.items())
             ],
-            "aliases": {name: values for name, values in sorted(aliases.items())},
+            "aliases": {
+                name: [{"name": item.name, "bytes": item.bytes, "category": item.category} for item in values]
+                for name, values in sorted(aliases.items())
+            },
             "pools": pool_report,
             "alias_bytes_not_added": float(sum(
-                row["bytes"] for values in aliases.values() for row in values)),
+                item.bytes for values in aliases.values() for item in values)),
             "pool_bytes_not_added": float(sum(pool_requests.values())),
             "physical_bytes_not_added": float(phys_not_added),
         }
-        return result
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> JsonObject:
         return self.resolve()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CachePageGroup:
     layers: tuple[int, ...]
     tokens_per_page: int = 1
@@ -374,7 +386,7 @@ class CachePageGroup:
     bytes_per_group_page: int = 0
     components: tuple[str, ...] = ()
     members: tuple[tuple[int, str], ...] = ()
-    resident_tokens: int | None = None
+    resident_tokens: Slot[int] = EMPTY_SLOT
     max_in_flight_tokens: int = 0
     recycling_pages: int = 0
     fixed_pages: int = 0
@@ -384,20 +396,47 @@ class CachePageGroup:
     auxiliary: bool = False
 
     @classmethod
-    def from_mapping(cls, raw: Mapping) -> "CachePageGroup":
-        values = dict(raw)
-        if "members" in values:
-            if "layers" in values or "components" in values:
+    def from_mapping(cls, raw: Mapping[str, JsonValue]) -> CachePageGroup:
+        def integer(key: str, default: int) -> int:
+            return wire_integer(raw.get(key, default), f"cache_page_group_invalid:{key}")
+
+        members: tuple[tuple[int, str], ...] = ()
+        if "members" in raw:
+            if "layers" in raw or "components" in raw:
                 raise ModelingError("cache_page_group_members_replace_layers_and_components")
-            values["members"] = tuple((member["layer"], member["component"])
-                                      for member in values["members"])
-            if len(set(values["members"])) != len(values["members"]):
+            members = tuple(
+                (wire_integer(member["layer"], "cache_page_group_member_invalid_layer"),
+                 str(member["component"]))
+                for entry in wire_array(raw["members"], "cache_page_group_invalid_members")
+                for member in (wire_mapping(entry, "cache_page_group_invalid_member"),)
+            )
+            if len(set(members)) != len(members):
                 raise ModelingError("cache_page_group_duplicate_member")
-            values["layers"] = tuple(dict.fromkeys(layer for layer, _ in values["members"]))
+            layers = tuple({layer: True for layer, _ in members})
         else:
-            values["layers"] = tuple(values["layers"])
-        values["components"] = tuple(values.get("components", ()))
-        result = cls(**values)
+            layers = tuple(
+                wire_integer(layer, "cache_page_group_invalid_layer")
+                for layer in wire_array(raw["layers"], "cache_page_group_invalid_layers")
+            )
+        components = tuple(
+            str(component)
+            for component in wire_array(raw.get("components", []), "cache_page_group_invalid_components")
+        )
+        result = cls(
+            layers=layers, components=components, members=members,
+            tokens_per_page=integer("tokens_per_page", 1),
+            bytes_per_layer_page=integer("bytes_per_layer_page", 0),
+            bytes_per_group_page=integer("bytes_per_group_page", 0),
+            resident_tokens=decode_slot(
+                raw.get("resident_tokens", JsonNull.NULL), wire_integer, "cache_page_group_invalid_resident_tokens",
+            ),
+            max_in_flight_tokens=integer("max_in_flight_tokens", 0),
+            recycling_pages=integer("recycling_pages", 0), fixed_pages=integer("fixed_pages", 0),
+            allocation=str(raw.get("allocation", "live")),
+            metadata_bytes_per_page=integer("metadata_bytes_per_page", 0),
+            metadata_scan=str(raw.get("metadata_scan", "touched")),
+            auxiliary=bool(raw.get("auxiliary", False)),
+        )
         if not result.layers or len(set(result.layers)) != len(result.layers):
             raise ModelingError("cache_page_group_requires_unique_layers")
         if (result.tokens_per_page <= 0 or result.fixed_pages < 0
@@ -409,7 +448,7 @@ class CachePageGroup:
             raise ModelingError("cache_page_group_unknown_allocation")
         if result.metadata_scan not in {"touched", "all"}:
             raise ModelingError("cache_page_group_unknown_metadata_scan")
-        if (result.resident_tokens is not None and result.resident_tokens < 0
+        if (result.resident_tokens.present and result.resident_tokens.value < 0
                 or result.max_in_flight_tokens < 0 or result.recycling_pages < 0):
             raise ModelingError("cache_page_group_negative_window_geometry")
         return result
@@ -429,8 +468,8 @@ class CachePageGroup:
     def valid_tokens(self, tokens: int, max_model_len: int) -> int:
         """Valid sequence span this group can actually hold/read."""
         span = min(max(0, int(tokens)), max(0, int(max_model_len)))
-        if self.resident_tokens is not None:
-            span = min(span, int(self.resident_tokens))
+        if self.resident_tokens.present:
+            span = min(span, self.resident_tokens.value)
         return span
 
     def allocated_token_slots(self, tokens: int, max_model_len: int) -> int:
@@ -467,8 +506,8 @@ class CachePageGroup:
         if self.fixed_pages:
             return self.fixed_pages
         span = max_model_len if self.allocation == "max_model_len" else tokens
-        if self.resident_tokens is not None:
-            span = min(span, self.resident_tokens)
+        if self.resident_tokens.present:
+            span = min(span, self.resident_tokens.value)
         span = min(span + self.max_in_flight_tokens, max_model_len)
         return (span + self.tokens_per_page - 1) // self.tokens_per_page + self.recycling_pages
 
@@ -476,7 +515,10 @@ class CachePageGroup:
 class CachePages:
     """A component ownership map and its per-stage allocator geometry."""
 
-    def __init__(self, declarations, component_names, layer_stage):
+    def __init__(
+        self, declarations: Iterable[Mapping[str, JsonValue]],
+        component_names: Mapping[int, Collection[str]], layer_stage: Sequence[int],
+    ) -> None:
         self.groups = tuple(CachePageGroup.from_mapping(raw) for raw in declarations)
         self.layer_stage = tuple(layer_stage)
         self.component_names = {
@@ -514,7 +556,7 @@ class CachePages:
             elif group.components:
                 selected = set(group.components)
             else:
-                selected = set(self.component_names.get(layer, ()))
+                selected = set(self.component_names[layer])
             result[layer] = selected
         return result
 
@@ -569,7 +611,7 @@ class CachePages:
         """Physical page allocation including declared page metadata."""
         payload = self.stage_bytes(tokens, max_model_len, stages)
         metadata = self.metadata_stage_bytes(tokens, max_model_len, stages)
-        return [left + right for left, right in zip(payload, metadata)]
+        return [left + right for left, right in zip(payload, metadata, strict=True)]
 
 
 __all__ = [

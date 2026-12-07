@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Wave P1C Track 4 regression tests for hero workflows, cooperative abort, RT-LIVE-001/011/020."""
+"""Verify end-to-end workflow behavior and cooperative abort."""
 
 from __future__ import annotations
 
@@ -52,6 +52,7 @@ from mindie_agent.workflows.kernel import (
     request_campaign_abort,
 )
 from mindie_agent.workflows.model_advisor import (
+    _normalize_launch_model_path,
     _SimWorkerError,
     inspect_model_blueprint,
     rank_parallel_strategies,
@@ -61,6 +62,7 @@ from mindie_agent.workflows.model_advisor import (
 )
 from mindie_agent.workflows.model_ceiling import (
     CeilingUsageError,
+    build_model_ceiling_campaign_spec,
     run_model_ceiling,
 )
 from mindie_agent.workflows.profile_capture import (
@@ -68,7 +70,7 @@ from mindie_agent.workflows.profile_capture import (
     parse_profile_capture_spec,
 )
 
-from workflows.test_calibrate_stack_phase_a import _run_cpu_calibration_worker
+from workflows.test_calibrate_stack_core import _run_cpu_calibration_worker
 
 
 def _make_tiny_ckpt(root: Path) -> Path:
@@ -348,32 +350,26 @@ def test_model_advisor_path_normalization_auto_cal_offload_and_sigsegv_guard(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Codex #25 path normalization, P0-7 calibration auto-discovery, offload routing & RT-LIVE-001 crash guard."""
+    """Check path normalization, calibration discovery, offload routing, and crash handling."""
     model_dir = _make_tiny_ckpt(tmp_path)
     data_home = tmp_path / "data_home"
     bundle_path = _write_cal_bundle(data_home, slug="a3-vllm", sku="Ascend910_9392", soc_arch="A3")
     assert discover_calibration_bundle("Ascend910_9392", data_home=data_home) == bundle_path
 
-    # 1. host:/models/qwen/config.json -> normalized /models/qwen in launch scripts + host metadata preserved!
+    # Preserve host metadata while normalizing the checkpoint directory.
     bp = inspect_model_blueprint(model_dir)
     sku_prof = resolve_sku_profile("Ascend910_9392")
-    ranked_a = rank_parallel_strategies(bp, sku_prof, num_cards=8, use_sim=False)
-    rec = ranked_a["recommended"]
-    assert rec["hbm"]["feasible"] is True
-    sheets = render_launch_sheets(
-        bp,
-        sku_prof,
-        rec,
-        model_path="ascend-a3:/models/qwen/config.json",
-        max_model_len=4096,
-        max_num_seqs=32,
+    model_path, host = _normalize_launch_model_path("ascend-a3:/models/qwen/config.json", bp.to_dict())
+    assert (model_path, host) == ("/models/qwen", "ascend-a3")
+    ranked_a = rank_parallel_strategies(
+        bp, sku_prof, num_cards=1, use_sim=False, model_path=model_path,
+        max_model_len=256, max_num_seqs=2, prompt_tokens=128, output_tokens=16,
     )
-    assert "ascend-a3:/models/qwen" not in sheets["vllm-ascend"]["script"]
-    assert "/models/qwen" in sheets["vllm-ascend"]["script"]
-    assert "# Target host: ascend-a3" in sheets["vllm-ascend"]["script"]
-    assert sheets["MindIE-LLM"]["config_json"]["ModelDeployConfig"]["ModelConfig"][0]["modelWeightPath"] == "/models/qwen"
-    assert "ascend-a3:/models/qwen" not in sheets["SGLang"]["script"]
-    assert "/models/qwen" in sheets["SGLang"]["script"]
+    assert ranked_a["recommended"]["feasible"] is True
+    sheet = render_launch_sheets(ranked_a["sim_launch_config"])["vllm-ascend"]
+    assert sheet["codec_verified"] is True
+    assert "/models/qwen" in sheet["script"]
+    assert "ascend-a3:/models/qwen" not in sheet["script"]
 
     # 2. Auto-discovery under $MINDIE_DATA_HOME/calibrations/ + --no-auto-calibration escape hatch.
     monkeypatch.setenv("MINDIE_DATA_HOME", str(data_home))
@@ -382,6 +378,7 @@ def test_model_advisor_path_normalization_auto_cal_offload_and_sigsegv_guard(
         model=model_dir,
         sku="Ascend910_9392",
         use_sim=False,
+        num_cards=1, max_model_len=256, max_num_seqs=2, prompt_tokens=128, output_tokens=16,
         out_dir=out_auto,
         options=WorkflowRunOptions(state_dir=tmp_path / "st_auto", campaign_id="adv-auto-cal"),
     )
@@ -397,6 +394,7 @@ def test_model_advisor_path_normalization_auto_cal_offload_and_sigsegv_guard(
         sku="Ascend910_9392",
         use_sim=False,
         auto_calibration=False,
+        num_cards=1, max_model_len=256, max_num_seqs=2, prompt_tokens=128, output_tokens=16,
         out_dir=out_no_auto,
         options=WorkflowRunOptions(state_dir=tmp_path / "st_no_auto", campaign_id="adv-no-auto-cal"),
     )
@@ -432,7 +430,7 @@ def test_model_ceiling_bogus_catalog_guard_multi_sku_preview_and_offload(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Codex #27 bogus catalog dry-run fail, RT-LIVE-020 multi-SKU analytical preview, and HEAVY_LOCAL_WORKLOAD_GUARD."""
+    """Check dry-run catalog validation, multi-SKU previews, and the local workload guard."""
     # 1. Bogus catalog model ID MUST fail exit 2 even in --dry-run with 0 disk writes!
     state_bogus = tmp_path / "bogus_state"
     with pytest.raises(CeilingUsageError) as bad_cat:
@@ -465,9 +463,11 @@ def test_model_ceiling_bogus_catalog_guard_multi_sku_preview_and_offload(
     assert rc == 0, err_buf.getvalue()
     doc = json.loads(out_buf.getvalue())
     payload = doc["payload"]
-    assert len(payload["skus"]) == 2
-    assert len(payload["per_sku"]) == 2
-    assert payload["per_sku"][0]["sku"] != payload["per_sku"][1]["sku"]
+    assert payload["counts"]["would_execute"] == 2
+    _, _, _, _, cells = build_model_ceiling_campaign_spec(
+        model=model_dir, skus="Ascend910B4,Ascend910_9392", solve_mode="analytical_preview",
+    )
+    assert {cell.sku for cell in cells} == {"Ascend910B4", "Ascend910_9392"}
 
     # 3. Small machine without remote hosts + multi-cell causal grid -> HEAVY_LOCAL_WORKLOAD_GUARD (exit 2, 0 writes).
     small_mac = LocalProbeSnapshot(
@@ -503,6 +503,10 @@ def test_model_ceiling_bogus_catalog_guard_multi_sku_preview_and_offload(
                 "provenance": "sim-builtin-baseline",
                 "solve": {
                     "feasible": True,
+                    "serving_plan": {"schema": "mindie-sim.serving-plan/2", "kpi_receipt": {
+                        "ttft_service_ms": 120.0, "tpot_mean_ctx_ms": 18.0,
+                        "goodput_tps_per_allocated_die": 55.0, "b_goodput_opt": 8,
+                    }},
                     "recommended_deployment": {"best_configuration": {
                         "ttft_ms": 120.0, "effective_tpot_ms": 18.0,
                         "e2e_tps_per_die": 55.0, "prefill_rps_per_die": 9.375,

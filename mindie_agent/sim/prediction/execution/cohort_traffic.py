@@ -20,278 +20,215 @@
 [Side-Effect Policy] Returns replaced immutable ops; no engine history.
 """
 
-import math
-from collections.abc import Mapping
-from dataclasses import replace
+from __future__ import annotations
 
-from mindie_agent.sim.prediction.collectives.peer_traffic import PeerTraffic
+import math
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+
+from mindie_agent.sim.ir.op_contracts import OpShardingContract, PeerTraffic, PeerTrafficRow
+from mindie_agent.sim.ir.total_values import JsonValue, Slot
+from mindie_agent.sim.prediction.collectives.plans import bind_peer_traffic, collective_group_axis
 from mindie_agent.sim.prediction.frontend.features import FeatureConfig
+from mindie_agent.sim.prediction.runtime.contracts import JsonField
 from mindie_agent.sim.prediction.topology import Topology
-from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_codec import declared_field
+from mindie_agent.sim.schema.json_wire import project_json
+from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.workload import RequestView
 
-
-def _peer_row_widths(metadata):
-    """Read the explicit forward-row -> reverse-row byte conversion, if declared."""
-    raw = metadata.get("peer_traffic_row_format")
-    if raw is None:
-        return None
-    if isinstance(raw, dict) and set(raw) == {"forward_bytes", "reverse_bytes"}:
-        widths = (raw["forward_bytes"], raw["reverse_bytes"])
-        if any(type(value) is not int or value <= 0 for value in widths):
-            raise ModelingError("peer_traffic_framed_row_width_requires_positive_bytes")
-        return widths
-    if not isinstance(raw, dict) or set(raw) != {
-            "elements", "forward_dtype", "reverse_dtype"}:
-        raise ModelingError("peer_traffic_row_format_requires_elements_and_dtypes")
-    elements = raw["elements"]
-    if type(elements) is not int or elements < 1:
-        raise ModelingError("peer_traffic_row_elements_must_be_positive_integer")
-    return (elements * dtype_bytes(raw["forward_dtype"]),
-            elements * dtype_bytes(raw["reverse_dtype"]))
+_CROSS_REPLICA_AXES = frozenset({"ep", "dp", "cp", "dcp", "dcp_dp", "dcp_a2a", "local_tp"})
 
 
-def _scale_peer_descriptor(forward, ratio):
-    """Scale peer-traffic payloads by a positive scalar (row-width or column fraction)."""
-    if forward.get("kind") == "uniform_peers":
-        source = forward.get("source_bytes")
-        return {**forward, "source_bytes": [float(value) * ratio for value in source]}
-    if forward.get("kind") == "two_tier":
-        updated = dict(forward)
-        if "source_bytes" in updated:
-            updated["source_bytes"] = [float(value) * ratio for value in updated["source_bytes"]]
-        if "intra_row_bytes" in updated:
-            updated["intra_row_bytes"] = float(updated["intra_row_bytes"]) * ratio
-        if "inter_row_bytes" in updated:
-            updated["inter_row_bytes"] = float(updated["inter_row_bytes"]) * ratio
-        return updated
-    if forward.get("kind") == "matrix":
-        rows = forward.get("payload_bytes")
-        return {**forward, "payload_bytes": [
-            [float(value) * ratio for value in row] for row in rows]}
-    raise ModelingError("peer_traffic_row_format_requires_declared_payload")
+def collective_participant_replicas(
+    topology: Topology,
+    op: OpSpec,
+    replica: int,
+    *,
+    cache: dict[tuple[int, int, OpShardingContract], tuple[int, ...]] | None = None,
+) -> tuple[int, ...]:
+    """Resolve DP owners of an actual communication occurrence's ordered ranks."""
+    from ..frontend.ports import resolve_transport_rank_groups
+
+    sharding = op.sharding
+    axis = collective_group_axis(sharding, "")
+    transport = op.execution.transport
+    has_payload = (op.link_bytes or sharding.peer_traffic.present
+                   or op.execution.moe.megamoe_geometry.present
+                   or (transport.present and transport.value.mc2_phase.present))
+    if (op.family == "barrier" or not has_payload
+            or (axis not in _CROSS_REPLICA_AXES and not sharding.group_ranks)):
+        return (replica,)
+    stage = sharding.source_stage.value_or(op.stage)
+    key = replica, stage, sharding
+    if cache is not None and key in cache:
+        return cache[key]
+    groups = resolve_transport_rank_groups(topology, op, replica)
+    parallel = topology.parallel
+    first = (replica // parallel.dp) * parallel.dp
+    owners = {rank: rep for rep in range(first, first + parallel.dp)
+              for rank in topology.ranks(rep, stage)}
+    ranks = {rank for group in groups for rank in group}
+    if not ranks <= owners.keys():
+        raise ModelingError(f"collective_rank_owner_missing:{op.op_id}:{sorted(ranks - owners.keys())}")
+    participants = tuple(sorted({owners[rank] for rank in ranks}))
+    if cache is not None:
+        cache[key] = participants
+    return participants
 
 
-def _peer_rows_at_reverse_width(forward, widths):
-    """Transpose declared forward rows, then encode each return cell at BF16 width."""
-    forward_bytes, reverse_bytes = widths
-    return _scale_peer_descriptor(forward, reverse_bytes / forward_bytes)
-
-
-def _sum_peer_descriptors(descriptors):
-    """Sum split forward collective peer descriptors into one complete cohort."""
-    if len(descriptors) == 1:
-        return descriptors[0]
-    first = descriptors[0]
-    kind = first.get("kind")
-    if any(item.get("kind") != kind for item in descriptors[1:]):
-        raise ModelingError("dispatch_peer_traffic_declarations_differ")
-    if kind == "uniform_peers":
-        return {
-            **first,
-            "source_bytes": [
-                math.fsum(float(item["source_bytes"][idx]) for item in descriptors)
-                for idx in range(len(first["source_bytes"]))
-            ],
-        }
-    if kind == "two_tier":
-        updated = dict(first)
-        if "source_bytes" in first:
-            updated["source_bytes"] = [
-                math.fsum(float(item["source_bytes"][idx]) for item in descriptors)
-                for idx in range(len(first["source_bytes"]))
-            ]
-        if "intra_row_bytes" in first:
-            updated["intra_row_bytes"] = math.fsum(
-                float(item["intra_row_bytes"]) for item in descriptors
-            )
-        if "inter_row_bytes" in first:
-            updated["inter_row_bytes"] = math.fsum(
-                float(item["inter_row_bytes"]) for item in descriptors
-            )
-        return updated
-    if kind == "matrix":
-        size = len(first["payload_bytes"])
-        return {
-            **first,
-            "payload_bytes": [
-                [
-                    math.fsum(float(item["payload_bytes"][src][dst]) for item in descriptors)
-                    for dst in range(size)
-                ]
-                for src in range(size)
-            ],
-        }
-    raise ModelingError("dispatch_peer_traffic_declarations_differ")
+def has_reverse_collective(op: OpSpec) -> bool:
+    return op.sharding.reverse_of_collective.present
 
 
 def _resolve_forward_group(
-    part_id, group, stage, axis, owner, declarations, replacements,
-):
+    part_id: str,
+    group: tuple[int, ...],
+    stage: int,
+    axis: str,
+    owner: Mapping[int, int],
+    declarations: Mapping[tuple[int, int, str], OpSpec],
+    replacements: dict[tuple[int, str], OpSpec],
+) -> PeerTraffic:
     """Validate and bind one forward collective part over a physical group."""
     source_ops = []
     for rank in group:
         if rank not in owner or (owner[rank], stage, part_id) not in declarations:
             raise ModelingError("inverse_traffic_requires_complete_dispatch_cohort")
-        source_ops.append(declarations[owner[rank], stage, part_id])
-    for op in source_ops:
-        source_meta = dict(op.metadata)
-        if (source_meta.get("group_axis", "ep") != axis
-                or op.family not in {"alltoall", "alltoallv"}):
+        op = declarations[owner[rank], stage, part_id]
+        if (collective_group_axis(op.sharding, "ep") != axis
+                or op.family not in {"alltoall", "alltoallv", "all_to_all", "all_to_allv"}):
             raise ModelingError("inverse_traffic_requires_matching_dispatch_group")
-    widths = [_peer_row_widths(dict(op.metadata)) for op in source_ops]
-    declared_widths = next((value for value in widths if value is not None), None)
-    if declared_widths is not None and any(value != declared_widths for value in widths):
-        raise ModelingError("dispatch_peer_traffic_row_widths_differ")
-    explicit = [dict(op.metadata).get("peer_traffic") for op in source_ops]
-    if any(value is not None for value in explicit):
-        if all(isinstance(v, dict) and v.get("kind") == "two_tier" for v in explicit):
-            sig0 = (explicit[0].get("ranks_per_node"),
-                    explicit[0].get("intra_share"),
-                    explicit[0].get("inter_share"))
-            if any((v.get("ranks_per_node"), v.get("intra_share"), v.get("inter_share")) != sig0
-                   for v in explicit):
-                raise ModelingError("dispatch_peer_traffic_declarations_differ")
-            if sig0[1] is not None and sig0[2] is not None:
-                forward = {
-                    "kind": "two_tier",
-                    "ranks_per_node": int(sig0[0]),
-                    "intra_share": float(sig0[1]),
-                    "inter_share": float(sig0[2]),
-                    "source_bytes": [op.link_bytes for op in source_ops],
-                    "direction": "forward",
-                }
-            else:
-                if any(value != explicit[0] for value in explicit):
-                    raise ModelingError("dispatch_peer_traffic_declarations_differ")
-                forward = explicit[0]
-        else:
-            if any(value != explicit[0] for value in explicit):
-                all_stat_deepep = all(
-                    isinstance(v, dict) and v.get("kind") == "matrix"
-                    and dict(op.metadata).get("deepep_mode")
-                    and dict(op.metadata).get("routing_basis") == "probability_moments"
-                    for v, op in zip(explicit, source_ops)
-                )
-                if all_stat_deepep:
-                    forward = {
-                        **explicit[0],
-                        "payload_bytes": tuple(
-                            tuple(explicit[idx]["payload_bytes"][idx])
-                            for idx in range(len(group))
-                        ),
-                    }
-                else:
-                    raise ModelingError("dispatch_peer_traffic_declarations_differ")
-            else:
-                forward = explicit[0]
-    else:
-        if any(op.family == "alltoallv" for op in source_ops):
+        source_ops.append(op)
+    traffic = [op.sharding.peer_traffic for op in source_ops]
+    size = len(group)
+    if not any(item.present for item in traffic):
+        if any(op.family in {"alltoallv", "all_to_allv"} for op in source_ops):
             raise ModelingError("alltoallv_requires_explicit_peer_matrix")
-        forward = {"kind": "uniform_peers",
-                   "source_bytes": [op.link_bytes for op in source_ops],
-                   "direction": "forward"}
-    plan = PeerTraffic.from_mapping(forward, len(group))
+        forward = PeerTraffic(model=Slot.of("uniform_peers"),
+                              source_bytes=tuple(op.link_bytes for op in source_ops))
+    elif not all(item.present for item in traffic):
+        raise ModelingError("dispatch_peer_traffic_declarations_differ")
+    elif all(item == traffic[0] for item in traffic):
+        forward = traffic[0].value
+    elif all(
+        op.sharding.ep_transport_mode.value_or(False)
+        and op.execution.moe.routing_basis.text_or("") == "probability_moments"
+        and item.value.model.value_or("matrix") == "matrix"
+        for op, item in zip(source_ops, traffic, strict=True)
+    ):
+        plans = tuple(bind_peer_traffic(item.value, size) for item in traffic)
+        forward = PeerTraffic(
+            rows=tuple(PeerTrafficRow(index, tuple(plan.payload(index, dest) for dest in range(size)))
+                       for index, plan in enumerate(plans)),
+            model=Slot.of("matrix"),
+        )
+    else:
+        raise ModelingError("dispatch_peer_traffic_declarations_differ")
+    plan = bind_peer_traffic(forward, size)
+    row_total: Callable[[int], float] = plan.row_total
     for index, op in enumerate(source_ops):
-        if not math.isclose(plan.row_total(index), op.link_bytes, rel_tol=1e-12, abs_tol=1e-9):
+        if not math.isclose(row_total(index), op.link_bytes, rel_tol=1e-12, abs_tol=1e-9):
             raise ModelingError("dispatch_peer_traffic_row_total_mismatch")
         key = owner[group[index]], op.op_id
-        replacement = replace(op, metadata=tuple({**dict(op.metadata), "peer_traffic": forward}.items()))
-        if key in replacements and replacements[key] != replacement:
+        if key in replacements and replacements[key].sharding.peer_traffic != Slot.of(forward):
             raise ModelingError("representative_dispatch_groups_require_equal_traffic")
-        replacements[key] = replacement
-    return forward, declared_widths
+        replacements[key] = op.with_sharding(replace(op.sharding, peer_traffic=Slot.of(forward)))
+    return forward
 
 
-def bind_cohort_traffic(case, graphs):
-    graphs = {replica: tuple(ops) for replica, ops in graphs.items()}
-    inverse = [(r, op) for r, ops in graphs.items() for op in ops
-               if dict(op.metadata).get("reverse_of_collective")]
+def _reverse_traffic(parts: Sequence[PeerTraffic], size: int) -> PeerTraffic:
+    if len(parts) == 1:
+        traffic = parts[0]
+        return replace(traffic, direction="transpose" if traffic.direction == "forward" else "forward")
+    plans = tuple(bind_peer_traffic(part, size) for part in parts)
+    return PeerTraffic(
+        rows=tuple(PeerTrafficRow(source, tuple(
+            math.fsum(plan.payload(destination, source) for plan in plans)
+            for destination in range(size)
+        )) for source in range(size)),
+        model=Slot.of("matrix"),
+    )
+
+
+def bind_cohort_traffic(
+    case: Case, graphs: Mapping[int, Sequence[OpSpec]]
+) -> dict[int, tuple[OpSpec, ...]]:
+    cohort = {replica: tuple(ops) for replica, ops in graphs.items()}
+    inverse = [(r, op) for r, ops in cohort.items() for op in ops if has_reverse_collective(op)]
     if not inverse:
-        return graphs
+        return cohort
     topology = Topology(
         case.machine, case.runtime.parallel,
         collective_startup_mode=case.runtime.collective_startup_mode)
-    declarations = {}
-    for replica, ops in graphs.items():
+    declarations: dict[tuple[int, int, str], OpSpec] = {}
+    for replica, ops in cohort.items():
         for op in ops:
-            meta = dict(op.metadata)
-            if "collective_id" in meta:
-                key = replica, int(meta.get("source_stage", op.stage)), meta["collective_id"]
+            identity = op.sharding.collective_id
+            if identity.present:
+                key = replica, op.sharding.source_stage.value_or(op.stage), identity.value.value
                 if key in declarations:
                     raise ModelingError(f"cohort_traffic_duplicate_collective_identity:{key}")
                 declarations[key] = op
-    replacements = {}
-    owner_by_stage = {}
-    group_plan_cache = {}
+    replacements: dict[tuple[int, str], OpSpec] = {}
+    groups_cache: dict[tuple[int, str, tuple[str, ...], tuple[int, ...]], PeerTraffic] = {}
     for replica, reverse in inverse:
-        meta = dict(reverse.metadata)
-        stage = int(meta.get("source_stage", reverse.stage))
-        axis = meta.get("group_axis", "ep")
-        source_id = meta["reverse_of_collective"]
-        part_ids = tuple(meta.get("reverse_of_collective_parts") or (source_id,))
-        col_fraction = float(meta.get("reverse_column_fraction", 1.0))
-        owner = owner_by_stage.get(stage)
-        if owner is None:
-            owner = {rank: r for r in graphs for rank in topology.ranks(r, stage)}
-            owner_by_stage[stage] = owner
-        own_ranks = set(topology.ranks(replica, stage))
-        descriptors, totals = [], []
-        for group in topology.groups(axis, replica, stage, metadata=meta):
-            cache_key = (stage, axis, part_ids, col_fraction, group, _peer_row_widths(meta))
-            cached = group_plan_cache.get(cache_key)
-            if cached is not None:
-                backward, return_plan = cached
-                descriptors.append(backward)
-                totals.extend(return_plan.row_total(i) for i, rank in enumerate(group) if rank in own_ranks)
-                continue
-            resolved_parts = [
-                _resolve_forward_group(
+        sharding = reverse.sharding
+        stage = sharding.source_stage.value_or(reverse.stage)
+        axis = collective_group_axis(sharding, "ep")
+        source_id = sharding.reverse_of_collective.value.value
+        part_ids = tuple(part.value for part in sharding.reverse_of_collective_parts) or (source_id,)
+        owner = {rank: member for member in cohort for rank in topology.ranks(member, stage)}
+        descriptors: list[PeerTraffic] = []
+        totals: list[float] = []
+        for group in topology.groups(axis, replica, stage, sharding=sharding):
+            cache_key = stage, axis, part_ids, group
+            backward = groups_cache.get(cache_key)
+            if backward is None:
+                parts = tuple(_resolve_forward_group(
                     part_id, group, stage, axis, owner, declarations, replacements,
-                )
-                for part_id in part_ids
-            ]
-            forward_parts = [item[0] for item in resolved_parts]
-            part_widths = [item[1] for item in resolved_parts]
-            declared_widths = next((value for value in part_widths if value is not None), None)
-            if declared_widths is not None and any(value != declared_widths for value in part_widths):
-                raise ModelingError("dispatch_peer_traffic_row_widths_differ")
-            forward = _sum_peer_descriptors(forward_parts)
-            reverse_widths = _peer_row_widths(meta)
-            if declared_widths is None and reverse_widths is not None:
-                raise ModelingError("reverse_peer_row_width_requires_dispatch_rows")
-            if (declared_widths is not None and reverse_widths is not None
-                    and reverse_widths != declared_widths):
-                raise ModelingError("dispatch_and_reverse_peer_row_widths_differ")
-            routed_forward = (forward if declared_widths is None else
-                              _peer_rows_at_reverse_width(forward, declared_widths))
-            if col_fraction != 1.0:
-                routed_forward = _scale_peer_descriptor(routed_forward, col_fraction)
-            backward = {**routed_forward, "direction": (
-                "transpose" if routed_forward.get("direction", "forward") == "forward" else "forward")}
-            return_plan = PeerTraffic.from_mapping(backward, len(group))
-            group_plan_cache[cache_key] = (backward, return_plan)
+                ) for part_id in part_ids)
+                backward = _reverse_traffic(parts, len(group))
+                groups_cache[cache_key] = backward
             descriptors.append(backward)
-            totals.extend(return_plan.row_total(i) for i, rank in enumerate(group) if rank in own_ranks)
+            plan = bind_peer_traffic(backward, len(group))
+            row_total: Callable[[int], float] = plan.row_total
+            totals.extend(row_total(index) for index, rank in enumerate(group) if owner.get(rank) == replica)
+        if not totals:
+            raise ModelingError("cohort_reverse_collective_group_missing")
         if any(item != descriptors[0] for item in descriptors):
             raise ModelingError("representative_combine_groups_require_equal_traffic")
         if any(not math.isclose(value, totals[0], rel_tol=1e-12, abs_tol=1e-9) for value in totals):
             raise ModelingError("representative_tp_sources_require_equal_return_rows")
-        if meta.get("peer_traffic") is not None and (
-                meta["peer_traffic"] != descriptors[0]
+        peer = Slot.of(descriptors[0])
+        if sharding.peer_traffic.present and (
+                sharding.peer_traffic != peer
                 or not math.isclose(reverse.link_bytes, totals[0], rel_tol=1e-12, abs_tol=1e-9)):
             raise ModelingError("bound_combine_traffic_disagrees_with_dispatch")
         replacements[replica, reverse.op_id] = replace(
-            reverse, link_bytes=totals[0],
-            metadata=tuple({**meta, "peer_traffic": descriptors[0]}.items()))
+            reverse, link_bytes=totals[0], sharding=replace(sharding, peer_traffic=peer))
     return {r: tuple(replacements.get((r, op.op_id), op) for op in ops)
-            for r, ops in graphs.items()}
+            for r, ops in cohort.items()}
+
+
+@dataclass(frozen=True, slots=True)
+class _MoeSelectionFeatures:
+    # The existing frontend selector takes Software's configuration wire format.
+    declarations: tuple[JsonField, ...]
+    graph_buckets: tuple[int, ...]
+    tp: int
+
+    @property
+    def metadata(self) -> tuple[tuple[str, JsonValue], ...]:
+        return tuple((field.name, field.to_wire()) for field in self.declarations)
 
 
 def synchronize_moe_allgather_cohort(
-    case, phase: str, logical_views: Mapping[int, tuple], *, pad_idle: bool,
+    case: Case, phase: str, logical_views: Mapping[int, tuple[RequestView, ...]], *, pad_idle: bool,
     default_context: int = 0, prefix: str = "analysis",
-) -> tuple[dict[int, tuple], int | None]:
+) -> tuple[dict[int, tuple[RequestView, ...]], int | None]:
     """Synchronize DP replica extents for captured idle lanes and MoE collectives."""
 
     from ..graph import GraphPolicy
@@ -314,28 +251,28 @@ def synchronize_moe_allgather_cohort(
             and case.model.num_experts > 0
             and case.runtime.parallel.ep > 1
             and any(active_rows.values())):
-        from mindie_agent.sim.prediction.operators.mc2.mc2_graph import (
-            select_common as select_moe_comm,
-        )
+        from mindie_agent.sim.prediction.feedforward import select_moe_comm
         moe_features = FeatureConfig.from_runtime(
             case.runtime, case.model, machine=case.machine)
+        selection_features = _MoeSelectionFeatures(
+            tuple(JsonField.snapshot(name, project_json(value)) for name, value in moe_features.declarations),
+            moe_features.graph_buckets, moe_features.tp,
+        )
         sel = select_moe_comm(
-            case.runtime, moe_features,
+            case.runtime, selection_features,
             tokens=max(active_rows.values(), default=0),
             top_k=case.model.top_k, experts=case.model.num_experts,
             ep=case.runtime.parallel.ep,
         )
-        sel_kind = str(sel.get("kind") or "") if isinstance(sel, Mapping) else ""
-        rmeta = dict(case.runtime.metadata)
+        sel_kind = sel["kind"] if sel is not None else ""
+        entries = case.runtime.metadata
         if "sequence_parallel" not in case.runtime.kernels:
-            non_sp_allgather = bool(
-                sel_kind == "allgather_comm"
-                or str(rmeta.get("moe_comm_mode") or "").strip().lower() == "allgather"
-            )
+            mode = declared_field(entries, "moe_comm_mode").value_or("")
+            non_sp_allgather = str(mode or "").strip().lower() == "allgather"
         requires_nonzero_local = bool(
-            (sel_kind == "arch22_v2_caller" and not sel.get("global_bs"))
+            (sel is not None and sel_kind == "arch22_v2_caller" and not sel.get("global_bs"))
             or (isinstance(sel, Mapping) and sel.get("requires_nonzero_local_tokens"))
-            or bool(rmeta.get("eager_dp_dummy_run"))
+            or bool(declared_field(entries, "eager_dp_dummy_run").value_or(False))
         )
     max_dp_rows = (
         max(cohort_bucket, max(active_rows.values(), default=0))
@@ -348,27 +285,27 @@ def synchronize_moe_allgather_cohort(
         and bool(case.runtime.parallel.ep_spans_dp)
         and requires_nonzero_local
     )
-    views: dict[int, tuple] = {}
+    views: dict[int, tuple[RequestView, ...]] = {}
     for r in participants:
         cur = logical_views[r]
         cur_rows = active_rows[r]
         if not cur and pad_idle:
-            probe = RequestView(
+            probe = RequestView.create(
                 f"{prefix}{r}:bucket_probe", 0, default_context, False, phase,
                 padding=True, draft_verify=False, draft_prepare=False)
             b0, _ = gp.select((probe,), case.runtime)
             phys = int(cohort_bucket or b0 or 0)
-            views[r] = ((RequestView(
+            views[r] = ((RequestView.create(
                 f"{prefix}{r}:padding", phys, default_context, False, phase,
                 padding=True, draft_verify=False, draft_prepare=False),)
                 if phys else ())
         elif non_sp_allgather and cur_rows < max_dp_rows:
             pad_q = max_dp_rows - cur_rows
-            views[r] = (*cur, RequestView(
+            views[r] = (*cur, RequestView.create(
                 f"{prefix}{r}:dp_allgather_pad", pad_q, default_context, False,
                 phase, padding=True, draft_verify=False, draft_prepare=False))
         elif not cur and eager_dp_dummy:
-            views[r] = (RequestView(
+            views[r] = (RequestView.create(
                 f"{prefix}{r}:dummy_run", 1, default_context, False, phase,
                 padding=True, draft_verify=False, draft_prepare=False),)
         else:

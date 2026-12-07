@@ -140,4 +140,5 @@ __all__ = [
     "schedule_draft_kv_writeback", "schedule_kv_iteration_offload",
     "StateAccess", "project_state_tiers", "release_offload_access",
     "bind_offload_access_events",
+    "is_kv_or_state_entry_op", "is_routed_expert_entry_op",
 ]

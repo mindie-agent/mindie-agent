@@ -17,64 +17,139 @@
 """
 from __future__ import annotations
 
-from collections import Counter
-from collections.abc import Mapping
 import csv
-from hashlib import sha256
 import json
 import os
+from collections import Counter
+from collections.abc import Iterable, Mapping, Sequence
+from functools import cmp_to_key
+from hashlib import sha256
+from operator import lt
 from pathlib import Path
+from typing import Protocol, TypedDict
+
+from mindie_agent.sim.schema.json_wire import JsonNull, JsonValue
 
 from .inventory import (
     INVENTORY_SCHEMA,
     MAX_IDENTITY_FILE_BYTES,
     MAX_INVENTORY_ROWS,
     MAX_METADATA_BYTES,
+    _field_length,
+    _Report,
+    _ReportValue,
     inventory_coverage,
     source_identity,
-    _a5_record_recovery,
-    _csv_records,
-    _int_field,
-    _ledger_identity,
-    _read_object,
+)
+from .inventory import (
+    _a5_record_recovery as _a5_record_recovery,
+)
+from .inventory import (
+    _csv_records as _csv_records,
+)
+from .inventory import (
+    _int_field as _int_field,
+)
+from .inventory import (
+    _ledger_identity as _ledger_identity,
+)
+from .inventory import (
+    _read_object as _read_object,
 )
 from .linkage import (
-    record_linkage,
-    _declared_source_edges,
-    _edge_list,
-    _json_list,
-    _path_key,
+    _declared_source_edges as _declared_source_edges,
 )
-
+from .linkage import (
+    _edge_list as _edge_list,
+)
+from .linkage import (
+    _json_list as _json_list,
+)
+from .linkage import (
+    _mapping,
+    record_linkage,
+)
+from .linkage import (
+    _path_key as _path_key,
+)
 
 COMPARISON_COVERAGE_SCHEMA = "mindie-sim.comparison-coverage/1"
 
 
-def model_coverage(model):
-    metadata = dict(model.metadata)
-    coverage = metadata.get("model_coverage", "complete")
+class _CoverageModel(Protocol):
+    @property
+    def metadata(self) -> Iterable[tuple[str, JsonValue | Sequence[JsonValue]]]: ...
+
+
+class _ModelCoverage(TypedDict):
+    model_coverage: JsonValue | Sequence[JsonValue]
+    unmodeled_features: list[JsonValue]
+    degraded_submodules: list[JsonValue]
+    prediction_scope: str
+
+
+def _feature_names(value: JsonValue | Sequence[JsonValue]) -> list[JsonValue]:
+    if not isinstance(value, (Sequence, Mapping)):
+        raise TypeError(f"'{type(value).__name__}' object is not iterable")
+    return list(value)
+
+
+def model_coverage(model: _CoverageModel) -> _ModelCoverage:
+    coverage: JsonValue | Sequence[JsonValue] = "complete"
+    raw_features: JsonValue | Sequence[JsonValue] = ()
+    raw_submodules: JsonValue | Sequence[JsonValue] = ()
+    for key, value in model.metadata:
+        if key == "model_coverage":
+            coverage = value
+        elif key == "unmodeled_features":
+            raw_features = value
+        elif key == "degraded_submodules":
+            raw_submodules = value
     return {
         "model_coverage": coverage,
-        "unmodeled_features": list(metadata.get("unmodeled_features", ())),
-        "degraded_submodules": list(metadata.get("degraded_submodules", ())),
+        "unmodeled_features": _feature_names(raw_features),
+        "degraded_submodules": _feature_names(raw_submodules),
         "prediction_scope": ("known_components_with_declared_degradations"
                              if coverage == "partial" else "declared_model_structure"),
     }
 
 
-def combine_coverage(models):
+def _compare_features(left: JsonNull | str | int | float, right: JsonNull | str | int | float) -> int:
+    if isinstance(left, JsonNull) or isinstance(right, JsonNull):
+        raise TypeError(f"'<' not supported between instances of '{type(left).__name__}' and '{type(right).__name__}'")
+    less: bool = lt(left, right)
+    if less:
+        return -1
+    greater: bool = lt(right, left)
+    return 1 if greater else 0
+
+
+def _combined_features(values: Iterable[JsonValue]) -> list[JsonValue]:
+    unique: set[JsonNull | str | int | float] = set()
+    for value in values:
+        if isinstance(value, (list, dict)):
+            raise TypeError(f"unhashable type: '{type(value).__name__}'")
+        unique.add(value)
+    ordered = sorted(unique, key=cmp_to_key(_compare_features))
+    return list(ordered)
+
+
+def combine_coverage(models: Iterable[_CoverageModel]) -> _ModelCoverage:
     reports = [model_coverage(model) for model in models]
     partial = any(report["model_coverage"] == "partial" for report in reports)
     return {
         "model_coverage": "partial" if partial else "complete",
-        "unmodeled_features": sorted({gap for report in reports for gap in report["unmodeled_features"]}),
-        "degraded_submodules": sorted({gap for report in reports for gap in report["degraded_submodules"]}),
+        "unmodeled_features": _combined_features(gap for report in reports for gap in report["unmodeled_features"]),
+        "degraded_submodules": _combined_features(gap for report in reports for gap in report["degraded_submodules"]),
         "prediction_scope": ("known_components_with_declared_degradations"
                              if partial else "declared_model_structure"),
     }
 
 
-def comparison_coverage(inventory, acceptance, *, linkage=None):
+def comparison_coverage(
+    inventory: Mapping[str, _ReportValue], acceptance: Mapping[str, _ReportValue], *,
+    linkage: Mapping[str, _ReportValue] | None = None,
+) -> _Report:
     """Keep the comparison denominator distinct from the 7337-ledger inventory."""
     if not isinstance(inventory, Mapping) or not isinstance(acceptance, Mapping):
         raise ValueError("comparison_coverage_requires_inventory_and_acceptance")
@@ -86,14 +161,16 @@ def comparison_coverage(inventory, acceptance, *, linkage=None):
     a5_event_captures = ledger.get("legacy_a5_unique_event_captures")
     if a5_event_captures is None:
         a5_event_captures = ledger.get("a5_unique_event_captures")
-    if a5_event_captures is None:
-        a5_event_captures = ledger.get("a5_capture_count")
+    linkage_comparison = _mapping(linkage["comparison"]) if linkage is not None else {}
+    linkage_evidence = _mapping(linkage["independent_evidence"]) if linkage is not None else {}
     return {
         "schema": COMPARISON_COVERAGE_SCHEMA,
         "ledger_records": total,
         "ledger_a5_records": ledger.get("a5_scope_records"),
         "ledger_captures_total": ledger.get("captures_total"),
+        "ledger_a5_capture_count": ledger.get("a5_capture_count"),
         "ledger_a5_event_captures": a5_event_captures,
+        "ledger_a5_event_capture_status": "unavailable" if a5_event_captures is None else "available",
         "comparison": {
             "paired_items": counts.get("paired_items"),
             "duration_denominator_items": counts.get("duration_denominator_items"),
@@ -115,7 +192,7 @@ def comparison_coverage(inventory, acceptance, *, linkage=None):
             "partial_coverage": acceptance.get("partial_coverage"),
             "truncated": acceptance.get("truncated"),
             "window": acceptance.get("window"),
-            "window_count": len(acceptance.get("windows") or ()),
+            "window_count": _field_length(acceptance.get("windows")),
             "source_identity": acceptance.get("source_identity"),
             "observation_counts": acceptance.get("observation_counts"),
         },
@@ -123,26 +200,26 @@ def comparison_coverage(inventory, acceptance, *, linkage=None):
             {
                 "status": linkage["status"],
                 "record_match_scope": "ledger_identity_link_only_not_call_certification",
-                "paired_items": linkage["comparison"]["paired_items"],
-                "matched_items": linkage["comparison"]["matched_items"],
-                "unmatched_items": linkage["comparison"]["unmatched_items"],
-                "conflict_items": linkage["comparison"]["conflict_items"],
-                "matched_inventory_records": linkage["independent_evidence"][
+                "paired_items": linkage_comparison["paired_items"],
+                "matched_items": linkage_comparison["matched_items"],
+                "unmatched_items": linkage_comparison["unmatched_items"],
+                "conflict_items": linkage_comparison["conflict_items"],
+                "matched_inventory_records": linkage_evidence[
                     "matched_audit_records"],
-                "independent_capture_count": linkage["independent_evidence"][
+                "independent_capture_count": linkage_evidence[
                     "independent_capture_count"],
-                "independent_source_set_count": linkage["independent_evidence"][
+                "independent_source_set_count": linkage_evidence[
                     "independent_source_set_count"],
-                "duplicate_reference_records": linkage["independent_evidence"][
+                "duplicate_reference_records": linkage_evidence[
                     "duplicate_reference_records"],
-                "derived_records": linkage["independent_evidence"]["derived_records"],
-                "precision_denominator_paired_items": linkage["independent_evidence"][
+                "derived_records": linkage_evidence["derived_records"],
+                "precision_denominator_paired_items": linkage_evidence[
                     "precision_denominator_paired_items"],
-                "duration_denominator_items": linkage["independent_evidence"][
+                "duration_denominator_items": linkage_evidence[
                     "duration_denominator_items"],
-                "paired_items_retained": linkage["independent_evidence"][
+                "paired_items_retained": linkage_evidence[
                     "paired_items_retained"],
-                "work_only_items_retained": linkage["independent_evidence"][
+                "work_only_items_retained": linkage_evidence[
                     "work_only_items_retained"],
                 "record_match_changes_precision_denominator": False,
             }

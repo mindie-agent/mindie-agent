@@ -8,761 +8,634 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Sheet 1 (``Summary``) writer and shared OOXML layout helpers for ``mindie_sim.export``.
-
-[Role] Render the 4-block executive ``Summary`` worksheet (Deployment & Weight
-  Footprint, Before-vs-After Simulation/Modeling KPIs, Two-Level L1/L2 Module
-  Breakdown with explicit masking columns, and receipt-driven 3-Track Action
-  Roadmap) plus shared sheet names, cross-sheet cell coordinates, and compact
-  row/banner helper writers used by ``xlsx_breakdown``, ``xlsx_memory``, and
-  ``xlsx_pending``.
-[Invariants] Zero ``"4D"`` jargon, zero hybrid ``AIV``/``CCU`` strings, zero
-  canned QuaRot/env-switch prose in script-free mode, strict ECMA-376 merge
-  safety, and exact cross-sheet coordinate constants matching ``Summary!$B$14``,
-  ``$C$14``, ``$B$25``, ``$C$25``, ``$B$26``, ``$C$26``.
-[Timeouts & Locks] Pure in-memory OOXML cell assembly; no I/O or locks.
-[Side-Effect Policy] Mutates only the caller-provided ``Worksheet``.
-"""
+"""Project deployment, step KPIs, and ceiling witnesses into the summary sheet."""
 from __future__ import annotations
 
-from collections import defaultdict
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Literal, Protocol, runtime_checkable
 
+from mindie_agent.sim.catalog.hardware_family import NS_PER_US
+from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt, StepSummaryMetrics
+from mindie_agent.sim.ir.total_values import Metric
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.export_format import OVERLAP_EXPOSED_EPS_MS, ns_to_ms_exact
+from mindie_agent.sim.schema.json_wire import (
+    JsonValue,
+    PlainJsonValue,
+    is_wire_null,
+    plain_json_value,
+    project_json,
+)
 from mindie_agent.sim.schema.report import (
-    BINDING_STATE_BOUND,
     GIB_BYTES,
     MACRO_L1_HIERARCHY,
-    MIN_DENOM_EPS,
-    MODE_MODELING,
     NS_PER_MS,
-    OVERLAP_EXPOSED_EPS_US,
-    TRACK_CONFIG_ENV,
-    TRACK_FRAMEWORK,
-    US_PER_MS,
     ActionRoadmapRow,
     ExportBundle,
     MacroModuleRow,
+    ServingPlanReceipt,
+    StepKpiReceipt,
     bundle_step_int_ns,
-    format_binding_badge,
 )
 from mindie_agent.sim.schema.scenario import DualTrackBoundSummary
+from mindie_agent.sim.schema.step import NS_PER_SECOND
 
-from .comparison import format_parallelism_codomain_summary
+from .bundle import ExportBundle as SurfaceBundle
 from .ooxml import (
-    BACKLOG_ROW_HEIGHT_PT,
     HEADER_ROW_HEIGHT_PT,
-    STYLE_ALERT_HIGH,
-    STYLE_ALERT_MID,
-    STYLE_ALERT_OK,
-    STYLE_FLOAT2,
+    STYLE_CARD_HDR,
     STYLE_FLOAT3,
     STYLE_HEADER,
-    STYLE_INPUT_NUM,
     STYLE_INT,
     STYLE_KPI_HIGHLIGHT,
-    STYLE_L1_NUM,
-    STYLE_L1_PCT,
     STYLE_L1_TEXT,
     STYLE_MASKED_NUM,
     STYLE_MERGED,
-    STYLE_NEW_KERNEL,
-    STYLE_OPT_BADGE,
-    STYLE_OVERLAP,
-    STYLE_PARTIAL_OVERLAP,
-    STYLE_PCT,
-    STYLE_RATIO,
     STYLE_SECTION,
     STYLE_TEXT,
     STYLE_TEXT_WRAP,
-    STYLE_TITLE,
     STYLE_TOTAL_FLOAT3,
-    STYLE_TOTAL_PCT,
     STYLE_TOTAL_TEXT,
-    WRAP_ROW_HEIGHT_PT,
+    BarChartSpec,
+    ChartSeries,
     Worksheet,
 )
-from .public_view import PUBLIC_ATTRIBUTION_CATEGORY_ORDER, format_track_label
+from .public_view import (
+    DEPLOYMENT_LABELS_ZH,
+    OPTIMIZATION_LEVELS,
+    PUBLIC_ATTRIBUTION_CATEGORY_ORDER,
+    deployment_label,
+    project_delivery_comparison,
+    project_export_surface,
+    project_tiered_optimization_ladder,
+    require_step_kpis,
+)
+from .xlsx_labels import (
+    CANDIDATE_HEADERS,
+    CANDIDATE_TITLE,
+    LADDER_HEADERS,
+    OPTIMIZATION_EFFORT,
+    optimization_effort,
+    optimization_label,
+    optimization_reason,
+)
 
-SHEET_SUMMARY = "Summary"
-SHEET_BREAKDOWN = "Layer Operator Breakdown"
-SHEET_MEMORY = "Memory Quant Calculator"
-SHEET_PENDING_KERNELS = "Pending Kernel Details"
-SHEET_MEASURED = "Measured_msprof_Calibration"
-
-PCT_DIVISOR = 100.0
-MIB_PER_GIB = 1024
-GAP_RATIO_SEVERE = 3.0
-GAP_RATIO_MODERATE = 1.5
-MASKED_HIGHLIGHT_EPS_MS = 0.0005
-
+SHEET_SUMMARY = "Summary & Ceiling"
+SHEET_BREAKDOWN = "Kernel Breakdown & Regions"
+SHEET_MEMORY = "HBM & KV Memory"
+SHEET_PENDING_KERNELS = "Pending & Provenance"
+SHEET_MEASURED = "Reconciliation_msprof"
 SUMMARY_COLS = 13
-SUMMARY_FREEZE_ROWS = 1
-SUM_B1_BANNER_ROW = 2
-SUM_B1_HDR_ROW = 3
-SUM_ROW_MODEL = 4
-SUM_ROW_HW = 5
-SUM_ROW_MODE = 6
-SUM_ROW_LEN = 7
-SUM_ROW_SLA = 8
-SUM_ROW_SPEC = 9
-SUM_ROW_BUDGET = 10
-SUM_LEFT_DETAIL_START = 3
-SUM_LEFT_DETAIL_END = 4
-SUM_RIGHT_LBL_START = 5
-SUM_RIGHT_LBL_END = 6
-SUM_RIGHT_VAL_COL = 7
-SUM_RIGHT_DETAIL_START = 8
-SUM_B2_BANNER_ROW = 12
-SUM_B2_HDR_ROW = 13
 SUM_KPI_STEP_ROW = 14
-SUM_KPI_TPOT_ROW = 15
-SUM_KPI_SLA_ROW = 16
-SUM_KPI_DIE_TPS_ROW = 17
-SUM_KPI_CLUSTER_TPS_ROW = 18
-SUM_KPI_LSTAR_ROW = 19
-SUM_KPI_ATTAIN_ROW = 20
-SUM_KPI_UTIL_START_ROW = 21
 SUM_KPI_AMORTIZED_ROW = 25
 SUM_KPI_NTOK_ROW = 26
 SUM_KPI_WALL_ROW = 27
-SUM_KPI_NOTE_START_COL = 8
-SUM_B3_BANNER_ROW = 29
-SUM_B3_HDR_ROW = 30
-SUM_B3_DATA_START_ROW = 31
-SUM_BEF_NTOK_REF = f"{SHEET_SUMMARY}!$B${SUM_KPI_NTOK_ROW}"
-SUM_AFT_NTOK_REF = f"{SHEET_SUMMARY}!$C${SUM_KPI_NTOK_ROW}"
-SUM_BEF_STEP_REF = f"{SHEET_SUMMARY}!$B${SUM_KPI_STEP_ROW}"
-SUM_AFT_STEP_REF = f"{SHEET_SUMMARY}!$C${SUM_KPI_STEP_ROW}"
-SUM_BEF_UPT_REF = f"{SHEET_SUMMARY}!$B${SUM_KPI_AMORTIZED_ROW}"
-SUM_AFT_UPT_REF = f"{SHEET_SUMMARY}!$C${SUM_KPI_AMORTIZED_ROW}"
-SUM_B4_TRACK_END = 2
-SUM_B4_TITLE_START = 3
-SUM_B4_TITLE_END = 4
-SUM_B4_GAIN_COL = 5
-SUM_B4_DETAIL_START = 6
-SUM_B4_DETAIL_END = 11
-SUM_B4_REF_START = 12
 SUM_B5_NS_COL = 2
 SUM_B5_MS_COL = 3
 SUM_B5_CAT_COL = 4
 SUM_B5_NOTE_START = 5
-SUM_MEAS_NOTE_COL = 9
-SUMMARY_COL_WIDTHS = (34.0, 14.0, 14.0, 14.0, 14.0, 13.0, 14.0, 14.0, 14.0, 13.0, 14.0, 13.0, 34.0)
+PCT_DIVISOR = 100.0
+
+OPTIMIZATION_LEVEL_LABELS = dict(zip(OPTIMIZATION_LEVELS, (
+    "L1 · Deployment & Runtime",
+    "L2 · Graph Cleanup & Compute–Memory Tradeoffs",
+    "L3 · Local Vector Fusion",
+    "L4 · Cross-Unit CV & MC2 Fusion",
+    "L5 · Ultimate Mega-Kernel Ceiling",
+), strict=True))
+_OPTIMIZATION_LEVEL_LABELS_ZH = dict(zip(OPTIMIZATION_LEVEL_LABELS.values(), (
+    "L1 · 部署与运行时",
+    "L2 · 图级去冗余与算存权衡",
+    "L3 · 局部向量算子融合",
+    "L4 · 跨单元 CV 与 MC2 通信计算融合",
+    "L5 · 终极 Mega-Kernel 上限",
+), strict=True))
+OPTIMIZATION_LADDER_TITLE = "Composable Five-Level Optimization Ladder"
+_TIER_LEVELS = {
+    **dict(zip((
+        "l1_deployment_runtime", "l2_graph_redundancy_tradeoffs", "l3_local_vector_fusion",
+        "l4_cross_unit_cv_mc2_fusion", "l5_ultimate_mega_kernel",
+    ), OPTIMIZATION_LEVELS, strict=True)),
+    **{level: level for level in OPTIMIZATION_LEVELS},
+}
+_LEVEL_EFFORT = dict(zip(OPTIMIZATION_LEVELS, OPTIMIZATION_EFFORT, strict=True))
+_BYTES_PER_MB = 1_000_000
+
+SUMMARY_ZH = {
+    **DEPLOYMENT_LABELS_ZH,
+    **_OPTIMIZATION_LEVEL_LABELS_ZH,
+    OPTIMIZATION_LADDER_TITLE: "可组合五级优化阶梯",
+    "TPOT mean (ms)": "TPOT 均值 (ms)", "TTFT P50 (ms)": "TTFT 第 50 百分位 (ms)",
+    "TTFT P95 (ms)": "TTFT 第 95 百分位 (ms)", "Cube MFU (%)": "Cube 利用率（MFU，%）",
+    "Vector MFU (%)": "Vector 单元利用率（MFU，%）", "HBM MBU (%)": "HBM 读写利用率（MBU，%）",
+    "Link Util (%)": "链路利用率 (%)", "Binding State": "绑定状态", "UNCONSTRAINED": "无约束",
+    "tail_status": "尾部状态", "step_conservation_err_ns": "单步守恒误差 (ns)",
+    "not_applicable": "不适用", "unresolved_tail": "尾部待确认", "UNRESOLVED": "待确认",
+    "PASS": "通过", "FAIL": "未通过", "L* (ms)": "物理下界 L* (ms)", "RV": "随机变量",
+    "Bound Scope": "界限范围", "L* Lean (ns)": "精简物理下界 L* (ns)", "Shipping Delta (ns)": "主线差值 (ns)",
+    "Framework Delta (ns)": "框架差值 (ns)", "Operator DSL Delta (ns)": "算子 DSL 差值 (ns)",
+    "Optimality Gap (ns)": "最优性差距 (ns)", "Topology": "拓扑", "Denoise Step": "去噪单步",
+    "Denoise Steps": "去噪步数", "CFG Scale": "CFG 比例", "Latent Grid": "潜空间网格", "Total Video (s)": "视频时长 (s)",
+    "Load Peak HBM (GiB)": "加载峰值 HBM (GiB)", "Usable HBM Budget (GiB)": "可用 HBM 预算 (GiB)",
+    "ISL P50/P90/P99": "输入长度 P50/P90/P99", "OSL P50/P90/P99": "输出长度 P50/P90/P99",
+    "Router Affinity": "路由亲和性", "Joint Dependence": "联合依赖", "Arrival SCV": "到达间隔 SCV",
+    "Seed": "随机种子", "Turn": "轮次", "Event Kind": "事件类别", "Padding Waste (%)": "填充浪费 (%)",
+    "Reference ISL": "参考输入长度", "Reference OSL": "参考输出长度", "Prefix Hit Rate": "前缀命中率",
+    "CVaR P95 (ms)": "CVaR 第 95 百分位 (ms)", "PP Bubble Increase (%)": "PP 空档增幅 (%)",
+    "Sync Barrier Skew (%)": "同步屏障偏差 (%)", "N/A": "不适用", "Value (ms)": "值 (ms)",
+    "Dual-Track Metric": "双路径指标", "Category / Scope": "类别与范围", "Definition (Zero Clamping)": "定义（保留有符号值）",
+    "ACLGraph": "ACLGraph 模式", "Graph Capture": "图捕获模式",
+    "Engram / PLE HBM (GiB)": "Engram / PLE 的 HBM 占用 (GiB)",
+    "signature_digest": "签名摘要", "unresolved_intervals": "待确认区间",
+    "Dual-Track Bounds & 4-Gap Attribution": "双路径界限与四类差距归因",
+    "L1 · Attention": "L1 · 注意力", "L1 · MoE / FFN": "L1 · MoE 与前馈网络",
+    "L1 · Residual / Norm / Memory": "L1 · 残差、归一化与记忆",
+    "L1 · Unfused Collectives": "L1 · 未融合的集合通信", "L1 · Speculative Draft & LM Head": "L1 · 投机草稿与词表头",
+    "L2 · Idle / Wait": "L2 · 空闲与等待", "L2 · Exposed Host Bubble": "L2 · 暴露的主机调度空档",
+    "L2 · KDA / GDN Linear Attention": "L2 · KDA / GDN 线性注意力",
+    "L2 · MLA Prolog (Q/KV Low-Rank & Absorb)": "L2 · MLA 前置处理（Q/KV 低秩分解与吸收）",
+    "L2 · DSA / Sparse Indexer (LI)": "L2 · DSA 与稀疏索引器 (LI)",
+    "L2 · Latent / Core Attention & DCP": "L2 · 潜空间注意力、核心注意力与 DCP",
+    "L2 · Gated-MLA / Attention O-Proj": "L2 · 门控 MLA 与注意力输出投影",
+    "L2 · MoE Router & Dispatch/Combine": "L2 · MoE 路由与分发、合并",
+    "L2 · MoE Routed Experts (GMM1 / Act / GMM2)": "L2 · MoE 路由专家（GMM1 / 激活 / GMM2）",
+    "L2 · MoE Shared Experts (MSO Overlapped vs Exposed)": "L2 · MoE 共享专家（MSO 掩盖与暴露）",
+    "L2 · Dense FFN": "L2 · 稠密前馈网络", "L2 · Block AttnRes / mHC / RMSNorm": "L2 · 分块 AttnRes / mHC / RMSNorm",
+    "L2 · Exposed TP/SP/DCP Collectives": "L2 · 暴露的 TP/SP/DCP 集合通信",
+    "L2 · Draft Layers (DSpark / MTP)": "L2 · 草稿层（DSpark / MTP）",
+    "L2 · Verify & LM Head / Embedding": "L2 · 验证、词表头与嵌入",
+    "L2 · Engram / PLE Memory": "L2 · Engram / PLE 记忆", "L2 · Vision / Multimodal Encoder": "L2 · 视觉与多模态编码器",
+    "Hardware SKU": "硬件型号", "PD Pool": "PD 池化配比", "PD Transfer": "PD 传输模式",
+    "Prompt / Output": "序列长度", "Parallelism": "并行切分策略", "Batch / Concurrency": "并发批量",
+    "Speculative": "投机配置", "Quant / Cache": "量化与缓存配置", "Fused MC2": "MC2 融合等级",
+    "MSO": "共享专家多流掩盖", "Sheet 1 Block 1": "总览表部署配置",
+
+    "Step Span (ms)": "单步耗时 (ms)", "Goodput / Die (tokens/s)": "单卡有效吞吐 (tokens/s)",
+    "Decode TPOT Tail (ms)": "Decode TPOT 尾部 (ms)", "Prefill TTFT P99 (ms)": "Prefill TTFT 第 99 百分位 (ms)",
+    "TPOT tail (ms)": "TPOT 尾部 (ms)", "Step Latency (ms)": "单步延迟 (ms)",
+    "Deployment & Workload": "部署与工作负载", "Model": "模型", "Hardware": "硬件",
+    "Deployment": "部署", "Phase": "阶段", "Batch / DP": "每 DP 批量", "Allocated Dies": "已分配芯片",
+    "Prompt Tokens": "输入 Tokens", "Output Tokens": "输出 Tokens", "Workload Profile": "工作负载配置",
+    "Workload Source": "工作负载来源", "Admission Policy": "准入策略", "Variable Length Tax": "变长负载开销",
+    "Workload Bucket": "工作负载分桶", "Weight": "权重", "ISL Tokens": "ISL Tokens", "OSL Tokens": "OSL Tokens",
+    "Metric": "指标", "Evaluated": "评估值", "Before": "优化前", "After": "优化后", "Delta": "差值",
+    "Goodput (tokens/s)": "有效吞吐 (tokens/s)", "SLA Verdict": "SLA 判定", "SLA Target (ms)": "SLA 目标 (ms)",
+    "Tokens / Die": "单卡 Token 数", "Time / Token / Die (us)": "单卡单 Token 耗时 (us)",
+    "Idle / Wait (ns)": "空闲与等待 (ns)", "SLA Dimensions": "SLA 维度", "Quantile": "分位数",
+    "Delivery Boundary": "交付边界", "Target": "目标值", "Observed": "观测值", "Status": "状态",
+    "Samples": "样本数", "Effective Samples": "有效样本数", "Evidence": "依据",
+    "Five-Level Ceiling Ladder": "五级性能上限", "Level": "级别", "Exact (ns)": "精确值 (ns)",
+    "Latency (ms)": "延迟 (ms)", "L1 · Mainline": "L1 · 主线实现", "L2 · Framework": "L2 · 框架",
+    "L3 · Operator DSL": "L3 · 算子 DSL", "L4 · Physical Sol": "L4 · 物理下界", "L5 · Hardware Ceiling": "L5 · 硬件上限",
+    "L1/L2 Exposed Breakdown": "L1/L2 暴露耗时明细", "Module": "模块", "Exposed (ms)": "暴露耗时 (ms)",
+    "Masked (ms)": "被掩盖耗时 (ms)", "Before Exposed (ms)": "优化前暴露耗时 (ms)",
+    "After Exposed (ms)": "优化后暴露耗时 (ms)", "Before Masked (ms)": "优化前被掩盖耗时 (ms)",
+    "After Masked (ms)": "优化后被掩盖耗时 (ms)", "Action Roadmap": "优化路线图",
+    "Script Audit Action Roadmap": "脚本审核优化路线图", "Action": "操作", "Detail": "详情", "Expected Gain (ms)": "预计收益 (ms)",
+    "Step KPIs": "单步指标",
+    "Workload Distribution": "工作负载分布",
+    "Variable-Length Workload Overhead": "变长负载开销",
+    "Unavailable": "不可用", "Deployment Mode": "部署模式", "Context Basis": "上下文基准",
+    "Serving Delivery": "服务交付", "Input (tokens/s)": "输入吞吐 (tokens/s)",
+    "Output / Die (tokens/s)": "单卡输出吞吐 (tokens/s)",
+    "Passing Goodput / Die (tokens/s)": "满足 SLA 的单卡有效吞吐 (tokens/s)",
+    "Service Window (ns)": "服务时间窗口 (ns)", "Used Dies": "已使用芯片",
+    "HBM Infeasible": "HBM 容量不足", "HBM Admissible": "满足 HBM 容量",
+    "INAPPLICABLE": "不适用", "Diagnostic Step": "诊断单步",
+    "Summary & Ceiling": "总览与性能上限",
+    "Failed HBM Ranks": "HBM 容量不足的 Rank", "Role": "角色", "Rank": "Rank", "Stage": "阶段",
+    "Installed HBM (GiB)": "已安装 HBM (GiB)", "Resident HBM (GiB)": "驻留 HBM (GiB)",
+}
 
 
-def apply_col_widths(ws: Worksheet, widths: Sequence[float]) -> None:
-    for idx, width in enumerate(widths, start=1):
-        ws.set_col_width(idx, width)
+def apply_col_widths(ws: Worksheet, widths: Sequence[float | None]) -> None:
+    for col, width in enumerate(widths, start=1):
+        if width is not None:
+            ws.set_col_width(col, width)
 
 
-def write_banner(ws: Worksheet, row: int, col_end: int, text: str, style: int) -> None:
+def write_banner(ws: Worksheet, row: int, col_end: int, text: str, style: int = STYLE_SECTION) -> None:
     ws.set_cell(row, 1, text, style=style)
     ws.merge_range(row, 1, row, col_end)
 
 
-def gap_ratio_style(ratio: float | None) -> int:
-    if ratio is None:
-        return STYLE_RATIO
-    if ratio >= GAP_RATIO_SEVERE:
-        return STYLE_ALERT_HIGH
-    return STYLE_ALERT_MID if ratio >= GAP_RATIO_MODERATE else STYLE_ALERT_OK
+_CellValue = bool | int | float | str | None
+_WireCellValue = JsonValue | PlainJsonValue
 
 
-def write_row(ws: Worksheet, row: int, entries: Sequence[tuple[Any, str | None, int]], *, start_col: int = 1) -> None:
-    for offset, (val, formula, style) in enumerate(entries):
-        ws.set_cell(row, start_col + offset, val, formula=formula, style=style)
+def write_row(
+    ws: Worksheet, row: int, entries: Sequence[tuple[_CellValue, str | None, int]], *, start_col: int = 1,
+) -> None:
+    for col, (value, formula, style) in enumerate(entries, start_col):
+        ws.set_cell(row, col, value, formula=formula, style=style)
+
+
+def write_values(ws: Worksheet, row: int, values: Sequence[_WireCellValue], *, start_col: int = 1) -> None:
+    for col, raw in enumerate(values, start_col):
+        if raw is None:
+            value = None
+        elif isinstance(raw, (bool, int, float, str)):
+            value = raw
+        else:
+            raise TypeError(f"non_primitive_xlsx_cell_value:{row}:{col}:{type(raw).__name__}")
+        style = STYLE_INT if type(value) is int else STYLE_FLOAT3 if isinstance(value, float) else STYLE_TEXT_WRAP
+        ws.set_cell(row, col, value, style=style)
 
 
 def write_headers(ws: Worksheet, row: int, labels: Sequence[str], *, start_col: int = 1) -> None:
     ws.set_row_height(row, HEADER_ROW_HEIGHT_PT)
-    for offset, label in enumerate(labels):
-        ws.set_cell(row, start_col + offset, label, style=STYLE_HEADER)
+    for col, text in enumerate(labels, start_col):
+        ws.set_cell(row, col, text, style=STYLE_HEADER)
 
 
-def extend_span(spans: list[tuple[Any, int, int]], key: Any, r1: int, r2: int) -> None:
-    if spans and spans[-1][0] == key:
-        spans[-1] = (key, spans[-1][1], r2)
+def phase_label(phase: str) -> str:
+    return {"prefill": "Prefill", "decode": "Decode", "denoise_step": "Denoise Step"}[phase]
+
+
+def _metric_value(metric: Metric[float]) -> float | None:
+    return metric.value if metric.status == "present" else None
+
+
+def _sla_verdict(bundle: SurfaceBundle) -> str:
+    if bundle.delivery is None:
+        raise AttributeError("'NoneType' object has no attribute 'sla_verdict'")
+    return bundle.delivery.sla_verdict
+
+
+def _write_kpis(ws: Worksheet, bundle: SurfaceBundle, after: SurfaceBundle | None) -> None:
+    target = after or bundle
+    kpi = target.kpi_receipt.value if target.kpi_receipt.present else None
+    latency_label, latency = {
+        "prefill": ("Prefill TTFT P99 (ms)", (kpi.ttft_p99_ms.value if kpi.ttft_p99_ms.status == "present" else None) if kpi else None),
+        "decode": ("Decode TPOT Tail (ms)", (kpi.tpot_tail_ctx_ms.value if kpi.tpot_tail_ctx_ms.status == "present" else None) if kpi else None),
+        "denoise_step": ("Step Latency (ms)", (kpi.step_latency_ms.value if kpi.step_latency_ms.status == "present" else None) if kpi else None),
+    }[target.phase]
+    for col, (text, value) in enumerate((
+        ("Step Span (ms)", ns_to_ms_exact(kpi.step_span_ns if kpi else bundle_step_int_ns(target))), (latency_label, latency),
+        ("Goodput / Die (tokens/s)", (kpi.goodput_tps_per_allocated_die.value if kpi.goodput_tps_per_allocated_die.status == "present" else None) if kpi else None),
+        ("Cube MFU (%)", (kpi.cube_mfu_pct.value if kpi.cube_mfu_pct.status == "present" else None) if kpi else target.network_cube_mfu),
+        ("Vector MFU (%)", (kpi.vec_mfu_pct.value if kpi.vec_mfu_pct.status == "present" else None) if kpi else target.network_vec_mfu),
+        ("HBM MBU (%)", (kpi.hbm_mbu_pct.value if kpi.hbm_mbu_pct.status == "present" else None) if kpi else target.network_mbu),
+    ), start=1):
+        start = 2 * col - 1
+        ws.set_cell(1, start, text, style=STYLE_CARD_HDR)
+        ws.merge_range(1, start, 1, start + 1)
+        ws.set_cell(2, start, value if value is not None else "Unavailable", style=STYLE_KPI_HIGHLIGHT)
+        ws.merge_range(2, start, 2, start + 1)
+
+    write_banner(ws, 12, SUMMARY_COLS, "Step KPIs")
+    write_headers(ws, 13, ("Metric", "Before", "After", "Delta") if after else ("Metric", "Evaluated"))
+    metrics: tuple[tuple[int, str, Callable[[SurfaceBundle], _CellValue]], ...] = (
+        (14, "Step Span (ms)", lambda b: ns_to_ms_exact(b.kpi_receipt.value.step_span_ns if b.kpi_receipt.present else bundle_step_int_ns(b))),
+        (15, "TPOT mean (ms)", lambda b: _metric_value(b.kpi_receipt.value.tpot_mean_ctx_ms)),
+        (16, "Decode TPOT Tail (ms)", lambda b: _metric_value(b.kpi_receipt.value.tpot_tail_ctx_ms)),
+        (17, "Prefill TTFT P99 (ms)", lambda b: _metric_value(b.kpi_receipt.value.ttft_p99_ms)),
+        (18, "Goodput / Die (tokens/s)", lambda b: _metric_value(b.kpi_receipt.value.goodput_tps_per_allocated_die)),
+        (19, "Goodput (tokens/s)", lambda b: _metric_value(b.kpi_receipt.value.goodput_cluster_tps)),
+        (20, "L* (ms)", lambda b: ns_to_ms_exact(b.kpi_receipt.value.step_l_star_ns)),
+        (21, "SLA Verdict", _sla_verdict),
+        (22, "tail_status", lambda b: b.kpi_receipt.value.tail_status),
+        (23, "SLA Target (ms)", lambda b: (
+            b.kpi_receipt.value.sla_target_ms.value if b.kpi_receipt.value.sla_target_ms.present else None
+        )),
+        (24, "Idle / Wait (ns)", lambda b: b.kpi_receipt.value.idle_or_wait_ns),
+        (SUM_KPI_AMORTIZED_ROW, "Time / Token / Die (us)", lambda b: b.us_per_tok_die),
+        (SUM_KPI_NTOK_ROW, "Tokens / Die", lambda b: b.n_tok_per_die),
+        (SUM_KPI_WALL_ROW, "Binding State", lambda b: b.binding_state),
+        (28, "Cube MFU (%)", lambda b: _metric_value(b.kpi_receipt.value.cube_mfu_pct)),
+        (29, "Vector MFU (%)", lambda b: _metric_value(b.kpi_receipt.value.vec_mfu_pct)),
+        (30, "HBM MBU (%)", lambda b: _metric_value(b.kpi_receipt.value.hbm_mbu_pct)),
+        (31, "Link Util (%)", lambda b: _metric_value(b.kpi_receipt.value.link_util_pct)),
+        (32, "Step Latency (ms)", lambda b: _metric_value(b.kpi_receipt.value.step_latency_ms)),
+        (33, "TTFT P50 (ms)", lambda b: _metric_value(b.kpi_receipt.value.ttft_p50_ms)),
+        (34, "TTFT P95 (ms)", lambda b: _metric_value(b.kpi_receipt.value.ttft_p95_ms)),
+        (35, "step_conservation_err_ns", lambda b: b.kpi_receipt.value.step_conservation_err_ns),
+    )
+    legacy_rows = {SUM_KPI_STEP_ROW, SUM_KPI_AMORTIZED_ROW, SUM_KPI_NTOK_ROW, SUM_KPI_WALL_ROW}
+    comparable = False
+    if after is not None:
+        delivery_comparison: Mapping[str, PlainJsonValue] = project_delivery_comparison(bundle, after)
+        comparable = delivery_comparison["status"] == "evaluated"
+    for row, text, get in metrics:
+        before_value = get(bundle) if bundle.kpi_receipt.present or row in legacy_rows else None
+        write_values(ws, row, (text, before_value))
+        if after is not None:
+            after_value = get(after) if after.kpi_receipt.present or row in legacy_rows else None
+            write_values(ws, row, (after_value,), start_col=3)
+            if ((row not in {18, 19} or comparable) and isinstance(before_value, (int, float))
+                    and isinstance(after_value, (int, float))):
+                ws.set_cell(row, 4, after_value - before_value, formula=f"C{row}-B{row}", style=STYLE_FLOAT3)
+
+
+def _write_delivery(ws: Worksheet, row: int, bundle: SurfaceBundle, marker: str) -> int:
+    delivery = bundle.delivery
+    if delivery is None:
+        return row
+    write_banner(ws, row, SUMMARY_COLS, "Serving Delivery")
+    write_values(ws, row + 1, (marker, "HBM Admissible" if delivery.hbm_feasible else "HBM Infeasible",
+                               "Service Window (ns)", delivery.service_window_ns, delivery.role,
+                               delivery.service_window_scope if delivery.hbm_feasible else "Diagnostic Step"))
+    write_values(ws, row + 2, ("Input (tokens/s)", plain_json_value(project_json(delivery.input_tps)), "Allocated Dies", delivery.allocated_dies,
+                               "Used Dies", delivery.used_dies))
+    write_values(ws, row + 3, ("Passing Goodput / Die (tokens/s)",
+                               plain_json_value(project_json(delivery.passing_output_tps_per_allocated_die)), "SLA Verdict", delivery.sla_verdict,
+                               "Output / Die (tokens/s)", plain_json_value(project_json(delivery.serving_output_tps_per_die))))
+    row += 5
+    if delivery.capacity_failures:
+        write_banner(ws, row, SUMMARY_COLS, "Failed HBM Ranks")
+        write_headers(ws, row + 1, ("Role", "Rank", "Stage", "Resident HBM (GiB)", "Load Peak HBM (GiB)",
+                                    "Usable HBM Budget (GiB)", "Installed HBM (GiB)"))
+        row += 2
+        for failure in delivery.capacity_failures:
+            write_values(ws, row, (failure.role, (failure.rank.value if failure.rank.present else None), failure.stage, failure.resident_hbm_bytes / GIB_BYTES,
+                                   failure.load_peak_hbm_bytes / GIB_BYTES, failure.usable_hbm_bytes / GIB_BYTES,
+                                   failure.installed_hbm_bytes / GIB_BYTES))
+            row += 1
+        row += 1
+    return row
+
+
+def _write_deployment(ws: Worksheet, bundle: ExportBundle) -> None:
+    mem = bundle.memory_ledger
+    workload = bundle.workload_distribution.value if bundle.workload_distribution.present else None
+    write_banner(ws, 4, SUMMARY_COLS, "Deployment & Workload")
+    write_values(ws, 5, ("Model", bundle.model_name, "Hardware", bundle.hardware_sku, "Phase", phase_label(bundle.phase)))
+    write_values(ws, 6, ("Deployment Mode", deployment_label(bundle.deployment_mode), "Batch / DP", mem.concurrency,
+                         "Allocated Dies", bundle.deployment_total_dies or mem.total_dies))
+    write_values(ws, 7, ("TP", mem.tp, "DP", mem.dp, "PP", mem.pp, "EP", mem.ep, "DCP", mem.dcp, "PCP", mem.pcp))
+    write_values(ws, 8, ("Prompt Tokens", bundle.prompt_tokens, "Output Tokens", bundle.output_tokens,
+                         "ACLGraph", bundle.graph_capture_mode, "Topology", bundle.topology_preset))
+    if workload is not None:
+        write_values(ws, 9, ("Workload Distribution", workload.profile_id, f"[{workload.badge}]",
+                             "Workload Source", workload.source_kind, "Admission Policy", workload.admission_policy))
+        write_values(ws, 10, ("ISL P50/P90/P99", workload.isl_p50, workload.isl_p90, workload.isl_p99,
+                              "OSL P50/P90/P99", workload.osl_p50, workload.osl_p90, workload.osl_p99))
     else:
-        spans.append((key, r1, r2))
+        write_values(ws, 9, ("Workload Distribution", "Unavailable"))
+    if bundle.dit_schedule_summary.present:
+        dit = bundle.dit_schedule_summary.value
+        write_values(ws, 11, ("Denoise Steps", dit.denoise_steps, "CFG Scale", dit.cfg_scale,
+                              "Latent Grid", " × ".join(map(str, dit.latent_grid)), "Total Video (s)", dit.total_video_s))
 
 
-_UNCONSTRAINED_SLA_TEXT = "不限 / N/A"
-_RESOURCE_BOTTLENECK_ZH: dict[str, str] = {
-    "hbm_read": "HBM 访存带宽受限",
-    "hbm_write": "HBM 访存带宽受限",
-    "hbm": "HBM 访存带宽受限",
-    "memory": "HBM 访存带宽受限",
-    "cube": "Cube 矩阵算力受限",
-    "aic": "Cube 矩阵算力受限",
-    "vector": "Vector 向量算力受限",
-    "aiv": "Vector 向量算力受限",
-    "link": "HCCL 跨卡通信链路带宽受限",
-    "hccl": "HCCL 跨卡通信链路带宽受限",
-    "critical_path": "关键路径串行依赖受限",
-    "precedence": "关键路径串行依赖受限",
-    "dag": "关键路径串行依赖受限",
-}
+def _write_sla_dimensions(ws: Worksheet, row: int, bundle: ExportBundle, marker: str) -> int:
+    dimensions = bundle.kpi_receipt.value.sla_dimensions if bundle.kpi_receipt.present else ()
+    for dim in dimensions:
+        write_values(ws, row, (marker, dim.metric, dim.quantile, dim.context_basis, dim.delivery_boundary,
+                               dim.rv, dim.target.value if dim.target.present else None, _metric_value(dim.observed),
+                               dim.status, dim.sample_count,
+                               dim.effective_sample_count, dim.tail_status, dim.evidence_ref))
+        row += 1
+    return row
 
 
-def _format_physical_bottleneck_note(tight_resources: Sequence[str]) -> str:
-    """Format physical lower-bound tight resources in plain Chinese (zero Cert/coord strings)."""
-    labels: list[str] = []
-    for raw in tight_resources:
-        head = str(raw or "").split("@", 1)[0].strip().lower()
-        if not head:
-            continue
-        mapped = _RESOURCE_BOTTLENECK_ZH.get(head)
-        if mapped is None:
-            for key, zh in _RESOURCE_BOTTLENECK_ZH.items():
-                if key in head:
-                    mapped = zh
-                    break
-        if mapped and mapped not in labels:
-            labels.append(mapped)
-    if not labels:
-        return "主导物理瓶颈: 关键路径串行依赖受限"
-    if len(labels) == 1:
-        return f"主导物理瓶颈: {labels[0]}"
-    return f"主导物理瓶颈 (并列): {' / '.join(labels)}"
+_OptimizationRecord = dict[str, PlainJsonValue]
 
 
-def _populate_summary_deployment_block(
-    ws: Worksheet, bundle: ExportBundle, compare_bundle: ExportBundle | None, *, codesign_note: str = "",
-) -> None:
-    ref = compare_bundle or bundle
-    mem = ref.memory_ledger
-    write_banner(ws, SUM_B1_BANNER_ROW, SUMMARY_COLS, "1. 部署方案、并行策略与并发总览 (Deployment, Parallelism & Concurrency)", STYLE_SECTION)
-    ws.set_row_height(SUM_B1_HDR_ROW, HEADER_ROW_HEIGHT_PT)
-    ws.set_cell(SUM_B1_HDR_ROW, 1, "部署与业务配置 (Deployment & Spec)", style=STYLE_HEADER)
-    ws.set_cell(SUM_B1_HDR_ROW, 2, "配置值 (Value)", style=STYLE_HEADER)
-    ws.set_cell(SUM_B1_HDR_ROW, SUM_LEFT_DETAIL_START, "规格明细 (Detail)", style=STYLE_HEADER)
-    ws.merge_range(SUM_B1_HDR_ROW, SUM_LEFT_DETAIL_START, SUM_B1_HDR_ROW, SUM_LEFT_DETAIL_END)
-    ws.set_cell(SUM_B1_HDR_ROW, SUM_RIGHT_LBL_START, "并行策略与并发/显存 (Parallelism & Concurrency)", style=STYLE_HEADER)
-    ws.merge_range(SUM_B1_HDR_ROW, SUM_RIGHT_LBL_START, SUM_B1_HDR_ROW, SUM_RIGHT_LBL_END)
-    ws.set_cell(SUM_B1_HDR_ROW, SUM_RIGHT_VAL_COL, "数值 (Value)", style=STYLE_HEADER)
-    ws.set_cell(SUM_B1_HDR_ROW, SUM_RIGHT_DETAIL_START, "切分 / 量化显存明细 (Detail)", style=STYLE_HEADER)
-    ws.merge_range(SUM_B1_HDR_ROW, SUM_RIGHT_DETAIL_START, SUM_B1_HDR_ROW, SUMMARY_COLS)
+def _optimization_record(value: PlainJsonValue) -> _OptimizationRecord:
+    if isinstance(value, dict):
+        return value
+    raise TypeError("xlsx_optimization_expected_record")
 
-    layers_txt = f"Target {ref.total_target_layers}L + Draft {ref.total_draft_layers}L" if ref.total_draft_layers > 0 else f"Target {ref.total_target_layers}L"
-    hbm_gb = int(round(mem.die_hbm_capacity_bytes / float(GIB_BYTES)))
-    topo_txt = f"{ref.hardware_sku} {hbm_gb}G / {ref.topology_preset}" if ref.topology_preset else f"{ref.hardware_sku} {hbm_gb}G"
-    par_short, par_detail = format_parallelism_codomain_summary(ref)
-    if compare_bundle is not None and codesign_note:
-        par_detail = f"{par_detail} | Diff: {codesign_note}"
-    mode_tag = "建模 Modeling" if ref.analysis_mode == MODE_MODELING else "仿真 Simulation"
-    if compare_bundle is not None:
-        track_txt = (
-            f"{format_track_label(bundle.feature_track) if bundle.feature_track else '基线配置'} -> "
-            f"{format_track_label(compare_bundle.feature_track) if compare_bundle.feature_track else '优化方案'}"
-        )
-    else:
-        track_txt = format_track_label(bundle.feature_track) if bundle.feature_track else "基线配置"
-    is_decode = ref.phase == "decode"
-    raw_sla_target = ref.tpot_slo_ms if is_decode else ref.ttft_slo_ms
-    sla_constrained = raw_sla_target is not None
-    sla_val: Any = float(raw_sla_target) if sla_constrained else _UNCONSTRAINED_SLA_TEXT
-    sla_style = STYLE_FLOAT2 if sla_constrained else STYLE_TEXT
-    ttft_label = f"TTFT <= {ref.ttft_slo_ms:.0f} ms" if ref.ttft_slo_ms is not None else f"TTFT: {_UNCONSTRAINED_SLA_TEXT}"
-    if is_decode:
-        tpot_label = f"TPOT <= {ref.tpot_slo_ms:.1f} ms" if ref.tpot_slo_ms is not None else f"TPOT: {_UNCONSTRAINED_SLA_TEXT}"
-        sla_detail = f"{tpot_label} ({ttft_label})"
-    else:
-        sla_detail = ttft_label
-    prefill_tok_txt = (
-        str(int(ref.avg_accepted_tokens))
-        if float(ref.avg_accepted_tokens).is_integer()
-        else f"{ref.avg_accepted_tokens:.2f}"
+
+def _optimization_text(value: PlainJsonValue) -> str:
+    if isinstance(value, str):
+        return value
+    raise TypeError("xlsx_optimization_expected_text")
+
+
+def _optimization_number(value: PlainJsonValue) -> int | float:
+    if isinstance(value, (int, float)):
+        return value
+    raise TypeError("xlsx_optimization_expected_number")
+
+
+def _optimization_items(value: PlainJsonValue) -> list[PlainJsonValue]:
+    if isinstance(value, list):
+        return value
+    raise TypeError("xlsx_optimization_expected_array")
+
+
+def _optimization_rank(proposal: _OptimizationRecord) -> int | float:
+    return _optimization_number(proposal["roi_rank"])
+
+
+def _optimization_level(proposal: _OptimizationRecord) -> str:
+    return _TIER_LEVELS[_optimization_text(proposal["tier"])]
+
+
+def _optimization_clock_ns(item: PlainJsonValue, step_ms: PlainJsonValue) -> int | float | None:
+    if isinstance(item, dict):
+        for key in ("step_span_ns", "span_ns", "latency_ns"):
+            value = item.get(key)
+            if value is not None:
+                return _optimization_number(value)
+        step_ms = item.get("latency_ms", item.get("step_latency_ms", step_ms))
+    elif item is not None:
+        return _optimization_number(item)
+    return round(_optimization_number(step_ms) * NS_PER_MS) if step_ms is not None else None
+
+
+def _optimization_proofs(
+    proposals: Sequence[_OptimizationRecord], lang: Literal["en", "zh"],
+) -> str:
+    proofs = [_optimization_record(proof) for proposal in proposals if (proof := proposal["feasibility"]) is not None]
+    if not proofs:
+        return optimization_label("Not assessed", lang)
+    checks = (
+        ("SRAM", "pipeline_sram_fits"), ("Parallel", "parallelism_safe"), ("Varlen", "varlen_seqlen_safe"),
     )
-    spec_detail = (
-        f"Method={ref.spec_method}, Proposals={ref.spec_proposals}, Avg Accepted={ref.avg_accepted_tokens:.2f} tok/step"
-        if is_decode and ref.spec_proposals > 0
-        else (f"Standard Decode (Avg Accepted={ref.avg_accepted_tokens:.1f} tok/step)" if is_decode else f"Prefill Tokens/Seq={prefill_tok_txt}")
+    summary = " / ".join(
+        f"{optimization_label(label, lang)} {optimization_label('Pass' if all(p[key] for p in proofs) else 'Fail', lang)}"
+        for label, key in checks
     )
-    ref_hf = max(0.0, float(getattr(ref, "handoff_tpot_ms", 0.0) or 0.0)) if is_decode else 0.0
-    if sla_constrained:
-        if is_decode and ref_hf > 0.0:
-            step_budget: Any = max(0.0, float(raw_sla_target) - ref_hf) * ref.avg_accepted_tokens
-            budget_formula: str | None = f"=MAX(0,B{SUM_ROW_SLA}-{ref_hf!r})*B{SUM_ROW_SPEC}"
-            budget_detail = f"= MAX(0, TPOT SLA - PD 传输开销 {ref_hf:.2f} ms) × 平均每步接受 Token 数"
-        elif is_decode:
-            step_budget = float(raw_sla_target) * ref.avg_accepted_tokens
-            budget_formula = f"=B{SUM_ROW_SLA}*B{SUM_ROW_SPEC}"
-            budget_detail = "= TPOT SLA × 平均每步接受 Token 数"
-        else:
-            step_budget = float(raw_sla_target)
-            budget_formula = f"=B{SUM_ROW_SLA}"
-            budget_detail = "= TTFT SLA 约束上限"
-        budget_style = STYLE_FLOAT2
-    else:
-        step_budget = _UNCONSTRAINED_SLA_TEXT
-        budget_formula = None
-        budget_style = STYLE_TEXT
-        budget_detail = "未设置 SLA 延迟上限 (不限 / N/A)"
-    eff_cc = int(ref.cluster_concurrency) if getattr(ref, "cluster_concurrency", None) is not None and (int(ref.cluster_concurrency) > 0 or int(ref.sequences) == 0) else (mem.concurrency * mem.dp)
-    cc_formula = f"=G{SUM_ROW_MODE}*{mem.dp}" if eff_cc == mem.concurrency * mem.dp else None
-    pd_pool = ref.pd_pool_summary if isinstance(ref.pd_pool_summary, Mapping) else None
-    eff_total_dies = _summary_total_dies(ref)
-    dies_detail = f"DP={mem.dp} × TP={mem.tp} × PP={mem.pp} (PCP={mem.pcp})"
-    if pd_pool:
-        dies_detail = f"{dies_detail} | PD Cluster={eff_total_dies} dies ({int(pd_pool.get('prefill_instances', 0) or 0)}P + {int(pd_pool.get('decode_instances', 0) or 0)}D)"
-    weight_gib = mem.weight_footprint_per_die_bytes / float(GIB_BYTES)
-    native_gib = mem.native_bf16_weight_footprint_per_die_bytes / float(GIB_BYTES)
-    offload_note = f" | Host DRAM Offload={mem.max_stage_host_offload_bytes / float(GIB_BYTES):.2f} GiB (不计入 NPU HBM)" if mem.max_stage_host_offload_bytes > 0.0 else ""
-    vit_note = f" | ViT={mem.vision_weight_bytes_per_die / float(GIB_BYTES):.2f} GiB ({'已计入' if mem.include_vision_tower else '纯文本默认排除'})" if mem.vision_weight_bytes_per_die > 0.0 else ""
-    weight_detail = f"GiB/Die ({mem.weight_quant_display or mem.weight_quant}) [原生 BF16: {native_gib:.2f} GiB/die, 压缩 {mem.weight_compression_ratio:.2f}x]{offload_note}{vit_note}"
-    rows = (
-        (SUM_ROW_MODEL, "模型与总层数 (Model & Total Layers)", ref.model_name, None, STYLE_MERGED, layers_txt, "总卡数 (Total Dies)", eff_total_dies, None, STYLE_INT, dies_detail),
-        (SUM_ROW_HW, "硬件 SKU & 拓扑 (Hardware / Topology)", ref.hardware_sku, None, STYLE_TEXT, f"{topo_txt} | {ref.hardware_die_summary}", "并行切分策略 (Full Parallelism)", par_short, None, STYLE_MERGED, par_detail),
-        (SUM_ROW_MODE, "部署形态 (Deployment Mode)", ref.deployment_mode or "Unspecified", None, STYLE_MERGED, f"Phase={ref.phase.upper()} | Capture={ref.graph_capture_mode} | {mode_tag} {format_binding_badge(ref.binding_state or BINDING_STATE_BOUND)} | {track_txt}", "单 DP 活跃并发 (Active Concurrency / DP)", mem.concurrency, None, STYLE_INPUT_NUM, f"Active requests per DP replica (DP={mem.dp})"),
-        (SUM_ROW_LEN, "业务输入/输出长度 (Prompt / Output)", f"{ref.prompt_tokens} / {ref.output_tokens}", None, STYLE_TEXT, f"Context={ref.context_tokens} tok, Output={ref.output_tokens} tok, SeqLen={mem.seq_len}", "集群总并发 (Cluster Total Concurrency)", eff_cc, cc_formula, STYLE_KPI_HIGHLIGHT, f"= 单 DP 活跃并发 × DP ({mem.dp})"),
-        (SUM_ROW_SLA, "SLA 约束 (SLA Target ms)", sla_val, None, sla_style, sla_detail, "单卡 HBM 权重占用 (NPU Weight / Die GiB)", weight_gib, None, STYLE_FLOAT2, weight_detail),
-        (SUM_ROW_SPEC, "投机解码策略 (Avg Accepted tok/step)", ref.avg_accepted_tokens, None, STYLE_FLOAT2, spec_detail, "单卡最大可承载并发 (Max HBM Concurrency / DP)", mem.max_hbm_concurrency_per_dp, None, STYLE_INT, f"Usable HBM={mem.usable_hbm_bytes / float(GIB_BYTES):.1f} GiB | Fit={'PASS' if mem.fits_hbm else 'OOM'} | Cache={mem.cache_dtype}"),
-        (SUM_ROW_BUDGET, "单步耗时预算 (Step Budget ms)", step_budget, budget_formula, budget_style, budget_detail, "EP / DCP / Local-TP / SP 扩展维度", f"EP={mem.ep} / DCP={mem.dcp}", None, STYLE_TEXT, f"PP={mem.pp}, PCP={mem.pcp}, Local-TP={mem.local_tp}, Shared-TP={mem.shared_tp}, SP={'ON' if ref.sequence_parallel else 'OFF'}"),
-    )
-    for r, l_lbl, l_val, l_f, l_st, l_det, r_lbl, r_val, r_f, r_st, r_det in rows:
-        ws.set_row_height(r, WRAP_ROW_HEIGHT_PT)
-        ws.set_cell(r, 1, l_lbl, style=STYLE_TEXT)
-        ws.set_cell(r, 2, l_val, formula=l_f, style=l_st)
-        ws.set_cell(r, SUM_LEFT_DETAIL_START, l_det, style=STYLE_TEXT_WRAP)
-        ws.merge_range(r, SUM_LEFT_DETAIL_START, r, SUM_LEFT_DETAIL_END)
-        ws.set_cell(r, SUM_RIGHT_LBL_START, r_lbl, style=STYLE_TEXT)
-        ws.merge_range(r, SUM_RIGHT_LBL_START, r, SUM_RIGHT_LBL_END)
-        ws.set_cell(r, SUM_RIGHT_VAL_COL, r_val, formula=r_f, style=r_st)
-        ws.set_cell(r, SUM_RIGHT_DETAIL_START, r_det, style=STYLE_TEXT_WRAP)
-        ws.merge_range(r, SUM_RIGHT_DETAIL_START, r, SUMMARY_COLS)
+    reasons = {
+        _optimization_text(reason): None
+        for proof in proofs for reason in _optimization_items(proof["blocking_reasons"])
+    }
+    return "\n".join((summary, *(optimization_reason(reason, lang) for reason in reasons)))
 
 
-def _summary_total_dies(ref: ExportBundle) -> int:
-    """Resolve the Summary ``G4`` total-die count, honoring PD pool cluster sizing."""
-    pd_pool = ref.pd_pool_summary if isinstance(ref.pd_pool_summary, Mapping) else None
-    if pd_pool:
-        used = int(pd_pool.get("used_dies", 0) or 0)
-        if used <= 0:
-            used = int(pd_pool.get("prefill_used_dies", 0) or 0) + int(pd_pool.get("decode_used_dies", 0) or 0)
-        if used > 0:
-            return used
-        if int(getattr(ref, "deployment_total_dies", 0) or 0) > 0:
-            return int(ref.deployment_total_dies)
-    return max(1, int(ref.memory_ledger.total_dies))
-
-
-def _pd_cluster_tps_cells(bundle: ExportBundle, col: str) -> tuple[float, str | None, str] | None:
-    pool = bundle.pd_pool_summary if isinstance(bundle.pd_pool_summary, Mapping) else None
-    if not pool or pool.get("e2e_total_tps") is None:
-        return None
-    e2e = float(pool["e2e_total_tps"])
-    die_f = f"=IF({col}{SUM_KPI_STEP_ROW}>0,{col}{SUM_KPI_NTOK_ROW}*1000/{col}{SUM_KPI_STEP_ROW},0)"
-    if pool.get("prefill_kv_rps") is None:
-        return e2e, None, die_f
-    cap, output = float(pool["prefill_kv_rps"]), max(1, int(bundle.output_tokens))
-    if output > 1:
-        d_inst, dies = max(1, int(pool.get("decode_instances", 1) or 1)), max(1, int(bundle.memory_ledger.total_dies))
-        seed = output * min(cap, d_inst * dies * float(bundle.throughput_per_die_tokens_per_s) / (output - 1))
-        formula = f"={output}*MIN({cap!r},{d_inst}*{dies}*{col}{SUM_KPI_DIE_TPS_ROW}/{output - 1})"
-    else:
-        seed, formula = cap, f"={cap!r}"
-    return e2e, (formula if abs(seed - e2e) <= 1e-6 * max(1.0, abs(e2e)) else None), die_f
-
-
-_STAGE_WF_SHORT_LABELS: dict[str, str] = {
-    "before": "Before",
-    "before_merged": "Before",
-    "config_only": "[1]配置",
-    "stage1_ops_config": "[1]配置",
-    "framework_rewrite": "[2]框架",
-    "stage2_unmerged_pr": "[2]框架",
-    "after": "[3]算子/After",
-    "stage3_target_after": "[3]算子/After",
-}
-
-
-def _format_stage_waterfall_note(stage_waterfall: Sequence[Mapping[str, Any]]) -> str:
-    """Format canonical 4-stage integer-ns waterfall spans in ms without altering row layout."""
-    parts: list[str] = []
-    for item in stage_waterfall:
-        if not isinstance(item, Mapping):
-            continue
-        stage = str(item.get("stage_id") or item.get("stage") or "").strip()
-        if stage not in _STAGE_WF_SHORT_LABELS:
-            continue
-        if item.get("span_ns") is not None:
-            span_ms = float(int(item["span_ns"])) / float(NS_PER_MS)
-        elif item.get("span_ms") is not None:
-            span_ms = float(item["span_ms"])
-        else:
-            span_ms = float(item.get("step_span_us", 0.0) or 0.0) / US_PER_MS
-        parts.append(f"{_STAGE_WF_SHORT_LABELS[stage]} {span_ms:.3f}")
-    return f"4-Stage: {' -> '.join(parts)} ms" if len(parts) >= 2 else ""
-
-
-def _populate_summary_kpi_block(
-    ws: Worksheet,
-    bundle: ExportBundle,
-    compare_bundle: ExportBundle | None,
-    *,
-    stage_waterfall: Sequence[Mapping[str, Any]] = (),
-) -> None:
-    after = compare_bundle or bundle
-    is_cmp = compare_bundle is not None
-    b_is_decode, a_is_decode = bundle.phase == "decode", after.phase == "decode"
-    is_modeling = after.analysis_mode == MODE_MODELING or after.has_unbound_formula_ops
-    title = (
-        "2. 优化前后端到端性能对比 (Before [当前栈仿真基线] vs After [卡SLA目标建模终态] — 双口径守恒)" if (is_cmp and is_modeling)
-        else ("2. 优化前后端到端仿真结果对比 (Before vs After Simulation KPIs — Highlighting TPS & Effective TPOT)" if is_cmp
-              else "2. 端到端仿真核心结果总览 (End-to-End Simulation KPIs — Highlighting TPS & Effective TPOT)")
-    )
-    write_banner(ws, SUM_B2_BANNER_ROW, SUMMARY_COLS, title, STYLE_SECTION)
-    write_headers(ws, SUM_B2_HDR_ROW, (
-        "端到端关键指标 (KPI Metric)",
-        "Before [当前栈仿真基线]" if is_cmp else "当前仿真 (Sim Pred)",
-        ("After [卡SLA目标建模终态]" if is_modeling else "After [仿真对比]") if is_cmp else "基线对照 (Current)",
-        "收益变化 (Delta)", "变化幅度 (Delta %)", "加速比 (Speedup)", "单位 (Unit)",
-        "SLA 判定 / 物理含义说明 (Verdict & Physical Context)",
-    ))
-    ws.merge_range(SUM_B2_HDR_ROW, SUM_KPI_NOTE_START_COL, SUM_B2_HDR_ROW, SUMMARY_COLS)
-
-    b_step = float(bundle_step_int_ns(bundle)) / float(NS_PER_MS)
-    a_step = float(bundle_step_int_ns(after)) / float(NS_PER_MS)
-    b_acc = max(0.0, float(bundle.avg_accepted_tokens))
-    acc = max(0.0, float(after.avg_accepted_tokens))
-    b_hf = max(0.0, float(getattr(bundle, "handoff_tpot_ms", 0.0) or 0.0)) if b_is_decode else 0.0
-    a_hf = max(0.0, float(getattr(after, "handoff_tpot_ms", 0.0) or 0.0)) if a_is_decode else 0.0
-    b_tpot = ((b_step / b_acc if b_acc > 0.0 else b_step) + b_hf) if b_is_decode else b_step
-    a_tpot = ((a_step / acc if acc > 0.0 else a_step) + a_hf) if a_is_decode else a_step
-    b_raw_sla = bundle.tpot_slo_ms if b_is_decode else bundle.ttft_slo_ms
-    a_raw_sla = after.tpot_slo_ms if a_is_decode else after.ttft_slo_ms
-    b_sla = float(b_raw_sla) if b_raw_sla is not None else None
-    a_sla = float(a_raw_sla) if a_raw_sla is not None else None
-    b_ctps, a_ctps = bundle.throughput_tokens_per_s, after.throughput_tokens_per_s
-    b_dtps, a_dtps = bundle.throughput_per_die_tokens_per_s, after.throughput_per_die_tokens_per_s
-    b_lstar, a_lstar = bundle.step_l_star_lean_us / US_PER_MS, after.step_l_star_lean_us / US_PER_MS
-    b_att, a_att = (b_lstar / b_step) if b_step > 0.0 else 0.0, (a_lstar / a_step) if a_step > 0.0 else 0.0
-    a_gap_ratio = (a_step / a_lstar) if a_lstar > 0.0 else 0.0
-    b_cc = int(bundle.cluster_concurrency) if (int(getattr(bundle, "cluster_concurrency", 0) or 0) > 0 or int(bundle.sequences) == 0) else max(1, bundle.memory_ledger.concurrency * bundle.memory_ledger.dp)
-    a_cc = int(after.cluster_concurrency) if (int(getattr(after, "cluster_concurrency", 0) or 0) > 0 or int(after.sequences) == 0) else max(1, after.memory_ledger.concurrency * after.memory_ledger.dp)
-    same_deploy = bundle.memory_ledger.total_dies == after.memory_ledger.total_dies and b_cc == a_cc and abs(b_acc - acc) <= MIN_DENOM_EPS
-    g4_dies = _summary_total_dies(after)
-    a_dies = max(1, after.memory_ledger.total_dies)
-    b_dies = max(1, bundle.memory_ledger.total_dies)
-
-    r_step, r_tpot, r_sla = SUM_KPI_STEP_ROW, SUM_KPI_TPOT_ROW, SUM_KPI_SLA_ROW
-    r_dtps, r_ctps, r_ls, r_att = SUM_KPI_DIE_TPS_ROW, SUM_KPI_CLUSTER_TPS_ROW, SUM_KPI_LSTAR_ROW, SUM_KPI_ATTAIN_ROW
-    b_hfs, a_hfs = (f"+{b_hf!r}" if b_hf > 0.0 else ""), (f"+{a_hf!r}" if a_hf > 0.0 else "")
-    tpot_b_f = (
-        f"=IF($B${SUM_ROW_SPEC}>0,B{r_step}/$B${SUM_ROW_SPEC},B{r_step}){b_hfs}"
-        if (b_is_decode and a_is_decode and same_deploy)
-        else ((f"=B{r_step}/{b_acc!r}{b_hfs}" if b_acc > 0.0 else f"=B{r_step}{b_hfs}") if b_is_decode else f"=B{r_step}")
-    )
-    tpot_a_f = (
-        f"=IF($B${SUM_ROW_SPEC}>0,C{r_step}/$B${SUM_ROW_SPEC},C{r_step}){a_hfs}"
-        if a_is_decode else f"=C{r_step}"
-    )
-    dtps_b_f = f"=IF($G${SUM_ROW_MODEL}>0,B{r_ctps}/$G${SUM_ROW_MODEL},0)" if (same_deploy and g4_dies == b_dies) else f"=B{r_ctps}/{b_dies}"
-    ctps_b_f: str | None = f"=IF(B{r_step}>0,$G${SUM_ROW_LEN}*$B${SUM_ROW_SPEC}*1000/B{r_step},0)" if same_deploy else f"=IF(B{r_step}>0,{b_cc}*{b_acc!r}*1000/B{r_step},0)"
-    ctps_a_f: str | None = f"=IF(C{r_step}>0,$G${SUM_ROW_LEN}*$B${SUM_ROW_SPEC}*1000/C{r_step},0)"
-    dtps_a_f = f"=IF($G${SUM_ROW_MODEL}>0,C{r_ctps}/$G${SUM_ROW_MODEL},0)" if g4_dies == a_dies else f"=C{r_ctps}/{a_dies}"
-    ctps_note = "= 集群总并发 × 平均每步接受 Token 数 × 1000 / 单步耗时"
-    b_pd, a_pd = _pd_cluster_tps_cells(bundle, "B"), _pd_cluster_tps_cells(after, "C")
-    if b_pd is not None:
-        b_ctps, ctps_b_f, dtps_b_f = b_pd
-    if a_pd is not None:
-        a_ctps, ctps_a_f, dtps_a_f = a_pd
-    if b_pd is not None or a_pd is not None:
-        ctps_note = "PD 集群端到端 = Output × min(Prefill∧KV rps, Decode rps)（求解器胜出配比）；单卡 TPS 仍为 Decode 实例口径"
-
-    if b_sla is None:
-        b_verdict, b_verdict_f, b_verdict_st = _UNCONSTRAINED_SLA_TEXT, None, STYLE_TEXT
-    else:
-        b_ok = b_tpot <= b_sla
-        b_verdict = "PASS" if b_ok else "FAIL"
-        b_verdict_st = STYLE_ALERT_OK if b_ok else STYLE_ALERT_HIGH
-        if a_sla is not None and abs(b_sla - a_sla) <= MIN_DENOM_EPS:
-            b_verdict_f = f'=IF(B{r_tpot}<=$B${SUM_ROW_SLA},"PASS","FAIL")'
-        else:
-            b_verdict_f = f'=IF(B{r_tpot}<={b_sla!r},"PASS","FAIL")'
-
-    tpot_base_note = (
-        f"= 单步耗时 / 平均每步接受 Token 数 + PD 传输开销 {a_hf:.2f} ms" if a_hf > 0.0
-        else "= 单步耗时 / 平均每步接受 Token 数"
-    ) if a_is_decode else "首字延迟 (Prefill TTFT)"
-    if a_sla is None:
-        a_verdict, a_verdict_f, a_verdict_st = _UNCONSTRAINED_SLA_TEXT, None, STYLE_TEXT
-        sla_margin_v: Any = ""
-        sla_margin_f: str | None = None
-        sla_margin_st = STYLE_TEXT
-        sla_margin_pct_v: Any = ""
-        sla_margin_pct_f: str | None = None
-        sla_margin_pct_st = STYLE_TEXT
-        step_note = "全网端到端单步耗时 (未设 SLA 单步上限，与 Block 3 实际暴露总和 100% 守恒)"
-        tpot_note = f"{tpot_base_note} | SLA 目标: {_UNCONSTRAINED_SLA_TEXT}"
-        sla_note = "未设置 SLA 延迟约束 (各列独立按自身契约判定)"
-    else:
-        a_ok = a_tpot <= a_sla
-        a_verdict = "PASS" if a_ok else "FAIL"
-        a_verdict_st = STYLE_ALERT_OK if a_ok else STYLE_ALERT_HIGH
-        a_verdict_f = f'=IF(C{r_tpot}<=$B${SUM_ROW_SLA},"PASS","FAIL")'
-        sla_margin_v = a_sla - a_tpot
-        sla_margin_f = f"=$B${SUM_ROW_SLA}-C{r_tpot}"
-        sla_margin_st = STYLE_FLOAT3
-        sla_margin_pct_v = (a_sla - a_tpot) / a_sla if a_sla > 0.0 else 0.0
-        sla_margin_pct_f = f"=IF($B${SUM_ROW_SLA}>0,($B${SUM_ROW_SLA}-C{r_tpot})/$B${SUM_ROW_SLA},0)"
-        sla_margin_pct_st = STYLE_PCT
-        a_step_budget = (max(0.0, a_sla - a_hf) * acc) if a_is_decode else a_sla
-        step_note = f"全网端到端单步耗时 (单步预算 <= {a_step_budget:.1f} ms，与 Block 3 实际暴露总和 100% 守恒)"
-        tpot_note = f"{tpot_base_note} | SLA 目标 <= {a_sla:.1f} ms"
-        sla_note = "等效延迟 <= 各自 SLA 目标为 PASS；左侧差异列为优化后余量"
-
-    wf_note = _format_stage_waterfall_note(stage_waterfall) if is_cmp else ""
-    if wf_note:
-        step_note = f"{step_note} | {wf_note}"
-
-    tpot_lbl = (
-        ("等效 TPOT (Effective TPOT)" if a_is_decode else "首字延迟 (Prefill TTFT)")
-        if b_is_decode == a_is_decode
-        else "等效延迟 (TPOT / TTFT)"
-    )
-    tpot_unit = "ms/tok" if (b_is_decode and a_is_decode) else "ms"
-    bottleneck_note = _format_physical_bottleneck_note(after.step_tight_resources)
-    kpi_specs = (
-        (r_step, "单步总耗时 (Step Latency)", b_step, None, STYLE_FLOAT3, a_step, None, STYLE_FLOAT3, a_step - b_step, f"=C{r_step}-B{r_step}", STYLE_FLOAT3, (a_step - b_step) / b_step if b_step > 0.0 else 0.0, f"=IF(B{r_step}>0,(C{r_step}-B{r_step})/B{r_step},0)", STYLE_PCT, b_step / a_step if a_step > 0.0 else 0.0, f"=IF(C{r_step}>0,B{r_step}/C{r_step},0)", STYLE_RATIO, "ms", step_note),
-        (r_tpot, tpot_lbl, b_tpot, tpot_b_f, STYLE_KPI_HIGHLIGHT, a_tpot, tpot_a_f, STYLE_KPI_HIGHLIGHT, a_tpot - b_tpot, f"=C{r_tpot}-B{r_tpot}", STYLE_FLOAT3, (a_tpot - b_tpot) / b_tpot if b_tpot > 0.0 else 0.0, f"=IF(B{r_tpot}>0,(C{r_tpot}-B{r_tpot})/B{r_tpot},0)", STYLE_PCT, b_tpot / a_tpot if a_tpot > 0.0 else 0.0, f"=IF(C{r_tpot}>0,B{r_tpot}/C{r_tpot},0)", STYLE_RATIO, tpot_unit, tpot_note),
-        (r_sla, "SLA 达标判定 (SLA Verdict)", b_verdict, b_verdict_f, b_verdict_st, a_verdict, a_verdict_f, a_verdict_st, sla_margin_v, sla_margin_f, sla_margin_st, sla_margin_pct_v, sla_margin_pct_f, sla_margin_pct_st, "", None, STYLE_TEXT, "ms margin", sla_note),
-        (r_dtps, "单卡吞吐 (Single-Die TPS)", b_dtps, dtps_b_f, STYLE_KPI_HIGHLIGHT, a_dtps, dtps_a_f, STYLE_KPI_HIGHLIGHT, a_dtps - b_dtps, f"=C{r_dtps}-B{r_dtps}", STYLE_FLOAT2, (a_dtps - b_dtps) / b_dtps if b_dtps > 0.0 else 0.0, f"=IF(B{r_dtps}>0,(C{r_dtps}-B{r_dtps})/B{r_dtps},0)", STYLE_PCT, a_dtps / b_dtps if b_dtps > 0.0 else 0.0, f"=IF(B{r_dtps}>0,C{r_dtps}/B{r_dtps},0)", STYLE_RATIO, "tok/s/die", "= 集群总吞吐 / 总卡数 — 越高越好"),
-        (r_ctps, "集群总吞吐 (Cluster Total TPS)", b_ctps, ctps_b_f, STYLE_KPI_HIGHLIGHT, a_ctps, ctps_a_f, STYLE_KPI_HIGHLIGHT, a_ctps - b_ctps, f"=C{r_ctps}-B{r_ctps}", STYLE_FLOAT2, (a_ctps - b_ctps) / b_ctps if b_ctps > 0.0 else 0.0, f"=IF(B{r_ctps}>0,(C{r_ctps}-B{r_ctps})/B{r_ctps},0)", STYLE_PCT, a_ctps / b_ctps if b_ctps > 0.0 else 0.0, f"=IF(B{r_ctps}>0,C{r_ctps}/B{r_ctps},0)", STYLE_RATIO, "tok/s", ctps_note),
-        (r_ls, "Roofline 理论物理下界 L* (Theoretical Lower Bound)", b_lstar, None, STYLE_FLOAT3, a_lstar, None, STYLE_FLOAT3, a_lstar - b_lstar, f"=C{r_ls}-B{r_ls}", STYLE_FLOAT3, (a_lstar - b_lstar) / b_lstar if b_lstar > 0.0 else 0.0, f"=IF(B{r_ls}>0,(C{r_ls}-B{r_ls})/B{r_ls},0)", STYLE_PCT, b_lstar / a_lstar if a_lstar > 0.0 else 0.0, f"=IF(C{r_ls}>0,B{r_ls}/C{r_ls},0)", STYLE_RATIO, "ms", bottleneck_note),
-        (r_att, "物理极限达成率 (Physical Limit Attainment L* / Step)", b_att, f"=IF(B{r_step}>0,B{r_ls}/B{r_step},0)", STYLE_PCT, a_att, f"=IF(C{r_step}>0,C{r_ls}/C{r_step},0)", STYLE_PCT, a_att - b_att, f"=C{r_att}-B{r_att}", STYLE_PCT, "", None, STYLE_TEXT, a_gap_ratio, f"=IF(C{r_ls}>0,C{r_step}/C{r_ls},0)", gap_ratio_style(a_gap_ratio), "%", "达成率 = 理论物理下界 L* / 单步耗时；加速比列为优化后与物理下界倍差 (Step / L*)"),
-    )
-    for r, lbl, bv, bf, bst, av, af, ast, dv, df, dst, pv, pf, pst, sv, sf, sst, unit, note in kpi_specs:
-        write_row(ws, r, ((lbl, None, STYLE_TEXT), (bv, bf, bst), (av, af, ast), (dv, df, dst), (pv, pf, pst), (sv, sf, sst), (unit, None, STYLE_TEXT), (note, None, STYLE_TEXT_WRAP)))
-        ws.merge_range(r, SUM_KPI_NOTE_START_COL, r, SUMMARY_COLS)
-    _write_summary_util_and_wall_rows(ws, bundle, after, is_decode=a_is_decode)
-
-
-def _write_summary_util_and_wall_rows(ws: Worksheet, bundle: ExportBundle, after: ExportBundle, *, is_decode: bool) -> None:
-    cube_note = "Decode 阶段 AIC 矩阵算力有效利用率" if is_decode else "Prefill 阶段 AIC 矩阵算力有效利用率"
-    hw_utils = (
-        ("Cube 计算利用率 (AIC MFU)", bundle.network_cube_mfu / PCT_DIVISOR, after.network_cube_mfu / PCT_DIVISOR, cube_note),
-        ("Vector 计算利用率 (AIV Util)", bundle.network_vec_mfu / PCT_DIVISOR, after.network_vec_mfu / PCT_DIVISOR, "AIV 向量核计算利用率 (Norm / Softmax / Gating / 量化等)"),
-        ("HBM 访存带宽利用率 (MBU)", bundle.network_mbu / PCT_DIVISOR, after.network_mbu / PCT_DIVISOR, "权重与 KV Cache 访存带宽有效利用率"),
-        ("HCCL 通信带宽利用率 (Link BW Util)", bundle.network_link_util / PCT_DIVISOR, after.network_link_util / PCT_DIVISOR, "跨卡 TP/EP/DCP 集合通信链路带宽利用率"),
-    )
-    for idx, (lbl, bv, av, note) in enumerate(hw_utils):
-        r = SUM_KPI_UTIL_START_ROW + idx
-        write_row(ws, r, (
-            (lbl, None, STYLE_TEXT), (bv, None, STYLE_PCT), (av, None, STYLE_PCT),
-            (av - bv, f"=C{r}-B{r}", STYLE_PCT), ((av - bv) / bv if bv > 0.0 else 0.0, f"=IF(B{r}>0,(C{r}-B{r})/B{r},0)", STYLE_PCT),
-            (av / bv if bv > 0.0 else 0.0, f"=IF(B{r}>0,C{r}/B{r},0)", STYLE_RATIO), ("%", None, STYLE_TEXT), (note, None, STYLE_TEXT_WRAP),
-        ))
-        ws.merge_range(r, SUM_KPI_NOTE_START_COL, r, SUMMARY_COLS)
-
-    r_upt, r_dtps = SUM_KPI_AMORTIZED_ROW, SUM_KPI_DIE_TPS_ROW
-    b_upt, a_upt = bundle.us_per_tok_die, after.us_per_tok_die
-    write_row(ws, r_upt, (
-        ("单卡单Token摊薄耗时 (us / tok·die)", None, STYLE_TEXT),
-        (b_upt, f"=IF(B{r_dtps}>0,1000000/B{r_dtps},0)", STYLE_KPI_HIGHLIGHT),
-        (a_upt, f"=IF(C{r_dtps}>0,1000000/C{r_dtps},0)", STYLE_KPI_HIGHLIGHT),
-        (a_upt - b_upt, f"=C{r_upt}-B{r_upt}", STYLE_FLOAT2),
-        ((a_upt - b_upt) / b_upt if b_upt > 0.0 else 0.0, f"=IF(B{r_upt}>0,(C{r_upt}-B{r_upt})/B{r_upt},0)", STYLE_PCT),
-        (b_upt / a_upt if a_upt > 0.0 else 0.0, f"=IF(C{r_upt}>0,B{r_upt}/C{r_upt},0)", STYLE_RATIO),
-        ("us/(tok·die)", None, STYLE_TEXT),
-        ("= 10^6 / Single-Die TPS = Exposed_us / N_tok_per_die（与 Sheet 2 / Sheet 4 摊薄列线性守恒）", None, STYLE_TEXT_WRAP),
-    ))
-    ws.merge_range(r_upt, SUM_KPI_NOTE_START_COL, r_upt, SUMMARY_COLS)
-
-    r_ntok = SUM_KPI_NTOK_ROW
-    b_ntok, a_ntok = float(bundle.n_tok_per_die), float(after.n_tok_per_die)
-    b_mem, a_mem = bundle.memory_ledger, after.memory_ledger
-    b_cc = int(bundle.cluster_concurrency) if (int(getattr(bundle, "cluster_concurrency", 0) or 0) > 0 or int(bundle.sequences) == 0) else max(1, b_mem.concurrency * b_mem.dp)
-    a_cc = int(after.cluster_concurrency) if (int(getattr(after, "cluster_concurrency", 0) or 0) > 0 or int(after.sequences) == 0) else max(1, a_mem.concurrency * a_mem.dp)
-    b_acc = max(0.0, float(bundle.avg_accepted_tokens))
-    a_acc = max(0.0, float(after.avg_accepted_tokens))
-    g4_dies = _summary_total_dies(after)
-    a_dies = max(1, a_mem.total_dies)
-    b_dies = max(1, b_mem.total_dies)
-    a_exp = float(a_cc) * a_acc / float(a_dies)
-    b_exp = float(b_cc) * b_acc / float(b_dies)
-    same_d = (
-        b_dies == a_dies
-        and b_cc == a_cc
-        and abs(b_acc - a_acc) <= MIN_DENOM_EPS
-    )
-    a_ntok_f = (
-        f"=IF($G${SUM_ROW_MODEL}>0,$G${SUM_ROW_LEN}*$B${SUM_ROW_SPEC}/$G${SUM_ROW_MODEL},0)"
-        if g4_dies == a_dies
-        else f"=$G${SUM_ROW_LEN}*$B${SUM_ROW_SPEC}/{a_dies}"
-    )
-    b_ntok_f = (
-        f"=IF($G${SUM_ROW_MODEL}>0,$G${SUM_ROW_LEN}*$B${SUM_ROW_SPEC}/$G${SUM_ROW_MODEL},0)"
-        if g4_dies == b_dies
-        else f"=$G${SUM_ROW_LEN}*$B${SUM_ROW_SPEC}/{b_dies}"
-    )
-    write_row(ws, r_ntok, (
-        ("单卡单步有效 Token 数 (N_tok_per_die)", None, STYLE_TEXT),
-        (b_ntok, b_ntok_f if (same_d and abs(b_ntok - b_exp) <= MIN_DENOM_EPS * max(1.0, abs(b_exp))) else None, STYLE_FLOAT3),
-        (a_ntok, a_ntok_f if abs(a_ntok - a_exp) <= MIN_DENOM_EPS * max(1.0, abs(a_exp)) else None, STYLE_FLOAT3),
-        (a_ntok - b_ntok, f"=C{r_ntok}-B{r_ntok}", STYLE_FLOAT3),
-        ((a_ntok - b_ntok) / b_ntok if b_ntok > 0.0 else 0.0, f"=IF(B{r_ntok}>0,(C{r_ntok}-B{r_ntok})/B{r_ntok},0)", STYLE_PCT),
-        (a_ntok / b_ntok if b_ntok > 0.0 else 0.0, f"=IF(B{r_ntok}>0,C{r_ntok}/B{r_ntok},0)", STYLE_RATIO),
-        ("tok/die", None, STYLE_TEXT),
-        ("= Cluster_Concurrency × Avg_Accepted / Total_Dies（供 Sheet 2 / Sheet 4 全精度摊薄公式直接引用）", None, STYLE_TEXT_WRAP),
-    ))
-    ws.merge_range(r_ntok, SUM_KPI_NOTE_START_COL, r_ntok, SUMMARY_COLS)
-
-    wall = after.macro_wall_trigger
-    wall_kind = wall.wall_kind if wall is not None else "BALANCED"
-    min_hr = min((st.headroom_bytes for st in a_mem.stage_budgets), default=0.0) / float(GIB_BYTES)
-    has_sla_limit = (after.tpot_slo_ms is not None) if is_decode else (after.ttft_slo_ms is not None)
-    if wall is not None and has_sla_limit:
-        wall_fact = (
-            f"HBM Headroom={wall.hbm_headroom_gib:.2f} GiB ({wall.hbm_utilization_pct:.1f}% used) | "
-            f"SLA Slack={wall.sla_slack_ms:+.2f} ms (Latency={wall.tpot_ms:.2f} vs SLA={wall.tpot_slo_ms:.1f} ms)"
-        )
-    elif wall is not None:
-        wall_fact = (
-            f"HBM Headroom={wall.hbm_headroom_gib:.2f} GiB ({wall.hbm_utilization_pct:.1f}% used) | "
-            f"SLA={_UNCONSTRAINED_SLA_TEXT}"
-        )
-    else:
-        wall_fact = (
-            f"HBM Headroom={min_hr:.2f} GiB | SLA Slack={after.sla_slack_ms:+.2f} ms"
-            if has_sla_limit else f"HBM Headroom={min_hr:.2f} GiB | SLA={_UNCONSTRAINED_SLA_TEXT}"
-        )
-    r_wall = SUM_KPI_WALL_ROW
-    ws.set_row_height(r_wall, WRAP_ROW_HEIGHT_PT)
-    write_row(ws, r_wall, (
-        ("物理墙诊断 & 绑定声明 (Macro Wall & Binding)", None, STYLE_TEXT),
-        (format_binding_badge(bundle.binding_state), None, STYLE_OVERLAP if bundle.binding_state == BINDING_STATE_BOUND else STYLE_OPT_BADGE),
-        (format_binding_badge(after.binding_state), None, STYLE_OPT_BADGE if after.has_unbound_formula_ops else STYLE_OVERLAP),
-        (wall_kind, None, STYLE_ALERT_MID if wall_kind != "BALANCED" else STYLE_ALERT_OK),
-        (f"Before N_tok/die={bundle.n_tok_per_die:.2f}", None, STYLE_TEXT),
-        (f"After N_tok/die={after.n_tok_per_die:.2f}", None, STYLE_TEXT),
-        ("Wall / Mode", None, STYLE_TEXT), (wall_fact, None, STYLE_TEXT_WRAP),
-    ))
-    ws.merge_range(r_wall, SUM_KPI_NOTE_START_COL, r_wall, SUMMARY_COLS)
-
-
-def _populate_summary_macro_modules_block(
-    ws: Worksheet, bundle: ExportBundle, compare_bundle: ExportBundle | None, macro_rows: Sequence[MacroModuleRow],
+def _write_optimization_candidates(
+    ws: Worksheet, row: int, proposals: Sequence[_OptimizationRecord], lang: Literal["en", "zh"],
 ) -> int:
-    after = compare_bundle or bundle
-    write_banner(ws, SUM_B3_BANNER_ROW, SUMMARY_COLS, "3. 全网模块两级拆解与并行掩盖对账 (L1/L2 Hierarchy — 实际暴露合计 = 100% 单步耗时，被掩盖列不计入总和)", STYLE_SECTION)
-    write_headers(ws, SUM_B3_HDR_ROW, (
-        "模块层级 (L1 / L2 Module)", "层数 (Layers)", "Before 流内原始 (ms)", "Before 被掩盖 (ms) [不计入总和]",
-        "Before 实际暴露 (ms)", "Before 暴露占比 (%)", "After 流内原始 (ms)", "After 被掩盖 (ms) [不计入总和]",
-        "After 实际暴露 (ms)", "After 暴露占比 (%)", "暴露净省 Δ (ms)", "物理极限 L* (ms)", "主导瓶颈 & 掩盖说明",
-    ))
-    by_l1: dict[str, list[MacroModuleRow]] = defaultdict(list)
-    for mod in macro_rows:
-        by_l1[mod.l1_group].append(mod)
-    ordered_l1 = list(dict.fromkeys([*(l1 for l1, _ in MACRO_L1_HIERARCHY if l1 in by_l1), *by_l1.keys()]))
-    tot_bef, tot_aft = sum(m.before_ms for m in macro_rows), sum(m.after_ms for m in macro_rows)
-    tot_row = SUM_B3_DATA_START_ROW + sum(1 + len(by_l1[l1]) for l1 in ordered_l1)
-    row_cursor, l1_rows = SUM_B3_DATA_START_ROW, []
-
-    for l1_name in ordered_l1:
-        children = by_l1[l1_name]
-        r_l1, c_start, c_end = row_cursor, row_cursor + 1, row_cursor + len(children)
-        l1_rows.append(r_l1)
-        l1_exp_b, l1_exp_a = sum(c.before_ms for c in children), sum(c.after_ms for c in children)
-        ws.set_row_height(r_l1, WRAP_ROW_HEIGHT_PT)
-        write_row(ws, r_l1, (
-            (l1_name, None, STYLE_L1_TEXT), (f"{len(children)} 子模块", None, STYLE_L1_TEXT),
-            (sum(c.raw_before_ms for c in children), f"=SUM(C{c_start}:C{c_end})", STYLE_L1_NUM),
-            (sum(c.masked_before_ms for c in children), f"=SUM(D{c_start}:D{c_end})", STYLE_L1_NUM),
-            (l1_exp_b, f"=SUM(E{c_start}:E{c_end})", STYLE_L1_NUM),
-            (l1_exp_b / tot_bef if tot_bef > 0.0 else 0.0, f"=IF($E${tot_row}>0,E{r_l1}/$E${tot_row},0)", STYLE_L1_PCT),
-            (sum(c.raw_after_ms for c in children), f"=SUM(G{c_start}:G{c_end})", STYLE_L1_NUM),
-            (sum(c.masked_after_ms for c in children), f"=SUM(H{c_start}:H{c_end})", STYLE_L1_NUM),
-            (l1_exp_a, f"=SUM(I{c_start}:I{c_end})", STYLE_L1_NUM),
-            (l1_exp_a / tot_aft if tot_aft > 0.0 else 0.0, f"=IF($I${tot_row}>0,I{r_l1}/$I${tot_row},0)", STYLE_L1_PCT),
-            (l1_exp_b - l1_exp_a, f"=E{r_l1}-I{r_l1}", STYLE_L1_NUM),
-            (sum(c.lstar_ms for c in children), f"=SUM(L{c_start}:L{c_end})", STYLE_L1_NUM),
-            (f"L1 汇总（暴露占比 Before {100.0 * l1_exp_b / tot_bef if tot_bef > 0 else 0:.1f}% -> After {100.0 * l1_exp_a / tot_aft if tot_aft > 0 else 0:.1f}%）", None, STYLE_L1_TEXT),
+    write_banner(ws, row, SUMMARY_COLS, optimization_label(CANDIDATE_TITLE, lang))
+    write_headers(ws, row + 1, tuple(optimization_label(label, lang) for label in CANDIDATE_HEADERS))
+    for index, proposal in enumerate(proposals, row + 2):
+        title = _optimization_text(proposal["title"])
+        status = _optimization_text(proposal["status"])
+        if status in {"rejected", "unsupported"} and "_" in title:
+            title = optimization_reason(title, lang)
+        write_values(ws, index, (
+            proposal["roi_rank"], _optimization_level(proposal), optimization_label(title, lang),
+            optimization_label(_optimization_text(proposal["target_block"]), lang),
+            ", ".join(map(_optimization_text, _optimization_items(proposal["replaces_op_ids"]))) or optimization_label("none", lang),
+            proposal["resulting_kernel_count"], proposal["saved_kernel_launches"],
+            _optimization_number(proposal["eliminated_hbm_bytes"]) / _BYTES_PER_MB,
+            optimization_label(_optimization_text(proposal["compute_vs_memory_delta"]), lang),
+            proposal["incremental_gain_ms"], optimization_effort(_optimization_text(proposal["engineering_cost_tier"]), lang),
+            _optimization_proofs((proposal,), lang), optimization_label(status, lang),
         ))
-        row_cursor = c_start
-        for idx, mod in enumerate(children):
-            r = row_cursor
-            ws.set_row_height(r, WRAP_ROW_HEIGHT_PT)
-            prefix = "    └─ " if idx == len(children) - 1 else "    ├─ "
-            is_full = mod.after_ms <= OVERLAP_EXPOSED_EPS_US and mod.raw_after_ms > 0.0
-            is_part = (not is_full) and (abs(mod.masked_after_ms) > MASKED_HIGHLIGHT_EPS_MS or abs(mod.masked_before_ms) > MASKED_HIGHLIGHT_EPS_MS)
-            note_style = STYLE_OVERLAP if is_full else (STYLE_PARTIAL_OVERLAP if is_part else STYLE_TEXT_WRAP)
-            write_row(ws, r, (
-                (f"{prefix}{mod.module_name}", None, STYLE_TEXT_WRAP), (mod.layer_calls_label, None, STYLE_MERGED),
-                (mod.raw_before_ms, None, STYLE_FLOAT3),
-                (mod.masked_before_ms, None, STYLE_MASKED_NUM if mod.masked_before_ms < -MASKED_HIGHLIGHT_EPS_MS else STYLE_FLOAT3),
-                (mod.before_ms, f"=C{r}+D{r}", STYLE_FLOAT3),
-                (mod.before_share_pct / PCT_DIVISOR, f"=IF($E${tot_row}>0,E{r}/$E${tot_row},0)", STYLE_PCT),
-                (mod.raw_after_ms, None, STYLE_FLOAT3),
-                (mod.masked_after_ms, None, STYLE_MASKED_NUM if mod.masked_after_ms < -MASKED_HIGHLIGHT_EPS_MS else STYLE_FLOAT3),
-                (mod.after_ms, f"=G{r}+H{r}", STYLE_FLOAT3),
-                (mod.after_share_pct / PCT_DIVISOR, f"=IF($I${tot_row}>0,I{r}/$I${tot_row},0)", STYLE_PCT),
-                (mod.saved_ms, f"=E{r}-I{r}", STYLE_FLOAT3), (mod.lstar_ms, None, STYLE_FLOAT3),
-                (mod.masking_note or mod.dominant_bound, None, note_style),
+    if not proposals:
+        write_values(ws, row + 2, (optimization_label("Unavailable", lang),))
+    return row + max(1, len(proposals)) + 3
+
+
+def write_optimization_ladder(
+    ws: Worksheet, row: int, bundle: ExportBundle, *, columns: int, chart: bool = False,
+    lang: Literal["en", "zh"] = "en",
+) -> int:
+    ladder = bundle.five_level_ladder.value if bundle.five_level_ladder.present else None
+    tiered_slot = bundle.tiered_optimization_ladder
+    sealed = tiered_slot.value if tiered_slot.present else None
+    raw = sealed or bundle.effective_config.get("tiered_optimization_ladder")
+    tiered: _OptimizationRecord = project_tiered_optimization_ladder(raw)
+    raw_levels = tiered.get("levels", tiered)
+    if isinstance(raw_levels, list):
+        levels: _OptimizationRecord = {}
+        for entry in raw_levels:
+            level_record = _optimization_record(entry)
+            levels[_optimization_text(level_record["level"])] = level_record
+    else:
+        levels = _optimization_record(raw_levels)
+    proposals = sorted(
+        map(_optimization_record, _optimization_items(tiered["proposals"])), key=_optimization_rank,
+    ) if "proposals" in tiered else []
+    legacy_spans = (
+        (ladder.m_mainline_ns, ladder.a_star_framework_ns, ladder.a_star_dsl_ns, ladder.l_star_hw_ns, ladder.l_global_ns)
+        if ladder else (bundle_step_int_ns(bundle), None, None, None, None)
+    )
+    spans = tuple(
+        _optimization_clock_ns(levels.get(level), tiered.get(f"{level.lower()}_step_ms"))
+        for level in OPTIMIZATION_LEVELS
+    ) if tiered else legacy_spans
+    baseline_ms = tiered.get("baseline_step_ms")
+    baseline_ns = round(_optimization_number(baseline_ms) * NS_PER_MS) if baseline_ms is not None else spans[0]
+    write_banner(ws, row, columns, OPTIMIZATION_LADDER_TITLE)
+    write_headers(ws, row + 1, tuple(optimization_label(label, lang) for label in LADDER_HEADERS))
+    write_headers(ws, row + 1, (optimization_label("Baseline (ns)", lang),), start_col=11)
+    write_values(ws, row + 1, (baseline_ns,), start_col=12)
+    start = row + 2
+    baseline_ref = f"$L${row + 1}"
+    previous_ns, previous_ref = baseline_ns, baseline_ref
+    unavailable = optimization_label("Unavailable", lang)
+    for index, ((level, title), ns) in enumerate(zip(OPTIMIZATION_LEVEL_LABELS.items(), spans, strict=True), start):
+        item = levels.get(level)
+        candidates = [proposal for proposal in proposals if _optimization_level(proposal) == level]
+        committed = [proposal for proposal in candidates if proposal["status"] == "committed"]
+        status = item.get("status") if isinstance(item, dict) else None
+        if candidates:
+            statuses = [proposal["status"] for proposal in candidates]
+            status = "committed" if committed else "retained_parent" if "retained_parent" in statuses else statuses[0]
+        if status is None:
+            status = "Unavailable" if ns is None else "Reported" if tiered else "Legacy estimate"
+        effort = candidates[0]["engineering_cost_tier"] if candidates else _LEVEL_EFFORT[level]
+        write_values(ws, index, (
+            title, ns if ns is not None else unavailable, ns / float(NS_PER_MS) if ns is not None else None,
+            optimization_label(_optimization_text(status), lang), unavailable, unavailable,
+            sum(_optimization_number(p["eliminated_hbm_bytes"]) for p in committed) / _BYTES_PER_MB if candidates else unavailable,
+            sum(_optimization_number(p["saved_kernel_launches"]) for p in committed) if candidates else unavailable,
+            optimization_effort(_optimization_text(effort), lang),
+            _optimization_proofs(committed or candidates, lang),
+        ))
+        if ns is not None and baseline_ns is not None and baseline_ns > 0:
+            ws.set_cell(index, 5, 100 * (baseline_ns - ns) / baseline_ns,
+                        formula=f"IF({baseline_ref}>0,100*({baseline_ref}-B{index})/{baseline_ref},0)", style=STYLE_FLOAT3)
+        if ns is not None and previous_ns is not None:
+            ws.set_cell(index, 6, (previous_ns - ns) / float(NS_PER_MS),
+                        formula=f"({previous_ref}-B{index})/{NS_PER_MS}", style=STYLE_FLOAT3)
+        previous_ns, previous_ref = ns, f"B{index}"
+    end = start + len(OPTIMIZATION_LEVELS) - 1
+    if chart:
+        latency = optimization_label("Latency (ms)", lang)
+        ws.add_chart(BarChartSpec(OPTIMIZATION_LADDER_TITLE, optimization_label("Level", lang), latency,
+                                 (columns, row + 1), (columns + 8, row + 14), (
+            ChartSeries(latency, f"A{start}:A{end}", f"C{start}:C{end}"),
+        )))
+        if tiered:
+            return _write_optimization_candidates(ws, end + 2, proposals, lang)
+    if chart and ladder is not None and not tiered:
+        write_values(ws, start + 5, ("Bound Scope", ladder.bound_scope, "L* Lean (ns)", ladder.l_star_lean_ns))
+        write_values(ws, start + 6, ("Shipping Delta (ns)", ladder.delta_shipping_ns,
+                                    "Framework Delta (ns)", ladder.delta_framework_ns,
+                                    "Operator DSL Delta (ns)", ladder.delta_operator_dsl_ns,
+                                    "Optimality Gap (ns)", ladder.delta_optimality_gap_ns))
+    return row + 15 if chart else end + 2
+
+
+def _write_macro_breakdown(ws: Worksheet, row: int, macro_rows: Sequence[MacroModuleRow], *, compare: bool) -> int:
+    write_banner(ws, row, SUMMARY_COLS, "L1/L2 Exposed Breakdown")
+    headers = ("Module", "Before Exposed (ms)", "After Exposed (ms)", "Before Masked (ms)", "After Masked (ms)") if compare else (
+        "Module", "Exposed (ms)", "Masked (ms)",
+    )
+    write_headers(ws, row + 1, headers)
+    nested_rows = []
+    for name, _ in MACRO_L1_HIERARCHY:
+        children = [item for item in macro_rows if item.l1_group == name]
+        if children:
+            nested_rows.append(replace(
+                children[0], module_name=name, before_ms=sum(item.before_ms for item in children),
+                after_ms=sum(item.after_ms for item in children),
+                masked_before_ms=sum(item.masked_before_ms for item in children),
+                masked_after_ms=sum(item.masked_after_ms for item in children),
             ))
-            row_cursor += 1
+            nested_rows.extend(children)
+    nested_rows.extend(item for item in macro_rows if not item.l1_group)
+    start = row + 2
+    for index, item in enumerate(nested_rows, start):
+        parent = next((name for name, _ in MACRO_L1_HIERARCHY if name == item.module_name), None)
+        name = f"L1 · {parent.split('. ', 1)[-1].split(' (', 1)[0]}" if parent else f"L2 · {item.module_name}"
+        ws.set_cell(index, 1, name, style=STYLE_L1_TEXT if parent else STYLE_TEXT_WRAP)
+        values = (item.before_ms, item.after_ms, item.masked_before_ms, item.masked_after_ms) if compare else (
+            item.before_ms, item.masked_before_ms,
+        )
+        exposed_cols = 2 if compare else 1
+        for col, ms in enumerate(values, 2):
+            style = STYLE_MASKED_NUM if col > 1 + exposed_cols or ms <= OVERLAP_EXPOSED_EPS_MS else STYLE_FLOAT3
+            ws.set_cell(index, col, ms, style=style)
+    end = max(start, start + len(nested_rows) - 1)
+    if not macro_rows:
+        ws.set_cell(start, 1, "Unavailable")
+    series: tuple[ChartSeries, ...] = (ChartSeries(headers[1], f"A{start}:A{end}", f"B{start}:B{end}"),)
+    if compare:
+        series += (ChartSeries(headers[2], f"A{start}:A{end}", f"C{start}:C{end}"),)
+    ws.add_chart(BarChartSpec("L1/L2 Exposed Breakdown", "Module", "Exposed (ms)",
+                              (5, row), (13, row + max(17, len(nested_rows) + 3)), series))
+    return max(end + 2, row + max(17, len(nested_rows) + 3) + 1)
 
-    def sum_l1(col: str) -> str:
-        return "=" + "+".join(f"{col}{idx}" for idx in l1_rows) if l1_rows else "=0"
 
-    layer_lbl = f"{after.total_target_layers}L+{after.total_draft_layers}D" if after.total_draft_layers > 0 else f"{after.total_target_layers}L"
-    write_row(ws, tot_row, (
-        ("全网端到端合计 (Grand Total = SUM of L1 实际暴露 = Block 2 Step Latency)", None, STYLE_TOTAL_TEXT),
-        (layer_lbl, None, STYLE_TOTAL_TEXT),
-        (sum(m.raw_before_ms for m in macro_rows), sum_l1("C"), STYLE_TOTAL_FLOAT3),
-        (sum(m.masked_before_ms for m in macro_rows), sum_l1("D"), STYLE_TOTAL_FLOAT3),
-        (tot_bef, sum_l1("E"), STYLE_TOTAL_FLOAT3), (1.0 if tot_bef > 0.0 else 0.0, sum_l1("F"), STYLE_TOTAL_PCT),
-        (sum(m.raw_after_ms for m in macro_rows), sum_l1("G"), STYLE_TOTAL_FLOAT3),
-        (sum(m.masked_after_ms for m in macro_rows), sum_l1("H"), STYLE_TOTAL_FLOAT3),
-        (tot_aft, sum_l1("I"), STYLE_TOTAL_FLOAT3), (1.0 if tot_aft > 0.0 else 0.0, sum_l1("J"), STYLE_TOTAL_PCT),
-        (tot_bef - tot_aft, f"=E{tot_row}-I{tot_row}", STYLE_TOTAL_FLOAT3),
-        (sum(m.lstar_ms for m in macro_rows), sum_l1("L"), STYLE_TOTAL_FLOAT3),
-        ("100% 端到端守恒（流内原始 + 被掩盖 = 实际暴露）", None, STYLE_TOTAL_TEXT),
-    ))
-    return tot_row + 1
-
-
-def _populate_summary_action_roadmap_block(
-    ws: Worksheet, start_row: int, roadmap: Sequence[ActionRoadmapRow], *, is_script_audit: bool = False,
-) -> int:
-    if not roadmap:
-        return start_row
-    r_banner = start_row + 1
-    banner_txt = (
-        "4. 优化落地指引清单（A: 脚本整改项 / B: 框架图改写 / C: 算子攻关 — 基于真实 Diff 收据）"
-        if is_script_audit else
-        "4. 优化落地指引清单（A: 并行与配置变更 / B: 框架图改写 / C: 算子攻关 — 基于真实 Diff 收据）"
-    )
-    write_banner(ws, r_banner, SUMMARY_COLS, banner_txt, STYLE_SECTION)
-    r_hdr = r_banner + 1
-    ws.set_row_height(r_hdr, HEADER_ROW_HEIGHT_PT)
-    for c1, c2, lbl in (
-        (1, SUM_B4_TRACK_END, "落地赛道 (Track)"), (SUM_B4_TITLE_START, SUM_B4_TITLE_END, "优化项 (Item)"),
-        (SUM_B4_GAIN_COL, SUM_B4_GAIN_COL, "预期收益 Δ (ms)"),
-        (SUM_B4_DETAIL_START, SUM_B4_DETAIL_END, "真实收据明细 (Verified Diff / Rewrite / Kernel Receipt)"),
-        (SUM_B4_REF_START, SUMMARY_COLS, "明细位置 (Ref)"),
-    ):
-        ws.set_cell(r_hdr, c1, lbl, style=STYLE_HEADER)
-        if c2 > c1:
-            ws.merge_range(r_hdr, c1, r_hdr, c2)
-
-    r_cur = r_hdr + 1
-    for item in roadmap:
-        ws.set_row_height(r_cur, BACKLOG_ROW_HEIGHT_PT)
-        tr_style = STYLE_OVERLAP if item.track == TRACK_CONFIG_ENV else (STYLE_OPT_BADGE if item.track == TRACK_FRAMEWORK else STYLE_NEW_KERNEL)
-        ws.set_cell(r_cur, 1, item.track_label, style=tr_style)
-        ws.merge_range(r_cur, 1, r_cur, SUM_B4_TRACK_END)
-        ws.set_cell(r_cur, SUM_B4_TITLE_START, item.title, style=STYLE_TEXT_WRAP)
-        ws.merge_range(r_cur, SUM_B4_TITLE_START, r_cur, SUM_B4_TITLE_END)
-        ws.set_cell(r_cur, SUM_B4_GAIN_COL, "" if item.expected_gain_ms is None else float(item.expected_gain_ms), style=STYLE_TEXT if item.expected_gain_ms is None else STYLE_FLOAT3)
-        ws.set_cell(r_cur, SUM_B4_DETAIL_START, item.action_detail, style=STYLE_TEXT_WRAP)
-        ws.merge_range(r_cur, SUM_B4_DETAIL_START, r_cur, SUM_B4_DETAIL_END)
-        ws.set_cell(r_cur, SUM_B4_REF_START, item.cross_ref, style=STYLE_MERGED)
-        ws.merge_range(r_cur, SUM_B4_REF_START, r_cur, SUMMARY_COLS)
-        r_cur += 1
-    return r_cur
+def _write_workload_details(ws: Worksheet, row: int, bundle: ExportBundle) -> int:
+    workload = bundle.workload_distribution.value if bundle.workload_distribution.present else None
+    if workload is not None:
+        write_banner(ws, row, SUMMARY_COLS, "Workload Distribution")
+        write_values(ws, row + 1, ("Router Affinity", workload.router_affinity, "Joint Dependence",
+                                    workload.joint_dependence_model, "Arrival SCV", workload.arrival_scv,
+                                    "Seed", workload.seed, "Evidence", workload.ordered_trace_ref))
+        write_headers(ws, row + 2, ("Workload Bucket", "Weight", "Turn", "ISL Tokens", "OSL Tokens", "Event Kind"))
+        detail_row = row + 3
+        for bucket in workload.buckets:
+            for turn in bucket.session_turns:
+                write_values(ws, detail_row, (bucket.bucket_id, bucket.weight, turn.turn_index,
+                                              turn.isl_new_tokens, turn.osl_tokens, turn.event_kind))
+                detail_row += 1
+        row = detail_row + 1
+    tax = bundle.variable_length_tax.value if bundle.variable_length_tax.present else None
+    if tax is not None:
+        write_banner(ws, row, SUMMARY_COLS, "Variable-Length Workload Overhead")
+        write_values(ws, row + 1, ("Status", tax.status, tax.unavailable_reason))
+        if tax.status == "computed":
+            write_headers(ws, row + 2, ("Workload Profile", "Latency (ms)", "Goodput / Die (tokens/s)"))
+            write_values(ws, row + 3, ("[IDEAL_FIXED_UPPER_BOUND]", tax.ideal_fixed_step_ms, tax.ideal_fixed_tps_per_die))
+            write_values(ws, row + 4, ("[PRODUCTION_VARIABLE_LENGTH]", tax.variable_length_expected_step_ms,
+                                        tax.variable_length_tps_per_die))
+            write_values(ws, row + 5, ("Variable Length Tax", tax.variable_length_tax_pct, "CVaR P95 (ms)",
+                                        tax.variable_length_cvar_p95_ms, "Padding Waste (%)", tax.padding_waste_pct))
+            write_values(ws, row + 6, ("Reference ISL", tax.reference_isl, "Reference OSL", tax.reference_osl,
+                                        "Prefix Hit Rate", tax.matched_prefix_hit_rate, "PP Bubble Increase (%)",
+                                        tax.pp_bubble_increase_pct, "Sync Barrier Skew (%)", tax.sync_barrier_skew_pct))
+        row = ws.max_row + 2
+    return row
 
 
 def _write_dual_track_row(
@@ -801,7 +674,7 @@ def _populate_summary_dual_track_block(
     r_banner = start_row + 1
     write_banner(
         ws, r_banner, SUMMARY_COLS,
-        f"5. Dual-Track Bounds & 4-Gap Attribution (bound_scope={summary.bound_scope})",
+        "Dual-Track Bounds & 4-Gap Attribution",
         STYLE_SECTION,
     )
     r_hdr = r_banner + 1
@@ -827,13 +700,13 @@ def _populate_summary_dual_track_block(
         ("U_cur", summary.u_cur_ns, "bound", "Current-op executable witness upper bound"),
         ("U_fused", summary.u_fused_ns, "bound", "Fused executable witness upper bound"),
     ]
-    if summary.t_obs_ns is not None:
-        bound_rows.append(("T_obs", summary.t_obs_ns, "observed", "Measured hardware step latency"))
+    if summary.t_obs_ns.status == "present":
+        bound_rows.append(("T_obs", summary.t_obs_ns.value if summary.t_obs_ns.status == "present" else None, "observed", "Measured hardware step latency"))
     gap_rows: list[tuple[str, int | None, str, str]] = [
         ("Gap 1: T_sim - L_global (gap_global_ns)", summary.gap_global_ns, "gap", "Headroom to global pre-lowering physical bound"),
         ("Gap 2: T_sim - L_cur(ship) (gap_cur_op_ns)", summary.gap_cur_op_ns, "gap", "Headroom under fixed current-op shipping lowering"),
         ("Gap 3: T_sim - U_fused (gap_witness_fused_ns)", summary.gap_witness_fused_ns, "gap", "Executable fused witness gain (attribution target)"),
-        ("Gap 4: T_obs - T_sim (gap_sim_vs_obs_ns)", summary.gap_sim_vs_obs_ns, "gap", "Signed simulator-vs-observed residual (unclamped)"),
+        ("Gap 4: T_obs - T_sim (gap_sim_vs_obs_ns)", gap.value if (gap := summary.gap_sim_vs_obs_ns).status == "present" else None, "gap", "Signed simulator-vs-observed residual (unclamped)"),
         ("Fusion Breakthrough (fusion_breakthrough_ns)", summary.fusion_breakthrough_ns, "breakthrough", "max(0, L_cur(ship) - U_fused): fusion breaking current-op bound"),
     ]
     for label, val_ns, tag, note in (*bound_rows, *gap_rows):
@@ -862,55 +735,235 @@ def _populate_summary_dual_track_block(
     return r_cur + 1
 
 
-def populate_summary_sheet(
-    ws: Worksheet, bundle: ExportBundle, *, compare_bundle: ExportBundle | None = None,
-    macro_rows: Sequence[MacroModuleRow] = (), roadmap: Sequence[ActionRoadmapRow] = (),
-    codesign_note: str = "", is_script_audit: bool = False,
-    stage_waterfall: Sequence[Mapping[str, Any]] = (),
+class TamperedSurfaceProjectionError(ModelingError):
+    """A reported metric or winner disagrees with its evaluated evidence."""
+
+
+@dataclass(frozen=True, slots=True)
+class SurfaceMetrics:
+    winner_origin_sha256: str
+    physical_plan_sha256: str
+    step_span_ns: int
+    step_ms: float
+    goodput_cluster_tps: float
+    throughput_per_die_tokens_per_s: float
+
+
+def project_surface_metrics(receipts: tuple[EvaluatedOriginReceipt, ...]) -> SurfaceMetrics:
+    """Project the fastest sealed step with a physical-plan digest tie break."""
+    if not receipts:
+        raise TamperedSurfaceProjectionError("surface_projection_requires_evaluated_receipts")
+
+    def winner_key(receipt: EvaluatedOriginReceipt) -> tuple[int, str]:
+        return receipt.summary.step_span_ns, receipt.physical_plan_sha256
+
+    winner = min(receipts, key=winner_key)
+    summary = winner.summary
+    ns = summary.step_span_ns
+    cluster = summary.effective_tokens_per_step / (ns / NS_PER_SECOND) if ns else 0.0
+    per_die = cluster / summary.allocated_dies if summary.allocated_dies else 0.0
+    return SurfaceMetrics(winner.receipt_sha256, winner.physical_plan_sha256, ns, ns / NS_PER_MS, cluster, per_die)
+
+
+@runtime_checkable
+class _SurfaceEvidence(Protocol):
+    @property
+    def evaluated_origins(self) -> tuple[EvaluatedOriginReceipt, ...]: ...
+
+
+def surface_evidence(bundle: ExportBundle) -> tuple[EvaluatedOriginReceipt, ...]:
+    return bundle.evaluated_origins if isinstance(bundle, _SurfaceEvidence) else ()
+
+
+def _verify_scalar(field: str, actual: JsonValue | None, expected: str | int | float) -> None:
+    if isinstance(actual, bool) or actual != expected:
+        raise TamperedSurfaceProjectionError(f"surface_projection_mismatch:{field}")
+
+
+def _require_surface_references(
+    receipts: tuple[EvaluatedOriginReceipt, ...], references: Sequence[JsonValue | None],
 ) -> None:
-    """Populate Sheet 1 (``Summary``)."""
-    apply_col_widths(ws, SUMMARY_COL_WIDTHS)
-    ws.freeze_panes(SUMMARY_FREEZE_ROWS, 0)
+    verified = {receipt.receipt_sha256 for receipt in receipts}
+    if not verified or any(isinstance(ref, str) and ref and ref not in verified for ref in references):
+        raise TamperedSurfaceProjectionError("surface_projection_missing_verified_receipts")
+
+
+def _bundle_references(bundle: ExportBundle) -> tuple[str, ...]:
+    if isinstance(bundle, SurfaceBundle):
+        return bundle.origin_receipt_sha256, bundle.winner_origin_sha256, bundle.challenger_origin_sha256
+    return (bundle.origin_receipt_sha256,)
+
+
+def _verify_derived_kpis(
+    claims: Mapping[str, JsonValue | None], summary: StepSummaryMetrics, cluster: float,
+) -> None:
+    # A sealed step provides one latency sample for each phase it executed.
+    # Its latency is also the percentile when this is the only sample.
+    expected = {
+        "goodput_tps_per_used_die": cluster / summary.used_dies if summary.used_dies else 0.0,
+        "ttft_p95_ms": _metric_value(summary.ttft_ms),
+        "tpot_p95_ms": _metric_value(summary.tpot_ms),
+    }
+    for field, scalar in expected.items():
+        actual = claims.get(field)
+        if scalar is not None and actual is not None and not is_wire_null(actual):
+            _verify_scalar(field, actual, scalar)
+
+
+def _step_kpi_claims(kpis: StepKpiReceipt) -> dict[str, float | None]:
+    return {
+        "goodput_tps_per_used_die": _metric_value(kpis.goodput_tps_per_used_die),
+        "ttft_p95_ms": _metric_value(kpis.ttft_p95_ms),
+    }
+
+
+def _verify_plan_projection(
+    receipts: tuple[EvaluatedOriginReceipt, ...], plan: ServingPlanReceipt, delivery_bundle: ExportBundle | None,
+) -> SurfaceMetrics:
+    _require_surface_references(receipts, (plan.winner_origin_sha256, plan.challenger_origin_sha256))
+    metrics = project_surface_metrics(receipts)
+    _verify_scalar("winner_origin_sha256", plan.winner_origin_sha256, metrics.winner_origin_sha256)
+    winner = next(receipt for receipt in receipts if receipt.receipt_sha256 == metrics.winner_origin_sha256)
+    cluster = _bundle_cluster(winner, metrics.goodput_cluster_tps, delivery_bundle)
+    _verify_derived_kpis(_step_kpi_claims(plan.kpi_receipt), winner.summary, cluster)
+    return metrics
+
+
+def verify_surface_projection(
+    receipts: tuple[EvaluatedOriginReceipt, ...],
+    row_or_bundle: Mapping[str, JsonValue] | ExportBundle | ServingPlanReceipt,
+    *, delivery_bundle: ExportBundle | None = None,
+) -> SurfaceMetrics:
+    """Reject scalar or winner claims inconsistent with the full receipt set."""
+    if isinstance(row_or_bundle, ExportBundle):
+        _require_surface_references(receipts, _bundle_references(row_or_bundle))
+        return _verify_bundle_projection(receipts, row_or_bundle)
+    if isinstance(row_or_bundle, ServingPlanReceipt):
+        return _verify_plan_projection(receipts, row_or_bundle, delivery_bundle)
+    _require_surface_references(receipts, tuple(row_or_bundle.get(field) for field in (
+        "origin_receipt_sha256", "winner_origin_sha256", "receipt_sha256", "challenger_origin_sha256",
+    )))
+    metrics = project_surface_metrics(receipts)
+    winner = next(receipt for receipt in receipts if receipt.receipt_sha256 == metrics.winner_origin_sha256)
+    kpi_cluster = _bundle_cluster(winner, metrics.goodput_cluster_tps, delivery_bundle)
+    expected: dict[str, str | int | float] = {
+        "winner_origin_sha256": metrics.winner_origin_sha256,
+        "origin_receipt_sha256": metrics.winner_origin_sha256,
+        "receipt_sha256": metrics.winner_origin_sha256,
+        "physical_plan_sha256": metrics.physical_plan_sha256,
+        "step_span_ns": metrics.step_span_ns,
+        "step_span_us": metrics.step_span_ns / NS_PER_US,
+        "step_ms": metrics.step_ms,
+        "step_latency_ms": metrics.step_ms,
+        "goodput_cluster_tps": metrics.goodput_cluster_tps,
+        "throughput_tokens_per_s": metrics.goodput_cluster_tps,
+        "throughput_per_die_tokens_per_s": metrics.throughput_per_die_tokens_per_s,
+        "goodput_tps_per_allocated_die": metrics.throughput_per_die_tokens_per_s,
+        "serving_output_tps_per_die": metrics.throughput_per_die_tokens_per_s,
+    }
+    for field, scalar in expected.items():
+        if field in row_or_bundle:
+            _verify_scalar(field, row_or_bundle[field], scalar)
+    _verify_derived_kpis(row_or_bundle, winner.summary, kpi_cluster)
+    nested_kpis = row_or_bundle.get("kpi_receipt")
+    if isinstance(nested_kpis, dict):
+        _verify_derived_kpis(nested_kpis, winner.summary, kpi_cluster)
+    return metrics
+
+
+def _bundle_cluster(winner: EvaluatedOriginReceipt, cluster: float, bundle: ExportBundle | None) -> float:
+    if isinstance(bundle, SurfaceBundle) and bundle.delivery is not None:
+        if not winner.memory.fits_hbm:
+            return 0.0
+        if bundle.phase == "prefill":
+            completes = bundle.context_tokens + bundle.tokens_per_seq >= bundle.prompt_tokens
+            return cluster / bundle.tokens_per_seq if completes and bundle.scope == "model" and bundle.tokens_per_seq else 0.0
+    return cluster
+
+
+def _verify_bundle_projection(receipts: tuple[EvaluatedOriginReceipt, ...], bundle: ExportBundle) -> SurfaceMetrics:
+    metrics = project_surface_metrics(receipts)
+    winner = next(receipt for receipt in receipts if receipt.receipt_sha256 == metrics.winner_origin_sha256)
+    summary = winner.summary
+    cluster = _bundle_cluster(winner, metrics.goodput_cluster_tps, bundle)
+    delivery = bundle.delivery if isinstance(bundle, SurfaceBundle) else None
+    per_die = cluster / summary.allocated_dies if summary.allocated_dies else 0.0
+    _verify_scalar("origin_receipt_sha256", bundle.origin_receipt_sha256, metrics.winner_origin_sha256)
+    if isinstance(bundle, SurfaceBundle):
+        _verify_scalar("winner_origin_sha256", bundle.winner_origin_sha256, metrics.winner_origin_sha256)
+    _verify_scalar("step_span_ns", bundle.step_span_ns, metrics.step_span_ns)
+    _verify_scalar("step_span_us", bundle.step_span_us, metrics.step_span_ns / NS_PER_US)
+    _verify_scalar("throughput_tokens_per_s", bundle.throughput_tokens_per_s, cluster)
+    _verify_scalar("throughput_per_die_tokens_per_s", bundle.throughput_per_die_tokens_per_s, per_die)
+    if bundle.kpi_receipt.present:
+        kpis = require_step_kpis(bundle)
+        _verify_scalar("kpi.step_span_ns", kpis.step_span_ns, metrics.step_span_ns)
+        _verify_scalar("kpi.allocated_dies", kpis.allocated_dies, summary.allocated_dies)
+        _verify_scalar("kpi.used_dies", kpis.used_dies, summary.used_dies)
+        _verify_scalar("kpi.step_latency_ms", _metric_value(kpis.step_latency_ms), metrics.step_ms)
+        _verify_scalar("goodput_cluster_tps", _metric_value(kpis.goodput_cluster_tps), cluster)
+        _verify_derived_kpis(_step_kpi_claims(kpis), summary, cluster)
+        if summary.allocated_dies:
+            _verify_scalar("goodput_tps_per_allocated_die", _metric_value(kpis.goodput_tps_per_allocated_die), per_die)
+    if delivery is not None and summary.allocated_dies:
+        _verify_scalar("serving_output_tps_per_die", _metric_value(delivery.serving_output_tps_per_die), per_die)
+    return metrics
+
+
+def populate_summary_sheet(
+    ws: Worksheet,
+    bundle: ExportBundle,
+    *,
+    compare_bundle: ExportBundle | None = None,
+    macro_rows: Sequence[MacroModuleRow] = (),
+    roadmap: Sequence[ActionRoadmapRow] = (),
+    codesign_note: str = "",
+    is_script_audit: bool = False,
+    stage_waterfall: Sequence[Mapping[str, _WireCellValue]] = (),
+    lang: Literal["en", "zh"] = "en",
+) -> None:
+    """Write the KPI strip and the sealed receipts behind both native charts."""
+    for source in (bundle, compare_bundle):
+        if source is not None:
+            verify_surface_projection(surface_evidence(source), source)
+    apply_col_widths(ws, (34, 18, 29, 23, None, None, None, None, None, None, None, None, 30))
+    ws.freeze_panes(2)
+    before = project_export_surface(bundle)
+    after = project_export_surface(compare_bundle) if compare_bundle is not None else None
+    target = after or before
+    _write_kpis(ws, before, after)
+    _write_deployment(ws, target)
+    write_banner(ws, 37, SUMMARY_COLS, "SLA Dimensions")
+    write_headers(ws, 38, ("Deployment", "Metric", "Quantile", "Context Basis", "Delivery Boundary", "RV", "Target",
+                           "Observed", "Status", "Samples", "Effective Samples", "tail_status", "Evidence"))
+    row = _write_sla_dimensions(ws, 39, bundle, "Before" if compare_bundle else "Evaluated")
     if compare_bundle is not None:
-        track_note = (
-            f" | {format_track_label(bundle.feature_track) if bundle.feature_track else '基线配置'} -> "
-            f"{format_track_label(compare_bundle.feature_track) if compare_bundle.feature_track else '优化方案'}"
-        )
-    elif bundle.feature_track:
-        track_note = f" | {format_track_label(bundle.feature_track)}"
-    else:
-        track_note = ""
-    write_banner(ws, 1, SUMMARY_COLS, f"MindIE-Sim Ascend Performance & Optimization Summary | {bundle.model_name} @ {bundle.hardware_sku}{track_note}", STYLE_TITLE)
-    _populate_summary_deployment_block(ws, bundle, compare_bundle, codesign_note=codesign_note)
-    _populate_summary_kpi_block(ws, bundle, compare_bundle, stage_waterfall=stage_waterfall)
-    next_row = _populate_summary_macro_modules_block(ws, bundle, compare_bundle, macro_rows)
-    next_row = _populate_summary_action_roadmap_block(ws, next_row, roadmap, is_script_audit=is_script_audit)
-    target_bundle = compare_bundle or bundle
-    dt_summary = target_bundle.dual_track_bounds or bundle.dual_track_bounds
-    next_row = _populate_summary_dual_track_block(ws, next_row, dt_summary)
-    if bundle.reconciliation is not None:
-        rec = bundle.reconciliation
-        r_b = next_row + 1
-        meas_sec = "6." if dt_summary is not None else "5."
-        write_banner(ws, r_b, SUMMARY_COLS, f"{meas_sec} Measured msprof Calibration Summary ({rec.source_label} — See {SHEET_MEASURED})", STYLE_SECTION)
-        delta = rec.matched_sim_sum_us - rec.matched_measured_sum_us
-        ape = (abs(delta) / rec.matched_measured_sum_us) if rec.matched_measured_sum_us > 0.0 else 0.0
-        write_row(ws, r_b + 1, (
-            ("Matched Groups Sum (us)", None, STYLE_TEXT), (f"{rec.matched_kernels}/{rec.total_kernels} kernels", None, STYLE_MERGED),
-            (rec.matched_sim_sum_us, None, STYLE_FLOAT2), ("Sim Pred (us)", None, STYLE_TEXT),
-            (rec.matched_measured_sum_us, None, STYLE_FLOAT2), ("Measured (us)", None, STYLE_TEXT),
-            (delta, f"=C{r_b + 1}-E{r_b + 1}", STYLE_FLOAT2),
-            (ape, f"=IF(E{r_b + 1}>0,ABS(C{r_b + 1}-E{r_b + 1})/E{r_b + 1},0)", STYLE_PCT),
-            (f"Full 1-to-N details on {SHEET_MEASURED}", None, STYLE_TEXT),
-        ))
-        ws.merge_range(r_b + 1, SUM_MEAS_NOTE_COL, r_b + 1, SUMMARY_COLS)
-
-
-__all__ = [
-    "MIB_PER_GIB", "PCT_DIVISOR", "SHEET_BREAKDOWN", "SHEET_MEASURED", "SHEET_MEMORY",
-    "SHEET_PENDING_KERNELS", "SHEET_SUMMARY", "SUMMARY_COLS",
-    "SUM_AFT_NTOK_REF", "SUM_AFT_STEP_REF", "SUM_AFT_UPT_REF", "SUM_BEF_NTOK_REF",
-    "SUM_BEF_STEP_REF", "SUM_BEF_UPT_REF", "SUM_KPI_AMORTIZED_ROW", "SUM_KPI_NTOK_ROW",
-    "SUM_KPI_STEP_ROW", "apply_col_widths", "extend_span", "gap_ratio_style",
-    "populate_summary_sheet", "write_banner", "write_headers", "write_row",
-]
+        row = _write_sla_dimensions(ws, row, compare_bundle, "After")
+    if row == 39:
+        ws.set_cell(row, 1, "Unavailable")
+        row += 1
+    row = _write_delivery(ws, row + 1, before, "Before" if after else "Evaluated")
+    if after is not None:
+        row = _write_delivery(ws, row, after, "After")
+    row = write_optimization_ladder(ws, row, target, columns=SUMMARY_COLS, chart=True, lang=lang)
+    row = _write_macro_breakdown(ws, row, macro_rows, compare=compare_bundle is not None)
+    row = _write_workload_details(ws, row, target)
+    target_bounds = target.dual_track_bounds.value if target.dual_track_bounds.present else None
+    before_bounds = bundle.dual_track_bounds.value if bundle.dual_track_bounds.present else None
+    row = _populate_summary_dual_track_block(ws, row, target_bounds or before_bounds)
+    if roadmap or codesign_note:
+        write_banner(ws, row, SUMMARY_COLS,
+                     "Script Audit Action Roadmap" if is_script_audit else "Action Roadmap")
+        if codesign_note and not roadmap:
+            write_banner(ws, row + 1, SUMMARY_COLS, codesign_note, STYLE_TEXT_WRAP)
+        write_headers(ws, row + 2, ("Action", "Expected Gain (ms)", "Detail", "Evidence"))
+        for index, action in enumerate(roadmap, row + 3):
+            gain = action.expected_gain_ms
+            write_values(ws, index, (action.title, gain.value if gain.present else None,
+                                     action.action_detail, action.cross_ref))
+    if stage_waterfall:
+        row = ws.max_row + 2
+        write_banner(ws, row, SUMMARY_COLS, "Stage Waterfall")
+        write_headers(ws, row + 1, ("stage_id", "span_ns", "delta_ns", "status"))
+        for index, stage in enumerate(stage_waterfall, row + 2):
+            write_values(ws, index, (stage.get("stage_id"), stage.get("span_ns"), stage.get("delta_ns"), stage.get("status")))

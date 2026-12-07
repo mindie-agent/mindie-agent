@@ -25,8 +25,9 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from types import MappingProxyType
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
 
 from .engine_types import Allocation
@@ -38,6 +39,12 @@ DEP_KIND_CONSUMER = 3
 DEP_KIND_LAST_USE = 4
 DEP_KIND_EXTRA = 5
 _ALLOC_ID_BYTES = 8
+_EMPTY_WORK: Mapping[str, float] = MappingProxyType({})
+_EMPTY_PLACEMENT: Mapping[str, tuple[int, ...]] = MappingProxyType({})
+_EMPTY_CONSUMER_WORKS: Mapping[str, Mapping[str, float]] = MappingProxyType({})
+_EMPTY_CONSUMER_PLACEMENTS: Mapping[str, Mapping[str, tuple[int, ...]]] = MappingProxyType({})
+_EMPTY_CONSUMER_COUPLING: Mapping[str, bool] = MappingProxyType({})
+_EMPTY_CONSUMER_DEPENDENCIES: Mapping[str, Sequence[str]] = MappingProxyType({})
 
 
 def allocation_wire_id(allocation: str) -> int:
@@ -108,7 +115,7 @@ class _NodeSpec:
     placement: Mapping[str, tuple[int, ...]]
     latency_ms: float
     coupled: bool
-    slot: int | None = None
+    slot: Slot[int] = EMPTY_SLOT
     acquire_slot: bool = False
     release_slot: bool = False
 
@@ -151,7 +158,7 @@ class RingBuffer:
         self._node_ids: dict[str, int] = {}
         self._generations: dict[int, GenerationEvents] = {}
         self._initial_credits: dict[int, str] = {}
-        self._drained_slot_allocs: dict[int, Any] = {}
+        self._drained_slot_allocs: dict[int, Allocation] = {}
         self._drained_last_use_by_slot: dict[int, str] = {}
         self._current_k: int = 0
 
@@ -171,11 +178,11 @@ class RingBuffer:
         kind: str,
         after: tuple[str, ...],
         *,
-        work: Mapping[str, float] | None = None,
-        placement: Mapping[str, tuple[int, ...]] | None = None,
+        work: Mapping[str, float] = _EMPTY_WORK,
+        placement: Mapping[str, tuple[int, ...]] = _EMPTY_PLACEMENT,
         latency_ms: float = 0.0,
         coupled: bool = False,
-        slot: int | None = None,
+        slot: Slot[int] = EMPTY_SLOT,
         acquire_slot: bool = False,
         release_slot: bool = False,
     ) -> str:
@@ -188,8 +195,8 @@ class RingBuffer:
             name=name,
             kind=kind,
             after=tuple(after),
-            work=dict(work or {}),
-            placement={k: tuple(v) for k, v in (placement or {}).items()},
+            work=dict(work),
+            placement={k: tuple(v) for k, v in placement.items()},
             latency_ms=float(latency_ms),
             coupled=bool(coupled),
             slot=slot,
@@ -208,7 +215,7 @@ class RingBuffer:
         name = f"{self.allocation}:slot{slot}:credit0"
         self._add_node(
             name, "credit", (),
-            slot=slot, acquire_slot=(self.slot_bytes > 0),
+            slot=Slot.of(slot), acquire_slot=(self.slot_bytes > 0),
         )
         self._initial_credits[slot] = name
         return name
@@ -224,15 +231,15 @@ class RingBuffer:
         producer: str,
         *,
         after: str,
-        work: Mapping[str, float] | None = None,
-        placement: Mapping[str, tuple[int, ...]] | None = None,
+        work: Mapping[str, float] = _EMPTY_WORK,
+        placement: Mapping[str, tuple[int, ...]] = _EMPTY_PLACEMENT,
         latency_ms: float = 0.0,
         coupled: bool = False,
         extra_after: Sequence[str] = (),
     ) -> str:
         """Emit producer write stage for the current generation after slot credit."""
         name = f"{self.allocation}:g{self._current_k}:write:{producer}"
-        deps = tuple(dict.fromkeys((after, *extra_after)))
+        deps = tuple(dict.fromkeys((after, *extra_after), True))
         return self._add_node(
             name, "write", deps,
             work=work, placement=placement, latency_ms=latency_ms, coupled=coupled,
@@ -253,15 +260,15 @@ class RingBuffer:
         consumer: str,
         *,
         after: str,
-        work: Mapping[str, float] | None = None,
-        placement: Mapping[str, tuple[int, ...]] | None = None,
+        work: Mapping[str, float] = _EMPTY_WORK,
+        placement: Mapping[str, tuple[int, ...]] = _EMPTY_PLACEMENT,
         latency_ms: float = 0.0,
         coupled: bool = False,
         extra_after: Sequence[str] = (),
     ) -> str:
         """Emit one consumer's ``read_done`` stage after generation ``publish``."""
         name = f"{self.allocation}:g{self._current_k}:read_done:{consumer}"
-        deps = tuple(dict.fromkeys((after, *extra_after)))
+        deps = tuple(dict.fromkeys((after, *extra_after), True))
         return self._add_node(
             name, "read_done", deps,
             work=work, placement=placement, latency_ms=latency_ms, coupled=coupled,
@@ -272,7 +279,7 @@ class RingBuffer:
         if not events:
             raise ModelingError("ring_buffer_join_requires_events")
         name = f"{self.allocation}:g{self._current_k}:last_use"
-        return self._add_node(name, "last_use", tuple(dict.fromkeys(events)))
+        return self._add_node(name, "last_use", tuple(dict.fromkeys(events, True)))
 
     def record(
         self,
@@ -352,7 +359,7 @@ class RingBuffer:
                 ))
         return tuple(slot_gens), tuple(deps)
 
-    def to_stages(self, *, release_slots_at_end: bool = True) -> tuple[Any, ...]:
+    def to_stages(self, *, release_slots_at_end: bool = True) -> tuple[Stage, ...]:
         """Lower all recorded generations into immutable ``Stage`` DAG entries."""
         stages: list[Stage] = []
         slot_allocs: dict[int, Allocation] = {}
@@ -362,14 +369,15 @@ class RingBuffer:
 
         for node in self._nodes:
             acq: tuple[Allocation, ...] = ()
-            if node.acquire_slot and node.slot is not None and self.slot_bytes > 0:
+            if node.acquire_slot and node.slot.present and self.slot_bytes > 0:
+                slot = node.slot.value
                 alloc = Allocation(
-                    name=f"{self.allocation}:slot{node.slot}",
+                    name=f"{self.allocation}:slot{slot}",
                     pool=self.pool,
                     size=float(self.slot_bytes),
                     units=(self.owner,),
                 )
-                slot_allocs[node.slot] = alloc
+                slot_allocs[slot] = alloc
                 acq = (alloc,)
             stages.append(Stage(
                 name=node.name,
@@ -393,21 +401,22 @@ class RingBuffer:
                 ))
         return tuple(stages)
 
-    def drain_stages(self, *, release_slots: bool = False) -> tuple[Any, ...]:
+    def drain_stages(self, *, release_slots: bool = False) -> tuple[Stage, ...]:
         """Emit pending ring stages and retire records outside the active distance-d window."""
         stages: list[Stage] = []
         for ev in self._generations.values():
             self._drained_last_use_by_slot[ev.slot_gen.slot] = ev.last_use
         for node in self._nodes:
             acq: tuple[Allocation, ...] = ()
-            if node.acquire_slot and node.slot is not None and self.slot_bytes > 0:
+            if node.acquire_slot and node.slot.present and self.slot_bytes > 0:
+                slot = node.slot.value
                 alloc = Allocation(
-                    name=f"{self.allocation}:slot{node.slot}",
+                    name=f"{self.allocation}:slot{slot}",
                     pool=self.pool,
                     size=float(self.slot_bytes),
                     units=(self.owner,),
                 )
-                self._drained_slot_allocs[node.slot] = alloc
+                self._drained_slot_allocs[slot] = alloc
                 acq = (alloc,)
             stages.append(Stage(
                 name=node.name,
@@ -444,17 +453,17 @@ def lower_generation(
     producer: str,
     consumers: tuple[str, ...],
     *,
-    producer_work: Mapping[str, float] | None = None,
-    producer_placement: Mapping[str, tuple[int, ...]] | None = None,
+    producer_work: Mapping[str, float] = _EMPTY_WORK,
+    producer_placement: Mapping[str, tuple[int, ...]] = _EMPTY_PLACEMENT,
     producer_latency_ms: float = 0.0,
     producer_coupled: bool = False,
     visibility_latency_ms: float = 0.0,
-    consumer_works: Mapping[str, Mapping[str, float]] | None = None,
-    consumer_placements: Mapping[str, Mapping[str, tuple[int, ...]]] | None = None,
-    consumer_latencies_ms: Mapping[str, float] | None = None,
-    consumer_coupled: Mapping[str, bool] | None = None,
+    consumer_works: Mapping[str, Mapping[str, float]] = _EMPTY_CONSUMER_WORKS,
+    consumer_placements: Mapping[str, Mapping[str, tuple[int, ...]]] = _EMPTY_CONSUMER_PLACEMENTS,
+    consumer_latencies_ms: Mapping[str, float] = _EMPTY_WORK,
+    consumer_coupled: Mapping[str, bool] = _EMPTY_CONSUMER_COUPLING,
     producer_extra_after: Sequence[str] = (),
-    consumer_extra_after: Mapping[str, Sequence[str]] | None = None,
+    consumer_extra_after: Mapping[str, Sequence[str]] = _EMPTY_CONSUMER_DEPENDENCIES,
 ) -> GenerationEvents:
     """Lower generation ``k`` onto ``ring`` with distance-``d`` credit back-edge."""
     ring._current_k = k
@@ -475,23 +484,19 @@ def lower_generation(
     publish = ring.publish_after_visibility(
         write, visibility_latency_ms=visibility_latency_ms,
     )
-    c_works = consumer_works or {}
-    c_places = consumer_placements or {}
-    c_lats = consumer_latencies_ms or {}
-    c_coup = consumer_coupled or {}
-    c_extra = consumer_extra_after or {}
-    done = tuple(
-        ring.issue_consumer(
+    done_events = []
+    for consumer in consumers:
+        latency = consumer_latencies_ms.get(consumer)
+        done_events.append(ring.issue_consumer(
             consumer,
             after=publish,
-            work=c_works.get(consumer),
-            placement=c_places.get(consumer),
-            latency_ms=c_lats.get(consumer, 0.0),
-            coupled=c_coup.get(consumer, False),
-            extra_after=c_extra.get(consumer, ()),
-        )
-        for consumer in consumers
-    )
+            work=consumer_works.get(consumer, _EMPTY_WORK),
+            placement=consumer_placements.get(consumer, _EMPTY_PLACEMENT),
+            latency_ms=latency if latency is not None else 0.0,
+            coupled=consumer_coupled.get(consumer, False),
+            extra_after=consumer_extra_after.get(consumer, ()),
+        ))
+    done = tuple(done_events)
     last_use = ring.join(done or (publish,))
     return ring.record(k, publish, done, last_use, credit=credit, write=write)
 

@@ -6,7 +6,7 @@
   "attention_dropout": 0.0,
   "bos_token_id": 151643,
   "decoder_sparse_step": 1,
-  "eos_token_id": 151643,
+  "eos_token_id": 151645,
   "full_attention_interval": 4,
   "head_dim": 256,
   "hidden_act": "silu",
@@ -43,5 +43,6 @@
   "transformers_version": "4.56.0.dev0",
   "use_cache": true,
   "use_sliding_window": false,
-  "vocab_size": 151936
+  "vocab_size": 151936,
+  "mamba_ssm_dtype": "float32"
 }

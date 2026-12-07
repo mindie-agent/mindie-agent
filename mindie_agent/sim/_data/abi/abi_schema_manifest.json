@@ -33,9 +33,9 @@
   ],
   "arch_manifest_pattern": "cann_abi_matrix_{arch}.json",
   "sealed_sha256": {
-    "A2": "0126a6342e666881df59f5862e092c525dd5dd39658e515029f69d759326ebc6",
-    "A3": "d26ebeb81c29c5e29c6592884d91b75efd44617e3c78695243d5660e35ab878e",
-    "A5": "23cf47d17b8471f07839778e533581950f13b2e27f6b0c98ba4a4fc18220cab3"
+    "A2": "74abbbfdc170439f0512d1c10126d8488e6e36a8de31c26f1c1e2c208c8da8b9",
+    "A3": "f5f1ce157bed5daaefee8c351d411eb367cd82f5839f3aec5756515bec4fd501",
+    "A5": "a5b64666a424c922aafefc8c09a45dbf6bbb53a750ac0ccdd25cedaab91cbe6d"
   },
   "cann_timeline": {
     "8.0": 800,

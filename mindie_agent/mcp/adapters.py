@@ -584,24 +584,24 @@ def _adapt_kb_query(args: Mapping[str, Any]) -> KbQueryOp:
     budget = args.get("token_budget")
     if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget < 256):
         raise AdapterInputError(
-            "token_budget must be >= 256",
+            "token_budget < 256",
             error_code="invalid_argument",
             input_repair=InputRepairHint(
                 field="token_budget",
                 problem="budget_too_small",
-                expected=f"integer in 256..{_KB_QUERY_MAX_BUDGET}",
-                suggestion="Pass token_budget >= 256 or omit to use default.",
+                expected=f"256..{_KB_QUERY_MAX_BUDGET}",
+                suggestion="Use >=256.",
             ),
         )
     if budget is not None and budget > _KB_QUERY_MAX_BUDGET:
         raise AdapterInputError(
-            f"token_budget must be <= {_KB_QUERY_MAX_BUDGET}",
+            f"token_budget > {_KB_QUERY_MAX_BUDGET}",
             error_code="invalid_argument",
             input_repair=InputRepairHint(
                 field="token_budget",
                 problem="budget_too_large",
-                expected=f"integer in 256..{_KB_QUERY_MAX_BUDGET}",
-                suggestion=f"Pass token_budget <= {_KB_QUERY_MAX_BUDGET} or omit to use default.",
+                expected=f"256..{_KB_QUERY_MAX_BUDGET}",
+                suggestion=f"Use <={_KB_QUERY_MAX_BUDGET}.",
             ),
         )
     cond = args.get("conditions")
@@ -648,24 +648,24 @@ def _adapt_kb_explain(args: Mapping[str, Any]) -> KbExplainOp:
     budget = args.get("token_budget")
     if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget < 256):
         raise AdapterInputError(
-            "token_budget must be >= 256",
+            "token_budget < 256",
             error_code="invalid_argument",
             input_repair=InputRepairHint(
                 field="token_budget",
                 problem="budget_too_small",
-                expected=f"integer in 256..{_KB_EXPLAIN_MAX_BUDGET}",
-                suggestion="Pass token_budget >= 256 or omit to use default.",
+                expected=f"256..{_KB_EXPLAIN_MAX_BUDGET}",
+                suggestion="Use >=256.",
             ),
         )
     if budget is not None and budget > _KB_EXPLAIN_MAX_BUDGET:
         raise AdapterInputError(
-            f"token_budget must be <= {_KB_EXPLAIN_MAX_BUDGET}",
+            f"token_budget > {_KB_EXPLAIN_MAX_BUDGET}",
             error_code="invalid_argument",
             input_repair=InputRepairHint(
                 field="token_budget",
                 problem="budget_too_large",
-                expected=f"integer in 256..{_KB_EXPLAIN_MAX_BUDGET}",
-                suggestion=f"Pass token_budget <= {_KB_EXPLAIN_MAX_BUDGET} or omit to use default.",
+                expected=f"256..{_KB_EXPLAIN_MAX_BUDGET}",
+                suggestion=f"Use <={_KB_EXPLAIN_MAX_BUDGET}.",
             ),
         )
     cond = args.get("conditions")
@@ -825,12 +825,12 @@ def _job_controls(args: Mapping[str, Any]) -> dict[str, Any]:
 
 _NATIVE_ESCAPE_HINTS: Mapping[str, str] = MappingProxyType(
     {
-        "kb_query": "KB is advisory only; proceed directly with target code/logs/npu-smi inspection.",
-        "kb_explain": "KB is advisory only; proceed directly with target code/logs/npu-smi inspection.",
+        "kb_query": "Use shell/logs/npu-smi.",
+        "kb_explain": "Use shell/logs/npu-smi.",
         "read": "ssh <target> 'sed -n \"<offset>,<end>p\" <path>'",
-        "glob": "ssh <target> 'find <path> -name <pattern>'",
+        "glob": "ssh <target> 'find <path>'",
         "grep": "ssh <target> 'rg -n <pattern> <path>'",
-        "ls": "ssh <target> 'ls -la <path>'",
+        "ls": "ssh <target> 'ls <path>'",
         "write": "scp <local> <target>:<path> or ssh <target> 'cat > <path>.tmp && mv <path>.tmp <path>'",
         "edit": "ssh <target> 'git -C <dir> diff' or apply edit via native ssh + python3",
         "apply_patch": "ssh <target> 'git -C <dir> apply --check' via native ssh",
@@ -969,6 +969,121 @@ def _bound_read_preview(op: RemoteReadOp, body: dict[str, Any]) -> None:
             0 if preview.endswith("\n") else 1
         )
         body["continuation_hint"] = "Use next_offset to resume by line. Increase max_chars for a partial line."
+
+
+_KB_COMPACT_MAX_BYTES: int = 450
+
+
+def _json_len(obj: Mapping[str, Any]) -> int:
+    return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _compact_kb_body(op: KernelOp, result: KbResult) -> dict[str, Any]:
+    payload = result.payload
+    tail = {"effect_state": str(result.effect_state), **_receipt_fields(result), **_degraded_fields(result)}
+    if isinstance(op, KbQueryOp) and op.navigation_only and op.token_budget is None:
+        cards_val = payload.get("cards")
+        raw_cards: list[Any] = cards_val if isinstance(cards_val, list) else []
+        hits_val = payload.get("known_ref_hits")
+        raw_hits: list[Any] = hits_val if isinstance(hits_val, list) else []
+        total_cards = len(raw_cards) + int(payload.get("omitted_count") or 0)
+        body: dict[str, Any] = {"op_id": result.op_id}
+        if "schema" in payload:
+            body["schema"] = payload["schema"]
+        body["cards"] = []
+        kept_cards: list[dict[str, Any]] = []
+        for item in raw_cards:
+            if not isinstance(item, Mapping):
+                continue
+            ref = str(item.get("ref") or "")
+            uid = str(item.get("unit_id") or "")
+            title = str(item.get("title") or "")
+            card: dict[str, Any] = {"ref": ref, "unit_id": uid}
+            if title:
+                with_title = {**card, "title": title}
+                probe_t = {**body, "cards": [*kept_cards, with_title], **tail}
+                if total_cards > len(kept_cards) + 1:
+                    probe_t["truncated"] = True
+                    probe_t["more"] = total_cards - len(kept_cards) - 1
+                if _json_len(probe_t) <= _KB_COMPACT_MAX_BYTES:
+                    kept_cards.append(with_title)
+                    continue
+            probe = {**body, "cards": [*kept_cards, card], **tail}
+            if total_cards > len(kept_cards) + 1:
+                probe["truncated"] = True
+                probe["more"] = total_cards - len(kept_cards) - 1
+            if _json_len(probe) <= _KB_COMPACT_MAX_BYTES or not kept_cards:
+                kept_cards.append(card)
+            else:
+                break
+        body["cards"] = kept_cards
+        more_cards = max(0, total_cards - len(kept_cards))
+        if more_cards > 0 or result.truncated:
+            body["truncated"] = True
+            if more_cards > 0:
+                body["more"] = more_cards
+        if not kept_cards and raw_hits:
+            kept_hits: list[str] = []
+            for hit in raw_hits:
+                hit_s = str(hit)
+                probe_h = {**body, "known_ref_hits": [*kept_hits, hit_s], **tail}
+                if len(raw_hits) > len(kept_hits) + 1:
+                    probe_h["truncated"] = True
+                    probe_h["more_hits"] = len(raw_hits) - len(kept_hits) - 1
+                if _json_len(probe_h) <= _KB_COMPACT_MAX_BYTES or not kept_hits:
+                    kept_hits.append(hit_s)
+                else:
+                    break
+            body["known_ref_hits"] = kept_hits
+            if len(raw_hits) > len(kept_hits):
+                body["truncated"] = True
+                body["more_hits"] = len(raw_hits) - len(kept_hits)
+        return body
+    if (
+        isinstance(op, KbExplainOp)
+        and op.token_budget is None
+        and not payload.get("units")
+        and isinstance(payload.get("unresolved"), list)
+        and payload.get("unresolved")
+    ):
+        raw_unres = payload["unresolved"]
+        kept_unres: list[dict[str, Any]] = []
+        base: dict[str, Any] = {"op_id": result.op_id}
+        if "schema" in payload:
+            base["schema"] = payload["schema"]
+        base["ready_to_apply"] = False
+        base["units"] = []
+        base["unresolved"] = []
+        for item in raw_unres:
+            if not isinstance(item, Mapping):
+                continue
+            entry: dict[str, Any] = {
+                "ref": str(item.get("ref") or ""),
+                "error_code": str(item.get("error_code") or "not_found"),
+            }
+            sugs_val = item.get("suggestions")
+            sugs: list[Any] = sugs_val if isinstance(sugs_val, list) else []
+            kept_sugs: list[str] = []
+            for s in sugs:
+                cand_entry = {**entry, "suggestions": [*kept_sugs, str(s)]}
+                if _json_len({**base, "unresolved": [*kept_unres, cand_entry], **tail}) <= _KB_COMPACT_MAX_BYTES:
+                    kept_sugs.append(str(s))
+                else:
+                    break
+            if kept_sugs:
+                entry["suggestions"] = kept_sugs
+            if _json_len({**base, "unresolved": [*kept_unres, entry], **tail}) <= _KB_COMPACT_MAX_BYTES or not kept_unres:
+                kept_unres.append(entry)
+            else:
+                break
+        base["unresolved"] = kept_unres
+        if len(raw_unres) > len(kept_unres):
+            base["truncated"] = True
+        return base
+    body = {"op_id": result.op_id, **payload}
+    if result.truncated:
+        body["truncated"] = True
+    return body
 
 
 class _BaseAdapter:
@@ -1127,9 +1242,7 @@ class _BaseAdapter:
             if isinstance(op, RemoteJobOp) and op.action == "output":
                 self._bound_job_preview(op, body)
         elif isinstance(result, KbResult):
-            body = {"op_id": result.op_id, **result.payload}
-            if result.truncated:
-                body["truncated"] = True
+            body = _compact_kb_body(op, result)
         elif isinstance(result, RemoteTextResult):
             body = {"op_id": result.op_id, **result.payload}
             if self._family == "canonical" and isinstance(op, RemoteReadOp):
@@ -1218,6 +1331,7 @@ class _BaseAdapter:
             }
             if base.remediation and base.remediation.strip():
                 payload["remediation"] = base.remediation.strip()
+            payload["original_error"] = raw_msg
             hint = base.input_repair[0] if base.input_repair else None
         elif isinstance(err, ValueError) and is_read_only:
             payload = {
@@ -1255,7 +1369,8 @@ class _BaseAdapter:
         if op_id:
             payload["op_id"] = op_id
         payload["effect_state"] = str(effect_state)
-        payload["original_error"] = raw_msg
+        if effect_state is not EffectState.NOT_APPLIED or raw_msg != payload["message"]:
+            payload["original_error"] = raw_msg
         payload["retryable"] = bool(retryable and effect_state is not EffectState.UNKNOWN)
         escape = getattr(err, "native_escape_hint", None) or _NATIVE_ESCAPE_HINTS.get(
             canon_op, "Continue directly via native shell/ssh."
@@ -1270,16 +1385,16 @@ class _BaseAdapter:
             payload["reconcile_command"] = str(
                 getattr(err, "reconcile_command", None) or reconcile
             )
-        else:
-            payload["reconcile_command"] = None
 
         if hint is not None:
             repair: dict[str, Any] = {
                 "field": hint.field,
                 "problem": hint.problem,
-                "expected": hint.expected,
                 "suggestion": hint.suggestion,
+                "hint": hint.suggestion,
             }
+            if hint.expected:
+                repair["expected"] = hint.expected
             if hint.example is not None:
                 repair["example"] = hint.example
             payload["input_repair"] = repair

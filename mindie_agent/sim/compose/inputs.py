@@ -36,21 +36,50 @@ from __future__ import annotations
 import difflib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Container, Mapping, Sequence
 from dataclasses import replace
+from functools import lru_cache
+from operator import setitem
 from pathlib import Path
-from typing import Any
+from types import MappingProxyType
+from typing import (
+    TYPE_CHECKING,
+    Protocol,
+    SupportsFloat,
+    SupportsIndex,
+    SupportsInt,
+    TypeAlias,
+    overload,
+    runtime_checkable,
+)
 
 from mindie_agent.sim.backends.ascend import (
     ASCEND_TOPOLOGY_PRESETS,
+    DERIVED_ASCEND_SKUS,
+    _builtin_profile_spec,
+    profile_spec,
 )
-from mindie_agent.sim.catalog.loading import has_builtin_model
+from mindie_agent.sim.catalog.config import ImmutableConfigValue, entry_value
+from mindie_agent.sim.catalog.loading import (
+    ModelCatalogMiss,
+    has_builtin_model,
+    resolve_catalog_alias,
+)
+from mindie_agent.sim.catalog.npu_checkpoints import declared_parent_model
+from mindie_agent.sim.catalog.quant import (
+    _RECIPE_ALIASES,
+    QUANTIZATION_PRESETS,
+    lookup_quant_recipe,
+    parse_quant_recipe,
+)
 from mindie_agent.sim.catalog.serialization import apply_model_overrides, parse_model_spec
 from mindie_agent.sim.catalog.specs import build_model_spec
 from mindie_agent.sim.compose.bindings import _arch_key, _ensure_registered_profiles
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.model_catalog import (
     ARCHITECTURE_PRESET_ALIASES,
     ARCHITECTURE_PRESET_CATALOG,
+    BUILTIN_MODEL_KEYS,
     CATALOG,
     CONFIG_DIR,
     MODEL_ALIASES,
@@ -58,30 +87,92 @@ from mindie_agent.sim.model_catalog import (
     load_model,
 )
 from mindie_agent.sim.schema.checkpoint import (
+    CacheQuantRule,
     CheckpointProvenance,
     CheckpointQuantMap,
     LayerQuantException,
 )
-from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.model import ModelSpec
-from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec, QuantSpec, merge_source
+from mindie_agent.sim.schema.common import ModelingError, _text
+from mindie_agent.sim.schema.json_wire import PlainJsonValue, normalize_json_object
+from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+from mindie_agent.sim.schema.model_types import (
+    AuxiliarySpec,
+    DraftSpec,
+    LayerSequence,
+    QuantSpec,
+    category_overrides_from_mapping,
+    merge_source,
+)
 from mindie_agent.sim.schema.stack import WorkloadDomain, WorkUnitKind, resolve_synthetic_preset_tag
 from mindie_agent.sim.schema.workload import SYNTHETIC_EAGLE3_GQA_PROVENANCE
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.catalog.npu_checkpoints import WeightTensorQuant
+    from mindie_agent.sim.schema.hardware import Hardware
+    from mindie_agent.sim.schema.stack import RuntimeStackAdapter
+
+_ModelInput: TypeAlias = ModelSpec | str | Path | Mapping[str, JsonValue]
+_QuantInput: TypeAlias = str | Mapping[str, JsonValue] | QuantSpec
+_QuantOverrideValue: TypeAlias = (
+    JsonValue | ImmutableConfigValue | Sequence["_QuantOverrideValue"]
+    | Mapping[str, "_QuantOverrideValue"]
+)
+
+class _PlanTensorCategoryPairs(Protocol):
+    def __call__(
+        self, attn: str, *, mla_output_gate: bool, indexer: bool, residual_projection: bool, moe: bool,
+        latent_experts: bool, shared_experts: bool,
+    ) -> tuple[tuple[str, str], ...]: ...
+
+
+class _ExpandLayerExceptions(Protocol):
+    def __call__(
+        self, qspec: QuantSpec, layers: LayerSequence[LayerPlan], *, eff_native: str,
+    ) -> tuple[LayerQuantException, ...]: ...
+
+
+class _LoadCompositionCatalogModel(Protocol):
+    def __call__(self, key: str) -> ModelSpec: ...
+
+
+class _CompositionCache(Protocol):
+    @overload
+    def __call__(self, function: _PlanTensorCategoryPairs, /) -> _PlanTensorCategoryPairs: ...
+
+    @overload
+    def __call__(self, function: _ExpandLayerExceptions, /) -> _ExpandLayerExceptions: ...
+
+    @overload
+    def __call__(self, function: _LoadCompositionCatalogModel, /) -> _LoadCompositionCatalogModel: ...
+
+
+_composition_cache: _CompositionCache = lru_cache(maxsize=32)
+
+
+class _QuantClassifier(Protocol):
+    def __call__(self, role: str, quant: QuantSpec, /, *, native_format: str) -> WeightTensorQuant: ...
+
+
+@runtime_checkable
+class _PositionLimit(Protocol):
+    @property
+    def max_position_embeddings(self) -> int: ...
+
+
+_Jsonable: TypeAlias = (
+    JsonValue | PlainJsonValue | Mapping[str, "_Jsonable"]
+    | Mapping[int, "_Jsonable"] | Sequence["_Jsonable"]
+)
+
 
 MAX_METADATA_MIB = 50
 BYTES_PER_KIB = 1024
 BYTES_PER_GIB = BYTES_PER_KIB * BYTES_PER_KIB * BYTES_PER_KIB
 NEXTN_DEFAULT_HEAD_DIM = 192
-from mindie_agent.sim.backends.ascend import (
-    A5_DT_96_GIB,
-    A5_DT_144_GIB,
-    A5_DT_425_AIC_CORES,
-    A5_DT_486_AIC_CORES,
-    A5_DT_547_AIC_CORES,
-    DERIVED_ASCEND_SKUS,
-)
 
 PP_CAP_DEFAULT = (1, 2, 4, 8, 16)
+
+_QUANT_ALIASES = MappingProxyType(_RECIPE_ALIASES)
 
 HARDWARE_ALIASES: dict[str, str] = {
     "a2": "Ascend910B4", "910b": "Ascend910B4", "910b4": "Ascend910B4",
@@ -111,7 +202,7 @@ HARDWARE_ALIASES.update(dict.fromkeys(
     HARDWARE_ALIASES["a5-server-pr"],
 ))
 HARDWARE_ALIASES.update(dict.fromkeys(
-    ("950dt", "950dt_a5", "ascend950dt_a5", "910_9599", "ascend910_9599"),
+    ("950dt", "950dt_a5", "ascend950dt_a5", "9599", "910_9599", "ascend910_9599"),
     HARDWARE_ALIASES["a5"],
 ))
 for _canon_dt, _short_dt in (
@@ -156,14 +247,6 @@ HARDWARE_TOPOLOGY_ALIASES: dict[str, tuple[str, str]] = {
     "a5-server-pr-pcie-16p": ("Ascend950PR_9579", "a5_pcie_16p"),
 }
 
-_QUANT_ALIASES: dict[str, str] = {
-    "w8a8_mxfp": "mxfp8",
-    "w8a8-mxfp": "mxfp8",
-    "w8a8_mxfp8": "mxfp8",
-    "w8a8-mxfp8": "mxfp8",
-    "c8": "int8",
-}
-
 _SUGGESTION_LIMIT = 5
 _SUGGESTION_CUTOFF = 0.35
 _DIFFUSION_DOMAIN_TOKENS = (
@@ -177,12 +260,6 @@ _DIFFUSION_DOMAIN_RE = re.compile(
     r"flux(?:\d+(?:\.\d+)?)?|sd3(?:\.\d+)?|sdxl|cogvideox?|(?:open[-_]?)?sora"
     r")(?:$|[^a-z0-9]|(?:transformer(?:\d+d)?|condition|diffusion|model|pipeline))"
 )
-_CANONICAL_PROJECTION_PRESETS = frozenset({
-    "mxfp8", "mxfp8_mxfp4", "mxfp4_routed_only", "mxfp4_all", "mxfp4",
-    "w4a8_mxfp", "w4a4_mxfp4", "fp8", "w8a8", "w8a8_dynamic",
-    "w8a8_static", "w8a8_mix", "w4a8", "w4a8_dynamic", "w4a16",
-    "bf16", "fp16", "fp32", "none",
-})
 _MXFP4_FMT_TOKENS = frozenset({"mxfp4", "mx_fp4", "mxfp4_e2m1", "fp4", "fp4_e2m1"})
 _FP8_FMT_TOKENS = frozenset({"fp8", "fp8_e4m3", "fp8_e5m2", "mxfp8", "mx_fp8", "mxfp8_e4m3"})
 _MX_SCALE_FMT_TOKENS = frozenset({"fp8_e8m0", "ue8m0", "e8m0"})
@@ -197,11 +274,6 @@ _INT4_PROFILE_KEYS = frozenset({"w4a8", "w4a8_dynamic", "w4a8-int8"})
 
 _WEIGHT_FORMAT_KEYS = frozenset({"weight_format", "expert_weight_format"})
 _CUSTOM_TEMPLATE_SKU = "CUSTOM_SKU_TEMPLATE"
-_CUSTOM_HARDWARE_DECL_KEYS = frozenset({
-    "archetype", "hbm_gb", "hbm_bw_gbps", "cube_fp16_tflops", "vector_fp32_tflops",
-    "cube_fp8_tflops", "cube_int8_tops", "cube_mxfp4_tflops", "l2_mb", "ub_kb",
-    "l1_kb", "aic_count", "aiv_count", "max_dies", "dies_per_package",
-})
 _FLOAT_CANON_MAP: dict[str, str] = {
     "bf16": "bf16", "bfloat16": "bf16",
     "fp16": "fp16", "float16": "fp16",
@@ -209,7 +281,7 @@ _FLOAT_CANON_MAP: dict[str, str] = {
 }
 
 
-def _collect_weight_formats_nested(obj: Any, fmts: set[str]) -> None:
+def _collect_weight_formats_nested(obj: _QuantOverrideValue, fmts: set[str]) -> None:
     if isinstance(obj, Mapping):
         for key, value in obj.items():
             if key in _WEIGHT_FORMAT_KEYS and isinstance(value, str) and value.strip():
@@ -237,20 +309,20 @@ def _qspec_weight_formats(
     *,
     model_spec: ModelSpec | None = None,
 ) -> set[str]:
-    if getattr(qspec, "layer_quant_overrides", ()) and model_spec is not None and getattr(model_spec, "layer_plans", ()):
+    if qspec.layer_quant_overrides and model_spec is not None and model_spec.layer_plans:
         from mindie_agent.sim.catalog.quant import projection_quant
         fmts: set[str] = set()
         for plan in model_spec.layer_plans:
             layer_q = projection_quant(qspec, plan)
             fmts.add(str(layer_q.weight_format).lower())
             fmts.add(str(layer_q.expert_weight_format).lower())
-            _collect_weight_formats_nested(getattr(layer_q, "category_overrides", ()), fmts)
-            _collect_weight_formats_nested(getattr(layer_q, "expert_quant_overrides", ()), fmts)
+            _collect_weight_formats_nested(layer_q.category_overrides, fmts)
+            _collect_weight_formats_nested(layer_q.expert_quant_overrides, fmts)
         return fmts
     fmts = {str(qspec.weight_format).lower(), str(qspec.expert_weight_format).lower()}
-    _collect_weight_formats_nested(getattr(qspec, "category_overrides", ()), fmts)
-    _collect_weight_formats_nested(getattr(qspec, "expert_quant_overrides", ()), fmts)
-    if getattr(qspec, "layer_quant_overrides", ()):
+    _collect_weight_formats_nested(qspec.category_overrides, fmts)
+    _collect_weight_formats_nested(qspec.expert_quant_overrides, fmts)
+    if qspec.layer_quant_overrides:
         _collect_weight_formats_nested(qspec.layer_quant_overrides_dict(), fmts)
     return fmts
 
@@ -274,7 +346,7 @@ def curated_quant_compatible_with_profile(
     ):
         proj_act = str(ckpt_qspec.for_category("mla.q_b").activation_format).strip().lower()
         idx_act = str(ckpt_qspec.for_category("indexer.wq").activation_format).strip().lower()
-        native_act = str(model_spec.activation_dtype or "bf16").strip().lower()
+        native_act = _text(model_spec.activation_dtype, "model_activation_dtype_required").lower()
         if proj_act != native_act and idx_act != proj_act:
             return False
     fmts = _qspec_weight_formats(ckpt_qspec, model_spec=model_spec)
@@ -297,7 +369,7 @@ _UNQUANTIZED_QUANT_TOKENS = frozenset({"bf16", "bfloat16", "fp16", "float16", "f
 DEFAULT_CONTEXT_TOKENS_FOR_QUANT = 4096
 
 
-def canonical_quant_preset_key(qspec: QuantSpec | Mapping[str, Any] | None) -> str | None:
+def canonical_quant_preset_key(qspec: QuantSpec | Mapping[str, JsonValue] | None) -> str | None:
     """Derive canonical stack projection preset key from a ``QuantSpec`` or mapping.
 
     Returns ``None`` for native unquantized float specifications so downstream
@@ -318,14 +390,14 @@ def canonical_quant_preset_key(qspec: QuantSpec | Mapping[str, Any] | None) -> s
         ewf = str(qspec.expert_weight_format or wf).strip().lower().replace("-", "_")
         af = str(qspec.activation_format or "").strip().lower().replace("-", "_")
         sf = str(qspec.scale_format or "").strip().lower().replace("-", "_")
-    norm_name = _QUANT_ALIASES.get(raw_name, raw_name)
+    if raw_name in {"fp8_experts", "w8a8_mix"}:
+        return raw_name
+    recipe = lookup_quant_recipe(raw_name)
+    if recipe.found:
+        return recipe.value.projection_preset or None
     unquant_fmts = _UNQUANTIZED_QUANT_TOKENS | {""}
     if wf in unquant_fmts and ewf in unquant_fmts:
-        if norm_name in {"w8a8", "w8a8_dynamic", "w8a8_static", "w8a8_mix", "w4a8", "w4a8_dynamic", "w4a16", "fp8", "mxfp8", "mxfp4", "mxfp8_mxfp4", "mxfp4_routed_only", "mxfp4_all"}:
-            return norm_name
         return None
-    if norm_name in _CANONICAL_PROJECTION_PRESETS and norm_name not in _UNQUANTIZED_QUANT_TOKENS:
-        return norm_name
     if ewf in _MXFP4_FMT_TOKENS or wf in _MXFP4_FMT_TOKENS:
         if wf in _MXFP4_FMT_TOKENS:
             return "mxfp4_all" if af in _FP8_FMT_TOKENS else "w4a4_mxfp4"
@@ -335,6 +407,8 @@ def canonical_quant_preset_key(qspec: QuantSpec | Mapping[str, Any] | None) -> s
     if wf in _FP8_FMT_TOKENS or ewf in _FP8_FMT_TOKENS:
         return "mxfp8" if sf in _MX_SCALE_FMT_TOKENS else "fp8"
     if ewf in _INT4_FMT_TOKENS or wf in _INT4_FMT_TOKENS:
+        if af == "int4":
+            return "w4a4"
         return "w4a8" if af == "int8" else "w4a16"
     if wf in {"int8", "w8a8"} or ewf in {"int8", "w8a8"} or af == "int8":
         return "w8a8"
@@ -350,9 +424,10 @@ _EXPERT_OVERRIDE_CATS = frozenset({"routed_expert", "dspark_routed_expert"})
 
 
 def _explicit_float_dtype(
-    quant: str | Mapping[str, Any] | QuantSpec | None,
+    quant: _QuantInput | None,
     fallback_native: str,
 ) -> str:
+    candidates: tuple[JsonValue | None, ...]
     if isinstance(quant, str):
         return _FLOAT_CANON_MAP.get(quant.strip().lower(), fallback_native)
     if isinstance(quant, QuantSpec):
@@ -380,9 +455,12 @@ def _explicit_float_dtype(
     return fallback_native
 
 
-def _plan_tensor_category_pairs(plan: Any) -> tuple[tuple[str, str], ...]:
+@_composition_cache
+def _plan_tensor_category_pairs(
+    attn: str, *, mla_output_gate: bool, indexer: bool, residual_projection: bool, moe: bool,
+    latent_experts: bool, shared_experts: bool,
+) -> tuple[tuple[str, str], ...]:
     pairs: list[tuple[str, str]] = []
-    attn = str(getattr(plan, "attention", "gqa") or "gqa").lower()
     if attn == "mla":
         pairs.extend([
             ("model.layers.*.self_attn.q_a_proj.weight", "mla.q_a"),
@@ -391,9 +469,9 @@ def _plan_tensor_category_pairs(plan: Any) -> tuple[tuple[str, str], ...]:
             ("model.layers.*.self_attn.kv_b_proj.weight", "mla_absorb"),
             ("model.layers.*.self_attn.o_proj.weight", "mla.o"),
         ])
-        if getattr(plan, "mla_output_gate", False):
+        if mla_output_gate:
             pairs.append(("model.layers.*.self_attn.g_proj.weight", "mla.g"))
-        if getattr(plan, "indexer", False):
+        if indexer:
             pairs.append(("model.layers.*.self_attn.indexer.wk.weight", "indexer.wk"))
             pairs.append(("model.layers.*.self_attn.indexer.weights_proj.weight", "indexer.weights"))
     elif attn == "gdn":
@@ -424,21 +502,21 @@ def _plan_tensor_category_pairs(plan: Any) -> tuple[tuple[str, str], ...]:
             ("model.layers.*.self_attn.v_proj.weight", "attn.qkv"),
             ("model.layers.*.self_attn.o_proj.weight", "attn.o"),
         ])
-        if getattr(plan, "indexer", False):
+        if indexer:
             pairs.append(("model.layers.*.self_attn.index_q_proj.weight", "indexer.wq"))
             pairs.append(("model.layers.*.self_attn.index_k_proj.weight", "indexer.wk"))
-    if int(getattr(plan, "residual_block_size", 0) or 0) > 0:
+    if residual_projection:
         pairs.append(("model.layers.*.self_attention_res_proj.weight", "attn_res_proj"))
         pairs.append(("model.layers.*.mlp_res_proj.weight", "attn_res_proj"))
-    if str(getattr(plan, "ffn", "dense") or "dense").lower() == "moe":
-        if int(getattr(plan, "expert_latent_size", 0) or 0) > 0:
+    if moe:
+        if latent_experts:
             pairs.append(("model.layers.*.mlp.latent_proj.weight", "latent_moe"))
         pairs.extend([
             ("model.layers.*.mlp.experts.*.gate_proj.weight", "routed_expert"),
             ("model.layers.*.mlp.experts.*.up_proj.weight", "routed_expert"),
             ("model.layers.*.mlp.experts.*.down_proj.weight", "routed_expert"),
         ])
-        if int(getattr(plan, "num_shared_experts", 0) or 0) > 0:
+        if shared_experts:
             pairs.extend([
                 ("model.layers.*.mlp.shared_experts.gate_proj.weight", "shared_expert"),
                 ("model.layers.*.mlp.shared_experts.up_proj.weight", "shared_expert"),
@@ -459,13 +537,10 @@ def _category_touched_by_override(category: str, touched_cats: set[str]) -> bool
     if category == "mla_absorb" and "mla" in touched_cats:
         return True
     parts = category.split(".")
-    for idx in range(1, len(parts)):
-        if ".".join(parts[:idx]) in touched_cats:
-            return True
-    return False
+    return any(".".join(parts[:idx]) in touched_cats for idx in range(1, len(parts)))
 
 
-def _override_mapping_affects_quant(fields: Any) -> bool:
+def _override_mapping_affects_quant(fields: _QuantOverrideValue) -> bool:
     if isinstance(fields, Mapping):
         return bool(set(fields.keys()) & _QUANT_AFFECTING_OVERRIDE_KEYS)
     if isinstance(fields, (tuple, list)):
@@ -476,7 +551,7 @@ def _override_mapping_affects_quant(fields: Any) -> bool:
     return False
 
 
-def _layer_override_touched_cats(layer_ov: Any) -> tuple[bool, set[str]]:
+def _layer_override_touched_cats(layer_ov: JsonValue | QuantSpec | None) -> tuple[bool, set[str]]:
     if layer_ov is None:
         return False, set()
     if isinstance(layer_ov, QuantSpec):
@@ -498,8 +573,11 @@ def _tag_from_classified_quant(
     layer_q: QuantSpec,
     *,
     eff_native: str,
-    classify_fn: Any,
+    classify_fn: _QuantClassifier,
 ) -> str:
+    resolved = layer_q.for_category(cat)
+    if resolved.format_for(cat) == resolved.activation_format == "int4":
+        return "W4A4_FLATQUANT_DYNAMIC"
     wtq = classify_fn(cat, layer_q, native_format=eff_native)
     tag = wtq.raw_tag
     if tag == "W8A16":
@@ -519,7 +597,7 @@ def _emit_role_exceptions(
     layer_q: QuantSpec,
     lid: int,
     eff_native: str,
-    classify_fn: Any,
+    classify_fn: _QuantClassifier,
 ) -> None:
     if cat in _EXPERT_OVERRIDE_CATS:
         resolved_cat = layer_q.for_category(cat)
@@ -541,8 +619,9 @@ def _matches_diffusion_domain(text: str) -> bool:
     return bool(norm) and (_DIFFUSION_DOMAIN_RE.search(norm) is not None)
 
 
-def _declares_causal_lm_architecture(facts: Mapping[str, Any]) -> bool:
+def _declares_causal_lm_architecture(facts: Mapping[str, JsonValue]) -> bool:
     raw_arches = facts.get("architectures")
+    arches: tuple[str, ...]
     if isinstance(raw_arches, str):
         arches = (raw_arches,)
     elif isinstance(raw_arches, (tuple, list)):
@@ -558,8 +637,15 @@ def _build_override_layer_exceptions(
     *,
     eff_native: str,
 ) -> tuple[LayerQuantException, ...]:
-    if qspec is None or model_spec is None or not getattr(model_spec, "layer_plans", ()):
+    if qspec is None or model_spec is None or not model_spec.layer_plans:
         return ()
+    return _expand_layer_exceptions(qspec, model_spec.layer_plans, eff_native=eff_native)
+
+
+@_composition_cache
+def _expand_layer_exceptions(
+    qspec: QuantSpec, layers: LayerSequence[LayerPlan], *, eff_native: str,
+) -> tuple[LayerQuantException, ...]:
     from mindie_agent.sim.catalog.checkpoint_reader import STANDARD_UNQUANTIZED_EXCLUSIONS
     from mindie_agent.sim.catalog.npu_checkpoints import _classify_from_quant_spec
     from mindie_agent.sim.catalog.quant import lookup_layer_quant_override, projection_quant
@@ -587,7 +673,7 @@ def _build_override_layer_exceptions(
     expert_mismatch = actual_expert_tag.upper() != preset_expert_tag.upper()
     extra_exclusions = {
         str(cat)
-        for cat in getattr(qspec, "exclusions", ())
+        for cat in qspec.exclusions
         if str(cat) not in STANDARD_UNQUANTIZED_EXCLUSIONS
         and (
             preset_expert_tag.upper() != "FLOAT"
@@ -596,9 +682,9 @@ def _build_override_layer_exceptions(
         )
     }
     has_ov = bool(
-        getattr(qspec, "category_overrides", ())
-        or getattr(qspec, "layer_quant_overrides", ())
-        or getattr(qspec, "expert_quant_overrides", ())
+        qspec.category_overrides
+        or qspec.layer_quant_overrides
+        or qspec.expert_quant_overrides
         or extra_exclusions
         or dense_mismatch
         or expert_mismatch
@@ -610,20 +696,24 @@ def _build_override_layer_exceptions(
         str(k) for k, f in qspec.category_overrides if _override_mapping_affects_quant(f)
     }
     global_ov_cats.update(extra_exclusions)
-    if getattr(qspec, "expert_quant_overrides", ()):
+    if qspec.expert_quant_overrides:
         global_ov_cats.add("routed_expert")
     layer_ov_dict = qspec.layer_quant_overrides_dict() if qspec.layer_quant_overrides else {}
     grouped: dict[tuple[str, str, tuple[int, ...]], set[int]] = {}
-    for plan in model_spec.layer_plans:
-        layer_ov = lookup_layer_quant_override(layer_ov_dict, plan) if layer_ov_dict else None
-        all_touched, layer_cats = _layer_override_touched_cats(layer_ov)
+    for plan in layers:
+        layer_ov = lookup_layer_quant_override(layer_ov_dict, plan)
+        all_touched, layer_cats = _layer_override_touched_cats(layer_ov.value if layer_ov.found else None)
         touched = global_ov_cats | layer_cats
         if not (touched or all_touched or dense_mismatch or expert_mismatch):
             continue
         layer_q = projection_quant(qspec, plan)
-        native_id = int(getattr(plan, "native_layer_id", -1))
+        native_id = int(plan.native_layer_id)
         lid = native_id if native_id >= 0 else int(plan.index)
-        for pattern, cat in _plan_tensor_category_pairs(plan):
+        for pattern, cat in _plan_tensor_category_pairs(
+            plan.attention.lower(), mla_output_gate=plan.mla_output_gate, indexer=plan.indexer,
+            residual_projection=plan.residual_block_size > 0, moe=plan.ffn.lower() == "moe",
+            latent_experts=plan.expert_latent_size > 0, shared_experts=plan.num_shared_experts > 0,
+        ):
             is_dense_role = cat not in _EXPERT_OVERRIDE_CATS
             role_mixed = (
                 (dense_mismatch and is_dense_role)
@@ -661,11 +751,10 @@ def synthetic_checkpoint_quant_map(
     native_dtype: str = "bf16",
 ) -> CheckpointQuantMap:
     """Build an explicit-preset or unquantized ``CheckpointQuantMap`` from ``model_spec.quant``."""
-    eff_native = _explicit_float_dtype(model_spec.quant, native_dtype)
-    exceptions = _build_override_layer_exceptions(
-        model_spec.quant, model_spec, eff_native=eff_native,
-    )
-    preset = canonical_quant_preset_key(model_spec.quant)
+    quant = model_spec.quant.value if model_spec.quant.present else None
+    eff_native = _explicit_float_dtype(quant, native_dtype)
+    exceptions = _build_override_layer_exceptions(quant, model_spec, eff_native=eff_native)
+    preset = canonical_quant_preset_key(quant)
     if preset is None:
         return CheckpointQuantMap(
             provenance=CheckpointProvenance(
@@ -686,20 +775,21 @@ def synthetic_checkpoint_quant_map(
 
 def infer_workload_domain(model_spec: ModelSpec) -> WorkloadDomain:
     """Classify a ``ModelSpec`` structurally into ``llm`` / ``vlm`` / ``diffusion``."""
-    meta = dict(getattr(model_spec, "metadata", ()) or ())
-    facts = dict(getattr(model_spec, "catalog_facts", ()) or ())
-    explicit = str(meta.get("domain") or facts.get("workload_domain") or "").strip().lower()
-    if explicit in {"llm", "vlm", "diffusion", "custom"}:
-        return explicit  # type: ignore[return-value]
+    facts = dict(model_spec.catalog_facts or ())
+    source = {key: value for key, value in (model_spec.metadata or ())}
+    explicit = str(source.get("domain") or facts.get("workload_domain") or "").strip().lower()
+    match explicit:
+        case "llm" | "vlm" | "diffusion" | "custom":
+            return explicit
     for plan in model_spec.layer_plans:
-        arch = str(getattr(plan, "architecture", "") or "").lower()
+        arch = str(plan.architecture or "").lower()
         if _matches_diffusion_domain(arch):
             return "diffusion"
     if not _declares_causal_lm_architecture(facts):
         model_type = str(facts.get("model_type") or facts.get("family") or "").strip().lower()
         if _matches_diffusion_domain(model_type):
             return "diffusion"
-    if model_spec.vision is not None or bool(facts.get("vision_present")):
+    if model_spec.vision.present or bool(facts.get("vision_present")):
         return "vlm"
     return "llm"
 
@@ -713,17 +803,23 @@ def default_work_unit_for_domain(domain: WorkloadDomain) -> WorkUnitKind:
     return "prefill_decode_step"
 
 
-def _sku_hbm_gib(sku: str, reg: Mapping[str, Any]) -> int | None:
+def _sku_hbm_gib(sku: str, reg: Mapping[str, Mapping[str, JsonValue]]) -> int | None:
     entry = reg.get(sku)
     if not isinstance(entry, Mapping):
         return None
     mem = entry.get("memory_bytes")
-    if mem is None and isinstance(entry.get("device"), Mapping):
-        mem = entry["device"].get("memory_bytes")
-    return int(round(float(mem) / BYTES_PER_GIB)) if mem else None
+    if mem is None:
+        device = entry.get("device")
+        if isinstance(device, Mapping):
+            mem = device.get("memory_bytes")
+    if not mem:
+        return None
+    if not isinstance(mem, (str, SupportsFloat, SupportsIndex)):
+        raise TypeError(f"float() argument must be a string or a real number, not '{type(mem).__name__}'")
+    return int(round(float(mem) / BYTES_PER_GIB))
 
 
-def _format_sku_suggestions(raw: str, reg: Mapping[str, Any]) -> str:
+def _format_sku_suggestions(raw: str, reg: Mapping[str, Mapping[str, JsonValue]]) -> str:
     pool = sorted(set(reg) | set(HARDWARE_ALIASES))
     matches = difflib.get_close_matches(
         str(raw).strip(), pool, n=_SUGGESTION_LIMIT, cutoff=_SUGGESTION_CUTOFF,
@@ -742,7 +838,7 @@ def _format_sku_suggestions(raw: str, reg: Mapping[str, Any]) -> str:
 
 
 def _format_model_suggestions(raw: str) -> str:
-    pool = sorted(set(CATALOG) | set(MODEL_ALIASES) | set(ARCHITECTURE_PRESET_CATALOG))
+    pool = sorted(set(BUILTIN_MODEL_KEYS) | set(MODEL_ALIASES) | set(ARCHITECTURE_PRESET_ALIASES))
     matches = difflib.get_close_matches(
         str(raw).strip().lower(), pool, n=_SUGGESTION_LIMIT, cutoff=_SUGGESTION_CUTOFF,
     ) or sorted(CATALOG)[:_SUGGESTION_LIMIT]
@@ -750,27 +846,34 @@ def _format_model_suggestions(raw: str) -> str:
 
 
 def _format_quant_suggestions(raw: str) -> str:
-    from mindie_agent.sim.catalog.quant import QUANTIZATION_PRESETS
-    pool = sorted(set(QUANTIZATION_PRESETS) | set(_QUANT_ALIASES))
+    pool = sorted(QUANTIZATION_PRESETS)
     matches = difflib.get_close_matches(
         str(raw).strip().lower(), pool, n=_SUGGESTION_LIMIT, cutoff=_SUGGESTION_CUTOFF,
     ) or ["bf16", "fp16", "w8a8", "w4a8", "mxfp8", "mxfp4", "fp8"]
     return f"closest valid: {', '.join(matches)}"
 
 
+def _registered_skus() -> dict[str, Mapping[str, JsonValue]]:
+    profiles = {sku: normalize_json_object(profile) for sku, profile in _ensure_registered_profiles().items()}
+    return {
+        **profiles,
+        **{name: {"memory_bytes": row["memory_bytes"]} for name, row in DERIVED_ASCEND_SKUS.items()},
+    }
+
+
 def resolve_hardware_sku(hardware: str) -> str:
     """Resolve a hardware alias or exact SKU name against registered profiles."""
-    reg = {**_ensure_registered_profiles(), **DERIVED_ASCEND_SKUS}
     if not isinstance(hardware, str) or not hardware.strip():
+        reg = _registered_skus()
         raise ModelingError(f"unknown_hardware_sku:{hardware} — {_format_sku_suggestions(str(hardware), reg)}")
     raw = hardware.strip()
     lower = raw.lower()
-    if lower in HARDWARE_ALIASES:
-        sku = HARDWARE_ALIASES[lower]
-        if sku in reg:
-            return sku
-    if raw in reg:
+    sku = HARDWARE_ALIASES.get(lower, raw)
+    if sku in DERIVED_ASCEND_SKUS or _builtin_profile_spec(sku).present:
+        return sku
+    if sku != raw and (raw in DERIVED_ASCEND_SKUS or _builtin_profile_spec(raw).present):
         return raw
+    reg = _registered_skus()
     for registered_sku in reg:
         if registered_sku.lower() == lower:
             return registered_sku
@@ -782,40 +885,32 @@ def resolve_hardware_sku(hardware: str) -> str:
 
 
 def _hardware_backend(sku: str) -> str:
-    if sku in _ensure_registered_profiles() or sku in DERIVED_ASCEND_SKUS:
+    if sku in DERIVED_ASCEND_SKUS or profile_spec(sku).present:
         return "ascend"
     from mindie_agent.sim.custom_hardware import resolve_custom_hardware_sku
-    if resolve_custom_hardware_sku(sku) is not None:
+    custom = resolve_custom_hardware_sku(sku)
+    if custom is not None:
         return "custom"
     raise ModelingError(f"unknown_hardware_sku:{sku}")
 
 
-def _has_custom_hardware_decl_keys(raw: Mapping[str, Any]) -> bool:
-    from mindie_agent.sim.custom_hardware import _FIELD_DOCS
-    known_custom = (set(_FIELD_DOCS) | set(_CUSTOM_HARDWARE_DECL_KEYS)) - {"sku"}
-    return any(k in raw for k in known_custom)
-
-
-def _resolve_hardware(hardware: str | Mapping[str, Any]) -> tuple[str, str, str]:
+def _resolve_hardware(hardware: str | Mapping[str, JsonValue]) -> tuple[str, str, str]:
     """Return the canonical SKU, vendor adapter and any alias topology preset."""
     if isinstance(hardware, Mapping):
         raw = dict(hardware)
         preset = str(raw.get("topology_preset")) if raw.get("topology_preset") else ""
-        has_sku = bool(str(raw.get("sku") or "").strip())
-        if not has_sku and "device" not in raw and _has_custom_hardware_decl_keys(raw):
-            return _CUSTOM_TEMPLATE_SKU, "custom", preset
-        requested = raw.get("sku", "a3")
+        requested = str(raw.get("sku") or "").strip()
+        backend = str(raw.get("backend") or "").strip().lower()
+        if backend == "custom":
+            return requested or _CUSTOM_TEMPLATE_SKU, "custom", preset
+        if not requested:
+            raise ModelingError("hardware_sku_required_for_vendor_mapping")
         lower_req = str(requested).strip().lower()
         if lower_req in HARDWARE_TOPOLOGY_ALIASES:
             sku, alias_preset = HARDWARE_TOPOLOGY_ALIASES[lower_req]
             return sku, _hardware_backend(sku), (preset or alias_preset)
-        try:
-            sku = resolve_hardware_sku(str(requested))
-            return sku, _hardware_backend(sku), preset
-        except ModelingError:
-            if _has_custom_hardware_decl_keys(raw):
-                return str(requested).strip() or "CUSTOM_INLINE_SKU", "custom", preset
-            raise
+        sku = resolve_hardware_sku(requested)
+        return sku, _hardware_backend(sku), preset
     lower = str(hardware).strip().lower()
     if lower in HARDWARE_TOPOLOGY_ALIASES:
         sku, preset = HARDWARE_TOPOLOGY_ALIASES[lower]
@@ -824,75 +919,88 @@ def _resolve_hardware(hardware: str | Mapping[str, Any]) -> tuple[str, str, str]
     return sku, _hardware_backend(sku), ""
 
 
-def _read_config_json(path: Path) -> dict[str, Any]:
+def _read_config_json(path: Path) -> JsonObject:
     target = path / "config.json" if path.is_dir() else path
     if not target.is_file():
         raise ModelingError(f"model_config_not_found:{path}")
     if target.stat().st_size > MAX_METADATA_MIB * BYTES_PER_KIB * BYTES_PER_KIB:
         raise ValueError("metadata_input_exceeds_50_MiB")
     with target.open(encoding="utf-8") as stream:
-        data = json.load(stream)
+        data: JsonValue | None = json.load(stream)
     if not isinstance(data, Mapping):
         raise ModelingError(f"model_config_invalid_mapping:{path}")
     return dict(data)
 
 
-def _sync_kv_cache_tag(meta: dict[str, Any], quant_spec: Any) -> None:
+def _sync_kv_cache_tag(meta: JsonObject, quant_spec: QuantSpec | None) -> None:
     if quant_spec is None:
         return
-    src = dict(getattr(quant_spec, "source", ()) or ())
+    src = dict(quant_spec.source or ())
     tag = str(src.get("kv_cache_tag") or "").strip()
-    kv_low = str(getattr(quant_spec, "kv_dtype", "") or "").strip().lower()
+    kv_low = str(quant_spec.kv_dtype or "").strip().lower()
     if tag and "fp8" in kv_low:
-        meta["kv_cache_tag"] = tag
+        setitem(meta, "kv_cache_tag", tag)
     else:
-        meta.pop("kv_cache_tag", None)
+        dict.pop(meta, "kv_cache_tag", None)
 
 
-def _mapping_declares_hf_quant(raw: Mapping[str, Any]) -> bool:
-    if isinstance(raw.get("quantization_config"), Mapping) and raw.get("quantization_config"):
-        return True
+def _mapping_declares_hf_quant(raw: Mapping[str, JsonValue]) -> bool:
     text_cfg = raw.get("text_config")
-    return isinstance(text_cfg, Mapping) and isinstance(text_cfg.get("quantization_config"), Mapping) and bool(text_cfg.get("quantization_config"))
+    return raw.get("quantization_config") is not None or (
+        isinstance(text_cfg, Mapping) and text_cfg.get("quantization_config") is not None
+    )
+
+
+def _declared_hf_quant(raw: Mapping[str, JsonValue], checkpoint_id: str) -> CheckpointQuantMap:
+    from mindie_agent.sim.catalog.checkpoint_reader import read_hf_quantization_config
+
+    try:
+        return read_hf_quantization_config(raw, checkpoint_id=checkpoint_id)
+    except ModelingError as exc:
+        raise ModelingError(f"checkpoint_quantization_invalid:{checkpoint_id}:{exc}") from exc
 
 
 def _attach_checkpoint_quant(
     spec: ModelSpec,
-    quant_spec: Any,
+    quant_spec: QuantSpec | None,
     *,
     repo_id: str = "",
 ) -> ModelSpec:
     if quant_spec is None and not repo_id:
         return spec
-    meta = dict(spec.metadata)
+    fields = {key: value for key, value in spec.metadata}
     if repo_id:
-        meta["checkpoint_repo_id"] = repo_id
+        fields["checkpoint_repo_id"] = repo_id
     if quant_spec is not None:
-        meta["checkpoint_quant_declared"] = True
-        if getattr(quant_spec, "layer_quant_overrides", ()) and "layer_quant_overrides" not in meta:
-            meta["layer_quant_overrides"] = quant_spec.layer_quant_overrides_dict()
-        _sync_kv_cache_tag(meta, quant_spec)
+        fields["checkpoint_quant_declared"] = True
+        if quant_spec.layer_quant_overrides and "layer_quant_overrides" not in fields:
+            fields["layer_quant_overrides"] = quant_spec.layer_quant_overrides_dict()
+        _sync_kv_cache_tag(fields, quant_spec)
         return replace(
             spec,
-            quant=quant_spec,
+            quant=Slot.of(quant_spec),
             quantization=str(quant_spec.name),
             weight_dtype=str(quant_spec.weight_format),
             kv_dtype=str(quant_spec.kv_dtype),
-            metadata=tuple(sorted(meta.items())),
+            metadata=tuple(sorted(fields.items())),
         )
-    return replace(spec, metadata=tuple(sorted(meta.items())))
+    return replace(spec, metadata=tuple(sorted(fields.items())))
 
 
-def _read_standalone_quantize_config(base_dir: Path) -> dict[str, Any] | None:
+def _read_standalone_quantize_config(base_dir: Path) -> JsonObject | None:
     qcfg_path = base_dir / "quantize_config.json"
     if not qcfg_path.is_file():
         return None
     from mindie_agent.sim.catalog.npu_checkpoints import _standalone_quant_config
 
-    return _standalone_quant_config(_read_config_json(qcfg_path))
+    config = _standalone_quant_config(_read_config_json(qcfg_path))
+    # Keep the reader's existing failure when normalization returns a Slot.
+    raise AttributeError(
+        f"'{type(config).__name__}' object has no attribute 'get'", name="get", obj=config,
+    )
 
 
-def _read_companion_quant_spec(path: Path, raw_config: Mapping[str, Any]) -> Any:
+def _read_companion_quant_spec(path: Path, raw_config: Mapping[str, JsonValue]) -> QuantSpec | None:
     base_dir = path if path.is_dir() else path.parent
     from mindie_agent.sim.catalog.checkpoint_reader import (
         quant_spec_from_checkpoint_map,
@@ -909,20 +1017,36 @@ def _read_companion_quant_spec(path: Path, raw_config: Mapping[str, Any]) -> Any
             base_config=raw_config,
         )
         return quant_spec_from_checkpoint_map(qmap, base_config=raw_config)
-    if not _mapping_declares_hf_quant(raw_config):
+    if _mapping_declares_hf_quant(raw_config):
+        qmap = _declared_hf_quant(raw_config, ckpt_id)
+        if qmap.source_format != "unquantized_native":
+            return quant_spec_from_checkpoint_map(qmap, base_config=raw_config)
+    else:
         standalone_q = _read_standalone_quantize_config(base_dir)
         if standalone_q is not None:
             qmap = read_hf_quantization_config(
                 standalone_q,
                 checkpoint_id=ckpt_id,
-                base_config=raw_config or None,
+                base_config=raw_config or {},
                 descriptor_path="quantize_config.json",
             )
-            return quant_spec_from_checkpoint_map(qmap, base_config=raw_config or None)
+            return quant_spec_from_checkpoint_map(qmap, base_config=raw_config or {})
     return None
 
 
-def _canonical_model_id(model_arg: Any, model_spec: ModelSpec) -> str:
+def _scaled_catalog_source(model: _ModelInput) -> str | None:
+    if not isinstance(model, Mapping) or "first_k_dense_replace" not in model or "catalog_key" not in model:
+        return None
+    source = model["catalog_key"]
+    if not isinstance(source, str) or not source.strip():
+        raise ModelingError("scaled_catalog_model_key_invalid")
+    unknown = set(model) - {"catalog_key", "layers", "first_k_dense_replace"}
+    if unknown:
+        raise ModelingError(f"scaled_catalog_model_unknown_fields:{','.join(sorted(unknown))}")
+    return source
+
+
+def _canonical_model_id(model_arg: _ModelInput, model_spec: ModelSpec) -> str:
     if isinstance(model_arg, str):
         key = model_arg.strip()
         canon = MODEL_ALIASES.get(key, ARCHITECTURE_PRESET_ALIASES.get(key, key))
@@ -933,16 +1057,12 @@ def _canonical_model_id(model_arg: Any, model_spec: ModelSpec) -> str:
 
 
 def _local_checkpoint_quant_map(
-    model_arg: Any,
+    model_arg: _ModelInput,
     model_spec: ModelSpec,
 ) -> CheckpointQuantMap | None:
     if isinstance(model_arg, Mapping):
         if _mapping_declares_hf_quant(model_arg):
-            from mindie_agent.sim.catalog.checkpoint_reader import read_hf_quantization_config
-            return read_hf_quantization_config(
-                model_arg,
-                checkpoint_id=f"inline/{model_spec.name or 'hf-config'}",
-            )
+            return _declared_hf_quant(model_arg, f"inline/{model_spec.name or 'hf-config'}")
         return None
     if not isinstance(model_arg, (Path, str)):
         return None
@@ -956,19 +1076,19 @@ def _local_checkpoint_quant_map(
 
     base_dir = candidate if candidate.is_dir() else candidate.parent
     cfg_path = base_dir / "config.json" if candidate.is_dir() else candidate
-    raw_cfg: Mapping[str, Any] = _read_config_json(cfg_path) if cfg_path.is_file() else {}
+    raw_cfg: Mapping[str, JsonValue] = _read_config_json(cfg_path) if cfg_path.is_file() else {}
     ckpt_id = f"local/{base_dir.name or model_spec.name}"
     desc_path = base_dir / "quant_model_description.json"
     if desc_path.is_file():
         return read_modelslim_description_file(desc_path, checkpoint_id=ckpt_id, base_config=raw_cfg)
     if raw_cfg and _mapping_declares_hf_quant(raw_cfg):
-        return read_hf_quantization_config(raw_cfg, checkpoint_id=ckpt_id)
+        return _declared_hf_quant(raw_cfg, ckpt_id)
     standalone_q = _read_standalone_quantize_config(base_dir)
     if standalone_q is not None:
         return read_hf_quantization_config(
             standalone_q,
             checkpoint_id=ckpt_id,
-            base_config=raw_cfg or None,
+            base_config=raw_cfg or {},
             descriptor_path="quantize_config.json",
         )
     if raw_cfg:
@@ -977,12 +1097,12 @@ def _local_checkpoint_quant_map(
 
 
 def _explicit_checkpoint_quant_map(
-    quant: str | Mapping[str, Any] | QuantSpec,
+    quant: _QuantInput | None,
     *,
     canon: str,
     model_name: str,
     native_dtype: str,
-    lookup_curated: Any,
+    lookup_curated: Callable[[str], CheckpointQuantMap | None],
     model_spec: ModelSpec | None = None,
 ) -> tuple[CheckpointQuantMap, QuantSpec | None, str, str | None, str | None] | None:
     """[Cohesive-Pipeline] Single-pass explicit quant resolver mapping strings, mappings, and QuantSpec to CheckpointQuantMap."""
@@ -1000,20 +1120,38 @@ def _explicit_checkpoint_quant_map(
                 None, "", None, None,
             )
         if raw_q_str and raw_q_str not in (_AUTO_VA_QUANT_TOKENS | _CHECKPOINT_NATIVE_QUANT_TOKENS):
-            norm_key = _QUANT_ALIASES.get(raw_q_str, raw_q_str)
+            norm_key = raw_q_str
+            exceptions: tuple[LayerQuantException, ...] = ()
+            cache_rule = CacheQuantRule()
+            if raw_q_str != "fp8_experts":
+                try:
+                    recipe = parse_quant_recipe(raw_q_str, native_dtype=native_dtype)
+                except ValueError as exc:
+                    raise ModelingError(
+                        f"invalid_quant_override:{quant} — {_format_quant_suggestions(raw_q_str)}"
+                    ) from exc
+                norm_key = recipe.projection_preset
+                if norm_key == "w4a8" or (norm_key == "w4a16" and recipe.weight_dtype == "int8"):
+                    exceptions = _build_override_layer_exceptions(recipe.spec, model_spec, eff_native=native_dtype)
+                if recipe.cache_bits.present:
+                    source = dict(recipe.spec.source)
+                    cache_rule = CacheQuantRule(
+                        kv_tag=source["kv_cache_tag"], kv_scale_dtype=source["kv_scale_dtype"],
+                        kv_offset_dtype=source["kv_offset_dtype"], provenance="cli_override",
+                    )
             return (
                 CheckpointQuantMap(
                     provenance=CheckpointProvenance(
-                        f"explicit-preset/{norm_key}", "explicit_synthetic_preset", origin="explicit_synthetic_preset",
+                        f"explicit-preset/{raw_q_str}", "explicit_synthetic_preset", origin="explicit_synthetic_preset",
                     ),
                     native_float_dtype=native_dtype,
-                    model_quant_type=norm_key,
+                    model_quant_type=norm_key, layer_exceptions=exceptions, cache_rule=cache_rule,
                 ),
                 None, "", None, None,
             )
         return None
     if isinstance(quant, QuantSpec):
-        ckpt_ref = dict(getattr(quant, "source", ()) or ()).get("checkpoint")
+        ckpt_ref = entry_value(quant.source, "checkpoint").value_or("")
         curated = lookup_curated(str(ckpt_ref)) if ckpt_ref else None
         if curated is not None:
             from mindie_agent.sim.catalog.checkpoint_reader import quant_spec_from_checkpoint_map
@@ -1023,17 +1161,17 @@ def _explicit_checkpoint_quant_map(
                 or quant.layer_quant_overrides != base_cur.layer_quant_overrides
             ):
                 base_cat = dict(base_cur.category_overrides)
-                changed_cats = {
-                    k: dict(v) for k, v in quant.category_overrides
+                changed_cats = tuple(
+                    (k, v) for k, v in quant.category_overrides
                     if base_cat.get(k) != v
-                }
+                )
                 diff_q = replace(
                     quant,
                     category_overrides=changed_cats,
                     layer_quant_overrides=(
-                        quant.layer_quant_overrides_dict()
+                        quant.layer_quant_overrides
                         if quant.layer_quant_overrides != base_cur.layer_quant_overrides
-                        else {}
+                        else ()
                     ),
                 )
                 eff_native = _explicit_float_dtype(quant, curated.native_float_dtype or native_dtype)
@@ -1107,10 +1245,12 @@ def _explicit_checkpoint_quant_map(
         )
     if isinstance(quant, Mapping):
         eff_native = _explicit_float_dtype(quant, native_dtype)
-        exceptions: tuple[LayerQuantException, ...] = ()
+        exceptions = ()
         if model_spec is not None:
             parsed_q = apply_model_overrides(model_spec, {"quant": dict(quant)}).quant
-            exceptions = _build_override_layer_exceptions(parsed_q, model_spec, eff_native=eff_native)
+            exceptions = _build_override_layer_exceptions(
+                parsed_q.value if parsed_q.present else None, model_spec, eff_native=eff_native,
+            )
         preset = canonical_quant_preset_key(quant)
         if preset is None:
             return (
@@ -1137,14 +1277,24 @@ def _explicit_checkpoint_quant_map(
     return None
 
 
+def _lookup_explicit_curated_checkpoint(repo_id: str) -> CheckpointQuantMap:
+    from mindie_agent.sim.catalog.checkpoint_reader import lookup_curated_checkpoint
+
+    found = lookup_curated_checkpoint(repo_id)
+    # Keep the projector's existing failure when the registry returns a Slot.
+    raise AttributeError(
+        f"'{type(found).__name__}' object has no attribute 'cache_rule'", name="cache_rule", obj=found,
+    )
+
+
 def resolve_checkpoint_quant_map(
-    model_arg: Any,
+    model_arg: _ModelInput,
     model_spec: ModelSpec,
     *,
     sku: str,
-    hardware_obj: Any,
-    adapter: Any,
-    quant: str | Mapping[str, Any] | QuantSpec | None,
+    hardware_obj: Hardware | None,
+    adapter: RuntimeStackAdapter | None,
+    quant: _QuantInput | None,
     context_tokens: int = DEFAULT_CONTEXT_TOKENS_FOR_QUANT,
 ) -> tuple[CheckpointQuantMap, QuantSpec | None, str, str | None, str | None]:
     """Resolve on-disk ``CheckpointQuantMap`` once without bare-string re-expansion.
@@ -1158,17 +1308,23 @@ def resolve_checkpoint_quant_map(
     )
     from mindie_agent.sim.catalog.quant import resolve_auto_va_quant
 
-    native_dtype = str(model_spec.weight_dtype or model_spec.activation_dtype or "bf16").strip().lower()
-    if native_dtype not in {"bf16", "fp16", "fp32"}:
-        native_dtype = "bf16"
+    if (source := _scaled_catalog_source(model_arg)) is not None:
+        model_arg = source
+    declared_quant = model_spec.quant
+    declared_native = _explicit_float_dtype(declared_quant.value if declared_quant.present else None, "")
+    weight_dtype = _FLOAT_CANON_MAP.get(str(model_spec.weight_dtype).strip().lower())
+    activation_dtype = _FLOAT_CANON_MAP.get(str(model_spec.activation_dtype).strip().lower())
+    native_dtype = weight_dtype or declared_native or activation_dtype
+    if not native_dtype:
+        raise ModelingError(f"checkpoint_native_float_dtype_required:{model_spec.name}")
     canon = _canonical_model_id(model_arg, model_spec)
-    spec_meta = dict(getattr(model_spec, "metadata", ()) or ())
+    spec_meta = {key: value for key, value in (model_spec.metadata or ())}
     raw_q_str = quant.strip().lower() if isinstance(quant, str) else ""
 
     if quant is not None:
         explicit = _explicit_checkpoint_quant_map(
             quant, canon=canon, model_name=model_spec.name,
-            native_dtype=native_dtype, lookup_curated=lookup_curated_checkpoint,
+            native_dtype=native_dtype, lookup_curated=_lookup_explicit_curated_checkpoint,
             model_spec=model_spec,
         )
         if explicit is not None:
@@ -1184,20 +1340,29 @@ def resolve_checkpoint_quant_map(
 
     for repo_candidate in (spec_meta.get("checkpoint_repo_id"), model_arg if isinstance(model_arg, str) else None):
         if repo_candidate:
-            curated = lookup_curated_checkpoint(str(repo_candidate))
-            if curated is not None:
+            match = lookup_curated_checkpoint(str(repo_candidate))
+            if match.present:
+                curated = match.value
                 qspec = quant_spec_from_checkpoint_map(curated) if curated.source_format != "unquantized_native" else None
                 return curated, qspec, "", None, None
+
+    if repo_id := spec_meta.get("checkpoint_repo_id"):
+        from mindie_agent.sim.catalog.npu_checkpoints import resolve_checkpoint_metadata
+
+        resolved = resolve_checkpoint_metadata(str(repo_id), hw_family=_arch_key(sku), allow_network=False)
+        if not (resolved.checkpoint_quant_map.present and resolved.quant_spec.present):
+            raise ModelingError(f"checkpoint_quantization_unresolved:{repo_id}:{sku}")
+        return resolved.checkpoint_quant_map.value, resolved.quant_spec.value, "", None, None
 
     if raw_q_str in _AUTO_VA_QUANT_TOKENS:
         default_repo = (
             adapter.default_checkpoint_for(canon, hardware_obj)
-            if adapter is not None and hardware_obj is not None else None
+            if adapter is not None and hardware_obj is not None else EMPTY_SLOT
         )
-        curated = lookup_curated_checkpoint(default_repo) if default_repo else None
+        match = lookup_curated_checkpoint(default_repo.value) if default_repo.present and default_repo.value else EMPTY_SLOT
         proj, auto_kv, auto_idx = resolve_auto_va_quant(model_spec, sku, context_tokens=int(context_tokens))
-        if curated is not None and curated.source_format != "unquantized_native":
-            return curated, quant_spec_from_checkpoint_map(curated), "", auto_kv, auto_idx
+        if match.present and match.value.source_format != "unquantized_native":
+            return match.value, quant_spec_from_checkpoint_map(match.value), "", auto_kv, auto_idx
         unquant = CheckpointQuantMap(
             provenance=CheckpointProvenance(
                 f"unquantized/{canon or model_spec.name}", "unquantized_native", origin="unquantized_native",
@@ -1208,9 +1373,9 @@ def resolve_checkpoint_quant_map(
 
     if quant is None and adapter is not None and hardware_obj is not None:
         default_repo = adapter.default_checkpoint_for(canon, hardware_obj)
-        curated = lookup_curated_checkpoint(default_repo) if default_repo else None
-        if curated is not None and curated.source_format != "unquantized_native":
-            return curated, quant_spec_from_checkpoint_map(curated), "", None, None
+        match = lookup_curated_checkpoint(default_repo.value) if default_repo.present and default_repo.value else EMPTY_SLOT
+        if match.present and match.value.source_format != "unquantized_native":
+            return match.value, quant_spec_from_checkpoint_map(match.value), "", None, None
 
     return (
         synthetic_checkpoint_quant_map(model_spec, canon=canon, native_dtype=native_dtype),
@@ -1224,28 +1389,42 @@ def _resolve_checkpoint_model_spec(key: str, *, hw_family: str = "a5") -> ModelS
         resolve_checkpoint_metadata,
     )
     is_repo_or_url = (
-        lookup_eco_tech_repo(key) is not None
+        lookup_eco_tech_repo(key).present
         or "/" in key
         or key.lower().startswith(("http://", "https://"))
     )
     if not is_repo_or_url:
         return None
-    meta = resolve_checkpoint_metadata(key, hw_family=hw_family, allow_network=False)
+    resolved = resolve_checkpoint_metadata(key, hw_family=hw_family, allow_network=False)
     canon = MODEL_ALIASES.get(
-        meta.canonical_model,
-        ARCHITECTURE_PRESET_ALIASES.get(meta.canonical_model, meta.canonical_model),
+        resolved.canonical_model,
+        ARCHITECTURE_PRESET_ALIASES.get(resolved.canonical_model, resolved.canonical_model),
     )
     if has_builtin_model(canon):
         base_spec = load_model(canon)
-        return _attach_checkpoint_quant(base_spec, meta.quant_spec, repo_id=meta.repo_id)
-    if isinstance(meta.config, Mapping) and meta.config:
-        name = str(meta.config.get("name") or meta.canonical_model or meta.repo_id)
-        base_spec = build_model_spec(name, meta.config)
-        return _attach_checkpoint_quant(base_spec, meta.quant_spec, repo_id=meta.repo_id)
+        return _attach_checkpoint_quant(
+            base_spec, resolved.quant_spec.value if resolved.quant_spec.present else None, repo_id=resolved.repo_id,
+        )
+    if isinstance(resolved.config, Mapping) and resolved.config:
+        name = str(resolved.config.get("name") or resolved.canonical_model or resolved.repo_id)
+        base_spec = build_model_spec(name, resolved.config)
+        return _attach_checkpoint_quant(
+            base_spec, resolved.quant_spec.value if resolved.quant_spec.present else None, repo_id=resolved.repo_id,
+        )
     return None
 
 
-def _preserve_declared_architectures(spec: ModelSpec, raw: Mapping[str, Any]) -> ModelSpec:
+class _ReplaceCatalogArchitectures(Protocol):
+    def __call__(
+        self, spec: ModelSpec, /, *, catalog_facts: tuple[tuple[str, JsonValue | tuple[str, ...]], ...],
+    ) -> ModelSpec: ...
+
+
+# The legacy architecture fact is a tuple, which ModelSpec retains verbatim.
+_replace_catalog_architectures: _ReplaceCatalogArchitectures = replace
+
+
+def _preserve_declared_architectures(spec: ModelSpec, raw: Mapping[str, JsonValue]) -> ModelSpec:
     raw_arches = raw.get("architectures")
     if isinstance(raw_arches, str) and raw_arches.strip():
         arches: tuple[str, ...] = (raw_arches.strip(),)
@@ -1258,41 +1437,108 @@ def _preserve_declared_architectures(spec: ModelSpec, raw: Mapping[str, Any]) ->
     facts = dict(spec.catalog_facts)
     if "architectures" in facts:
         return spec
-    facts["architectures"] = arches
-    return replace(spec, catalog_facts=tuple(sorted(facts.items())))
+    return _replace_catalog_architectures(
+        spec, catalog_facts=tuple(sorted((*facts.items(), ("architectures", arches)))),
+    )
+
+
+# Pure speculative-companion and quantization/architecture suffix grammar (zero model names).
+_SPECULATIVE_SUFFIXES: tuple[str, ...] = (
+    "+eagle3", "-eagle3", "+eagle", "-eagle",
+    "+dflash2", "-dflash2", "+dflash", "-dflash",
+    "+mtp", "+dspark", "+ngram",
+)
+_MODEL_QUALIFIER_SUFFIXES: tuple[str, ...] = (
+    "-w8a8c8", "-w4a8c8", "-w8a8", "-w4a8", "-w4a4",
+    "-mxfp8", "-mxfp4", "-bf16", "-fp16",
+    "-moe", "-gdn",
+)
+
+
+def _resolve_companion_base_model(raw_name: str) -> str | None:
+    """Resolve a companion-annotated or qualified model identifier to a built-in catalog key structurally."""
+    slug = raw_name.strip().casefold()
+    if not slug:
+        return None
+    aliased = resolve_catalog_alias(slug)
+    if has_builtin_model(aliased):
+        return aliased
+    candidate = slug
+    for suffix in _SPECULATIVE_SUFFIXES:
+        if candidate.endswith(suffix):
+            candidate = candidate[: -len(suffix)]
+            break
+    else:
+        return None
+    # Peel optional quantization or architecture qualifier suffixes until a built-in catalog key matches.
+    while candidate:
+        resolved = resolve_catalog_alias(candidate)
+        if has_builtin_model(resolved):
+            return resolved
+        stripped = next(
+            (candidate[: -len(q)] for q in _MODEL_QUALIFIER_SUFFIXES if candidate.endswith(q)),
+            None,
+        )
+        if stripped is None:
+            return None
+        candidate = stripped
+    return None
+
+
+def _hf_config_name(raw: Mapping[str, JsonValue], fallback: str) -> str:
+    name = str(raw.get("name") or fallback)
+    declared = str(raw.get("name") or raw.get("_name_or_path") or fallback)
+    slug = declared.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    resolved = _resolve_companion_base_model(slug)
+    return resolved if resolved is not None else name
+
+
+@_composition_cache
+def _load_composition_catalog_model(key: str) -> ModelSpec:
+    if key in CATALOG and declared_parent_model(key).present:
+        return _build_composition_model(key, _read_config_json(CONFIG_DIR / CATALOG[key]))
+    return load_model(key)
+
+
+def _build_composition_model(name: str, raw: JsonObject) -> ModelSpec:
+    # Pruned catalog variants inherit NextN speculative-head depth from their declared parent model
+    # when their own config.json omits num_nextn_predict_layers.
+    parent_key = declared_parent_model(name)
+    if parent_key.present and "num_nextn_predict_layers" not in raw:
+        parent_facts = dict(load_model(parent_key.value).catalog_facts)
+        if "num_nextn_predict_layers" in parent_facts:
+            raw = {**raw, "num_nextn_predict_layers": parent_facts["num_nextn_predict_layers"]}
+    return _preserve_declared_architectures(build_model_spec(name, raw), raw)
 
 
 def _resolve_model_spec(
-    model: str | Path | Mapping[str, Any], *, hw_family: str = "a5",
+    model: _ModelInput, *, hw_family: str = "a5",
 ) -> ModelSpec:
+    if isinstance(model, ModelSpec):
+        return model
     if isinstance(model, Mapping):
+        if (source := _scaled_catalog_source(model)) is not None:
+            prefix, layers = model["first_k_dense_replace"], model.get("layers")
+            if type(prefix) is not int:
+                raise ModelingError(f"customize_model_spec_first_k_dense_replace_invalid:{prefix!r}")
+            if layers is not None and type(layers) is not int:
+                raise ModelingError(f"customize_model_spec_layers_invalid:{layers!r}")
+            return _apply_structural_overrides(
+                _resolve_model_spec(source, hw_family=hw_family), layers=layers,
+                first_k_dense_replace=prefix, n_routed_experts=None, num_experts_per_tok=None,
+            )
         raw = dict(model)
         if "layers" in raw and "hidden_size" in raw and "model_type" not in raw:
             return parse_model_spec(raw)
-        name = str(raw.get("name") or raw.get("model_type") or "inline-model")
-        spec = _preserve_declared_architectures(build_model_spec(name, raw), raw)
+        name = _hf_config_name(raw, str(raw.get("model_type") or "inline-model"))
+        spec = _build_composition_model(name, raw)
         if _mapping_declares_hf_quant(raw):
-            meta = dict(spec.metadata)
-            unmodeled = tuple(meta.get("unmodeled_features") or ())
-            quant_degraded = any(
-                "quantization_" in str(g) or "quant_" in str(g) for g in unmodeled
-            )
-            if quant_degraded:
-                from mindie_agent.sim.catalog.checkpoint_reader import (
-                    quant_spec_from_checkpoint_map,
-                    read_hf_quantization_config,
-                )
-                try:
-                    qmap = read_hf_quantization_config(raw, checkpoint_id=f"inline/{name}")
-                except ModelingError:
-                    qmap = None
-                if qmap is not None and qmap.source_format != "unquantized_native":
-                    qspec = quant_spec_from_checkpoint_map(qmap, base_config=raw)
-                    return _attach_checkpoint_quant(spec, qspec)
-            meta["checkpoint_quant_declared"] = True
-            if spec.quant is not None and getattr(spec.quant, "layer_quant_overrides", ()) and "layer_quant_overrides" not in meta:
-                meta["layer_quant_overrides"] = spec.quant.layer_quant_overrides_dict()
-            return replace(spec, metadata=tuple(sorted(meta.items())))
+            from mindie_agent.sim.catalog.checkpoint_reader import quant_spec_from_checkpoint_map
+
+            qmap = _declared_hf_quant(raw, f"inline/{name}")
+            if qmap.source_format != "unquantized_native":
+                quant = quant_spec_from_checkpoint_map(qmap, base_config=raw)
+                return _attach_checkpoint_quant(spec, quant)
         return spec
     if isinstance(model, Path):
         resolved_path = model.expanduser()
@@ -1301,22 +1547,25 @@ def _resolve_model_spec(
             resolved_path.name if resolved_path.is_dir()
             else (resolved_path.parent.name if resolved_path.stem == "config" and resolved_path.parent.name else resolved_path.stem)
         )
-        name = str(raw.get("name") or fallback_name)
+        name = _hf_config_name(raw, fallback_name)
         if "layers" in raw and "hidden_size" in raw and "model_type" not in raw:
             spec = parse_model_spec(raw)
         else:
-            spec = _preserve_declared_architectures(build_model_spec(name, raw), raw)
+            spec = _build_composition_model(name, raw)
         qspec = _read_companion_quant_spec(resolved_path, raw)
         return _attach_checkpoint_quant(spec, qspec)
     if not isinstance(model, str) or not model.strip():
         raise ModelingError(f"invalid_model_identifier:{model}")
     key = model.strip()
-    canonical = MODEL_ALIASES.get(key, ARCHITECTURE_PRESET_ALIASES.get(key, key))
+    canonical = resolve_catalog_alias(key)
     if has_builtin_model(canonical):
-        return load_model(canonical)
+        return _load_composition_catalog_model(canonical)
     candidate = Path(key).expanduser()
     if candidate.exists():
         return _resolve_model_spec(candidate, hw_family=hw_family)
+    alias = _resolve_companion_base_model(key)
+    if alias is not None:
+        return _load_composition_catalog_model(alias)
     cfg_candidate = CONFIG_DIR / (key if key.endswith(".json") else f"{key}.json")
     if cfg_candidate.is_file():
         return _resolve_model_spec(cfg_candidate, hw_family=hw_family)
@@ -1325,7 +1574,7 @@ def _resolve_model_spec(
         return checkpoint_spec
     try:
         return load_model(key)
-    except (KeyError, ValueError, ModelingError) as exc:
+    except ModelCatalogMiss as exc:
         raise ModelingError(f"unknown_model:{key} — {_format_model_suggestions(key)}") from exc
 
 
@@ -1341,18 +1590,20 @@ _QUANT_FORMAT_VALUE_KEYS = frozenset({
 })
 
 
-def _as_key_value_pairs(obj: Any) -> tuple[tuple[str, Any], ...] | None:
+def _as_key_value_pairs(obj: _QuantOverrideValue) -> tuple[tuple[str, _QuantOverrideValue], ...] | None:
     if isinstance(obj, Mapping):
         return tuple((str(k), v) for k, v in obj.items())
-    if isinstance(obj, (tuple, list)) and obj and all(
-        isinstance(item, (tuple, list)) and len(item) == 2 and isinstance(item[0], (str, int))
-        for item in obj
-    ):
-        return tuple((str(k), v) for k, v in obj)
-    return None
+    if not isinstance(obj, (tuple, list)) or not obj:
+        return None
+    pairs: list[tuple[str, _QuantOverrideValue]] = []
+    for item in obj:
+        if not isinstance(item, (tuple, list)) or len(item) != 2 or not isinstance(item[0], (str, int)):
+            return None
+        pairs.append((str(item[0]), item[1]))
+    return tuple(pairs)
 
 
-def _collect_category_override_formats(entries: Any, formats: list[str]) -> None:
+def _collect_category_override_formats(entries: _QuantOverrideValue, formats: list[str]) -> None:
     pairs = _as_key_value_pairs(entries)
     if pairs is None:
         return
@@ -1365,14 +1616,14 @@ def _collect_category_override_formats(entries: Any, formats: list[str]) -> None
         sub_pairs = _as_key_value_pairs(spec)
         if sub_pairs is None:
             continue
-        for key, val in sub_pairs:
-            if key in _QUANT_FORMAT_VALUE_KEYS and isinstance(val, str):
-                text = val.strip().lower()
+        for key, value in sub_pairs:
+            if key in _QUANT_FORMAT_VALUE_KEYS and isinstance(value, str):
+                text = value.strip().lower()
                 if text:
                     formats.append(text)
 
 
-def _collect_layer_override_formats(obj: Any, formats: list[str]) -> None:
+def _collect_layer_override_formats(obj: _QuantOverrideValue, formats: list[str]) -> None:
     pairs = _as_key_value_pairs(obj)
     if pairs is None:
         if isinstance(obj, str):
@@ -1398,39 +1649,48 @@ def _collect_layer_override_formats(obj: Any, formats: list[str]) -> None:
 def _collect_quant_formats(spec: ModelSpec) -> tuple[str, ...]:
     """Collect every declared weight, activation, KV, index, category, and per-layer format."""
     formats: list[str] = []
-    q = spec.quant
-    if q is not None:
-        for attr in (
-            "weight_format",
-            "activation_format",
-            "expert_weight_format",
-            "output_format",
-            "kv_dtype",
-            "index_dtype",
-            "scale_format",
-            "activation_scale_format",
+    if spec.quant.present:
+        q = spec.quant.value
+        for fmt in (
+            q.weight_format,
+            q.activation_format,
+            q.expert_weight_format,
+            q.output_format,
+            q.kv_dtype,
+            q.index_dtype,
+            q.scale_format,
+            q.activation_scale_format,
         ):
-            val = str(getattr(q, attr, "") or "").strip().lower()
+            val = str(fmt or "").strip().lower()
             if val:
                 formats.append(val)
-        _collect_category_override_formats(getattr(q, "category_overrides", ()), formats)
-        _collect_layer_override_formats(getattr(q, "layer_quant_overrides", ()), formats)
-    spec_kv = str(getattr(spec, "kv_dtype", "") or "").strip().lower()
+        _collect_category_override_formats(q.category_overrides, formats)
+        _collect_layer_override_formats(q.layer_quant_overrides, formats)
+    spec_kv = str(spec.kv_dtype or "").strip().lower()
     if spec_kv:
         formats.append(spec_kv)
     return tuple(formats)
 
 
 def _validate_explicit_quant_for_hardware(
-    spec: ModelSpec, machine: Mapping[str, Any], raw_quant: Any,
+    spec: ModelSpec, machine: Mapping[str, JsonValue], raw_quant: JsonValue,
 ) -> None:
-    if spec.quant is None:
+    if not spec.quant.present:
         return
     sku = str(machine.get("sku") or "")
     arch = _arch_key(sku)
-    peaks = machine.get("device", {}).get("compute_peaks", {})
-    has_fp8 = arch not in {"a2", "a3"} and any(k in peaks for k in ("fp8", "fp8_e4m3"))
-    has_fp4 = arch not in {"a2", "a3"} and any(k in peaks for k in ("mxfp4", "fp4"))
+    device = machine.get("device", {})
+    if not isinstance(device, Mapping):
+        raise AttributeError(
+            f"'{type(device).__name__}' object has no attribute 'get'", name="get", obj=device,
+        )
+    peaks = device.get("compute_peaks", {})
+    has_fp8 = has_fp4 = False
+    if arch not in {"a2", "a3"}:
+        if not isinstance(peaks, Container):
+            raise TypeError(f"argument of type '{type(peaks).__name__}' is not iterable")
+        has_fp8 = any(k in peaks for k in ("fp8", "fp8_e4m3"))
+        has_fp4 = any(k in peaks for k in ("mxfp4", "fp4"))
     fmts = _collect_quant_formats(spec)
     if not has_fp8 and any("fp8" in fmt for fmt in fmts):
         raise ModelingError(f"quant_unsupported_on_hardware:{sku or arch}:{raw_quant}")
@@ -1440,12 +1700,12 @@ def _validate_explicit_quant_for_hardware(
 
 def _apply_quant_override(
     model_spec: ModelSpec,
-    quant: str | Mapping[str, Any] | QuantSpec | None,
-    machine: Mapping[str, Any],
+    quant: _QuantInput | None,
+    machine: Mapping[str, JsonValue],
 ) -> ModelSpec:
     if isinstance(quant, QuantSpec):
-        base_quant = getattr(model_spec, "quant", None)
-        q_source = dict(getattr(quant, "source", ()) or ())
+        base_quant = model_spec.quant.value if model_spec.quant.present else None
+        q_source = dict(quant.source or ())
         idx_unspecified = (
             not str(quant.index_dtype or "").strip()
             or q_source.get("index_dtype_source") == "unspecified"
@@ -1454,47 +1714,65 @@ def _apply_quant_override(
             base_quant is not None
             and idx_unspecified
             and str(quant.index_scale_dtype or "none") in {"", "none"}
-            and str(base_quant.index_dtype or "bf16") not in {"", "bf16", "fp16"}
+            and base_quant.index_dtype
+            and str(base_quant.index_dtype).strip().lower() not in {"", "bf16", "fp16"}
         ):
             quant = replace(
                 quant,
                 index_dtype=str(base_quant.index_dtype),
                 index_scale_dtype=str(base_quant.index_scale_dtype),
             )
-        meta = dict(model_spec.metadata)
-        if getattr(quant, "layer_quant_overrides", ()) and "layer_quant_overrides" not in meta:
-            meta["layer_quant_overrides"] = quant.layer_quant_overrides_dict()
-        _sync_kv_cache_tag(meta, quant)
+        fields = {key: value for key, value in model_spec.metadata}
+        if quant.layer_quant_overrides and "layer_quant_overrides" not in fields:
+            fields["layer_quant_overrides"] = quant.layer_quant_overrides_dict()
+        _sync_kv_cache_tag(fields, quant)
         updated = replace(
             model_spec,
-            quant=quant,
+            quant=Slot.of(quant),
             quantization=str(quant.name),
             weight_dtype=str(quant.weight_format),
             kv_dtype=str(quant.kv_dtype),
-            metadata=tuple(sorted(meta.items())),
+            metadata=tuple(sorted(fields.items())),
         )
         _validate_explicit_quant_for_hardware(updated, machine, quant.name)
         return updated
     if quant is None:
-        if model_spec.quant is not None:
-            _validate_explicit_quant_for_hardware(model_spec, machine, model_spec.quant.name)
+        if model_spec.quant.present:
+            _validate_explicit_quant_for_hardware(model_spec, machine, model_spec.quant.value.name)
         return model_spec
     if isinstance(quant, str):
         raw_key = quant.strip().lower()
+        if raw_key == "fp8_experts":
+            if not any(plan.ffn == "moe" for plan in model_spec.layer_plans):
+                raise ModelingError("quantization_fp8_experts_requires_routed_experts")
+            from mindie_agent.sim.catalog.checkpoint_reader import FP8_DEFAULT_BLOCK_SIZE
+            from mindie_agent.sim.catalog.quant import quant_preset
+
+            base = quant_preset(model_spec.quant.value.native_format)
+            block = FP8_DEFAULT_BLOCK_SIZE
+            expert_quant = replace(
+                base, name=raw_key, expert_weight_format="fp8_e4m3",
+                category_overrides=category_overrides_from_mapping({"routed_expert": {
+                    "weight_format": "fp8_e4m3", "activation_format": "fp8_e4m3",
+                    "weight_block": [block, block], "expert_block": block,
+                    "scale_format": "fp32", "scale_bytes": 4.0,
+                    "activation_group_size": block, "activation_scale_format": "fp32",
+                }}),
+            )
+            return _apply_quant_override(model_spec, expert_quant, machine)
         if raw_key in _CHECKPOINT_NATIVE_QUANT_TOKENS:
             _validate_explicit_quant_for_hardware(model_spec, machine, raw_key)
             return model_spec
-        qkey = _QUANT_ALIASES.get(raw_key, raw_key)
         try:
-            updated = apply_model_overrides(model_spec, {"quantization": qkey})
+            updated = apply_model_overrides(model_spec, {"quantization": raw_key})
         except (ValueError, ModelingError) as exc:
             raise ModelingError(
                 f"invalid_quant_override:{quant} — {_format_quant_suggestions(raw_key)}"
             ) from exc
-        meta = dict(updated.metadata)
-        if "kv_cache_tag" in meta and "fp8" not in str(updated.kv_dtype or "").lower():
-            meta.pop("kv_cache_tag", None)
-            updated = replace(updated, metadata=tuple(sorted(meta.items())))
+        fields = {key: value for key, value in updated.metadata}
+        if "kv_cache_tag" in fields and "fp8" not in str(updated.kv_dtype or "").lower():
+            fields.pop("kv_cache_tag", None)
+            updated = replace(updated, metadata=tuple(sorted(fields.items())))
         _validate_explicit_quant_for_hardware(updated, machine, quant)
         return updated
     if isinstance(quant, Mapping):
@@ -1503,26 +1781,36 @@ def _apply_quant_override(
             model_spec,
             {"quant": qdict, "kv_dtype": str(qdict.get("kv_dtype", model_spec.kv_dtype))},
         )
-        meta = dict(updated.metadata)
-        if "kv_cache_tag" in meta and "fp8" not in str(updated.kv_dtype or "").lower():
-            meta.pop("kv_cache_tag", None)
-            updated = replace(updated, metadata=tuple(sorted(meta.items())))
+        fields = {key: value for key, value in updated.metadata}
+        if "kv_cache_tag" in fields and "fp8" not in str(updated.kv_dtype or "").lower():
+            fields.pop("kv_cache_tag", None)
+            updated = replace(updated, metadata=tuple(sorted(fields.items())))
         _validate_explicit_quant_for_hardware(updated, machine, qdict.get("name", qdict))
         return updated
     raise ModelingError(f"invalid_quant_override:{quant} — {_format_quant_suggestions(str(quant))}")
 
 
+def _declared_int(value: JsonValue) -> int:
+    if isinstance(value, (str, bytes, bytearray, SupportsInt, SupportsIndex)):
+        return int(value)
+    raise TypeError(
+        f"int() argument must be a string, a bytes-like object or a real number, not '{type(value).__name__}'"
+    )
+
+
 def _resolve_max_position_embeddings(
-    model: str | Path | Mapping[str, Any], model_spec: ModelSpec,
+    model: str | Path | Mapping[str, JsonValue], model_spec: ModelSpec,
 ) -> int:
-    for src in (
-        getattr(model_spec, "max_position_embeddings", 0),
-        dict(model_spec.catalog_facts).get("max_position_embeddings", 0),
-        dict(model_spec.metadata).get("max_position_embeddings", 0),
-    ):
+    if isinstance(model_spec, _PositionLimit) and model_spec.max_position_embeddings:
+        return int(model_spec.max_position_embeddings)
+    for declarations in (model_spec.catalog_facts, model_spec.metadata):
+        limits = dict(declarations)
+        src = limits.get("max_position_embeddings", 0)
         if src:
-            return int(src)
-    raw: Mapping[str, Any] | None = model if isinstance(model, Mapping) else None
+            return _declared_int(src)
+    if (source := _scaled_catalog_source(model)) is not None:
+        model = source
+    raw: Mapping[str, JsonValue]
     if isinstance(model, Path):
         raw = _read_config_json(model)
     elif isinstance(model, str):
@@ -1530,26 +1818,29 @@ def _resolve_max_position_embeddings(
         canonical = MODEL_ALIASES.get(key, ARCHITECTURE_PRESET_ALIASES.get(key, key))
         entries = {**CATALOG, **ARCHITECTURE_PRESET_CATALOG}
         cfg_path = (CONFIG_DIR / entries[canonical]) if canonical in entries else Path(key)
-        if cfg_path.exists():
-            raw = _read_config_json(cfg_path)
-    if isinstance(raw, Mapping):
-        tc = raw.get("text_config") if isinstance(raw.get("text_config"), Mapping) else {}
-        val = raw.get("max_position_embeddings") or tc.get("max_position_embeddings")
-        if val:
-            return int(val)
-    return 0
+        if not cfg_path.exists():
+            return 0
+        raw = _read_config_json(cfg_path)
+    else:
+        raw = model
+    text = raw.get("text_config")
+    val = raw.get("max_position_embeddings") or (
+        text.get("max_position_embeddings") if isinstance(text, Mapping) else None
+    )
+    return _declared_int(val) if val else 0
 
 
 def _apply_structural_overrides(
     model_spec: ModelSpec, *, layers: int | None, n_routed_experts: int | None,
-    num_experts_per_tok: int | None, promote_dense_to_moe: bool = False,
+    num_experts_per_tok: int | None, first_k_dense_replace: int | None = None,
+    promote_dense_to_moe: bool = False,
 ) -> ModelSpec:
     if (layers is None and n_routed_experts is None and num_experts_per_tok is None
-            and not promote_dense_to_moe):
+            and first_k_dense_replace is None and not promote_dense_to_moe):
         return model_spec
     orig_body = int(model_spec.body_layers or model_spec.layers)
     updated = customize_model_spec(
-        model_spec, layers=layers, n_routed_experts=n_routed_experts,
+        model_spec, layers=layers, first_k_dense_replace=first_k_dense_replace, n_routed_experts=n_routed_experts,
         num_experts_per_tok=num_experts_per_tok,
         promote_dense_to_moe=promote_dense_to_moe,
     )
@@ -1561,7 +1852,6 @@ def _apply_structural_overrides(
     return updated
 
 
-_NON_NEURAL_PREPARE_SPEC_METHODS = frozenset({"none", "ngram", "ngram_gpu"})
 _EAGLE3_DEFAULT_LOW_TAP_LAYER = 2
 _EAGLE3_DEFAULT_HIGH_TAP_OFFSET = 3
 _EAGLE3_MIN_DISTINCT_TAP_LAYERS = 3
@@ -1573,7 +1863,7 @@ def _default_eagle3_aux_layers(num_layers: int) -> tuple[int, ...]:
     if n <= _EAGLE3_MIN_DISTINCT_TAP_LAYERS:
         return tuple(range(n))
     raw = (_EAGLE3_DEFAULT_LOW_TAP_LAYER, n // 2, n - _EAGLE3_DEFAULT_HIGH_TAP_OFFSET)
-    return tuple(dict.fromkeys(min(n - 1, max(0, idx)) for idx in raw))
+    return tuple({min(n - 1, max(0, idx)): None for idx in raw})
 
 
 def prepare_speculation(
@@ -1586,47 +1876,43 @@ def prepare_speculation(
     """Declare a native draft or opt-in synthetic EAGLE3 GQA draft when explicitly allowed."""
     from mindie_agent.sim.catalog.draft_spec import (
         draft_compatible_with_spec_method,
-        is_mtp_speculative_method,
-        is_supported_speculative_method,
+        normalize_speculative_method,
         validate_fia_speculative_tokens,
     )
 
-    aux = model.auxiliary
+    aux = model.auxiliary.value if model.auxiliary.present else None
     if aux is not None:
-        attached = tuple(d for d in (aux.mtp, aux.dspark) if d is not None)
-        if any(bool(getattr(d, "is_synthetic", False)) for d in attached) and not allow_synthetic_gqa:
+        attached = tuple(slot.value for slot in (aux.mtp, aux.dspark) if slot.present)
+        if any(bool(d.is_synthetic) for d in attached) and not allow_synthetic_gqa:
             raise ModelingError("synthetic_draft_requires_explicit_allow_synthetic_gqa")
-    method = str(spec_method or "").strip().lower() or None
-    if method == "medusa":
-        raise ModelingError("unsupported_speculative_method_on_ascend_v2:medusa")
-    if method is not None and not is_supported_speculative_method(method, allow_none=True):
-        raise ModelingError(f"unsupported_speculative_method:{method}")
+    method_slot = normalize_speculative_method("" if spec_method is None else spec_method)
+    method = method_slot.value if method_slot.present else None
     if proposals < 0:
         raise ModelingError(f"ascend_fia_speculative_tokens_invalid:{proposals}")
     if proposals > 0:
         validate_fia_speculative_tokens(int(proposals))
     if proposals == 0:
         return model
-    if method in _NON_NEURAL_PREPARE_SPEC_METHODS:
-        if aux is not None and (aux.mtp is not None or aux.dspark is not None):
-            return replace(model, auxiliary=replace(aux, mtp=None, dspark=None))
+    if method == "ngram":
+        if aux is not None and (aux.mtp.present or aux.dspark.present):
+            return replace(model, auxiliary=Slot.of(replace(aux, mtp=EMPTY_SLOT, dspark=EMPTY_SLOT)))
         return model
     if aux is not None and aux.standalone_draft:
         raise ModelingError("standalone_draft_requires_target_model")
-    if aux is not None and (aux.mtp is not None or aux.dspark is not None):
+    if aux is not None and (aux.mtp.present or aux.dspark.present):
         if method is None:
             return model
-        attached_candidates = tuple(d for d in (aux.mtp, aux.dspark) if d is not None)
+        attached_candidates = tuple(slot.value for slot in (aux.mtp, aux.dspark) if slot.present)
         if any(draft_compatible_with_spec_method(d, method) for d in attached_candidates):
             return model
         kinds = ",".join(str(d.kind) for d in attached_candidates)
         raise ModelingError(
             f"draft_structure_incompatible_for_speculative_method:{method}:{kinds}"
         )
-    if method is None or is_mtp_speculative_method(method):
+    if method is None or method == "mtp":
         model = ensure_native_mla_draft(model, proposals)
-        aux = model.auxiliary
-        if aux is not None and (aux.mtp is not None or aux.dspark is not None):
+        aux = model.auxiliary.value if model.auxiliary.present else None
+        if aux is not None and (aux.mtp.present or aux.dspark.present):
             return model
     allow_synth_for_method = method is None or method == "eagle3"
     if not allow_synthetic_gqa or not allow_synth_for_method or model.attention != "gqa":
@@ -1675,31 +1961,31 @@ def prepare_speculation(
         source=(("kind", "explicit_synthetic_gqa_mtp"),),
     )
     return declare_native_auxiliary_plans(
-        replace(model, auxiliary=replace(aux or AuxiliarySpec(), mtp=draft))
+        replace(model, auxiliary=Slot.of(replace(aux or AuxiliarySpec(), mtp=Slot.of(draft))))
     )
 
 
 def ensure_native_mla_draft(model_spec: ModelSpec, proposals: int) -> ModelSpec:
     """Attach NextN MLA MTP only when the checkpoint declares ``num_nextn_predict_layers > 0``."""
-    aux = model_spec.auxiliary
+    aux = model_spec.auxiliary.value if model_spec.auxiliary.present else None
     facts = dict(model_spec.catalog_facts)
-    if aux is not None and aux.mtp is not None:
-        src_kind = str(dict(getattr(aux.mtp, "source", ()) or ()).get("kind") or "")
+    if aux is not None and aux.mtp.present:
+        src_kind = next((value for key, value in aux.mtp.value.source if key == "kind"), "")
         if (
             src_kind.endswith("_nextn_mtp")
-            and int(facts.get("num_nextn_predict_layers", 0) or 0) <= 0
+            and _declared_int(facts.get("num_nextn_predict_layers", 0) or 0) <= 0
         ):
             raise ModelingError("fabricated_mla_nextn_draft_contradicts_checkpoint_zero_nextn")
-    needs_draft = aux is None or (aux.mtp is None and aux.dspark is None)
+    needs_draft = aux is None or (not aux.mtp.present and not aux.dspark.present)
     if proposals <= 0 or not needs_draft:
         return model_spec
     from mindie_agent.sim.catalog.draft import declare_native_auxiliary_plans
 
-    nextn = int(facts.get("num_nextn_predict_layers", 0) or 0)
+    nextn = _declared_int(facts.get("num_nextn_predict_layers", 0) or 0)
     mla_plans = [
         p for p in model_spec.layer_plans
         if p.attention == "mla"
-        and str(getattr(p, "mla_variant", "latent_mla") or "latent_mla") == "latent_mla"
+        and str(p.mla_variant or "latent_mla") == "latent_mla"
     ]
     donor = next((p for p in reversed(mla_plans) if p.ffn == "moe"), None)
     if nextn > 0 and donor is not None:
@@ -1729,8 +2015,46 @@ def ensure_native_mla_draft(model_spec: ModelSpec, proposals: int) -> ModelSpec:
             mhc_lowrank=int(donor.hc_lowrank),
             source=merge_source({"kind": "native_mla_nextn_mtp"}),
         )
-        next_aux = replace(aux, mtp=draft) if aux is not None else AuxiliarySpec(mtp=draft)
-        return declare_native_auxiliary_plans(replace(model_spec, auxiliary=next_aux))
+        next_aux = replace(aux, mtp=Slot.of(draft)) if aux is not None else AuxiliarySpec(mtp=Slot.of(draft))
+        return declare_native_auxiliary_plans(replace(model_spec, auxiliary=Slot.of(next_aux)))
+    gqa_plans = [p for p in model_spec.layer_plans if p.attention == "gqa"]
+    full_gqa = [p for p in gqa_plans if p.window <= 0]
+    gqa_donor = (
+        next((p for p in reversed(full_gqa) if p.ffn == "moe"), None)
+        or (full_gqa[-1] if full_gqa else None)
+        or next((p for p in reversed(gqa_plans) if p.ffn == "moe"), None)
+        or (gqa_plans[-1] if gqa_plans else None)
+    )
+    if nextn > 0 and gqa_donor is not None:
+        kv_elems = (
+            int(gqa_donor.kv_cache_elements)
+            if int(gqa_donor.kv_cache_elements) > 0
+            else 2 * int(gqa_donor.num_kv_heads) * int(gqa_donor.head_dim)
+        )
+        inter = int(
+            gqa_donor.moe_intermediate_size
+            or gqa_donor.intermediate_size
+            or model_spec.intermediate_size
+            or model_spec.hidden_size
+        )
+        draft = DraftSpec(
+            kind="mtp", layers=nextn, hidden_size=model_spec.hidden_size,
+            intermediate_size=inter, num_heads=int(gqa_donor.num_heads),
+            num_kv_heads=int(gqa_donor.num_kv_heads), head_dim=int(gqa_donor.head_dim),
+            q_width=(2 if gqa_donor.q_output_gate else 1) * int(gqa_donor.num_heads) * int(gqa_donor.head_dim),
+            kv_width=int(gqa_donor.num_kv_heads) * int(gqa_donor.head_dim),
+            attention_kind="gqa", kv_cache_elements=kv_elems, weight_category="mtp",
+            qk_norm=bool(gqa_donor.qk_norm), q_output_gate=bool(gqa_donor.q_output_gate),
+            num_experts=int(gqa_donor.num_experts), top_k=int(gqa_donor.top_k),
+            expert_intermediate_size=int(gqa_donor.moe_intermediate_size),
+            num_shared_experts=int(gqa_donor.num_shared_experts),
+            target_shared_embedding=True, target_shared_lm_head=True,
+            base_logits=True, pp_capability=PP_CAP_DEFAULT,
+            vocab_size=model_spec.vocab_size, target_layer_ids=(int(gqa_donor.index),),
+            source=merge_source({"kind": "native_gqa_nextn_mtp"}),
+        )
+        next_aux = replace(aux, mtp=Slot.of(draft)) if aux is not None else AuxiliarySpec(mtp=Slot.of(draft))
+        return declare_native_auxiliary_plans(replace(model_spec, auxiliary=Slot.of(next_aux)))
     return model_spec
 
 
@@ -1738,33 +2062,44 @@ def _tier4_router_spec(model_spec: ModelSpec, sku: str, *, raw_eager: bool) -> M
     """A5 production executes FP32 checkpoint routers directly in Tier-4 form."""
     if raw_eager or _arch_key(sku) != "a5":
         return model_spec
-    if bool(dict(getattr(model_spec, "catalog_facts", ()) or ()).get("need_fp32_gate", False)):
+    facts = dict(model_spec.catalog_facts or ())
+    if bool(facts.get("need_fp32_gate", False)):
         return model_spec
 
-    def rewrite(plans):
-        return tuple(
+    def rewrite(plans: LayerSequence[LayerPlan]) -> LayerSequence[LayerPlan]:
+        return LayerSequence(tuple(
             replace(plan, router_dtype="", router_output_dtype="fp32",
                     router_precast_weight_copy=False)
             if plan.router_dtype == "fp32" else plan
-            for plan in plans)
+            for plan in plans))
 
-    aux = model_spec.auxiliary
-    changes = {}
+    def rewrite_draft(draft: Slot[DraftSpec]) -> Slot[DraftSpec]:
+        if draft.present and draft.value.layer_plans:
+            return Slot.of(replace(draft.value, layer_plans=rewrite(draft.value.layer_plans)))
+        return draft
+
+    aux = model_spec.auxiliary.value if model_spec.auxiliary.present else None
     if aux is not None:
-        for name in ("mtp", "dspark"):
-            spec = getattr(aux, name)
-            if spec is not None and tuple(getattr(spec, "layer_plans", ())):
-                changes[name] = replace(spec, layer_plans=rewrite(spec.layer_plans))
-    if changes:
-        aux = replace(aux, **changes)
-    return replace(model_spec, layer_plans=rewrite(model_spec.layer_plans), auxiliary=aux)
+        mtp = rewrite_draft(aux.mtp)
+        dspark = rewrite_draft(aux.dspark)
+        if mtp is not aux.mtp or dspark is not aux.dspark:
+            aux = replace(aux, mtp=mtp, dspark=dspark)
+    return replace(
+        model_spec,
+        layer_plans=rewrite(model_spec.layer_plans),
+        auxiliary=Slot.of(aux) if aux is not None else EMPTY_SLOT,
+    )
 
 
-def _to_jsonable(value: Any) -> Any:
-    if hasattr(value, "to_dict"):
-        return _to_jsonable(value.to_dict())
-    if isinstance(value, Mapping):
-        return {str(k): _to_jsonable(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_to_jsonable(v) for v in value]
-    return value
+def _to_jsonable(value: _Jsonable) -> PlainJsonValue:
+    if value is JsonNull.NULL:
+        return None
+    match value:
+        case Mapping():
+            return {str(k): _to_jsonable(v) for k, v in value.items()}
+        case str():
+            return value
+        case Sequence():
+            return [_to_jsonable(v) for v in value]
+        case _:
+            return value

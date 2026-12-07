@@ -56,6 +56,7 @@ OutboxState = Literal[
     "blocked",
     "permanent-failed",
 ]
+BundleFormat = Literal["tar.gz", "json"]
 IssueProvider = Literal["github", "gitcode"]
 DoctorSeverity = Literal["healthy", "attention_needed", "degraded"]
 DrainOutcome = Literal[
@@ -170,6 +171,7 @@ class OutboxEntry:
     issue_url: str | None = None
     last_error: str | None = None
     payload_json: str = ""
+    lease_until: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +212,7 @@ class ReportDrainReceipt:
     receipt_warning: str | None = None
     receipt_unconfirmed: bool = False
     pruned_files: int = 0
+    would_expire_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,6 +257,7 @@ class DoctorReport:
     log_root_bytes: int = 0
     log_root_files: int = 0
     remediations: tuple[str, ...] = ()
+    recent_failures_coverage_complete: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,6 +274,7 @@ class BundleReceipt:
     content_sha256: str = ""
     attachments_included: int = 0
     triage_included: bool = False
+    format: BundleFormat = "json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,6 +287,7 @@ class PruneReceipt:
     bytes_reclaimed: int
     dirs_removed: int
     budget_exhausted: bool = False
+    expired_count: int = 0
 
 
 class IssueTransport(Protocol):

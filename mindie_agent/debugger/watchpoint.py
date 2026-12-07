@@ -35,6 +35,9 @@ from typing import Any, Literal
 from mindie_agent.debugger.api import WatchpointDiff
 from mindie_agent.debugger.storage_graph import (
     DEFAULT_GAP_MERGE_BYTES,
+    ArchivedTensor,
+    StorageEvidence,
+    compare_storage_evidence,
     is_tensor_like,
     lazy_import_torch,
     merge_byte_runs,
@@ -550,3 +553,52 @@ class MemoryWatchpoint:
                 else:
                     self._clean_check_count += 1
         return tuple(self._diffs)
+
+@dataclass(frozen=True, slots=True)
+class WatchpointEvidence:
+    name: str
+    status: Literal["same_storage_bytes_changed", "rebound_storage", "clean", "unavailable"]
+    bytes_changed: bool | None
+
+
+def inspect_watchpoint_evidence(
+    before: StorageEvidence, after: StorageEvidence | None, *, name: str | None = None,
+) -> tuple[WatchpointEvidence, ...]:
+    """Attribute a byte change only when both snapshots identify the same allocation."""
+    names = {item.name for item in before.tensors}
+    if name is not None and name not in names:
+        raise ValueError(f"Watchpoint {name!r} was not recorded in the before snapshot.")
+    if after is None:
+        return tuple(
+            WatchpointEvidence(item.name, "unavailable", None)
+            for item in before.tensors if name is None or item.name == name
+        )
+    observations = []
+    for change in compare_storage_evidence(before, after):
+        if change.name not in names or (name is not None and change.name != name):
+            continue
+        status: Literal["same_storage_bytes_changed", "rebound_storage", "clean", "unavailable"] = "unavailable"
+        if change.identity == "rebound":
+            status = "rebound_storage"
+        elif change.identity == "same_allocation" and change.bytes_changed is not None:
+            status = "same_storage_bytes_changed" if change.bytes_changed else "clean"
+        observations.append(WatchpointEvidence(change.name, status, change.bytes_changed))
+    return tuple(observations)
+
+
+def inspect_archived_watchpoint(
+    before: Mapping[str, ArchivedTensor], after: Mapping[str, ArchivedTensor] | None, *, name: str | None = None,
+) -> tuple[WatchpointEvidence, ...]:
+    """Compare archived tensor bytes with allocation identity marked unavailable."""
+    if name is not None and name not in before:
+        raise ValueError(f"Watchpoint {name!r} was not recorded in the before snapshot.")
+    observations = []
+    for key, tensor in before.items():
+        if name is not None and key != name:
+            continue
+        target = after.get(key) if after is not None else None
+        comparable = target is not None and (target.dtype, target.shape) == (tensor.dtype, tensor.shape)
+        observations.append(WatchpointEvidence(
+            key, "unavailable", target.data != tensor.data if comparable else None,
+        ))
+    return tuple(observations)

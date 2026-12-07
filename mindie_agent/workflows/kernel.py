@@ -44,7 +44,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
@@ -65,6 +65,7 @@ from mindie_agent.core.locks import (
     acquire_generation_lease,
     is_generation_in_use,
 )
+from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.outcome import (
     Deadline,
     DrvFSUnsupportedError,
@@ -86,6 +87,7 @@ from mindie_agent.workflows.api import (
     CampaignSpecMismatchError,
     CampaignState,
     CampaignSummary,
+    DomainVerdict,
     FailureClass,
     ReconcileResult,
     ReconcileRunningHook,
@@ -118,7 +120,7 @@ __all__ = (
     "validate_workflow_model_target",
 )
 
-CAMPAIGN_SCHEMA_VERSION: int = 1
+CAMPAIGN_SCHEMA_VERSION: int = 2
 CANCEL_REQUEST_FILENAME: str = "cancel.request.json"
 _CANCEL_REQUEST_FILENAME: str = CANCEL_REQUEST_FILENAME
 _TERMINAL_CAMPAIGN_STATES: frozenset[str] = frozenset(
@@ -179,7 +181,10 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         updated_at_utc         TEXT NOT NULL,
         finished_at_utc        TEXT,
         last_error_code        TEXT,
-        last_error_message     TEXT
+        last_error_message     TEXT,
+        domain_verdict         TEXT,
+        domain_exit_code       INTEGER,
+        domain_artifact_sha256 TEXT
     )
     """,
     """
@@ -226,6 +231,8 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         last_error_message     TEXT,
         reconcile_hint_json    TEXT,
         result_summary_json    TEXT,
+        domain_verdict         TEXT,
+        domain_exit_code       INTEGER,
         created_at_utc         TEXT NOT NULL,
         updated_at_utc         TEXT NOT NULL,
         PRIMARY KEY (campaign_id, unit_id),
@@ -448,7 +455,8 @@ def _parse_start_signature(raw: str | None) -> ProcessStartSignature | None:
         return None
     try:
         kind = PlatformKind(plat)
-    except ValueError:
+    except ValueError as exc:
+        record_degraded("start_signature_platform_invalid", type(exc).__name__)
         return None
     return ProcessStartSignature(pid=pid, start_token=token, platform=kind)
 
@@ -635,24 +643,21 @@ def _read_cancel_request(campaign_dir: Path) -> dict[str, Any] | None:
         return raw if isinstance(raw, dict) else {"reason": "aborted_by_user"}
     except TimeoutError:
         raise
-    except (OSError, ValueError):
-        try:
-            return {"reason": "aborted_by_user"} if path.exists() else None
-        except TimeoutError:
-            raise
-        except OSError:
-            return None
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        record_degraded("cancel_request_read_failed", type(exc).__name__)
+        return {"reason": "aborted_by_user"}
 
 
 def _clear_cancel_request(campaign_dir: Path) -> None:
     path = _cancel_request_path(campaign_dir)
     try:
-        if path.exists():
-            path.unlink()
+        path.unlink(missing_ok=True)
     except TimeoutError:
         raise
-    except OSError:
-        return
+    except OSError as exc:
+        record_degraded("cancel_request_unlink_failed", f"errno={exc.errno}")
 
 
 class _KernelCancellationToken:
@@ -675,12 +680,7 @@ class _KernelCancellationToken:
     def _has_cancel_file(self) -> bool:
         if self._cancel_file is None:
             return False
-        try:
-            return self._cancel_file.is_file()
-        except TimeoutError:
-            raise
-        except OSError:
-            return False
+        return self._cancel_file.is_file()
 
     @property
     def is_cancelled(self) -> bool:
@@ -720,6 +720,21 @@ def _spec_identity_digest(spec_obj: Mapping[str, Any]) -> str:
     return canonical_sha256(identity_payload)
 
 
+def bind_sim_reproduction(
+    receipt: Mapping[str, Any], field: str, config_path: Path, *, weight_format: str | None = None,
+    kv_cache_dtype: str | None = None,
+) -> dict[str, Any]:
+    command = receipt.get(field)
+    if not command:
+        return dict(receipt)
+    argv = shlex.split(command)
+    argv[argv.index("--model") + 1] = str(config_path)
+    for flag, value in (("--quant", weight_format), ("--kv-cache-dtype", kv_cache_dtype)):
+        if value is not None and flag not in argv:
+            argv.extend((flag, value))
+    return {**receipt, field: shlex.join(argv)}
+
+
 def _extract_generation_from_path(art_path: Path, campaign_dir: Path) -> int | None:
     """Extract gen_<N> slot number if art_path resides under <campaign_dir>/artifacts/generations/gen_<N>."""
     gen_root = (campaign_dir / "artifacts" / "generations").resolve()
@@ -727,7 +742,8 @@ def _extract_generation_from_path(art_path: Path, campaign_dir: Path) -> int | N
         rel = art_path.resolve().relative_to(gen_root)
     except TimeoutError:
         raise
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        record_degraded("artifact_generation_path_invalid", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return None
     if not rel.parts:
         return None
@@ -819,6 +835,21 @@ def _quarantine_unit_tmp_files(campaign_dir: Path, unit_id: str, stage_id: str) 
                 if moved is not None:
                     quarantined.append(moved)
     return quarantined
+
+
+class CampaignLedgerSchemaError(CampaignError, ValueError):
+    """A campaign ledger created by an incompatible schema version."""
+
+
+def _require_ledger_schema(conn: sqlite3.Connection) -> None:
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version != CAMPAIGN_SCHEMA_VERSION:
+        raise CampaignLedgerSchemaError(
+            f"Ledger version {version} is unsupported. Expected {CAMPAIGN_SCHEMA_VERSION}.",
+            error_code="CAMPAIGN_LEDGER_SCHEMA_UNSUPPORTED",
+            remediation="Start a new campaign.",
+            exit_code=ExitCode.USAGE_ERROR,
+        )
 
 
 def _init_schema(conn: sqlite3.Connection) -> None:
@@ -966,11 +997,47 @@ def _load_campaign_summary_from_conn(
         for uid in unknown_ids
     )
     summary_file = campaign_dir / "artifacts" / "summaries" / "final_summary.json"
-    last_err_code = str(camp_row["last_error_code"]) if camp_row["last_error_code"] is not None else None
+    last_err_code = camp_row["last_error_code"]
+    verdict = DomainVerdict(camp_row["domain_verdict"]) if camp_row["domain_verdict"] else None
+    domain_exit = ExitCode(camp_row["domain_exit_code"]) if verdict else None
+    failure = conn.execute(
+        """
+        SELECT stage_id, unit_id, last_error_code, last_error_message FROM work_units
+        WHERE campaign_id = ? AND state IN ('FAILED_TERMINAL', 'FAILED_RETRYABLE')
+        ORDER BY state = 'FAILED_TERMINAL' DESC, unit_order LIMIT 1
+        """,
+        (campaign_id,),
+    ).fetchone()
+    lease = conn.execute(
+        "SELECT state, expires_at_utc FROM lease_heartbeats WHERE campaign_id = ? ORDER BY acquired_at_utc DESC LIMIT 1",
+        (campaign_id,),
+    ).fetchone()
+    lease_status = None
+    if lease:
+        if lease["state"] == "RELEASED":
+            lease_status = "released"
+        elif lease["expires_at_utc"] <= _utc_now_iso() or lease["state"] == "PREEMPTED_EXPIRED":
+            lease_status = "expired"
+        elif lease["state"] in {"ACTIVE", "RENEWAL_DEGRADED"}:
+            lease_status = "active"
+    if state is CampaignState.RUNNING and camp_row["active_controller_host"] == stdlib_platform.node():
+        pid = camp_row["active_controller_pid"]
+        if pid and not pid_is_alive(pid, expected_signature=_parse_start_signature(camp_row["active_controller_sig"])):
+            state, lease_status = CampaignState.PARTIAL, "expired"
+    evidence_count = None
+    if wf_type is WorkflowType.PROFILE_CAPTURE:
+        row = conn.execute(
+            "SELECT result_summary_json FROM work_units WHERE campaign_id = ? AND stage_id = 'S4_ANALYZE_AND_SUMMARIZE'",
+            (campaign_id,),
+        ).fetchone()
+        evidence_count = json.loads(row[0]).get("analyzed_ok_cells", 0) if row and row[0] else 0
     last_err_msg = str(camp_row["last_error_message"]) if camp_row["last_error_message"] is not None else ""
     exit_code = (
         override_exit_code
         if override_exit_code is not None
+        else domain_exit
+        if domain_exit is not None and state not in {CampaignState.ABORTED, CampaignState.NEEDS_RECONCILE}
+        and last_err_code != "INTERRUPTED"
         else _exit_code_for_state(state, last_err_code)
     )
     return CampaignSummary(
@@ -984,8 +1051,15 @@ def _load_campaign_summary_from_conn(
         state_dir=str(campaign_dir),
         receipt_warning=receipt_warning,
         receipt_unconfirmed=receipt_unconfirmed,
-        error_code=last_err_code,
-        message=last_err_msg,
+        error_code=last_err_code or (failure["last_error_code"] if failure else None),
+        domain_verdict=verdict,
+        domain_exit_code=domain_exit,
+        domain_artifact_sha256=camp_row["domain_artifact_sha256"],
+        error_stage=failure["stage_id"] if failure else None,
+        error_unit=failure["unit_id"] if failure else None,
+        evidence_count=evidence_count,
+        lease_status=lease_status,
+        message=last_err_msg or (failure["last_error_message"] or "" if failure else ""),
         unknown_unit_ids=unknown_ids,
         resume_command=f"mindie-agent workflow resume {campaign_id}{state_dir_flag}",
         reconcile_commands=reconcile_cmds,
@@ -1126,7 +1200,8 @@ def _infer_workflow_type_from_sidecars(campaign_dir: Path) -> WorkflowType | Non
             if isinstance(raw_wf, str):
                 try:
                     return WorkflowType(raw_wf)
-                except ValueError:
+                except ValueError as exc:
+                    record_degraded("workflow_type_invalid", type(exc).__name__)
                     continue
     return None
 
@@ -1163,6 +1238,7 @@ def status_campaign(campaign_dir: Path | str) -> CampaignSummary | None:
         return None
     try:
         conn.row_factory = sqlite3.Row
+        _require_ledger_schema(conn)
         return _load_campaign_summary_from_conn(conn, cdir)
     finally:
         conn.close()
@@ -1223,6 +1299,7 @@ def inspect_campaign(
         return None
     try:
         conn.row_factory = sqlite3.Row
+        _require_ledger_schema(conn)
         camp_row = conn.execute("SELECT * FROM campaigns LIMIT 1").fetchone()
         if camp_row is None:
             return None
@@ -1266,8 +1343,18 @@ def inspect_campaign(
             ]
             units.append(item)
 
+        summary = _load_campaign_summary_from_conn(conn, cdir)
+        assert summary is not None
         return {
-            "campaign": dict(camp_row),
+            "campaign": {
+                **dict(camp_row),
+                "state": summary.state.value,
+                "domain_verdict": summary.domain_verdict,
+                "domain_exit_code": summary.domain_exit_code,
+                "error_code": summary.error_code,
+                "exit_code": summary.exit_code,
+                "lease_status": summary.lease_status,
+            },
             "counts": _compute_counts(conn, campaign_id),
             "stages": stages,
             "units": units,
@@ -1391,6 +1478,7 @@ def reconcile_unit(
             raise CampaignNotFoundError(cdir.name, cdir)
         try:
             conn.row_factory = sqlite3.Row
+            _require_ledger_schema(conn)
             camp_row = conn.execute("SELECT * FROM campaigns LIMIT 1").fetchone()
             if camp_row is None:
                 raise CampaignNotFoundError(cdir.name, cdir)
@@ -1555,6 +1643,7 @@ def _finalize_abort_under_lock(cdir: Path, db_path: Path, *, reason: str) -> Cam
         raise CampaignNotFoundError(cdir.name, cdir)
     try:
         conn.row_factory = sqlite3.Row
+        _require_ledger_schema(conn)
         camp_row = conn.execute("SELECT * FROM campaigns LIMIT 1").fetchone()
         if camp_row is None:
             raise CampaignNotFoundError(cdir.name, cdir)
@@ -1879,6 +1968,11 @@ class CampaignKernel:
                 pinned.add(path_gen)
         return pinned
 
+    def preview(self, spec: CampaignSpec, options: WorkflowRunOptions) -> CampaignSummary:
+        campaign_id = self._resolve_campaign_id(spec, options)
+        root = resolve_campaigns_root(options.state_dir) if options.state_dir is not None else self._state_dir
+        return self._run_dry_preview(spec, campaign_id, root / campaign_id, options)
+
     def _run_dry_preview(
         self,
         spec: CampaignSpec,
@@ -1887,48 +1981,65 @@ class CampaignKernel:
         options: WorkflowRunOptions,
     ) -> CampaignSummary:
         """Strictly read-only dry-run validating spec, computing idempotency keys, and previewing cache hits."""
-        existing_states: dict[str, tuple[str, str]] = {}
-        existing_persisted = False
-        spec_obj = self._build_spec_obj(spec)
-        if options.resume or (cdir / "campaign.sqlite3").is_file():
-            db_file = cdir / "campaign.sqlite3"
-            conn = open_database(db_file, policy=SqlitePolicy(create=False, readonly=True, sealed_snapshot=not Path(f"{db_file}-wal").exists() and not Path(f"{db_file}-shm").exists()))
-            if conn is not None:
-                try:
-                    conn.row_factory = sqlite3.Row
-                    existing_camp = conn.execute(
-                        "SELECT * FROM campaigns WHERE campaign_id = ?",
-                        (campaign_id,),
-                    ).fetchone()
-                    if existing_camp is not None:
-                        existing_persisted = True
-                        self._validate_existing_campaign_compat(existing_camp, spec, spec_obj)
-                    for row in conn.execute(
-                        "SELECT unit_id, state, idempotency_key FROM work_units WHERE campaign_id = ?",
-                        (campaign_id,),
-                    ).fetchall():
-                        existing_states[str(row["unit_id"])] = (
-                            str(row["state"]),
-                            str(row["idempotency_key"]),
-                        )
-                finally:
-                    conn.close()
-
+        existing_summary = None
         would_skip = 0
-        would_execute = 0
-        for unit in spec.units:
-            key = compute_idempotency_key(
-                spec.workflow_type,
-                spec.schema_version,
-                unit.stage_id,
-                spec.env_fingerprint_id,
-                unit.params,
-            )
-            prev = existing_states.get(unit.unit_id)
-            if prev is not None and prev[0] == UnitState.SUCCEEDED.value and prev[1] == key:
-                would_skip += 1
-            else:
-                would_execute += 1
+        would_execute = len(spec.units)
+        db_file = cdir / "campaign.sqlite3"
+        conn = open_database(db_file, policy=SqlitePolicy(
+            create=False, readonly=True,
+            sealed_snapshot=not Path(f"{db_file}-wal").exists() and not Path(f"{db_file}-shm").exists(),
+        ))
+        if conn is not None:
+            try:
+                conn.row_factory = sqlite3.Row
+                _require_ledger_schema(conn)
+                existing_camp = conn.execute(
+                    "SELECT * FROM campaigns WHERE campaign_id = ?", (campaign_id,),
+                ).fetchone()
+                if existing_camp is None:
+                    raise CampaignNotFoundError(campaign_id, cdir)
+                existing_summary = _load_campaign_summary_from_conn(conn, cdir)
+                self._validate_existing_campaign_compat(existing_camp, spec, self._build_spec_obj(spec))
+                would_execute = 0
+                invalidated = self._invalidation_stages(spec, options.from_stage) if options.from_stage else set()
+                states = {
+                    row["unit_id"]: row for row in conn.execute(
+                        "SELECT * FROM work_units WHERE campaign_id = ?", (campaign_id,),
+                    )
+                }
+                proposed: dict[str, UnitState] = {}
+                changed: set[str] = set()
+                cap = options.max_failures if options.max_failures is not None else spec.max_failures
+                can_dispatch = (
+                    not any(row["state"] == UnitState.UNKNOWN_EXTERNAL for row in states.values())
+                    and (options.retry_failed or invalidated or existing_camp["failure_count"] < cap)
+                )
+                for unit in self._topological_units(spec):
+                    row = states[unit.unit_id]
+                    state = UnitState(row["state"])
+                    proposed[unit.unit_id] = state
+                    if not can_dispatch:
+                        break
+                    reset = unit.stage_id in invalidated
+                    if not reset and not self._resume_eligible(row, options):
+                        continue
+                    if any(proposed[parent] is not UnitState.SUCCEEDED for parent in unit.upstream_unit_ids):
+                        proposed[unit.unit_id] = UnitState.SKIPPED
+                        continue
+                    key = self._unit_cache_key(conn, spec, campaign_id, unit)
+                    if (
+                        not reset and changed.isdisjoint(self._digest_dependencies(spec, unit))
+                        and self._unit_cache_hit(conn, campaign_id, row, key, cdir)
+                    ):
+                        would_skip += 1
+                        continue
+                    changed.add(unit.unit_id)
+                    proposed[unit.unit_id] = UnitState.SUCCEEDED
+                    would_execute += 1
+            finally:
+                conn.close()
+        elif options.resume:
+            raise CampaignNotFoundError(campaign_id, cdir)
 
         counts = {
             "total": len(spec.units),
@@ -1942,7 +2053,7 @@ class CampaignKernel:
             "would_execute": would_execute,
             "would_skip_cache": would_skip,
         }
-        if existing_persisted:
+        if existing_summary is not None:
             return CampaignSummary(
                 campaign_id=campaign_id,
                 workflow_type=spec.workflow_type,
@@ -1950,6 +2061,10 @@ class CampaignKernel:
                 exit_code=ExitCode.OK,
                 counts=counts,
                 state_dir=str(cdir),
+                domain_verdict=existing_summary.domain_verdict,
+                domain_exit_code=existing_summary.domain_exit_code,
+                domain_artifact_sha256=existing_summary.domain_artifact_sha256,
+                error_code=existing_summary.error_code,
                 message=f"Dry-run validated {len(spec.units)} unit(s): {would_execute} execute, {would_skip} cached.",
                 resume_command=f"mindie-agent workflow resume {campaign_id}{_state_dir_flag(cdir)}",
                 dry_run=True,
@@ -1999,25 +2114,69 @@ class CampaignKernel:
                     ready.sort(key=_sort_key)
         return ordered
 
+    @staticmethod
+    def _resume_eligible(row: sqlite3.Row, options: WorkflowRunOptions) -> bool:
+        state = UnitState(row["state"])
+        if state is UnitState.SKIPPED:
+            return row["skip_reason"] == "upstream_not_succeeded"
+        if state is UnitState.FAILED_TERMINAL:
+            return options.retry_failed and options.include_terminal
+        if state is UnitState.FAILED_RETRYABLE:
+            return options.retry_failed or row["last_error_class"] == FailureClass.CANCELLED
+        return state is not UnitState.UNKNOWN_EXTERNAL
+
+    def _unit_cache_key(
+        self, conn: sqlite3.Connection, spec: CampaignSpec, campaign_id: str, unit: WorkUnitSpec,
+    ) -> str:
+        return compute_idempotency_key(
+            spec.workflow_type, spec.schema_version, unit.stage_id, spec.env_fingerprint_id,
+            unit.params, self._upstream_digests_for_unit(conn, campaign_id, self._digest_dependencies(spec, unit)),
+        )
+
+    def _unit_cache_hit(
+        self, conn: sqlite3.Connection, campaign_id: str, row: sqlite3.Row, key: str,
+        campaign_dir: Path, *, quarantine: bool = False,
+    ) -> bool:
+        return (
+            row["state"] == UnitState.SUCCEEDED and row["idempotency_key"] == key
+            and self._verify_cached_unit_artifacts(
+                conn, campaign_id, row["unit_id"], campaign_dir, quarantine=quarantine,
+            )
+        )
+
+    @staticmethod
+    def _digest_dependencies(spec: CampaignSpec, unit: WorkUnitSpec) -> tuple[str, ...]:
+        evidence_stages = ()
+        if spec.workflow_type is WorkflowType.PROFILE_CAPTURE and unit.unit_id == "collect_evidence":
+            evidence_stages = ("S2_CAPTURE_MATRIX",)
+        elif unit.stage_id == "sim_reconcile":
+            evidence_stages = ("l0_curves", "hccl_fabric", "one_layer_subgraph")
+        return (
+            *unit.upstream_unit_ids,
+            *(candidate.unit_id for candidate in spec.units if candidate.stage_id in evidence_stages),
+        )
+
+
     def _upstream_digests_for_unit(
         self,
         conn: sqlite3.Connection,
         campaign_id: str,
-        unit: WorkUnitSpec,
+        upstream: tuple[str, ...],
     ) -> list[dict[str, str]]:
-        if not unit.upstream_unit_ids:
+        if not upstream:
             return []
-        placeholders = ",".join("?" for _ in unit.upstream_unit_ids)
+        placeholders = ",".join("?" for _ in upstream)
         rows = conn.execute(
             f"""
-            SELECT kind, sha256 FROM artifacts
-            WHERE campaign_id = ? AND quarantined = 0 AND qualified = 1
-              AND sha256 IS NOT NULL AND unit_id IN ({placeholders})
+            SELECT a.unit_id, a.kind, a.sha256 FROM artifacts a
+            JOIN work_units u ON a.campaign_id = u.campaign_id AND a.unit_id = u.unit_id
+            WHERE a.campaign_id = ? AND a.quarantined = 0 AND a.qualified = 1
+              AND u.state = 'SUCCEEDED' AND a.sha256 IS NOT NULL AND a.unit_id IN ({placeholders})
             ORDER BY kind, sha256
             """,
-            (campaign_id, *unit.upstream_unit_ids),
+            (campaign_id, *upstream),
         ).fetchall()
-        return [{"kind": str(r["kind"]), "sha256": str(r["sha256"])} for r in rows]
+        return [{"kind": f"{row['unit_id']}:{row['kind']}", "sha256": row["sha256"]} for row in rows]
 
     def _verify_cached_unit_artifacts(
         self,
@@ -2025,6 +2184,8 @@ class CampaignKernel:
         campaign_id: str,
         unit_id: str,
         campaign_dir: Path,
+        *,
+        quarantine: bool = False,
     ) -> bool:
         """Verify winning attempt thermal validity and every local artifact's streaming SHA-256."""
         att_row = conn.execute(
@@ -2050,22 +2211,17 @@ class CampaignKernel:
                 continue
             art_path = Path(str(row["path"]))
             recorded_sha = row["sha256"]
-            if not art_path.is_file() or not recorded_sha:
+            exists = art_path.is_file()
+            if exists and recorded_sha and sha256_file_with_size(art_path)[0] == recorded_sha:
+                continue
+            if quarantine:
+                if exists:
+                    _quarantine_file(art_path, campaign_dir / "quarantine", prefix=f"corrupt_{unit_id}")
                 with transaction(conn, mode="IMMEDIATE"):
                     conn.execute(
-                        "UPDATE artifacts SET quarantined = 1 WHERE artifact_id = ?",
-                        (str(row["artifact_id"]),),
+                        "UPDATE artifacts SET quarantined = 1 WHERE artifact_id = ?", (row["artifact_id"],),
                     )
-                return False
-            actual_sha, _ = sha256_file_with_size(art_path)
-            if actual_sha != str(recorded_sha):
-                _quarantine_file(art_path, campaign_dir / "quarantine", prefix=f"corrupt_{unit_id}")
-                with transaction(conn, mode="IMMEDIATE"):
-                    conn.execute(
-                        "UPDATE artifacts SET quarantined = 1 WHERE artifact_id = ?",
-                        (str(row["artifact_id"]),),
-                    )
-                return False
+            return False
         return True
 
     def _build_unit_record(
@@ -2417,14 +2573,8 @@ class CampaignKernel:
 
         return next_seq, recovered_to_rerun, warnings
 
-    def _apply_from_stage_invalidation(
-        self,
-        conn: sqlite3.Connection,
-        spec: CampaignSpec,
-        campaign_id: str,
-        from_stage: str,
-        active_gen: int,
-    ) -> int:
+    @staticmethod
+    def _invalidation_stages(spec: CampaignSpec, from_stage: str) -> set[str]:
         stages = spec.resolved_stages()
         stage_ids = {s.stage_id for s in stages}
         if from_stage not in stage_ids:
@@ -2441,6 +2591,17 @@ class CampaignKernel:
                     invalidated.add(st.stage_id)
                     changed = True
 
+        return invalidated
+
+    def _apply_from_stage_invalidation(
+        self,
+        conn: sqlite3.Connection,
+        spec: CampaignSpec,
+        campaign_id: str,
+        from_stage: str,
+        active_gen: int,
+    ) -> int:
+        invalidated = self._invalidation_stages(spec, from_stage)
         new_gen = active_gen + 1
         now = _utc_now_iso()
         sorted_inv = sorted(invalidated)
@@ -2569,40 +2730,34 @@ class CampaignKernel:
                 warnings.append(rec_warn)
         return next_seq, warnings
 
+    def _sync_stage_state(self, conn: sqlite3.Connection, campaign_id: str, stage_id: str) -> None:
+        states = {
+            UnitState(row["state"]) for row in conn.execute(
+                "SELECT state FROM work_units WHERE campaign_id = ? AND stage_id = ?",
+                (campaign_id, stage_id),
+            )
+        }
+        if states <= {UnitState.SUCCEEDED, UnitState.SKIPPED}:
+            state = UnitState.SUCCEEDED
+        else:
+            state = next(candidate for candidate in (
+                UnitState.UNKNOWN_EXTERNAL, UnitState.RUNNING, UnitState.FAILED_TERMINAL,
+                UnitState.FAILED_RETRYABLE, UnitState.PENDING,
+            ) if candidate in states)
+        conn.execute(
+            """
+            UPDATE stages SET state = ?,
+                finished_at_utc = CASE WHEN ? IN ('SUCCEEDED', 'FAILED_TERMINAL') THEN ? ELSE finished_at_utc END
+            WHERE campaign_id = ? AND stage_id = ?
+            """,
+            (state, state, _utc_now_iso(), campaign_id, stage_id),
+        )
+
     def _sync_stage_states(self, conn: sqlite3.Connection, campaign_id: str) -> None:
-        now = _utc_now_iso()
-        stages = conn.execute(
-            "SELECT stage_id FROM stages WHERE campaign_id = ?",
-            (campaign_id,),
-        ).fetchall()
+        stages = conn.execute("SELECT stage_id FROM stages WHERE campaign_id = ?", (campaign_id,)).fetchall()
         with transaction(conn, mode="IMMEDIATE"):
-            for srow in stages:
-                sid = str(srow["stage_id"])
-                u_states = [
-                    str(r["state"])
-                    for r in conn.execute(
-                        "SELECT state FROM work_units WHERE campaign_id = ? AND stage_id = ?",
-                        (campaign_id, sid),
-                    ).fetchall()
-                ]
-                if not u_states:
-                    st_val = UnitState.SUCCEEDED.value
-                elif UnitState.UNKNOWN_EXTERNAL.value in u_states:
-                    st_val = UnitState.UNKNOWN_EXTERNAL.value
-                elif UnitState.RUNNING.value in u_states:
-                    st_val = UnitState.RUNNING.value
-                elif UnitState.FAILED_TERMINAL.value in u_states:
-                    st_val = UnitState.FAILED_TERMINAL.value
-                elif UnitState.FAILED_RETRYABLE.value in u_states:
-                    st_val = UnitState.FAILED_RETRYABLE.value
-                elif all(s in (UnitState.SUCCEEDED.value, UnitState.SKIPPED.value) for s in u_states):
-                    st_val = UnitState.SUCCEEDED.value
-                else:
-                    st_val = UnitState.PENDING.value
-                conn.execute(
-                    "UPDATE stages SET state = ?, finished_at_utc = CASE WHEN ? IN ('SUCCEEDED', 'FAILED_TERMINAL') THEN ? ELSE finished_at_utc END WHERE campaign_id = ? AND stage_id = ?",
-                    (st_val, st_val, now, campaign_id, sid),
-                )
+            for row in stages:
+                self._sync_stage_state(conn, campaign_id, row["stage_id"])
 
     def run(
         self,
@@ -2612,6 +2767,7 @@ class CampaignKernel:
         options: WorkflowRunOptions | None = None,
         reconcile_running_hook: ReconcileRunningHook | None = None,
         cancel_event: threading.Event | None = None,
+        stop_event: threading.Event | None = None,
         install_signal_handlers: bool = True,
         before_finalize_hook: Callable[
             [sqlite3.Connection, Path, CampaignState, Mapping[str, int]],
@@ -2666,11 +2822,32 @@ class CampaignKernel:
             pending_lock_cm = _campaign_lock(cdir, lock_wait_s=self._lock_wait_s)
             pending_lock_cm.__enter__()
             lock_cm = pending_lock_cm
-            conn = open_database(db_path, policy=SqlitePolicy(create=True, readonly=False, busy_timeout_ms=5000))
+            existing_ledger = db_path.is_file()
+            conn = open_database(db_path, policy=SqlitePolicy(create=not opts.resume, readonly=False, busy_timeout_ms=5000))
             if conn is None:
                 raise CampaignNotFoundError(campaign_id, cdir)
             conn.row_factory = sqlite3.Row
-            _init_schema(conn)
+            if existing_ledger:
+                _require_ledger_schema(conn)
+            else:
+                _init_schema(conn)
+            if existing_ledger and opts.resume and not opts.retry_failed and opts.from_stage is None:
+                cached = self._run_dry_preview(spec, campaign_id, cdir, opts)
+                current = _load_campaign_summary_from_conn(conn, cdir)
+                if (
+                    current is not None and current.state is CampaignState.SUCCEEDED
+                    and cached.counts["would_skip_cache"] == len(spec.units)
+                    and spec.workflow_type in {WorkflowType.MODEL_CEILING, WorkflowType.MODEL_ADVISOR}
+                    and all(
+                        Path(artifact.path).is_file()
+                        and sha256_file_with_size(Path(artifact.path))[0] == artifact.sha256
+                        for artifact in current.artifacts if artifact.location_type == "local"
+                    )
+                ):
+                    if opts.out_path is not None:
+                        path, warning = _write_final_summary(current, cdir, extra_out_path=opts.out_path)
+                        return replace(current, summary_path=path, receipt_warning=warning, receipt_unconfirmed=bool(warning))
+                    return current
             next_seq, quarantined_tail = recover_receipts_journal(cdir)
             _ = quarantined_tail
 
@@ -2915,7 +3092,7 @@ class CampaignKernel:
                 if _is_cancelled():
                     interrupted = True
                     break
-                if failure_count >= effective_max_failures:
+                if (stop_event is not None and stop_event.is_set()) or failure_count >= effective_max_failures:
                     break
 
                 urow = conn.execute(
@@ -2928,11 +3105,7 @@ class CampaignKernel:
                 skipped_upstream = (
                     cur_state is UnitState.SKIPPED and urow["skip_reason"] == "upstream_not_succeeded"
                 )
-                if cur_state is UnitState.SKIPPED and not skipped_upstream:
-                    continue
-                if cur_state in (UnitState.FAILED_TERMINAL, UnitState.UNKNOWN_EXTERNAL):
-                    continue
-                if cur_state is UnitState.FAILED_RETRYABLE and not opts.retry_failed:
+                if not self._resume_eligible(urow, opts):
                     continue
 
                 # Check upstream units: if any upstream failed/skipped/unknown, skip downstream cleanly.
@@ -2981,21 +3154,10 @@ class CampaignKernel:
                         )
 
                 # Compute current deterministic idempotency key incorporating upstream artifact digests.
-                up_digests = self._upstream_digests_for_unit(conn, campaign_id, unit)
-                idem_key = compute_idempotency_key(
-                    spec.workflow_type,
-                    spec.schema_version,
-                    unit.stage_id,
-                    spec.env_fingerprint_id,
-                    unit.params,
-                    up_digests,
-                )
+                idem_key = self._unit_cache_key(conn, spec, campaign_id, unit)
 
-                # Cache-hit verification gate on SUCCEEDED units: verify key + artifact SHA-256!
                 if cur_state is UnitState.SUCCEEDED:
-                    if str(urow["idempotency_key"]) == idem_key and self._verify_cached_unit_artifacts(
-                        conn, campaign_id, unit.unit_id, cdir
-                    ):
+                    if self._unit_cache_hit(conn, campaign_id, urow, idem_key, cdir, quarantine=True):
                         next_seq, rec_warn = _append_receipt_honest(
                             cdir,
                             next_seq,
@@ -3046,6 +3208,11 @@ class CampaignKernel:
                     start_utc = _utc_now_iso()
                     stage_dir = gen_dir / unit.stage_id
                     work_dir = stage_dir / unit.unit_id
+                    if (
+                        spec.workflow_type in {WorkflowType.MODEL_CEILING, WorkflowType.MODEL_ADVISOR}
+                        or unit.stage_id in {"primitive_fit", "sim_reconcile"}
+                    ):
+                        work_dir /= attempt_id
                     work_dir.mkdir(parents=True, exist_ok=True)
 
                     with transaction(conn, mode="IMMEDIATE"):
@@ -3303,6 +3470,7 @@ class CampaignKernel:
                     skip_reason = "executor_skipped" if res_state is UnitState.SKIPPED else None
                     thermal_int = None if result.thermal_valid is None else (1 if result.thermal_valid else 0)
                     eff_remote_job = result.remote_job_id or pre_dispatch_job_id[0]
+                    domain = result.domain_result
                     summary_json = canonical_bytes(_normalize_value(result.summary, strip_volatile=False)).decode("ascii")
 
                     with transaction(conn, mode="IMMEDIATE"):
@@ -3349,17 +3517,19 @@ class CampaignKernel:
                             SET state = ?, skip_reason = COALESCE(?, skip_reason),
                                 last_error_code = ?, last_error_class = ?, last_error_message = ?,
                                 reconcile_hint_json = COALESCE(?, reconcile_hint_json),
-                                result_summary_json = ?, updated_at_utc = ?
+                                result_summary_json = ?, domain_verdict = ?, domain_exit_code = ?, updated_at_utc = ?
                             WHERE campaign_id = ? AND unit_id = ?
                             """,
                             (
                                 res_state.value,
                                 skip_reason,
-                                result.error_code,
+                                domain.error_code if domain else result.error_code,
                                 res_class.value if res_class is not None else None,
-                                result.message[:2048] if result.message else None,
+                                (domain.message if domain else result.message)[:2048],
                                 hint_json,
                                 summary_json,
+                                domain.verdict if domain else None,
+                                domain.exit_code if domain else None,
                                 finish_utc,
                                 campaign_id,
                                 unit.unit_id,
@@ -3369,6 +3539,7 @@ class CampaignKernel:
                             "UPDATE campaigns SET total_card_seconds = total_card_seconds + ?, updated_at_utc = ? WHERE campaign_id = ?",
                             (result.card_seconds, finish_utc, campaign_id),
                         )
+                        self._sync_stage_state(conn, campaign_id, unit.stage_id)
 
                     next_seq, unit_rec_warn = _append_receipt_honest(
                         cdir,
@@ -3395,6 +3566,8 @@ class CampaignKernel:
 
                     if _is_cancelled():
                         interrupted = True
+                        break
+                    if stop_event is not None and stop_event.is_set():
                         break
 
                     if res_state is UnitState.SUCCEEDED or res_state is UnitState.SKIPPED:
@@ -3476,11 +3649,45 @@ class CampaignKernel:
                 err_code = "MAX_FAILURES_REACHED"
                 err_msg = f"Stopped after reaching max_failures={effective_max_failures}."
 
+            domain_row = conn.execute(
+                """
+                SELECT unit_id, domain_verdict, domain_exit_code, last_error_code, last_error_message
+                FROM work_units
+                WHERE campaign_id = ? AND domain_verdict IS NOT NULL
+                  AND state IN ('SUCCEEDED', 'FAILED_RETRYABLE')
+                ORDER BY (domain_verdict = 'partial') DESC, (domain_verdict = 'ok') DESC, unit_order DESC LIMIT 1
+                """,
+                (campaign_id,),
+            ).fetchone()
+            if interrupted or final_state in {CampaignState.FAILED, CampaignState.NEEDS_RECONCILE}:
+                domain_row = None
+            domain_verdict = domain_row["domain_verdict"] if domain_row else None
+            domain_exit = domain_row["domain_exit_code"] if domain_row else None
+            if final_state is CampaignState.PARTIAL and domain_verdict != DomainVerdict.PARTIAL:
+                domain_row = domain_verdict = domain_exit = None
+            if domain_exit is not None:
+                final_exit = ExitCode(domain_exit)
+                err_code = domain_row["last_error_code"]
+                err_msg = domain_row["last_error_message"]
+            elif not interrupted and final_state is not CampaignState.SUCCEEDED:
+                failure = conn.execute(
+                    """
+                    SELECT last_error_code, last_error_message FROM work_units
+                    WHERE campaign_id = ? AND state IN ('FAILED_TERMINAL', 'FAILED_RETRYABLE')
+                    ORDER BY state = 'FAILED_TERMINAL' DESC, unit_order LIMIT 1
+                    """,
+                    (campaign_id,),
+                ).fetchone()
+                if failure and final_state is not CampaignState.NEEDS_RECONCILE:
+                    err_code, err_msg = failure
+
             hook_artifacts: tuple[ArtifactRecord, ...] = ()
             if before_finalize_hook is not None and not interrupted:
                 try:
                     hook_artifacts = tuple(before_finalize_hook(conn, cdir, final_state, counts) or ())
-                except BaseException as hook_exc:
+                except TimeoutError:
+                    raise
+                except (MindieCoreError, OSError, ValueError, sqlite3.Error) as hook_exc:
                     hook_code = str(getattr(hook_exc, "error_code", None) or type(hook_exc).__name__)
                     hook_msg = str(hook_exc)[:2048]
                     with transaction(conn, mode="IMMEDIATE"):
@@ -3507,15 +3714,28 @@ class CampaignKernel:
                             (campaign_id, h_art.kind),
                         )
                     _insert_artifacts(conn, campaign_id, hook_artifacts)
+                domain_artifact = None
+                if domain_row:
+                    art = conn.execute(
+                        """
+                        SELECT sha256 FROM artifacts WHERE campaign_id = ? AND quarantined = 0
+                          AND (kind = 'ceiling_report' OR (unit_id = ? AND kind IN ('advisor_report', 'ceiling_cell')))
+                        ORDER BY unit_id IS NOT NULL LIMIT 1
+                        """,
+                        (campaign_id, domain_row["unit_id"]),
+                    ).fetchone()
+                    domain_artifact = art[0] if art else None
                 conn.execute(
                     """
                     UPDATE campaigns
                     SET state = ?, updated_at_utc = ?,
                         finished_at_utc = CASE WHEN ? IN ('SUCCEEDED', 'FAILED', 'ABORTED') THEN ? ELSE finished_at_utc END,
-                        last_error_code = ?, last_error_message = ?
+                        last_error_code = ?, last_error_message = ?, domain_verdict = ?,
+                        domain_exit_code = ?, domain_artifact_sha256 = ?, active_controller_pid = NULL
                     WHERE campaign_id = ?
                     """,
-                    (final_state.value, done_utc, final_state.value, done_utc, err_code, err_msg, campaign_id),
+                    (final_state.value, done_utc, final_state.value, done_utc, err_code, err_msg,
+                     domain_verdict, domain_exit, domain_artifact, campaign_id),
                 )
             if cooperative_abort_reason is not None:
                 _clear_cancel_request(cdir)
@@ -3554,22 +3774,9 @@ class CampaignKernel:
             assert summary is not None
             sum_path, sum_warn = _write_final_summary(summary, cdir, extra_out_path=opts.out_path)
             merged_warn = _merge_warnings(pre_sum_warn, sum_warn)
-            return CampaignSummary(
-                campaign_id=summary.campaign_id,
-                workflow_type=summary.workflow_type,
-                state=summary.state,
-                exit_code=final_exit,
-                counts=summary.counts,
-                artifacts=summary.artifacts,
-                summary_path=sum_path or summary.summary_path,
-                state_dir=summary.state_dir,
-                receipt_warning=merged_warn,
-                receipt_unconfirmed=merged_warn is not None,
-                error_code=summary.error_code,
-                message=summary.message,
-                unknown_unit_ids=summary.unknown_unit_ids,
-                resume_command=summary.resume_command,
-                reconcile_commands=summary.reconcile_commands,
+            return replace(
+                summary, summary_path=sum_path or summary.summary_path,
+                receipt_warning=merged_warn, receipt_unconfirmed=merged_warn is not None,
             )
         finally:
             if gen_lease is not None:

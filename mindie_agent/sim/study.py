@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Finite candidate studies built from the ordinary public modeling paths.
+"""Finite candidate studies built on the canonical origin spine.
 
 [Role] Connect operator screening, graph composition and serving constraints.
 [Invariants] Costs keep their boundaries. Rankings compare declared equal work,
@@ -21,24 +21,54 @@ from __future__ import annotations
 
 import json
 import math
-from collections import Counter
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import fields
 from hashlib import sha256
+from typing import Protocol, TypeAlias
 
+from mindie_agent.contracts.ir.types import AccuracyTier
 from mindie_agent.core.dfx_progress import ProgressTracker
+from mindie_agent.sim.ir.origin_receipt import StepSummaryMetrics
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.program.primitives import PrimitiveStore
+from mindie_agent.sim.prediction.structure import parse_case
+from mindie_agent.sim.schema.json_codec import declared_field
+from mindie_agent.sim.schema.json_wire import (
+    JsonNull,
+    JsonObject,
+    JsonTree,
+    JsonValue,
+    PlainJsonValue,
+    is_wire_null,
+    normalize_json_object,
+    plain_json_object,
+    plain_json_value,
+    project_json,
+    wire_array,
+    wire_integer,
+    wire_mapping,
+    wire_number,
+)
 
+from .cohort_accuracy import (
+    TIER2_IN_DOMAIN_STEP,
+    TIER3_BLIND_OOD,
+    StepObservation,
+    exposed_step_us,
+    grade_step_cohort,
+)
 from .coverage import model_coverage
-from .prediction.api import predict
-from .prediction.execution.dispatch import cohorts
-from .prediction.graph_analysis import graph_costs
-from .prediction.network.analysis import attribute_program
-from .prediction.operator_analysis import operator_costs, target_graphs
-from .prediction.operators.recipe_book import recipe_book_from_mapping
-from .prediction.structure import parse_case
-from .schema.case import Software
+from .hub.spine import CanonicalOriginSpine
+from .prediction.network import attribution
+from .public.api_support import compile_origin_step, evaluate_origin_step
+from .public.reporting import project_origin_operator_report
+from .public.sdk import evaluate_service
+from .schema.case import Case, Software
+from .schema.common import ModelingError
 from .schema.device_input import merge_device_inputs
 from .schema.model import LayerPlan, ModelSpec
+from .schema.operators import operator_choice
 from .schema.parallel import (
     _CP_PHASES,
     _CP_PLAN_ALIASES,
@@ -46,6 +76,11 @@ from .schema.parallel import (
     PARALLEL_SWITCHES,
     ParallelSpec,
 )
+from .schema.step import Phase, ReplayOptions, Scope, StepRequest
+
+_StudyRow: TypeAlias = dict[str, JsonTree]
+_CandidateInput: TypeAlias = Mapping[str, JsonTree | Case]
+_ObservedSteps: TypeAlias = Mapping[str, Mapping[str, StepObservation | Mapping[str, JsonTree]]]
 
 _PARALLEL_ALIAS_GROUPS = (
     ("tp", "tensor_parallel_size"),
@@ -56,31 +91,32 @@ _PARALLEL_ALIAS_GROUPS = (
     ("pcp", "prefill_context_parallel_size"),
     ("cp_plan", "context_parallel_plan"),
     ("external_dp", "external_data_parallel_size"),
-    ("linear_proj_tp", "kda_proj_tp"),
 )
 
 
-def _fingerprint(value):
-    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+def _fingerprint(value: JsonTree) -> str:
+    return sha256(json.dumps(plain_json_value(project_json(value)), sort_keys=True, separators=(",", ":"),
                              allow_nan=False).encode()).hexdigest()
 
 
-def _merge(base, updates):
+def _merge(base: JsonObject, updates: JsonObject) -> JsonObject:
     """Mappings merge recursively; sequences and scalars replace explicitly."""
     result = deepcopy(base)
     for key, value in updates.items():
-        result[key] = (_merge(result[key], value)
-                       if isinstance(value, dict) and isinstance(result.get(key), dict)
+        previous = result.get(key)
+        result[key] = (_merge(previous, value) if isinstance(previous, dict) and isinstance(value, dict)
                        else deepcopy(value))
     return result
 
 
-def _model_identity(case):
-    model = case.model.to_dict()
+def _model_identity(case: Case) -> str:
+    model = plain_json_object(case.model.to_dict())
     model.pop("name", None)
-    metadata = model.pop("metadata", {})
-    if metadata.get("model_coverage") == "partial":
-        model["coverage_identity"] = {key: metadata.get(key) for key in (
+    model.pop("metadata", None)
+    if declared_field(case.model.metadata, "model_coverage").value_or(JsonNull.NULL) == "partial":
+        model["coverage_identity"] = {
+            key: plain_json_value(declared_field(case.model.metadata, key).value_or(JsonNull.NULL))
+            for key in (
             "model_coverage", "unmodeled_features", "degraded_submodules",
             "unrecognized_config_fields", "unconsumed_config_fields",
             "declared_quantization", "source_model_type",
@@ -88,12 +124,12 @@ def _model_identity(case):
     return _fingerprint(model)
 
 
-def _hf_model(model):
+def _hf_model(model: JsonObject) -> bool:
     return "layer_plans" not in model and any(
         key in model for key in ("model_type", "architectures", "text_config", "hf_config"))
 
 
-def _hf_fields(base, updates):
+def _hf_fields(base: JsonObject, updates: JsonObject) -> JsonObject:
     """Apply aliases using this native config's spelling, without rewriting it."""
     from .catalog.hf_config import ALIASES
     result = deepcopy(updates)
@@ -115,7 +151,7 @@ def _hf_fields(base, updates):
     return result
 
 
-def _hf_override(base, updates):
+def _hf_override(base: JsonObject, updates: JsonObject) -> JsonObject:
     """Model overrides describe the text body even when HF wraps its config."""
     base, updates = deepcopy(base), _hf_fields(base, updates)
     wrapper = next((key for key in ("hf_config", "text_config") if key in base), None)
@@ -124,9 +160,9 @@ def _hf_override(base, updates):
     if wrapper == "hf_config":
         # Existing simulator overrides remain at their explicit outer boundary;
         # do not move a new value under an older outer value that still wins.
-        normalized = {}
+        normalized: JsonObject = {}
         for key, value in updates.items():
-            canonical = next(iter(ModelSpec.canonical_fields({key: value})))
+            canonical = next(iter(ModelSpec.canonicalize_fields({key: value})))
             normalized[canonical if canonical in base else key] = value
         updates = normalized
         if "quantization" in updates and "quant" not in updates:
@@ -136,33 +172,44 @@ def _hf_override(base, updates):
     outer = ({"name", "quant", "quantization", "metadata", "auxiliary", "layer_overrides"}
              if wrapper == "hf_config" else {"name", "vision_config", "architectures"})
     if wrapper == "hf_config":
-        outer |= base.keys() - {wrapper}
+        outer.update(key for key in base if key != wrapper)
     body = {key: value for key, value in updates.items() if key not in outer | {wrapper}}
-    nested = updates.get(wrapper, {})
+    nested = wire_mapping(updates.get(wrapper, {}), "study_model_overrides_require_mapping")
     overlap = body.keys() & nested.keys()
     if overlap:
         raise ValueError("ambiguous_hf_override_paths:" + ",".join(sorted(overlap)))
     result = _merge(base, {key: value for key, value in updates.items() if key in outer})
-    result[wrapper] = _hf_override(base[wrapper], {**body, **nested})
+    result[wrapper] = _hf_override(wire_mapping(base[wrapper], "study_model_requires_mapping"), {**body, **nested})
     return result
 
 
-def _case_input(raw, *, hf_model=False):
+class _NamedField(Protocol):
+    @property
+    def name(self) -> str: ...
+
+
+def _case_input(raw: JsonObject, *, hf_model: bool = False) -> JsonObject:
     """Canonicalize aliases before merging a partial candidate override."""
     result = deepcopy(raw)
-    if "model" in result and not (hf_model or _hf_model(result["model"])):
-        result["model"] = ModelSpec.canonical_fields(result["model"])
+    if "model" in result and not hf_model:
+        model = wire_mapping(result["model"], "study_model_requires_mapping")
+        if not _hf_model(model):
+            result["model"] = ModelSpec.canonicalize_fields(model)
     if "machine" in result:
-        machine = result["machine"]
+        machine = wire_mapping(result["machine"], "study_machine_requires_mapping")
         if "device" in machine:
-            machine["device"] = merge_device_inputs(machine["device"])
+            machine["device"] = merge_device_inputs(wire_mapping(machine["device"], "study_device_requires_mapping"))
         for field in ("devices", "dies"):
             if field in machine:
-                machine[field] = [merge_device_inputs(device) for device in machine[field]]
-    if "runtime" in result and isinstance(result["runtime"], dict):
-        runtime = result["runtime"]
+                machine[field] = [
+                    merge_device_inputs(wire_mapping(device, "study_device_requires_mapping"))
+                    for device in wire_array(machine[field], "study_devices_require_array")
+                ]
+    runtime = result.get("runtime")
+    if isinstance(runtime, dict):
         parallel = Software.parallel_mapping(runtime)
-        for key in ({field.name for field in fields(ParallelSpec)}
+        parallel_fields: Sequence[_NamedField] = fields(ParallelSpec)
+        for key in ({field.name for field in parallel_fields}
                     | set(PARALLEL_AXIS_ALIASES) | set(PARALLEL_SWITCHES)):
             runtime.pop(key, None)
         if parallel:
@@ -170,7 +217,7 @@ def _case_input(raw, *, hf_model=False):
     return result
 
 
-def _reconcile_parallel_override(raw_parallel: dict, upd_parallel: dict) -> None:
+def _reconcile_parallel_override(raw_parallel: JsonObject, upd_parallel: JsonObject) -> None:
     """Clear conflicting parallel aliases and stale derived CP plan keys before merge."""
     for group in _PARALLEL_ALIAS_GROUPS:
         present = [key for key in group if key in upd_parallel]
@@ -199,7 +246,7 @@ def _reconcile_parallel_override(raw_parallel: dict, upd_parallel: dict) -> None
     elif upd_has_phase:
         base_plan = raw_parallel.get("cp_plan", raw_parallel.get("context_parallel_plan"))
         resolved = _CP_PLAN_ALIASES.get(str(base_plan or "").strip().lower())
-        if resolved in _CP_PHASES:
+        if resolved is not None and resolved in _CP_PHASES:
             base_prefill, base_decode = _CP_PHASES[resolved]
             raw_parallel.setdefault("prefill_cp_plan", base_prefill)
             raw_parallel.setdefault("decode_cp_plan", base_decode)
@@ -212,20 +259,24 @@ def _reconcile_parallel_override(raw_parallel: dict, upd_parallel: dict) -> None
             raw_parallel.pop(key, None)
 
 
-def _override_case(raw, updates):
-    hf = _hf_model(raw.get("model", {}))
+def _override_case(raw: JsonObject, updates: JsonObject) -> JsonObject:
+    hf = _hf_model(wire_mapping(raw.get("model", {}), "study_model_requires_mapping"))
     raw, updates = _case_input(raw), _case_input(updates, hf_model=hf)
+    model = wire_mapping(raw.get("model", {}), "study_model_requires_mapping")
+    changes = wire_mapping(updates.get("model", {}), "study_model_overrides_require_mapping")
     if hf and "model" in updates:
-        updates["model"] = _hf_override(raw["model"], updates["model"])
-    model, changes = raw.get("model", {}), updates.get("model", {})
+        changes = _hf_override(model, changes)
+        updates["model"] = changes
     if model.get("layer_plans") and "layer_plans" not in changes:
-        plan_fields = {field.name for field in fields(LayerPlan)} | {"layers", "mla"}
+        fields_in_plan: Sequence[_NamedField] = fields(LayerPlan)
+        plan_fields = {field.name for field in fields_in_plan} | {"layers", "mla"}
         shadowed = {key for key in changes.keys() & plan_fields if changes[key] != model.get(key)}
         if shadowed:
             raise ValueError("study_override_requires_explicit_layer_plans:" +
                              ",".join(sorted(shadowed)))
-    raw_parallel = raw.get("runtime", {}).get("parallel") if isinstance(raw.get("runtime"), dict) else None
-    upd_parallel = updates.get("runtime", {}).get("parallel") if isinstance(updates.get("runtime"), dict) else None
+    raw_runtime, upd_runtime = raw.get("runtime"), updates.get("runtime")
+    raw_parallel = raw_runtime.get("parallel") if isinstance(raw_runtime, dict) else None
+    upd_parallel = upd_runtime.get("parallel") if isinstance(upd_runtime, dict) else None
     if isinstance(raw_parallel, dict) and isinstance(upd_parallel, dict):
         _reconcile_parallel_override(raw_parallel, upd_parallel)
     result = _merge(raw, updates)
@@ -236,54 +287,73 @@ def _override_case(raw, updates):
     return result
 
 
-def _summarize_operators(rows, total, top):
-    families, implementations, work = {}, {}, Counter()
-    calibration = set()
-    for row in rows:
-        op, count = row["operator"], row["occurrences"]
-        family_key = op["family"], op["recipe"]
-        group = families.setdefault(family_key, {
-            "family": op["family"], "recipe": op["recipe"],
-            "occurrences": 0, "isolated_ms": 0.0,
-        })
-        group["occurrences"] += count
-        group["isolated_ms"] += row["total_ms"]
-        implementation = row["program"], op.get("source_boundary", "")
-        entry = implementations.setdefault(implementation, {
-            "program": implementation[0], "source_boundary": implementation[1],
-            "occurrences": 0, "isolated_ms": 0.0,
-        })
-        entry["occurrences"] += count
-        entry["isolated_ms"] += row["total_ms"]
-        calibration.add(row["basis"]["calibration"])
+def _summarize_operators(rows: Sequence[JsonValue], total: float, top: int, *, isolated: bool) -> _StudyRow:
+    duration_field = "isolated_ms" if isolated else "duration_ms"
+    families: dict[tuple[str, str], tuple[int, float]] = {}
+    implementations: dict[tuple[str, str], tuple[int, float]] = {}
+    work: dict[str, int | float] = {}
+    calibration: set[str] = set()
+    occurrences = 0
+    for value in rows:
+        row = wire_mapping(value, "study_operator_row_invalid")
+        op = wire_mapping(row["operator"], "study_operator_invalid")
+        count = wire_integer(row["occurrences"], "study_occurrences_invalid")
+        duration = wire_number(row["total_ms"], "study_operator_duration_invalid")
+        occurrences += count
+        family = str(op["family"]), str(op["recipe"])
+        prior_count, prior_duration = families.get(family, (0, 0.0))
+        families[family] = prior_count + count, prior_duration + duration
+        implementation = str(row["program"]), str(op.get("source_boundary", ""))
+        prior_count, prior_duration = implementations.get(implementation, (0, 0.0))
+        implementations[implementation] = prior_count + count, prior_duration + duration
+        basis = wire_mapping(row["basis"], "study_operator_basis_invalid")
+        calibration.add(str(basis["calibration"]))
         for field in ("flops", "vector_ops", "hbm_bytes", "link_bytes"):
-            work[field] += op[field] * count
-    ranked = sorted(families.values(), key=lambda row: -row["isolated_ms"])
+            magnitude = op[field]
+            if not isinstance(magnitude, (int, float)):
+                raise ModelingError(f"study_operator_work_invalid:{field}")
+            work[field] = work.get(field, 0) + magnitude * count
+    def duration_order(item: tuple[tuple[str, str], tuple[int, float]]) -> float:
+        return -item[1][1]
+
+    ranked = sorted(families.items(), key=duration_order)
+    top_rows: list[_StudyRow] = []
     cumulative = 0.0
-    for row in ranked:
-        cumulative += row["isolated_ms"]
-        row["share"] = row["isolated_ms"] / total if total else 0
-        row["cumulative_share"] = cumulative / total if total else 0
+    for (family_name, recipe), (count, duration) in ranked[:top]:
+        cumulative += duration
+        top_rows.append({
+            "family": family_name, "recipe": recipe, "occurrences": count,
+            duration_field: duration, "share": duration / total if total else 0,
+            "cumulative_share": cumulative / total if total else 0,
+        })
     return {
         "operator_sum_ms": total,
-        "operator_occurrences": sum(row["occurrences"] for row in rows),
+        "operator_occurrences": occurrences,
         "physical_groups": len(rows), "work": dict(work),
-        "family_count": len(ranked), "top_families": ranked[:top],
-        "omitted_family_cost_ms": sum(row["isolated_ms"] for row in ranked[top:]),
-        "implementations": list(implementations.values()),
+        "family_count": len(ranked), "top_families": top_rows,
+        "omitted_family_cost_ms": sum(duration for _, (_, duration) in ranked[top:]),
+        "implementations": [
+            {"program": program, "source_boundary": boundary, "occurrences": count, duration_field: duration}
+            for (program, boundary), (count, duration) in implementations.items()
+        ],
         "calibration": sorted(calibration),
-        "interpretation": "isolated_cost_concentration_not_graph_sensitivity_or_measured_error",
+        "interpretation": ("isolated_cost_concentration_not_graph_sensitivity_or_measured_error" if isolated
+                           else "operator_duration_concentration_in_canonical_graph"),
     }
 
 
-def _probe(case, probe, *, level, primitives, top, include_submission, tracker=None):
-    unknown = probe.keys() - {"id", "phase", "tokens", "context", "sequences",
-                              "scope", "media_tokens_per_sequence", "apply_body_defaults"}
+def _probe(
+    case: Case, probe: JsonObject, *, level: str, primitives: PrimitiveStore | None,
+    top: int, include_submission: bool, tracker: ProgressTracker | None = None,
+) -> tuple[_StudyRow, StepSummaryMetrics | None]:
+    allowed = {"id", "phase", "tokens", "context", "sequences",
+               "scope", "media_tokens_per_sequence", "apply_body_defaults"}
+    unknown = probe.keys() - allowed
     if unknown:
         raise ValueError("unknown_study_probe_fields:" + ",".join(sorted(unknown)))
     if not {"phase", "tokens"} <= probe.keys():
         raise ValueError("study_probe_requires_phase_and_tokens")
-    geometry = {key: probe[key] for key in
+    geometry: JsonObject = {key: probe[key] for key in
                 ("phase", "tokens", "context", "sequences", "scope", "media_tokens_per_sequence", "apply_body_defaults")
                 if key in probe}
     geometry.setdefault("sequences", 1)
@@ -291,75 +361,98 @@ def _probe(case, probe, *, level, primitives, top, include_submission, tracker=N
     geometry.setdefault("scope", "model")
     if tracker is not None:
         tracker.stage("lower_subgraph", carry_items=True)
-    graphs = target_graphs(case, **geometry)
-    from .prediction.body_defaults import consume_target_declaration
-    case = consume_target_declaration(case, graphs)
-    book = recipe_book_from_mapping(case.runtime.kernels)
+    if "apply_body_defaults" in geometry and geometry["apply_body_defaults"] is False:
+        raise ModelingError("canonical_study_body_default_override_unavailable")
+    media = geometry.get("media_tokens_per_sequence", JsonNull.NULL)
+    phase: Phase = operator_choice(str(geometry["phase"]),
+                            ("prefill", "decode", "denoise_step", "text_encode", "vae_decode", "vision_encode"))
+    scope: Scope = operator_choice(str(geometry["scope"]), ("model", "body"))
+    sequences = wire_integer(geometry["sequences"], "study_probe_sequences_invalid")
+    tokens = wire_integer(geometry["tokens"], "study_probe_tokens_invalid")
+    context = wire_integer(geometry["context"], "study_probe_context_invalid")
+    request = StepRequest(
+        phase=phase, tokens=tokens, context=context, scope=scope, sequences=sequences,
+        media_tokens_per_sequence=(EMPTY_SLOT if is_wire_null(media) else
+                                   Slot.of(wire_integer(media, "study_probe_media_tokens_invalid"))),
+    )
+    spine, _, logical, plan = compile_origin_step(case, request, primitives=primitives)
     if tracker is not None:
         tracker.stage("evaluate_cases", carry_items=True)
-    if level == "graph":
-        report = graph_costs(
-            case, graphs, recipes=book, primitives=primitives,
-            external_inputs={"analysis_input": 0} if geometry["scope"] == "body" else None,
-            include_submission=include_submission,
-        )
-        isolated = report["isolated"]
-        rows, total = isolated["operators"], isolated["operator_sum_ms"]
+    receipt = evaluate_origin_step(spine, plan, request, ReplayOptions())
+    replicas = tuple(replica for replica, _ in logical.nodes_by_rank)
+    operator_report = project_origin_operator_report(plan, receipt)
+    operator_sum = operator_report["operator_sum_ms"]
+    if not isinstance(operator_sum, (int, float)) or isinstance(operator_sum, bool):
+        raise ModelingError("study_operator_sum_not_numeric")
+    total = float(operator_sum)
+    is_graph = level == "graph"
+    step_summary = receipt.summary if is_graph else None
+    graph: _StudyRow | None
+    if step_summary is not None:
+        device_span_ms = step_summary.step_span_us / 1000.0
+        boundary = "host_result_ready" if include_submission else "device_span"
+        duration = device_span_ms
+        if include_submission:
+            # The canonical step already schedules framework dispatch and launch work.
+            submission = plan.execution_envelope.value.runner_schedule.submission
+            duration += submission.scheduler_ms + submission.completion_ms
         graph = {
-            "duration_ms": report["duration_ms"], "boundary": report["boundary"],
-            "replay_scope": report["replay_scope"],
-            "plan_mode": "reselected_case",
-            "attribution": attribute_program(report, (report.get("isolated") or {}).get("operators")),
-            "bounds": {**report["bounds"], "precedence": {
-                key: value for key, value in report["bounds"]["precedence"].items()
-                if key != "operators"}},
-            "resources": report["resources"],
-            "execution": {key: report["execution"][key]
-                          for key in ("live_tasks", "live_programs", "peak_live_tasks")},
+            "duration_ms": device_span_ms,
+            "boundary": "canonical_origin_step", "plan_mode": "reselected_case",
+            "replay": {"duration_ms": duration, "boundary": boundary},
+            "physical_plan_sha256": receipt.physical_plan_sha256, "receipt_sha256": receipt.receipt_sha256,
+            "fits_hbm": receipt.memory.fits_hbm,
+            "bounds": {"resource_ms": step_summary.l_star_resource_cut_us / 1000,
+                       "critical_path_ms": step_summary.l_star_critical_path_us / 1000},
+            "exposed_us": exposed_step_us(step_summary),
+            "idle_or_wait_ns": step_summary.idle_or_wait_ns,
         }
     else:
-        isolated = operator_costs(case, graphs, recipes=book, primitives=primitives)
-        rows, total = isolated["operators"], isolated["operator_sum_ms"]
         graph = None
-    summary = _summarize_operators(rows, total, top)
-    logical_work = {
+        boundary, duration = "sum_of_isolated_device_programs", total
+    operators = wire_array(operator_report["operators"], "study_operators_require_array")
+    summary = _summarize_operators(operators, total, top, isolated=not is_graph)
+    logical_work: _StudyRow = {
         "model": _model_identity(case),
         "phase": geometry["phase"], "tokens_per_sequence": geometry["tokens"],
         "context": geometry["context"], "scope": geometry["scope"],
-        "sequences_in_cohort": geometry["sequences"] * len(graphs),
+        "sequences_in_cohort": sequences * len(replicas),
         "media_tokens_per_sequence": geometry.get("media_tokens_per_sequence"),
         "routing": case.runtime.routing,
     }
     return {
-        "status": "modeled", "geometry": geometry, "replicas": list(graphs),
-        **model_coverage(case.model),
+        "status": "modeled", "geometry": geometry, "replicas": list(replicas),
+        **normalize_json_object(model_coverage(case.model)),
         "deployment_scope": "first_independent_dp_cohort",
-        "physical_devices": len(graphs) * case.runtime.parallel.tp *
+        "physical_devices": len(replicas) * case.runtime.parallel.tp *
                             case.runtime.parallel.pp * case.runtime.parallel.pcp,
         "logical_work": logical_work, "workload_key": _fingerprint(logical_work),
         "operators": summary, "graph": graph,
-        "operator_isolation": (None if graph is not None else
-                               isolated["cross_dp_transport_isolation"]),
-        "operator_isolation_signature": (None if graph is not None else
-                                         isolated["transport_isolation_signature"]),
-        "boundary": graph["boundary"] if graph else "sum_of_isolated_device_programs",
-        "duration_ms": graph["duration_ms"] if graph else total,
-    }
+        "operator_isolation": None if is_graph else operator_report["cross_dp_transport_isolation"],
+        "operator_isolation_signature": None if is_graph else operator_report["transport_isolation_signature"],
+        "boundary": boundary,
+        "duration_ms": duration,
+    }, step_summary
 
 
-
-def _work_total(row):
-    work = ((row.get("operators") or {}).get("work") or {})
+def _work_total(row: _StudyRow) -> float:
+    operators = row.get("operators")
+    if not isinstance(operators, Mapping):
+        return 0.0
+    work = operators.get("work")
+    if not isinstance(work, Mapping):
+        return 0.0
     return sum(float(value) for value in work.values()
                if isinstance(value, (int, float)) and not isinstance(value, bool))
 
 
-def _normalize_ranking_row(row):
+def _normalize_ranking_row(row: _StudyRow) -> _StudyRow:
     """Reject positive-work rows whose modeled duration is zero, negative or non-finite."""
     if row.get("status") != "modeled":
         return row
     try:
-        duration = float(row.get("duration_ms"))
+        value = row.get("duration_ms")
+        duration = float(value) if isinstance(value, (int, float, str)) else float("nan")
     except (TypeError, ValueError):
         duration = float("nan")
     work = _work_total(row)
@@ -385,46 +478,100 @@ def _normalize_ranking_row(row):
     return row
 
 
-def _rankings(evaluations):
-    groups = {}
+def _rankings(evaluations: Sequence[_StudyRow]) -> list[_StudyRow]:
+    groups: dict[tuple[str, str, str, str | None, str | None], list[_StudyRow]] = {}
     for row in evaluations:
         row = _normalize_ranking_row(row)
         if row["status"] != "modeled":
             continue
-        key = (row["probe"], row["workload_key"], row["boundary"],
-               row["operator_isolation"], row["operator_isolation_signature"])
+        isolation = row["operator_isolation"]
+        signature = row["operator_isolation_signature"]
+        key = (str(row["probe"]), str(row["workload_key"]), str(row["boundary"]),
+               None if isolation is None else str(isolation), None if signature is None else str(signature))
         groups.setdefault(key, []).append(row)
-    result = []
+    result: list[_StudyRow] = []
     for (probe, workload, boundary, isolation, signature), members in groups.items():
         ranked = [row for row in members if not row.get("zero_work_noop")]
         if not ranked:
             ranked = members
-        ordered = sorted(ranked, key=lambda row: row["ranking_duration_ms"])
-        best = ordered[0]["ranking_duration_ms"]
+        ordered = sorted(ranked, key=_ranking_duration)
+        best = _ranking_duration(ordered[0])
         result.append({
             "probe": probe, "workload_key": workload, "boundary": boundary,
             "operator_isolation": isolation,
             "operator_isolation_signature": signature,
             "plan_selection": "reselected_case_per_candidate",
             "status": "ranked" if len(ordered) > 1 else "single_candidate",
+            "winner": ordered[0]["candidate"],
             "candidates": [{
-                "candidate": row["candidate"], "duration_ms": row["ranking_duration_ms"],
+                "candidate": row["candidate"], "duration_ms": duration,
                 "physical_devices": row["physical_devices"],
-                "ratio_to_fastest": row["ranking_duration_ms"] / best if best else
-                                    (1 if row["ranking_duration_ms"] == 0 else None),
-            } for row in ordered],
+                "ratio_to_fastest": duration / best if best else (1 if duration == 0 else None),
+            } for row in ordered for duration in (_ranking_duration(row),)],
         })
     return result
 
 
-def study(candidates, probes, *, level="operators", serving=False, primitives=None,
-          top_families=12, include_submission=False, max_evaluations=64,
-          tracker: ProgressTracker | None = None):
+def _ranking_duration(row: _StudyRow) -> float:
+    duration = row["ranking_duration_ms"]
+    if not isinstance(duration, (int, float)):
+        raise ModelingError("study_ranking_duration_invalid")
+    return float(duration)
+
+
+def _study_observations(
+    observed_steps: _ObservedSteps,
+    candidate_ids: set[str],
+    probe_ids: set[str],
+) -> dict[tuple[str, str], StepObservation]:
+    observations: dict[tuple[str, str], StepObservation] = {}
+    for candidate_id, observed_probes in observed_steps.items():
+        if not isinstance(observed_probes, Mapping):
+            raise ValueError("study_observed_steps_require_candidate_probe_mapping")
+        if candidate_id not in candidate_ids or observed_probes.keys() - probe_ids:
+            raise ValueError("study_observation_target_unknown")
+        for probe_id, observation in observed_probes.items():
+            if isinstance(observation, Mapping):
+                if observation.keys() != {"step_span_us", "exposed_us"}:
+                    raise ValueError("study_observation_requires_step_span_us_and_exposed_us")
+                observed = normalize_json_object(observation)
+                exposed = wire_mapping(observed["exposed_us"], "invalid_observed_exposed_us")
+                observation = StepObservation(
+                    wire_number(observed["step_span_us"], "invalid_observed_step_span"),
+                    {kind: wire_number(value, "invalid_observed_exposed_us") for kind, value in exposed.items()},
+                )
+            if not isinstance(observation, StepObservation):
+                raise ValueError("study_observation_requires_step_observation")
+            observations[candidate_id, probe_id] = observation
+    return observations
+
+
+def _study_ids(items: Sequence[_CandidateInput], kind: str) -> tuple[str, ...]:
+    ids: list[str] = []
+    for item in items:
+        identity = item.get("id")
+        if not isinstance(identity, str) or not identity:
+            raise ValueError(f"study_{kind}_requires_nonempty_id")
+        ids.append(identity)
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"duplicate_study_{kind}_id")
+    return tuple(ids)
+
+
+def study(
+    candidates: Sequence[_CandidateInput], probes: Sequence[Mapping[str, JsonTree]], *,
+    level: str = "operators", serving: bool = False, primitives: PrimitiveStore | None = None,
+    top_families: int = 12, include_submission: bool = False, max_evaluations: int = 64,
+    tracker: ProgressTracker | None = None, observed_steps: _ObservedSteps | None = None,
+    accuracy_tier: AccuracyTier = TIER2_IN_DOMAIN_STEP,
+) -> dict[str, PlainJsonValue]:
     """Evaluate explicit candidate cases and named geometry probes sequentially.
 
     Candidates are {id, case, overrides?}; probes are {id, phase, tokens, ...}.
     Cases are mappings or parsed Case records. The CLI resolves file references.
     Serving uses each case's actual workload, separately from synthetic probes.
+    For graph accuracy, pass matched observations keyed by candidate and then
+    probe. Tier 3 requires the caller to supply blind holdout observations.
     """
     if level not in {"operators", "graph"}:
         raise ValueError("study_level_requires_operators_or_graph")
@@ -434,59 +581,74 @@ def study(candidates, probes, *, level="operators", serving=False, primitives=No
         raise ValueError("study_requires_candidates_probes_and_positive_family_limit")
     if len(candidates) * (len(probes) + int(serving)) > max_evaluations:
         raise ValueError("study_evaluation_budget_exceeded")
-    for items, kind in ((candidates, "candidate"), (probes, "probe")):
-        if any(not isinstance(item.get("id"), str) or not item["id"] for item in items):
-            raise ValueError(f"study_{kind}_requires_nonempty_id")
-        if len({item["id"] for item in items}) != len(items):
-            raise ValueError(f"duplicate_study_{kind}_id")
-    evaluations, candidate_rows = [], []
+    candidate_ids = _study_ids(candidates, "candidate")
+    probe_ids = _study_ids(probes, "probe")
+    probe_inputs = tuple(normalize_json_object(probe) for probe in probes)
+    observations: dict[tuple[str, str], StepObservation] = {}
+    if observed_steps is not None:
+        if not isinstance(observed_steps, Mapping):
+            raise ValueError("study_observed_steps_require_candidate_probe_mapping")
+        if level != "graph" or accuracy_tier not in (TIER2_IN_DOMAIN_STEP, TIER3_BLIND_OOD):
+            raise ValueError("study_observations_require_graph_level_and_step_accuracy_tier")
+        observations = _study_observations(
+            observed_steps, set(candidate_ids), set(probe_ids),
+        )
+    matched_steps: dict[tuple[str, str], tuple[StepSummaryMetrics, StepObservation]] = {}
+    evaluations: list[_StudyRow] = []
+    candidate_rows: list[_StudyRow] = []
     total = len(candidates) * (len(probes) + int(serving))
-    for candidate_index, candidate in enumerate(candidates):
-        name = candidate["id"]
+    for candidate_index, (name, candidate) in enumerate(zip(candidate_ids, candidates, strict=True)):
         done = candidate_index * (len(probes) + int(serving))
         if tracker is not None:
             tracker.stage("build_topology", item=name, items_total=total, items_done=done)
         try:
-            unknown = candidate.keys() - {"id", "case", "overrides"}
+            unknown = [key for key in candidate if key not in ("id", "case", "overrides")]
             if unknown:
                 raise ValueError("unknown_study_candidate_fields:" + ",".join(sorted(unknown)))
             if "case" not in candidate:
                 raise ValueError("study_candidate_requires_case")
             raw = candidate["case"]
-            if candidate.get("overrides"):
+            overrides = candidate.get("overrides")
+            if overrides:
                 if not isinstance(raw, dict):
                     raise ValueError("study_overrides_require_mapping_case")
-                raw = _override_case(raw, candidate["overrides"])
-            case = parse_case(raw)
+                raw = _override_case(normalize_json_object(raw), normalize_json_object(overrides))
+            case = parse_case(raw if isinstance(raw, Case) else normalize_json_object(raw))
         except ValueError as exc:
             candidate_rows.append({"id": name, "status": "failed", "error": str(exc)})
-            evaluations.extend({"candidate": name, "probe": probe["id"], "status": "failed",
-                                "error": str(exc), "stage": "case"} for probe in probes)
+            evaluations.extend({"candidate": name, "probe": probe_id, "status": "failed",
+                                "error": str(exc), "stage": "case"} for probe_id in probe_ids)
             if tracker is not None:
                 tracker.advance(item=name, count=len(probes) + int(serving))
             continue
-        entry = {
-            "id": name, "status": "modeled", "case_key": _fingerprint(case.to_dict()),
-            **model_coverage(case.model),
-            "parallel": case.runtime.parallel.to_dict(),
-            "independent_cohorts": len(cohorts(case.runtime.parallel, case.machine)),
+        entry: _StudyRow = {
+            "id": name, "status": "modeled", "case_key": _fingerprint(plain_json_object(case.to_dict())),
+            **normalize_json_object(model_coverage(case.model)),
+            "parallel": plain_json_object(case.runtime.parallel.to_dict()),
+            "independent_cohorts": len(CanonicalOriginSpine.resolve_cohorts(case.runtime.parallel, case.machine)),
         }
         if tracker is not None:
             tracker.stage("evaluate_cases", carry_items=True)
-        for probe in probes:
-            item = f"{name}/{probe['id']}"
+        for probe_id, probe in zip(probe_ids, probe_inputs, strict=True):
+            item = f"{name}/{probe_id}"
             if tracker is not None:
                 tracker.item(item)
+            step_summary = None
             try:
-                row = _probe(case, probe, level=level, primitives=primitives,
-                             top=top_families, include_submission=include_submission, tracker=tracker)
+                row, step_summary = _probe(
+                    case, probe, level=level, primitives=primitives, top=top_families,
+                    include_submission=include_submission, tracker=tracker,
+                )
             except ValueError as exc:
                 row = {"status": "failed", "stage": level, "error": str(exc)}
                 entry["status"] = "partial"
             row = _normalize_ranking_row(row)
             if row.get("status") != "modeled":
                 entry["status"] = "partial"
-            evaluations.append({"candidate": name, "probe": probe["id"], **row})
+            key = (name, probe_id)
+            if step_summary is not None and row["status"] == "modeled" and key in observations:
+                matched_steps[key] = (step_summary, observations[key])
+            evaluations.append({"candidate": name, "probe": probe_id, **row})
             if tracker is not None:
                 tracker.advance(item=item)
         if serving:
@@ -494,15 +656,17 @@ def study(candidates, probes, *, level="operators", serving=False, primitives=No
             if tracker is not None:
                 tracker.item(item)
             try:
-                result = predict(case, primitives=primitives, trace_limit=0, event_limit=0)
+                result = normalize_json_object(evaluate_service(case, primitives=primitives).summary)
+                request_rows = [wire_mapping(item, "study_serving_request_invalid")
+                                for item in wire_array(result["requests"], "study_serving_requests_invalid")]
                 entry["serving"] = {
                     "status": result["status"], "boundary": result["metric_boundary"],
-                    **model_coverage(case.model),
+                    **normalize_json_object(model_coverage(case.model)),
                     "metrics": result["metrics"], "memory": result["memory"],
                     "assumptions": result["assumptions"],
                     "failed_requests": [
                         {key: row[key] for key in ("request_id", "status", "reason")
-                         if key in row} for row in result["requests"] if row["status"] != "served"],
+                         if key in row} for row in request_rows if row["status"] != "served"],
                 }
             except ValueError as exc:
                 entry["status"] = "partial"
@@ -514,7 +678,8 @@ def study(candidates, probes, *, level="operators", serving=False, primitives=No
         tracker.stage("rank_pareto", carry_items=True)
     succeeded = sum(row["status"] == "modeled" for row in evaluations)
     failures = any(row["status"] != "modeled" for row in candidate_rows)
-    return {
+    rankings = _rankings(evaluations)
+    report: _StudyRow = {
         "schema": "mindie-sim.study/1",
         "coverage_summary": {
             "complete_candidates": sum(row.get("model_coverage") == "complete" for row in candidate_rows),
@@ -525,15 +690,44 @@ def study(candidates, probes, *, level="operators", serving=False, primitives=No
         "evaluation_boundary": {
             "plan_selection": "reselected_case_per_candidate",
             "comparison": "one_complete_candidate_graph_per_ranked_row",
-            "fixed_plan_counterfactual": "prediction.network.attribution.evaluate_resource_counterfactual",
+            "fixed_plan_counterfactual": (
+                f"{attribution.__name__.removeprefix('mindie_agent.sim.')}.evaluate_resource_counterfactual"
+            ),
         },
-        "rankings": _rankings(evaluations),
+        "rankings": rankings,
         "summary": {"modeled": succeeded, "failed": len(evaluations) - succeeded,
-                    "candidate_count": len(candidates), "probe_count": len(probes)},
+                    "candidate_count": len(candidates), "probe_count": len(probes),
+                    "evaluations": [
+                        {key: row[key] for key in ("candidate", "probe", "status", "boundary",
+                                                  "duration_ms", "error") if key in row}
+                        for row in evaluations
+                    ],
+                    "winners": [
+                        {key: ranking[key] for key in ("probe", "workload_key", "boundary", "winner")}
+                        for ranking in rankings
+                    ]},
         "invalid_evaluations": sum(row.get("status") == "invalid" for row in evaluations),
         "interpretation": {
             "rankings": "predicted_order_within_equal_declared_work_not_measured_accuracy_or_global_optimum",
             "serving": "actual_case_requests_and_slo_separate_from_probe_device_costs",
-            "validation": "independent_accuracy_report_no_measurement_admission_gate",
+            "validation": "accuracy_grades_do_not_change_prediction_rankings",
         },
     }
+    if observed_steps is not None:
+        missing = sorted(observations.keys() - matched_steps.keys())
+        verdict, buckets = grade_step_cohort(accuracy_tier, () if missing else matched_steps.values())
+        report["law5"] = {
+            "matched_steps": len(matched_steps),
+            "missing_predictions": [{"candidate": candidate, "probe": probe} for candidate, probe in missing],
+            "verdict": project_json(verdict) if verdict is not None else None,
+            "exposed_buckets": {
+                bucket: {
+                    "measured_mape_pct": grade.measured_mape_pct,
+                    "unexpected_nonzero": grade.unexpected_nonzero,
+                    "passed": grade.passed,
+                }
+                for bucket, grade in buckets.items()
+            },
+            "passed": verdict is not None and verdict.passed and all(grade.passed for grade in buckets.values()),
+        }
+    return plain_json_object(normalize_json_object(report))

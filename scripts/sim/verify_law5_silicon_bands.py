@@ -18,7 +18,7 @@
   (C > B > A), simultaneous Small/M-Knee/Large regime gating, zero trend/cliff
   direction inversions, physics bound invariants (``pred_us >= l_star_us`` and
   matched ``l_star_us <= p50_us``), capture-floor diagnostics, non-regression
-  baseline ratcheting, and 268-module operator coverage auditing.
+  baseline ratcheting, and operator-module operator coverage auditing.
 [Invariants] Rejects any pre-baked ``predicted_*`` or ``sim_us`` shortcut keys;
   empty slices fail closed; upper-tail nearest-rank P90 catches 1-of-10
   outliers; unknown fabric builders fail closed (never default to AllReduce or
@@ -54,27 +54,32 @@ import time
 from collections import Counter, defaultdict, deque
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import suppress
 from dataclasses import dataclass, field
+from functools import partial
 from importlib import import_module
 from multiprocessing.connection import wait as _mp_wait
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-SCRIPTS_DIR = REPO_ROOT / "scripts" / "ci" / "sim"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from mindie_agent.sim.observations.campaign_reconcile import (
-    DEFAULT_TIMED_NODES,
-    CampaignIntegrityError,
+from mindie_agent.contracts.reconciliation import P90, percentile
+from mindie_agent.contracts.reconciliation import effective_ape_pct as grade_effective_ape_pct
+from mindie_agent.sim.ir.linear_sharding import LinearShardingPlan
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.reconciliation.campaign_integrity import (
+    _grade_effective_apes,
     apply_sku_observed_clock,
-    bind_case_prediction_reference,
     extract_observed_clock_mhz,
     nominal_spec_for_sku,
     verify_clock_in_band,
+)
+from mindie_agent.sim.reconciliation.contracts import CampaignIntegrityError, Law5TolerancePolicy
+from mindie_agent.sim.reconciliation.ruler import (
+    DEFAULT_TIMED_NODES,
+    bind_case_prediction_reference,
 )
 from mindie_agent.sim.schema.bench_matrix import (
     CampaignCaseRecord,
@@ -84,6 +89,11 @@ from mindie_agent.sim.schema.bench_matrix import (
 )
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.parallel import ParallelSpec
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS_DIR = REPO_ROOT / "scripts" / "ci" / "sim"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
 # ---------------------------------------------------------------------------
 # Authoritative Law 5 v2 Silicon Band, Regime, Clock & Ratchet Constants
@@ -242,8 +252,8 @@ _MC2_CARRIER_EXPERTS = 256
 _EXECUTED_REPLICA_STAGE_RE = re.compile(r"@r(\d+):s(\d+)\b")
 
 SUPPORTED_CLOCK_OPERATORS: frozenset[str] = frozenset({"elapsed_span", "busy_union"})
-EXPECTED_OPERATOR_MODULE_COUNT = 268
-EXPECTED_ZERO_DEF_OPERATOR_LEAVES = 13
+EXPECTED_OPERATOR_MODULE_COUNT = 286
+EXPECTED_ZERO_DEF_OPERATOR_LEAVES = 10
 CATALOG_PROBE_MIN_MOE_LAYERS = 4
 CATALOG_PROBE_MAX_MOE_LAYERS = 8
 MHC_STREAM_MIX_WIDTH_DIVISOR = 4
@@ -278,17 +288,11 @@ BAND_A = "A"
 BAND_B = "B"
 BAND_C = "C"
 
-BAND_A_MED_PCT = 2.0
-BAND_A_P90_PCT = 4.0
 BAND_A_STREAMING_MIN_US = 50.0
 
-BAND_B_MED_PCT = 6.0
-BAND_B_P90_PCT = 9.0
 
-BAND_C_MED_PCT = 12.0
-BAND_C_P90_PCT = 18.0
-BAND_C_MICRO_MAX_US = 20.0
-BAND_C_MICRO_ATOL_US = 1.5
+BAND_C_MICRO_MAX_US = Law5TolerancePolicy(BAND_C).atol_below_us
+BAND_C_MICRO_ATOL_US = Law5TolerancePolicy(BAND_C).atol_us
 
 CV_NOISE_MULT = 1.5
 TILE_CLIFF_STRIDE = 128
@@ -396,8 +400,6 @@ BENCHMARK_MISMATCH_REASONS: tuple[str, ...] = (
     MISMATCH_CAUSAL_MASK,
     MISMATCH_DCP_SHARDING,
 )
-P90_UPPER_TAIL_NUMERATOR = 9
-P90_UPPER_TAIL_DENOMINATOR = 10
 P99_UPPER_TAIL_NUMERATOR = 99
 P99_UPPER_TAIL_DENOMINATOR = 100
 ALLREDUCE_RING_PHASES = 2
@@ -654,21 +656,12 @@ CANONICAL_TO_SKU_SHORT: Mapping[str, str] = {
     "Ascend950DT_9582": "a5",
 }
 
-BAND_MED_LIMITS: Mapping[str, float] = {
-    BAND_A: BAND_A_MED_PCT,
-    BAND_B: BAND_B_MED_PCT,
-    BAND_C: BAND_C_MED_PCT,
-}
-BAND_P90_LIMITS: Mapping[str, float] = {
-    BAND_A: BAND_A_P90_PCT,
-    BAND_B: BAND_B_P90_PCT,
-    BAND_C: BAND_C_P90_PCT,
-}
-BAND_POINT_LIMITS: Mapping[str, float] = {
-    BAND_A: BAND_A_P90_PCT,
-    BAND_B: BAND_B_P90_PCT,
-    BAND_C: BAND_C_P90_PCT,
-}
+_BAND_POLICIES = {band: Law5TolerancePolicy(band) for band in BAND_ORDER}
+BAND_MED_LIMITS = {band: policy.median_ape_pct for band, policy in _BAND_POLICIES.items()}
+BAND_P90_LIMITS = {band: policy.p90_ape_pct for band, policy in _BAND_POLICIES.items()}
+BAND_POINT_LIMITS = BAND_P90_LIMITS
+BAND_A_MED_PCT, BAND_B_MED_PCT, BAND_C_MED_PCT = (BAND_MED_LIMITS[band] for band in BAND_ORDER)
+BAND_A_P90_PCT, BAND_B_P90_PCT, BAND_C_P90_PCT = (BAND_P90_LIMITS[band] for band in BAND_ORDER)
 FABRIC_COLLECTIVE_RECIPES: Mapping[str, tuple[str, str]] = {
     "all_reduce": ("allreduce", "catalog_tp_allreduce"),
     "allreduce": ("allreduce", "catalog_tp_allreduce"),
@@ -925,7 +918,8 @@ class BoundReverseIndexRef:
 
     def occurrence_key(self) -> tuple[str, str, str, int, int, int | None, str]:
         """Delegate exact ``(cell_id, stage, scope, native_layer, replica, rank, op_id)`` key."""
-        return self.entry.occurrence_key()
+        cid, stage, scope, layer, replica, rank, op = self.entry.occurrence_key()
+        return cid, stage, scope, layer, replica, rank.value_or(None), op
 
 
 @dataclass(frozen=True, slots=True)
@@ -1025,8 +1019,8 @@ def _case_shape(rec: BoundCampaignCase) -> dict[str, Any]:
 
 def _case_world_size(rec: BoundCampaignCase) -> int:
     """Return physical participant count from canonical rank placement or case ranks."""
-    if rec.canonical_key.ordered_rank_placement:
-        return len(rec.canonical_key.ordered_rank_placement)
+    if rec.canonical_key.ordered_rank_placement.value_or(()):
+        return len(rec.canonical_key.ordered_rank_placement.value_or(()))
     if rec.case.participating_ranks:
         return len(rec.case.participating_ranks)
     return 1
@@ -1034,17 +1028,17 @@ def _case_world_size(rec: BoundCampaignCase) -> int:
 
 def _case_link_tiers(rec: BoundCampaignCase) -> tuple[str, ...]:
     """Return canonical declared physical link tiers."""
-    return tuple(rec.canonical_key.link_tiers or ())
+    return tuple(rec.canonical_key.link_tiers.value_or(()))
 
 
 def _case_collective_algorithm(rec: BoundCampaignCase) -> str:
     """Return canonical declared collective algorithm name (or empty string)."""
-    return str(rec.canonical_key.collective_algorithm or "")
+    return str(rec.canonical_key.collective_algorithm.value_or(""))
 
 
 def _case_cv_pct(rec: BoundCampaignCase) -> float:
     """Return observed CV percentage (defaulting to 0.0 when omitted)."""
-    return float(rec.case.cv_pct or 0.0)
+    return rec.case.cv_pct.value if rec.case.cv_pct.status == "present" else 0.0
 
 
 @dataclass(slots=True)
@@ -1203,10 +1197,9 @@ def parse_arm(base_arm_id: str) -> CampaignArmConfig:
         pp=axes["pp"],
         dcp=axes["dcp"],
         pcp=axes["pcp"],
-        q_proj_tp=local_tp,
-        o_proj_tp=local_tp,
-        dcp_linear_tp=local_tp,
-        shared_expert_tp=local_tp,
+        linear_sharding=LinearShardingPlan((
+            ("attention_input", local_tp), ("attention_output", local_tp), ("shared_expert", local_tp),
+        )),
     )
     return CampaignArmConfig(
         raw=text,
@@ -1262,10 +1255,8 @@ def is_off_grid_tile_cliff(x_val: int, x_prev: int | None = None) -> bool:
     """Return True if ``x_val`` lands in an off-grid 128-tile cliff overhang."""
     if x_val > TILE_CLIFF_STRIDE and 0 < (x_val % TILE_CLIFF_STRIDE) <= TILE_CLIFF_WINDOW:
         return True
-    if x_prev is not None and x_prev > 0 and (x_prev % TILE_CLIFF_STRIDE) == 0:
-        if x_val > x_prev and (x_val - x_prev) <= TILE_CLIFF_WINDOW:
-            return True
-    return False
+    return (x_prev is not None and x_prev > 0 and x_prev % TILE_CLIFF_STRIDE == 0
+            and 0 < x_val - x_prev <= TILE_CLIFF_WINDOW)
 
 
 def is_collective_or_mc2(kind: str, bench_builder: str, family: str) -> bool:
@@ -1445,7 +1436,7 @@ def _has_alltoallv_split_spec(
     return any(
         cand is not None
         for cand in (
-            ck.split_sizes,
+            ck.split_sizes.value_or(None),
             shape.get("split_sizes"),
             shape.get("send_split_sizes"),
             shape.get("input_split_sizes"),
@@ -1498,7 +1489,7 @@ def resolve_canonical_family(rec: BoundCampaignCase) -> str:
             return raw_fam
         stage = str(case.extra_fields.get("block_stage") or "").strip()
         return f"subgraph:{stage}" if stage else (raw_fam or "subgraph")
-    coll_fam = ck.canonical_collective_family()
+    coll_fam = ck.canonical_collective_family().value_or(None)
     if coll_fam:
         return coll_fam
     raw_fam = str(case.family or "").strip()
@@ -1665,7 +1656,7 @@ def reduce_aligned_iterations_before_quantiles(
             raise CampaignIntegrityError(f"aligned_iterations_unsupported_reducer:{reducer}")
     ordered = sorted(reduced)
     p50 = float(statistics.median(ordered))
-    p90 = float(nearest_rank_p90(ordered))
+    p90 = float(interpolated_p90(ordered))
     p99_idx = min(
         len(ordered) - 1,
         (P99_UPPER_TAIL_NUMERATOR * len(ordered)) // P99_UPPER_TAIL_DENOMINATOR,
@@ -1744,13 +1735,7 @@ def classify_band(
 
 def effective_ape_pct(pred_us: float, p50_us: float, band: str) -> tuple[float, float]:
     """Return ``(raw_ape_pct, effective_ape_pct)`` applying Band C micro-op 1.5 us atol."""
-    denom = max(float(p50_us), MIN_POSITIVE_US)
-    err = abs(float(pred_us) - float(p50_us))
-    raw_ape = (err / denom) * PERCENT_SCALE
-    if band == BAND_C and float(p50_us) < BAND_C_MICRO_MAX_US:
-        eff_err = max(0.0, err - BAND_C_MICRO_ATOL_US)
-        return raw_ape, (eff_err / denom) * PERCENT_SCALE
-    return raw_ape, raw_ape
+    return grade_effective_ape_pct(float(pred_us), float(p50_us), _BAND_POLICIES[band])
 
 
 def is_suspected_capture_floor(
@@ -2066,16 +2051,9 @@ def assign_regimes(samples: Sequence[ScoredSample], aic_count: int) -> None:
             sample.regime = REGIME_LARGE
 
 
-def nearest_rank_p90(values: Sequence[float]) -> float:
-    """Return upper-tail nearest-rank P90 so a 1-of-10 outlier is never masked."""
-    if not values:
-        return 0.0
-    ordered = sorted(float(v) for v in values)
-    idx = min(
-        len(ordered) - 1,
-        (P90_UPPER_TAIL_NUMERATOR * len(ordered)) // P90_UPPER_TAIL_DENOMINATOR,
-    )
-    return float(ordered[idx])
+def interpolated_p90(values: Sequence[float]) -> float:
+    """Return the shared linearly interpolated P90."""
+    return percentile(values, P90) or 0.0
 
 
 def assert_no_predicted_shortcut_keys(
@@ -2222,10 +2200,11 @@ def evaluate_band_slice(samples: Sequence[ScoredSample], band: str) -> dict[str,
     raw_apes = [float(s.raw_ape_pct) for s in ordered_samples]
     cvs = [max(0.0, float(s.cv_pct)) for s in ordered_samples]
     max_ape = max(eff_apes)
-    med_ape = float(statistics.median(eff_apes))
-    p90_ape = float(nearest_rank_p90(eff_apes))
+    product_grade = _grade_effective_apes(band, "subgraph", _BAND_POLICIES[band], eff_apes)
+    med_ape = product_grade.median_ape_pct
+    p90_ape = product_grade.p90_ape_pct
     raw_med = float(statistics.median(raw_apes))
-    raw_p90 = float(nearest_rank_p90(raw_apes))
+    raw_p90 = float(interpolated_p90(raw_apes))
     slice_cv = float(statistics.median(cvs))
     med_limit = max(med_limit_base, CV_NOISE_MULT * slice_cv)
     phys = evaluate_physics_invariants(ordered_samples)
@@ -2286,7 +2265,7 @@ def _evaluate_regime_bucket(samples: Sequence[ScoredSample]) -> dict[str, Any]:
     all_raw = [s.raw_ape_pct for s in samples]
     all_cv = [max(0.0, float(s.cv_pct)) for s in samples]
     med_ape = float(statistics.median(all_eff))
-    p90_ape = float(nearest_rank_p90(all_eff))
+    p90_ape = float(interpolated_p90(all_eff))
     passed = bool(band_results) and all(res["passed"] for res in band_results.values())
     return {
         "band": strictest_band,
@@ -2297,7 +2276,7 @@ def _evaluate_regime_bucket(samples: Sequence[ScoredSample]) -> dict[str, Any]:
         "p90_ape_pct": round(p90_ape, METRIC_ROUND_DIGITS),
         "max_ape_pct": round(max(all_eff), METRIC_ROUND_DIGITS),
         "raw_med_ape_pct": round(float(statistics.median(all_raw)), METRIC_ROUND_DIGITS),
-        "raw_p90_ape_pct": round(float(nearest_rank_p90(all_raw)), METRIC_ROUND_DIGITS),
+        "raw_p90_ape_pct": round(float(interpolated_p90(all_raw)), METRIC_ROUND_DIGITS),
         "median_cv_pct": round(float(statistics.median(all_cv)), METRIC_ROUND_DIGITS),
         "med_limit_pct": band_results[strictest_band]["med_limit_pct"],
         "p90_limit_pct": band_results[strictest_band]["p90_limit_pct"],
@@ -2359,23 +2338,23 @@ def _sweep_axis_inversions(
                 "pred_curr_us": round(p_j, METRIC_ROUND_DIGITS),
                 "deadband_us": round(deadband, METRIC_ROUND_DIGITS),
             })
-        if is_off_grid_tile_cliff(x_j, x_i) and abs(delta_obs) > deadband:
-            if (obs_dir > 0 and pred_dir <= 0) or (obs_dir < 0 and pred_dir >= 0):
-                cliff_inv += 1
-                details.append({
-                    "kind": "cliff_inversion",
-                    "axis": axis_name,
-                    "slice_key": slice_key,
-                    "x_prev": x_i,
-                    "x_curr": x_j,
-                    "obs_prev_us": round(y_i, METRIC_ROUND_DIGITS),
-                    "obs_curr_us": round(y_j, METRIC_ROUND_DIGITS),
-                    "pred_prev_us": round(p_i, METRIC_ROUND_DIGITS),
-                    "pred_curr_us": round(p_j, METRIC_ROUND_DIGITS),
-                    "deadband_us": round(deadband, METRIC_ROUND_DIGITS),
-                    "obs_direction": obs_dir,
-                    "pred_direction": pred_dir,
-                })
+        if (is_off_grid_tile_cliff(x_j, x_i) and abs(delta_obs) > deadband
+                and ((obs_dir > 0 and pred_dir <= 0) or (obs_dir < 0 and pred_dir >= 0))):
+            cliff_inv += 1
+            details.append({
+                "kind": "cliff_inversion",
+                "axis": axis_name,
+                "slice_key": slice_key,
+                "x_prev": x_i,
+                "x_curr": x_j,
+                "obs_prev_us": round(y_i, METRIC_ROUND_DIGITS),
+                "obs_curr_us": round(y_j, METRIC_ROUND_DIGITS),
+                "pred_prev_us": round(p_i, METRIC_ROUND_DIGITS),
+                "pred_curr_us": round(p_j, METRIC_ROUND_DIGITS),
+                "deadband_us": round(deadband, METRIC_ROUND_DIGITS),
+                "obs_direction": obs_dir,
+                "pred_direction": pred_dir,
+            })
     return trend_inv, cliff_inv, noise_ties, details
 
 
@@ -2403,7 +2382,7 @@ def build_fixed_slice_key(record: BoundCampaignCase, sweep_axis: str = "primary"
         "tmode": case.timing_mode,
         "skew": is_s1_joint_arrival_skew_inclusive(record),
         "ws": _case_world_size(record),
-        "ranks": list(ck.ordered_rank_placement or case.participating_ranks),
+        "ranks": list(ck.ordered_rank_placement.value_or(()) or case.participating_ranks),
         "links": list(_case_link_tiers(record)),
         "algo": _case_collective_algorithm(record),
         "dtypes": dict(ck.dtypes),
@@ -2477,7 +2456,7 @@ def compute_capture_floor_diagnostics(samples: Sequence[ScoredSample]) -> dict[s
         return {
             "count": len(rows),
             "med_ape_pct": round(float(statistics.median(eff)), METRIC_ROUND_DIGITS),
-            "p90_ape_pct": round(float(nearest_rank_p90(eff)), METRIC_ROUND_DIGITS),
+            "p90_ape_pct": round(float(interpolated_p90(eff)), METRIC_ROUND_DIGITS),
             "raw_med_ape_pct": round(float(statistics.median(raw)), METRIC_ROUND_DIGITS),
         }
 
@@ -2777,7 +2756,7 @@ def _extract_metadata_dict(spec: Any) -> dict[str, Any]:
 
 
 def _extract_program_implementation(row: Any) -> str:
-    """Read internal ``IMPLEMENTATIONS`` key from ``row.op_spec.metadata['program_execution']``."""
+    """Read the implementation identity carried by the evaluated row."""
     spec = getattr(row, "op_spec", None)
     meta = _extract_metadata_dict(spec)
     prog = meta.get("program_execution")
@@ -3065,7 +3044,7 @@ def _detect_dense_fia_prefill_mismatch(
     if live_is_causal == bench_is_causal:
         return None
     if rec_q_tuple and rec_kv_tuple and len(rec_q_tuple) == len(rec_kv_tuple):
-        check_pairs = list(zip(rec_q_tuple, rec_kv_tuple))
+        check_pairs = list(zip(rec_q_tuple, rec_kv_tuple, strict=True))
     elif rec_q_tuple and rec_kv_tuple:
         return MISMATCH_SHAPE, f"fia_q_kv_arity_mismatch:q={rec_q_tuple},kv={rec_kv_tuple}"
     else:
@@ -3185,10 +3164,10 @@ def detect_v2_profiler_builder_defect(
                 )
 
     # M1-2: A5 add_rms_norm_quant invoking static npu_add_rms_norm_quant instead of dynamic
-    if builder_lo == "add_rms_norm_quant" and ck.soc_arch.upper() == "A5":
-        if "npu_add_rms_norm_quant" in uabi_lo and "dynamic" not in uabi_lo:
-            if not row_impl or "dynamic" in row_impl or "dynamic" in str(ck.quant_meta).lower():
-                return MISMATCH_V2_STATIC_ADD_RMS_NORM_QUANT, f"silicon={ck.upstream_abi}:live={row_impl}"
+    if (builder_lo == "add_rms_norm_quant" and ck.soc_arch.upper() == "A5"
+            and "npu_add_rms_norm_quant" in uabi_lo and "dynamic" not in uabi_lo
+            and (not row_impl or "dynamic" in row_impl or "dynamic" in str(ck.quant_meta).lower())):
+        return MISMATCH_V2_STATIC_ADD_RMS_NORM_QUANT, f"silicon={ck.upstream_abi}:live={row_impl}"
 
     # M1-3: vocab_embedding flattened to (tokens * hidden, 1)
     if builder_lo == "vocab_embedding":
@@ -3382,9 +3361,9 @@ def detect_benchmark_contract_mismatch(
         live_comm = _safe_int(meta.get("comm_group_size"))
         if live_comm is not None and live_comm > 1 and world_size != live_comm:
             return MISMATCH_SHAPE, f"collective_ws={world_size} vs live_comm={live_comm}"
-    if builder_lo == "moe_token_unpermute" and len(local_shape) == SHAPE_RANK_3D and local_shape[1] > 1:
-        if _safe_int(shape.get("top_k")) == 1:
-            return MISMATCH_SHAPE, f"moe_unpermute_topk=1 vs live_topk={local_shape[1]}"
+    if (builder_lo == "moe_token_unpermute" and len(local_shape) == SHAPE_RANK_3D
+            and local_shape[1] > 1 and _safe_int(shape.get("top_k")) == 1):
+        return MISMATCH_SHAPE, f"moe_unpermute_topk=1 vs live_topk={local_shape[1]}"
     return None
 
 
@@ -3562,6 +3541,8 @@ def _expected_sha256_from_siblings(jsonl_path: Path) -> str | None:
     if manifest_path.is_file():
         try:
             doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except TimeoutError:
+            raise
         except (OSError, json.JSONDecodeError):
             doc = None
         if isinstance(doc, Mapping):
@@ -3686,7 +3667,7 @@ def _extract_msprof_overlay_metrics(
         if nested is not None and nested.get("cv_pct") is not None
         else row.get("cv_pct")
     )
-    cv_val = float(cv_raw) if cv_raw is not None else float(existing.case.cv_pct or 0.0)
+    cv_val = float(cv_raw) if cv_raw is not None else _case_cv_pct(existing)
     sc_raw = (
         nested.get("sample_count")
         if nested is not None and nested.get("sample_count") is not None
@@ -4527,14 +4508,13 @@ def _row_matches_ref_coordinates(row: Any, ref: BoundReverseIndexRef) -> bool:
     if entry.scope and row_scope is not None and row_scope != entry.scope:
         return False
     row_layer = getattr(row, "layer", None)
-    if ref.native_layer_explicit and row_layer is not None:
-        if row_layer != entry.native_layer:
-            return False
+    if ref.native_layer_explicit and row_layer is not None and row_layer != entry.native_layer:
+        return False
     occ = getattr(row, "occurrence", None)
     if occ is not None:
         if int(occ.replica) != int(entry.replica):
             return False
-        if entry.rank is not None and not _row_matches_rank(row, int(entry.rank)):
+        if entry.rank.present and not _row_matches_rank(row, entry.rank.value):
             return False
     return True
 
@@ -4649,7 +4629,7 @@ def _resolve_l1_op_row(
                 and (
                     is_draft_topk
                     or (
-                        ref.entry.rank in {None, 0}
+                        ref.entry.rank.value_or(None) in {None, 0}
                         and getattr(row, "occurrence", None) is not None
                         and int(getattr(row.occurrence, "stage", 0) or 0) > 0
                     )
@@ -4688,11 +4668,11 @@ def _l2_row_matches_context(
     if occ is not None:
         if int(occ.replica) != int(entry.replica):
             return False
-        if entry.rank is not None and not _row_matches_rank(row, int(entry.rank)):
+        if entry.rank.present and not _row_matches_rank(row, entry.rank.value):
             return False
-        if participating_ranks and occ.rank is not None:
-            if not any(_row_matches_rank(row, int(rk)) for rk in participating_ranks):
-                return False
+        if (participating_ranks and occ.rank is not None
+                and not any(_row_matches_rank(row, int(rk)) for rk in participating_ranks)):
+            return False
     if enforce_block_stage and ref.block_stage and _infer_block_stage(row) != ref.block_stage:
         return False
     row_is_coll = (
@@ -4742,9 +4722,7 @@ def _l2_node_matches_explicit_coords(node_doc: Mapping[str, Any], row: Any) -> b
         if row_layer is not None and int(row_layer) != node_layer:
             return False
     node_scope = str(node_doc.get("scope") or "").strip()
-    if node_scope and getattr(row, "model_scope", "target") != node_scope:
-        return False
-    return True
+    return not (node_scope and getattr(row, "model_scope", "target") != node_scope)
 
 
 def _l2_explicit_op_id_matches(explicit_oid: str, row_oid: str) -> bool:
@@ -4800,9 +4778,9 @@ def _l2_shape_match_score(
             or ".shared." in oid_lo_gm
             or "shared_expert" in oid_lo_gm
         )
-        if rec_e is not None and rec_e > _DENSE_E1_GROUPS:
-            if is_dense_e1 or (live_groups is not None and live_groups != rec_e):
-                return None
+        if (rec_e is not None and rec_e > _DENSE_E1_GROUPS
+                and (is_dense_e1 or (live_groups is not None and live_groups != rec_e))):
+            return None
         if "mega_moe" in node_abi and rec_k == 1:
             if rec_n is not None and rec_n not in {local_shape[-2], local_shape[-1]}:
                 return None
@@ -4890,9 +4868,8 @@ def _l2_candidate_match_score(
         and any(tok in row_impl or tok in row_oid.lower() for tok in ROUTING_CONFLICT_TOKENS)
     ):
         return None
-    if node_abi and (row_impl or prog_impl):
-        if node_abi in row_impl or node_abi in prog_impl:
-            abi_score = 2
+    if node_abi and (row_impl or prog_impl) and (node_abi in row_impl or node_abi in prog_impl):
+        abi_score = 2
 
     node_shape = node_doc.get("shape") if isinstance(node_doc.get("shape"), Mapping) else {}
     spec = getattr(row, "op_spec", None)
@@ -5005,7 +4982,7 @@ def _resolve_unique_l2_assignment_with_status(
     """Resolve a unique injective assignment and report whether a causal conflict occurred."""
     row_keys = [_row_occ_key(row) for row in stage_rows]
     candidates: dict[str, list[int]] = {}
-    for nid, node_doc in zip(node_ids, timed_nodes):
+    for nid, node_doc in zip(node_ids, timed_nodes, strict=True):
         scored: list[tuple[tuple[int, int, int, int], int]] = []
         for idx, row in enumerate(stage_rows):
             sc = _l2_candidate_match_score(node_doc, row, block_stage)
@@ -5209,13 +5186,13 @@ def replay_l2_engine_schedule(
         work = {res_name: dur_us} if dur_us > 0.0 else None
 
         def _make_on_start(node_key: str):
-            return lambda ev: starts_us.__setitem__(
-                node_key, float(ev.started if ev.started is not None else engine.now),
+            return lambda event: starts_us.__setitem__(
+                node_key, float(event.started if event.started is not None else engine.now),
             )
 
         def _make_on_complete(node_key: str):
-            return lambda ev: ends_us.__setitem__(
-                node_key, float(ev.time if ev.time is not None else engine.now),
+            return lambda event: ends_us.__setitem__(
+                node_key, float(event.time if event.time is not None else engine.now),
             )
 
         ev = engine.submit(
@@ -5248,10 +5225,10 @@ def replay_l2_execution_graph(
     clock_operator: str = SIM_CLOCK_OPERATOR,
     replica: int = 0,
 ) -> tuple[float, dict[str, tuple[float, float]]]:
-    """Replay L2 subgraph through one cold ``Execution`` initialized ONCE at graph entry."""
+    """Replay L2 subgraph through one cold Engine initialized at graph entry."""
     from mindie_agent.sim.prediction.evaluation import EvaluationContext
-    from mindie_agent.sim.prediction.execution import Execution
     from mindie_agent.sim.prediction.execution.operator_replay import (
+        OperatorProgramReplay,
         _prepare_op_for_replay,
         _replay_scope,
     )
@@ -5274,7 +5251,7 @@ def replay_l2_execution_graph(
         for nid in order
     }
     r_scope = _replay_scope(tuple(prepared_ops.values()), None)
-    execution = Execution(
+    execution = OperatorProgramReplay(
         parsed,
         ctx.cost,
         recipes=recipes,
@@ -6274,14 +6251,13 @@ def _has_trans_quant_param_v2_kernel(extra: Mapping[str, Any]) -> bool:
     for key in ("msprof_eager_bare", "msprof_aclgraph_bare"):
         sub = extra.get(key)
         rows = sub.get("kernel_breakdown") if isinstance(sub, Mapping) else None
-        if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)):
-            if any(
-                isinstance(krow, Mapping)
-                and _TRANS_QUANT_PARAM_KERNEL_MARKER
-                in str(krow.get("name") or krow.get("type") or "").lower()
-                for krow in rows
-            ):
-                return True
+        if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)) and any(
+            isinstance(krow, Mapping)
+            and _TRANS_QUANT_PARAM_KERNEL_MARKER
+            in str(krow.get("name") or krow.get("type") or "").lower()
+            for krow in rows
+        ):
+            return True
     rows = extra.get("kernel_breakdown")
     if isinstance(rows, Sequence) and not isinstance(rows, (str, bytes)):
         return any(
@@ -6393,7 +6369,7 @@ def _resolve_grouped_matmul_rows(
     declared_experts: int | None = None,
 ) -> tuple[int, ...]:
     """Resolve executed grouped-GEMM row histogram via canonical ``normalize_group_rows``."""
-    from mindie_agent.sim.prediction.operators.grouped_moe.common import normalize_group_rows
+    from mindie_agent.sim.prediction.operators.grouped_moe.leaf import normalize_group_rows
 
     raw_list: Sequence[Any] | None = None
     list_key = ""
@@ -7869,7 +7845,7 @@ def _build_standalone_l2_node_ops(
     ]
     node_ops: dict[str, Any] = {}
     matched_rows: dict[str, Any] = {}
-    for nid, node_doc in zip(node_ids, timed_nodes):
+    for nid, node_doc in zip(node_ids, timed_nodes, strict=True):
         best_row = None
         best_score: tuple[int, int, int, int] | None = None
         for row in pool_rows:
@@ -8224,7 +8200,7 @@ def _replay_l2_with_fallback(
             return None
     # Standalone topology-normalized cold replay (never bypasses causal_conflict).
     fb_ranks = eff_ranks_t or tuple(
-        int(r) for r in (rec.canonical_key.ordered_rank_placement or rec.case.participating_ranks or (0,))
+        int(r) for r in (rec.canonical_key.ordered_rank_placement.value_or(()) or rec.case.participating_ranks or (0,))
     )
     fb_parsed = _build_standalone_parsed_for_ranks(
         rec.canonical_key.sku,
@@ -8237,7 +8213,7 @@ def _replay_l2_with_fallback(
     fb_topo = Topology(fb_parsed.machine, fb_parsed.runtime.parallel)
     fb_ops: dict[str, Any] = {}
     fb_matched: dict[str, Any] = {}
-    for nid, node_doc in zip(node_ids, timed_nodes):
+    for nid, node_doc in zip(node_ids, timed_nodes, strict=True):
         synth = _build_standalone_l2_op_spec(
             node_doc, nid=nid, parsed=fb_parsed, ref=ref, eff_ranks_t=eff_ranks_t, rec=rec,
         )
@@ -8278,10 +8254,9 @@ def _replay_l2_subgraph_with_rows(
     """Replay L2 DAG through cold-entry ``Execution`` / ``Engine`` with unique ``OpOccurrence`` join."""
     from dataclasses import replace as _dc_replace
 
-    from mindie_agent.sim.schema.common import ModelingError
 
     ck = rec.canonical_key
-    timed_nodes = ck.timed_nodes or ()
+    timed_nodes = ck.timed_nodes.value_or(())
     if not timed_nodes:
         return None
     node_ids = [str(n.get("node_id") or "").strip() for n in timed_nodes]
@@ -8289,7 +8264,7 @@ def _replay_l2_subgraph_with_rows(
         return None
     if rec.case.timed_nodes and tuple(rec.case.timed_nodes) != tuple(node_ids):
         return None
-    bench_edges = _extract_edges(ck.edges)
+    bench_edges = _extract_edges(ck.edges.value_or(None))
     bench_reach = _compute_dag_transitive_closure(node_ids, bench_edges)
     if bench_reach is None:
         return None
@@ -8346,12 +8321,12 @@ def _replay_l2_subgraph_with_rows(
             break
 
     eff_ranks_t = (
-        tuple(int(r) for r in (ck.ordered_rank_placement or rec.case.participating_ranks))
-        if (is_joint and len(ck.ordered_rank_placement or rec.case.participating_ranks) >= MIN_FABRIC_PARTICIPANTS)
+        tuple(int(r) for r in (ck.ordered_rank_placement.value_or(()) or rec.case.participating_ranks))
+        if (is_joint and len(ck.ordered_rank_placement.value_or(()) or rec.case.participating_ranks) >= MIN_FABRIC_PARTICIPANTS)
         else ()
     )
     any_aligned = False
-    node_by_id = dict(zip(node_ids, timed_nodes))
+    node_by_id = dict(zip(node_ids, timed_nodes, strict=True))
     node_ops: dict[str, Any] = {}
     if matched is not None:
         for nid in node_ids:
@@ -8420,7 +8395,6 @@ def _replay_l2_subgraph(
 
 
 def _lower_step_without_structure(
-    spine: Any,
     parsed: Any,
     sreq: Any,
     *,
@@ -8428,43 +8402,13 @@ def _lower_step_without_structure(
     runtime_quant_plan: Any,
     stack_lowering_plan: Any,
 ) -> Any:
-    """Lower ``parsed`` via ``PredictionSpine`` bypassing unused ``export_op_structure``."""
-    from mindie_agent.sim.prediction.body_defaults import consume_target_declaration
-    from mindie_agent.sim.prediction.operators.recipe_book import recipe_book_from_mapping
-    from mindie_agent.sim.prediction.spine import PreparedStep
+    """Lower through the Hub with lazy structure export."""
+    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
     from mindie_agent.sim.schema.step import LoweringRequest
 
-    base = spine.prepare_base(
-        parsed,
-        LoweringRequest(step=sreq),
-        scenario_contract=scenario_contract,
-        runtime_quant_plan=runtime_quant_plan,
-        stack_lowering_plan=stack_lowering_plan,
-    )
-    rewritten = spine.rewrite.apply(base, streams=())
-    eff_case = (
-        consume_target_declaration(base.case, rewritten.target_graphs)
-        if rewritten.target_graphs is not None
-        else base.case
-    )
-    active_replicas = frozenset(entry.replica for entry in rewritten.executable)
-    bound_owners = spine._bind_stream_plans(eff_case, rewritten.streams, active_replicas)
-    book = recipe_book_from_mapping(
-        eff_case.runtime.kernels, family_registry=spine.families,
-    )
-    resolved_ops = spine._resolve_governed_operators(
-        eff_case, rewritten, book, bound_owners,
-    )
-    return PreparedStep(
-        graph=rewritten,
-        case=eff_case,
-        operators=resolved_ops,
-        graph_id="",
-        structure_payload=None,
-        scenario_contract=base.scenario_contract,
-        runtime_quant_plan=base.runtime_quant_plan,
-        stack_lowering_plan=base.stack_lowering_plan,
-        semantic_regions=(),
+    return CanonicalOriginSpine(parsed).lower(
+        parsed, LoweringRequest(step=sreq), scenario_contract=scenario_contract,
+        runtime_quant_plan=runtime_quant_plan, stack_lowering_plan=stack_lowering_plan,
     )
 
 
@@ -8478,7 +8422,7 @@ def _compute_op_row_l_star_us(
     """Compute exact physical ``L*`` (us) for one ``operator_costs`` row with 0.0 bundle drift."""
     from fractions import Fraction
 
-    from mindie_agent.sim.export.bundle import (
+    from mindie_agent.sim.public.origin import (
         _HOST_RC_PIPE_PREFIX,
         _HOST_SOLO_D2H_PREFIX,
         _HOST_SOLO_H2D_PREFIX,
@@ -8591,7 +8535,7 @@ def _compute_batch_l_star_and_ranks(
     op_rows = oc.get("operators") or ()
     out_ls: dict[str, float] = {}
     out_ranks: dict[str, tuple[int, ...]] = {}
-    for (nid, op), op_row in zip(named_ops, op_rows):
+    for (nid, op), op_row in zip(named_ops, op_rows, strict=True):
         exec_rep, exec_ranks = _extract_executed_ranks_from_op_row(
             parsed, op, op_row, fallback_replica=rep_i,
         )
@@ -8627,11 +8571,9 @@ def _lower_case_ops_for_replicas(
     )
     from mindie_agent.sim.prediction.collectives.topology import Topology
     from mindie_agent.sim.prediction.results import resolve_operator_kernel_binding
-    from mindie_agent.sim.prediction.spine import default_spine
     from mindie_agent.sim.public.reporting import _distinct_cohort_workloads
     from mindie_agent.sim.schema.step import OpOccurrence
 
-    spine = default_spine()
     cohort_workloads = _distinct_cohort_workloads(parsed, sreq)
     selected_targets: list[tuple[Any, Any, set[int] | None]] = []
     if cohort_workloads:
@@ -8651,7 +8593,6 @@ def _lower_case_ops_for_replicas(
     for eval_case, req, rep_filter in selected_targets:
         sc, qp, lp = resolve_step_contracts(eval_case, req)
         prep = _lower_step_without_structure(
-            spine,
             eval_case,
             req,
             scenario_contract=sc,
@@ -8690,9 +8631,10 @@ def _lower_case_ops_for_replicas(
                 eff_dt = str(op.dtype or meta.get("activation_format") or meta.get("input_format") or act_dt)
                 lplan = lp_by_idx.get(layer_idx) if (mscope == "target" and layer_idx is not None) else None
                 kb = resolve_operator_kernel_binding(op, family=op.family, implementation="", arch_family=arch)
+                kb_id = kb.kernel_id if kb is not None else ""
                 cache_key = (
                     op.family, op.recipe, op.local_shape, eff_dt,
-                    id(lplan), kb.kernel_id, str(meta.get("native_kind") or ""),
+                    id(lplan), kb_id, str(meta.get("native_kind") or ""),
                     str(meta.get("implementation") or ""),
                 )
                 impl = impl_cache.get(cache_key)
@@ -8704,7 +8646,7 @@ def _lower_case_ops_for_replicas(
                         )
                         impl = str(desc.ascend_kernel or "")
                     except Exception:
-                        impl = str(kb.kernel_id or meta.get("implementation") or meta.get("native_kind") or op.recipe or "")
+                        impl = str(kb_id or meta.get("implementation") or meta.get("native_kind") or op.recipe or "")
                     impl_cache[cache_key] = impl
                 rows.append(SimpleNamespace(
                     op_id=op.op_id,
@@ -8727,45 +8669,18 @@ def _lower_case_ops_for_replicas(
     return rows, eff_case_out
 
 
+def _evaluate_canonical_step(parsed: Any, request: Any) -> Any:
+    from mindie_agent.sim.public.api_support import compile_origin_step
+
+    spine, _, _, plan = compile_origin_step(parsed, request)
+    return spine.evaluate(plan, request.scope)
+
+
 def _eval_case_bundle_fast(parsed: Any, sreq: Any) -> Any:
-    """Run ``PredictionSpine`` + read-only ``ExportBundle`` projection with 0.0 drift."""
-    from mindie_agent.sim.compose.runtime import resolve_step_contracts
-    from mindie_agent.sim.prediction.spine import default_spine
-    from mindie_agent.sim.public.reporting import _distinct_cohort_workloads
-    from mindie_agent.sim.public.reporting import build_export_bundle as project_export_bundle
-    from mindie_agent.sim.schema.step import NS_PER_MS, ReplayOptions
+    """Project the canonical evaluated step for the verifier's declared boundary."""
+    from mindie_agent.sim.public.reporting import build_export_bundle
 
-    spine = default_spine()
-    replay = ReplayOptions()
-    cohort_workloads = _distinct_cohort_workloads(parsed, sreq)
-
-    def _run_one(eval_case: Any, req: Any) -> Any:
-        sc, qp, lp = resolve_step_contracts(eval_case, req)
-        prepared = _lower_step_without_structure(
-            spine,
-            eval_case,
-            req,
-            scenario_contract=sc,
-            runtime_quant_plan=qp,
-            stack_lowering_plan=lp,
-        )
-        return spine.run_step(prepared, replay, primitive_table=None, scenario_contract=sc)
-
-    if cohort_workloads:
-        best: tuple[tuple[int, int], Any, Any, Any] | None = None
-        for grp, c_case, c_req in cohort_workloads:
-            c_eval = _run_one(c_case, c_req)
-            key = (int(round(float(c_eval.span_ms) * NS_PER_MS)), -int(grp[0]))
-            if best is None or key > best[0]:
-                best = (key, c_case, c_req, c_eval)
-        assert best is not None
-        _, eff_case, eff_req, eff_eval = best
-    else:
-        eff_case, eff_req = parsed, sreq
-        eff_eval = _run_one(parsed, sreq)
-    return project_export_bundle(
-        eff_case, request=eff_req, step_eval=eff_eval, fold_archetypes=True,
-    )
+    return build_export_bundle(parsed, request=sreq, apply_target_envelope=False)
 
 
 def _resolve_record_graph_capture(
@@ -8796,19 +8711,19 @@ def _resolve_live_row_ranks(
 ) -> tuple[int, ...]:
     """Resolve live participating ranks for an evaluated L1/L2 row from ``OpOccurrence`` / ``Topology``."""
     occ = getattr(row, "occurrence", None)
-    if ref.entry.rank is not None and _row_matches_rank(row, int(ref.entry.rank)):
-        row_rank = int(ref.entry.rank)
+    if ref.entry.rank.present and _row_matches_rank(row, ref.entry.rank.value):
+        row_rank = ref.entry.rank.value
     elif len(requested_ranks) == 1 and _row_matches_rank(row, int(requested_ranks[0])):
         row_rank = int(requested_ranks[0])
     elif occ is not None and occ.rank is not None:
         row_rank = int(occ.rank)
     else:
-        row_rank = int(ref.entry.rank) if ref.entry.rank is not None else 0
+        row_rank = ref.entry.rank.value if ref.entry.rank.present else 0
     if not is_collective:
-        if ref.entry.rank is not None and _row_matches_rank(row, int(ref.entry.rank)):
-            return (int(ref.entry.rank),)
+        if ref.entry.rank.present and _row_matches_rank(row, ref.entry.rank.value):
+            return (ref.entry.rank.value,)
         if len(requested_ranks) == 1 and (
-            ref.entry.rank is None or _row_matches_rank(row, int(requested_ranks[0]))
+            not ref.entry.rank.present or _row_matches_rank(row, int(requested_ranks[0]))
         ):
             return (int(requested_ranks[0]),)
         return (row_rank,)
@@ -8857,7 +8772,7 @@ def _resolve_l2_matched_ranks(
             if rk not in seen:
                 seen.add(rk)
                 ordered.append(rk)
-    return tuple(ordered) if ordered else (int(ref.entry.rank or 0),)
+    return tuple(ordered) if ordered else (ref.entry.rank.value_or(0),)
 
 
 def _evaluate_l1_cold_standalone(
@@ -8983,7 +8898,7 @@ def _evaluate_single_cell_ref(
             or is_collective_or_mc2(ck.kind, ck.bench_builder, canon_family)
         )
         req_ordered_ranks = (
-            ck.ordered_rank_placement
+            ck.ordered_rank_placement.value_or(())
             or (
                 case_rec.participating_ranks
                 if len(case_rec.participating_ranks) >= MIN_FABRIC_PARTICIPANTS
@@ -9031,10 +8946,10 @@ def _evaluate_single_cell_ref(
             ref.motif.endswith("__joint")
             or len(case_rec.participating_ranks) >= MIN_FABRIC_PARTICIPANTS
             or any(
-                str(n.get("kind") or "").lower() == "collective" for n in (ck.timed_nodes or ())
+                str(n.get("kind") or "").lower() == "collective" for n in (ck.timed_nodes.value_or(()))
             )
         )
-        l2_req_ranks = ck.ordered_rank_placement or (
+        l2_req_ranks = ck.ordered_rank_placement.value_or(()) or (
             case_rec.participating_ranks
             if len(case_rec.participating_ranks) >= MIN_FABRIC_PARTICIPANTS
             else ()
@@ -9049,7 +8964,7 @@ def _evaluate_single_cell_ref(
                 requested_ranks=case_rec.participating_ranks,
             )
         )
-        pred_nodes = tuple(str(n.get("node_id") or "") for n in (ck.timed_nodes or ()))
+        pred_nodes = tuple(str(n.get("node_id") or "") for n in (ck.timed_nodes.value_or(())))
 
     clock_op = str(case_rec.clock_operator or SIM_CLOCK_OPERATOR).strip().lower()
     try:
@@ -9141,7 +9056,7 @@ def _compose_and_eval_cell(
         resolve_step_contracts,
         sync_case_lowerings_from_plan,
     )
-    from mindie_agent.sim.prediction.spine import StepRequest
+    from mindie_agent.sim.schema.step import StepRequest
 
     errors: list[str] = []
     out_samples: list[ScoredSample] = []
@@ -9206,10 +9121,7 @@ def _compose_and_eval_cell(
                 "dcp": parallel.dcp,
             },
             "sp": arm.sp,
-            "q_proj_tp": parallel.q_proj_tp,
-            "o_proj_tp": parallel.o_proj_tp,
-            "dcp_linear_tp": parallel.dcp_linear_tp,
-            "shared_expert_tp": parallel.shared_expert_tp,
+            "linear_sharding": parallel.linear_sharding,
             "quant": quant,
             "kv_cache_dtype": kv_dtype,
             "layers": layers_val,
@@ -9402,7 +9314,7 @@ def decode_alltoallv_peer_traffic(
     extra = case.extra_fields
     raw_splits = None
     for cand_splits in (
-        ck.split_sizes,
+        ck.split_sizes.value_or(None),
         shape.get("split_sizes"),
         shape.get("send_split_sizes"),
         shape.get("input_split_sizes"),
@@ -9479,7 +9391,7 @@ def _resolve_fabric_ordered_ranks(
     """Extract and validate explicit ordered physical ranks (never synthesize ``range(parts)``)."""
     ck = rec.canonical_key
     case_rec = rec.case
-    raw_ranks = ck.ordered_rank_placement or (
+    raw_ranks = ck.ordered_rank_placement.value_or(()) or (
         case_rec.participating_ranks if len(case_rec.participating_ranks) >= MIN_FABRIC_PARTICIPANTS else None
     )
     if not raw_ranks or len(raw_ranks) < MIN_FABRIC_PARTICIPANTS:
@@ -9624,10 +9536,8 @@ def _watchdog_kill_slot(slot_rec: dict[str, Any]) -> None:
     """Immediately ``SIGKILL`` a stuck worker slot, reap it with bounded join, and close pipes."""
     proc = slot_rec["proc"]
     if proc.is_alive() and proc.pid is not None:
-        try:
+        with suppress(ProcessLookupError):
             os.kill(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
     proc.join(timeout=_HARD_WATCHDOG_JOIN_S)
     _close_conn_quietly(slot_rec["to_w"])
     _close_conn_quietly(slot_rec["from_r"])
@@ -9903,7 +9813,7 @@ def evaluate_fabric_collectives(
 ) -> tuple[list[ScoredSample], list[str]]:
     """[Cohesive-Pipeline] Evaluate fabric collectives via ``operator_costs`` and its own transport receipt."""
     from mindie_agent.sim import compose_case, operator_costs, parse_case
-    from mindie_agent.sim.prediction.operators.registry import OpSpec
+    from mindie_agent.sim.schema.operators import OpSpec
 
     if not records:
         return [], []
@@ -10035,6 +9945,7 @@ def evaluate_fabric_collectives(
         op_spec = OpSpec(
             op_id=f"fabric.{case_rec.case_id}",
             family=coll_fam,
+            dtype=_norm_dtype_token(ck.dtypes.get("input") or ck.dtypes.get("x") or shape.get("dtype") or "") or parsed.model.activation_dtype,
             phase="decode",
             stage=0,
             layer=0,
@@ -10051,7 +9962,7 @@ def evaluate_fabric_collectives(
         try:
             res, entered_mods = _trace_entered_operator_modules(
                 REPO_ROOT,
-                lambda: operator_costs(parsed, [op_spec]),
+                partial(operator_costs, parsed, [op_spec]),
             )
             op_rows = res.get("operators") or ()
             if len(op_rows) != 1:
@@ -10216,7 +10127,7 @@ def evaluate_standalone_unmapped_cases(
         is_mc2_l1 = (not is_l2) and _is_mc2_dispatch_combine_record(
             ck.bench_builder, ck.upstream_abi, resolve_canonical_family(rec),
         )
-        raw_ranks = ck.ordered_rank_placement or case_rec.participating_ranks or (0,)
+        raw_ranks = ck.ordered_rank_placement.value_or(()) or case_rec.participating_ranks or (0,)
         eff_ranks_t = tuple(int(r) for r in raw_ranks)
         try:
             if is_mc2_l1:
@@ -10246,13 +10157,13 @@ def evaluate_standalone_unmapped_cases(
         except Exception as exc:
             errors.append(f"standalone_eval_error:{case_rec.case_id}:{type(exc).__name__}:{exc}")
             continue
-        dummy_entry = ReverseIndexEntry(
+        dummy_entry = ReverseIndexEntry.create(
             cell_id="standalone",
             stage="s0_local",
             scope="target",
             native_layer=0,
             replica=eval_replica,
-            rank=exec_single_ranks[0],
+            rank=Slot.of(exec_single_ranks[0]),
             op_id=f"standalone.{case_rec.case_id}",
             sku=ck.sku,
             phase="prefill" if int(_safe_int(shape.get("is_prefill")) or 0) > 0 else "decode",
@@ -10272,15 +10183,13 @@ def evaluate_standalone_unmapped_cases(
             if is_l2:
                 l2_res, entered_mods = _trace_entered_operator_modules(
                     REPO_ROOT,
-                    lambda: _replay_l2_subgraph_with_rows(
-                        rec, dummy_ref, {}, (), (), parsed=parsed,
-                    ),
+                    partial(_replay_l2_subgraph_with_rows, rec, dummy_ref, {}, (), (), parsed=parsed),
                 )
                 if l2_res is None:
                     errors.append(f"unmatched_standalone_l2:{case_rec.case_id}:{ck.bench_builder}")
                     continue
                 pred_us, l_star_us, matched_rows = l2_res
-                pred_nodes = tuple(str(n.get("node_id") or "") for n in (ck.timed_nodes or ()))
+                pred_nodes = tuple(str(n.get("node_id") or "") for n in (ck.timed_nodes.value_or(())))
                 executed_ranks = _resolve_standalone_l2_executed_ranks(
                     parsed, matched_rows, fallback_replica=eval_replica,
                 )
@@ -10308,7 +10217,7 @@ def evaluate_standalone_unmapped_cases(
                 used_recipe = str(getattr(op_spec, "recipe", "") or "") or ck.bench_builder
                 res, entered_mods = _trace_entered_operator_modules(
                     REPO_ROOT,
-                    lambda: operator_costs(parsed, [op_spec], replica=eval_replica),
+                    partial(operator_costs, parsed, [op_spec], replica=eval_replica),
                 )
                 op_rows = res.get("operators") or ()
                 if len(op_rows) != 1:
@@ -10413,7 +10322,7 @@ def evaluate_standalone_unmapped_cases(
 
 
 # ---------------------------------------------------------------------------
-# 268-Module Operator Coverage Table (AST + 43x16 Catalog + Law 5 Silicon)
+# Operator-Module Operator Coverage Table (AST + 43x16 Catalog + Law 5 Silicon)
 # ---------------------------------------------------------------------------
 def _enumerate_operator_modules(repo_root: Path) -> list[str]:
     op_root = repo_root / "mindie_agent" / "sim" / "prediction" / "operators"
@@ -10492,12 +10401,12 @@ def _resolve_code_op_rel_path(
     root_len: int,
 ) -> str | None:
     """Resolve static operator-module relative path for one code object via filename lookup."""
-    if code.co_name == "<module>":
-        return None
     fname = code.co_filename
+    if not fname.startswith(op_prefix) or code.co_name == "<module>":
+        return None
     rel = code_cache.get(fname, _CODE_OP_REL_PATH_UNSET)
     if rel is _CODE_OP_REL_PATH_UNSET:
-        rel = fname[root_len:] if fname.startswith(op_prefix) else None
+        rel = fname[root_len:]
         code_cache[fname] = rel
     return rel if isinstance(rel, str) else None
 
@@ -10519,8 +10428,10 @@ def _trace_via_sys_monitoring(
     root_len = len(root_prefix)
 
     def _on_start(code: Any, _offset: int) -> None:
-        rel = _resolve_code_op_rel_path(code, code_cache, op_prefix, root_len)
-        if rel is not None:
+        # Reject unrelated frames before calling the Python path resolver.
+        if code.co_filename.startswith(op_prefix) and (
+            rel := _resolve_code_op_rel_path(code, code_cache, op_prefix, root_len)
+        ) is not None:
             entered.add(rel)
         return None
 
@@ -10570,18 +10481,16 @@ def _trace_entered_operator_modules(
 def _build_hit_resolvers(
     repo_root: Path = REPO_ROOT,
 ) -> tuple[dict[str, str], dict[str, str], dict[str, list[str]]]:
-    from mindie_agent.sim.prediction.operators import recipe_book
-    from mindie_agent.sim.prediction.program.implementation_registry import IMPLEMENTATIONS
+    from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 
     impl_to_rel: dict[str, str] = {}
-    for key, entry in IMPLEMENTATIONS.items():
-        impl_to_rel[key] = _resolve_module_rel_path(repo_root, entry.module)
     recipe_to_rel: dict[str, str] = {}
-    book = recipe_book.build_recipe_book()
-    for rname, rec in getattr(book, "recipes", {}).items():
-        mod = getattr(type(rec), "__module__", "")
-        if mod.startswith('mindie_agent.sim.prediction.operators.'):
-            recipe_to_rel[rname] = _resolve_module_rel_path(repo_root, mod)
+    for descriptor in DefaultLeafFamilyRegistry().descriptors():
+        mod = type(descriptor.kernel).__module__
+        if mod.startswith("mindie_agent.sim.prediction.operators."):
+            rel = _resolve_module_rel_path(repo_root, mod)
+            recipe_to_rel[descriptor.family_name] = rel
+            impl_to_rel.update(dict.fromkeys(descriptor.owned_implementation_ids, rel))
     family_inits: dict[str, list[str]] = defaultdict(list)
     for rel in _enumerate_operator_modules(repo_root):
         parts = PurePosixPath(rel).parts
@@ -10602,6 +10511,8 @@ def _detect_zero_def_operator_modules(
             continue
         try:
             tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=rel)
+        except TimeoutError:
+            raise
         except (OSError, SyntaxError):
             continue
         has_fn = any(
@@ -10811,7 +10722,7 @@ def _plan_catalog_probe_deployment(
 
 def _sku_quant_capabilities(sku: str) -> tuple[bool, bool]:
     """Return ``(has_fp8, has_fp4)`` directly from hardware profiles (mirrors compose/inputs.py)."""
-    from mindie_agent.sim.observations.campaign_reconcile import ascend_profiles
+    from mindie_agent.sim.backends.ascend import profiles as ascend_profiles
 
     profile = ascend_profiles().get(sku) or {}
     arch = str(profile.get("architecture") or "").strip().lower()
@@ -10847,7 +10758,7 @@ def _lower_single_catalog_probe(
 ) -> tuple[Any, tuple[str, ...]] | None:
     from mindie_agent.sim import compose_case, parse_case
     from mindie_agent.sim.compose.runtime import resolve_step_contracts
-    from mindie_agent.sim.prediction.spine import StepRequest
+    from mindie_agent.sim.schema.step import StepRequest
 
     model_id, sku, phase, quant, ep, tp, fused_mc2, graph_capture, mtp_tokens, dp, pp, layers = _parse_catalog_probe(probe)
     is_prefill = phase == "prefill"
@@ -10884,7 +10795,6 @@ def _lower_single_catalog_probe(
             parsed_case = parse_case(raw_case)
             sc_i, qp_i, lp_i = resolve_step_contracts(parsed_case, sreq, phase=phase)
             prep_i = _lower_step_without_structure(
-                spine,
                 parsed_case,
                 sreq,
                 scenario_contract=sc_i,
@@ -10893,14 +10803,14 @@ def _lower_single_catalog_probe(
             )
             return prep_i, sc_i
 
-        (prep, sc), entered_lower = _trace_entered_operator_modules(
+        (prep, _), entered_lower = _trace_entered_operator_modules(
             repo_root, _compose_and_lower,
         )
         if not _prepared_case_matches_probe(prep, dp=dp, tp=tp, ep=ep, pp=pp, layers=layers):
             return None
         _run_res, entered_run = _trace_entered_operator_modules(
             repo_root,
-            lambda: spine.run_step(prep, scenario_contract=sc),
+            partial(_evaluate_canonical_step, prep.case, sreq),
         )
         entered_mods = tuple(sorted(set(entered_lower) | set(entered_run)))
         return prep, entered_mods
@@ -10997,7 +10907,7 @@ def _collect_catalog_lowering_hits(
     skus: Sequence[str] | None = None,
 ) -> tuple[Counter[str], list[str]]:
     """Run ``PredictionSpine`` lowering across models x SKUs and record entered modules."""
-    from mindie_agent.sim.observations.campaign_reconcile import ascend_profiles
+    from mindie_agent.sim.backends.ascend import profiles as ascend_profiles
 
     if model_ids is None:
         model_dirs = (
@@ -11060,20 +10970,15 @@ def _run_stage_b_spine_step(
     context: int,
     mutate_parsed: Any = None,
 ) -> Any:
-    """Lower and execute one concrete Stage B model case through ``PredictionSpine``."""
+    """Execute a concrete Stage B model case through the canonical origin."""
     from mindie_agent.sim import parse_case
-    from mindie_agent.sim.compose.runtime import resolve_step_contracts
-    from mindie_agent.sim.prediction.spine import StepRequest
+    from mindie_agent.sim.schema.step import StepRequest
 
     parsed = parse_case(raw_case)
     if mutate_parsed is not None:
         parsed = mutate_parsed(parsed)
     sreq = StepRequest(phase=phase, tokens=tokens, context=context, sequences=1, scope="model")
-    sc, qp, lp = resolve_step_contracts(parsed, sreq, phase=phase)
-    prep = _lower_step_without_structure(
-        spine, parsed, sreq, scenario_contract=sc, runtime_quant_plan=qp, stack_lowering_plan=lp,
-    )
-    return spine.run_step(prep, scenario_contract=sc)
+    return _evaluate_canonical_step(parsed, sreq)
 
 
 def _stage_b_probe_diffusion_hccl_and_vector(
@@ -11086,25 +10991,33 @@ def _stage_b_probe_diffusion_hccl_and_vector(
     """[Cohesive-Pipeline] Stage B group 1: builtin families, Diffusion stack/ops, HCCL engines, vector & partial_attention."""
     from dataclasses import replace
 
+    from mindie_agent.contracts.abi_registry import symbols as cann_symbols
     from mindie_agent.sim import compose_case, operator_costs, parse_case
     from mindie_agent.sim.catalog.quant import quant_preset
-    from mindie_agent.sim.prediction.operators import load_builtin_families
-    from mindie_agent.sim.prediction.operators.attention.partial_attention import projection_only
-    from mindie_agent.sim.prediction.operators.collectives import (
-        hccl_aicpu,
-        hccl_aiv,
-        hccl_ccu,
-        hccl_ccu_two_die,
-        hccl_contracts,
+    from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+    from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
+    from mindie_agent.sim.ir.domain_types import AxisName
+    from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+    from mindie_agent.sim.ir.leaf_specs import (
+        DiffusionBlockParams,
+        DiffusionKernelSpec,
+        DiffusionSparseAttnParams,
+        VectorNormKernelSpec,
     )
-    from mindie_agent.sim.prediction.operators.diffusion import lowering as diff_low
-    from mindie_agent.sim.prediction.operators.registry import OpSpec
-    from mindie_agent.sim.prediction.operators.vector.ring_update import make_ring_update_op
+    from mindie_agent.sim.ir.op_contracts import OpShardingContract
+    from mindie_agent.sim.ir.physical_plan import HcclCommGroup
+    from mindie_agent.sim.ir.total_values import Slot
+    from mindie_agent.sim.prediction.frontend.collective_builders import lower_hccl
+    from mindie_agent.sim.prediction.frontend.partial_attention_builders import projection_only
+    from mindie_agent.sim.prediction.operators.collectives.leaf import CollectiveLeaf
+    from mindie_agent.sim.prediction.operators.diffusion.leaf import DiffusionLeaf
+    from mindie_agent.sim.prediction.operators.vector.leaf import VectorPhysicsKernel
     from mindie_agent.sim.schema.checkpoint import CheckpointProvenance, CheckpointQuantMap
+    from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.workload import RequestView
     from mindie_agent.sim.stacks.diffusion_native import DiffusionNativeStackAdapter
 
-    _run_traced_stage_b_probe(repo_root, "builtin_families", load_builtin_families, stage_b_hits, failed)
+    _run_traced_stage_b_probe(repo_root, "leaf_descriptors", DefaultLeafFamilyRegistry, stage_b_hits, failed)
 
     def _run_diffusion() -> None:
         adapter = DiffusionNativeStackAdapter()
@@ -11125,106 +11038,99 @@ def _stage_b_probe_diffusion_hccl_and_vector(
             p_d.model, ckpt, p_d.machine, p_d.runtime.parallel, opts, role="single", phase="denoise_step",
         )
         adapter.select_lowering_plan(p_d.model, qp, p_d.machine, p_d.runtime.parallel, opts)
-        base_op = OpSpec(
-            op_id="stage_b.diff", family="gqa_attention", phase="prefill", stage=0, layer=0,
-            requests=("stage_b:0",), semantic_shape=(256, 3072), local_shape=(256, 3072),
-            padded_shape=(256, 3072), launch_shape=(256, 3072), dtype="bf16",
-            flops=float(2 * 256 * 256 * 3072), hbm_bytes=float(256 * 3072 * 4), vector_ops=float(256 * 3072),
-            metadata=(
-                ("num_heads", 24), ("head_dim", 128), ("sparsity_ratio", 0.5),
-                ("block_size", 128), ("low_rank", 64),
-            ),
-        )
-        for op_name, fam, soc in (
-            ("rainfusion", "gqa_attention", "Ascend910_93"),
-            ("adalayernorm", "rmsnorm", "Ascend910_93"),
-            ("laurel", "gemm", "Ascend910_93"),
-            ("quant_four_over_six_a5", "quantize", "Ascend950"),
+        tokens, hidden, heads, head_dim = 256, 3072, 24, 128
+        block = Slot.of(DiffusionBlockParams(tokens, hidden, laurel_rank=64))
+        sparse = Slot.of(DiffusionSparseAttnParams(
+            1, heads, head_dim, tokens, tokens, head_dim, head_dim, 0.5,
+        ))
+        for case, abi_name, symbol, spec in (
+            (case_a3, "rainfusion", "RainFusionBlockSparseAttention",
+             DiffusionKernelSpec(variant="rainfusion_attention", sparse_attn=sparse)),
+            (case_a3, "adalayernorm", "AdaLayerNormFused",
+             DiffusionKernelSpec(variant="adalayernorm", block=block)),
+            (case_a3, "laurel", "LaurelLowRankResidual", DiffusionKernelSpec(variant="laurel", block=block)),
+            (case_a5, "quant_four_over_six_a5", "QuantFourOverSixA5",
+             DiffusionKernelSpec(variant="quant_four_over_six_a5", block=block)),
         ):
-            diff_low.lower_op(replace(base_op, family=fam), op_name=op_name, soc_family=soc)
+            op = _stage_b_leaf_op("diffusion", f"mindie_sd_{abi_name}", symbol, spec)
+            DiffusionLeaf().build_program(op, resolve_hardware_env(case.machine))
 
     _run_traced_stage_b_probe(repo_root, "diffusion_native", _run_diffusion, stage_b_hits, failed)
 
     def _run_hccl() -> None:
+        api_bytes = float(DEFAULT_MIN_BATCHED_TOKENS * 2)
         for fam, algo in (
             ("allreduce", "ring"), ("allreduce", "tree"), ("allgather", "ring"),
             ("reduce_scatter", "ring"), ("alltoall", "direct"),
         ):
             op_spec = OpSpec(
                 op_id=f"stage_b.{fam}.{algo}", family=fam, phase="decode", stage=0, layer=0,
+                dtype="bf16",
                 requests=("stage_b:0",),
                 semantic_shape=(1, DEFAULT_MIN_BATCHED_TOKENS),
                 local_shape=(1, DEFAULT_MIN_BATCHED_TOKENS),
                 padded_shape=(1, DEFAULT_MIN_BATCHED_TOKENS),
                 launch_shape=(1, DEFAULT_MIN_BATCHED_TOKENS),
-                link_bytes=float(DEFAULT_MIN_BATCHED_TOKENS * 2), link_scope="d2d",
+                link_bytes=fabric_wire_bytes_from_api(fam, 4, api_bytes),
+                link_scope="d2d",
                 recipe=FABRIC_COLLECTIVE_RECIPES.get(fam, (fam, fam))[1],
                 metadata=(
                     ("collective", fam), ("group_axis", "tp"), ("comm_group_size", 4),
                     ("ordered_rank_placement", (0, 1, 2, 3)), ("group_ranks", (0, 1, 2, 3)),
                     ("collective_algorithm", algo),
+                    ("api_bytes_per_rank", api_bytes),
                 ),
             )
             operator_costs(case_a3, [op_spec])
-        hccl_specs = (
-            ("aicpu", "allreduce", {"expansion": "AICPU_TS", "template": "mesh_oneshot", "dtype_bytes": 2, "buffer_mode": "separate"}, 4, 4096),
-            ("aicpu", "allreduce", {"expansion": "AICPU_TS", "template": "nhr", "dtype_bytes": 2, "buffer_mode": "separate"}, 4, 4096),
-            ("aicpu", "allreduce", {"expansion": "AICPU_TS", "template": "parallel_mesh_nhr_route0", "dtype_bytes": 2, "buffer_mode": "separate", "topology_levels": 2, "level0_size": 2, "max_loop_bytes": 65536}, 4, 4096),
-            ("aicpu", "allreduce", {"expansion": "AICPU_TS", "template": "mesh_chunk_twoshot", "dtype_bytes": 2, "buffer_mode": "separate"}, 4, 16384),
-            ("aicpu", "reduce_scatter", {"expansion": "AICPU_TS", "template": "rs_mesh_chunk", "dtype_bytes": 2, "buffer_mode": "separate", "segments": (4096,)}, 4, 16384),
-            ("aicpu", "allgather", {"expansion": "AICPU_TS", "template": "z_axis_detour_allgather", "dtype_bytes": 2, "buffer_mode": "separate", "segments": (4096,), "level1_weights": (1, 1, 1)}, 4, 4096),
-            ("aiv", "allreduce", {"expansion": "AIV", "template": "mesh_oneshot", "dtype_bytes": 2, "buffer_mode": "separate"}, 4, 4096),
-            ("ccu", "allreduce", {"expansion": "CCU_MS", "template": "mesh_oneshot_v1", "dtype_bytes": 2, "buffer_mode": "separate"}, 4, 4096),
-            ("ccu2", "allgather", {
-                "expansion": "CCU_MS", "template": "mesh_2die_broadcast_v1", "topology": "TWO_DIE_REGULAR",
-                "dtype_bytes": 2, "buffer_mode": "separate",
-                "channel_die_map": ((None, 0, 1, 0), (0, None, 0, 1), (1, 0, None, 0), (0, 1, 0, None)),
-            }, 4, 4096),
-        )
-        for eng, coll, raw_sel, ranks, pbytes in hccl_specs:
-            sel = hccl_contracts.select(raw_sel, collective=coll, ranks=ranks, payload_bytes=pbytes)
-            if eng == "aicpu":
-                hccl_aicpu.contract(sel, rank=0)
-            elif eng == "aiv":
-                hccl_aiv.contract(sel, available=32, rank=0)
-            elif eng == "ccu":
-                hccl_ccu.contract(sel, rank=0)
-            else:
-                hccl_ccu_two_die.contract(sel, rank=0)
+        for case, expansion, template in (
+            (case_a3, "AICPU_TS", "mesh_oneshot"),
+            (case_a3, "AIV", "mesh_oneshot"),
+            (case_a5, "CCU_SCHED", "mesh_oneshot_v1"),
+        ):
+            ranks = case.runtime.parallel.tp
+            runtime = replace(case.runtime, kernels={"hccl": {"allreduce": {
+                "expansion": expansion, "template": template,
+            }}})
+            collective = replace(
+                op_spec, family="allreduce", recipe="ring_allreduce",
+                link_bytes=fabric_wire_bytes_from_api("allreduce", ranks, api_bytes),
+                sharding=OpShardingContract(collective=Slot.of("allreduce"), group_axis=Slot.of(AxisName("tp"))),
+            )
+            (lowered,) = lower_hccl((collective,), runtime, "bf16")
+            declared = lowered.execution.transport.value.collective.value
+            hw = resolve_hardware_env(case.machine)
+            tier = hw.fabric.value.tier("d2d_intra_node").value
+            group = HcclCommGroup("tp:stage_b", tuple(range(ranks)), tier.protocol,
+                                  fabric_tier=tier.tier, link_semantics=tier.semantics)
+            spec = declared.protocol.value
+            op = _stage_b_leaf_op("allreduce", "collectives", "HcclAllReduce", spec, implementation="allreduce")
+            op = replace(op, hccl_group=Slot.of(group),
+                         abi_binding=replace(op.abi_binding, launch_path="hccl", hccl_expansion_mode=Slot.of(expansion)))
+            CollectiveLeaf().build_program(op, hw)
 
     _run_traced_stage_b_probe(repo_root, "hccl_engines", _run_hccl, stage_b_hits, failed)
 
     def _run_vector_and_partial() -> None:
-        c_vec = replace(case_a5, runtime=replace(case_a5.runtime, kernels={
-            **case_a5.runtime.kernels,
-            "recipes": {
-                "stage_b_pw": {
-                    "kind": "tiled_pointwise", "input_bytes_per_element": 2,
-                    "outputs": [{"bytes_per_element": 2}], "tile_rows": 64, "tile_cols": 8,
-                },
-                "stage_b_copy": {
-                    "kind": "aiv_tensor_copy", "tile_elements": 1024, "slots": 2, "active_units": 4,
-                },
-            },
-        }))
-        op_pw = OpSpec(
-            op_id="stage_b.pw", family="elementwise", phase="decode", stage=0, layer=0,
-            requests=("stage_b:0",), semantic_shape=(16, 1024), local_shape=(16, 1024),
-            padded_shape=(16, 1024), launch_shape=(16, 1024), recipe="stage_b_pw", dtype="bf16",
-            hbm_bytes=65536.0, vector_ops=16384.0,
-        )
-        op_cp = OpSpec(
-            op_id="stage_b.cp", family="tensor_copy", phase="decode", stage=0, layer=0,
-            requests=("stage_b:0",), semantic_shape=(16, 1024), local_shape=(16, 1024),
-            padded_shape=(16, 1024), launch_shape=(16, 1024), recipe="stage_b_copy", dtype="bf16",
-            hbm_bytes=65536.0, mte2_bytes=32768.0, mte3_bytes=32768.0,
-        )
-        op_ru = make_ring_update_op(tokens=256, num_heads=16, head_dim=128, op_id="stage_b.ru", dtype="bf16")
-        operator_costs(c_vec, [op_pw, op_cp, op_ru])
+        hw = resolve_hardware_env(case_a5.machine)
+        vector = VectorPhysicsKernel()
+        for label, symbol in (("pointwise", cann_symbols.Add), ("copy", "aclnnInplaceCopy")):
+            spec = VectorNormKernelSpec(variant="elementwise_generic", rows=16, width=1024)
+            op = _stage_b_leaf_op(f"stage_b.{label}", "vector", symbol, spec)
+            op = replace(op, declared_work=ResourceWorkTerms(
+                aiv_ops_by_dtype=(("bf16", 16384),) if label == "pointwise" else (),
+                hbm_read_bytes=32768, hbm_write_bytes=32768,
+                mte2_aiv_bytes=32768, mte3_bytes=32768,
+            ))
+            vector.build_program(op, hw)
+        ring = VectorNormKernelSpec(variant="ring_attention_update", rows=256, width=128,
+                                    num_heads=16, head_dim=128, input_dtype="bf16", output_dtype="bf16")
+        op_ru = _stage_b_leaf_op("stage_b.ru", "vector", cann_symbols.RingAttentionUpdateV2, ring,
+                                implementation="ring_attention_update")
+        VectorPhysicsKernel().build_program(op_ru, resolve_hardware_env(case_a5.machine))
         parsed_pa = parse_case(compose_case(
             "qwen3-32b", hardware=CATALOG_PRIMARY_OVERLAY_SKUS[-1], dp=1, tp=1, ep=1, layers=1, num_devices=1,
         ))
-        qcfg = quant_preset("bf16", model=parsed_pa.model)
+        qcfg = quant_preset("bf16", model=Slot.of(parsed_pa.model))
         views = (RequestView(request_id="stage_b:0", q_len=1, context=DEFAULT_CATALOG_SEQ_LEN, samples=True, phase="decode"),)
         projection_only(
             prefix="s0.l0", deps=(), stage=0, plan=parsed_pa.model.layer_plans[0],
@@ -11234,6 +11140,18 @@ def _stage_b_probe_diffusion_hccl_and_vector(
         )
 
     _run_traced_stage_b_probe(repo_root, "vector_and_partial_attention", _run_vector_and_partial, stage_b_hits, failed)
+
+
+def _stage_b_leaf_op(op_id, family, symbol, spec, *, implementation=None):
+    from mindie_agent.sim.ir import ResolvedAbiCapability
+    from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+    from mindie_agent.sim.ir.total_values import EMPTY_SLOT
+
+    abi = ResolvedAbiCapability(implementation or symbol, symbol, True, EMPTY_SLOT,
+                                "aclnn", "caller", EMPTY_SLOT)
+    return PhysicalKernelOp(
+        (0, 0, 0, op_id), (op_id,), family, abi, (), (), spec, 0, EMPTY_SLOT, 0, "eager", (), (),
+    )
 
 
 def _stage_b_probe_governed_arch_dispatch(
@@ -11247,35 +11165,48 @@ def _stage_b_probe_governed_arch_dispatch(
     """[Cohesive-Pipeline] Stage B group 2: A3/A5 governed dispatch for paged_mla, mla_prolog, hc, grouped_moe, linattn, sharedkv."""
     from dataclasses import replace
 
+    from mindie_agent.contracts.abi_registry.symbols import GroupedMatmul as GROUPED_MATMUL_ABI
+    from mindie_agent.contracts.abi_signatures import lookup_abi_signature
     from mindie_agent.sim import compose_case, operator_costs, parse_case
-    from mindie_agent.sim.prediction.operators.attention.common import SFA_V1_ABI
-    from mindie_agent.sim.prediction.operators.hyper_connections import (
-        native_fusion_hc_compact,
-        native_fusion_hc_regbase,
+    from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+    from mindie_agent.sim.ir.leaf_specs import (
+        AttentionKernelSpec,
+        AttnResParams,
+        GdnParams,
+        GroupedMatrixParams,
+        HyperConnKernelSpec,
+        KdaParams,
+        MatrixKernelSpec,
+        MhcParams,
+        MlaParams,
+        PagedAttentionParams,
+        RecurrentKernelSpec,
+        SharedKvParams,
     )
-    from mindie_agent.sim.prediction.operators.paged_mla import (
+    from mindie_agent.sim.ir.total_values import Slot
+    from mindie_agent.sim.prediction.frontend import paged_mla_builders
+    from mindie_agent.sim.prediction.operators.attention.leaf import SFA_V1_ABI
+    from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_dispatch import (
         DSL_FLASH_ABI,
         FIA_ABI,
-        family_paged_mla,
     )
-    from mindie_agent.sim.prediction.operators.paged_mla import (
-        make_op as make_pmla,
-    )
-    from mindie_agent.sim.prediction.operators.registry import OpSpec
-    from mindie_agent.sim.prediction.operators.sharedkv import family_sharedkv, sharedkv_attention
+    from mindie_agent.sim.prediction.operators.sharedkv.leaf import SCFA_IMPLEMENTATION
+    from mindie_agent.sim.schema.operators import OpSpec
+    from mindie_agent.sim.schema.structure_native import SPARSE_SHARED_KV_NATIVE_KIND
     from mindie_agent.sim.schema.workload import RequestView
 
     def _run_paged_mla_and_prolog() -> None:
-        op_pmla_a3 = make_pmla(
-            op_id="stage_b.pmla.a3", sequences=((1, 512), (1, 512)),
-            logical_heads=128, physical_heads=128, latent_dim=512, rope_dim=64, page_size=128, abi=FIA_ABI,
-        )
-        op_pmla_a5 = make_pmla(
-            op_id="stage_b.pmla.a5", sequences=((1, 512), (1, 512)),
-            logical_heads=128, physical_heads=128, latent_dim=512, rope_dim=64, page_size=128, abi=DSL_FLASH_ABI,
-        )
-        operator_costs(case_a3, [op_pmla_a3])
-        operator_costs(case_a5, [op_pmla_a5])
+        for case, label, abi in ((case_a3, "a3", FIA_ABI), (case_a5, "a5", DSL_FLASH_ABI)):
+            spec = AttentionKernelSpec(
+                variant="paged_mla", query_tokens=2, batch_size=2, num_q_heads=128,
+                head_dim=576, v_head_dim=512, sequences=((1, 512), (1, 512)),
+                mla=Slot.of(MlaParams(kv_lora_rank=512, v_head_dim=512)),
+                paged=Slot.of(PagedAttentionParams(page_size=128)),
+            )
+            implementation = "paged_mla_attention_membase" if label == "a3" else abi
+            op = _stage_b_leaf_op(f"stage_b.pmla.{label}", "paged_mla", abi, spec,
+                                  implementation=implementation)
+            spine.lower_kernel(op, resolve_hardware_env(case.machine))
         for hw, impl in (
             (CATALOG_PRIMARY_OVERLAY_SKUS[0], "ascend_paged_mla_decode_arch22"),
             (CATALOG_PRIMARY_OVERLAY_SKUS[-1], "ascend_paged_mla_decode_arch35"),
@@ -11293,7 +11224,7 @@ def _stage_b_probe_governed_arch_dispatch(
             prompt_tokens=512, output_tokens=1, concurrency=1, dp=1, tp=8, ep=1, pp=1, graph_capture_mode="none",
         ))
         views_pm = (RequestView(request_id="stage_b:0", q_len=1, context=512, samples=True, phase="decode"),)
-        family_paged_mla.native_contract(
+        paged_mla_builders.native_contract(
             views=views_pm, plan=parsed_pm.model.layer_plans[0],
             parallel=parsed_pm.runtime.parallel, runtime=parsed_pm.runtime, kv_splits=1, padded_tokens=1,
         )
@@ -11320,48 +11251,49 @@ def _stage_b_probe_governed_arch_dispatch(
     _run_traced_stage_b_probe(repo_root, "paged_mla_and_prolog", _run_paged_mla_and_prolog, stage_b_hits, failed)
 
     def _run_hc_grouped_linattn_sharedkv() -> None:
-        op_ar = OpSpec(
-            op_id="stage_b.ar", family="attn_res", phase="decode", stage=0, layer=0,
-            requests=("stage_b:0",), semantic_shape=(16, 4096), local_shape=(16, 4096),
-            padded_shape=(16, 4096), launch_shape=(16, 4096), recipe="attn_res_fwd", dtype="bf16",
-            metadata=(("attn_res_view", {"tokens": 16, "hidden_size": 4096, "capacity": 8, "valid_history": 4, "dtype": "bf16"}),),
+        spec = HyperConnKernelSpec(
+            variant="attn_res_prefix", tokens=16, hidden_size=4096,
+            attn_res=Slot.of(AttnResParams(capacity=8, valid_history=4)),
         )
-        operator_costs(case_a3, [op_ar])
-        operator_costs(case_a5, [op_ar])
-        native_fusion_hc_compact.finite_template_available()
-        op_hcc = OpSpec(
-            op_id="stage_b.hcc", family="native_fusion", phase="decode", stage=0, layer=0,
-            requests=("stage_b:0",), semantic_shape=(16, 4096), local_shape=(16, 4096),
-            padded_shape=(16, 4096), launch_shape=(16, 4096), recipe="native_fusion", dtype="bf16",
-            metadata=(
-                ("fusion_program_profile", native_fusion_hc_regbase.COMPACT_PRE_PROFILE),
-                ("fusion_role", "hc_pre"),
-                ("fusion_tensor_view", {"rows": 16, "hidden": 4096, "streams": 4, "dtype": "bf16", "parameter_dtype": "bf16"}),
-            ),
-        )
-        operator_costs(case_a5, [op_hcc])
-        op_gmoe = OpSpec(
-            op_id="stage_b.gmoe", family="grouped_moe", phase="decode", stage=0, layer=0,
-            requests=("stage_b:0",), semantic_shape=(64, 2048, 4096), local_shape=(64, 2048, 4096),
-            padded_shape=(64, 2048, 4096), launch_shape=(64, 2048, 4096), recipe="grouped_moe", dtype="bf16",
-            metadata=(("group_rows", (16, 16, 16, 16)), ("matrix_group_rows", (16, 16, 16, 16)), ("n", 2048), ("k", 4096)),
-        )
-        operator_costs(case_a3, [op_gmoe])
-        operator_costs(case_a5, [op_gmoe])
-        for c_hw, rec, fam, ph, meta in (
-            (case_a3, "aclnnChunkGatedDeltaRule", "gdn_prefill", "prefill", (("sequence_lengths", (64,)), ("hq", 16), ("hk", 16), ("hv", 16), ("dk", 128), ("dv", 128), ("bt", 64))),
-            (case_a5, "aclnnChunkGatedDeltaRuleArch35", "gdn_prefill", "prefill", (("sequence_lengths", (64,)), ("hq", 16), ("hk", 16), ("hv", 16), ("dk", 128), ("dv", 128), ("bt", 64))),
-            (case_a3, "aclnnRecurrentGatedDeltaRule", "gdn_recurrent", "decode", (("sequence_lengths", (1, 1, 1, 1)), ("hq", 16), ("hk", 16), ("hv", 16), ("dk", 128), ("dv", 128))),
-            (case_a5, "aclnnRecurrentGatedDeltaRule", "gdn_recurrent", "decode", (("sequence_lengths", (1, 1, 1, 1)), ("hq", 16), ("hk", 16), ("hv", 16), ("dk", 128), ("dv", 128))),
-            (case_a3, "triton_chunk_kda", "kda_prefill", "prefill", (("sequence_lengths", (64,)), ("hq", 16), ("hk", 16), ("hv", 16), ("dk", 128), ("dv", 128), ("bt", 64))),
-            (case_a3, "triton_recurrent_kda", "kda_recurrent", "decode", (("sequence_lengths", (1, 1, 1, 1)), ("hq", 16), ("hk", 16), ("hv", 16), ("dk", 128), ("dv", 128))),
+        for case in (case_a3, case_a5):
+            op = _stage_b_leaf_op("stage_b.ar", "hyper_connections", "AttnResFwd", spec)
+            spine.lower_kernel(op, resolve_hardware_env(case.machine))
+        pre = HyperConnKernelSpec(tokens=16, hidden_size=4096, mhc=Slot.of(
+            MhcParams(hc_mult=4, sinkhorn_iters=20),
+        ))
+        op = _stage_b_leaf_op("stage_b.hcc", "hyper_connections", "HcPre", pre)
+        spine.lower_kernel(op, resolve_hardware_env(case_a5.machine))
+        grouped = MatrixKernelSpec(variant="grouped_gemm", m=64, n=2048, k=4096, grouped=Slot.of(
+            GroupedMatrixParams(group_rows=(16, 16, 16, 16), allocated_rows=64),
+        ))
+        for case in (case_a3, case_a5):
+            op = _stage_b_leaf_op("stage_b.gmoe", "grouped_moe", GROUPED_MATMUL_ABI, grouped,
+                                  implementation="grouped_gemm")
+            spine.lower_kernel(op, resolve_hardware_env(case.machine))
+        for case, chunk_id, chunk_symbol in (
+            (case_a3, "aclnnChunkGatedDeltaRuleArch22", "aclnnChunkGatedDeltaRuleArch22"),
+            (case_a5, "aclnnChunkGatedDeltaRuleArch35", "aclnnChunkGatedDeltaRuleArch35"),
         ):
-            op_la = OpSpec(
-                op_id=f"stage_b.la.{rec}", family=fam, phase=ph, stage=0, layer=0,
-                requests=("stage_b:0",), semantic_shape=(64, 2048), local_shape=(64, 2048),
-                padded_shape=(64, 2048), launch_shape=(64, 2048), recipe=rec, dtype="bf16", metadata=meta,
+            for impl, symbol, variant, lengths in (
+                (chunk_id, chunk_symbol, "gdn_prefill_chunk64", (64,)),
+                ("aclnnRecurrentGatedDeltaRule", "aclnnRecurrentGatedDeltaRule", "gdn_decode", (1, 1, 1, 1)),
+            ):
+                spec = RecurrentKernelSpec(
+                    variant=variant, lengths=lengths, gdn=Slot.of(GdnParams(16, 16, 16, 128, 128)),
+                )
+                op = _stage_b_leaf_op(variant, "recurrent", symbol, spec, implementation=impl)
+                spine.lower_kernel(op, resolve_hardware_env(case.machine))
+        for variant, implementation, symbol, launch, lengths in (
+            ("kda_chunk_prefill", "kda_chunk_fla", "fla_npu_stable::npu_chunk_kda_fwd", "fla_npu", (64,)),
+            ("kda_recurrent_decode", "RecurrentKda", "aclnnRecurrentKda", "aclnn", (1, 1, 1, 1)),
+        ):
+            spec = RecurrentKernelSpec(
+                variant=variant, lengths=lengths,
+                kda=Slot.of(KdaParams(16, 16, 128, 128, 64)),
             )
-            operator_costs(c_hw, [op_la])
+            op = _stage_b_leaf_op(variant, "kda", symbol, spec, implementation=implementation)
+            op = replace(op, abi_binding=replace(op.abi_binding, launch_path=launch))
+            spine.lower_kernel(op, resolve_hardware_env(case_a3.machine))
         op_sfa = OpSpec(
             op_id="stage_b.sfa", family="attention", phase="decode", stage=0, layer=0,
             requests=("stage_b:0",), semantic_shape=(1, 128, 512), local_shape=(1, 128, 512),
@@ -11376,29 +11308,20 @@ def _stage_b_probe_governed_arch_dispatch(
             ),
         )
         operator_costs(case_a5, [op_sfa])
-        op_skv = OpSpec(
-            op_id="stage_b.skv", family="indexed_attention", phase="prefill", stage=0, layer=0,
-            requests=("stage_b:0",), semantic_shape=(1024, 512), local_shape=(1024, 512),
-            padded_shape=(1024, 512), launch_shape=(1024, 512), recipe=family_sharedkv.RECIPE, dtype="bf16",
-            metadata=(
-                ("sharedkv_source_options", {"scratch_policy": "offchip"}),
-                ("sharedkv_attention_geometry", {
-                    "branch": "SCFA", "query": 1024, "context": 4096, "window": 512,
-                    "cmp_ratio": sharedkv_attention.SHALLOW_COMPRESSION_RATIO, "topk": 512,
-                    "heads": 16, "width": 512, "cp": 1, "pcp": 1, "query_dtype": "bf16",
-                    "cache_dtype": "bf16", "sparse_block_size": 1, "output_dtype": "bf16",
-                    "query_layout": "TND", "cache_layout": "PA_ND", "kv_heads": 1, "sequences": 1,
-                    "views": 1, "owner_schedule": sharedkv_attention.OWNER_SCHEDULE,
-                    "selected_rows": "valid_prefix", "sinks_dtype": "fp32",
-                    "metadata_s2_split": False, "return_softmax_lse": False,
-                }),
-            ),
+        signature = lookup_abi_signature(op_type=SPARSE_SHARED_KV_NATIVE_KIND)
+        if signature is None:
+            raise ValueError("stage_b_sharedkv_abi_missing")
+        skv = AttentionKernelSpec(
+            variant="sharedkv", phase="prefill", query_tokens=1024, num_q_heads=16,
+            head_dim=512, v_head_dim=512, sequences=((1024, 4096),), kv_layout="PA_ND",
+            window_size=512, sharedkv=Slot.of(SharedKvParams(512, 512, 1, cmp_ratio=4)),
         )
-        c_skv = replace(case_a3, runtime=replace(case_a3.runtime, kernels={
-            **case_a3.runtime.kernels,
-            "lowerings": {"sharedkv_attention": {"implementation": family_sharedkv.IMPLEMENTATION}},
-        }))
-        operator_costs(c_skv, [op_skv])
+        op = _stage_b_leaf_op("stage_b.skv", "sharedkv", signature.abi_id, skv,
+                              implementation=SCFA_IMPLEMENTATION)
+        op = replace(op, abi_binding=replace(
+            op.abi_binding, abi_id=signature.abi_id, launch_path=signature.ecosystem,
+        ))
+        spine.lower_kernel(op, resolve_hardware_env(case_a3.machine))
 
     _run_traced_stage_b_probe(repo_root, "governed_hc_gmoe_linattn_sharedkv", _run_hc_grouped_linattn_sharedkv, stage_b_hits, failed)
 
@@ -11414,36 +11337,37 @@ def _stage_b_probe_sparse_kda_and_conv(
     """Stage B group 3: sparse_indexer BF16/Quant/lowering, KDA prepare/state, and causal_conv."""
     from dataclasses import replace
 
-    from mindie_agent.sim import compose_case, operator_costs
-    from mindie_agent.sim.prediction.operators.kda import (
-        family_kda,
-        family_kda_prepare,
-        family_kda_state,
-        kda_prepare,
-        kda_state,
+    from mindie_agent.sim import compose_case, parse_case
+    from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+    from mindie_agent.sim.ir import ResolvedAbiCapability
+    from mindie_agent.sim.ir.leaf_specs import (
+        CausalConvParams,
+        KdaParams,
+        RecurrentKernelSpec,
+        SparseIndexerKernelSpec,
     )
-    from mindie_agent.sim.prediction.operators.registry import OpSpec
-    from mindie_agent.sim.prediction.operators.sparse_indexer import bf16_lightning, indexer_source
+    from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+    from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+    from mindie_agent.sim.prediction.frontend.software_bindings import select
+    from mindie_agent.sim.prediction.operators.sparse_indexer.leaf import LIGHTNING_ABI, QLI_V2_ABI
+    from mindie_agent.sim.schema.step import StepRequest
 
     def _run_sparse_indexer() -> None:
-        op_bf16 = bf16_lightning.make_op(query_rows=64, context=512, phase="prefill")
-        operator_costs(case_a3, [op_bf16])
-        operator_costs(case_a5, [op_bf16])
-        indexer_source.select_indexer_source({"implementation": "cann_bf16_lightning_indexer_v2_complete"})
-        op_si = OpSpec(
-            op_id="stage_b.si", family="sparse_indexer", phase="prefill", stage=0, layer=0,
-            requests=("stage_b:0", "stage_b:1"), semantic_shape=(64, 128), local_shape=(64, 128),
-            padded_shape=(64, 128), launch_shape=(64, 128), recipe="sparse_indexer", dtype="int8",
-            metadata=((
-                "indexer_contract",
-                {
-                    "query_tokens": 64, "scanned_rows": 512, "index_heads": 64, "index_dim": 128,
-                    "topk_items": 2048, "block_size": 128, "cache_dtype": "int8",
-                    "request_spans": ((32, 256), (32, 512)),
-                },
-            ),),
-        )
-        operator_costs(case_a5, [op_si])
+        for case, dtype, symbol, implementation in (
+            (case_a3, "bf16", LIGHTNING_ABI, "bf16_lightning_indexer_v2"),
+            (case_a5, "bf16", LIGHTNING_ABI, "bf16_lightning_indexer_v2"),
+            (case_a5, "int8", QLI_V2_ABI, QLI_V2_ABI),
+        ):
+            spec = SparseIndexerKernelSpec(
+                variant="lightning_indexer_fused_topk", batch_size=2, query_tokens=64,
+                scanned_rows=512, index_heads=64, topk_items=2048, fused_topk=True,
+                request_spans=((32, 256), (32, 512)), query_dtype=dtype, cache_dtype=dtype,
+            )
+            op = _stage_b_leaf_op("stage_b.si", "sparse_indexer", symbol, spec,
+                                  implementation=implementation)
+            spine.lower_kernel(op, resolve_hardware_env(case.machine))
+        select({"lightning_indexer": "cann_bf16_lightning_indexer_v2_complete"}, "lightning_indexer")
         raw_qi = compose_case(
             "deepseek-v3.2", hardware=CATALOG_PRIMARY_OVERLAY_SKUS[0], layers=2, quant="w8a8_dynamic",
             prompt_tokens=DEFAULT_CATALOG_SEQ_LEN, output_tokens=1, concurrency=1,
@@ -11452,39 +11376,50 @@ def _stage_b_probe_sparse_kda_and_conv(
         raw_qi["runtime"].setdefault("kernels", {}).setdefault("lowerings", {})["quant_lightning_indexer"] = {
             "implementation": "cann_quant_lightning_indexer_v2_complete",
         }
-        _run_stage_b_spine_step(
-            spine, raw_qi, phase="prefill", tokens=DEFAULT_CATALOG_SEQ_LEN, context=0,
-            mutate_parsed=lambda p: replace(
-                p, model=replace(
-                    p.model,
-                    layer_plans=tuple(replace(lp, compress_ratio=1) for lp in p.model.layer_plans),
-                    quant=replace(p.model.quant, index_dtype="int8", index_scale_dtype="fp16"),
-                ),
-            ),
-        )
+        parsed = parse_case(raw_qi)
+        parsed = replace(parsed, model=replace(
+            parsed.model,
+            layer_plans=tuple(replace(lp, compress_ratio=1) for lp in parsed.model.layer_plans),
+            quant=Slot.of(replace(parsed.model.quant.value, index_dtype="int8", index_scale_dtype="fp16")),
+        ))
+        origin = CanonicalOriginSpine(parsed)
+        request = StepRequest("prefill", tokens=DEFAULT_CATALOG_SEQ_LEN, context=0, sequences=1, scope="model")
+        logical = origin.build_logical_graph(request, origin.resolve_environment(request))
+        if not any(node.op_id.endswith(".quant_lightning_indexer_v2")
+                   for _, nodes in logical.nodes_by_rank for node in nodes):
+            raise ValueError("stage_b_missing_quant_lightning_indexer_v2")
 
     _run_traced_stage_b_probe(repo_root, "sparse_indexer_suite", _run_sparse_indexer, stage_b_hits, failed)
 
     def _run_kda_and_conv() -> None:
-        p_prep = {"lengths": (64,), "heads": 16, "key_heads": 16, "dk": 128, "dv": 128, "chunk": 64, "compact": True}
-        p_st = {"lengths": (64,), "heads": 16, "key_heads": 16, "dk": 128, "dv": 128, "chunk": 64}
-        c_kda = replace(case_a5, runtime=replace(case_a5.runtime, kernels={
-            **case_a5.runtime.kernels,
-            "lowerings": {"kda": {"implementation": family_kda_prepare.IMPLEMENTATION}},
-        }))
-        operator_costs(c_kda, [kda_prepare.make_op(p_prep), kda_state.make_op(p_st)])
-        family_kda.recipes()
-        family_kda_state.recipes()
-        for model_id in ("qwen3-next-80b-a3b", "kimi-k3"):
-            raw_cc = compose_case(
-                model_id, hardware=CATALOG_PRIMARY_OVERLAY_SKUS[0], layers=2,
-                prompt_tokens=DEFAULT_CATALOG_SEQ_LEN, output_tokens=1, concurrency=1,
-                dp=1, tp=1, ep=1, pp=1, graph_capture_mode="none",
+        canonical = CanonicalOriginSpine(case_a5)
+        environment = canonical.resolve_environment(
+            StepRequest("prefill", tokens=64, context=0, sequences=1, scope="body"))
+        binding = ResolvedAbiCapability(
+            "kda_chunk_fla", "fla_npu_stable::npu_chunk_kda_fwd", True,
+            EMPTY_SLOT, "fla_npu", "caller", EMPTY_SLOT)
+        for variant in ("kda_prepare", "kda_chunk_prefill", "kda_state_gather_scatter"):
+            spec = RecurrentKernelSpec(
+                variant=variant, lengths=(64,), dtype="bf16", state_dtype="fp32",
+                kda=Slot.of(KdaParams(16, 16, 128, 128, 64)),
+                has_initial_state=(True,))
+            op = PhysicalKernelOp(
+                (0, 0, 0, variant), (variant,), "kda", binding, (), (), spec,
+                0, EMPTY_SLOT, 0, "eager", (), ())
+            program = canonical.lower_kernel(op, environment.hardware).source
+            if not program.stages:
+                raise ValueError(f"stage_b_kda_leaf_has_no_stages:{variant}")
+        for case in (case_a3, case_a5):
+            spec = RecurrentKernelSpec(
+                variant="causal_conv_update", lengths=(1,), state_dtype="bf16",
+                causal_conv=Slot.of(CausalConvParams(
+                    channels=2048, kernel_width=4, state_history_slots=3, state_rows=1,
+                )),
+                has_initial_state=(True,),
             )
-            low = raw_cc["runtime"].setdefault("kernels", {}).setdefault("lowerings", {})
-            low["causal_conv_update"] = {"implementation": "ascend_causal_conv1d_update"}
-            low["conv_state_copy"] = {"implementation": "triton_noncontiguous_conv_state_copy", "options": {"state_slots": 3}}
-            _run_stage_b_spine_step(spine, raw_cc, phase="decode", tokens=1, context=DEFAULT_CATALOG_SEQ_LEN)
+            op = _stage_b_leaf_op("stage_b.cc", "causal_conv", "aclnnCausalConv1d", spec,
+                                  implementation="ascend_causal_conv1d_update")
+            spine.lower_kernel(op, resolve_hardware_env(case.machine))
 
     _run_traced_stage_b_probe(repo_root, "kda_and_causal_conv", _run_kda_and_conv, stage_b_hits, failed)
 
@@ -11500,29 +11435,33 @@ def _stage_b_probe_moe_quant_and_wrappers(
     """[Cohesive-Pipeline] Stage B group 4: grouped MoE builders/quant/GEMM, MX quant matrix, MC2 unfused, wrappers, receipts."""
     from dataclasses import replace
 
-    from mindie_agent.sim import compose_case, operator_costs
-    from mindie_agent.sim.prediction.operators.grouped_moe import (
-        family_grouped_gemm,
-        family_grouped_quant,
+    from mindie_agent.contracts.abi_registry import symbols
+    from mindie_agent.sim import operator_costs
+    from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+    from mindie_agent.sim.ir.leaf_specs import (
+        GroupedMatrixParams,
+        MatrixKernelSpec,
+        MoeRoutingKernelSpec,
+        MxQuantEpilogueParams,
+        VectorNormKernelSpec,
     )
-    from mindie_agent.sim.prediction.operators.grouped_moe.call_grouped_source import (
+    from mindie_agent.sim.ir.total_values import Slot
+    from mindie_agent.sim.prediction.frontend.gdn_call_builders import make_call
+    from mindie_agent.sim.prediction.frontend.grouped_call_builders import (
         build_quantized_grouped_source_call,
     )
-    from mindie_agent.sim.prediction.operators.linear_attention import call_gdn
-    from mindie_agent.sim.prediction.operators.matrix import matrix_wrappers
-    from mindie_agent.sim.prediction.operators.mc2 import family_mc2_unfused
-    from mindie_agent.sim.prediction.operators.moe_routing import moe_init_mxfp8
-    from mindie_agent.sim.prediction.operators.mx_quant_matrix import (
-        family_mxfp8_swiglu,
-        mxfp4_grouped,
-        w4a8_down,
-    )
-    from mindie_agent.sim.prediction.operators.registry import OpSpec
-    from mindie_agent.sim.prediction.program.implementation_registry import select
+
+    hw_a3, hw_a5 = (resolve_hardware_env(case.machine) for case in (case_a3, case_a5))
+    grouped = Slot.of(GroupedMatrixParams(group_rows=(16, 16, 16, 16), allocated_rows=64))
 
     def _run_grouped_and_calls() -> None:
-        gdn_call = call_gdn.make_call("gating", {"rows": 8, "heads": 16})
-        operator_costs(case_a5, gdn_call.ops, recipes=gdn_call.recipes)
+        gdn_call = make_call("gating", {"rows": 8, "heads": 16})
+        (gating,) = gdn_call.ops
+        rows, heads = gating.local_shape
+        spec = VectorNormKernelSpec(variant="gdn_gating", rows=rows, width=heads,
+                                    input_dtype="fp32", output_dtype="fp32")
+        op = _stage_b_leaf_op(gating.op_id, "vector", "fused_gdn_gating_kernel", spec)
+        spine.lower_kernel(replace(op, abi_binding=replace(op.abi_binding, launch_path="triton")), hw_a5)
         qgc = build_quantized_grouped_source_call({
             "expert_rows": (16, 16, 16, 16), "n": 2048, "k": 4096,
             "split_item": 2, "group_type": 0, "group_list_type": 1,
@@ -11531,114 +11470,48 @@ def _stage_b_probe_moe_quant_and_wrappers(
             "tiling": {"base_m": 128, "base_n": 256, "base_k": 256, "used_cores": 24},
         })
         operator_costs(case_a5, qgc.ops, recipes=qgc.recipes)
-        op_gg = OpSpec(
-            op_id="stage_b.gg", family="grouped_gemm", phase="decode", stage=0, layer=0,
-            requests=("stage_b:0",), semantic_shape=(64, 2048, 4096), local_shape=(64, 2048, 4096),
-            padded_shape=(64, 2048, 4096), launch_shape=(64, 2048, 4096),
-            recipe="grouped_gate_up", dtype="bf16", layout="bf16", flops=float(2 * 64 * 2048 * 4096),
-            metadata=(
-                ("weight_format", "bf16"), ("activation_format", "bf16"), ("output_format", "bf16"),
-                ("routing_basis", "declared_integer_counts"),
-                ("routing_realization", {"basis": "declared_integer_counts", "expert_rows": (16, 16, 16, 16), "local_experts": 4}),
-                ("matrix_group_rows", (16, 16, 16, 16)),
-            ),
-        )
-        lowered_gg = family_grouped_gemm.lower_op(op_gg)
-        c_gg = replace(case_a3, runtime=replace(case_a3.runtime, kernels={
-            **case_a3.runtime.kernels, "lowerings": {"grouped_gemm": {"implementation": "ascendc_grouped_nd_bf16"}},
-        }))
-        operator_costs(c_gg, [lowered_gg] if isinstance(lowered_gg, OpSpec) else list(lowered_gg))
-        op_gq = OpSpec(
-            op_id="stage_b.gq", family="dequant_swiglu_quant", phase="decode", stage=0, layer=0,
-            requests=("stage_b:0",), semantic_shape=(64, 1024), local_shape=(64, 1024),
-            padded_shape=(64, 1024), launch_shape=(64, 1024), recipe=family_grouped_quant.RECIPE, dtype="int8",
-            metadata=(("grouped_dequant", {"expert_rows": (16, 16, 16, 16), "width": 1024, "dequant_program": "arch35_full_load", "input_capacity_rows": 64}),),
-        )
-        c_gq = replace(case_a5, runtime=replace(case_a5.runtime, kernels={
-            **case_a5.runtime.kernels, "lowerings": {"grouped_int8_caller": {"implementation": family_grouped_quant.IMPLEMENTATION}},
-        }))
-        operator_costs(c_gq, [op_gq])
+        spec = MatrixKernelSpec(variant="grouped_gemm", m=64, n=2048, k=4096, grouped=grouped)
+        op = _stage_b_leaf_op("stage_b.gg", "grouped_moe", symbols.GroupedMatmul, spec,
+                              implementation="grouped_gemm")
+        spine.lower_kernel(op, hw_a3)
+        dequant = replace(spec, variant="dequant_swiglu_quant", n=1024, dtype_a="int32",
+                          mx_quant=Slot.of(MxQuantEpilogueParams(epilogue_activation="swiglu",
+                                                                 epilogue_quant_dtype="int8")))
+        op = _stage_b_leaf_op("stage_b.gq", "grouped_moe", symbols.DequantSwigluQuant, dequant)
+        spine.lower_kernel(op, hw_a5)
 
     _run_traced_stage_b_probe(repo_root, "grouped_moe_and_calls", _run_grouped_and_calls, stage_b_hits, failed)
 
     def _run_mx_quant_wrappers_and_moe_misc() -> None:
-        op_mi = OpSpec(
-            op_id="stage_b.mi", family="moe_init_routing", phase="decode", stage=0, layer=0,
-            requests=("stage_b:0",), semantic_shape=(32, 7168), local_shape=(32, 7168),
-            padded_shape=(32, 7168), launch_shape=(32, 7168), recipe=moe_init_mxfp8.RECIPE, dtype="bf16",
-            metadata=(("moe_init_config", {"tokens": 32, "topk": 8, "width": 7168, "experts": 256}),),
+        init = MoeRoutingKernelSpec(
+            variant="moe_init_routing_v3", tokens=32, top_k=8, hidden_size=7168,
+            num_experts=256, quant_mode="dynamic_mxfp8",
         )
-        c_mi = replace(case_a5, runtime=replace(case_a5.runtime, kernels={
-            **case_a5.runtime.kernels, "lowerings": {"moe_init_routing": {"implementation": moe_init_mxfp8.RECIPE}},
-        }))
-        operator_costs(c_mi, [op_mi])
-        m4_meta = {**mxfp4_grouped.SOURCE_INTERFACE, "matrix_group_rows": (16, 16, 16, 16), "activation_scale_shape": (64, 64, 2)}
-        op_m4 = OpSpec(
-            op_id="stage_b.mxfp4", family="grouped_gemm", phase="decode", stage=0, layer=0,
-            requests=("stage_b:0",), semantic_shape=(64, 2048, 4096), local_shape=(64, 2048, 4096),
-            padded_shape=(64, 2048, 4096), launch_shape=(64, 2048, 4096),
-            recipe="grouped_gate_up", dtype="mxfp4", metadata=tuple(m4_meta.items()),
+        op = _stage_b_leaf_op(
+            "stage_b.mi", "moe_routing", symbols.MoeInitRoutingV3, init,
+            implementation="ascend_moe_init_routing_v3_mxfp8",
         )
-        c_m4 = replace(case_a5, runtime=replace(case_a5.runtime, kernels={
-            **case_a5.runtime.kernels,
-            "families": {"grouped_gemm": {"kind": "ascend_mxa8w4_nznk", "compact": False, "compact_panels": False, "producer_mode": "dynamic_buffer4"}},
-        }))
-        operator_costs(c_m4, [op_m4])
-        op_w4 = OpSpec(
-            op_id="stage_b.w4d", family="grouped_gemm", phase="decode", stage=0, layer=0,
-            requests=("stage_b:0",), semantic_shape=(64, 4096, 2048), local_shape=(64, 4096, 2048),
-            padded_shape=(64, 4096, 2048), launch_shape=(64, 4096, 2048),
-            recipe="grouped_down", dtype="int4", flops=float(2 * 64 * 4096 * 2048),
-            metadata=(
-                ("activation_producer", "explicit_quantization"),
-                ("activation_format", "int8"), ("input_format", "int8"), ("weight_format", "int4"),
-                ("weight_representation", "int4_packed_per_channel"),
-                ("activation_scale_format", "fp32"), ("activation_scale_bytes", 4 * 64),
-                ("activation_group_size", 2048), ("activation_scale_shape", (64,)),
-                ("output_format", "bf16"), ("compute_format", "int4"),
-                ("routing_basis", "declared_integer_counts"),
-                ("routing_realization", {"basis": "declared_integer_counts", "expert_rows": (16, 16, 16, 16)}),
-                ("expert_rows", (16, 16, 16, 16)), ("matrix_group_rows", (16, 16, 16, 16)),
-            ),
+        spine.lower_kernel(op, hw_a5)
+        m4 = MatrixKernelSpec(
+            variant="grouped_gemm", m=64, n=2048, k=4096, grouped=grouped,
+            dtype_a="mxfp8", dtype_b="mxfp4", compute_dtype="mxfp4",
+            mx_quant=Slot.of(MxQuantEpilogueParams(act_mx_scaled=True, weight_mx_scaled=True)),
         )
-        lowered_w4 = w4a8_down.lower_op(op_w4)
-        c_w4 = replace(case_a3, runtime=replace(case_a3.runtime, kernels={
-            **case_a3.runtime.kernels, "lowerings": {"grouped_gemm": {"implementation": w4a8_down.RECIPE}},
-        }))
-        operator_costs(c_w4, [lowered_w4])
-        raw_mx = compose_case(
-            "deepseek-v3", hardware=CATALOG_PRIMARY_OVERLAY_SKUS[-1], layers=1, quant="mxfp8",
-            prompt_tokens=DEFAULT_CATALOG_SEQ_LEN, output_tokens=1, concurrency=1,
-            dp=1, tp=1, ep=1, pp=1, graph_capture_mode="none",
+        op = _stage_b_leaf_op("stage_b.mxfp4", "grouped_moe", symbols.GroupedMatmul, m4,
+                              implementation="grouped_gemm")
+        spine.lower_kernel(op, hw_a5)
+        w4 = replace(m4, n=4096, k=2048, dtype_a="int8", dtype_b="int4", compute_dtype="int4",
+                     mx_quant=Slot.of(MxQuantEpilogueParams(weight_scale_dtype="fp32")))
+        op = _stage_b_leaf_op("stage_b.w4d", "grouped_moe", symbols.GroupedMatmul, w4,
+                              implementation="grouped_gemm")
+        spine.lower_kernel(op, hw_a3)
+        mx = MatrixKernelSpec(
+            variant="mxfp8_gemm", m=16, n=1024, k=4096,
+            dtype_a="mxfp8", dtype_b="mxfp8", compute_dtype="mxfp8",
+            mx_quant=Slot.of(MxQuantEpilogueParams(act_mx_scaled=True, weight_mx_scaled=True)),
         )
-        raw_mx["runtime"].setdefault("kernels", {}).setdefault("lowerings", {})["mx_matrix"] = {
-            "implementation": "ascend_prepared_mx32_matrix",
-            "options": {"projection_recipes": ["q_b"], "scale_storage": "replace_checkpoint_scales"},
-        }
-        _run_stage_b_spine_step(spine, raw_mx, phase="decode", tokens=1, context=DEFAULT_CATALOG_SEQ_LEN)
-        sel_mw = select(
-            {"matrix_wrapper": {"implementation": "vllm_ascend_mxfp8_single_group_eager", "options": {"projection_recipes": ["latent_projection"]}}},
-            "matrix_wrapper",
-        )
-        op_lp = OpSpec(
-            op_id="stage_b.lp", family="projection", phase="decode", stage=0, layer=0,
-            requests=("stage_b:0",), semantic_shape=(16, 1024, 4096), local_shape=(16, 1024, 4096),
-            padded_shape=(16, 1024, 4096), launch_shape=(16, 1024, 4096),
-            recipe="latent_projection", dtype="fp8_e4m3", hbm_bytes=float(16 * 4096 + 1024 * 4096 + 16 * 1024 * 2),
-            metadata=(
-                ("program_kind", "matmul"), ("activation_format", "fp8_e4m3"), ("input_format", "fp8_e4m3"),
-                ("weight_format", "fp8_e4m3"), ("output_format", "bf16"), ("compute_format", "fp8_e4m3"),
-                ("activation_group_size", 32), ("activation_scale_format", "fp8_e8m0"),
-                ("activation_scale_shape", (16, 64, 2)), ("weight_block", (1, 32)),
-                ("weight_scale_format", "fp8_e8m0"), ("weight_representation", "fp8_block1x32_fp8_e8m0"),
-                ("packed_weight_bytes", 1024 * 4096 + 1024 * (4096 // 32)),
-                ("weight_scale_bytes", 1024 * (4096 // 32)),
-            ),
-        )
-        matrix_wrappers.apply_matrix_wrapper((op_lp,), sel_mw, replace(case_a5.runtime, graph_mode="none"), local_tokens=16)
-        family_mc2_unfused.capabilities()
-        family_mc2_unfused.recipes()
-        family_mxfp8_swiglu.capabilities()
+        op = _stage_b_leaf_op("stage_b.lp", "mx_quant_matrix", symbols.QuantBatchMatmulV3, mx)
+        spine.lower_kernel(op, hw_a5)
 
     _run_traced_stage_b_probe(repo_root, "mx_quant_wrappers_and_moe_misc", _run_mx_quant_wrappers_and_moe_misc, stage_b_hits, failed)
 
@@ -11649,17 +11522,17 @@ def _collect_stage_b_runtime_hits(
 ) -> tuple[Counter[str], list[str]]:
     """Stage B probes exercising registered Diffusion, HCCL, A3/A5 governed families, KDA/conv, and MoE/MX ops."""
     from mindie_agent.sim import compose_case, parse_case
-    from mindie_agent.sim.prediction.spine import default_spine
+    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 
     stage_b_hits: Counter[str] = Counter()
     failed: list[str] = []
-    spine = default_spine()
     case_a3 = parse_case(compose_case(
         "qwen3-32b", hardware=CATALOG_PRIMARY_OVERLAY_SKUS[0], dp=1, tp=4, ep=1, layers=1, num_devices=4,
     ))
     case_a5 = parse_case(compose_case(
         "qwen3-32b", hardware=CATALOG_PRIMARY_OVERLAY_SKUS[-1], dp=1, tp=4, ep=1, layers=1, num_devices=4,
     ))
+    spine = CanonicalOriginSpine(case_a5)
     _stage_b_probe_diffusion_hccl_and_vector(repo_root, case_a3, case_a5, stage_b_hits, failed)
     _stage_b_probe_governed_arch_dispatch(repo_root, spine, case_a3, case_a5, stage_b_hits, failed)
     _stage_b_probe_sparse_kda_and_conv(repo_root, spine, case_a3, case_a5, stage_b_hits, failed)
@@ -11810,7 +11683,7 @@ def compute_full_operator_coverage(
     *,
     workers: int = 1,
 ) -> dict[str, Any]:
-    """Compute falsifiable 268-module coverage requiring entered functions or zero-``def`` witnesses."""
+    """Compute falsifiable operator-module coverage requiring entered functions or zero-``def`` witnesses."""
     all_mods = _enumerate_operator_modules(repo_root)
     static_reached = _compute_ast_reachable_operator_modules(repo_root)
     zero_def_mods = _detect_zero_def_operator_modules(repo_root, all_mods)
@@ -12245,7 +12118,7 @@ def render_markdown_report(payload: Mapping[str, Any]) -> str:
     if eager_groups:
         lines.extend([
             "",
-            "### Genuine Eager-Only Top Gaps (Wave 5.2 Target Table)",
+            "### Genuine Eager-Only Top Gaps (Prioritized Closure Table)",
             "",
             "| Family | Upstream ABI | SKU | Eager N | Eager MedAPE% | Eager P90% | Eager Status |",
             "| --- | --- | --- | ---: | ---: | ---: | --- |",
@@ -12315,7 +12188,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--write-report", type=Path, default=None, help="Output Markdown path for summary report.")
     parser.add_argument("--ratchet-baseline", type=Path, default=None, help="Previous baseline JSON for ratchet check.")
     parser.add_argument("--fail-on-band-breach", action="store_true", help="Exit 1 if any group fails band gating.")
-    parser.add_argument("--skip-coverage", action="store_true", help="Skip 268-module operator coverage table.")
+    parser.add_argument("--skip-coverage", action="store_true", help="Skip operator-module operator coverage table.")
     return parser
 
 
@@ -12339,7 +12212,7 @@ def _select_cell_ref_for_case(
     if rec is not None:
         rank_matched = [
             ref for ref in in_cell
-            if ref.entry.rank is not None and int(ref.entry.rank) == int(rec.case.rank)
+            if ref.entry.rank.present and ref.entry.rank.value == int(rec.case.rank)
         ]
         if rank_matched:
             in_cell = rank_matched

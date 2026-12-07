@@ -18,7 +18,6 @@ import io
 import json
 import os
 import struct
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -28,6 +27,8 @@ from mindie_agent.check.checkpoint import (
     build_remote_checkpoint_scan_script,
     scan_checkpoint_headers,
 )
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, run_owned
 
 
 def _write_safetensors_shard(
@@ -494,17 +495,14 @@ def test_scan_checkpoint_headers_mocked_163_shard_ssh_under_200kib_and_zero_payl
         )
 
     # Also prove build_remote_checkpoint_scan_script() runs cleanly in isolated `python3 -I -S` stdlib.
-    script = build_remote_checkpoint_scan_script()
-    proc = subprocess.run(
-        [sys.executable, "-I", "-S", "-c", script],
-        input=json.dumps({"model_path": str(model_dir), "max_shards": 512}),
-        capture_output=True,
-        text=True,
-        env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
-        timeout=20.0,
-        check=False,
-    )
-    assert proc.returncode == 0, proc.stderr
+    worker_path = tmp_path / "checkpoint_scan.py"
+    worker_path.write_text(build_remote_checkpoint_scan_script(), encoding="utf-8")
+    proc = run_owned(ProcessSpec(
+        (sys.executable, "-I", "-S", str(worker_path)), Deadline.from_timeout(20),
+        stdin_bytes=json.dumps({"model_path": str(model_dir), "max_shards": 512}).encode("utf-8"),
+        env_unset=tuple(key for key in os.environ if key.upper() not in ("PATH", "SYSTEMROOT")),
+    ))
+    assert proc.exit_code == 0, proc.stderr.decode("utf-8", errors="replace")
     iso_parsed = json.loads(proc.stdout)
     assert iso_parsed["shard_count"] == 163
-    assert len(proc.stdout.encode("utf-8")) < 200 * 1024
+    assert len(proc.stdout) < 200 * 1024

@@ -33,15 +33,42 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
 import math
-from typing import Any
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Protocol, TypeAlias, runtime_checkable
 
+from mindie_agent.sim.ir.op_contracts import AttentionTrafficPlan
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.ir.workload_distribution import PrefixLineage
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.operators import OpSpec
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.prediction.mechanism import Geometry
+
+_MaterializedEntry: TypeAlias = (
+    int | float | str | bytes | Sequence[Sequence[int]] | Mapping[str, "_MaterializedEntry"] | None
+)
 
 
-FIRST = 0
+@runtime_checkable
+class _EffectiveL2Capacity(Protocol):
+    @property
+    def effective_l2_bytes(self) -> int | float | None: ...
+
+
+@runtime_checkable
+class _L2Capacity(Protocol):
+    @property
+    def l2_capacity_bytes(self) -> int | float | None: ...
+
+
+if TYPE_CHECKING:
+    _PrefixGeometry = Geometry | _EffectiveL2Capacity | _L2Capacity | Mapping[str, int | float]
+
+
 ZERO_FLOAT = 0.0
 ONE_FLOAT = 1.0
 SAVINGS_EPS = 1e-9
@@ -55,16 +82,20 @@ REUSE_PAGED_L2 = "paged_l2"
 REUSE_PER_SEQUENCE = "per_sequence"
 SUPPORTED_BATCH_SHARED_REUSE = frozenset({REUSE_TILE, "batch_tile"})
 SUPPORTED_AUTO_REUSE = frozenset({REUSE_TILE, "batch_tile", REUSE_PAGED_L2})
-NO_REUSE_REASONS = {
+NO_REUSE_REASONS = MappingProxyType({
     "mode_not_shared": "prefix_read_mode_not_batch_shared",
     "single_access": "prefix_read_single_access",
     "empty_prefix": "prefix_read_empty_shared_prefix",
     "unsupported_kernel": "prefix_read_kernel_reuse_unsupported",
     "no_savings": "prefix_read_no_shared_savings",
-}
+})
 
 
-@dataclass(frozen=True)
+PrefixPageKey = tuple[str, int, int, str, int]
+_ReadKey = tuple[int, str, PrefixPageKey, float, tuple[str, ...]]
+
+
+@dataclass(frozen=True, slots=True)
 class CacheAccess:
     """One query's declared key-cache access geometry."""
 
@@ -82,6 +113,27 @@ class CacheAccess:
     unique_rows: int = 0
     window_tokens: int | None = None
     shared_intervals: tuple[tuple[int, int], ...] = ()
+    pool_id: str = "colocated"
+    instance_id: int = 0
+    dp_replica: int = 0
+    generation: int = 0
+    block_hash: str = ""
+    lineage: PrefixLineage | None = None
+
+    def __post_init__(self) -> None:
+        lineage = self.lineage
+        if lineage is not None and (
+            self.block_hash or lineage.page_size_tokens <= 0
+            or lineage.page_aligned_tokens != len(lineage.block_hashes) * lineage.page_size_tokens
+        ):
+            raise ModelingError("prefix_read_invalid_lineage")
+        if min(self.instance_id, self.dp_replica, self.generation,
+               lineage.generation if lineage is not None else 0) < 0:
+            raise ModelingError("prefix_read_invalid_custody")
+
+    def page_key(self, block_hash: str) -> PrefixPageKey:
+        generation = self.lineage.generation if self.lineage is not None else self.generation
+        return self.pool_id, self.instance_id, self.dp_replica, block_hash, generation
 
 
 @dataclass(frozen=True)
@@ -99,7 +151,7 @@ class PrefixReadPlan:
     read_reuse_applied: bool
     reason: str = ""
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, bool | float | str]:
         return {
             "logical_query_bytes": float(self.logical_query_bytes),
             "unique_hbm_bytes": float(self.unique_hbm_bytes),
@@ -144,7 +196,7 @@ def _logical_rows(access: CacheAccess) -> float:
     return float(total)
 
 
-def _merged_intervals(intervals) -> tuple[tuple[int, int], ...]:
+def _merged_intervals(intervals: Iterable[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
     """Canonical disjoint half-open intervals sorted by start."""
     ordered = sorted((int(start), int(end)) for start, end in intervals
                      if int(end) > int(start))
@@ -157,13 +209,13 @@ def _merged_intervals(intervals) -> tuple[tuple[int, int], ...]:
     return tuple(merged)
 
 
-def _merged_interval_rows(intervals) -> int:
+def _merged_interval_rows(intervals: Iterable[tuple[int, int]]) -> int:
     """Union length of absolute half-open row intervals."""
     return sum(end - start for start, end in _merged_intervals(intervals))
 
 
 def owned_window_intervals(
-    intervals, cp: int, interleave: int, rank: int,
+    intervals: Iterable[tuple[int, int]], cp: int, interleave: int, rank: int,
 ) -> tuple[tuple[int, int], ...]:
     """Rank-owned sub-intervals under interleaved DCP token ownership."""
     merged = _merged_intervals(intervals)
@@ -256,7 +308,7 @@ def _take_interval_rows(
     return tuple(out)
 
 
-def _parse_materialized_entry(entry: Any, upper: int) -> tuple[tuple[int, int], ...]:
+def _parse_materialized_entry(entry: _MaterializedEntry, upper: int) -> tuple[tuple[int, int], ...]:
     if entry is None or upper <= 0:
         return ()
     if isinstance(entry, Mapping):
@@ -276,12 +328,12 @@ def _parse_materialized_entry(entry: Any, upper: int) -> tuple[tuple[int, int], 
             return ()
         if all(isinstance(item, Sequence) and not isinstance(item, (str, bytes))
                and len(item) == PAIR for item in spans):
-            return _intersect_intervals(spans, 0, upper)
+            return _intersect_intervals(tuple((start, end) for start, end in spans), 0, upper)
     return ((0, upper),)
 
 
 def _materialized_prefix_intervals(
-    access: CacheAccess, cache_state: Mapping[str, Any] | None,
+    access: CacheAccess, cache_state: Mapping[PrefixPageKey | str, _MaterializedEntry] | None,
 ) -> tuple[tuple[int, int], ...]:
     declared = max(0, int(access.prefix_tokens))
     if declared <= 0:
@@ -293,7 +345,7 @@ def _materialized_prefix_intervals(
 
 
 def _resolve_shared_intervals(
-    access: CacheAccess, cache_state: Mapping[str, Any] | None,
+    access: CacheAccess, cache_state: Mapping[PrefixPageKey | str, _MaterializedEntry] | None,
 ) -> tuple[tuple[int, int], ...]:
     if not access.shared_intervals:
         return _materialized_prefix_intervals(access, cache_state)
@@ -311,7 +363,7 @@ def _resolve_shared_intervals(
 
 
 def _resolve_access_partition(
-    access: CacheAccess, rows: float, cache_state: Mapping[str, Any] | None,
+    access: CacheAccess, rows: float, cache_state: Mapping[PrefixPageKey | str, _MaterializedEntry] | None,
 ) -> tuple[int, int, tuple[tuple[int, int], ...]]:
     """Partition one query's unique row span into shared intervals and private rows."""
     q_len = int(access.q_len)
@@ -366,15 +418,53 @@ def _resolve_access_partition(
     return shared, max(0, span - shared), intervals
 
 
-def _l2_capacity_bytes(geometry: Any) -> float | None:
-    if geometry is None:
-        return None
-    if isinstance(geometry, Mapping):
-        raw = geometry.get("effective_l2_bytes", geometry.get("l2_capacity_bytes"))
-    else:
-        raw = getattr(
-            geometry, "effective_l2_bytes", getattr(geometry, "l2_capacity_bytes", None)
-        )
+def _physical_prefix_ranges(
+    access: CacheAccess, intervals: Sequence[tuple[int, int]],
+    cache_state: Mapping[PrefixPageKey | str, _MaterializedEntry] | None,
+    *, versioned: bool,
+) -> Iterator[tuple[PrefixPageKey, tuple[str, ...], Sequence[tuple[int, int]]]]:
+    """Yield block-relative row intervals for the selected materialized version."""
+    if not intervals:
+        return
+    lineage = access.lineage
+    if lineage is None:
+        block_hash = access.block_hash or access.prefix_key
+        if not block_hash:
+            return
+        key = access.page_key(block_hash)
+        if cache_state is not None and versioned:
+            available = _parse_materialized_entry(cache_state.get(key), max(hi for _, hi in intervals))
+            intervals = _intersect_interval_sets(intervals, available)
+        if intervals:
+            yield key, (), intervals
+        return
+
+    signatures = lineage.model_adapter_signature, lineage.position_encoding_signature
+    size = lineage.page_size_tokens
+    pages: dict[int, list[tuple[int, int]]] = {}
+    for lo, hi in _intersect_intervals(intervals, 0, lineage.page_aligned_tokens):
+        for page in range(lo // size, (hi - 1) // size + 1):
+            offset = page * size
+            pages.setdefault(page, []).append((max(0, lo - offset), min(size, hi - offset)))
+    for page, page_spans in pages.items():
+        spans: Sequence[tuple[int, int]] = page_spans
+        key = access.page_key(lineage.block_hashes[page])
+        if cache_state is not None:
+            spans = _intersect_interval_sets(spans, _parse_materialized_entry(cache_state.get(key), size))
+        if spans:
+            yield key, signatures, spans
+
+
+def _l2_capacity_bytes(geometry: _PrefixGeometry | None) -> float | None:
+    match geometry:
+        case Mapping():
+            raw = geometry.get("effective_l2_bytes", geometry.get("l2_capacity_bytes"))
+        case _EffectiveL2Capacity(effective_l2_bytes=raw):
+            pass
+        case _L2Capacity(l2_capacity_bytes=raw):
+            pass
+        case _:
+            return None
     if (isinstance(raw, (int, float)) and not isinstance(raw, bool)
             and math.isfinite(float(raw)) and float(raw) >= ZERO_FLOAT):
         return float(raw)
@@ -383,7 +473,7 @@ def _l2_capacity_bytes(geometry: Any) -> float | None:
 
 def plan_prefix_reads(
     accesses: Sequence[CacheAccess], *, mode: str, kernel_reuse: str,
-    geometry: Any = None, cache_state: Mapping[str, Any] | None = None,
+    geometry: _PrefixGeometry | None = None, cache_state: Mapping[PrefixPageKey | str, _MaterializedEntry] | None = None,
 ) -> PrefixReadPlan:
     """Project logical key reads onto unique physical ranges."""
     if mode not in MODES:
@@ -424,41 +514,36 @@ def plan_prefix_reads(
     unique_payload = ZERO_FLOAT
     unique_scale = ZERO_FLOAT
     core = ZERO_FLOAT
-    groups: dict[tuple[int, str, str, float], list[tuple[int, int]]] = {}
-    scale_groups: dict[
-        tuple[int, str, str, float], tuple[list[tuple[int, int]], float, float]
-    ] = {}
+    groups: dict[_ReadKey, list[tuple[int, int]]] = {}
+    scale_groups: dict[_ReadKey, tuple[list[tuple[int, int]], float, float]] = {}
+    versioned_state = cache_state is not None and any(isinstance(key, tuple) for key in cache_state)
     for access in accesses:
         q = max(0, int(access.q_len))
         rows = _logical_rows(access)
         acc_scale = float(access.scale_bytes) * float(q)
+        versioned = versioned_state or bool(access.lineage or access.block_hash or access.generation)
         shared, private, intervals = _resolve_access_partition(
-            access, rows, cache_state,
+            access, rows, None if versioned else cache_state,
         )
-        unique_payload += float(private) * float(access.row_bytes)
         core += rows * float(access.row_bytes) + acc_scale
         scale_per_row = (acc_scale / rows) if rows > ZERO_FLOAT else ZERO_FLOAT
-        unique_scale += float(private) * scale_per_row
-        if shared > 0 and intervals:
-            key = (int(access.layer), str(access.component),
-                   str(access.prefix_key), float(access.row_bytes))
-            groups.setdefault(key, []).extend(intervals)
+        materialized = 0
+        for page_key, signatures, page_intervals in _physical_prefix_ranges(
+            access, intervals, cache_state, versioned=versioned,
+        ):
+            page_rows = _merged_interval_rows(page_intervals)
+            materialized += page_rows
+            key = (access.layer, access.component, page_key, float(access.row_bytes), signatures)
+            groups.setdefault(key, []).extend(page_intervals)
             if scale_per_row > ZERO_FLOAT:
-                entry = scale_groups.get(key)
-                if entry is None:
-                    scale_groups[key] = (
-                        list(intervals), float(shared), float(shared) * scale_per_row,
-                    )
-                else:
-                    entry_iv, entry_rows, entry_scale = entry
-                    entry_iv.extend(intervals)
-                    scale_groups[key] = (
-                        entry_iv,
-                        entry_rows + float(shared),
-                        entry_scale + float(shared) * scale_per_row,
-                    )
-    for key, intervals in groups.items():
-        shared_rows = _merged_interval_rows(intervals)
+                entry_iv, entry_rows, entry_scale = scale_groups.get(key, ([], 0, 0))
+                entry_iv.extend(page_intervals)
+                scale_groups[key] = (entry_iv, entry_rows + page_rows, entry_scale + page_rows * scale_per_row)
+        unshared = private + shared - materialized
+        unique_payload += unshared * float(access.row_bytes)
+        unique_scale += unshared * scale_per_row
+    for key, shared_intervals in groups.items():
+        shared_rows = _merged_interval_rows(shared_intervals)
         unique_payload += float(shared_rows) * float(key[3])
     for _key, (s_intervals, s_rows, s_scale) in scale_groups.items():
         if s_rows > ZERO_FLOAT:
@@ -485,9 +570,13 @@ def plan_prefix_reads(
         "" if applied else NO_REUSE_REASONS["no_savings"])
 
 
-def apply_prefix_read_plan(op: Any, plan: PrefixReadPlan, *,
-                           hbm_component: float | None = None,
-                           mte2_component: float | None = None) -> Any:
+def apply_prefix_read_plan(
+    op: OpSpec,
+    plan: PrefixReadPlan,
+    *,
+    hbm_component: float | None = None,
+    mte2_component: float | None = None,
+) -> OpSpec:
     """Replace one precharged key-read component with its physical union.
 
     ``HBM_new = HBM_old - KV_HBM_precharged + KV_HBM_union`` and
@@ -496,17 +585,8 @@ def apply_prefix_read_plan(op: Any, plan: PrefixReadPlan, *,
     output and score traffic outside the key component is never subtracted and
     no ``max(0, ...)`` repair can erase mandatory work.
     """
-    metadata = dict(getattr(op, "metadata", ()) or ())
-    metadata.update({
-        "prefix_read_mode": plan.reuse_mechanism,
-        "prefix_read_reuse_applied": bool(plan.read_reuse_applied),
-        "prefix_read_logical_bytes": float(plan.logical_query_bytes),
-        "prefix_read_hbm_bytes": float(plan.unique_hbm_bytes),
-        "prefix_read_l2_core_bytes": float(plan.l2_to_core_bytes),
-        "prefix_read_reason": plan.reason,
-    })
-    hbm = float(getattr(op, "hbm_bytes", 0))
-    mte2 = float(getattr(op, "mte2_bytes", 0))
+    hbm = op.hbm_bytes
+    mte2 = op.mte2_bytes
     if plan.read_reuse_applied:
         # A caller that does not name its key component keeps the historical
         # delta form; the component-aware callers pass the exact precharged
@@ -526,16 +606,34 @@ def apply_prefix_read_plan(op: Any, plan: PrefixReadPlan, *,
             raise ModelingError(
                 "prefix_read_component_underflow:"
                 f"{hbm_precharged:.3f}>"
-                f"{float(getattr(op, 'hbm_bytes', 0)):.3f}:"
+                f"{op.hbm_bytes:.3f}:"
                 f"{mte2_precharged:.3f}>"
-                f"{float(getattr(op, 'mte2_bytes', 0)):.3f}")
+                f"{op.mte2_bytes:.3f}")
         hbm, mte2 = max(ZERO_FLOAT, hbm), max(ZERO_FLOAT, mte2)
+    attention = op.execution.attention
+    traffic = attention.attention_traffic_plan.value_or(AttentionTrafficPlan())
+    execution = replace(
+        op.execution,
+        attention=replace(
+            attention,
+            cert_kv_hbm_read_bytes=Slot.of(plan.unique_hbm_bytes)
+            if plan.read_reuse_applied else attention.cert_kv_hbm_read_bytes,
+            attention_traffic_plan=Slot.of(replace(
+                traffic, cache_read_bytes=Slot.of(plan.l2_to_core_bytes),
+            )),
+        ),
+        memory=replace(
+            op.execution.memory,
+            cert_hbm_bytes=Slot.of(min(op.execution.memory.cert_hbm_bytes.value, hbm))
+            if op.execution.memory.cert_hbm_bytes.present else op.execution.memory.cert_hbm_bytes,
+        ),
+    )
     return replace(
         op,
         hbm_bytes=hbm,
         mte2_bytes=mte2,
-        metadata=tuple(sorted(metadata.items(), key=lambda pair: pair[FIRST])),
-        notes=tuple(getattr(op, "notes", ()) or ()) + (
+        execution=execution,
+        notes=op.notes + (
             "prefix_read_plan_applied" if plan.read_reuse_applied
             else "prefix_read_plan_not_applied",),
     )

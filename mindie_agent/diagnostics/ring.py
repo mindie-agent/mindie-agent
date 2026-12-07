@@ -30,20 +30,23 @@ only when record_failure writes an incident.
 from __future__ import annotations
 
 import errno
+import ipaddress
 import json
 import os
 import re
 import stat
 import sys
 import threading
-import time
 from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from pathlib import Path, PureWindowsPath
+from typing import TYPE_CHECKING, Literal, cast
+from urllib.parse import unquote, urlsplit
 
 from mindie_agent.core.consent import ConsentDecision, ConsentRecord, ConsentState, evaluate_consent
+from mindie_agent.core.io import _retry_win32_ntfs
 from mindie_agent.core.locks import (
     FileLock,
     register_lock_wait_hook,
@@ -56,13 +59,24 @@ from mindie_agent.core.observability import (
     register_diagnostic_sink,
     register_trace_sink,
 )
-from mindie_agent.core.outcome import ExitCode, MindieCoreError
-from mindie_agent.core.platform import resolve_config_home, resolve_diagnostics_root
-from mindie_agent.core.redact import redact_local
+from mindie_agent.core.outcome import Deadline, ExitCode, MindieCoreError
+from mindie_agent.core.platform import (
+    _notify_degraded,
+    resolve_config_home,
+    resolve_diagnostics_root,
+)
+from mindie_agent.core.redact import (
+    FILE_URL_PATH_PATTERN,
+    IPV4_TOKEN_END,
+    _is_whitelisted_ip,
+    is_ip_literal,
+    redact_absolute_paths,
+    redact_local,
+)
 from mindie_agent.core.runtime import (
     installed_build_commit,
+    loaded_version,
     register_triage_writer,
-    runtime_version_info,
 )
 from mindie_agent.diagnostics.api import (
     CorrelationContext,
@@ -93,6 +107,7 @@ if TYPE_CHECKING:
 
 __all__ = (
     "DIAG_EVENT_SCHEMA",
+    "DIAGNOSTIC_MASK",
     "ENTRY_MAX_BYTES",
     "MAX_RECORDER_CACHE",
     "MAX_SEEN_INCIDENTS",
@@ -105,11 +120,15 @@ __all__ = (
     "close_all_recorders",
     "configure",
     "get_recorder",
+    "has_diagnostic_leaks",
     "incident_from_dict",
     "incident_to_dict",
+    "project_diagnostic_record",
     "record_failure",
     "record_trace_event",
     "record_triage_event",
+    "redact_diagnostic_basename",
+    "redact_diagnostic_text",
     "uninstall_observability_sink",
 )
 
@@ -166,13 +185,275 @@ _CONSENT_CACHE: tuple[str, str, int, int, ConsentDecision] | None = None
 _DEFAULT_DIAGNOSTICS_ROOT: Path | None = None
 
 
+DIAGNOSTIC_MASK = "[REDACTED:DIAGNOSTIC]"
+_DIAGNOSTIC_MARKER = re.compile(r"\[REDACTED:[A-Z0-9_]+\]")
+_DIAGNOSTIC_URL = re.compile(
+    rf"(?i){FILE_URL_PATH_PATTERN}"
+    r"""|\b[a-z][a-z0-9+.-]*://[^\s"'\x60<>),;]+"""
+)
+_DIAGNOSTIC_HOST = re.compile(
+    r"(?i)(?<![\w.-])(?:[a-z0-9][a-z0-9-]*\.)+(?:internal|intranet|corp|lan|local|localhost|private|intra\.net|home\.arpa)\b"
+    r"|\blocalhost(?=:\d+\b)|(?<![\w.%+-])[\w.%+-]+@[\w.-]+",
+)
+_DIAGNOSTIC_CONTACT = re.compile(
+    r"(?i)(?<![\w.])(?:\+\d{1,3}[ .-]?)?\(?\d{3}\)?[ .-]+\d{3}[ .-]+\d{4}\b"
+    r"|(?<![\w.+-])\+\d{8,15}\b"
+)
+_DIAGNOSTIC_NETWORK_LITERAL = re.compile(
+    rf"(?<![\w:.])(?:\d{{1,3}}\.){{3}}\d{{1,3}}{IPV4_TOKEN_END}"
+    r"|(?<![\w:])[a-fA-F0-9]*:(?:[a-fA-F0-9]*:)+[a-fA-F0-9]*(?![\w:])"
+)
+_DIAGNOSTIC_FIELD = re.compile(
+    r"(?:^|[_\W])(?:host(?:_?name)?|endpoint(?:_url)?|ip(?:_address)?|addr(?:ess)?|"
+    r"email|e_mail|contact|phone|mobile|tel|username|user|login|"
+    r"password|passwd|pwd|passphrase|secret|token|api_?key|authorization|cookie|"
+    r"credentials?|private_?key|access_?key(?:_id)?|bearer|proxy(?:_url|_?jump)?|"
+    r"ssh_target|remote_target|server|password_file|source_path|file_path|local_path|"
+    r"邮箱|手机|电话|联系方式|密码|口令|密钥|秘钥)$",
+    re.IGNORECASE,
+)
+_DIAGNOSTIC_ASSIGNMENT = re.compile(
+    r"""(?i)(?<![\w.-])(?P<key>[\w-]+)[^\S\r\n]*["']?[^\S\r\n]*[:=：][^\S\r\n]*"""
+    r"""(?P<value>"[^"\r\n]*"|'[^'\r\n]*'|\[REDACTED:[A-Z0-9_]+\]|[^\s"'\x60,;<>\]}]+)"""
+)
+_DIAGNOSTIC_CJK_SECRET = re.compile(
+    r"""((?:密码|口令|密钥|秘钥|手机|电话|联系方式)\s*[:=：是为]\s*)"""
+    r"""("[^"\r\n]*"|'[^'\r\n]*'|\[REDACTED:[A-Z0-9_]+\]|[^\s"'，；。]+)"""
+)
+_DIAGNOSTIC_SECRET_FLAG = re.compile(
+    r"(?:--(?:[\w-]+-)?(?:password|passwd|passphrase|secret|token|api-key|"
+    r"authorization|cookie|credential|private-key|access-key|host|hostname|endpoint|user))",
+    re.IGNORECASE,
+)
+_DIAGNOSTIC_FLAG_VALUE = re.compile(
+    rf"""(?i)(?<!\S)({_DIAGNOSTIC_SECRET_FLAG.pattern})(?:=|[ \t]+)"""
+    r"""("[^"\r\n]*"|'[^'\r\n]*'|\[REDACTED:[A-Z0-9_]+\]|[^\s"'\x60,;]+)"""
+)
+_DIAGNOSTIC_AUTH = re.compile(
+    r"""(?i)\b(?:authorization["']?[ \t]*[:=][ \t]*["']?(?:bearer|basic)[ \t]+[\w.+/~=-]+"""
+    r"""|bearer[ \t]+[\w.+/~=-]{8,})"""
+)
+
+
+def _diagnostic_field_is_private(key: str) -> bool:
+    normalized = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).replace("-", "_")
+    return _DIAGNOSTIC_FIELD.search(normalized) is not None
+
+
+def _diagnostic_private_ip(value: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return not (addr.is_global or _is_whitelisted_ip(value))
+
+
+def _diagnostic_url_is_private(value: str) -> bool:
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname
+    except ValueError as exc:
+        _notify_degraded("diagnostic_invalid_url", type(exc).__name__)
+        return True
+    if parsed.scheme.lower() not in ("http", "https") or parsed.username is not None or not host:
+        return True
+    host = host.rstrip(".")
+    return (
+        _diagnostic_private_ip(host)
+        or _DIAGNOSTIC_HOST.search(host) is not None
+        or ("." not in host and not is_ip_literal(host))
+        or host.endswith((".huawei.com", ".hisilicon.com", ".hicloud.com"))
+        or any(
+            redact_absolute_paths(part, DIAGNOSTIC_MASK) != part
+            or _DIAGNOSTIC_HOST.search(part) is not None
+            or any(_diagnostic_private_ip(match[0]) for match in _DIAGNOSTIC_NETWORK_LITERAL.finditer(part))
+            for part in (parsed.query, parsed.fragment)
+        )
+    )
+
+
+def _mask_diagnostic_assignment(match: re.Match[str]) -> str:
+    key, value = match.group("key", "value")
+    if _diagnostic_field_is_private(key) and not _DIAGNOSTIC_MARKER.fullmatch(value.strip("\"'")):
+        prefix = match.string[match.start():match.start("value")]
+        if value.startswith(('"', "'")):
+            return f"{prefix}{value[0]}{DIAGNOSTIC_MASK}{value[0]}"
+        return prefix + DIAGNOSTIC_MASK
+    return match.group()
+
+
+def _decode_diagnostic_text(text: str) -> str:
+    for _ in range(3):
+        decoded = unquote(text)
+        if decoded == text:
+            break
+        text = decoded
+    return text
+
+
+def redact_diagnostic_text(text: str) -> str:
+    """Project incident text, including paths and secrets that source scans intentionally permit."""
+    # Inspect escaped URLs before decoding can split them at whitespace in a path.
+    if "%" in text:
+        text = _DIAGNOSTIC_URL.sub(
+            lambda match: DIAGNOSTIC_MASK
+            if "%" in match[0] and _diagnostic_url_is_private(_decode_diagnostic_text(match[0]))
+            else match[0],
+            text,
+        )
+    text = _decode_diagnostic_text(text).replace("\r\n", "\n")
+    urls: list[str] = []
+
+    def protect_url(match: re.Match[str]) -> str:
+        value = match.group()
+        if _diagnostic_url_is_private(value):
+            return DIAGNOSTIC_MASK
+        urls.append(value)
+        return "\x00"
+
+    text = _DIAGNOSTIC_URL.sub(protect_url, text.replace("\x00", " "))
+    text = redact_absolute_paths(text, DIAGNOSTIC_MASK)
+    text = _DIAGNOSTIC_HOST.sub(DIAGNOSTIC_MASK, text)
+    text = _DIAGNOSTIC_CONTACT.sub(DIAGNOSTIC_MASK, text)
+    text = _DIAGNOSTIC_NETWORK_LITERAL.sub(
+        lambda match: DIAGNOSTIC_MASK if _diagnostic_private_ip(match.group()) else match.group(),
+        text,
+    )
+    if urls:
+        parts = text.split("\x00")
+        text = "".join(part + url for part, url in zip(parts, [*urls, ""], strict=True))
+    # Mask paths before assignments and flags so a spaced path's tail cannot survive.
+    text = _DIAGNOSTIC_AUTH.sub(DIAGNOSTIC_MASK, text)
+    text = _DIAGNOSTIC_ASSIGNMENT.sub(_mask_diagnostic_assignment, text)
+    text = _DIAGNOSTIC_CJK_SECRET.sub(rf"\1{DIAGNOSTIC_MASK}", text)
+    text = _DIAGNOSTIC_FLAG_VALUE.sub(rf"\1={DIAGNOSTIC_MASK}", text)
+    return redact_local(text)[0].redacted_text
+
+
+def redact_diagnostic_basename(path: str) -> str:
+    """Keep a display basename when it has no whitespace-delimited path fragments."""
+    name = PureWindowsPath(_decode_diagnostic_text(path)).name
+    return DIAGNOSTIC_MASK if any(char.isspace() for char in name) else redact_diagnostic_text(name)
+
+
+def _diagnostic_argv(args: list[object]) -> list[object]:
+    projected: list[object] = []
+    hide_next = False
+    sshpass = False
+    for value in args:
+        if hide_next:
+            projected.append(DIAGNOSTIC_MASK)
+            hide_next = False
+            continue
+        projected.append(value)
+        if isinstance(value, str):
+            sshpass = sshpass or re.search(r"(?:^|[/\\])sshpass(?:\.exe)?$", value) is not None
+            hide_next = bool(_DIAGNOSTIC_SECRET_FLAG.fullmatch(value) or value == "-H" or sshpass and value == "-p")
+    return projected
+
+
+def project_diagnostic_record(
+    record: Mapping[str, object], *, keep_source_basename: bool = False,
+) -> dict[str, object]:
+    """Project diagnostic keys and values, including attribute pairs and subprocess arguments."""
+    def project(value: object, field: str = "") -> object:
+        if value is not None and _diagnostic_field_is_private(field):
+            return DIAGNOSTIC_MASK
+        if field == "source_file" and value is not None:
+            if keep_source_basename and isinstance(value, str):
+                return redact_diagnostic_basename(value)
+            return DIAGNOSTIC_MASK
+        match value:
+            case Mapping():
+                return {redact_diagnostic_text(key): project(child, key) for key, child in value.items()}
+            case list() | tuple():
+                if field == "attributes":
+                    return [attribute(item) for item in value]
+                children = _diagnostic_argv(list(value)) if field in ("argv", "argv_head") else value
+                return [project(child) for child in children]
+            case str():
+                return redact_diagnostic_text(value)
+            case _:
+                return value
+
+    def attribute(item: object) -> object:
+        match item:
+            case [str() as key, value]:
+                return [redact_diagnostic_text(key), project(value, key)]
+        return project(item)
+
+    return cast(dict[str, object], project(record))
+
+
+# A release check on the decoded artifact. These lexical checks deliberately do
+# not use the projection's path, contact, host or assignment matching rules.
+_DIAGNOSTIC_LEAK = re.compile(
+    r"""(?ix)(?: ^ | [\s=:"'<>({\[,;|?&#] ) (?: [a-z]:[\\/] | \\{2} | ~?/ ) [^\s"'<>/\\]"""
+    r"""| \[REDACTED:DIAGNOSTIC\] [^\r\n"'\x60,;|<>\[\]{}()]*? [/\\] [^\s/\\]"""
+    r"""| \b[\w.%+-]+ @ [\w.-]+"""
+    r"""| \b[\w-]+\.(?:internal|intranet|local|lan|corp|private|localhost|home\.arpa)\b"""
+    r"""| -----BEGIN[^\r\n]+PRIVATE[ ]KEY-----"""
+    r"""| (?<!\w)\+(?:\d[ .()-]?){8,15}\b"""
+    r"""| \b\d{3}[ .-]\d{3}[ .-]\d{4}\b"""
+    r"""| \bbearer[ ]+[\w.+/~=-]{8,}"""
+)
+_DIAGNOSTIC_LEAK_FIELD = re.compile(
+    r"""(?i)(?<![\w.-])([\w-]+)\s*["']?\s*(?:[=:：]|(?<=密码)[是为])\s*["']?([^\s"'\x60,;]+)"""
+)
+
+
+def _diagnostic_text_leaks(value: str) -> bool:
+    value = _decode_diagnostic_text(value)
+    text = _DIAGNOSTIC_MARKER.sub("", value)
+    for match in _DIAGNOSTIC_URL.finditer(text):
+        if _diagnostic_url_is_private(match.group()):
+            return True
+    # Strip the URL authority and route while keeping query and fragment data visible.
+    if _DIAGNOSTIC_LEAK.search(_DIAGNOSTIC_URL.sub(lambda match: re.sub(r"^[^?#]*", " ", match[0]), value)):
+        return True
+    if any(_diagnostic_private_ip(match.group()) for match in _DIAGNOSTIC_NETWORK_LITERAL.finditer(text)):
+        return True
+    for match in _DIAGNOSTIC_LEAK_FIELD.finditer(value):
+        key, assigned = match.groups()
+        if (_diagnostic_field_is_private(key) or key in {"密码", "口令", "密钥", "秘钥"}) and not assigned.startswith("[REDACTED:"):
+            return True
+    return bool(redact_local(value)[0].findings)
+
+
+def has_diagnostic_leaks(value: object) -> bool:
+    """Verify decoded incident data without regenerating the diagnostics projection."""
+    pending: list[tuple[object, str]] = [(value, "")]
+    while pending:
+        node, field = pending.pop()
+        match node:
+            case Mapping():
+                for key, child in node.items():
+                    if child is not None and _diagnostic_field_is_private(key) and child != DIAGNOSTIC_MASK:
+                        return True
+                    pending.extend(((key, ""), (child, key)))
+            case list() | tuple():
+                if field in ("argv", "argv_head") and list(node) != _diagnostic_argv(list(node)):
+                    return True
+                for item in node:
+                    if field == "attributes":
+                        match item:
+                            case [str() as key, child] if _diagnostic_field_is_private(key):
+                                if child not in (None, DIAGNOSTIC_MASK):
+                                    return True
+                    pending.append((item, ""))
+            case str():
+                if _diagnostic_text_leaks(node):
+                    return True
+    return False
+
+
 def active_consent_scope_key(record: ConsentRecord) -> str:
     """Bind consent scope_key, choice_revision, and tier to prevent historical backfill."""
     return f"{record.scope_key}:r{record.choice_revision}:{record.tier.value}"
 
 
 def _sanitize_component(component: str) -> str:
-    cleaned = component.strip().replace("/", "_").replace("\\", "_")
+    cleaned = redact_diagnostic_text(component).strip()
     if _COMPONENT_SAFE_RE.fullmatch(cleaned) and cleaned not in (".", ".."):
         return cleaned
     return "unknown"
@@ -187,7 +468,8 @@ def _warn_once(key: str, message: str) -> None:
         sys.stderr.write(f"mindie-agent diag: {message}\n")
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("ring_warning_write_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return
 
 
@@ -206,7 +488,8 @@ def _close_fd_quiet(fd: int | None) -> None:
         os.close(fd)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("ring_fd_close_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return
 
 
@@ -217,17 +500,21 @@ def _ensure_private_dir(path: Path) -> None:
             os.chmod(path, 0o700)
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            record_degraded("ring_directory_chmod_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             return
+
+
+def _segment_open_flags() -> int:
+    flags = os.O_WRONLY
+    if os.name == "nt":
+        return flags | os.O_BINARY
+    return flags | os.O_CLOEXEC | os.O_NOFOLLOW
 
 
 def _open_segment_for_append(path: Path) -> int:
     """Open existing segment with O_NOFOLLOW+S_ISREG or create fresh with O_EXCL|O_NOFOLLOW (0600)."""
-    base_flags = os.O_WRONLY
-    if hasattr(os, "O_CLOEXEC"):
-        base_flags |= os.O_CLOEXEC
-    if hasattr(os, "O_NOFOLLOW"):
-        base_flags |= os.O_NOFOLLOW
+    base_flags = _segment_open_flags()
 
     try:
         fd = os.open(str(path), base_flags | os.O_APPEND, 0o600)
@@ -258,23 +545,15 @@ def _write_all(fd: int, data: bytes) -> None:
 def _replace_slot(src: Path, dst: Path) -> bool:
     if not src.exists():
         return True
-    attempts = 3 if sys.platform == "win32" else 1
-    for idx in range(attempts):
-        try:
-            os.replace(src, dst)
-            return True
-        except TimeoutError:
-            raise
-        except PermissionError:
-            if sys.platform == "win32" and idx + 1 < attempts:
-                time.sleep(0.002 * (idx + 1))
-                continue
-            return False
-        except FileNotFoundError:
-            return True
-        except OSError:
-            return False
-    return False
+    try:
+        # Readers or scanners can briefly deny sharing on Windows. Keep retries bounded.
+        _retry_win32_ntfs(lambda: os.replace(src, dst), retry_budget_s=0.05)
+    except TimeoutError:
+        raise
+    except OSError as exc:
+        record_degraded("ring_slot_replace_failed", f"errno={exc.errno}")
+        return False
+    return True
 
 
 def _rotate_fixed_slots(directory: Path, prefix: str) -> bool:
@@ -304,11 +583,7 @@ def _append_to_fixed_ring(
             fd = None
             if not _rotate_fixed_slots(directory, prefix):
                 return False
-            create_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-            if hasattr(os, "O_CLOEXEC"):
-                create_flags |= os.O_CLOEXEC
-            if hasattr(os, "O_NOFOLLOW"):
-                create_flags |= os.O_NOFOLLOW
+            create_flags = _segment_open_flags() | os.O_CREAT | os.O_EXCL
             fd = os.open(str(slot0), create_flags, 0o600)
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
@@ -333,7 +608,8 @@ def _resolve_project_path(project_path: Path | str | None) -> Path | None:
         return Path.cwd()
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("ring_cwd_unavailable", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return None
 
 
@@ -549,11 +825,12 @@ def _encode_bounded_incident(incident: DiagnosticIncident) -> bytes:
     def _dump(obj: dict[str, object]) -> bytes:
         return (json.dumps(obj, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
 
-    payload = incident_to_dict(incident)
-    payload["attributes"] = [
-        [key, redact_local(value)[0].redacted_text[:512] if isinstance(value, str) else value]
-        for key, value in incident.attributes
-    ]
+    payload = project_diagnostic_record(incident_to_dict(incident))
+    attributes = cast(list[list[object]], payload["attributes"])
+    for pair in attributes:
+        value = pair[1]
+        if isinstance(value, str):
+            pair[1] = value[:512]
     encoded = _dump(payload)
     if len(encoded) <= ENTRY_MAX_BYTES:
         return encoded
@@ -591,35 +868,19 @@ def _encode_bounded_incident(incident: DiagnosticIncident) -> bytes:
     if len(encoded) <= ENTRY_MAX_BYTES:
         return encoded
 
-    # Step 4: minimal core fallback strictly <= 16 KiB
-    minimal: dict[str, object] = {
-        "schema": DIAG_EVENT_SCHEMA,
-        "incident_id": incident.incident_id,
-        "component": incident.component[:64],
-        "operation": incident.operation[:64],
-        "status": incident.status,
-        "timestamp_utc": incident.timestamp_utc[:64],
-        "classification": {
-            "category": incident.classification.category,
-            "reason_code": incident.classification.reason_code[:64],
-            "reportable": incident.classification.reportable,
-            "errno": incident.classification.errno,
-            "diagnostic_path": None,
-            "nodes_inspected": incident.classification.nodes_inspected,
-            "chain_truncated": incident.classification.chain_truncated,
-        },
-        "evidence": None,
-        "correlation": None,
-        "pid": incident.pid,
-        "component_version": incident.component_version[:32],
-        "git_commit": incident.git_commit[:40],
-        "consent_scope_key": (
-            incident.consent_scope_key[:64] if incident.consent_scope_key else None
-        ),
-        "attributes": [],
-        "truncated": True,
-    }
-    return _dump(minimal)
+    # Retain only bounded core fields from the projected payload.
+    cls = cast(dict[str, object], payload["classification"])
+    cls["reason_code"] = cast(str, cls["reason_code"])[:64]
+    cls["diagnostic_path"] = None
+    payload["evidence"] = None
+    payload["correlation"] = None
+    for key in ("incident_id", "component", "operation", "status", "timestamp_utc",
+                "component_version", "git_commit", "consent_scope_key"):
+        value = payload[key]
+        if isinstance(value, str):
+            payload[key] = value[:128]
+    return _dump(payload)
+
 
 
 class ComponentRingRecorder:
@@ -888,7 +1149,7 @@ def record_failure(
                 consent_scope = active_consent_scope_key(decision.record)
                 write_reportable = True
 
-        ver = component_version or runtime_version_info().loaded_version
+        ver = component_version or loaded_version()
         commit = git_commit or installed_build_commit()
         corr = current_correlation(create_if_missing=False)
         filtered_attrs = _filter_hot_attributes(attributes)
@@ -897,7 +1158,7 @@ def record_failure(
             schema=DIAG_EVENT_SCHEMA,
             incident_id=resolved_id,
             component=safe_comp,
-            operation=operation[:128] if operation else "unknown",
+            operation=redact_diagnostic_text(operation)[:128] if operation else "unknown",
             status=status,
             timestamp_utc=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
             classification=cls,
@@ -913,7 +1174,7 @@ def record_failure(
         written = recorder.write_incident(incident, write_reportable=write_reportable)
     except TimeoutError:
         raise
-    except Exception as exc_inner:
+    except (OSError, ValueError, RuntimeError) as exc_inner:
         raise MindieCoreError(
             f"Diagnostic incident recording failed: {type(exc_inner).__name__}",
             error_code="DIAG_INCIDENT_RECORDING_FAILED",
@@ -941,7 +1202,11 @@ def record_trace_event(
         root, is_self_log = _resolve_active_root(diagnostics_root)
         trace_dir = root / "trace" if is_self_log else root / "logs" / "trace"
         lock_path = trace_dir / RING_LOCK_FILENAME
-        line_bytes = event.to_json_line().encode("utf-8") + b"\n"
+        payload = project_diagnostic_record(event.to_dict())
+        line_bytes = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(line_bytes) > ENTRY_MAX_BYTES:
+            _warn_once("trace_ring_entry_too_large", "diagnostic trace exceeds ring record budget")
+            return False
 
         with _LOCK:
             try:
@@ -968,7 +1233,7 @@ def record_trace_event(
                 lock.close()
     except TimeoutError:
         raise
-    except Exception as exc:
+    except (OSError, ValueError) as exc:
         _warn_once("trace_ring_error", f"record_trace_event error: {type(exc).__name__}")
         return False
 
@@ -999,35 +1264,22 @@ def record_triage_event(
     """
     resolved_id = incident_id if is_valid_hex32(incident_id) else new_hex32()
     try:
-        from mindie_agent.core.redact import redact_optional_text
-
-        safe_status = redact_optional_text(status, limit=32) or "unknown"
-        safe_category = redact_optional_text(root_cause_category, limit=128)
-        safe_code = redact_optional_text(root_cause_code, limit=64)
-        safe_domain = redact_optional_text(domain, limit=128)
-        safe_ts = redact_optional_text(root_cause_timestamp, limit=64)
-        safe_summary = redact_optional_text(top_event_summary, limit=384)
-        safe_next = redact_optional_text(next_action, limit=384)
-
-        reason_code = (safe_code or safe_category or f"triage_{safe_status}")[:64]
-        inc_status: IncidentStatus = "error" if safe_status in ("diagnosed", "error") else "ok"
-
-        raw_attrs: list[tuple[str, str | int | float | bool | None]] = [
-            ("triage_status", safe_status),
-            ("root_cause_category", safe_category),
-            ("root_cause_code", safe_code),
+        reason_code = root_cause_code or root_cause_category or f"triage_{status}"
+        inc_status: IncidentStatus = "error" if status in ("diagnosed", "error") else "ok"
+        raw_attrs = (
+            ("triage_status", status),
+            ("root_cause_category", root_cause_category),
+            ("root_cause_code", root_cause_code),
             ("root_cause_rank", root_cause_rank),
-            ("root_cause_timestamp", safe_ts),
-            ("domain", safe_domain),
-            ("files_scanned", int(files_scanned)),
-            ("bytes_scanned", int(bytes_scanned)),
-            ("executed_remotely", bool(executed_remotely)),
-            ("top_events_count", int(top_events_count)),
-        ]
-        if safe_summary:
-            raw_attrs.append(("top_event_summary", safe_summary))
-        if safe_next:
-            raw_attrs.append(("next_action", safe_next))
+            ("root_cause_timestamp", root_cause_timestamp),
+            ("domain", domain),
+            ("files_scanned", files_scanned),
+            ("bytes_scanned", bytes_scanned),
+            ("executed_remotely", executed_remotely),
+            ("top_events_count", top_events_count),
+            ("top_event_summary", top_event_summary),
+            ("next_action", next_action),
+        )
 
         recorder = get_recorder(
             "debugger",
@@ -1043,13 +1295,13 @@ def record_triage_event(
             timestamp_utc=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
             classification=FaultClassification(
                 category="business",
-                reason_code=reason_code,
+                reason_code=redact_diagnostic_text(reason_code)[:64],
                 reportable=False,
             ),
             evidence=None,
             correlation=current_correlation(create_if_missing=False),
             pid=os.getpid(),
-            component_version=runtime_version_info().loaded_version,
+            component_version=loaded_version(),
             git_commit=installed_build_commit(),
             consent_scope_key=None,
             attributes=_filter_hot_attributes(raw_attrs),
@@ -1063,13 +1315,13 @@ def record_triage_event(
         if not written:
             return (
                 None,
-                f"diagnostics ring write skipped for {recorder.dir_path} (unwritable or locked)",
+                "diagnostics ring write skipped (unwritable or locked)",
             )
         return resolved_id, None
     except TimeoutError:
         raise
     except (OSError, ValueError, RuntimeError) as exc:
-        return None, f"diagnostics ring record failed ({type(exc).__name__}: {exc})"
+        return None, f"diagnostics ring record failed ({type(exc).__name__})"
 
 
 class Recorder:
@@ -1188,7 +1440,7 @@ def _observability_sink(
         else (event_kind.split(".", 1)[1] if is_domain_event else "span_failed")
     )
     reason = field_map.get("reason_code") or field_map.get("error_code") or field_map.get("error_type") or default_reason
-    reason_norm = re.sub(r"[^a-z0-9_]+", "_", reason.lower()).strip("_") or default_reason
+    reason_norm = re.sub(r"[^a-z0-9_]+", "_", redact_diagnostic_text(reason).lower()).strip("_") or default_reason
     if not reason_norm[0].isalpha():
         reason_norm = f"err_{reason_norm}"
 
@@ -1218,17 +1470,58 @@ def _observability_sink(
         _warn_once("record_failure_error", str(exc))
 
 
+def _redact_trace_field(text: str | None) -> str | None:
+    return redact_diagnostic_text(text) if text is not None else None
+
+
 def _trace_sink(snapshot: OpTraceSnapshot) -> None:
     """Non-blocking trace sink writing OpTraceSnapshot into unified logs/trace/trace-0..3.jsonl."""
     from mindie_agent.core.dfx_trace import build_redacted_trace_event
 
     try:
+        # The trace builder bounds strings. Remove private data before it can split a value.
+        subprocesses = []
+        for argv, code, duration, stderr in snapshot.subprocess_records:
+            # A full collector tail may start inside a path or credential.
+            complete_stderr = stderr.partition("\n")[2] if len(stderr) == 512 else stderr
+            projected = project_diagnostic_record({"argv": argv, "stderr_tail": complete_stderr})
+            subprocesses.append((
+                tuple(cast(list[str], projected["argv"])), code, duration,
+                cast(str, projected["stderr_tail"]),
+            ))
+        snapshot = replace(
+            snapshot,
+            subprocess_records=tuple(subprocesses),
+            original_error=_redact_trace_field(snapshot.original_error),
+            lock_key=_redact_trace_field(snapshot.lock_key),
+            evidence_ref=_redact_trace_field(snapshot.evidence_ref),
+            degraded_reasons=tuple(
+                (redact_diagnostic_text(code), redact_diagnostic_text(detail))
+                for code, detail in snapshot.degraded_reasons
+            ),
+        )
         event = build_redacted_trace_event(snapshot)
         record_trace_event(event)
     except TimeoutError:
         raise
-    except Exception as exc:
+    except (OSError, ValueError) as exc:
         _warn_once("trace_sink_error", f"trace sink error: {type(exc).__name__}")
+
+    # Bound local maintenance separately from the operation and its recorded duration.
+    if snapshot.surface == "cli" or (
+        snapshot.surface == "mcp" and snapshot.command_or_tool != "mcp.update_check"
+    ):
+        from mindie_agent.diagnostics.outbox import expire_stale_pending
+
+        try:
+            expire_stale_pending(
+                diagnostics_root=_DEFAULT_DIAGNOSTICS_ROOT,
+                deadline=Deadline.from_timeout(0.150, cleanup_grace_s=0.0),
+            )
+        except TimeoutError:
+            _warn_once("outbox_expiry_timed_out", "local outbox expiry exhausted its time budget")
+        except (OSError, MindieCoreError) as exc:
+            _warn_once("outbox_expiry_failed", f"local outbox expiry failed: {type(exc).__name__}")
 
 
 def configure(*, diagnostics_root: Path | str | None = None) -> None:

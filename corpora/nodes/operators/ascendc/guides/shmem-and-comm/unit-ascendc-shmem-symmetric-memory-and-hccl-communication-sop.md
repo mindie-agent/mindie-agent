@@ -38,7 +38,7 @@ provenance:
 related:
 - unit-moe-dispatch-gmm-combine-and-alltoallv-routing-sop
 - unit-ascendc-host-tilingkey-workspace-and-ub-partitioning-sop
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 status: active
 summary: Standard operating procedure for Ascend C device-initiated SHMEM symmetric
@@ -52,7 +52,7 @@ triggers:
   - SHMEM symmetric memory offsets and capacity bounds must be identical across all
     participating ranks; put/signal completion requires explicit scale+payload ordering
     and ring credit tracking
-  - Device-side HCCL (Hccl<HCCL_SERVER_TYPE_AICPU/AICORE>) requires OpMC2Def registration
+  - Device-side HCCL (Hccl<HCCL_SERVER_TYPE_AICPU> or HCCL_SERVER_TYPE_CCU) requires OpMC2Def registration
     on Host and paired Prepare / Commit / Wait tile handshakes on Device
   - Blaze / COC Split-K and ReduceScatter pipelines must reset cross-rank sentinel
     flags before reuse and account for rank accumulation order in FP16/BF16 tolerance
@@ -103,7 +103,7 @@ Apply this SOP when building or debugging multi-NPU compute-communication overla
 
 ### Step 4: Ascend C Device HCCL API (`Hccl` & `OpMC2Def`)
 1. **Host `OpMC2Def` Registration (`op_mc2_def_intro.md`)**:
-   - Register communication groups in `OpDef` via `this->MC2().HcclGroup("group")` and configure server type (`HCCL_SERVER_TYPE_AICPU` or `HCCL_SERVER_TYPE_AICORE`).
+   - Register communication groups in `OpDef` via `this->MC2().HcclGroup("group")` and use `AscendC::HcclServerType::HCCL_SERVER_TYPE_AICPU` (or `HCCL_SERVER_TYPE_CCU` on a supported CCU path).
 2. **Device `Hccl` Tile Handshake (`hccl_usage.md`)**:
    - Instantiate `Hccl<HCCL_SERVER_TYPE_AICPU>` on Device, call `hccl.Init(contextGM, tilingGM)`, issue `HcclHandle handle = hccl.AllReduce<true>(sendBuf, recvBuf, count, dtype, op, repeat)` (with `prepare` flag), `hccl.Commit(handle)` when the tile is ready in GM, and `hccl.Wait(handle)` before reading `recvBuf` into UB/L1.
 

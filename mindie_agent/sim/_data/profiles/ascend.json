@@ -17,7 +17,8 @@
         "mte2_aiv": 11366400000000.0,
         "mte3": 5683200000000.0,
         "fixpipe": 5683200000000.0,
-        "mte1": 5683200000000.0
+        "mte1": 5683200000000.0,
+        "l2": 1383497834833.9722
       },
       "buffers": {
         "l1": 524288,
@@ -368,7 +369,8 @@
         "l2_sector_bytes": 512,
         "hbm_burst_granule_bytes": 512,
         "hbm_scatter_row_open_bytes": 0
-      }
+      },
+      "aicpu_count": 8
     },
     "architecture": "A2",
     "dies_per_package": 1,
@@ -411,7 +413,7 @@
         "effective_uni_bw_gbps": 18.2,
         "effective_bi_bw_gbps": 36.4,
         "pageable_uni_bw_gbps": null,
-        "alpha_us": 16.0,
+        "alpha_us": 2.5,
         "transport_mode": "direct_fabric",
         "channel_semantics": "per_pair",
         "notes": "K8 HCCS per-pair service. Seven peers give 168 GB/s aggregate directional peak. Effective rate estimated from the 910B4 K8 training capture.",
@@ -473,7 +475,10 @@
             "evidence_id": "campaign-202611-a2-a3/fabric_and_host_bus_train_summary.json#a2_k8"
           }
         ],
-        "bw_utilization": 0.7583333333333333
+        "bw_utilization": 0.7583333333333333,
+        "node_peak_bw_gbps": 168.0,
+        "node_effective_uni_bw_gbps": 127.4,
+        "peer_links": 7
       },
       "d2d_inter_node": {
         "channel": "d2d_inter_node",
@@ -747,8 +752,16 @@
       "hbm_rw_alpha_provenance": {
         "basis": "conservative_shared_hbm_default",
         "calibrated": false
+      },
+      "onchip_rates": {
+        "l2": {
+          "provenance": "derived",
+          "source_sku": "Ascend910B4",
+          "primitive_id": "P05_l2_residency_reuse"
+        }
       }
-    }
+    },
+    "num_nics": 1
   },
   "Ascend910B2": {
     "device": {
@@ -768,7 +781,8 @@
         "mte2_aiv": 11059200000000.0,
         "mte3": 5529600000000.0,
         "fixpipe": 5529600000000.0,
-        "mte1": 5529600000000.0
+        "mte1": 5529600000000.0,
+        "l2": 1383497834833.9722
       },
       "buffers": {
         "l1": 524288,
@@ -1119,7 +1133,8 @@
         "l2_sector_bytes": 512,
         "hbm_burst_granule_bytes": 512,
         "hbm_scatter_row_open_bytes": 0
-      }
+      },
+      "aicpu_count": 8
     },
     "architecture": "A2",
     "dies_per_package": 1,
@@ -1162,7 +1177,7 @@
         "effective_uni_bw_gbps": 18.2,
         "effective_bi_bw_gbps": 36.4,
         "pageable_uni_bw_gbps": null,
-        "alpha_us": 16.0,
+        "alpha_us": 2.5,
         "transport_mode": "direct_fabric",
         "channel_semantics": "per_pair",
         "notes": "K8 HCCS per-pair service. Seven peers give 168 GB/s aggregate directional peak. Effective rate estimated from the 910B4 K8 training capture.",
@@ -1224,7 +1239,10 @@
             "evidence_id": "campaign-202611-a2-a3/fabric_and_host_bus_train_summary.json#a2_k8"
           }
         ],
-        "bw_utilization": 0.7583333333333333
+        "bw_utilization": 0.7583333333333333,
+        "node_peak_bw_gbps": 168.0,
+        "node_effective_uni_bw_gbps": 127.4,
+        "peer_links": 7
       },
       "d2d_inter_node": {
         "channel": "d2d_inter_node",
@@ -1498,8 +1516,16 @@
       "hbm_rw_alpha_provenance": {
         "basis": "conservative_shared_hbm_default",
         "calibrated": false
+      },
+      "onchip_rates": {
+        "l2": {
+          "provenance": "derived",
+          "source_sku": "Ascend910B4",
+          "primitive_id": "P05_l2_residency_reuse"
+        }
       }
-    }
+    },
+    "num_nics": 1
   },
   "Ascend910B2C": {
     "device": {
@@ -1519,7 +1545,8 @@
         "mte2_aiv": 11059200000000.0,
         "mte3": 5529600000000.0,
         "fixpipe": 5529600000000.0,
-        "mte1": 5529600000000.0
+        "mte1": 5529600000000.0,
+        "l2": 1383497834833.9722
       },
       "buffers": {
         "l1": 524288,
@@ -1870,7 +1897,8 @@
         "l2_sector_bytes": 512,
         "hbm_burst_granule_bytes": 512,
         "hbm_scatter_row_open_bytes": 0
-      }
+      },
+      "aicpu_count": 8
     },
     "architecture": "A2",
     "dies_per_package": 1,
@@ -1913,7 +1941,7 @@
         "effective_uni_bw_gbps": 18.2,
         "effective_bi_bw_gbps": 36.4,
         "pageable_uni_bw_gbps": null,
-        "alpha_us": 16.0,
+        "alpha_us": 2.5,
         "transport_mode": "direct_fabric",
         "channel_semantics": "per_pair",
         "notes": "K8 HCCS per-pair service. Seven peers give 168 GB/s aggregate directional peak. Effective rate estimated from the 910B4 K8 training capture.",
@@ -1975,7 +2003,10 @@
             "evidence_id": "campaign-202611-a2-a3/fabric_and_host_bus_train_summary.json#a2_k8"
           }
         ],
-        "bw_utilization": 0.7583333333333333
+        "bw_utilization": 0.7583333333333333,
+        "node_peak_bw_gbps": 168.0,
+        "node_effective_uni_bw_gbps": 127.4,
+        "peer_links": 7
       },
       "d2d_inter_node": {
         "channel": "d2d_inter_node",
@@ -2250,8 +2281,16 @@
       "hbm_rw_alpha_provenance": {
         "basis": "conservative_shared_hbm_default",
         "calibrated": false
+      },
+      "onchip_rates": {
+        "l2": {
+          "provenance": "derived",
+          "source_sku": "Ascend910B4",
+          "primitive_id": "P05_l2_residency_reuse"
+        }
       }
-    }
+    },
+    "num_nics": 1
   },
   "Ascend910B3": {
     "device": {
@@ -2271,7 +2310,8 @@
         "mte2_aiv": 9216000000000.0,
         "mte3": 4608000000000.0,
         "fixpipe": 4608000000000.0,
-        "mte1": 4608000000000.0
+        "mte1": 4608000000000.0,
+        "l2": 1383497834833.9722
       },
       "buffers": {
         "l1": 524288,
@@ -2622,7 +2662,8 @@
         "l2_sector_bytes": 512,
         "hbm_burst_granule_bytes": 512,
         "hbm_scatter_row_open_bytes": 0
-      }
+      },
+      "aicpu_count": 8
     },
     "architecture": "A2",
     "dies_per_package": 1,
@@ -2665,7 +2706,7 @@
         "effective_uni_bw_gbps": 18.2,
         "effective_bi_bw_gbps": 36.4,
         "pageable_uni_bw_gbps": null,
-        "alpha_us": 16.0,
+        "alpha_us": 2.5,
         "transport_mode": "direct_fabric",
         "channel_semantics": "per_pair",
         "notes": "K8 HCCS per-pair service. Seven peers give 168 GB/s aggregate directional peak. Effective rate estimated from the 910B4 K8 training capture.",
@@ -2727,7 +2768,10 @@
             "evidence_id": "campaign-202611-a2-a3/fabric_and_host_bus_train_summary.json#a2_k8"
           }
         ],
-        "bw_utilization": 0.7583333333333333
+        "bw_utilization": 0.7583333333333333,
+        "node_peak_bw_gbps": 168.0,
+        "node_effective_uni_bw_gbps": 127.4,
+        "peer_links": 7
       },
       "d2d_inter_node": {
         "channel": "d2d_inter_node",
@@ -3001,8 +3045,16 @@
       "hbm_rw_alpha_provenance": {
         "basis": "conservative_shared_hbm_default",
         "calibrated": false
+      },
+      "onchip_rates": {
+        "l2": {
+          "provenance": "derived",
+          "source_sku": "Ascend910B4",
+          "primitive_id": "P05_l2_residency_reuse"
+        }
       }
-    }
+    },
+    "num_nics": 1
   },
   "Ascend910B4": {
     "device": {
@@ -3022,7 +3074,8 @@
         "mte2_aiv": 8448000000000.0,
         "mte3": 4224000000000.0,
         "fixpipe": 4224000000000.0,
-        "mte1": 4224000000000.0
+        "mte1": 4224000000000.0,
+        "l2": 1383497834833.9722
       },
       "buffers": {
         "l1": 524288,
@@ -3373,7 +3426,8 @@
         "l2_sector_bytes": 512,
         "hbm_burst_granule_bytes": 512,
         "hbm_scatter_row_open_bytes": 0
-      }
+      },
+      "aicpu_count": 8
     },
     "architecture": "A2",
     "dies_per_package": 1,
@@ -3417,7 +3471,7 @@
         "effective_uni_bw_gbps": 18.2,
         "effective_bi_bw_gbps": 36.4,
         "pageable_uni_bw_gbps": null,
-        "alpha_us": 16.0,
+        "alpha_us": 2.5,
         "transport_mode": "direct_fabric",
         "channel_semantics": "per_pair",
         "notes": "K8 HCCS per-pair service. Seven peers give 168 GB/s aggregate directional peak.",
@@ -3479,7 +3533,10 @@
             "evidence_id": "campaign-202611-a2-a3/fabric_and_host_bus_train_summary.json#a2_k8"
           }
         ],
-        "bw_utilization": 0.7583333333333333
+        "bw_utilization": 0.7583333333333333,
+        "node_peak_bw_gbps": 168.0,
+        "node_effective_uni_bw_gbps": 127.4,
+        "peer_links": 7
       },
       "d2d_inter_node": {
         "channel": "d2d_inter_node",
@@ -3754,8 +3811,16 @@
       "hbm_rw_alpha_provenance": {
         "basis": "conservative_shared_hbm_default",
         "calibrated": false
+      },
+      "onchip_rates": {
+        "l2": {
+          "provenance": "calibrated",
+          "source_sku": "Ascend910B4",
+          "primitive_id": "P05_l2_residency_reuse"
+        }
       }
-    }
+    },
+    "num_nics": 1
   },
   "Ascend910B4-1": {
     "device": {
@@ -3775,7 +3840,8 @@
         "mte2_aiv": 8448000000000.0,
         "mte3": 4224000000000.0,
         "fixpipe": 4224000000000.0,
-        "mte1": 4224000000000.0
+        "mte1": 4224000000000.0,
+        "l2": 1383497834833.9722
       },
       "buffers": {
         "l1": 524288,
@@ -4126,7 +4192,8 @@
         "l2_sector_bytes": 512,
         "hbm_burst_granule_bytes": 512,
         "hbm_scatter_row_open_bytes": 0
-      }
+      },
+      "aicpu_count": 8
     },
     "architecture": "A2",
     "dies_per_package": 1,
@@ -4169,7 +4236,7 @@
         "effective_uni_bw_gbps": 18.2,
         "effective_bi_bw_gbps": 36.4,
         "pageable_uni_bw_gbps": null,
-        "alpha_us": 16.0,
+        "alpha_us": 2.5,
         "transport_mode": "direct_fabric",
         "channel_semantics": "per_pair",
         "notes": "K8 HCCS per-pair service. Seven peers give 168 GB/s aggregate directional peak. Effective rate estimated from the 910B4 K8 training capture.",
@@ -4231,7 +4298,10 @@
             "evidence_id": "campaign-202611-a2-a3/fabric_and_host_bus_train_summary.json#a2_k8"
           }
         ],
-        "bw_utilization": 0.7583333333333333
+        "bw_utilization": 0.7583333333333333,
+        "node_peak_bw_gbps": 168.0,
+        "node_effective_uni_bw_gbps": 127.4,
+        "peer_links": 7
       },
       "d2d_inter_node": {
         "channel": "d2d_inter_node",
@@ -4505,8 +4575,16 @@
       "hbm_rw_alpha_provenance": {
         "basis": "conservative_shared_hbm_default",
         "calibrated": false
+      },
+      "onchip_rates": {
+        "l2": {
+          "provenance": "derived",
+          "source_sku": "Ascend910B4",
+          "primitive_id": "P05_l2_residency_reuse"
+        }
       }
-    }
+    },
+    "num_nics": 1
   },
   "Ascend910_9391": {
     "device": {
@@ -4526,7 +4604,8 @@
         "mte2_aiv": 11366400000000.0,
         "mte3": 5683200000000.0,
         "fixpipe": 5683200000000.0,
-        "mte1": 5683200000000.0
+        "mte1": 5683200000000.0,
+        "l2": 1942035331715.72
       },
       "buffers": {
         "l1": 524288,
@@ -4877,7 +4956,8 @@
         "l2_sector_bytes": 512,
         "hbm_burst_granule_bytes": 512,
         "hbm_scatter_row_open_bytes": 0
-      }
+      },
+      "aicpu_count": 8
     },
     "architecture": "A3",
     "dies_per_package": 2,
@@ -5385,6 +5465,20 @@
         "channel_semantics": "switched",
         "notes": "Supports direct_rdma (NPU->RoCE->RNIC) or host_staged (PCIe D2H->LocalHost->Network)",
         "scope": "cross_node"
+      },
+      "d2d_superpod": {
+        "channel": "d2d_superpod",
+        "protocol": "HCCS_OPTICAL_SUPERPOD",
+        "uni_peak_bw_gbps": 196.0,
+        "effective_uni_bw_gbps": 196.0,
+        "bandwidth_provenance": "declared_peak",
+        "alpha_us": 3.5,
+        "transport_mode": "optical_hccs",
+        "channel_semantics": "switched",
+        "scope": "cross_node",
+        "rail_id": "hccs_optical_r0",
+        "switch_id": "superpod_sw0",
+        "domain_max_ranks": 768
       }
     },
     "source": {
@@ -5500,8 +5594,16 @@
       "hbm_rw_alpha_provenance": {
         "basis": "conservative_shared_hbm_default",
         "calibrated": false
+      },
+      "onchip_rates": {
+        "l2": {
+          "provenance": "derived",
+          "source_sku": "Ascend910_9382",
+          "primitive_id": "P05_l2_residency_reuse"
+        }
       }
-    }
+    },
+    "num_nics": 1
   },
   "Ascend910_9392": {
     "device": {
@@ -5521,7 +5623,8 @@
         "mte2_aiv": 11366400000000.0,
         "mte3": 5683200000000.0,
         "fixpipe": 5683200000000.0,
-        "mte1": 5683200000000.0
+        "mte1": 5683200000000.0,
+        "l2": 1942035331715.72
       },
       "buffers": {
         "l1": 524288,
@@ -5872,7 +5975,8 @@
         "l2_sector_bytes": 512,
         "hbm_burst_granule_bytes": 512,
         "hbm_scatter_row_open_bytes": 0
-      }
+      },
+      "aicpu_count": 8
     },
     "architecture": "A3",
     "dies_per_package": 2,
@@ -6380,6 +6484,20 @@
         "channel_semantics": "switched",
         "notes": "Supports direct_rdma (NPU->RoCE->RNIC) or host_staged (PCIe D2H->LocalHost->Network)",
         "scope": "cross_node"
+      },
+      "d2d_superpod": {
+        "channel": "d2d_superpod",
+        "protocol": "HCCS_OPTICAL_SUPERPOD",
+        "uni_peak_bw_gbps": 196.0,
+        "effective_uni_bw_gbps": 196.0,
+        "bandwidth_provenance": "declared_peak",
+        "alpha_us": 3.5,
+        "transport_mode": "optical_hccs",
+        "channel_semantics": "switched",
+        "scope": "cross_node",
+        "rail_id": "hccs_optical_r0",
+        "switch_id": "superpod_sw0",
+        "domain_max_ranks": 768
       }
     },
     "source": {
@@ -6495,8 +6613,16 @@
       "hbm_rw_alpha_provenance": {
         "basis": "conservative_shared_hbm_default",
         "calibrated": false
+      },
+      "onchip_rates": {
+        "l2": {
+          "provenance": "derived",
+          "source_sku": "Ascend910_9382",
+          "primitive_id": "P05_l2_residency_reuse"
+        }
       }
-    }
+    },
+    "num_nics": 1
   },
   "Ascend910_9381": {
     "device": {
@@ -6516,7 +6642,8 @@
         "mte2_aiv": 11059200000000.0,
         "mte3": 5529600000000.0,
         "fixpipe": 5529600000000.0,
-        "mte1": 5529600000000.0
+        "mte1": 5529600000000.0,
+        "l2": 1942035331715.72
       },
       "buffers": {
         "l1": 524288,
@@ -6867,7 +6994,8 @@
         "l2_sector_bytes": 512,
         "hbm_burst_granule_bytes": 512,
         "hbm_scatter_row_open_bytes": 0
-      }
+      },
+      "aicpu_count": 8
     },
     "architecture": "A3",
     "dies_per_package": 2,
@@ -7375,6 +7503,20 @@
         "channel_semantics": "switched",
         "notes": "Supports direct_rdma (NPU->RoCE->RNIC) or host_staged (PCIe D2H->LocalHost->Network)",
         "scope": "cross_node"
+      },
+      "d2d_superpod": {
+        "channel": "d2d_superpod",
+        "protocol": "HCCS_OPTICAL_SUPERPOD",
+        "uni_peak_bw_gbps": 196.0,
+        "effective_uni_bw_gbps": 196.0,
+        "bandwidth_provenance": "declared_peak",
+        "alpha_us": 3.5,
+        "transport_mode": "optical_hccs",
+        "channel_semantics": "switched",
+        "scope": "cross_node",
+        "rail_id": "hccs_optical_r0",
+        "switch_id": "superpod_sw0",
+        "domain_max_ranks": 768
       }
     },
     "source": {
@@ -7490,8 +7632,16 @@
       "hbm_rw_alpha_provenance": {
         "basis": "conservative_shared_hbm_default",
         "calibrated": false
+      },
+      "onchip_rates": {
+        "l2": {
+          "provenance": "derived",
+          "source_sku": "Ascend910_9382",
+          "primitive_id": "P05_l2_residency_reuse"
+        }
       }
-    }
+    },
+    "num_nics": 1
   },
   "Ascend910_9382": {
     "device": {
@@ -7511,7 +7661,8 @@
         "mte2_aiv": 11059200000000.0,
         "mte3": 5529600000000.0,
         "fixpipe": 5529600000000.0,
-        "mte1": 5529600000000.0
+        "mte1": 5529600000000.0,
+        "l2": 1942035331715.72
       },
       "buffers": {
         "l1": 524288,
@@ -7858,7 +8009,8 @@
         "l2_sector_bytes": 512,
         "hbm_burst_granule_bytes": 128,
         "hbm_scatter_row_open_bytes": 0
-      }
+      },
+      "aicpu_count": 8
     },
     "architecture": "A3",
     "dies_per_package": 2,
@@ -8366,6 +8518,20 @@
         "channel_semantics": "switched",
         "notes": "Supports direct_rdma (NPU->RoCE->RNIC) or host_staged (PCIe D2H->LocalHost->Network)",
         "scope": "cross_node"
+      },
+      "d2d_superpod": {
+        "channel": "d2d_superpod",
+        "protocol": "HCCS_OPTICAL_SUPERPOD",
+        "uni_peak_bw_gbps": 196.0,
+        "effective_uni_bw_gbps": 196.0,
+        "bandwidth_provenance": "declared_peak",
+        "alpha_us": 3.5,
+        "transport_mode": "optical_hccs",
+        "channel_semantics": "switched",
+        "scope": "cross_node",
+        "rail_id": "hccs_optical_r0",
+        "switch_id": "superpod_sw0",
+        "domain_max_ranks": 768
       }
     },
     "source": {
@@ -8481,8 +8647,16 @@
       "hbm_rw_alpha_provenance": {
         "basis": "vol8_section_2_live_silicon",
         "calibrated": true
+      },
+      "onchip_rates": {
+        "l2": {
+          "provenance": "calibrated",
+          "source_sku": "Ascend910_9382",
+          "primitive_id": "P05_l2_residency_reuse"
+        }
       }
-    }
+    },
+    "num_nics": 1
   },
   "Ascend910_9372": {
     "device": {
@@ -8502,7 +8676,8 @@
         "mte2_aiv": 9216000000000.0,
         "mte3": 4608000000000.0,
         "fixpipe": 4608000000000.0,
-        "mte1": 4608000000000.0
+        "mte1": 4608000000000.0,
+        "l2": 1942035331715.72
       },
       "buffers": {
         "l1": 524288,
@@ -8853,7 +9028,8 @@
         "l2_sector_bytes": 512,
         "hbm_burst_granule_bytes": 512,
         "hbm_scatter_row_open_bytes": 0
-      }
+      },
+      "aicpu_count": 8
     },
     "architecture": "A3",
     "dies_per_package": 2,
@@ -9361,6 +9537,20 @@
         "channel_semantics": "switched",
         "notes": "Supports direct_rdma (NPU->RoCE->RNIC) or host_staged (PCIe D2H->LocalHost->Network)",
         "scope": "cross_node"
+      },
+      "d2d_superpod": {
+        "channel": "d2d_superpod",
+        "protocol": "HCCS_OPTICAL_SUPERPOD",
+        "uni_peak_bw_gbps": 196.0,
+        "effective_uni_bw_gbps": 196.0,
+        "bandwidth_provenance": "declared_peak",
+        "alpha_us": 3.5,
+        "transport_mode": "optical_hccs",
+        "channel_semantics": "switched",
+        "scope": "cross_node",
+        "rail_id": "hccs_optical_r0",
+        "switch_id": "superpod_sw0",
+        "domain_max_ranks": 768
       }
     },
     "source": {
@@ -9476,8 +9666,16 @@
       "hbm_rw_alpha_provenance": {
         "basis": "conservative_shared_hbm_default",
         "calibrated": false
+      },
+      "onchip_rates": {
+        "l2": {
+          "provenance": "derived",
+          "source_sku": "Ascend910_9382",
+          "primitive_id": "P05_l2_residency_reuse"
+        }
       }
-    }
+    },
+    "num_nics": 1
   },
   "Ascend910_9362": {
     "device": {
@@ -9497,7 +9695,8 @@
         "mte2_aic": 8448000000000.0,
         "mte2_aiv": 8448000000000.0,
         "mte3": 4224000000000.0,
-        "fixpipe": 4224000000000.0
+        "fixpipe": 4224000000000.0,
+        "l2": 1395774975752.1929
       },
       "service_modes": {
         "mte1_l0a": {
@@ -9844,7 +10043,8 @@
         "l2_sector_bytes": 512,
         "hbm_burst_granule_bytes": 512,
         "hbm_scatter_row_open_bytes": 0
-      }
+      },
+      "aicpu_count": 8
     },
     "architecture": "A3",
     "dies_per_package": 2,
@@ -10354,6 +10554,20 @@
         "channel_semantics": "switched",
         "notes": "Supports direct_rdma (NPU->RoCE->RNIC) or host_staged (PCIe D2H->LocalHost->Network)",
         "scope": "cross_node"
+      },
+      "d2d_superpod": {
+        "channel": "d2d_superpod",
+        "protocol": "HCCS_OPTICAL_SUPERPOD",
+        "uni_peak_bw_gbps": 196.0,
+        "effective_uni_bw_gbps": 196.0,
+        "bandwidth_provenance": "declared_peak",
+        "alpha_us": 3.5,
+        "transport_mode": "optical_hccs",
+        "channel_semantics": "switched",
+        "scope": "cross_node",
+        "rail_id": "hccs_optical_r0",
+        "switch_id": "superpod_sw0",
+        "domain_max_ranks": 768
       }
     },
     "source": {
@@ -10478,8 +10692,16 @@
       "hbm_rw_alpha_provenance": {
         "basis": "vol8_section_2_live_silicon",
         "calibrated": true
+      },
+      "onchip_rates": {
+        "l2": {
+          "provenance": "calibrated",
+          "source_sku": "Ascend910_9362",
+          "primitive_id": "P05_l2_residency_reuse"
+        }
       }
-    }
+    },
+    "num_nics": 1
   },
   "Ascend950DT_9581": {
     "device": {
@@ -11232,7 +11454,7 @@
         "collective": {
           "peer_effective_bytes_per_s": 47500000000.0,
           "peer_peak_bytes_per_s": 56000000000.0,
-          "alpha_us": 12.0,
+          "alpha_us": 2.25,
           "hierarchical_inter_node_bytes_per_s": 50000000000.0,
           "hierarchical_inter_node_alpha_us": 5.0
         }
@@ -11351,7 +11573,8 @@
         "l2_sector_bytes": 128,
         "hbm_burst_granule_bytes": 256,
         "hbm_scatter_row_open_bytes": 2048
-      }
+      },
+      "aicpu_count": 16
     },
     "architecture": "A5",
     "dies_per_package": 1,
@@ -11397,10 +11620,10 @@
         "effective_uni_bw_gbps": 47.5,
         "effective_bi_bw_gbps": 95.0,
         "pageable_uni_bw_gbps": null,
-        "alpha_us": 12.0,
+        "alpha_us": 2.25,
         "transport_mode": "direct_fabric",
         "channel_semantics": "per_pair",
-        "notes": "8-NPU K_8 direct UB mesh: 7 dedicated peer links/NPU; per-rank aggregate active busbw = (W - 1) * 47.5 GB/s (56.0 GB/s raw/pair)",
+        "notes": "8-NPU K_8 direct UB mesh: 7 dedicated peer links/NPU; per-rank aggregate active busbw = (W - 1) * 47.5 GB/s (56.0 GB/s raw/pair). Alpha is the fabric hop. CCU AllReduce also waits for peer buffer readiness and completion using the P18 blocked startup band.",
         "bw_utilization": 0.8482142857142857,
         "scope": "node",
         "rail_id": "ub_r0",
@@ -11417,7 +11640,7 @@
             "algorithm": "mesh",
             "protocol": "ub_mesh_small",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 4096,
             "wire_bytes_per_frame": 4096,
             "credit_bytes": 65536,
@@ -11435,7 +11658,7 @@
             "algorithm": "mesh",
             "protocol": "ub_mesh_mid",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 65536,
             "wire_bytes_per_frame": 65536,
             "credit_bytes": 524288,
@@ -11453,7 +11676,7 @@
             "algorithm": "mesh",
             "protocol": "ub_mesh_large",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 262144,
             "wire_bytes_per_frame": 262144,
             "credit_bytes": 2097152,
@@ -11471,7 +11694,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_small",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 4096,
             "wire_bytes_per_frame": 4096,
             "credit_bytes": 65536,
@@ -11489,7 +11712,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_mid",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 65536,
             "wire_bytes_per_frame": 65536,
             "credit_bytes": 524288,
@@ -11507,7 +11730,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_large",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 262144,
             "wire_bytes_per_frame": 262144,
             "credit_bytes": 2097152,
@@ -11525,7 +11748,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_small",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 4096,
             "wire_bytes_per_frame": 4096,
             "credit_bytes": 65536,
@@ -11543,7 +11766,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_mid",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 65536,
             "wire_bytes_per_frame": 65536,
             "credit_bytes": 524288,
@@ -11561,7 +11784,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_large",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 262144,
             "wire_bytes_per_frame": 262144,
             "credit_bytes": 2097152,
@@ -11573,7 +11796,10 @@
         "device_startup_base_us": 10.5,
         "device_startup_p2p_us": 9.5,
         "device_startup_per_log2w_us": 2.0,
-        "device_startup_log2w_min_ranks": 4
+        "device_startup_log2w_min_ranks": 4,
+        "node_peak_bw_gbps": 392.0,
+        "node_effective_uni_bw_gbps": 332.5,
+        "peer_links": 7
       },
       "d2d_inter_node": {
         "channel": "d2d_inter_node",
@@ -11733,6 +11959,20 @@
         "channel_semantics": "switched",
         "notes": "Supports direct_rdma (NPU->RoCE->RNIC) or host_staged (PCIe D2H->LocalHost->Network)",
         "scope": "cross_node"
+      },
+      "d2d_superpod": {
+        "channel": "d2d_superpod",
+        "protocol": "UB_SUPERPOD",
+        "uni_peak_bw_gbps": 800.0,
+        "effective_uni_bw_gbps": 680.0,
+        "bandwidth_provenance": "derived",
+        "alpha_us": 4.5,
+        "transport_mode": "ub_optical",
+        "channel_semantics": "switched",
+        "scope": "cross_node",
+        "rail_id": "ub_pod_r0",
+        "switch_id": "ub_pod_sw0",
+        "domain_max_ranks": 8192
       }
     },
     "source": {
@@ -11782,7 +12022,8 @@
         "basis": "conservative_shared_hbm_default",
         "calibrated": false
       }
-    }
+    },
+    "num_nics": 1
   },
   "Ascend950DT_9582": {
     "device": {
@@ -12536,7 +12777,7 @@
         "collective": {
           "peer_effective_bytes_per_s": 47500000000.0,
           "peer_peak_bytes_per_s": 56000000000.0,
-          "alpha_us": 12.0,
+          "alpha_us": 2.25,
           "hierarchical_inter_node_bytes_per_s": 50000000000.0,
           "hierarchical_inter_node_alpha_us": 5.0
         }
@@ -12655,7 +12896,8 @@
         "l2_sector_bytes": 128,
         "hbm_burst_granule_bytes": 256,
         "hbm_scatter_row_open_bytes": 2048
-      }
+      },
+      "aicpu_count": 16
     },
     "architecture": "A5",
     "dies_per_package": 1,
@@ -12703,10 +12945,10 @@
         "effective_uni_bw_gbps": 47.5,
         "effective_bi_bw_gbps": 95.0,
         "pageable_uni_bw_gbps": null,
-        "alpha_us": 12.0,
+        "alpha_us": 2.25,
         "transport_mode": "direct_fabric",
         "channel_semantics": "per_pair",
-        "notes": "8-NPU K_8 direct UB mesh: 7 dedicated peer links/NPU; per-rank aggregate active busbw = (W - 1) * 47.5 GB/s (56.0 GB/s raw/pair)",
+        "notes": "8-NPU K_8 direct UB mesh: 7 dedicated peer links/NPU; per-rank aggregate active busbw = (W - 1) * 47.5 GB/s (56.0 GB/s raw/pair). Alpha is the fabric hop. CCU AllReduce also waits for peer buffer readiness and completion using the P18 blocked startup band.",
         "bw_utilization": 0.8482142857142857,
         "scope": "node",
         "rail_id": "ub_r0",
@@ -12723,7 +12965,7 @@
             "algorithm": "mesh",
             "protocol": "ub_mesh_small",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 4096,
             "wire_bytes_per_frame": 4096,
             "credit_bytes": 65536,
@@ -12741,7 +12983,7 @@
             "algorithm": "mesh",
             "protocol": "ub_mesh_mid",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 65536,
             "wire_bytes_per_frame": 65536,
             "credit_bytes": 524288,
@@ -12759,7 +13001,7 @@
             "algorithm": "mesh",
             "protocol": "ub_mesh_large",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 262144,
             "wire_bytes_per_frame": 262144,
             "credit_bytes": 2097152,
@@ -12777,7 +13019,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_small",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 4096,
             "wire_bytes_per_frame": 4096,
             "credit_bytes": 65536,
@@ -12795,7 +13037,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_mid",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 65536,
             "wire_bytes_per_frame": 65536,
             "credit_bytes": 524288,
@@ -12813,7 +13055,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_large",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 262144,
             "wire_bytes_per_frame": 262144,
             "credit_bytes": 2097152,
@@ -12831,7 +13073,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_small",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 4096,
             "wire_bytes_per_frame": 4096,
             "credit_bytes": 65536,
@@ -12849,7 +13091,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_mid",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 65536,
             "wire_bytes_per_frame": 65536,
             "credit_bytes": 524288,
@@ -12867,7 +13109,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_large",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 262144,
             "wire_bytes_per_frame": 262144,
             "credit_bytes": 2097152,
@@ -12879,7 +13121,10 @@
         "device_startup_base_us": 10.5,
         "device_startup_p2p_us": 9.5,
         "device_startup_per_log2w_us": 2.0,
-        "device_startup_log2w_min_ranks": 4
+        "device_startup_log2w_min_ranks": 4,
+        "node_peak_bw_gbps": 392.0,
+        "node_effective_uni_bw_gbps": 332.5,
+        "peer_links": 7
       },
       "d2d_inter_node": {
         "channel": "d2d_inter_node",
@@ -13039,6 +13284,20 @@
         "channel_semantics": "switched",
         "notes": "Supports direct_rdma (NPU->RoCE->RNIC) or host_staged (PCIe D2H->LocalHost->Network)",
         "scope": "cross_node"
+      },
+      "d2d_superpod": {
+        "channel": "d2d_superpod",
+        "protocol": "UB_SUPERPOD",
+        "uni_peak_bw_gbps": 800.0,
+        "effective_uni_bw_gbps": 680.0,
+        "bandwidth_provenance": "derived",
+        "alpha_us": 4.5,
+        "transport_mode": "ub_optical",
+        "channel_semantics": "switched",
+        "scope": "cross_node",
+        "rail_id": "ub_pod_r0",
+        "switch_id": "ub_pod_sw0",
+        "domain_max_ranks": 8192
       }
     },
     "source": {
@@ -13087,8 +13346,13 @@
       "hbm_rw_alpha_provenance": {
         "basis": "vol8_section_2_live_silicon",
         "calibrated": true
+      },
+      "calibration": {
+        "calibrated": true,
+        "calibration_clock_mhz": 1650
       }
-    }
+    },
+    "num_nics": 1
   },
   "Ascend950PR_9579": {
     "device": {
@@ -13841,7 +14105,7 @@
         "collective": {
           "peer_effective_bytes_per_s": 47500000000.0,
           "peer_peak_bytes_per_s": 56000000000.0,
-          "alpha_us": 12.0,
+          "alpha_us": 2.25,
           "hierarchical_inter_node_bytes_per_s": 50000000000.0,
           "hierarchical_inter_node_alpha_us": 5.0
         }
@@ -13960,7 +14224,8 @@
         "l2_sector_bytes": 128,
         "hbm_burst_granule_bytes": 256,
         "hbm_scatter_row_open_bytes": 2048
-      }
+      },
+      "aicpu_count": 16
     },
     "architecture": "A5",
     "dies_per_package": 1,
@@ -14006,10 +14271,10 @@
         "effective_uni_bw_gbps": 47.5,
         "effective_bi_bw_gbps": 95.0,
         "pageable_uni_bw_gbps": null,
-        "alpha_us": 12.0,
+        "alpha_us": 2.25,
         "transport_mode": "direct_fabric",
         "channel_semantics": "per_pair",
-        "notes": "8-NPU K_8 direct UB mesh: 7 dedicated peer links/NPU; per-rank aggregate active busbw = (W - 1) * 47.5 GB/s (56.0 GB/s raw/pair)",
+        "notes": "8-NPU K_8 direct UB mesh: 7 dedicated peer links/NPU; per-rank aggregate active busbw = (W - 1) * 47.5 GB/s (56.0 GB/s raw/pair). Alpha is the fabric hop. CCU AllReduce also waits for peer buffer readiness and completion using the P18 blocked startup band.",
         "bw_utilization": 0.8482142857142857,
         "scope": "node",
         "rail_id": "ub_r0",
@@ -14026,7 +14291,7 @@
             "algorithm": "mesh",
             "protocol": "ub_mesh_small",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 4096,
             "wire_bytes_per_frame": 4096,
             "credit_bytes": 65536,
@@ -14044,7 +14309,7 @@
             "algorithm": "mesh",
             "protocol": "ub_mesh_mid",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 65536,
             "wire_bytes_per_frame": 65536,
             "credit_bytes": 524288,
@@ -14062,7 +14327,7 @@
             "algorithm": "mesh",
             "protocol": "ub_mesh_large",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 262144,
             "wire_bytes_per_frame": 262144,
             "credit_bytes": 2097152,
@@ -14080,7 +14345,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_small",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 4096,
             "wire_bytes_per_frame": 4096,
             "credit_bytes": 65536,
@@ -14098,7 +14363,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_mid",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 65536,
             "wire_bytes_per_frame": 65536,
             "credit_bytes": 524288,
@@ -14116,7 +14381,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_large",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 262144,
             "wire_bytes_per_frame": 262144,
             "credit_bytes": 2097152,
@@ -14134,7 +14399,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_small",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 4096,
             "wire_bytes_per_frame": 4096,
             "credit_bytes": 65536,
@@ -14152,7 +14417,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_mid",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 65536,
             "wire_bytes_per_frame": 65536,
             "credit_bytes": 524288,
@@ -14170,7 +14435,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_large",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 262144,
             "wire_bytes_per_frame": 262144,
             "credit_bytes": 2097152,
@@ -14182,7 +14447,10 @@
         "device_startup_base_us": 10.5,
         "device_startup_p2p_us": 9.5,
         "device_startup_per_log2w_us": 2.0,
-        "device_startup_log2w_min_ranks": 4
+        "device_startup_log2w_min_ranks": 4,
+        "node_peak_bw_gbps": 392.0,
+        "node_effective_uni_bw_gbps": 332.5,
+        "peer_links": 7
       },
       "d2d_inter_node": {
         "channel": "d2d_inter_node",
@@ -14390,8 +14658,13 @@
       "hbm_rw_alpha_provenance": {
         "basis": "conservative_shared_hbm_default",
         "calibrated": false
+      },
+      "calibration": {
+        "calibrated": false,
+        "rate_provenance": "declared_nominal"
       }
-    }
+    },
+    "num_nics": 1
   },
   "Ascend950PR_958b": {
     "device": {
@@ -15145,7 +15418,7 @@
         "collective": {
           "peer_effective_bytes_per_s": 47500000000.0,
           "peer_peak_bytes_per_s": 56000000000.0,
-          "alpha_us": 12.0,
+          "alpha_us": 2.25,
           "hierarchical_inter_node_bytes_per_s": 50000000000.0,
           "hierarchical_inter_node_alpha_us": 5.0
         }
@@ -15264,7 +15537,8 @@
         "l2_sector_bytes": 128,
         "hbm_burst_granule_bytes": 256,
         "hbm_scatter_row_open_bytes": 2048
-      }
+      },
+      "aicpu_count": 16
     },
     "architecture": "A5",
     "dies_per_package": 1,
@@ -15312,10 +15586,10 @@
         "effective_uni_bw_gbps": 47.5,
         "effective_bi_bw_gbps": 95.0,
         "pageable_uni_bw_gbps": null,
-        "alpha_us": 12.0,
+        "alpha_us": 2.25,
         "transport_mode": "direct_fabric",
         "channel_semantics": "per_pair",
-        "notes": "8-NPU K_8 direct UB mesh: 7 dedicated peer links/NPU; per-rank aggregate active busbw = (W - 1) * 47.5 GB/s (56.0 GB/s raw/pair)",
+        "notes": "8-NPU K_8 direct UB mesh: 7 dedicated peer links/NPU; per-rank aggregate active busbw = (W - 1) * 47.5 GB/s (56.0 GB/s raw/pair). Alpha is the fabric hop. CCU AllReduce also waits for peer buffer readiness and completion using the P18 blocked startup band.",
         "bw_utilization": 0.8482142857142857,
         "scope": "node",
         "rail_id": "ub_r0",
@@ -15332,7 +15606,7 @@
             "algorithm": "mesh",
             "protocol": "ub_mesh_small",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 4096,
             "wire_bytes_per_frame": 4096,
             "credit_bytes": 65536,
@@ -15350,7 +15624,7 @@
             "algorithm": "mesh",
             "protocol": "ub_mesh_mid",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 65536,
             "wire_bytes_per_frame": 65536,
             "credit_bytes": 524288,
@@ -15368,7 +15642,7 @@
             "algorithm": "mesh",
             "protocol": "ub_mesh_large",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 262144,
             "wire_bytes_per_frame": 262144,
             "credit_bytes": 2097152,
@@ -15386,7 +15660,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_small",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 4096,
             "wire_bytes_per_frame": 4096,
             "credit_bytes": 65536,
@@ -15404,7 +15678,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_mid",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 65536,
             "wire_bytes_per_frame": 65536,
             "credit_bytes": 524288,
@@ -15422,7 +15696,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_large",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 262144,
             "wire_bytes_per_frame": 262144,
             "credit_bytes": 2097152,
@@ -15440,7 +15714,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_small",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 4096,
             "wire_bytes_per_frame": 4096,
             "credit_bytes": 65536,
@@ -15458,7 +15732,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_mid",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 65536,
             "wire_bytes_per_frame": 65536,
             "credit_bytes": 524288,
@@ -15476,7 +15750,7 @@
             "algorithm": "direct_mesh",
             "protocol": "ub_mesh_large",
             "startup_scope": "hop",
-            "startup_us": 12.0,
+            "startup_us": 2.25,
             "payload_bytes_per_frame": 262144,
             "wire_bytes_per_frame": 262144,
             "credit_bytes": 2097152,
@@ -15488,7 +15762,10 @@
         "device_startup_base_us": 10.5,
         "device_startup_p2p_us": 9.5,
         "device_startup_per_log2w_us": 2.0,
-        "device_startup_log2w_min_ranks": 4
+        "device_startup_log2w_min_ranks": 4,
+        "node_peak_bw_gbps": 392.0,
+        "node_effective_uni_bw_gbps": 332.5,
+        "peer_links": 7
       },
       "d2d_inter_node": {
         "channel": "d2d_inter_node",
@@ -15696,7 +15973,12 @@
       "hbm_rw_alpha_provenance": {
         "basis": "conservative_shared_hbm_default",
         "calibrated": false
+      },
+      "calibration": {
+        "calibrated": false,
+        "rate_provenance": "declared_nominal"
       }
-    }
+    },
+    "num_nics": 1
   }
 }

@@ -477,3 +477,12 @@ def test_wait_summary_does_not_pool_relative_times_from_two_windows():
     assert finding["confirmed_event_ids"] == []
     assert finding["overlap_pairs"] == []
     assert finding["candidate_events"][0]["window"]["label"] == "first"
+
+
+@pytest.mark.tier0
+def test_pmu_derivation_exports_are_explicit() -> None:
+    from mindie_agent.profiler.analyze import pmu_derivation
+
+    assert set(pmu_derivation.__all__) == {"PMU_ANALYSIS_SCHEMA", "derive_pmu_evidence", "metric_units"}
+    assert set(pmu_derivation.__all__) <= vars(pmu_derivation).keys()
+    assert "__getattr__" not in vars(pmu_derivation)

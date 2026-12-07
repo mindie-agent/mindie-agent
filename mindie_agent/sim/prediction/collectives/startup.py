@@ -38,10 +38,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
 
+from mindie_agent.sim.ir.total_values import JsonValue
 from mindie_agent.sim.schema.common import ModelingError
-
 
 ALLTOALL_FAMILIES = frozenset({"alltoall", "alltoallv"})
 MODE_ALIASES = {
@@ -85,7 +84,7 @@ def _rounds_for_mode(mode: str, group_size: int) -> int:
     raise ModelingError(f"collective_startup_mode_unsupported:{mode}")
 
 
-def normalize_startup_mode(value: Any, *, origin: str) -> str:
+def normalize_startup_mode(value: JsonValue, *, origin: str) -> str:
     if not isinstance(value, str):
         raise ModelingError(f"collective_startup_mode_invalid:{value!r}")
     mode = MODE_ALIASES.get(value.strip().lower())
@@ -94,7 +93,7 @@ def normalize_startup_mode(value: Any, *, origin: str) -> str:
     return mode
 
 
-def validate_steps(value: Any, group_size: int, *, extra_peers: int = 0) -> int:
+def validate_steps(value: JsonValue, group_size: int, *, extra_peers: int = 0) -> int:
     """Validate an explicit startup round count against the peer range."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise ModelingError(f"communication_round_count_invalid:{value}")
@@ -102,12 +101,6 @@ def validate_steps(value: Any, group_size: int, *, extra_peers: int = 0) -> int:
     if int(group_size) <= 1 or value < 1 or value > upper:
         raise ModelingError(f"communication_round_count_invalid:{value}")
     return int(value)
-
-
-def _metadata_steps(metadata: Mapping[str, Any] | None) -> Any:
-    if not metadata:
-        return None
-    return metadata.get("steps")
 
 
 def _resolve_topology_mode(name: str, topology_protocols: Mapping[str, str]) -> str:
@@ -123,7 +116,7 @@ def _resolve_topology_mode(name: str, topology_protocols: Mapping[str, str]) -> 
 
 
 def resolve_collective_startup(
-    *, family: str, group_size: int, metadata: Mapping[str, Any],
+    *, family: str, group_size: int, metadata: Mapping[str, JsonValue | None],
     runtime_mode: str, topology_protocols: Mapping[str, str],
 ) -> CollectiveStartup:
     """Resolve the all-to-all startup descriptor for one group."""
@@ -133,11 +126,13 @@ def resolve_collective_startup(
     if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size < 1:
         raise ModelingError(f"collective_group_size_invalid:{group_size}")
     peers = group_size - 1
-    steps = _metadata_steps(metadata)
-    if steps is not None:
-        return CollectiveStartup(
-            peers, validate_steps(steps, group_size), "explicit", ORIGIN_EXPLICIT)
-    operator_mode = (metadata or {}).get("collective_startup_mode")
+    operator_mode: JsonValue | None = None
+    match metadata:
+        case {"steps": steps} if steps is not None:
+            return CollectiveStartup(
+                peers, validate_steps(steps, group_size), "explicit", ORIGIN_EXPLICIT)
+        case {"collective_startup_mode": declared_mode}:
+            operator_mode = declared_mode
     if operator_mode is not None:
         mode = normalize_startup_mode(operator_mode, origin=ORIGIN_OPERATOR)
         if group_size <= 1:

@@ -36,11 +36,13 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from mindie_agent.profiler.sources import _dfx_trace
 from mindie_agent.profiler.sources.events import ProfilerUsageError
 
 from .operators_common import (
     A5_ONLY_FP8_DTYPES,
     BFLOAT16,
+    DTYPE_NAMES,
     FLOAT32,
     INT8,
     INT32,
@@ -48,6 +50,7 @@ from .operators_common import (
     OP_CFG,
     UINT8,
     cast_weight_nz,
+    charge_alloc_bytes,
     cold_ring_slot_count,
     device_of,
     device_values,
@@ -59,6 +62,7 @@ from .operators_common import (
     ones,
     raise_unmodeled,
     record_actual_shape,
+    require_declared_dtype,
     require_kernel,
     require_npu_surface,
     resolve_case_dtype,
@@ -91,7 +95,7 @@ def _case_dtypes_map(
     ):
         if isinstance(source, Mapping):
             for key, val in source.items():
-                if val is not None and str(val).strip() != "":
+                if key == "weight_scale" or (val is not None and str(val).strip()):
                     merged[str(key)] = val
     return merged
 
@@ -208,7 +212,7 @@ def _resolve_quant_matmul_scale_dtype(
     torch: Any,
     dtypes_map: Mapping[str, Any],
 ) -> tuple[str, Any]:
-    raw = str(dtypes_map.get("weight_scale") or "fp32").strip().lower()
+    raw = require_declared_dtype(dtypes_map, field="weight_scale").lower()
     dt_key, label = _QUANT_MATMUL_SCALE_ALIASES.get(raw, (raw, raw))
     resolved = torch_dtype(torch, dt_key)
     if raw not in _QUANT_MATMUL_SCALE_ALIASES or resolved is None:
@@ -326,16 +330,39 @@ def _weight_quant_matmul(torch: Any, case: Mapping[str, Any], context: Mapping[s
     quant_route = callable(q_op) and (
         not callable(wq_op) or str(case.get("op") or "") == "npu_quant_matmul"
     )
-    dtype_str, wfmt = _case_dtype_and_wfmt(case, context)
-    in_label = dtype_str if dtype_str in {"w4a8", "w4a16", "int4"} else (wfmt or "w4a8")
+    soc_arch = str(context.get("soc_arch") or context.get("arch") or "").strip().upper()
+    needs_nz = str(case.get("layout") or "").upper() == "FRACTAL_NZ" or (
+        case.get("format_code") == int(OP_CFG["nz_format_code"])
+    )
+    use_nd_weight = soc_arch == "A5" and (not quant_route or not needs_nz)
+    dtype_str = require_declared_dtype(case).lower()
+    float_activation = dtype_str in {"bf16", BFLOAT16, "fp16", "float16"}
+    output_case = case
+    if not quant_route and float_activation:
+        dtypes = _case_dtypes_map(case, context)
+        if not (case.get("output_dtype") or dtypes.get("output")):
+            # The weight-only kernel returns the activation dtype.
+            output_case = {**case, "output_dtype": dtype_str}
     out_name, out_dt = _resolve_quant_matmul_output_dtype(
-        torch, case, in_name=in_label, allowed=frozenset({BFLOAT16, "fp16"}), context=context,
+        torch, output_case, in_name=dtype_str, allowed=frozenset({BFLOAT16, "fp16"}), context=context,
     )
     out_label = "bf16" if out_name == BFLOAT16 else out_name
     out_bytes = m * n * element_bytes(out_name)
-    act_name = INT8 if quant_route else out_name
+    if quant_route and dtype_str in {INT8, "w4a8", "int4"} and not _is_w4a16(case, context):
+        act_name = INT8
+    elif not quant_route and float_activation:
+        if _QUANT_MATMUL_OUT_ALIASES[dtype_str] != out_name:
+            raise ProfilerUsageError(
+                f"bench_weight_quant_output_dtype_mismatch: {dtype_str} activation with {out_name} output"
+            )
+        act_name = dtype_str
+    elif not quant_route and dtype_str in {"w4a8", "w4a16", "int4"}:
+        # The weight-only ABI takes floating activation and antiquant parameters.
+        act_name = out_name
+    else:
+        raise ProfilerUsageError(f"bench_weight_quant_activation_dtype_unsupported: {dtype_str}")
     record_actual_shape(context, m=m, n=n, k=k, output_dtype=out_label, output_bytes=out_bytes)
-    act_dtype = torch_dtype(torch, act_name)
+    act_dtype = resolve_case_dtype(torch, {"dtype": act_name})
     int32_dt = getattr(torch, INT32, None)
     packed_n = max(1, n // int(OP_CFG["int4_pack_int32_divisor"]))
     pack_op = resolve_op(torch, "npu_convert_weight_to_int4pack", context=context, allow_torch_attr=False)
@@ -357,12 +384,21 @@ def _weight_quant_matmul(torch: Any, case: Mapping[str, Any], context: Mapping[s
     if nk:
         raw_w = [item.t() for item in raw_w]
 
-    def to_nz(item: Any) -> Any:
+    def prepare_weight(item: Any) -> Any:
         prepared = materialize_contiguous_zero_offset(item)
         packed = pack_op(prepared) if callable(pack_op) else prepared
+        if use_nd_weight:
+            return packed
+        if soc_arch == "A5" and quant_route:
+            # A packed INT32 carrier can realize a different NZ variant on A5.
+            # Check the result before submitting a WeightNz case to CANN.
+            return cast_weight_nz(
+                torch, packed, context, case=case, builder="quant_matmul", required=True,
+                require_exact_format=True,
+            )
         return cast_weight_nz(torch, packed, context, case=case, builder="quant_matmul", required=True)
 
-    w_ring = [to_nz(item) for item in raw_w]
+    w_ring = [prepare_weight(item) for item in raw_w]
     if quant_route:
         q_scale = ones(torch, n, dtype=getattr(torch, FLOAT32, None), device=device)
         return wrap_ring_step(
@@ -392,7 +428,7 @@ def _weight_quant_matmul(torch: Any, case: Mapping[str, Any], context: Mapping[s
     )
 
 def build_matmul(torch: Any, case: Mapping[str, Any], context: Mapping[str, Any]) -> Callable[[], Any]:
-    dtype_name = str(case.get("dtype", "bf16")).lower()
+    dtype_name = require_declared_dtype(case).lower()
     if _is_mxfp4(case, context) or _is_mxfp8(case, context):
         return build_quant_matmul(torch, case, context)
     if _is_w4a8(case, context) or _is_w4a16(case, context):
@@ -463,7 +499,8 @@ def build_quant_matmul(torch: Any, case: Mapping[str, Any], context: Mapping[str
     )
     shape, device = shape_of(case), device_of(context)
     m, n, k = dim_int(shape, "m"), dim_int(shape, "n"), dim_int(shape, "k")
-    raw_dt = str(case.get("dtype") or INT8).strip().lower() or INT8
+    raw_dt = require_declared_dtype(case).lower()
+    soc_arch = str(context.get("soc_arch") or context.get("arch") or "").strip().upper()
     native_fp8 = raw_dt in A5_ONLY_FP8_DTYPES
     if native_fp8:
         in_dt = torch_dtype(torch, raw_dt)
@@ -520,6 +557,8 @@ def build_quant_matmul(torch: Any, case: Mapping[str, Any], context: Mapping[str
             cast_weight_nz(
                 torch, item, context, case=case, builder="quant_matmul",
                 required=not bool((context or {}).get("allow_cpu_smoke")),
+                customize_dtype=in_dt if soc_arch == "A5" and in_name == INT8 else None,
+                require_exact_format=soc_arch == "A5" and in_name == INT8,
             )
             for item in raw_right
         ]
@@ -707,10 +746,10 @@ def _w4_weight_group_size(case: Mapping[str, Any], default: int) -> int:
     if isinstance(wblock, (list, tuple)) and wblock:
         try:
             cand = int(wblock[-1])
-            if cand > 1:
-                return cand
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid quantization weight block size") from exc
+        if cand > 1:
+            return cand
     return default
 
 
@@ -829,6 +868,8 @@ def _build_w4_grouped_matmul(
     s8s4_group = int(OP_CFG["attention_head_dim"]) * 2
     if soc_arch == "A5":
         q_groups = (k // s8s4_group) if (k >= s8s4_group and k % s8s4_group == 0) else 1
+        fp32_dt = resolve_case_dtype(torch, {"dtype": FLOAT32})
+        charge_alloc_bytes(context, experts * n * element_bytes(FLOAT32))
         bias_arg: list[Any] | None = [zeros(torch, experts, n, dtype=fp32_dt, device=device)]
     else:
         group_sz = _w4_weight_group_size(case, 1)
@@ -853,6 +894,7 @@ def _build_w4_grouped_matmul(
 
 
 def build_grouped_matmul(torch: Any, case: Mapping[str, Any], context: Mapping[str, Any]) -> Callable[[], Any]:
+    raw_dt = require_declared_dtype(case).lower()
     op = require_kernel(torch, case, context, ("npu_grouped_matmul",),
                         builder="grouped_matmul", upstream_abi="aclnnGroupedMatmulV5")
     shape, device = shape_of(case), device_of(context)
@@ -863,8 +905,7 @@ def build_grouped_matmul(torch: Any, case: Mapping[str, Any], context: Mapping[s
     experts = len(counts)
     group_list_type = int(case.get("group_list_type", 1))
     gl_vals = cumulative if group_list_type == 0 else counts
-    group_list = torch.tensor(gl_vals, dtype=getattr(torch, INT64, None), device=device) if hasattr(torch, "tensor") else gl_vals
-    raw_dt = str(case.get("dtype", BFLOAT16)).strip().lower() or BFLOAT16
+    group_list = device_values(torch, gl_vals, dtype=resolve_case_dtype(torch, {"dtype": INT64}), device=device)
     is_mxfp4 = _is_mxfp4(case, context)
     is_mxfp8 = _is_mxfp8(case, context)
     is_fp8 = raw_dt in {"fp8", "fp8_e4m3", "float8_e4m3fn", "fp8_e5m2", "float8_e5m2"}
@@ -885,42 +926,46 @@ def build_grouped_matmul(torch: Any, case: Mapping[str, Any], context: Mapping[s
             group_list_type=group_list_type, raw_dt=raw_dt, is_w4a16=is_w4a16,
         )
     native_fp8 = raw_dt in A5_ONLY_FP8_DTYPES
-    fp8_dt = None
     if native_fp8:
-        fp8_dt = torch_dtype(torch, raw_dt)
-        if fp8_dt is None:
+        in_dt = torch_dtype(torch, raw_dt)
+        if in_dt is None:
             raise_unmodeled(
                 case, builder="grouped_matmul", upstream_abi="aclnnGroupedMatmulV5",
                 reason=f"missing_native_dtype:{raw_dt}", candidates=("npu_grouped_matmul",),
                 context=context,
             )
+    elif raw_dt in {INT8, "bf16", BFLOAT16, "fp16", "float16", "fp32", FLOAT32}:
+        in_dt = resolve_case_dtype(torch, case)
+    else:
+        raise ProfilerUsageError(f"bench_grouped_matmul_dtype_unsupported: {raw_dt}")
     quant = raw_dt == INT8 or native_fp8
-    w_name = raw_dt if native_fp8 else (INT8 if quant else raw_dt)
-    w_dt = fp8_dt if native_fp8 else (getattr(torch, w_name, None) if quant else resolve_case_dtype(torch, case))
-    in_name = raw_dt if native_fp8 else (INT8 if quant else raw_dt)
-    in_dt = fp8_dt if native_fp8 else (getattr(torch, INT8, None) if quant else w_dt)
-    eb, out_eb = element_bytes(in_name), (2 if quant else element_bytes(in_name))
+    eb = element_bytes(raw_dt)
+    out_eb = 2 if quant else eb
     w_bytes = experts * k * n * eb
     slots = cold_ring_slot_count(case, context, m * k * eb + w_bytes + m * n * out_eb)
-    x_ring = slice_ring_tensors(torch, context, num_slots=slots, dims=(m, k), dtype=in_dt, dtype_name=in_name, device=device)
+    x_ring = slice_ring_tensors(torch, context, num_slots=slots, dims=(m, k), dtype=in_dt, dtype_name=raw_dt, device=device)
     max_list_len = int(OP_CFG["cacheline_bytes"])
-    use_stacked_3d = experts == 1 or experts > max_list_len
+    soc_arch = str(context.get("soc_arch") or context.get("arch") or "").strip().upper()
+    a5_int8 = soc_arch == "A5" and raw_dt == INT8
+    use_stacked_3d = experts == 1 or experts > max_list_len or a5_int8
 
     def _prepare_weight(item: Any) -> Any:
         if not quant:
             return item
         prepared = materialize_contiguous_zero_offset(item)
+        if a5_int8:
+            return prepared
         return cast_weight_nz(torch, prepared, context)
 
     if use_stacked_3d:
         stacked_ring = slice_ring_tensors(
-            torch, context, num_slots=slots, dims=(experts, k, n), dtype=w_dt,
-            dtype_name=w_name, device=device,
+            torch, context, num_slots=slots, dims=(experts, k, n), dtype=in_dt,
+            dtype_name=raw_dt, device=device,
         )
         w_slots = [[_prepare_weight(item)] for item in stacked_ring]
     else:
         per_expert_rings = [
-            slice_ring_tensors(torch, context, num_slots=slots, dims=(k, n), dtype=w_dt, dtype_name=w_name, device=device)
+            slice_ring_tensors(torch, context, num_slots=slots, dims=(k, n), dtype=in_dt, dtype_name=raw_dt, device=device)
             for _ in range(experts)
         ]
         w_slots = [
@@ -933,7 +978,7 @@ def build_grouped_matmul(torch: Any, case: Mapping[str, Any], context: Mapping[s
         use_fp16 = str(case.get("output_dtype") or "").lower() in {"fp16", "float16", "half"}
         out_dt = torch_dtype(torch, "fp16" if use_fp16 else BFLOAT16)
         fp32_dt = getattr(torch, FLOAT32, out_dt)
-        scale_dt = fp32_dt if use_fp16 else out_dt
+        scale_dt = fp32_dt if use_fp16 or a5_int8 else out_dt
         scale_list = (
             [ones(torch, experts, n, dtype=scale_dt, device=device)]
             if use_stacked_3d
@@ -944,7 +989,7 @@ def build_grouped_matmul(torch: Any, case: Mapping[str, Any], context: Mapping[s
             "per_token_scale": [ones(torch, m, dtype=fp32_dt, device=device)],
             "output_dtype": out_dt,
         }
-    record_actual_shape(context, m=m, n=n, k=k, e=experts, matrix_groups=experts, dtype=in_name, weight_dtype=w_name)
+    record_actual_shape(context, m=m, n=n, k=k, e=experts, matrix_groups=experts, dtype=raw_dt, weight_dtype=raw_dt)
     return wrap_ring_step(slots, lambda s: op(
         [upstream_2d_input(context, x_ring[s], (m, k), dtype=in_dt, error="bench_grouped_matmul_input_mismatch")],
         w_slots[s], bias=None, group_list=group_list, split_item=split_item,
@@ -952,8 +997,14 @@ def build_grouped_matmul(torch: Any, case: Mapping[str, Any], context: Mapping[s
     ), retain_outputs=True)
 
 def build_grouped_matmul_swiglu_quant(torch: Any, case: Mapping[str, Any], context: Mapping[str, Any]) -> Callable[[], Any]:
-    candidates = ("npu_grouped_matmul_swiglu_quant_v2", "grouped_matmul_swiglu_quant_weight_nz",
-                  "npu_grouped_matmul_swiglu_quant", "grouped_matmul_swiglu_quant")
+    native = "npu_grouped_matmul_swiglu_quant"
+    candidates: tuple[str, ...] = (
+        "npu_grouped_matmul_swiglu_quant_v2", "grouped_matmul_swiglu_quant_weight_nz",
+        native, "grouped_matmul_swiglu_quant",
+    )
+    soc_arch = str(context.get("soc_arch") or context.get("arch") or "").strip().upper()
+    if case.get("op") == native:
+        candidates = (native, *(candidate for candidate in candidates if candidate != native))
     op = require_kernel(
         torch, case, context, candidates,
         builder="grouped_matmul_swiglu_quant", upstream_abi="aclnnGroupedMatmulSwigluQuantWeightNZ",
@@ -969,15 +1020,24 @@ def build_grouped_matmul_swiglu_quant(torch: Any, case: Mapping[str, Any], conte
     int8_dt, fp32_dt = getattr(torch, INT8, None), getattr(torch, FLOAT32, None)
     slots = cold_ring_slot_count(case, context, m * k + experts * k * n + m * n)
     x_ring = slice_ring_tensors(torch, context, num_slots=slots, dims=(m, k), dtype=int8_dt, dtype_name=INT8, device=device)
-    group_list = torch.tensor(cumulative, dtype=getattr(torch, INT64, None), device=device) if hasattr(torch, "tensor") else cumulative
+    group_list = device_values(torch, cumulative, dtype=resolve_case_dtype(torch, {"dtype": INT64}), device=device)
     x_scale = ones(torch, m, dtype=fp32_dt, device=device)
     if resolved in {"grouped_matmul_swiglu_quant_weight_nz", "npu_grouped_matmul_swiglu_quant"}:
-        w_bank = [cast_weight_nz(torch, t, context) for t in slice_ring_tensors(torch, context, num_slots=slots, dims=(experts, k, n), dtype=int8_dt, dtype_name=INT8, device=device)]
+        w_bank = [
+            cast_weight_nz(
+                torch, t, context, case=case, builder="grouped_matmul_swiglu_quant",
+                customize_dtype=int8_dt if soc_arch == "A5" else None,
+            )
+            for t in slice_ring_tensors(
+                torch, context, num_slots=slots, dims=(experts, k, n),
+                dtype=int8_dt, dtype_name=INT8, device=device,
+            )
+        ]
         ws_bank = ones(torch, experts, n, dtype=fp32_dt, device=device)
         if resolved == "grouped_matmul_swiglu_quant_weight_nz":
             return wrap_ring_step(slots, lambda s: op(x=x_ring[s], weight=w_bank[s], weight_scale=ws_bank, x_scale=x_scale, group_list=group_list, bias=None, swiglu_limit=0.0), retain_outputs=True)
-        return wrap_ring_step(slots, lambda s: op(x_ring[s], w_bank[s], ws_bank, x_scale, group_list), retain_outputs=True)
-    if experts > int(OP_CFG["cacheline_bytes"]):
+        return wrap_ring_step(slots, lambda s: op(x_ring[s], w_bank[s], group_list, ws_bank, x_scale), retain_outputs=True)
+    if experts > int(OP_CFG["cacheline_bytes"]) or (soc_arch == "A5" and resolved == "npu_grouped_matmul_swiglu_quant_v2"):
         w_bank = [[cast_weight_nz(torch, t, context)] for t in slice_ring_tensors(torch, context, num_slots=slots, dims=(experts, k, n), dtype=int8_dt, dtype_name=INT8, device=device)]
         ws_list = [ones(torch, experts, n, dtype=fp32_dt, device=device)]
         return wrap_ring_step(slots, lambda s: op(x_ring[s], w_bank[s], ws_list, x_scale, group_list=group_list), retain_outputs=True)
@@ -1016,7 +1076,7 @@ def _moe_gating_builder(*, builder: str, upstream_abi: str, candidates: Sequence
         elif shape.get("groups") is not None:
             outer_mult = dim_int(shape, "groups", 1)
         eff_rows = tokens * outer_mult
-        dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+        dtype_name = require_declared_dtype(case)
         gating_actual: dict[str, Any] = {
             "tokens": tokens, "e": experts, "top_k": top_k, "dtype": dtype_name,
             "actual_executed_shape": [eff_rows, experts],
@@ -1073,7 +1133,7 @@ def build_moe_init_routing(torch: Any, case: Mapping[str, Any], context: Mapping
     )
     raw_topk, topk_key = resolve_topk_dim(shape, 1, keys=("top_k", "topk"))
     top_k = max(1, min(experts, raw_topk))
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     extra_r: dict[str, Any] = {}
     if topk_key and topk_key != "top_k":
         extra_r[topk_key] = top_k
@@ -1111,7 +1171,7 @@ def build_moe_token_permute(torch: Any, case: Mapping[str, Any], context: Mappin
     tokens = tensor_dims[0]
     hidden = math.prod(tensor_dims[1:])
     top_k, topk_key = resolve_topk_dim(shape, 1, keys=("top_k", "topk"))
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     extra_p: dict[str, Any] = {topk_key: top_k} if (topk_key and topk_key != "top_k") else {}
     record_actual_shape(
         context, top_k=top_k, dtype=dtype_name,
@@ -1141,7 +1201,7 @@ def build_moe_token_unpermute(torch: Any, case: Mapping[str, Any], context: Mapp
     tokens = tensor_dims[0]
     hidden = math.prod(tensor_dims[1:])
     top_k, topk_key = resolve_topk_dim(shape, 1, keys=("top_k", "topk"))
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     total_rows = tokens * top_k
     extra_u: dict[str, Any] = {topk_key: top_k} if (topk_key and topk_key != "top_k") else {}
     record_actual_shape(
@@ -1289,15 +1349,27 @@ def _resolve_dist(torch: Any, case: Mapping[str, Any], context: Mapping[str, Any
         )
     return dist
 
+def _require_collective_dtype(case: Mapping[str, Any], shape: Mapping[str, Any]) -> str:
+    case_dtype = case.get("dtype")
+    source = case if isinstance(case_dtype, str) and case_dtype.strip() else shape
+    raw_dtype = source.get("dtype")
+    if not isinstance(raw_dtype, str) or not raw_dtype.strip():
+        raise ProfilerUsageError("bench_collective_dtype_missing: requires dtype in the case or shape")
+    dtype_name = require_declared_dtype(source)
+    if dtype_name.lower() not in DTYPE_NAMES:
+        raise ProfilerUsageError(f"bench_collective_dtype_unsupported: {dtype_name}")
+    return dtype_name
+
+
 def _bind_collective(torch: Any, case: Mapping[str, Any], context: Mapping[str, Any], kind: str) -> Callable[[], Any]:
     """Bind one HCCL collective to its declared group and split matrices."""
     if kind not in {"all_reduce", "all_gather_into_tensor", "reduce_scatter_tensor",
                     "all_to_all_single", "all_to_all_v", "send", "recv"}:
         raise ProfilerUsageError(f"bench_collective_unsupported: {kind}")
+    shape, device = shape_of(case), device_of(context)
+    dtype_name = _require_collective_dtype(case, shape)
     dist = _resolve_dist(torch, case, context, kind)
     group = _group_for(case, context)
-    shape, device = shape_of(case), device_of(context)
-    dtype_name = str(case.get("dtype") or shape.get("dtype") or FLOAT32)
     eb = element_bytes(dtype_name)
     raw_bytes = case.get("nbytes") if case.get("nbytes") is not None else shape.get("bytes")
     nbytes = max(eb, int(raw_bytes if raw_bytes is not None else OP_CFG["collective_default_bytes"]))
@@ -1418,7 +1490,7 @@ def _pair_for_rank(pairs: Sequence[Any], rank: int) -> tuple[int, int] | None:
 
 def _noop_send_recv(case: Mapping[str, Any], context: Mapping[str, Any]) -> Callable[[], Any]:
     shape = shape_of(case)
-    dtype_name = str(case.get("dtype") or shape.get("dtype") or FLOAT32)
+    dtype_name = _require_collective_dtype(case, shape)
     eb = element_bytes(dtype_name)
     nbytes = max(eb, int(case.get("nbytes") or shape.get("bytes") or OP_CFG["collective_default_bytes"]))
     group_size = _declared_group_size(case, context, default=2)
@@ -1486,10 +1558,10 @@ def _extract_input_stride_width(
     if isinstance(inp_stride, (list, tuple)) and len(inp_stride) >= 2:
         try:
             cand = int(inp_stride[0])
-            if cand > 1:
-                return cand
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid input stride width") from exc
+        if cand > 1:
+            return cand
     return None
 
 
@@ -1559,7 +1631,7 @@ def build_quantized_all_reduce(torch: Any, case: Mapping[str, Any], context: Map
             upstream_abi="hcclAllReduceInt8",
         )
     shape, device = shape_of(case), device_of(context)
-    dtype_name = str(case.get("dtype") or "bf16").strip().lower() or "bf16"
+    dtype_name = require_declared_dtype(case).lower()
     buf_dt = resolve_case_dtype(torch, case)
     eb = element_bytes(buf_dt)
     tokens, width = _byte_sized_collective_dims(
@@ -1578,10 +1650,10 @@ def build_p2p_send_recv(torch: Any, case: Mapping[str, Any], context: Mapping[st
         torch, "p2p_send_recv", context=context, allow_torch_attr=False
     )
     shape = shape_of(case)
+    dtype_name = _require_collective_dtype(case, shape).lower()
     if callable(op):
         device = device_of(context)
-        dtype_name = str(case.get("dtype") or "bf16").strip().lower() or "bf16"
-        buf_dt = resolve_case_dtype(torch, case)
+        buf_dt = resolve_case_dtype(torch, {"dtype": dtype_name})
         eb = element_bytes(buf_dt)
         tokens, width = _byte_sized_collective_dims(
             case, shape, eb, context, builder="p2p_send_recv"
@@ -1604,7 +1676,6 @@ def build_p2p_send_recv(torch: Any, case: Mapping[str, Any], context: Mapping[st
     rank = int(getattr(dist, "get_rank", lambda _g=None: 0)(group))
     peer = (rank + 1) % world
     src = (rank - 1) % world
-    dtype_name = str(case.get("dtype") or shape.get("dtype") or FLOAT32).strip().lower() or FLOAT32
     buf_dt = resolve_case_dtype(torch, {"dtype": dtype_name})
     eb = element_bytes(buf_dt)
     raw_bytes = case.get("nbytes") if case.get("nbytes") is not None else shape.get("bytes")
@@ -1788,8 +1859,8 @@ def _mc2_expert_ids(
                 view_fn = getattr(eids, "view", None)
                 if callable(view_fn):
                     return view_fn(tokens, top_k)
-            except (AttributeError, RuntimeError, TypeError, ValueError):
-                pass
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                _dfx_trace.record_degraded("mc2_expert_ids_device_build_failed", str(exc))
     eid_rows = [
         [
             (((t * top_k + k_idx) + rank) % world) * experts_per_rank
@@ -1814,7 +1885,7 @@ def _mc2_builder(*, builder: str, upstream_abi: str, candidates: Sequence[str]) 
             torch, case, context, effective_candidates, builder=builder, upstream_abi=upstream_abi
         )
         shape, device = shape_of(case), device_of(context)
-        raw_dt = str(case.get("dtype") or BFLOAT16).strip().lower() or BFLOAT16
+        raw_dt = require_declared_dtype(case).lower()
         eb = element_bytes(raw_dt)
         tokens, width = _mc2_dims(case, shape, eb, context)
         hcomm = str(context.get("hcomm_info") or case.get("group") or "tp")
@@ -2005,7 +2076,7 @@ def _matmul_collective_builder(*, builder: str, upstream_abi: str, candidates: S
         )
         shape, device = shape_of(case), device_of(context)
         m, n, k = dim_int(shape, "m"), dim_int(shape, "n"), dim_int(shape, "k")
-        dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+        dtype_name = require_declared_dtype(case)
         dtype = resolve_case_dtype(torch, case)
         x = zeros(torch, m, k, dtype=dtype, device=device)
         w = zeros(torch, k, n, dtype=dtype, device=device)
@@ -2031,7 +2102,7 @@ def build_muls_add(torch: Any, case: Mapping[str, Any], context: Mapping[str, An
     resolved = resolved_kernel_name(torch, op, candidates, context, extra_modules=extra_mods)
     device = device_of(context)
     tensor_dims, actual_meta = resolve_nd_shape(case, context)
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     record_actual_shape(context, dtype=dtype_name, **actual_meta)
     dtype = resolve_case_dtype(torch, case)
     eb = element_bytes(dtype_name)
@@ -2079,14 +2150,14 @@ def build_moe_ffn(
     n = dim_int(shape, "n", k)
     experts = max(1, dim_int(shape, "e", 2))
     counts, _cum = _expert_counts(case, m, experts)
-    dtype_name = str(case.get("dtype") or BFLOAT16)
+    dtype_name = require_declared_dtype(case)
     dtype = resolve_case_dtype(torch, case)
     eb = element_bytes(dtype_name)
     slots = cold_ring_slot_count(case, context, (m * k + experts * k * n * 2 + m * k) * eb)
     x_ring = slice_ring_tensors(torch, context, num_slots=slots, dims=(m, k), dtype=dtype, dtype_name=dtype_name, device=device)
     w1_ring = slice_ring_tensors(torch, context, num_slots=slots, dims=(experts, k, n), dtype=dtype, dtype_name=dtype_name, device=device)
     w2_ring = slice_ring_tensors(torch, context, num_slots=slots, dims=(experts, n, k), dtype=dtype, dtype_name=dtype_name, device=device)
-    gl = torch.tensor(counts, dtype=getattr(torch, INT64, None), device=device) if hasattr(torch, "tensor") else counts
+    gl = device_values(torch, counts, dtype=resolve_case_dtype(torch, {"dtype": INT64}), device=device)
     record_actual_shape(context, m=m, n=n, k=k, e=len(counts), dtype=dtype_name)
     return wrap_ring_step(slots, lambda s: op(x_ring[s], w1_ring[s], w2_ring[s], gl), retain_outputs=True)
 
@@ -2138,3 +2209,65 @@ MOE_COMM_BUILDERS: dict[str, Callable[..., Callable[[], Any]]] = {
 }
 
 __all__ = ["COLLECTIVE_ALIASES", "COLLECTIVE_OPS", "MOE_COMM_BUILDERS", "_bind_collective"]
+
+
+def build_groupwise_w4a8_quant_matmul(
+    torch: Any, case: Mapping[str, Any], context: Mapping[str, Any],
+) -> Callable[[], Any]:
+    """Build packed W4 weights and K-group scales for the native A8W4 ABI."""
+    from .l0_presets import evaluate_hardware_guards
+
+    shape, device = shape_of(case), device_of(context)
+    m, k, n = (dim_int(shape, axis) for axis in ("m", "k", "n"))
+    group = case.get("group_size")
+    arch = str(context["soc_arch"]).strip().upper()
+    guards = evaluate_hardware_guards(arch, "w4a8_quant_matmul")
+    pack_width = int(OP_CFG["int4_pack_int32_divisor"])
+    a5 = arch == "A5"
+    allowed_layouts = ("ND", "FRACTAL_NZ") if a5 else ("FRACTAL_NZ",)
+    if (type(group) is not int or group <= 0 or k % group or n % pack_width
+            or any(group != guard.required_value for guard in guards)
+            or case["layout"] not in allowed_layouts):
+        raise ProfilerUsageError("invalid groupwise W4A8 geometry, layout or group_size")
+    out = resolve_case_dtype(torch, {"dtype": case["output_dtype"]})
+    x = torch.ones((m, k), dtype=torch.int8, device=device)
+    packed_one = int("1" * pack_width, 16)
+    if a5:
+        # CANN 9.3 aclnnQuantMatmulV5 rejects A8W4Int on Ascend 950 (EZ9903); A5 executes
+        # per-group S8S4 (groupSize=256) via single-group npu_grouped_matmul with ND int32 weights.
+        gmm = require_kernel(
+            torch, case, context, ("npu_grouped_matmul",),
+            builder="quant_matmul", upstream_abi="aclnnGroupedMatmul",
+        )
+        weight = torch.full((1, k, n // pack_width), packed_one, dtype=torch.int32, device=device)
+        weight_scale = (
+            torch.ones((1, k // group, n), dtype=torch.float32, device=device)
+            .view(torch.int32)
+            .to(torch.int64)
+        )
+        bias = torch.zeros((1, n), dtype=torch.float32, device=device)
+        token_scale = torch.ones((m,), dtype=torch.float32, device=device)
+        group_list = torch.tensor([m], dtype=torch.int64, device=device)
+        return lambda: gmm(
+            x=[x], weight=[weight], scale=[weight_scale], bias=[bias],
+            per_token_scale=[token_scale], group_list=group_list,
+            group_list_type=1, group_type=0, split_item=2, output_dtype=out,
+        )[0]
+    op = require_kernel(
+        torch, case, context, ("npu_quant_matmul",),
+        builder="quant_matmul", upstream_abi="aclnnQuantMatmulV5",
+    )
+    scale_pack = require_kernel(
+        torch, case, context, ("npu_trans_quant_param",),
+        builder="quant_matmul", upstream_abi="aclnnTransQuantParam",
+    )
+    packed = torch.full((k, n // pack_width), packed_one, dtype=torch.int32, device=device)
+    weight = cast_weight_nz(
+        torch, packed, context, case=case, builder="quant_matmul", required=True,
+    )
+    weight_scale = scale_pack(torch.ones((k // group, n), dtype=torch.float32, device=device))
+    token_scale = torch.ones((m, 1), dtype=torch.float32, device=device)
+    return lambda: op(
+        x, weight, weight_scale, pertoken_scale=token_scale,
+        group_sizes=[0, 0, group], output_dtype=out,
+    )

@@ -83,7 +83,7 @@ def test_model_geometry_and_mla_phases():
             assert (plan.index_heads, plan.index_dim, plan.index_topk) == (32, 128, 2048)
             indexer = _op(decode, "s0.l0.index_lightning")
             assert indexer.local_shape == (4, 2048)
-            kind = dict(indexer.metadata)["native_kind"]
+            kind = indexer.execution.lowering.native_kind.value.value
             assert kind in index, (hardware, kind)
             assert _op(decode, "s0.l0.index_store").mte3_bytes == 4 * 128 * 2
             assert not any(op.op_id.endswith(".kv_b") for op in prefill)
@@ -105,23 +105,21 @@ def test_dp_tp_ep_group_and_routing_conservation():
         local_batch = global_batch // dp
         ops = _ops(case, sequences=local_batch, layers=2)
         attn = next(op for op in ops if op.layer == 0 and op.family == "attention")
-        assert dict(attn.metadata)["graph_active_query_rows"] == local_batch
+        assert attn.execution.attention.query_rows.value == local_batch
         reductions = [op for op in ops if op.op_id.endswith(".output_reduce")]
         assert len(reductions) == (2 if tp > 1 else 0)
-        assert all(dict(op.metadata)["comm_group_size"] == tp for op in reductions)
+        assert all(op.sharding.comm_group_size.value == tp for op in reductions)
         if tp == 1:
             assert not any(op.family == "allreduce" for op in ops)
         for suffix in ("dispatch", "combine"):
             exchange = _op(ops, f"s0.l1.{suffix}")
-            meta = dict(exchange.metadata)
-            assert (exchange.family, meta["comm_axis"], meta["comm_group_size"]) == ("alltoall", "ep", ep)
-            assert meta["routing_basis"] == BALANCED
+            assert (exchange.family, exchange.sharding.comm_axis.value.value, exchange.sharding.comm_group_size.value) == ("alltoall", "ep", ep)
+            assert exchange.execution.moe.routing_basis.value == BALANCED
         grouped = _op(ops, "s0.l1.expert_up")
-        meta = dict(grouped.metadata)
-        ledger = meta["routing_realization"]
-        assert meta["matrix_group_rows"] == (global_batch * 6 // 64,) * (64 // ep)
-        assert sum(ledger["global_expert_rows"]) == global_batch * 6
-        ranks = ledger["rank_assignment_rows"]
+        ledger = grouped.execution.moe.assignment_ledger.value
+        assert grouped.execution.lowering.matrix_group_rows == (global_batch * 6 // 64,) * (64 // ep)
+        assert sum(ledger.global_expert_rows) == global_batch * 6
+        ranks = ledger.rank_assignment_rows
         assert tuple(ranks) == (global_batch * 6 // ep,) * ep
         assert max(ranks) / (sum(ranks) / ep) == 1.0
 
@@ -133,8 +131,8 @@ def test_forced_routing_vs_declared_skew():
     skewed = _op(_ops(case, layers=2, sequences=32), "s0.l1.expert_up")
     case["runtime"]["routing"] = {"policy": "balanced"}
     balanced = _op(_ops(case, layers=2, sequences=32), "s0.l1.expert_up")
-    assert dict(balanced.metadata)["matrix_group_rows"] == (3,) * 8
-    assert dict(skewed.metadata).get("routing_basis") != BALANCED
+    assert balanced.execution.lowering.matrix_group_rows == (3,) * 8
+    assert skewed.execution.moe.routing_basis.value_or(None) != BALANCED
     assert skewed.flops > balanced.flops
 
 
@@ -146,14 +144,13 @@ def test_source_force_eplb_masks_sp_padding():
     runtime["kernels"]["native_moe_protocol"] = {"kind": "arch35_fullmesh"}
     runtime["kernels"]["force_eplb_source"] = {"kind": "vllm_ascend_sp_mc2", "global_bs": 0}
     op = _op(_ops(case, layers=2, sequences=17), "s0.l1.expert_up")
-    meta = dict(op.metadata)
-    ledger = meta["routing_realization"]
-    assert meta["routing_basis"] == "source_force_eplb_masked_integer_counts"
-    assert (ledger["valid_global_tokens"], ledger["allocated_global_tokens"]) == (17, 24)
-    assert ledger["valid_tokens_per_rank"] == (3, 3, 3, 3, 3, 2, 0, 0)
-    assert tuple(map(sum, ledger["peer_assignment_rows"])) == (18, 18, 18, 18, 18, 12, 0, 0)
-    assert ledger["rank_assignment_rows"] == (13, 14, 13, 12, 13, 12, 12, 13)
-    assert sum(ledger["global_expert_rows"]) == 17 * 6
+    ledger = op.execution.moe.assignment_ledger.value
+    assert op.execution.moe.routing_basis.value == "source_force_eplb_masked_integer_counts"
+    assert (ledger.global_tokens, ledger.allocated_global_tokens.value) == (17, 24)
+    assert ledger.valid_tokens_per_rank == (3, 3, 3, 3, 3, 2, 0, 0)
+    assert tuple(map(sum, ledger.peer_assignment_rows)) == (18, 18, 18, 18, 18, 12, 0, 0)
+    assert ledger.rank_assignment_rows == (13, 14, 13, 12, 13, 12, 12, 13)
+    assert sum(ledger.global_expert_rows) == 17 * 6
 
 
 def test_tp8_mc2_v2_and_alltoall_shared_expert_overlap():
@@ -168,7 +165,7 @@ def test_tp8_mc2_v2_and_alltoall_shared_expert_overlap():
     for suffix, kind in (("dispatch", "MoeDistributeDispatchV2"), ("combine", "MoeDistributeCombineV2")):
         step = _op(lowered, f"s0.l1.{suffix}")
         assert step.family == "mc2_protocol"
-        assert dict(step.metadata)["native_kind"] == kind
+        assert step.execution.lowering.native_kind.value.value == kind
         assert "aclnn" + kind in index
         assert _op(lowered, f"s0.l1.{suffix}.payload_network").link_bytes > 0
 
@@ -190,13 +187,13 @@ def test_dp_sequence_parallel_with_pcp_and_dcp():
     assert (runtime.parallel.prefill_cp_plan, runtime.parallel.decode_cp_plan) == ("pcp", "dcp")
     prefill = _ops(case, phase="prefill", tokens=64, ctx=0)
     assert _op(prefill, "sp_shard").local_shape == (4 * 64 // 2 // 4, 2048)
-    assert dict(_op(prefill, "s0.l0.attention.sp_gather").metadata)["comm_group_size"] == 4
+    assert _op(prefill, 's0.l0.attention.sp_gather').sharding.comm_group_size.value == 4
     assert _op(prefill, "s0.l0.pcp_kv_gather").link_bytes == 128 * 576 * 2
-    assert dict(_op(prefill, "s0.l0.pcp_o_proj_weight_allgather").metadata)["comm_group_size"] == 2
+    assert _op(prefill, 's0.l0.pcp_o_proj_weight_allgather').sharding.comm_group_size.value == 2
     decode = _ops(case)
     gathered = _op(decode, "s0.l0.dcp_pcp_allgather")
     merge = _op(decode, "s0.l0.dcp_lse_merge")
-    assert (dict(gathered.metadata)["comm_axis"], dict(gathered.metadata)["comm_group_size"]) == ("dcp", 2)
+    assert (gathered.sharding.comm_axis.value.value, gathered.sharding.comm_group_size.value) == ("dcp", 2)
     assert gathered.op_id in merge.deps
     model = sim.parse_case(case).model
     local_cache = layer_cache_components(model, model.layer_plans[0], runtime.parallel, 4096,
@@ -225,7 +222,7 @@ def test_pipeline_layer_partition_and_activation_transfer():
     by_stage = [{op.layer for op in ops if op.stage == stage and op.layer >= 0} for stage in range(2)]
     assert by_stage == [set(range(14)), set(range(14, 27))]
     (send,) = (op for op in ops if op.family == "pp_p2p")
-    assert (send.stage, send.layer, dict(send.metadata)["destination_stage"]) == (0, 13, 1)
+    assert (send.stage, send.layer, send.sharding.destination_stage.value) == (0, 13, 1)
     assert send.link_bytes == 2 * 2048 * 2
     assert any(op.stage == 1 and send.op_id in op.deps for op in ops)
 
@@ -285,7 +282,7 @@ def test_mtp_verify_width_commit_and_serial_draft():
         assert (view.q_len, view.draft_proposal_tokens, view.draft_advanced_tokens) == (1, proposals, committed)
         graphs = sim.target_graphs(case, phase="decode", tokens=verify, context=4096, layer_limit=1)
         ops = graphs[0]
-        assert dict(_op(ops, "iteration_input").metadata)["graph_replay_scope"] == "full"
+        assert _op(ops, 'iteration_input').capture.value.graph_replay_scope.value == "full"
         attn = _op(ops, "s0.l0.latent_attention0")
         assert attn.local_shape[:2] == (verify, 4096 + verify)
         target_cache_writes = [op for op in ops if op.layer == 0 and op.op_id.startswith("s0.l0.")
@@ -294,7 +291,7 @@ def test_mtp_verify_width_commit_and_serial_draft():
         assert target_cache_writes[0].mte3_bytes >= verify * (512 + 64) * 2
         features = [_op(ops, f"draft{step}.features") for step in range(proposals)]
         assert [op.local_shape[0] for op in features] == [verify] + [1] * (proposals - 1)
-        assert {dict(op.metadata)["draft_step"] for op in ops if "draft_step" in dict(op.metadata)} == set(range(proposals))
+        assert {op.capture.value.draft_step.value for op in ops if (op.capture.present and op.capture.value.draft_step.present)} == set(range(proposals))
         assert all(op.flops > 0 and op.hbm_bytes > 0 for op in features)
         request = parsed.workload.requests[0]
         progress = Progress(request, generated=1, first_token_ms=1, last_token_ms=1)
@@ -321,8 +318,8 @@ def test_a5_absorbed_mla_cube_work_for_q1_q4_q8():
             # Scale work from the model's 16 heads to the capture's 64.
             assert 4 * attn.flops / (432.54 * 1e6) <= device_us
             if q == 1:
-                assert dict(attn.metadata)["native_kind"] == "FusedInferAttentionScore"
-                assert dict(attn.metadata)["attention_tensor_view"]["kv_lengths"] == (ctx + 1,) * 4
+                assert attn.execution.lowering.native_kind.value.value == "FusedInferAttentionScore"
+                assert tuple(pair.query + pair.context for pair in attn.execution.attention.sequences) == (ctx + 1,) * 4
             else:
                 assert attn.local_shape == (4 * q, 4 * (ctx + q), 16, 576, 512)
 
@@ -351,7 +348,7 @@ def test_curated_checkpoint_precision_and_cache():
         assert dict(parsed.model.quant.source)["checkpoint"] == checkpoint
         ops = _ops(case, layers=4)
         routed = _op(ops, "s0.l3.expert_up")
-        assert routed.precision_abi.weight_dtype == expert_dtype
+        assert routed.precision_abi.value.weight_dtype == expert_dtype
         if "DeepSeek" in repo:
             assert parsed.model.kv_dtype == "int8"
             assert qmap.cache_rule.kv_tag == "FAKQuant"
@@ -363,14 +360,14 @@ def test_curated_checkpoint_precision_and_cache():
             fmt = cache_format(parsed.model, "mla_kv", plan=parsed.model.layer_plans[layer_id], phase="decode")
             assert fmt.row_parts(576) == (640, 16, 0)
         if expert_dtype == "mxfp4":
-            abi = routed.precision_abi
+            abi = routed.precision_abi.value
             assert (abi.weight_scale_dtype, abi.weight_scale_bytes, abi.act_group_size) == ("fp8_e8m0", 1, 32)
             assert parsed.model.kv_dtype.startswith("fp8")
             fmt = cache_format(parsed.model, "mla_kv", plan=parsed.model.layer_plans[0], phase="decode")
             assert fmt.row_parts(576) == (640, 8, 0)
             indexer = _op(ops, "s0.l0.index_quant_lightning")
             assert indexer.local_shape == (4, 32, 128)
-            assert dict(indexer.metadata)["native_kind"] in _available_abi_names("a5")
+            assert indexer.execution.lowering.native_kind.value.value in _available_abi_names("a5")
 
     adjacent = lookup_curated_checkpoint("Eco-Tech/GLM-5-w4a8-mtp-QuaRot")
     assert adjacent.provenance.origin == "verified_checkpoint_descriptor"

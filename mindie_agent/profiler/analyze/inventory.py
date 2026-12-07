@@ -39,12 +39,26 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.profiler.sources import _dfx_trace
+from mindie_agent.profiler.sources.capture_bundle import is_kernel_csv, numbered_csv_rank
 from mindie_agent.profiler.sources.events import ProfilerError, ProfilerSchemaError
+from mindie_agent.profiler.sources.sources_csv import (
+    MINDSTUDIO_OUTPUT_DIR,
+    find_mindstudio_csv_candidates,
+    probe_csv,
+)
+from mindie_agent.profiler.sources.sources_db_schema import (
+    _capture_id_for_file,
+    _source_id_for_file,
+    probe_db,
+)
+from mindie_agent.profiler.sources.sql import open_readonly
+
 from .segment import (
     _OUTPUT_DIR,
     _bundle_root_for_leaf,
@@ -57,11 +71,6 @@ from .segment import (
     is_analysis_db_name,
     is_capture_db_name,
 )
-from mindie_agent.profiler.sources.sources_csv import MINDSTUDIO_OUTPUT_DIR, find_mindstudio_csv_candidates, probe_csv
-from mindie_agent.profiler.sources.sources_db_schema import (
-    _capture_id_for_file, _source_id_for_file, probe_db,
-)
-from mindie_agent.profiler.sources.sql import open_readonly
 
 INVENTORY_SCHEMA = "mindie-profiler-inventory/1"
 _CORE_TABLES = (
@@ -118,7 +127,7 @@ def _discover_rank_dirs(root: Path, *, max_dirs: int) -> list[Path]:
             raise ProfilerError(f"inventory discovery exceeded {max_dirs} directories under {root}")
         current_path = Path(current)
         has_db = any(is_capture_db_name(name) or is_analysis_db_name(name) for name in filenames)
-        has_csv = any(name in filenames for name in ("kernel_details.csv", "kernel_details.csv.gz"))
+        has_csv = any(is_kernel_csv(name) for name in filenames)
         has_trace = any(name.startswith("trace_view") and name.endswith(".json") for name in filenames)
         has_mindstudio = MINDSTUDIO_OUTPUT_DIR in dirnames or any(
             name.startswith("op_summary_") and name.endswith(".csv")
@@ -155,7 +164,7 @@ def _discover_rank_dirs(root: Path, *, max_dirs: int) -> list[Path]:
                 names = set()
             if (
                 any(is_capture_db_name(name) or is_analysis_db_name(name) for name in names)
-                or any(name in names for name in ("kernel_details.csv", "kernel_details.csv.gz"))
+                or any(is_kernel_csv(name) for name in names)
                 or any(name.startswith("trace_view") and name.endswith(".json") for name in names)
             ):
                 if current_path not in seen:
@@ -487,10 +496,14 @@ def _rank_facts(rank_dir: Path, *, ordinal: int, timeout_s: float,
     boundary = stop_at if stop_at is not None else _bundle_root_for_leaf(rank_dir)
     rank_id = infer_rank_id(rank_dir, ordinal, stop_at=boundary)
     db_candidates = find_db_candidates(rank_dir)
-    csv_candidates = find_csv_discovery_candidates(rank_dir)
+    rank_index = infer_rank_index(rank_dir, stop_at=boundary)
+    csv_candidates = [item for item in find_csv_discovery_candidates(rank_dir)
+                      if numbered_csv_rank(item) is None]
     selected_csv = find_csv_candidates(rank_dir)
     trace_candidates = find_trace_candidates(rank_dir)
     if explicit_file is not None:
+        if (numbered := numbered_csv_rank(explicit_file)) is not None:
+            rank_id, rank_index = f"rank_{numbered}", numbered
         if explicit_file.suffix == ".db":
             db_candidates, csv_candidates, selected_csv, trace_candidates = [explicit_file], [], [], []
         elif explicit_file.name.endswith((".csv", ".csv.gz")):
@@ -558,7 +571,7 @@ def _rank_facts(rank_dir: Path, *, ordinal: int, timeout_s: float,
         "native_step_windows": native_windows,
         "capture_span": next(
             (db.get("capture_span") for db in dbs if db.get("capture_span")), None),
-        "rank_index": infer_rank_index(rank_dir, stop_at=boundary),
+        "rank_index": rank_index,
         "rank_dir": str(rank_dir.resolve()),
         "db_candidates": [str(item.resolve()) for item in db_candidates],
         "csv_candidates": [str(item.resolve()) for item in csv_candidates],
@@ -574,12 +587,15 @@ def _rank_facts(rank_dir: Path, *, ordinal: int, timeout_s: float,
     }
 
 
+_MAX_EXPLICIT_ANALYZE_JOBS = 64
+
+
 def _resolve_jobs(jobs: int | None, count: int) -> int:
     if jobs is None:
         return 1 if count <= 1 else max(1, min(count, os.cpu_count() or 4, 8))
     if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 1:
         raise ProfilerError("jobs must be a positive integer")
-    return jobs
+    return max(1, min(jobs, max(1, count), _MAX_EXPLICIT_ANALYZE_JOBS))
 
 
 def inventory_profile(
@@ -602,15 +618,13 @@ def inventory_profile(
         resolved = path.resolve()
         if resolved.name in {_OUTPUT_DIR, MINDSTUDIO_OUTPUT_DIR}:
             resolved = resolved.parent
-        own = find_db_candidates(resolved) + find_csv_candidates(resolved) + find_trace_candidates(resolved)
-        if own:
-            work.append((0, resolved, None))
-        else:
-            work = [
-                (ordinal, rank_dir, None)
-                for ordinal, rank_dir in enumerate(
-                    sorted(_discover_rank_dirs(resolved, max_dirs=max_dirs), key=str))
-            ]
+        for ordinal, rank_dir in enumerate(sorted(_discover_rank_dirs(resolved, max_dirs=max_dirs))):
+            csvs = find_csv_discovery_candidates(rank_dir)
+            numbered = [item for item in csvs if numbered_csv_rank(item) is not None]
+            if (not numbered or len(numbered) < len(csvs)
+                    or find_db_candidates(rank_dir) or find_trace_candidates(rank_dir)):
+                work.append((ordinal, rank_dir, None))
+            work.extend((ordinal, rank_dir, item) for item in numbered)
     resolved_jobs = _resolve_jobs(jobs, len(work))
     if resolved_jobs <= 1 or len(work) <= 1:
         ranks = [

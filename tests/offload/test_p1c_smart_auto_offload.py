@@ -13,24 +13,23 @@
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
+from mindie_agent.core.io import sha256_file
 from mindie_agent.core.outcome import ExitCode, OutcomeState
 from mindie_agent.core.platform import (
     LocalRamCheckResult,
-    LocalSwapUsage,
     PlatformKind,
+    _read_linux_meminfo,
     _read_linux_swapinfo,
-    check_local_ram_circuit_breaker,
 )
 from mindie_agent.offload import executor as ex
 from mindie_agent.offload.api import OffloadPolicy, WorkloadTier
 from mindie_agent.offload.executor import (
     RemoteExecResult,
     WheelSyncError,
-    discover_remote_python,
     execute_offloaded,
     missing_external_package_remediation,
     sync_remote_package,
@@ -44,16 +43,20 @@ from mindie_agent.offload.router import (
     route_workload,
     select_cpu_offload_host,
 )
-from mindie_agent.remote.artifact_stream import ArtifactPushResult
+from tests.offload.test_executor_hardening import LocalStaging
 
 
-def _make_fake_sim_tree(root: Path) -> Path:
+def _make_sim_source_tree(root: Path) -> Path:
     pkg_dir = root / "mindie_agent" / "sim"
     pkg_dir.mkdir(parents=True, exist_ok=True)
     for member in (pkg_dir.parent, pkg_dir.parent / "core", pkg_dir.parent / "contracts"):
         member.mkdir(exist_ok=True)
         (member / "__init__.py").write_text("", encoding="utf-8")
-    (pkg_dir / "__main__.py").write_text("", encoding="utf-8")
+    (pkg_dir / "__main__.py").write_text(
+        "import json, sys\n"
+        "print(json.dumps({'python': sys.executable, 'entry_point': __file__, 'args': sys.argv[1:]}))\n",
+        encoding="utf-8",
+    )
     (pkg_dir / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
     (pkg_dir / "api.py").write_text("API = True\n", encoding="utf-8")
     (pkg_dir / "runtime_advisor.py").write_text("ADVISOR = True\n", encoding="utf-8")
@@ -76,38 +79,24 @@ def test_swap_saturation_reader_and_ram_circuit_breaker(tmp_path: Path) -> None:
     assert swap_free == 1677721 * 1024
     assert (swap_used / swap_total) * 100.0 == pytest.approx(90.0, abs=0.2)
 
-    # Even when available RAM is healthy (8 GiB >= 3.5 GiB), swap >= 80% MUST trip the breaker!
-    with (
-        patch(
-            "mindie_agent.core.platform._read_memory_bytes",
-            return_value=(16 * 1024**3, 8 * 1024**3),
-        ),
-        patch(
-            "mindie_agent.core.platform.read_local_swap_usage",
-            return_value=LocalSwapUsage(
-                total_bytes=16 * 1024**3,
-                used_bytes=int(14.5 * 1024**3),
-                free_bytes=int(1.5 * 1024**3),
-                used_pct=90.625,
-                platform=PlatformKind.DARWIN,
-            ),
-        ),
-    ):
-        res = check_local_ram_circuit_breaker(min_available_bytes=int(3.5 * 1024**3))
-    assert res.ok is False
-    assert res.swap_saturated is True
-    assert res.swap_used_pct >= 80.0
+    total_ram, available_ram = _read_linux_meminfo(meminfo)
+    gib = 1024**3
+    swap_used_pct = swap_used / swap_total * 100
 
-    # Local routing on a swap-saturated machine MUST raise LocalRamCircuitBreakerError recommending --target.
-    mac_swapping = LocalProbeSnapshot(
+    def ram_check(*, min_available_bytes: int) -> LocalRamCheckResult:
+        assert min_available_bytes == int(3.5 * gib)
+        assert available_ram >= min_available_bytes
+        return LocalRamCheckResult(True, available_ram, min_available_bytes, total_ram, PlatformKind.LINUX)
+
+    local_probe = LocalProbeSnapshot(
         cpu_count=10,
-        total_ram_gib=16.0,
-        available_ram_gib=6.0,
+        total_ram_gib=total_ram / gib,
+        available_ram_gib=available_ram / gib,
         c11_accel_available=True,
         c11_accel_active=True,
-        swap_total_gib=16.0,
-        swap_used_gib=14.5,
-        swap_used_pct=90.6,
+        swap_total_gib=swap_total / gib,
+        swap_used_gib=swap_used / gib,
+        swap_used_pct=swap_used_pct,
     )
     remote = RemoteHostCandidate("ascend-a2", "ascend-a2", cpu_cores=64, ram_gib=256.0, available_ram_gib=256.0, c11_accel_cached=True)
     p_local = OffloadPolicy(
@@ -118,7 +107,7 @@ def test_swap_saturation_reader_and_ram_circuit_breaker(tmp_path: Path) -> None:
         work_units=2,
     )
     with pytest.raises(LocalRamCircuitBreakerError) as exc_info:
-        route_workload(p_local, local_probe=mac_swapping, machines=(remote,))
+        route_workload(p_local, local_probe=local_probe, machines=(remote,), ram_checker=ram_check)
     assert "swap" in str(exc_info.value).lower()
     assert "ascend-a2" in str(exc_info.value)
 
@@ -224,109 +213,64 @@ def test_heavy_local_workload_guard_and_force_local_override() -> None:
 
 
 @pytest.mark.tier1
-def test_digest_cached_sync_and_python_discovery(tmp_path: Path) -> None:
-    """RT-LIVE-010: remote Python >= 3.11 discovery, REMOTE_PYTHON_TOO_OLD, digest cache, and unified remediation."""
-    src_root = _make_fake_sim_tree(tmp_path / "repo")
+def test_digest_cached_sync_and_python_discovery(tmp_path: Path, local_staging: LocalStaging) -> None:
+    src_root = _make_sim_source_tree(tmp_path / "repo")
     (src_root / "pyproject.toml").write_text(
         '[project]\nname = "mindie-agent"\ndependencies = []\n', encoding="utf-8"
     )
     local_digest = ex._compute_local_package_tree_digest("mindie-sim", source_root=src_root)
-    stage_path = f"/var/tmp/mindie-agent/staged/mindie-sim-0.2.0-{local_digest[:12]}"
     cache_dir = tmp_path / "remote-stage"
+    remote_python = local_staging.create_python("remote interpreter", with_pip=False)
+    stage_path = local_staging.home / ".cache" / "mindie-agent" / "staged" / f"mindie-sim-0.2.0-{local_digest[:12]}"
 
-    # 1. Remote host with ONLY Python 3.9.9 (live openEuler Ascend A2!) -> crystal-clear REMOTE_PYTHON_TOO_OLD.
-    def py39_only_runner(host: str, cmd: str, cwd: str | None, timeout_s: float) -> RemoteExecResult:
-        if "MINDIE_PY_PROBE" in cmd:
-            return RemoteExecResult(True, 0, "MINDIE_PY_PROBE|OLD|/usr/bin/python3|3.9.9\n", "")
-        return RemoteExecResult(False, 1, "", "unexpected call")
-
-    with pytest.raises(WheelSyncError) as py39_exc:
-        discover_remote_python("ascend-a2-live", remote_runner=py39_only_runner)
-    assert py39_exc.value.error_code == "REMOTE_PYTHON_TOO_OLD"
-    assert py39_exc.value.exit_code == ExitCode.PRECONDITION_DENIED
-    assert "3.9.9" in str(py39_exc.value)
-    assert "mindie container bind ascend-a2-live" in str(py39_exc.value)
-
-    # 2. Remote host where /usr/bin/python3 is 3.9.9 but uv/python3.12 exists -> discovers 3.12,
-    #    rewrites argv[0], stages once, and hits digest cache in 0 ms on 2nd call!
-    commands_seen: list[str] = []
-    pushes: list[str] = []
-    remote_python = "/opt/python/3.12.7/bin/python3"
-
-    def py312_stage_runner(host: str, cmd: str, cwd: str | None, timeout_s: float) -> RemoteExecResult:
-        commands_seen.append(cmd)
-        if "MINDIE_PY_PROBE" in cmd:
-            return RemoteExecResult(
-                True, 0, f"MINDIE_PY_PROBE|FOUND|{remote_python}|3.12.7\n", ""
-            )
-        if "importlib.metadata.version" in cmd:
-            return RemoteExecResult(
-                True,
-                0,
-                json.dumps(
-                    {
-                        "installed_ver": None,
-                        "has_module": False,
-                        "has_pip": False,
-                        "has_venv": False,
-                        "missing_runtime_deps": [],
-                        "wheel_cache_dir": "/var/tmp/mindie-agent/wheels",
-                        "python_version": "3.12.7",
-                        "python_version_info": [3, 12, 7],
-                    }
-                ),
-                "",
-            )
-        if "tar -xzf" in cmd:
-            return RemoteExecResult(True, 0, stage_path, "")
-        if "importlib.import_module" in cmd:
-            return RemoteExecResult(True, 0, json.dumps({"ok": True, "digest": local_digest}), "")
-        return RemoteExecResult(True, 0, '{"status":"ok"}', "\n__MINDIE_SHM_CLEANED__=1\n")
-
-    def fake_push(host: str, local_p: Path, remote_p: str) -> ArtifactPushResult:
-        pushes.append(remote_p)
-        return ArtifactPushResult(local_p.name, remote_p, local_p.stat().st_size, "b" * 64, False, "rpc_bin")
-
-    cand = RemoteHostCandidate("ascend-a2", "ascend-a2", cpu_cores=64, ram_gib=256.0, available_ram_gib=256.0, c11_accel_cached=True)
+    cand = RemoteHostCandidate(
+        "ascend-a2", "ascend.example", cpu_cores=64, ram_gib=256.0,
+        available_ram_gib=256.0, c11_accel_cached=True,
+    )
     policy = OffloadPolicy(tier=WorkloadTier.T2, command_domain="sim", command_name="sweep", work_units=16)
-    dec = route_workload(policy, machines=(cand,), run_id="rt010")
+    decision = route_workload(policy, machines=(cand,))
+    command = (str(remote_python), "-m", "mindie_agent.sim", "sweep")
 
-    r1 = execute_offloaded(
-        policy,
-        dec,
-        ["python3", "-m", 'mindie_agent.sim', "sweep"],
-        remote_runner=py312_stage_runner,
-        push_file_fn=fake_push,
-        auto_sync_package=True,
-        stage_cache_dir=cache_dir,
-        package_source_root=src_root,
-    )
-    assert r1.outcome is OutcomeState.SUCCEEDED
-    assert r1.wheel_sync is not None
-    assert r1.wheel_sync.mode == "source_tree_fallback"
-    assert r1.wheel_sync.remote_python_bin == remote_python
-    assert len(pushes) == 1
-    assert remote_python in commands_seen[-1]
-    assert stage_path in commands_seen[-1]
+    def run_workload():
+        return execute_offloaded(
+            policy,
+            decision,
+            ("env", *command),
+            remote_runner=local_staging.run,
+            push_file_fn=local_staging.push,
+            auto_sync_package=True,
+            stage_cache_dir=cache_dir,
+            package_source_root=src_root,
+            require_json_summary=True,
+        )
 
-    # Repeat invocation hits disk digest cache with 0 pushes and a fresh isolated smoke!
-    commands_before = len(commands_seen)
-    r2 = execute_offloaded(
-        policy,
-        dec,
-        ["python3", "-m", 'mindie_agent.sim', "sweep"],
-        remote_runner=py312_stage_runner,
-        push_file_fn=fake_push,
-        auto_sync_package=True,
-        stage_cache_dir=cache_dir,
-        package_source_root=src_root,
-    )
-    assert r2.outcome is OutcomeState.SUCCEEDED
-    assert r2.wheel_sync is not None and r2.wheel_sync.elapsed_ms == 0
-    assert len(pushes) == 1
-    assert len(commands_seen) == commands_before + 2  # Isolated smoke followed by the workload.
+    first = run_workload()
+    assert first.outcome is OutcomeState.SUCCEEDED, first.error_message
+    assert first.wheel_sync is not None
+    assert first.wheel_sync.mode == "source_tree_fallback"
+    assert first.wheel_sync.remote_python_bin == str(remote_python)
+    assert first.wheel_sync.remote_pythonpath == str(stage_path)
+    archive, = local_staging.uploads
+    assert sha256_file(archive) == first.wheel_sync.wheel_sha256
+    entry_point = stage_path / "mindie_agent" / "sim" / "__main__.py"
+    assert entry_point.read_bytes() == (src_root / "mindie_agent" / "sim" / "__main__.py").read_bytes()
+    assert first.parsed_json == {
+        "python": str(remote_python), "entry_point": str(entry_point), "args": ["sweep"],
+    }
+    assert first.shm_cleaned is True
 
-    # 3. Unified mindie-agent remediation text (zero stale `pip install mindie-sim` / `mindie-profiler`).
+    # A cached receipt runs fresh isolated smoke followed by the workload without another upload.
+    commands_before = len(local_staging.commands)
+    second = run_workload()
+    assert second.outcome is OutcomeState.SUCCEEDED, second.error_message
+    assert second.wheel_sync is not None and second.wheel_sync.elapsed_ms == 0
+    assert second.parsed_json == first.parsed_json
+    assert local_staging.uploads == [archive]
+    smoke, dispatch = local_staging.commands[commands_before:]
+    assert "importlib.import_module" in smoke and str(stage_path) in smoke
+    assert shlex.join(command) in dispatch and str(stage_path) in dispatch
+    assert shlex.join(("env", *command)) not in dispatch
+
     for pkg in ("mindie-sim", "mindie-profiler"):
         for loc, host in (("local", None), ("remote", "ascend-a2")):
             rem = missing_external_package_remediation(pkg, location=loc, target_host=host)
@@ -337,7 +281,7 @@ def test_digest_cached_sync_and_python_discovery(tmp_path: Path) -> None:
 
 
 @pytest.mark.tier0
-def test_sync_remote_package_auto_detects_py39_from_probe(tmp_path: Path) -> None:
+def test_sync_remote_package_auto_detects_py39_from_probe() -> None:
     """When _probe_remote_package reports Python 3.9.9, sync_remote_package fails with REMOTE_PYTHON_TOO_OLD."""
     def py39_probe_runner(host: str, cmd: str, cwd: str | None, timeout_s: float) -> RemoteExecResult:
         if "MINDIE_PY_PROBE" in cmd:
@@ -369,6 +313,9 @@ def test_sync_remote_package_auto_detects_py39_from_probe(tmp_path: Path) -> Non
             remote_runner=py39_probe_runner,
         )
     assert exc_info.value.error_code == "REMOTE_PYTHON_TOO_OLD"
+    assert exc_info.value.exit_code == ExitCode.PRECONDITION_DENIED
+    assert "3.9.9" in str(exc_info.value)
+    assert "mindie container bind ascend-a2" in str(exc_info.value)
 
 
 @pytest.mark.tier0

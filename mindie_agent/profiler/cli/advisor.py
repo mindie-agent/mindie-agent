@@ -29,13 +29,14 @@ import platform
 import shutil
 import sqlite3
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from importlib import metadata
 from pathlib import Path
 from typing import Any
 
 from mindie_agent.core.cli_kit import emit_raw_json
 from mindie_agent.core.outcome import ExitCode, normalize_exit_code
+from mindie_agent.profiler.sources import _dfx_trace
 
 from ..sources.assets import PROFILER_VERSION as __version__
 from ..sources.events import ProfilerUsageError
@@ -54,7 +55,8 @@ def _host_ram_gib() -> float | None:
         return round(float(value) / 1024.0**3, 3)
     except TimeoutError:
         raise
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError) as exc:
+        _dfx_trace.record_degraded("advisor_host_memory_probe_failed", str(exc))
         return None
 
 
@@ -84,7 +86,8 @@ def _static_init_version(path: Path) -> str | None:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     except TimeoutError:
         raise
-    except (OSError, SyntaxError, ValueError):
+    except (OSError, SyntaxError, ValueError) as exc:
+        _dfx_trace.record_degraded("advisor_version_probe_failed", str(exc))
         return None
     for node in tree.body:
         if isinstance(node, ast.Assign):
@@ -259,6 +262,13 @@ def doctor_main(
         )
         target.flush()
     return 0
+
+
+def emit_advice(report: Mapping[str, Any], output: str | None, *, stdout: Any = None) -> int:
+    """Publish the rules evaluated by the profiler analysis pipeline."""
+    from .main import emit_report
+
+    return emit_report(report["advisor_rules"], output, stdout=stdout)
 
 
 __all__ = [

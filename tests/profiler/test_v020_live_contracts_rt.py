@@ -14,13 +14,15 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sqlite3
+import sys
+import time
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 import pytest
-
 from mindie_agent.core.sqlite import open_database
 from mindie_agent.profiler.analyze.analyze import analyze_profile
 from mindie_agent.profiler.cli import capture as cli_capture
@@ -28,6 +30,8 @@ from mindie_agent.profiler.cli import main as cli_main
 from mindie_agent.profiler.sim_export import sim_bridge
 from mindie_agent.profiler.sources.events import ProfilerSchemaError, Window
 from mindie_agent.profiler.sources.sources_db import DbSource, probe_db
+from tests.profiler.test_profiler_v020_cli_contracts import _posix_executable
+from tests.profiler.test_s2a_h1h2_final_polish import _hold_os_lock
 
 
 def _write_transformer_db(
@@ -193,7 +197,10 @@ def test_transformer_layer_recognition_compare_auto_and_export_sim_case(tmp_path
     assert ms["classified_pct"] is not None and ms["classified_pct"] > 80.0
     assert ms["blocks"]["Attention"] > 0.0
     assert ms["layer_count"] == 4
-    assert len(ms["per_layer_breakdown"]) == 4
+    assert report["step_count"] == 3
+    assert report["step_source"] == "native_marker"
+    assert report["unsliceable_reason"] is None
+    assert [forward["endpoint"] for forward in ms["forwards"]] == ["step_marker", "step_marker"]
 
     out_cmp = tmp_path / "compare.json"
     out_buf, err_buf = io.StringIO(), io.StringIO()
@@ -219,19 +226,21 @@ def test_transformer_layer_recognition_compare_auto_and_export_sim_case(tmp_path
     from mindie_agent.profiler.sim_export import use_sim_export_services
 
     with use_sim_export_services(_sim_export_services()):
-        rc_sim = sim_bridge.main(["--capture-dir", str(base_dir), "--diagnostic", "--output", str(sim_out)])
-    assert rc_sim == 0
-    sim_case = json.loads(sim_out.read_text(encoding="utf-8"))
-    assert sim_case["machine"]["sku"]
-    assert "machine.hardware" in sim_case["runtime"]["metadata"]["diagnostic_gaps"]
-    assert sim_case["model"] and sim_case["runtime"]
+        rc_sim = sim_bridge.main(["--capture-dir", str(base_dir), "--chip", "Ascend910B4",
+                                  "--diagnostic", "--output", str(sim_out)])
+    assert rc_sim == 2
+    assert not sim_out.exists()
 
 
 @pytest.mark.tier1
-def test_op_period_windows_continuum_csv_and_chip_probe_timeout(
+@pytest.mark.skipif(os.name == "nt", reason="requires a POSIX executable telemetry command")
+def test_unbounded_periodic_csv_has_no_step_identity_and_chip_probe_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from mindie_agent.profiler.analyze.analyze_windows import resolve_auto_step_windows
+    from mindie_agent.profiler.analyze.analyze_windows import (
+        NoAutoStepWindows,
+        resolve_auto_step_windows,
+    )
     from mindie_agent.profiler.analyze.segment import discover_rank_sources
     from mindie_agent.profiler.capture import native_capture
 
@@ -254,32 +263,33 @@ def test_op_period_windows_continuum_csv_and_chip_probe_timeout(
     csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     sources = discover_rank_sources(tmp_path / "run")
-    windows, meta = resolve_auto_step_windows(tmp_path / "run", sources, max_steps=5)
-    assert meta["source_table"] == "kernel_cadence_op_period"
-    assert meta["selection_basis"] == "kernel_cadence_op_period"
-    assert len(windows[sources[0].rank_id]) == 5
+    with pytest.raises(NoAutoStepWindows, match="no common native"):
+        resolve_auto_step_windows(tmp_path / "run", sources, max_steps=5)
 
-    report = analyze_profile(tmp_path / "run", auto_step=True)
+    report = analyze_profile(tmp_path / "run", full_range=True)
     ms = report["model_structure"]
     assert ms["layer_count"] == 4
+    assert report["step_count"] is None
+    assert report["step_source"] == "none"
+    assert report["unsliceable_reason"] == "incomplete_capture"
     assert ms["classified_pct"] is not None and ms["classified_pct"] >= 80.0
 
-    seen_timeouts: list[float] = []
-    from types import SimpleNamespace
+    bin_dir = tmp_path / "bin"
+    _posix_executable(bin_dir, "npu-smi", """
+[ "$*" = "info" ] || exit 2
+printf '%s\\n' '| 0  Ascend910B4  | OK |'
+""")
+    monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
+    assert native_capture._probe_local_chip() == "Ascend910B4"
 
-    def _fake_probe(spec: Any) -> Any:
-        seen_timeouts.append(round(spec.deadline.remaining_s(), 2))
-        return SimpleNamespace(timed_out=False, exit_code=0, stdout=b"| 0  Ascend910B4  | OK |\n")
-
-    monkeypatch.setattr(native_capture, "which_native", lambda exe: "/usr/local/bin/npu-smi" if exe == "npu-smi" else None)
-    monkeypatch.setattr(native_capture, "run_owned", _fake_probe)
-    chip = native_capture._probe_local_chip()
-    assert chip == "Ascend910B4"
-    assert seen_timeouts and seen_timeouts[0] >= 2.5
+    _posix_executable(bin_dir, "npu-smi", 'exec /bin/sleep 10')
+    started = time.monotonic()
+    assert native_capture._probe_local_chip() is None
+    assert 2.5 <= time.monotonic() - started < 5.0
 
 
 @pytest.mark.tier1
-def test_op_period_windows_db_fallback_with_sparse_startup(tmp_path: Path) -> None:
+def test_native_step_windows_large_db_with_sparse_startup(tmp_path: Path) -> None:
     from mindie_agent.profiler.analyze.analyze_windows import resolve_auto_step_windows
     from mindie_agent.profiler.analyze.segment import discover_rank_sources
 
@@ -304,8 +314,9 @@ def test_op_period_windows_db_fallback_with_sparse_startup(tmp_path: Path) -> No
         "CREATE TABLE COMPUTE_TASK_INFO (globalTaskId INTEGER PRIMARY KEY, "
         "name INTEGER, opType INTEGER, taskType INTEGER, blockDim INTEGER)"
     )
-    # Build >32,768 rows (500 steps * 66 ops + 3 sparse startup rows = 33,003 rows)
-    # to prove the bounded auto-step probe never triggers the 32,768-row budget error.
+    con.execute("CREATE TABLE STEP_TIME (id INTEGER, startNs INTEGER, endNs INTEGER)")
+    step_rows = []
+    # More than 32,768 kernel rows must not truncate the native marker count.
     task_rows: list[tuple[int, int, int, int, int, int, int, int, int]] = []
     compute_rows: list[tuple[int, int, int, int, int]] = []
     gid = 1
@@ -327,7 +338,8 @@ def test_op_period_windows_db_fallback_with_sparse_startup(tmp_path: Path) -> No
         compute_rows.append((gid, init_id, cast_id, ai_core_id, 8))
         gid += 1
         t_ns += 50_000_000
-    for _step in range(520):
+    for step in range(520):
+        beginning = t_ns
         task_rows.append((t_ns, t_ns + 2000, 0, 1, gid, gid, ai_core_id, 1, 1))
         compute_rows.append((gid, embed_name_id, embed_op_id, ai_core_id, 8))
         gid += 1
@@ -338,7 +350,9 @@ def test_op_period_windows_db_fallback_with_sparse_startup(tmp_path: Path) -> No
                 compute_rows.append((gid, nm_id, ot_id, ai_core_id, 8))
                 gid += 1
                 t_ns += 4050
+        step_rows.append((step, beginning, t_ns))
     assert len(task_rows) > 32_768
+    con.executemany("INSERT INTO STEP_TIME VALUES (?, ?, ?)", step_rows)
     con.executemany("INSERT INTO TASK VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", task_rows)
     con.executemany("INSERT INTO COMPUTE_TASK_INFO VALUES (?, ?, ?, ?, ?)", compute_rows)
     con.commit()
@@ -346,11 +360,14 @@ def test_op_period_windows_db_fallback_with_sparse_startup(tmp_path: Path) -> No
 
     sources = discover_rank_sources(tmp_path / "run")
     wins, meta = resolve_auto_step_windows(tmp_path / "run", sources, max_steps=5)
-    assert meta["source_table"] == "kernel_cadence_op_period"
-    assert meta["selection_basis"] == "kernel_cadence_op_period"
+    assert meta["source_table"] == "STEP_TIME"
+    assert meta["native_step_count"] == 520
     assert len(wins[sources[0].rank_id]) == 5
     rep = analyze_profile(tmp_path / "run", auto_step=True)
     assert rep["model_structure"]["layer_count"] == 16
+    assert rep["step_count"] == 520
+    assert rep["step_source"] == "native_marker"
+    assert rep["unsliceable_reason"] is None
 
 
 @pytest.mark.tier0
@@ -425,42 +442,54 @@ def test_sim_case_sources_share_step_and_activity_accounting(tmp_path: Path) -> 
 
 
 @pytest.mark.tier0
-def test_db_observed_error_preserved_and_shm_lock_none_or_exception_safe(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from mindie_agent.profiler.capture import native_capture_shm
+def test_db_observed_error_preserved_and_shm_lock_none_or_exception_safe() -> None:
     from mindie_agent.profiler.sim_export.sim_bridge_observed import _extract_observed
-    from mindie_agent.profiler.sources import storage_locks
-    from mindie_agent.profiler.sources.events import ProfilerUsageError
 
     observed = _extract_observed({"db_observed_error": "corrupt_db"}, {})
     assert observed.get("db_observed_error") == "corrupt_db"
 
-    session_dir = tmp_path / "sess"
-    session_dir.mkdir()
-    ctl = object.__new__(native_capture_shm.CaptureShmSession)
-    ctl._ctl_lock_fd = None
-    ctl._ctl_lock_key = None
 
-    monkeypatch.setattr(storage_locks, "open_lock_file", lambda _p: None)
+@pytest.mark.tier1
+@pytest.mark.skipif(sys.platform != "linux", reason="check Linux process descriptors for a leaked lock")
+def test_capture_shm_releases_controller_state_and_fd_on_real_lock_failures(tmp_path: Path) -> None:
+    from mindie_agent.profiler.capture import native_capture_shm
+    from mindie_agent.profiler.sources.events import ProfilerUsageError
+
+    parent_file = tmp_path / "not-a-directory"
+    parent_file.write_text("existing file", encoding="utf-8")
+    inaccessible = parent_file / "capture.shm"
     with pytest.raises(ProfilerUsageError, match="cannot open controller lock"):
-        ctl._acquire_controller_lock(session_dir)
-    assert str(session_dir.resolve()) not in native_capture_shm._ACTIVE_CONTROLLERS
+        native_capture_shm.CaptureShmSession(
+            inaccessible, create=True, unlink_on_close=True, exclusive_controller=True,
+        )
+    assert str(inaccessible.resolve()) not in native_capture_shm._ACTIVE_CONTROLLERS
+    assert parent_file.read_text(encoding="utf-8") == "existing file"
 
-    closed: list[int] = []
-    monkeypatch.setattr(storage_locks, "open_lock_file", lambda _p: 42)
-    monkeypatch.setattr(storage_locks, "try_lock_fd", lambda _fd: (_ for _ in ()).throw(RuntimeError("boom")))
-    monkeypatch.setattr(storage_locks, "close_lock_fd", lambda fd: closed.append(fd))
-    with pytest.raises(RuntimeError, match="boom"):
-        ctl._acquire_controller_lock(session_dir)
-    assert closed == [42]
-    assert ctl._ctl_lock_fd is None
-    assert str(session_dir.resolve()) not in native_capture_shm._ACTIVE_CONTROLLERS
+    path = tmp_path / "capture.shm"
+    lock_path = path.with_name(f".{path.name}.ctl.lock")
+    with _hold_os_lock(lock_path):
+        before = set(os.listdir("/proc/self/fd"))
+        with pytest.raises(ProfilerUsageError, match="already has an active controller"):
+            native_capture_shm.CaptureShmSession(
+                path, create=True, unlink_on_close=True, exclusive_controller=True,
+            )
+        assert set(os.listdir("/proc/self/fd")) == before
+        assert str(path.resolve()) not in native_capture_shm._ACTIVE_CONTROLLERS
+        assert not path.exists()
+
+    with native_capture_shm.CaptureShmSession(
+        path, create=True, unlink_on_close=True, exclusive_controller=True,
+    ) as session:
+        assert session.view.header.magic == native_capture_shm.MINDIE_CAPTURE_MAGIC
+        assert str(path.resolve()) in native_capture_shm._ACTIVE_CONTROLLERS
+    assert str(path.resolve()) not in native_capture_shm._ACTIVE_CONTROLLERS
+    assert not path.exists()
 
 
 def test_real_silicon_gemm_quant_and_rope_classification(tmp_path: Path) -> None:
     """Bug #1 regression: real Ascend MatMulV3/QuantBatchMatmulV3/RoPE/Quant kernels must classify accurately."""
     import csv
+
     from mindie_agent.profiler.analyze.analyze import analyze_profile
     from mindie_agent.profiler.analyze.classify import classify_event
 
@@ -505,9 +534,10 @@ def test_real_silicon_gemm_quant_and_rope_classification(tmp_path: Path) -> None
     assert ms["blocks"]["Unclassified"] == 0.0
 
 
-def test_layer_cadence_recovers_layer_count_above_1024_events(tmp_path: Path) -> None:
+def test_layer_structure_recovers_depth_above_1024_events(tmp_path: Path) -> None:
     """Bug #2 regression: >1,024-event non-primitive traces with warmup/intra-step gaps recover exact layer_count."""
     import csv
+
     from mindie_agent.profiler.analyze.analyze import analyze_profile
 
     csv_path = tmp_path / "kernel_details.csv"
@@ -516,7 +546,7 @@ def test_layer_cadence_recovers_layer_count_above_1024_events(tmp_path: Path) ->
         ("aclnnDynamicQuantV2_DynamicQuant", "DynamicQuant", "AI_VECTOR_CORE", 3.0, 1.0),
         ("aclnnQuantMatmulWeightNz_QuantBatchMatmulV3_QuantBatchMatmulV3", "QuantBatchMatmulV3", "AI_CORE", 12.0, 1.0),
         ("precompute_rope_cos_sin_kernel", "precompute_rope_cos_sin_kernel", "AI_VECTOR_CORE", 3.0, 1.0),
-        ("aclnnFlashAttention", "FlashAttention", "AI_CORE", 18.0, 1.0),
+        ("aclnnFlashAttentionScore", "FlashAttentionScore", "AI_CORE", 18.0, 1.0),
         ("TensorMove", "TensorMove", "AI_VECTOR_CORE", 2.0, 1.0),
         ("aclnnMatmul_MatMulV3Common_MatMulV3", "MatMulV3", "AI_CORE", 10.0, 1.0),
         ("hcom_allReduce_", "hcom_allReduce_", "COMMUNICATION", 20.0, 80.0),  # 80us intra-step sync bubble (>50us)
@@ -529,27 +559,38 @@ def test_layer_cadence_recovers_layer_count_above_1024_events(tmp_path: Path) ->
     # 3 steps x (32 layers * 13 ops = 416 ops + 8 tail ops) = 1,272 events (>1,024!) separated by 1.2ms step gaps.
     with csv_path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["Name", "Type", "Accelerator Core", "Start Time(us)", "Duration(us)", "Wait Time(us)", "Block Dim"])
+        writer.writerow(["Name", "Type", "Accelerator Core", "Start Time(us)", "Duration(us)", "Wait Time(us)", "Block Dim",
+                         "Input Shapes", "Input Data Types", "Output Shapes"])
         t = 1000.0
         for _step in range(3):
+            writer.writerow(["aclnnEmbedding", "Embedding", "AI_CORE", t, 2, 0, 24,
+                             "256,32;1", "DT_BF16;DT_INT32", "1,32"])
+            t += 3
             for _layer in range(32):
                 for name, op_type, core, dur, gap in one_layer:
-                    writer.writerow([name, op_type, core, f"{t:.3f}", f"{dur:.3f}", "0.000", "24"])
+                    writer.writerow([name, op_type, core, f"{t:.3f}", f"{dur:.3f}", "0.000", "24", "", "", ""])
                     t += dur + gap
-            t += 1200.0
+            writer.writerow(["LogitsProjection", "MatMulV2", "AI_CORE", t, 2, 0, 24,
+                             "1,32;32,256", "DT_BF16;DT_BF16", "1,256"])
+            t += 1203.0
             for idx in range(8):
-                writer.writerow([f"LogitsTail_{idx}", "GatherV2", "AI_VECTOR_CORE", f"{t:.3f}", "5.000", "0.000", "24"])
+                writer.writerow([f"LogitsTail_{idx}", "GatherV2", "AI_VECTOR_CORE", f"{t:.3f}", "5.000", "0.000", "24", "", "", ""])
                 t += 6.0
             t += 1200.0
 
     report = analyze_profile(csv_path, full_range=True)
     assert report["model_structure"]["layer_count"] == 32
     assert report["layer_count"] == 32
+    assert report["complete_forward_count"] == 3
+    assert report["step_count"] == 3
+    assert report["step_source"] == "inferred_forwards"
+    assert report["unsliceable_reason"] is None
 
 
 def test_quantized_matmul_never_stolen_by_copy_layout(tmp_path: Path) -> None:
     """Gate #24-Pb: DequantMatmul/DynamicQuantMatmul must not fall into Copy_Layout."""
     import csv
+
     from mindie_agent.profiler.analyze.analyze import analyze_profile
     from mindie_agent.profiler.analyze.classify import classify_event, classify_ordered
     from mindie_agent.profiler.sources.events import Event
@@ -583,9 +624,10 @@ def test_quantized_matmul_never_stolen_by_copy_layout(tmp_path: Path) -> None:
     assert rep["model_structure"]["blocks"]["Copy_Layout"] == pytest.approx(0.005, abs=1e-6)
 
 
-def test_layer_cadence_mild_jitter_never_fabricates_truncated_layer_count(tmp_path: Path) -> None:
+def test_unbounded_layers_with_mild_jitter_only_report_observed_cycle(tmp_path: Path) -> None:
     """Gate #24-Pb: 1-layer 1.40x jitter inside a >4,096-event trace must not fabricate layer_count=5."""
     import csv
+
     from mindie_agent.profiler.analyze.analyze import analyze_profile
 
     csv_path = tmp_path / "kernel_details.csv"
@@ -607,14 +649,16 @@ def test_layer_cadence_mild_jitter_never_fabricates_truncated_layer_count(tmp_pa
                 t += dur
 
     report = analyze_profile(csv_path, full_range=True)
-    assert report["model_structure"]["layer_count"] != 5
-    assert report["model_structure"]["layer_count"] is None
+    assert report["layer_count"] == 1
+    assert report["step_count"] is None
+    assert report["unsliceable_reason"] == "no_step_markers"
 
 
-def test_layer_cadence_4096_non_compute_trace_fast_exits(tmp_path: Path) -> None:
+def test_structure_detection_4096_non_compute_events_fast_exits(tmp_path: Path) -> None:
     """Gate #24-Pb: 4,096-event [Cast, Copy]*2048 CSV trace finishes quickly via analyze_profile with layer_count=None."""
     import csv
     import time
+
     from mindie_agent.profiler.analyze.analyze import analyze_profile
 
     csv_path = tmp_path / "kernel_details.csv"

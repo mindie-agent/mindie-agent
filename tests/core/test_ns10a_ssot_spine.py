@@ -228,14 +228,26 @@ def test_ssh_password_and_endpoint_modes(tmp_path: Path) -> None:
     assert "-i" not in ssh_pool.build_ssh_argv(record, "true", ssh_bin="ssh", omit_identity=True)
     command = "printf '%s' 'two words'"
     assert shlex.split(ssh_pool.render_shell_ssh_cmd(spec, command))[-1] == command
-    fake_ssh = tmp_path / "ssh"
-    fake_ssh.touch(mode=0o700)
+    ssh_path = tmp_path / "ssh"
+    ssh_path.touch(mode=0o700)
     assert ssh_pool.discover_ssh_binary(
         env_path="",
         extra_dirs=(tmp_path,),
         platform_override=platform.PlatformKind.LINUX,
-    ) == str(fake_ssh)
+    ) == str(ssh_path)
     expired = ssh_pool.run_machine_ssh_command(
         {}, "true", deadline=outcome.Deadline.from_timeout(0)
     )
     assert expired.timed_out and expired.pid is None
+
+
+def test_iter_causal_chain_visits_exception_group_members_and_causes_once() -> None:
+    cause = ValueError("root")
+    outer = RuntimeError("outer")
+    outer.__cause__ = cause
+    leaf = KeyboardInterrupt("leaf")
+    leaf.__context__ = cause
+    grouped = BaseExceptionGroup("group", [outer, leaf])
+
+    assert tuple(outcome.iter_causal_chain(grouped)) == (grouped, outer, leaf, cause)
+    assert tuple(outcome.iter_causal_chain(outer)) == (outer, cause)

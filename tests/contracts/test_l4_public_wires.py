@@ -158,6 +158,7 @@ def test_five_key_sim_case_a3_placement():
             "model_name": "custom-inline",
             "model_config": {
                 "model_type": "qwen3",
+                "torch_dtype": "bfloat16",
                 "hidden_size": 1024,
                 "num_attention_heads": 16,
                 "num_key_value_heads": 8,

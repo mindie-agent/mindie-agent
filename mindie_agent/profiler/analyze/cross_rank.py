@@ -42,26 +42,30 @@
 """
 from __future__ import annotations
 
-import re
 import statistics
-from dataclasses import replace
-from typing import Any, Iterable, Mapping, Sequence
-from .accounting import account_window, union_length
-from .classify import ALL_BLOCKS
-from mindie_agent.profiler.sources.events import ClockDomain, Event, Observation, Window
+from collections.abc import Mapping, Sequence
+from typing import Any
 
+from mindie_agent.profiler.sources.events import Observation
+
+from .accounting import union_length
 from .cross_rank_clock import (
-    MOE_OP_KEYWORDS, TRANSPORT_BANDWIDTH_FLOOR_GBPS, _block_ms, _block_share,
-    _common_reference_domain, _fmt_ms, _local_moe_ms, _map_event_interval, _metric, _ms,
-    _observation_accounting, _preceding_projection, _reference_projections,
-    _resolve_window_clock, _step_count, aggregate_observations, cross_rank_union_span,
+    MOE_OP_KEYWORDS,
+    _block_ms,
+    _local_moe_ms,
+    _observation_accounting,
+    _reference_projections,
+    aggregate_observations,
+    cross_rank_union_span,
     p50,
 )
 from .cross_rank_span import (
-    _empty_straggler_result, _extract_collective_groups_from_observations,
-    _normalize_collective_name, _to_ns, rank_summaries, slowest_rank,
+    local_communication_windows,
+    rank_summaries,
+    slowest_rank,
 )
 from .cross_rank_stragglers import attribute_cluster_stragglers_and_links
+
 
 def _parse_routed_tokens_from_shapes(input_shapes: str | None) -> int | None:
     """Extract total routed expert tokens from GroupedMatmul/MoE input_shapes."""
@@ -333,6 +337,9 @@ def evaluate_ep_load_balance(
 
 def cross_rank_stats(observations: Sequence[Observation]) -> dict:
     summaries = rank_summaries(observations)
+    local_communication = local_communication_windows(observations)
+    for row in summaries:
+        row["local_communication_windows"] = local_communication.get(row["rank_id"], [])
     walls = [row["wall_ms_p50"] for row in summaries if row["wall_ms_p50"] is not None]
     local_walls = [
         row["local_wall_ms_p50"]

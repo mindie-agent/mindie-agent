@@ -27,49 +27,110 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import TypeAlias, TypeVar
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import (
+    JsonNull,
+    JsonObject,
+    JsonValue,
+    is_wire_null,
+    wire_array,
+    wire_integer,
+    wire_number,
+)
+
+T = TypeVar("T")
+ImmutableConfigValue: TypeAlias = (
+    JsonNull | bool | int | float | str
+    | tuple["ImmutableConfigValue", ...] | dict[str, "ImmutableConfigValue"]
+)
 
 
-def _require(config: Mapping[str, Any], key: str) -> Any:
-    if key not in config or config[key] is None:
+def entry_value(entries: Sequence[tuple[str, T]], key: str) -> Slot[T]:
+    """Read a declaration with the same last-entry precedence as the wire map."""
+    for name, value in reversed(entries):
+        if name == key:
+            return EMPTY_SLOT if value is None or value is JsonNull.NULL else Slot.of(value)
+    return EMPTY_SLOT
+
+
+def replace_declarations(
+    entries: tuple[tuple[str, JsonValue], ...], updates: Mapping[str, JsonValue],
+) -> tuple[tuple[str, JsonValue], ...]:
+    """Replace individual declarations while retaining their original order."""
+    remaining = dict(updates)
+    result: list[tuple[str, JsonValue]] = []
+    for key, value in entries:
+        if key not in updates:
+            result.append((key, value))
+        elif key in remaining:
+            result.append((key, remaining.pop(key)))
+    return (*result, *remaining.items())
+
+
+def sorted_declarations(entries: Sequence[tuple[str, T]]) -> tuple[tuple[str, T], ...]:
+    """Canonicalize declaration order with last-entry precedence."""
+    fields = dict(entries)
+    return tuple((key, fields[key]) for key in sorted(fields))
+
+
+def config_mapping(value: JsonValue) -> Mapping[str, JsonValue]:
+    return value if isinstance(value, dict) else {}
+
+
+def config_sequence(value: JsonValue, label: str) -> Sequence[JsonValue]:
+    return () if is_wire_null(value) else wire_array(value, label)
+
+
+def _require(config: Mapping[str, JsonValue], key: str) -> JsonValue:
+    value = config.get(key, JsonNull.NULL)
+    if is_wire_null(value):
         raise ModelingError(f"model_config_missing:{key}")
-    return config[key]
+    return value
 
 
-def _int(config: Mapping[str, Any], key: str, default: int = 0) -> int:
-    value = config.get(key, default)
-    if value is None:
-        return int(default)
-    return int(value)
+def _required_int(config: Mapping[str, JsonValue], key: str) -> int:
+    return wire_integer(_require(config, key), f"model_config_invalid_int:{key}")
 
 
-def flatten_config(config: Mapping[str, Any]) -> tuple[dict[str, Any], Mapping[str, Any] | None, Mapping[str, Any] | None]:
-    text = config.get("text_config")
-    vision = config.get("vision_config")
-    merged = {**config, **text} if isinstance(text, Mapping) else dict(config)
-    return merged, text if isinstance(text, Mapping) else None, vision if isinstance(vision, Mapping) else None
+def _int(config: Mapping[str, JsonValue], key: str, default: int = 0) -> int:
+    value = config.get(key, JsonNull.NULL)
+    return default if is_wire_null(value) else wire_integer(value, f"model_config_invalid_int:{key}")
 
 
-def expand_family_defaults(config: Mapping[str, Any]) -> dict[str, Any]:
+def _float(config: Mapping[str, JsonValue], key: str, default: float = 0.0) -> float:
+    value = config.get(key, JsonNull.NULL)
+    return default if is_wire_null(value) else wire_number(value, f"model_config_invalid_float:{key}")
+
+
+def flatten_config(
+    config: Mapping[str, JsonValue],
+) -> tuple[JsonObject, Mapping[str, JsonValue], Mapping[str, JsonValue]]:
+    text = config_mapping(config.get("text_config", JsonNull.NULL))
+    vision = config_mapping(config.get("vision_config", JsonNull.NULL))
+    return {**config, **text}, text, vision
+
+
+def expand_family_defaults(config: Mapping[str, JsonValue]) -> JsonObject:
     """Expand implicit per-layer config defaults (such as global sliding_window) into explicit schedules."""
     out = dict(config)
     layers = _int(out, "num_hidden_layers")
     window = _int(out, "sliding_window")
     has_schedule = any(
-        out.get(key) is not None
+        not is_wire_null(out.get(key, JsonNull.NULL))
         for key in ("layer_attention_schedule", "layer_types", "attn_type_list")
     )
     if (
         layers > 0
         and window > 0
         and not has_schedule
-        and out.get("use_sliding_window") is None
-        and out.get("max_window_layers") is None
+        and is_wire_null(out.get("use_sliding_window", JsonNull.NULL))
+        and is_wire_null(out.get("max_window_layers", JsonNull.NULL))
         and not out.get("kv_lora_rank")
-        and out.get("attention_type") is None
+        and is_wire_null(out.get("attention_type", JsonNull.NULL))
         and "share_q_dim" not in out
     ):
         out["layer_types"] = ["sliding_attention"] * layers
@@ -80,19 +141,20 @@ _STRUCTURAL_SANDWICH_SLIDING_KEYS = frozenset({
     "global_head_dim", "attention_k_eq_v", "enable_moe_block",
     "num_kv_shared_layers", "hidden_size_per_layer_input",
     "use_double_wide_mlp", "num_global_key_value_heads",
-    "top_k_experts", "vocab_size_per_layer_input",
+    "vocab_size_per_layer_input",
 })
 _STRUCTURAL_REGION_SPARSE_KEYS = frozenset({
     "sparse_config", "use_head_wise_attn_gate", "swiglu_limits",
-    "swiglu_limits_shared", "moe_layer_list", "moe_num_experts",
+    "swiglu_limits_shared", "moe_layer_list",
     "num_attention_groups", "need_fp32_gate", "use_moe_router_bias",
     "moe_router_scaling_factor", "share_expert_dim",
     "head_dim_full_attention", "head_dim_sliding_attention",
 })
 
 
-def _profile(config: Mapping[str, Any], merged: Mapping[str, Any]) -> str:
-    archs = " ".join(str(v) for v in config.get("architectures", ()) or ())
+def _profile(config: Mapping[str, JsonValue], merged: Mapping[str, JsonValue]) -> str:
+    archs = " ".join(str(v) for v in config_sequence(config.get("architectures", JsonNull.NULL), "architectures"))
+    layer_types = config_sequence(merged.get("layer_types", JsonNull.NULL), "layer_types")
     model_type = str(merged.get("model_type", config.get("model_type", ""))).lower()
     if "DSparkDraftModel" in archs or "K3DSpark" in archs or model_type == "k3_dspark":
         return "kimi_dspark"
@@ -127,7 +189,7 @@ def _profile(config: Mapping[str, Any], merged: Mapping[str, Any]) -> str:
     if model_type == "minimax_m2":
         return "standard_minimax_m2"
     if "qwen" in model_type or "Qwen" in archs:
-        return ("qwen" if ("linear_attention" in (merged.get("layer_types") or ())
+        return ("qwen" if ("linear_attention" in layer_types
                            or _int(merged, "full_attention_interval") > 0)
                 and merged.get("linear_num_key_heads") else
                 "standard_qwen" if model_type in {"qwen2", "qwen2_moe", "qwen3", "qwen3_moe", "qwen3_vl_text", "qwen3_vl_moe_text"}
@@ -135,9 +197,11 @@ def _profile(config: Mapping[str, Any], merged: Mapping[str, Any]) -> str:
     # Structural fallbacks when a renamed/unseen HF config carries unambiguous
     # native schema geometry without a recognized model_type or architecture name.
     if (
-        ("linear_attention" in (merged.get("layer_types") or ())
+        ("linear_attention" in layer_types
          or _int(merged, "full_attention_interval") > 0)
         and merged.get("linear_num_key_heads")
+        and "mla" not in layer_types
+        and not merged.get("kv_lora_rank")
     ):
         return "qwen"
     if merged.get("layer_types"):
@@ -147,21 +211,16 @@ def _profile(config: Mapping[str, Any], merged: Mapping[str, Any]) -> str:
             return "step5"
     if (
         "sparse_attention_config" in merged
-        or "num_mtp_modules" in merged
+        or ("num_mtp_modules" in merged and "mla" not in layer_types)
         or str(merged.get("hidden_act", "")).strip().lower() == "swigluoai"
     ):
         return "minimax_m3"
     return "generic"
 
 
-_SCALARS = (int, str, bool, float, type(None))
-
-
-def immutable_sequences(value: Any) -> Any:
-    if type(value) in _SCALARS:
-        return value
+def immutable_sequences(value: JsonValue) -> ImmutableConfigValue:
     if isinstance(value, (list, tuple)):
-        return tuple(immutable_sequences(item) for item in value)
+        return tuple(immutable_sequences(item) for item in wire_array(value, "config_sequence"))
     if isinstance(value, dict):
         return {key: immutable_sequences(item) for key, item in value.items()}
     return value

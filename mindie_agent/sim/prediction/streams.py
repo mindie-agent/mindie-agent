@@ -31,9 +31,21 @@ import heapq
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, is_dataclass, replace
-from typing import Any, Literal
+from typing import (
+    TYPE_CHECKING,
+    Literal,
+    Protocol,
+    TypedDict,
+    TypeGuard,
+    Unpack,
+    overload,
+    runtime_checkable,
+)
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.engine import Allocation, Engine, Event
 from mindie_agent.sim.prediction.ownership import unit_group
+from mindie_agent.sim.prediction.runtime.stage import Program, ProgramRuntime, Stage
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec
 from mindie_agent.sim.schema.operators import OpSpec
@@ -60,6 +72,16 @@ from mindie_agent.sim.schema.physical_mechanisms import (
     StreamPlan as StreamPlan,
 )
 
+if TYPE_CHECKING:
+    from _typeshed import DataclassInstance
+
+    from mindie_agent.sim.prediction.engine import Resource
+    from mindie_agent.sim.prediction.program.pipeline import PipelinePhase, PipelineProgram
+    from mindie_agent.sim.prediction.program.stages import NativeProgram
+    from mindie_agent.sim.prediction.runtime.engine_types import _Task
+    from mindie_agent.sim.prediction.transactions import QueuedStore
+
+
 STREAM_QUOTA_PREFIX = "stream_quota@"
 
 AIC_ROLES: frozenset[str] = frozenset({"cube", "mte1", "mte2_aic", "fixpipe"})
@@ -73,11 +95,10 @@ AIC_BUFFER_POOLS: frozenset[str] = frozenset({
     "l1", "l0a", "l0b", "l0c", "bt", "fb", "bias_table", "fixpipe_buffer",
 })
 AIV_BUFFER_POOLS: frozenset[str] = frozenset({"ub"})
-_AIC_OWNER_AXES: frozenset[str] = frozenset({"aic", "cube"}) | AIC_ROLES
-_AIV_OWNER_AXES: frozenset[str] = frozenset({"aiv", "vector"}) | AIV_ROLES
 _EXTRA_AIV_PIPES: frozenset[str] = frozenset({"ub_copy", "aiv_simt", "sort_topk"})
 _PIPELINE_VALIDATE_WINDOW = 64
 _HOMOGENEOUS_VALIDATE_TILES = 2
+_EMPTY_OWNER_UNITS: tuple[int, ...] = tuple()
 
 
 def _role_executors_for_datapath(
@@ -89,18 +110,10 @@ def _role_executors_for_datapath(
     dual: set[str] = set()
     if datapath is None:
         return frozenset(aic), frozenset(aiv), frozenset()
-    declared = getattr(getattr(datapath, "compute_arch", None), "declared", None)
-    for svc in getattr(declared, "instruction_services", ()):
-        axis = str(getattr(svc, "owner_axis", ""))
-        names = (svc.name, svc.resource) if svc.resource else (svc.name,)
-        if axis in _AIC_OWNER_AXES or axis in aic:
-            aic.update(name for name in names if name and name not in aiv)
-        elif axis in _AIV_OWNER_AXES or axis in aiv:
-            aiv.update(name for name in names if name and name not in aic)
     executors_by_unit: dict[str, set[str]] = {}
-    for path in getattr(datapath, "usable_paths", ()):
-        unit = getattr(path, "unit", "")
-        executor = getattr(path, "executor", "")
+    for path in datapath.usable_paths:
+        unit = path.unit
+        executor = path.executor
         if unit and executor in {"aic", "aiv"}:
             executors_by_unit.setdefault(unit, set()).add(executor)
     for unit, executors in executors_by_unit.items():
@@ -136,8 +149,8 @@ class StreamOwners:
     aic_limit: int
     aiv_limit: int
     isolation: StreamIsolation = "disjoint"
-    pool_aic: tuple[int, ...] = ()
-    pool_aiv: tuple[int, ...] = ()
+    pool_aic: tuple[int, ...] = _EMPTY_OWNER_UNITS
+    pool_aiv: tuple[int, ...] = _EMPTY_OWNER_UNITS
 
     def units_for(self, axis: Literal["aic", "aiv"]) -> tuple[int, ...]:
         """Return the physical unit pool bound to ``axis`` for this lane."""
@@ -153,6 +166,7 @@ class StreamOwners:
         buffer_pool: bool = False,
     ) -> tuple[int, ...]:
         """Return the lane's AIC or AIV core pool for a resource role or SRAM pool."""
+        dual_set: frozenset[str]
         if buffer_pool:
             aic_set, aiv_set, dual_set = AIC_BUFFER_POOLS, AIV_BUFFER_POOLS, frozenset()
         else:
@@ -230,37 +244,28 @@ def resolve_aic_aiv_pairs(
 def _resolve_disjoint_counts(
     lanes: list[StreamLane], *, total: int, kind: Literal["aic", "aiv"]
 ) -> dict[StreamId, int]:
-    unbounded = [lane for lane in lanes if getattr(lane.budget, kind) is None]
-    explicit = sum(
-        int(getattr(lane.budget, kind))
-        for lane in lanes
-        if getattr(lane.budget, kind) is not None
-    )
+    budgets = {lane.stream_id: lane.budget.aic if kind == "aic" else lane.budget.aiv for lane in lanes}
+    unbounded = sum(not budget.present for budget in budgets.values())
+    explicit = sum(budget.value for budget in budgets.values() if budget.present)
     if explicit > total:
         raise ModelingError(f"stream_core_budget_{kind}_exceeded:{explicit}>{total}")
-    if len(unbounded) > 1:
+    if unbounded > 1:
         raise ModelingError(f"stream_disjoint_ambiguous_unbounded_{kind}")
     remainder = total - explicit
-    return {
-        lane.stream_id: (
-            remainder if getattr(lane.budget, kind) is None
-            else int(getattr(lane.budget, kind))
-        )
-        for lane in lanes
-    }
+    return {name: budget.value_or(remainder) for name, budget in budgets.items()}
 
 
 def bind_stream_owners(
     plan: StreamPlan, datapath: DatapathCapabilitySpec, /
 ) -> dict[StreamId, StreamOwners]:
     """Bind every lane of ``plan`` to deterministic physical owners and core limits."""
-    disjoint_lanes = [l for l in plan.lanes if l.budget.isolation == "disjoint"]
-    shared_lanes = [l for l in plan.lanes if l.budget.isolation == "shared_cap"]
+    disjoint_lanes = [lane for lane in plan.lanes if lane.budget.isolation == "disjoint"]
+    shared_lanes = [lane for lane in plan.lanes if lane.budget.isolation == "shared_cap"]
     aic_counts = _resolve_disjoint_counts(disjoint_lanes, total=datapath.aic_count, kind="aic")
     aiv_counts = _resolve_disjoint_counts(disjoint_lanes, total=datapath.aiv_count, kind="aiv")
 
-    aic_alloc: dict[StreamId, list[int]] = {l.stream_id: [] for l in disjoint_lanes}
-    aiv_alloc: dict[StreamId, list[int]] = {l.stream_id: [] for l in disjoint_lanes}
+    aic_alloc: dict[StreamId, list[int]] = {lane.stream_id: [] for lane in disjoint_lanes}
+    aiv_alloc: dict[StreamId, list[int]] = {lane.stream_id: [] for lane in disjoint_lanes}
     used_aic: set[int] = set()
     used_aiv: set[int] = set()
 
@@ -325,8 +330,8 @@ def bind_stream_owners(
 
     for lane in shared_lanes:
         sid = lane.stream_id
-        aic_lim = avail_aic if lane.budget.aic is None else lane.budget.aic
-        aiv_lim = avail_aiv if lane.budget.aiv is None else lane.budget.aiv
+        aic_lim = lane.budget.aic.value_or(avail_aic)
+        aiv_lim = lane.budget.aiv.value_or(avail_aiv)
         if aic_lim > datapath.aic_count:
             raise ModelingError(f"stream_shared_cap_aic_exceeded:{sid}:{aic_lim}>{datapath.aic_count}")
         if aic_lim > avail_aic:
@@ -350,16 +355,17 @@ def stream_quota_resources(
     *,
     resource_names: Mapping[str, str],
     rates: Mapping[str, float],
-    work_units: Mapping[str, str] = (),  # type: ignore[assignment]
+    work_units: Mapping[str, str] | tuple[()] = (),
     replica: int = 0,
     stage: int = 0,
     namespace: str = "",
-) -> tuple[tuple[Any, ...], dict[tuple[StreamId, str], str]]:
+) -> tuple[tuple[Resource, ...], dict[tuple[StreamId, str], str]]:
     """Build aggregate lane-quota ``Resource`` objects for ``shared_cap`` lanes."""
+
     from mindie_agent.sim.prediction.engine import Resource
 
     unit_map = dict(work_units) if work_units else {}
-    resources: list[Any] = []
+    resources: list[Resource] = []
     quota_map: dict[tuple[StreamId, str], str] = {}
     aic_roles, aiv_roles, dual_roles = _role_executors_for_datapath(datapath)
     for sid, owners in owners_by_stream.items():
@@ -449,8 +455,8 @@ def _remap_units(existing: tuple[int, ...] | None, pool: tuple[int, ...]) -> tup
         else:
             leftovers.append(unit)
     if leftovers:
-        empty_slots = (idx for idx in range(pool_len) if idx not in slot_map)
-        for idx, unit in zip(empty_slots, leftovers):
+        empty_slots = [idx for idx in range(pool_len) if idx not in slot_map][:len(leftovers)]
+        for idx, unit in zip(empty_slots, leftovers, strict=True):
             slot_map[idx] = unit
     seen: list[int] = []
     for unit in existing:
@@ -485,7 +491,7 @@ def validate_stream_plan_ranks(
 
 
 def bind_allocations_to_stream(
-    allocs: tuple[Any, ...],
+    allocs: tuple[Allocation, ...],
     owners: StreamOwners,
     datapath: DatapathCapabilitySpec,
     *,
@@ -493,7 +499,7 @@ def bind_allocations_to_stream(
     pool_units: Mapping[str, int] | None = None,
     stream_id: StreamId = MAIN_STREAM,
     label: str = "stage",
-) -> tuple[Any, ...]:
+) -> tuple[Allocation, ...]:
     """Bind private per-owner buffer grants/releases onto the lane's physical core pool."""
     if not allocs:
         return allocs
@@ -506,13 +512,13 @@ def bind_allocations_to_stream(
         logical = logical_by_phys.get(alloc.pool, alloc.pool)
         target_pool: tuple[int, ...] | None = None
         if logical in AIC_BUFFER_POOLS:
-            if owners.aic_limit == 0 and getattr(alloc, "size", 0) > 0:
+            if owners.aic_limit == 0 and alloc.size > 0:
                 raise ModelingError(f"stream_zero_aic_budget:{stream_id}:{label}")
             unit_count = int(punits.get(logical, punits.get(alloc.pool, datapath.aic_count)))
             if aic_pool and unit_count == datapath.aic_count:
                 target_pool = aic_pool
         elif logical in AIV_BUFFER_POOLS:
-            if owners.aiv_limit == 0 and getattr(alloc, "size", 0) > 0:
+            if owners.aiv_limit == 0 and alloc.size > 0:
                 raise ModelingError(f"stream_zero_aiv_budget:{stream_id}:{label}")
             unit_count = int(punits.get(logical, punits.get(alloc.pool, datapath.aiv_count)))
             if aiv_pool and unit_count == datapath.aiv_count:
@@ -611,7 +617,7 @@ def _bind_disjoint_stage(
 
 
 def _rebind_cohort_metadata(
-    stage: Any,
+    stage: Stage,
     placement: Mapping[str, tuple[int, ...]],
     pool_by_res: Mapping[str, tuple[int, ...]],
 ) -> tuple[tuple[str, ...], dict[str, tuple[tuple[int, ...], ...]]]:
@@ -619,7 +625,7 @@ def _rebind_cohort_metadata(
     members = dict(stage.cohort_members)
     if not widened and not members:
         return (), {}
-    cohort_size = int(getattr(stage, "cohort_size", 1))
+    cohort_size = stage.cohort_size
     for res, rows in list(members.items()):
         if res not in placement:
             members.pop(res, None)
@@ -662,11 +668,13 @@ def _rebind_cohort_metadata(
 class _FirstServiceLatencyProgram:
     """Run split work branches in parallel while anchoring latency to first positive service."""
 
-    stages: tuple[Any, ...]
+    stages: tuple[Stage, ...]
     latency: float
     priority: int = 0
 
-    def start(self, engine: Any, name: str, ready: Any, *, owner: str = "") -> Any:
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event:
+        if not isinstance(engine, Engine):
+            raise ModelingError("stream_first_service_requires_engine")
         if not self.stages:
             if self.latency > 0.0:
                 return engine.submit(
@@ -676,17 +684,20 @@ class _FirstServiceLatencyProgram:
             return ready
         done = engine.future(f"{name}:done")
         remaining = [len(self.stages)]
-        branch_tasks: list[tuple[Any, Any]] = []
+        branch_tasks: list[tuple[_Task | None, Event]] = []
 
-        def _on_branch_done(_ev: Any) -> None:
+        def _finish(_event: Event) -> None:
+            engine.resolve(done)
+
+        def _on_branch_done(_ev: Event) -> None:
             remaining[0] -= 1
             if remaining[0] > 0:
                 return
             now = float(engine.now)
             first_times = [
-                float(task.first_service)
+                float(task.first_service.value)
                 for task, _ in branch_tasks
-                if task is not None and task.first_service is not None
+                if task is not None and task.first_service.present
             ]
             if first_times:
                 anchor = min(first_times)
@@ -703,7 +714,7 @@ class _FirstServiceLatencyProgram:
                     f"{name}:latency_tail", latency=tail,
                     priority=self.priority, owner=owner,
                 )
-                engine.on_complete(tail_ev, lambda _t: engine.resolve(done))
+                engine.on_complete(tail_ev, _finish)
             else:
                 engine.resolve(done)
 
@@ -715,15 +726,57 @@ class _FirstServiceLatencyProgram:
         return done
 
 
+class _StreamBinding(TypedDict):
+    resource_names: Mapping[str, str]
+    resource_units: Mapping[str, int]
+    rates: Mapping[str, float]
+    stream_id: StreamId
+    quota_resources: Mapping[str, str] | None
+    pool_names: Mapping[str, str] | None
+    pool_units: Mapping[str, int] | None
+
+
+@runtime_checkable
+class _StreamBindable(Protocol):
+    def bind_stream_owners(
+        self, owners: StreamOwners, datapath: DatapathCapabilitySpec, /,
+        **kwargs: Unpack[_StreamBinding],
+    ) -> Program | NativeProgram | QueuedStore: ...
+
+
+@runtime_checkable
+class _BodyWrapper(Protocol):
+    @property
+    def body(self) -> Program | None: ...
+
+
+@runtime_checkable
+class _ProgramWrapper(Protocol):
+    @property
+    def program(self) -> Program | None: ...
+
+
+@runtime_checkable
+class _StageGroup(Protocol):
+    @property
+    def stages(self) -> tuple[Stage, ...] | None: ...
+
+
+@runtime_checkable
+class _ProgramGroup(Protocol):
+    @property
+    def programs(self) -> tuple[Program, ...] | None: ...
+
+
 def _split_shared_uncoupled_stage(
-    stage: Any, aic_res: list[str], aiv_res: list[str],
+    stage: Stage, aic_res: list[str], aiv_res: list[str],
     placement: dict[str, tuple[int, ...]], caps: dict[str, float],
     owners: StreamOwners, datapath: DatapathCapabilitySpec, *,
     rates: Mapping[str, float], qmap: Mapping[str, str],
-    bind_kw: dict[str, Any], pool_names: Mapping[str, str] | None,
+    bind_kw: _StreamBinding, pool_names: Mapping[str, str] | None,
     pool_units: Mapping[str, int] | None, stream_id: StreamId,
-) -> Any:
-    from mindie_agent.sim.prediction.program.stages import KernelProgram, ParallelProgram, Stage
+) -> Stage:
+    from mindie_agent.sim.prediction.program.stages import KernelProgram, ParallelProgram
 
     work_items = tuple(stage.work.items())
     delivery_idx = next(
@@ -763,7 +816,7 @@ def _split_shared_uncoupled_stage(
             deliveries=stage.deliveries if idx == delivery_idx else (),
         ))
     if stage.latency > 0.0 and stage.latency_from_first_service:
-        work_prog: Any = _FirstServiceLatencyProgram(
+        work_prog: Program = _FirstServiceLatencyProgram(
             tuple(work_stages), float(stage.latency), stage.priority,
         )
     else:
@@ -775,13 +828,13 @@ def _split_shared_uncoupled_stage(
             ),)))
         work_prog = ParallelProgram(tuple(branches))
     nested_inner = (
-        apply_stream_owners_to_program(stage.program, owners, datapath, **bind_kw)
-        if stage.program is not None else None
+        apply_stream_owners_to_program(stage.program.value, owners, datapath, **bind_kw)
+        if stage.program.present else None
     )
     final_prog = (
         KernelProgram((
-            Stage(f"{stage.name}:work", program=work_prog),
-            Stage(f"{stage.name}:body", after=(f"{stage.name}:work",), program=nested_inner),
+            Stage(f"{stage.name}:work", program=Slot.of(work_prog)),
+            Stage(f"{stage.name}:body", after=(f"{stage.name}:work",), program=Slot.of(nested_inner)),
         ))
         if nested_inner is not None else work_prog
     )
@@ -793,12 +846,12 @@ def _split_shared_uncoupled_stage(
         stage, work={}, latency=0.0, placement={}, caps={}, work_units={},
         deliveries=(), latency_from_first_service=False,
         acquire=acq, free=rel,
-        cohort_widened=(), cohort_members={}, program=final_prog,
+        cohort_widened=(), cohort_members={}, program=Slot.of(final_prog),
     )
 
 
 def _bind_shared_stage(
-    stage: Any, aic_res: list[str], aiv_res: list[str],
+    stage: Stage, aic_res: list[str], aiv_res: list[str],
     work: dict[str, float], placement: dict[str, tuple[int, ...]],
     caps: dict[str, float], owners: StreamOwners, datapath: DatapathCapabilitySpec, *,
     rates: Mapping[str, float], qmap: Mapping[str, str],
@@ -846,12 +899,12 @@ def _bind_shared_stage(
 
 
 def bind_stage_to_stream(
-    stage: Any, owners: StreamOwners, datapath: DatapathCapabilitySpec, *,
+    stage: Stage, owners: StreamOwners, datapath: DatapathCapabilitySpec, *,
     resource_names: Mapping[str, str], resource_units: Mapping[str, int],
     rates: Mapping[str, float], stream_id: StreamId = MAIN_STREAM,
     quota_resources: Mapping[str, str] | None = None,
     pool_names: Mapping[str, str] | None = None, pool_units: Mapping[str, int] | None = None,
-) -> Any:
+) -> Stage:
     """Bind one ``Stage`` to its lane's physical core owners and aggregate lane quotas."""
     aic_roles, aiv_roles, dual_roles = _role_executors_for_datapath(datapath)
     role_by_res = {phys: role for role, phys in resource_names.items()}
@@ -873,7 +926,7 @@ def bind_stage_to_stream(
     if aiv_res and owners.aiv_limit == 0:
         raise ModelingError(f"stream_zero_aiv_budget:{stream_id}:{stage.name}")
     work, placement, caps, coupled = dict(stage.work), dict(stage.placement), dict(stage.caps), bool(stage.coupled)
-    bind_kw = dict(
+    bind_kw = _StreamBinding(
         resource_names=resource_names, resource_units=resource_units, rates=rates,
         stream_id=stream_id, quota_resources=quota_resources,
         pool_names=pool_names, pool_units=pool_units,
@@ -903,25 +956,27 @@ def bind_stage_to_stream(
     free = bind_allocations_to_stream(stage.free, owners, datapath, pool_names=pool_names,
                                       pool_units=pool_units, stream_id=stream_id, label=stage.name)
     nested = (
-        apply_stream_owners_to_program(stage.program, owners, datapath, **bind_kw)
-        if stage.program is not None else None
+        apply_stream_owners_to_program(stage.program.value, owners, datapath, **bind_kw)
+        if stage.program.present else None
     )
     if (
         work == dict(stage.work) and placement == dict(stage.placement)
         and caps == dict(stage.caps) and coupled == stage.coupled
         and cohort_widened == stage.cohort_widened
         and cohort_members == dict(stage.cohort_members)
-        and acquire is stage.acquire and free is stage.free and nested is stage.program
+        and acquire is stage.acquire and free is stage.free and nested is (stage.program.value if stage.program.present else None)
     ):
         return stage
     return replace(
         stage, work=work, placement=placement, caps=caps, coupled=coupled,
         cohort_widened=cohort_widened, cohort_members=cohort_members,
-        acquire=acquire, free=free, program=nested,
+        acquire=acquire, free=free, program=Slot.of(nested) if nested is not None else EMPTY_SLOT,
     )
 
 
-def _bind_pipeline_phase(phase: Any, owners: StreamOwners, datapath: DatapathCapabilitySpec, kwargs: dict[str, Any]) -> Any:
+def _bind_pipeline_phase(
+    phase: PipelinePhase, owners: StreamOwners, datapath: DatapathCapabilitySpec, kwargs: _StreamBinding,
+) -> PipelinePhase:
     stages = tuple(bind_stage_to_stream(s, owners, datapath, **kwargs) for s in phase.stages)
     residues = tuple(
         tuple(bind_stage_to_stream(s, owners, datapath, **kwargs) for s in group)
@@ -931,7 +986,7 @@ def _bind_pipeline_phase(phase: Any, owners: StreamOwners, datapath: DatapathCap
 
 
 def _queued_store_axis(
-    program: Any,
+    program: QueuedStore,
     owners: StreamOwners | None,
     datapath: DatapathCapabilitySpec | None,
     *,
@@ -966,7 +1021,7 @@ def _project_owner_pool(
 
 
 def _bind_queued_store(
-    program: Any,
+    program: QueuedStore,
     owners: StreamOwners,
     datapath: DatapathCapabilitySpec,
     *,
@@ -975,7 +1030,7 @@ def _bind_queued_store(
     rates: Mapping[str, float],
     stream_id: StreamId,
     quota_resources: Mapping[str, str] | None,
-) -> Any:
+) -> QueuedStore:
     if int(program.rows) * int(program.cols) <= 0 or int(program.participants) <= 0:
         return program
     axis, role = _queued_store_axis(
@@ -993,7 +1048,7 @@ def _bind_queued_store(
     orig_placement = tuple(program.issue_placement)
     new_placement = orig_placement
     new_rate = float(program.issue_rate)
-    orig_quota = str(getattr(program, "issue_quota_resource", ""))
+    orig_quota = str(program.issue_quota_resource)
     new_quota = orig_quota
     participants = float(max(1, int(program.participants)))
     if owners.isolation == "disjoint":
@@ -1036,11 +1091,11 @@ def _bind_queued_store(
 
 
 def _validate_queued_store(
-    program: Any,
+    program: QueuedStore,
     datapath: DatapathCapabilitySpec | None,
     *,
     resource_names: Mapping[str, str],
-    resource_units: Mapping[str, int],
+    resource_units: Mapping[str, int] | tuple[()],
     owners: StreamOwners | None,
     stream_id: StreamId,
     require_placement: bool,
@@ -1065,11 +1120,11 @@ def _validate_queued_store(
     if owners is not None and limit == 0:
         raise ModelingError(f"stream_zero_{axis}_budget:{stream_id}:{program.issue_resource}")
     placed = tuple(program.issue_placement)
-    has_quota = bool(getattr(program, "issue_quota_resource", ""))
+    has_quota = bool(program.issue_quota_resource)
     if not placed:
-        if owners is not None and owners.isolation == "shared_cap" and not allowed:
-            if has_quota or limit < owner_total or not require_placement:
-                return
+        if (owners is not None and owners.isolation == "shared_cap" and not allowed
+                and (has_quota or limit < owner_total or not require_placement)):
+            return
         if owners is None and not require_placement:
             return
         raise ModelingError(f"stage_missing_per_owner_placement:queued_store:{role}")
@@ -1085,13 +1140,52 @@ def _validate_queued_store(
         )
 
 
+if TYPE_CHECKING:
+    class _DataclassProgram(Program, DataclassInstance, Protocol):
+        pass
+
+
+def _is_dataclass_program(program: Program) -> TypeGuard[_DataclassProgram]:
+    return is_dataclass(program)
+
+
+@overload
 def apply_stream_owners_to_program(
-    program: Any, owners: StreamOwners, datapath: DatapathCapabilitySpec, *,
+    program: Program, owners: StreamOwners, datapath: DatapathCapabilitySpec, *,
     resource_names: Mapping[str, str], resource_units: Mapping[str, int],
     rates: Mapping[str, float], stream_id: StreamId = MAIN_STREAM,
     quota_resources: Mapping[str, str] | None = None,
     pool_names: Mapping[str, str] | None = None, pool_units: Mapping[str, int] | None = None,
-) -> Any:
+) -> Program: ...
+
+
+@overload
+def apply_stream_owners_to_program(
+    program: Program | NativeProgram, owners: StreamOwners, datapath: DatapathCapabilitySpec, *,
+    resource_names: Mapping[str, str], resource_units: Mapping[str, int],
+    rates: Mapping[str, float], stream_id: StreamId = MAIN_STREAM,
+    quota_resources: Mapping[str, str] | None = None,
+    pool_names: Mapping[str, str] | None = None, pool_units: Mapping[str, int] | None = None,
+) -> Program | NativeProgram: ...
+
+
+@overload
+def apply_stream_owners_to_program(
+    program: QueuedStore, owners: StreamOwners, datapath: DatapathCapabilitySpec, *,
+    resource_names: Mapping[str, str], resource_units: Mapping[str, int],
+    rates: Mapping[str, float], stream_id: StreamId = MAIN_STREAM,
+    quota_resources: Mapping[str, str] | None = None,
+    pool_names: Mapping[str, str] | None = None, pool_units: Mapping[str, int] | None = None,
+) -> QueuedStore: ...
+
+
+def apply_stream_owners_to_program(
+    program: Program | NativeProgram | QueuedStore, owners: StreamOwners, datapath: DatapathCapabilitySpec, *,
+    resource_names: Mapping[str, str], resource_units: Mapping[str, int],
+    rates: Mapping[str, float], stream_id: StreamId = MAIN_STREAM,
+    quota_resources: Mapping[str, str] | None = None,
+    pool_names: Mapping[str, str] | None = None, pool_units: Mapping[str, int] | None = None,
+) -> Program | NativeProgram | QueuedStore:
     """Recursively bind all stages of ``program`` and its wrappers to ``owners``."""
     from mindie_agent.sim.prediction.program.pipeline import (
         PipelineProgram,
@@ -1101,18 +1195,17 @@ def apply_stream_owners_to_program(
         KernelProgram,
         NativeProgram,
         ParallelProgram,
-        Stage,
     )
     from mindie_agent.sim.prediction.transactions import QueuedStore
 
-    kwargs = dict(
+    kwargs = _StreamBinding(
         resource_names=resource_names, resource_units=resource_units, rates=rates,
         stream_id=stream_id, quota_resources=quota_resources,
         pool_names=pool_names, pool_units=pool_units,
     )
-    binder = getattr(program, "bind_stream_owners", None)
-    if callable(binder):
-        return binder(owners, datapath, **kwargs)
+    match program:
+        case _StreamBindable(bind_stream_owners=binder) if callable(binder):
+            return binder(owners, datapath, **kwargs)
     if isinstance(program, QueuedStore):
         return _bind_queued_store(
             program, owners, datapath,
@@ -1139,25 +1232,27 @@ def apply_stream_owners_to_program(
     if isinstance(program, NativeProgram):
         inner = apply_stream_owners_to_program(program.program, owners, datapath, **kwargs)
         return program if inner is program.program else replace(program, program=inner)
-    if is_dataclass(program):
-        for attr in ("body", "program"):
-            child = getattr(program, attr, None)
-            if child is not None:
+    if _is_dataclass_program(program):
+        match program:
+            case _BodyWrapper(body=body) if body is not None:
+                inner = apply_stream_owners_to_program(body, owners, datapath, **kwargs)
+                return program if inner is body else replace(program, body=inner)
+            case _ProgramWrapper(program=child) if child is not None:
                 inner = apply_stream_owners_to_program(child, owners, datapath, **kwargs)
-                return program if inner is child else replace(program, **{attr: inner})
-        raw_stages = getattr(program, "stages", None)
-        if isinstance(raw_stages, tuple) and raw_stages and all(isinstance(s, Stage) for s in raw_stages):
-            bound_stages = tuple(bind_stage_to_stream(s, owners, datapath, **kwargs) for s in raw_stages)
+                return program if inner is child else replace(program, program=inner)
+        stages = _group_stages(program)
+        if stages:
+            bound_stages = tuple(bind_stage_to_stream(s, owners, datapath, **kwargs) for s in stages)
             return replace(program, stages=bound_stages)
-        raw_progs = getattr(program, "programs", None)
-        if isinstance(raw_progs, tuple) and raw_progs:
-            bound_progs = tuple(apply_stream_owners_to_program(m, owners, datapath, **kwargs) for m in raw_progs)
-            return replace(program, programs=bound_progs)
+        match program:
+            case _ProgramGroup(programs=children) if isinstance(children, tuple) and children:
+                bound_programs = tuple(apply_stream_owners_to_program(p, owners, datapath, **kwargs) for p in children)
+                return replace(program, programs=bound_programs)
     return program
 
 
 def _validate_stage_allocations(
-    stage: Any, owners: StreamOwners, datapath: DatapathCapabilitySpec | None, *,
+    stage: Stage, owners: StreamOwners, datapath: DatapathCapabilitySpec | None, *,
     pool_names: Mapping[str, str] | None, pool_units: Mapping[str, int] | None,
     stream_id: StreamId,
 ) -> None:
@@ -1170,33 +1265,33 @@ def _validate_stage_allocations(
     for alloc in (*stage.acquire, *stage.free):
         logical = logical_by_phys.get(alloc.pool, alloc.pool)
         if logical in AIC_BUFFER_POOLS:
-            if owners.aic_limit == 0 and getattr(alloc, "size", 0) > 0:
+            if owners.aic_limit == 0 and alloc.size > 0:
                 raise ModelingError(f"stream_zero_aic_budget:{stream_id}:{stage.name}")
             allowed = owners.units_for("aic")
             expected = aic_count
         elif logical in AIV_BUFFER_POOLS:
-            if owners.aiv_limit == 0 and getattr(alloc, "size", 0) > 0:
+            if owners.aiv_limit == 0 and alloc.size > 0:
                 raise ModelingError(f"stream_zero_aiv_budget:{stream_id}:{stage.name}")
             allowed = owners.units_for("aiv")
             expected = aiv_count
         else:
             continue
         unit_count = int(punits.get(logical, punits.get(alloc.pool, expected)))
-        if allowed and expected > 0 and unit_count == expected:
-            if not alloc.units or not set(alloc.units).issubset(allowed):
-                raise ModelingError(
-                    f"stage_allocation_outside_stream_owners:{stream_id}:{stage.name}:{logical}:{alloc.units}"
-                )
+        if (allowed and expected > 0 and unit_count == expected
+                and (not alloc.units or not set(alloc.units).issubset(allowed))):
+            raise ModelingError(
+                f"stage_allocation_outside_stream_owners:{stream_id}:{stage.name}:{logical}:{alloc.units}"
+            )
 
 
 def _validate_stage_cohort(
-    stage: Any,
+    stage: Stage,
     allowed_by_res: Mapping[str, tuple[int, ...]],
     *,
     stream_id: StreamId,
 ) -> None:
-    cohort_members = getattr(stage, "cohort_members", None) or {}
-    cohort_widened = getattr(stage, "cohort_widened", ()) or ()
+    cohort_members = stage.cohort_members
+    cohort_widened = stage.cohort_widened
     for res in cohort_widened:
         if res not in stage.placement:
             raise ModelingError(f"stage_cohort_widened_missing_placement:{stream_id}:{stage.name}:{res}")
@@ -1212,17 +1307,17 @@ def _validate_stage_cohort(
             raise ModelingError(f"stage_cohort_members_outside_placement:{stream_id}:{stage.name}:{res}")
         if allowed_set is not None and not set(flat).issubset(allowed_set):
             raise ModelingError(f"stage_cohort_members_outside_stream_owners:{stream_id}:{stage.name}:{res}")
-        if len(set(rows)) > 1 or res in cohort_widened:
-            if len({len(r) for r in rows}) != 1 or len(set(flat)) != len(flat) or set(flat) != placed_set:
-                raise ModelingError(f"stage_cohort_members_not_disjoint_union:{stream_id}:{stage.name}:{res}")
+        if ((len(set(rows)) > 1 or res in cohort_widened)
+                and (len({len(r) for r in rows}) != 1 or len(set(flat)) != len(flat) or set(flat) != placed_set)):
+            raise ModelingError(f"stage_cohort_members_not_disjoint_union:{stream_id}:{stage.name}:{res}")
 
 
 def validate_stage_owners(
-    stage: Any,
+    stage: Stage,
     datapath: DatapathCapabilitySpec | None,
     *,
     resource_names: Mapping[str, str],
-    resource_units: Mapping[str, int] = (),  # type: ignore[assignment]
+    resource_units: Mapping[str, int] | tuple[()] = (),
     owners: StreamOwners | None = None,
     stream_id: StreamId = MAIN_STREAM,
     pool_names: Mapping[str, str] | None = None,
@@ -1262,9 +1357,9 @@ def validate_stage_owners(
             raise ModelingError(f"stream_zero_{axis}_budget:{stream_id}:{stage.name}")
         placed = stage.placement.get(res)
         if not placed:
-            if owners is not None and owners.isolation == "shared_cap" and not allowed:
-                if res in stage.caps or has_quota or (not require_placement and limit >= total):
-                    continue
+            if (owners is not None and owners.isolation == "shared_cap" and not allowed
+                    and (res in stage.caps or has_quota or (not require_placement and limit >= total))):
+                continue
             if owners is None and not require_placement:
                 continue
             raise ModelingError(f"stage_missing_per_owner_placement:{stage.name}:{role}")
@@ -1283,23 +1378,23 @@ def validate_stage_owners(
             stage, owners, datapath,
             pool_names=pool_names, pool_units=pool_units, stream_id=stream_id,
         )
-    if stage.program is not None:
+    if stage.program.present:
         validate_program_owners(
-            stage.program, datapath,
+            stage.program.value, datapath,
             resource_names=resource_names, resource_units=runits, owners=owners,
             stream_id=stream_id, pool_names=pool_names, pool_units=pool_units,
             require_placement=require_placement,
         )
 
 
-def _ordered_stages(stages: Sequence[Any]) -> tuple[Any, ...]:
+def _ordered_stages(stages: Sequence[Stage]) -> tuple[Stage, ...]:
     if len(stages) <= 1:
         return tuple(stages)
     by_name = {stage.name: idx for idx, stage in enumerate(stages)}
     edges: list[set[int]] = [set() for _ in stages]
     has_edges = False
     for idx, stage in enumerate(stages):
-        for dep in getattr(stage, "after", ()):
+        for dep in stage.after:
             pred = by_name.get(dep)
             if pred is not None and pred != idx:
                 edges[pred].add(idx)
@@ -1311,7 +1406,7 @@ def _ordered_stages(stages: Sequence[Any]) -> tuple[Any, ...]:
 
 
 def _validate_stage_sequence_grants(
-    stages: Sequence[Any],
+    stages: Sequence[Stage],
     *,
     stream_id: StreamId,
     live: Mapping[str, tuple[str, frozenset[int]]] | None = None,
@@ -1331,12 +1426,29 @@ def _validate_stage_sequence_grants(
     return active
 
 
+class _StreamValidation(TypedDict):
+    resource_names: Mapping[str, str]
+    resource_units: Mapping[str, int] | tuple[()]
+    owners: StreamOwners | None
+    stream_id: StreamId
+    pool_names: Mapping[str, str] | None
+    pool_units: Mapping[str, int] | None
+    require_placement: bool
+
+
+def _group_stages(program: Program) -> tuple[Stage, ...]:
+    if (isinstance(program, _StageGroup) and isinstance(stages := program.stages, tuple)
+            and all(isinstance(stage, Stage) for stage in stages)):
+        return stages
+    return ()
+
+
 def _validate_pipeline_program(
-    program: Any,
+    program: PipelineProgram,
     datapath: DatapathCapabilitySpec | None,
     *,
     stream_id: StreamId,
-    vkw: Mapping[str, Any],
+    vkw: _StreamValidation,
 ) -> None:
     count = int(program.count)
     if count <= 0:
@@ -1359,11 +1471,11 @@ def _validate_pipeline_program(
 
 
 def validate_program_owners(
-    program: Any,
+    program: Program | NativeProgram | QueuedStore,
     datapath: DatapathCapabilitySpec | None,
     *,
     resource_names: Mapping[str, str],
-    resource_units: Mapping[str, int] = (),  # type: ignore[assignment]
+    resource_units: Mapping[str, int] | tuple[()] = (),
     owners: StreamOwners | None = None,
     stream_id: StreamId = MAIN_STREAM,
     pool_names: Mapping[str, str] | None = None,
@@ -1379,11 +1491,10 @@ def validate_program_owners(
         KernelProgram,
         NativeProgram,
         ParallelProgram,
-        Stage,
     )
     from mindie_agent.sim.prediction.transactions import QueuedStore
 
-    vkw = dict(
+    vkw = _StreamValidation(
         resource_names=resource_names, resource_units=resource_units, owners=owners,
         stream_id=stream_id, pool_names=pool_names, pool_units=pool_units,
         require_placement=require_placement,
@@ -1429,21 +1540,23 @@ def validate_program_owners(
     if isinstance(program, NativeProgram):
         validate_program_owners(program.program, datapath, **vkw)
         return
-    for attr in ("body", "program"):
-        child = getattr(program, attr, None)
-        if child is not None:
-            validate_program_owners(child, datapath, **vkw)
+    match program:
+        case _BodyWrapper(body=body) if body is not None:
+            validate_program_owners(body, datapath, **vkw)
             return
-    raw_stages = getattr(program, "stages", None)
-    if isinstance(raw_stages, tuple) and raw_stages and all(isinstance(s, Stage) for s in raw_stages):
-        _validate_stage_sequence_grants(raw_stages, stream_id=stream_id)
-        for stage in raw_stages:
+        case _ProgramWrapper(program=wrapped) if wrapped is not None:
+            validate_program_owners(wrapped, datapath, **vkw)
+            return
+    stages = _group_stages(program)
+    if stages:
+        _validate_stage_sequence_grants(stages, stream_id=stream_id)
+        for stage in stages:
             validate_stage_owners(stage, datapath, **vkw)
         return
-    raw_progs = getattr(program, "programs", None)
-    if isinstance(raw_progs, tuple) and raw_progs:
-        for child in raw_progs:
-            validate_program_owners(child, datapath, **vkw)
+    match program:
+        case _ProgramGroup(programs=children) if isinstance(children, tuple):
+            for child in children:
+                validate_program_owners(child, datapath, **vkw)
 
 
 def _topological_order(n_nodes: int, edges: list[set[int]], error_code: str) -> list[int]:
@@ -1507,7 +1620,7 @@ def lower_stream_edges(ops: tuple[OpSpec, ...], plan: StreamPlan, /) -> tuple[Op
     sync_edges: list[set[int]] = [set() for _ in range(n_ops)]
 
     for q_indices in queue_order.values():
-        for prev_i, next_i in zip(q_indices, q_indices[1:]):
+        for prev_i, next_i in zip(q_indices, q_indices[1:], strict=False):
             sync_edges[prev_i].add(next_i)
 
     for event in plan.events:
@@ -1569,7 +1682,7 @@ def lower_stream_edges(ops: tuple[OpSpec, ...], plan: StreamPlan, /) -> tuple[Op
     for i in topo_order:
         op = ops[i]
         extra_deps = event_waits_for[op.op_id]
-        merged_deps = tuple(dict.fromkeys((*op.deps, *extra_deps))) if extra_deps else op.deps
+        merged_deps = tuple(dict.fromkeys((*op.deps, *extra_deps), False)) if extra_deps else op.deps
         lowered.append(replace(op, deps=merged_deps, stream=stream_of[op.op_id]))
     return tuple(lowered)
 

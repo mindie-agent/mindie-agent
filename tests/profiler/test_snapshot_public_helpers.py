@@ -21,10 +21,8 @@
   Files are created only inside pytest temporary directories; no device access.
 """
 
-import json
 from collections import Counter, UserDict
 from collections.abc import Sequence
-from pathlib import Path
 from types import MappingProxyType
 
 import pytest
@@ -37,10 +35,8 @@ from mapping_fixtures import (
     freeze,
     plain,
 )
-
 from mindie_agent.profiler.abi import token_budget as tokens
 from mindie_agent.profiler.bench.fabric_probe_fit import parse_fabric_probe_samples
-from mindie_agent.profiler.repro.repro_storage import stage_artifacts
 from mindie_agent.profiler.sources.events import ProfilerUsageError, composite_event_identity
 from mindie_agent.profiler.sources.snapshot import snapshot
 
@@ -79,32 +75,12 @@ def test_public_json_helpers_keep_nested_mapping_and_tuple_parity(function, valu
             assert item.iterations == 1 and item.reads == len(item)
 
 
-@pytest.mark.parametrize("carrier", (UserDict, MappingProxyType, ReadOnly))
-def test_direct_manifest_stage_snapshots_before_encoding(carrier, tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("MINDIE_REPRO_SHORT_ROOT", "cas")
-    manifest = {"schema": "test", "metadata": [{"evidence": {"source": "capture"}}]}
-    wrapped = freeze(manifest, carrier, tuple)
-    result = stage_artifacts("print('snapshot')\n", wrapped, output_dir="caller")
-    assert result["status"] == "delivered"
-    assert json.loads(Path(result["manifest_path"]).read_text()) == manifest
-    assert plain(wrapped) == manifest
-
-
 @pytest.mark.parametrize("function,value", PUBLIC, ids=[f.__name__ for f, _ in PUBLIC])
 def test_public_json_helpers_reject_declared_width_before_reads(function, value):
     wide = WideMapping(value)
     with pytest.raises(ProfilerUsageError):
         function(wide)
     assert not wide.reads and wide.iterations == 0
-
-
-def test_manifest_rejection_cannot_publish(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("MINDIE_REPRO_SHORT_ROOT", "cas")
-    with pytest.raises(ProfilerUsageError):
-        stage_artifacts("pass\n", {"metadata": WideMapping({"a": 1})}, output_dir="caller")
-    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize("function,arguments", HELPERS, ids=[f.__name__ for f, _ in HELPERS])

@@ -8,7 +8,7 @@ tier: L3
 category: workflow
 evidence_strength: reproduced_empirical
 status: active
-revision: 1
+revision: 2
 conditions:
   accelerator: ascend
   communication_stack: hccl
@@ -65,7 +65,7 @@ provenance:
    - Setting `export HCCL_OP_EXPANSION_MODE=AIV` dispatches collective communication scheduling and reduction onto AI Vector (AIV) cores instead of the off-core AI CPU.
    - In multi-stream overlapped pipelines (e.g., dual micro-batch Prefill overlap or shared-expert + routed-expert stream concurrency), AIV-expanded collectives compete with compute streams for AIV core slots, causing head-of-line blocking or deadlocks when a compute kernel holds all AIV cores while waiting on a cross-stream event.
 2. **Resolution**:
-   - For compute-saturated multi-stream Prefill overlap, switch to `export HCCL_OP_EXPANSION_MODE=AICPU` (or bound AIV core allocation per stream) so collective orchestration runs on dedicated AI CPU threads without starving AIV vector kernels.
+   - For compute-saturated multi-stream Prefill overlap, switch to `export HCCL_OP_EXPANSION_MODE=AI_CPU` on supported A2/A3 collectives (or `AICPU_TS` on Ascend 950; or bound AIV core allocation per stream) so collective orchestration runs on dedicated AI CPU threads without starving AIV vector kernels.
 
 ### Stage 3: In-Kernel AscendC `Hccl` (`MC2`) Client Invariants
 

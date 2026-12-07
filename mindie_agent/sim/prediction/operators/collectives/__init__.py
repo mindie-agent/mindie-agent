@@ -16,4 +16,6 @@
 [Side-Effect Policy] Zero import side effects.
 """
 
-from .leaf import COLLECTIVES_DESCRIPTOR as COLLECTIVES_DESCRIPTOR
+from .leaf import COLLECTIVES_DESCRIPTOR, CollectiveLeaf
+
+__all__ = ["COLLECTIVES_DESCRIPTOR", "CollectiveLeaf"]

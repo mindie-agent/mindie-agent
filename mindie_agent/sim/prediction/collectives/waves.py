@@ -37,13 +37,40 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from functools import partial
+from typing import TYPE_CHECKING, Protocol, TypeVar, overload, runtime_checkable
 
+from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.runtime.engine_types import (
+    Event,
+    EventCallback,
+    TaskSubmissionFields,
+)
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware_links import MessageFlow
+from mindie_agent.sim.schema.json_wire import normalize_json
+from mindie_agent.sim.schema.operators import OpSpec
 
-from .transport import DEFAULT_MAX_PHYSICAL_CHUNKS, TransportOptions
+from .peer_traffic import PeerTraffic
+from .transport import (
+    DEFAULT_MAX_PHYSICAL_CHUNKS,
+    CollectiveTopologySpec,
+    TopologySource,
+    TransportOptions,
+    _OnCompletion,
+)
+
+_RecipeValue = TypeVar("_RecipeValue")
+
+
+if TYPE_CHECKING:
+    from ..engine import Engine
+    from ..program.binding import Recipe, RecipeContext
+    from ..program.stages import KernelProgram
+    from ..runtime.stage import ProgramRuntime
 
 REL_TOL = 1e-12
 ABS_TOL = 1e-9
@@ -51,6 +78,13 @@ OFFSET_FIRST = 1
 DEFAULT_MAX_INFLIGHT: int | None = None
 ALLTOALL_FAMILIES = frozenset({"alltoall", "alltoallv"})
 NONLEGACY_STARTUP_MODES = frozenset({"ring", "log2", "concurrent", "topology"})
+
+
+def collective_family(op: OpSpec) -> str:
+    semantics = op.semantics.value if op.semantics.present else None
+    if isinstance(semantics, CollectiveSemantics):
+        return semantics.collective_kind
+    return op.sharding.collective.value if op.sharding.collective.present else op.family
 
 
 def validate_wave_rounds(group_size: int, rounds: int) -> int:
@@ -75,62 +109,105 @@ def wave_ranges(group_size: int, rounds: int) -> tuple[tuple[int, int], ...]:
     )
 
 
-def wave_offsets(group_size: int, rounds: int):
+def wave_offsets(group_size: int, rounds: int) -> Iterator[tuple[int, int]]:
     """Lazily iterate ``(wave, offset)`` pairs in ascending offset order."""
     for wave, (start, end) in enumerate(wave_ranges(group_size, rounds)):
         for offset in range(start, end + 1):
             yield wave, offset
 
 
-def startup_waves_recipe(op, recipe, runtime_mode):
+@runtime_checkable
+class _SourceBoundRecipe(Protocol):
+    @property
+    def source_bound(self) -> bool: ...
+
+
+@runtime_checkable
+class _NativeRecipe(Protocol):
+    @property
+    def native(self) -> bool: ...
+
+
+@runtime_checkable
+class _AlgorithmRecipe(Protocol):
+    @property
+    def algorithm(self) -> str | None: ...
+
+
+def _source_bound(recipe: _RecipeValue) -> bool:
+    return isinstance(recipe, _SourceBoundRecipe) and recipe.source_bound
+
+
+def _is_native(recipe: _RecipeValue) -> bool:
+    return isinstance(recipe, _NativeRecipe) and recipe.native
+
+
+def _recipe_algorithm(recipe: _RecipeValue) -> str | None:
+    return recipe.algorithm if isinstance(recipe, _AlgorithmRecipe) else None
+
+
+@overload
+def startup_waves_recipe(op: OpSpec, recipe: Recipe, runtime_mode: str) -> Recipe: ...
+
+
+@overload
+def startup_waves_recipe(op: OpSpec, recipe: Recipe | None, runtime_mode: str) -> Recipe | None: ...
+
+
+def startup_waves_recipe(op: OpSpec, recipe: Recipe | None, runtime_mode: str) -> Recipe | None:
     """Resolve the same generic replacement before and after preparation."""
-    if (not getattr(recipe, "source_bound", False)
-            and not getattr(recipe, "native", False)
-            and not getattr(recipe, "algorithm", None)
+    if (not _source_bound(recipe)
+            and not _is_native(recipe)
+            and not _recipe_algorithm(recipe)
             and startup_waves_selected(op, runtime_mode)):
         return RECIPE
     return recipe
 
 
-def startup_waves_selected(op: Any, runtime_mode: str) -> bool:
-    """True for an unbound generic all-to-all with waves or explicit steps."""
-    if getattr(op, "source_boundary", ""):
+def startup_waves_selected(op: OpSpec, runtime_mode: str) -> bool:
+    """True for an unbound generic all-to-all in a wave startup mode."""
+    lowering = op.execution.lowering
+    if (op.source_boundary or lowering.implementation.value_or("") or lowering.selection.present
+            or op.kernel_binding.present):
         return False
-    metadata = dict(getattr(op, "metadata", ()) or ())
-    if metadata.get("implementation") or metadata.get("hccl_selection"):
+    if collective_family(op).strip().lower() not in ALLTOALL_FAMILIES:
         return False
-    family = str(metadata.get("collective", op.family)).strip().lower()
-    if family not in ALLTOALL_FAMILIES:
-        return False
-    steps = metadata.get("steps")
-    if isinstance(steps, int) and not isinstance(steps, bool) and steps >= 1:
-        mode_raw = metadata.get("collective_startup_mode", runtime_mode)
-        norm = {"direct": "concurrent"}.get(str(mode_raw).strip().lower(),
-                                            str(mode_raw).strip().lower())
-        if norm in NONLEGACY_STARTUP_MODES:
-            return True
-    mode = metadata.get("collective_startup_mode", runtime_mode)
-    if not isinstance(mode, str):
-        return False
-    normalized = {"direct": "concurrent"}.get(mode.strip().lower(), mode.strip().lower())
-    return normalized in NONLEGACY_STARTUP_MODES
-
+    mode = runtime_mode.strip().lower()
+    return ("concurrent" if mode == "direct" else mode) in NONLEGACY_STARTUP_MODES
 
 @dataclass(frozen=True)
-class WaveGroup:
-    """One all-to-all group executed as bounded startup waves."""
-
+class _WaveGroupFields:
     ranks: tuple[int, ...]
     volumes: tuple[tuple[int, float], ...]
     startup_rounds: int
-    topology: object = field(repr=False, compare=False)
-    peer_traffic: object | None = field(default=None, repr=False, compare=False)
+    topology: CollectiveTopologySpec = field(repr=False)
+    peer_traffic: PeerTraffic | None = field(default=None, repr=False)
     max_inflight_per_rank: int | None = DEFAULT_MAX_INFLIGHT
     chunk_bytes: float | None = None
     hop_startup_us: float = 0.0
     receive_capacity_bytes_per_peer: float | None = None
     receive_buffer_id: str | None = None
     max_physical_chunks: int | None = DEFAULT_MAX_PHYSICAL_CHUNKS
+
+
+@dataclass(frozen=True, init=False)
+class WaveGroup(_WaveGroupFields):
+    """One all-to-all group executed as bounded startup waves."""
+
+    def __init__(
+        self, ranks: tuple[int, ...], volumes: tuple[tuple[int, float], ...], startup_rounds: int,
+        topology: CollectiveTopologySpec | TopologySource, peer_traffic: PeerTraffic | None = None,
+        max_inflight_per_rank: int | None = DEFAULT_MAX_INFLIGHT, chunk_bytes: float | None = None,
+        hop_startup_us: float = 0.0,
+        receive_capacity_bytes_per_peer: float | None = None, receive_buffer_id: str | None = None,
+        max_physical_chunks: int | None = DEFAULT_MAX_PHYSICAL_CHUNKS,
+    ) -> None:
+        _WaveGroupFields.__init__(
+            self,
+            ranks, volumes, startup_rounds, CollectiveTopologySpec.snapshot(topology), peer_traffic,
+            max_inflight_per_rank, chunk_bytes, hop_startup_us, receive_capacity_bytes_per_peer,
+            receive_buffer_id, max_physical_chunks,
+        )
 
     @property
     def _uses_chunked_transport(self) -> bool:
@@ -141,8 +218,9 @@ class WaveGroup:
         )
 
     def _submit_chunked_peer(
-        self, engine, prefix: str, source: int, destination: int, payload: float,
-        ready, dest_ready, *, owner: str, on_send_done, on_recv_done,
+        self, engine: Engine, prefix: str, source: int, destination: int, payload: float,
+        ready: Event, dest_ready: Event, *, owner: str,
+        on_send_done: EventCallback, on_recv_done: EventCallback,
     ) -> None:
         recv_cap = (
             {destination: self.receive_capacity_bytes_per_peer}
@@ -152,7 +230,7 @@ class WaveGroup:
         if self.receive_capacity_bytes_per_peer is not None:
             buf_id = (
                 self.receive_buffer_id
-                or f"{getattr(self.topology, 'namespace', '')}peer:{source}>{destination}"
+                or f"{self.topology.namespace}peer:{source}>{destination}"
             )
             recv_buf = {destination: buf_id}
         plan = self.topology.transport_plan(
@@ -188,7 +266,9 @@ class WaveGroup:
             return 0.0
         return dict(self.volumes)[self.ranks[source_index]] / (count - 1)
 
-    def start_participants(self, engine, name, ready_by_rank, *, owner=""):
+    def start_participants(
+        self, engine: Engine, name: str, ready_by_rank: Mapping[int, Event], *, owner: str = "",
+    ) -> dict[int, Event]:
         from mindie_agent.sim.prediction.collectives.ring_pairwise import _ready_by_rank
 
         initial = _ready_by_rank(self.ranks, ready_by_rank)
@@ -211,7 +291,7 @@ class WaveGroup:
         wave_index = [0] * count
         send_pending = [0] * count
         recv_pending = [0] * count
-        pending = [{} for _ in range(count)]
+        pending: list[dict[int, int]] = [{} for _ in range(count)]
         queued: list[list[int]] = [[] for _ in range(count)]
         window = self.max_inflight_per_rank
 
@@ -233,8 +313,7 @@ class WaveGroup:
                 return
             begin(index)
 
-        def deliver(index: int, wave: int, event) -> None:
-            del event
+        def deliver(_event: Event, /, *, index: int, wave: int) -> None:
             if wave < wave_index[index]:
                 raise ModelingError("startup_wave_receive_wave_regressed")
             if wave > wave_index[index]:
@@ -247,8 +326,7 @@ class WaveGroup:
                 pending[index].pop(wave, None)
             enter_next(index)
 
-        def send_done(index: int, event) -> None:
-            del event
+        def send_done(_event: Event, /, *, index: int) -> None:
             send_pending[index] -= 1
             if send_pending[index] < 0:
                 raise ModelingError("startup_wave_send_underflow")
@@ -272,15 +350,17 @@ class WaveGroup:
                 dependencies.append(initial[destination])
             ready = engine.submit(
                 prefix + ":ready", after=tuple(dependencies), owner=owner,
-                metadata={"source_rank": source,
+                metadata=TaskSubmissionFields({"source_rank": source,
                           "destination_rank": destination,
-                          "wave": wave, "offset": offset})
+                          "wave": wave, "offset": offset}))
+            dispatched: EventCallback = partial(send_done, index=index)
+            delivered: EventCallback = partial(deliver, index=destination_index, wave=wave)
             if payload and self._uses_chunked_transport:
                 self._submit_chunked_peer(
                     engine, prefix, source, destination, payload,
                     ready, initial[destination], owner=owner,
-                    on_send_done=lambda arrival, src_i=index: send_done(src_i, arrival),
-                    on_recv_done=lambda arrival, dst_i=destination_index, w=wave: deliver(dst_i, w, arrival),
+                    on_send_done=dispatched,
+                    on_recv_done=delivered,
                 )
                 return
             received_after = []
@@ -289,12 +369,12 @@ class WaveGroup:
                     source, destination, payload))
                 previous = ready
                 for hop_index, hop in enumerate(message.hops):
+                    completion: _OnCompletion = {"on_complete": dispatched} if hop_index == 0 else {}
                     service = engine.submit(
                         f"{prefix}:hop{hop_index}:service", hop.demand,
                         after=(previous,), owner=owner, coupled=True,
                         native_hook=hop_index == 0,
-                        on_complete=((lambda arrival: send_done(index, arrival))
-                                     if hop_index == 0 else None),
+                        **completion,
                     )
                     previous = engine.submit(
                         f"{prefix}:hop{hop_index}:arrival", after=(service,),
@@ -302,17 +382,17 @@ class WaveGroup:
                 received_after.append(previous)
                 if not message.hops:
                     engine.submit(prefix + ":done", after=(ready,), owner=owner,
-                                  on_complete=lambda arrival: send_done(index, arrival),
+                                  on_complete=dispatched,
                                   native_hook=True)
             else:
                 engine.submit(prefix + ":done", after=(ready,), owner=owner,
-                              on_complete=lambda arrival: send_done(index, arrival),
+                              on_complete=dispatched,
                               native_hook=True)
             engine.submit(
                 prefix + ":received",
                 after=tuple(received_after) + (initial[destination],),
                 owner=owner,
-                on_complete=lambda arrival: deliver(destination_index, wave, arrival),
+                on_complete=delivered,
                 native_hook=True,
             )
 
@@ -341,21 +421,26 @@ class WavePlan:
     startup_rounds: int | None = None
 
     @property
-    def ranks(self):
+    def ranks(self) -> tuple[int, ...]:
         return tuple(sorted({rank for group in self.groups for rank in group.ranks}))
 
-    def start(self, engine, name, ready, *, owner=""):
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event:
         from .ring_pairwise import _joint_complete
+
+        if TYPE_CHECKING:
+            assert isinstance(engine, Engine)
 
         events = self.start_participants(
             engine, name, {rank: ready for rank in self.ranks}, owner=owner)
         return _joint_complete(engine, name, events.values(), ready, owner)
 
-    def start_participants(self, engine, name, ready_by_rank, *, owner=""):
+    def start_participants(
+        self, engine: Engine, name: str, ready_by_rank: Mapping[int, Event], *, owner: str = "",
+    ) -> dict[int, Event]:
         from .ring_pairwise import _ready_by_rank
 
         _ready_by_rank(self.ranks, ready_by_rank)
-        events = {}
+        events: dict[int, Event] = {}
         for index, group in enumerate(self.groups):
             part = group.start_participants(
                 engine, f"{name}:group{index}",
@@ -372,10 +457,16 @@ class WavePlan:
             raise ModelingError("startup_waves_group_completion_missing")
         return events
 
-    def validate_path_model(self, path_model) -> None:
+    def validate_path_model(self, path_model: str | None) -> None:
         if path_model is not None:
             raise ModelingError(
                 f"startup_waves_path_model_unsupported:{path_model}")
+
+
+def _require_wave_plan(plan: _RecipeValue) -> WavePlan:
+    if isinstance(plan, WavePlan):
+        return plan
+    raise ModelingError("startup_waves_requires_wave_plan")
 
 
 @dataclass(frozen=True)
@@ -384,7 +475,7 @@ class StartupWaves:
 
     algorithm = "startup_waves"
 
-    def lower(self, context):
+    def lower(self, context: RecipeContext) -> KernelProgram:
         from mindie_agent.sim.prediction.program.stages import KernelProgram, Stage
 
         if any(amount for role, amount in context.native_work.items()
@@ -394,44 +485,41 @@ class StartupWaves:
             if not context.native_work.get("link"):
                 return KernelProgram((), minimum_ms=context.minimum_ms)
             raise ModelingError("startup_waves_requires_bound_topology")
-        plan = context.collective_plan()
-        rounds = getattr(plan, "startup_rounds", None)
+        plan = _require_wave_plan(context.collective_plan())
+        rounds = plan.startup_rounds
         if rounds is None:
             raise ModelingError("startup_waves_requires_resolved_startup_rounds")
-        raw_options = getattr(context, "transport_options", None)
+        raw_options = context.transport_options
         options = (
-            TransportOptions.from_mapping(raw_options)
-            if raw_options is not None else None
+            raw_options if isinstance(raw_options, TransportOptions)
+            else TransportOptions.from_mapping(normalize_json(raw_options))
         )
 
-        def _pick(group, attr: str, default):
-            val = getattr(options, attr, None)
-            if val is not None and (attr != "hop_startup_us" or val):
-                return val
-            return getattr(group, attr, default)
-
+        hop_startup = Slot.of(options.hop_startup_us) if options.hop_startup_us else EMPTY_SLOT
         groups = tuple(
             WaveGroup(
                 group.ranks, group.volumes, rounds, group.topology,
                 peer_traffic=group.peer_traffic,
-                max_inflight_per_rank=_pick(group, "max_inflight_per_rank", DEFAULT_MAX_INFLIGHT),
-                chunk_bytes=_pick(group, "chunk_bytes", None),
-                hop_startup_us=_pick(group, "hop_startup_us", 0.0),
-                receive_capacity_bytes_per_peer=_pick(
-                    group, "receive_capacity_bytes_per_peer", None
-                ),
-                receive_buffer_id=_pick(group, "receive_buffer_id", None),
+                max_inflight_per_rank=(options.max_inflight_per_rank.value
+                                       if options.max_inflight_per_rank.present else group.max_inflight_per_rank),
+                chunk_bytes=options.chunk_bytes.value if options.chunk_bytes.present else group.chunk_bytes,
+                hop_startup_us=hop_startup.value_or(group.hop_startup_us),
+                receive_capacity_bytes_per_peer=(options.receive_capacity_bytes_per_peer.value
+                                                 if options.receive_capacity_bytes_per_peer.present
+                                                 else group.receive_capacity_bytes_per_peer),
+                receive_buffer_id=(options.receive_buffer_id.value if options.receive_buffer_id.present
+                                   else group.receive_buffer_id),
                 max_physical_chunks=(
-                    options.max_physical_chunks
-                    if options is not None
-                    else getattr(group, "max_physical_chunks", DEFAULT_MAX_PHYSICAL_CHUNKS)
+                    (options.max_physical_chunks.value if options.max_physical_chunks.present else None)
+                    if raw_options is not None
+                    else group.max_physical_chunks
                 ),
             )
-            for group in getattr(plan, "groups", ())
+            for group in plan.groups
         )
         return KernelProgram(
-            (Stage("startup_waves", program=WavePlan(
-                getattr(plan, "family", "alltoall"), groups, rounds)),),
+            (Stage("startup_waves", program=Slot.of(WavePlan(
+                plan.family, groups, rounds))),),
             minimum_ms=context.minimum_ms)
 
 

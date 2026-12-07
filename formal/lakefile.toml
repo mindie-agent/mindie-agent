@@ -1,0 +1,8 @@
+name = "MindIESimSpec"
+defaultTargets = ["MindIESimSpec", "AxiomCheck"]
+
+[[lean_lib]]
+name = "MindIESimSpec"
+
+[[lean_lib]]
+name = "AxiomCheck"

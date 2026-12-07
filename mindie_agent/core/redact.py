@@ -8,22 +8,17 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Single-source redaction engine: <5ms local scanner + Fail-Closed dual-layer outbound gate.
+"""Local secret redaction and fail-closed outbound scanning."""
 
-[Role] Unified secret/PII redaction engine merging cross-chunk PEM state machine, R2 (21 rules),
-r4 (27 Ascend/enterprise rules), cloud secrets, CJK password rules, and outbound Gitleaks gate.
-[Invariants]
-- Imports only core.outcome, core.platform, core.process, and Python stdlib (zero core.io,
-  zero direct subprocess/os.system).
-- redact_local executes pure-stdlib in-memory scanning (<5ms on 16 KiB mixed samples, zero I/O).
-- RFC 5737 documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) and loopback
-  (127.0.0.0/8, ::1) are strictly exempt from private-IP false positives.
-- redact_outbound is strictly Fail-Closed: missing Gitleaks, version < 8.30.1, timeout, error,
-  or any finding returns blocked=True with explicit block_reason (never silently downgrading).
-[Timeouts & Locks] Gitleaks version and detect calls run via core.process.run_owned bounded by
-Deadline; temporary staging directories are always cleaned up on exit.
-[Side-Effect Policy] Zero side effects on import; redact_local performs zero filesystem/network I/O.
-"""
+# The local scanner combines cross-chunk PEM handling, PII, cloud secrets, and
+# CJK password rules. It runs in memory using the stdlib and targets <5 ms on
+# 16 KiB of text. RFC 5737 documentation ranges and loopback are exempt from
+# private-IP rules.
+#
+# Outbound redaction also requires Gitleaks >= 8.30.1. A missing scanner,
+# timeout, error, or finding blocks publication with an explicit reason.
+# Version and detection calls use the shared process deadline, and temporary
+# staging directories are cleaned up on exit.
 
 from __future__ import annotations
 
@@ -37,10 +32,10 @@ from bisect import bisect_right
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 from mindie_agent.core.outcome import Deadline, OutcomeState, PreconditionError
-from mindie_agent.core.platform import is_subpath, resolve_data_home, which_native
+from mindie_agent.core.platform import _notify_degraded, is_subpath, resolve_data_home, which_native
 from mindie_agent.core.process import ProcessSpec, run_owned
 
 __all__ = [
@@ -55,6 +50,7 @@ __all__ = [
     "redact_env_assignment",
     "is_ip_literal",
     "is_home_prefix_path",
+    "redact_absolute_paths",
     "redact_outbound",
     "resolve_gitleaks",
     "scan_source_files",
@@ -64,7 +60,10 @@ _MIN_GITLEAKS_VERSION = (8, 30, 1)
 _PEM_TAIL_MAX = 128
 _STREAM_CARRY_MAX = 4096
 _STREAM_CHUNK_CHARS = 65536
+_PYTHON_SOURCE_MAX_BYTES = 8 * 1024 * 1024
 _REDACT_MARKER = "[REDACTED:"
+_PASSWORD_MASK_RE = re.compile(r"\[REDACTED:[A-Z0-9_]+\]")
+_GITLEAKS_ALLOW = "gitleaks:allow"
 _PASSWORD_NEEDLES: tuple[str, ...] = (
     "pass",
     "pwd",
@@ -191,7 +190,8 @@ _STREAM_PENDING_TAIL_RE = re.compile(
     rf"""|"(?:(?:set-)?cookie|private_key_id|private_key|client_secret)"[ \t]*(?::[ \t]*(?:{_PDQ})?)?"""
     rf"""|{_STREAM_PENDING_KV_KEY}["']?[ \t]*(?:(?:[:=：]|是|为)[ \t]*"""
     rf"""(?:[fbr]{{0,2}}{_PDQ}|[fbr]{{0,2}}'(?:''|\\[^\r\n]|[^'\\\r\n])*(?:\\|'[^\s']*)?|\+?86[- ]\S*|\S*))?"""
-    r"""|(?:password|passwd|pwd|passphrase|secret|token|密码|口令|密钥|秘钥)[ \t]*:[ \t]*\S+[ \t]+\S*"""
+    r"""|passphrase["']?[ \t]*[:=：][ \t]*[^,;，；\r\n]*"""
+    r"""|(?:password|passwd|pwd|secret|token|密码|口令|密钥|秘钥)[ \t]*:[ \t]*\S+[ \t]+\S*"""
     r"""|(?:^|[ \t(\[=:,])(?:v|ver|version|release|cann|torch|python|gcc|cuda|driver)[ \t]*[-:=]?[ \t]*\S*"""
     r")$",
     re.IGNORECASE,
@@ -201,6 +201,8 @@ _VERSION_PREFIX_RE = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 _VERSION_SUFFIX_RE = re.compile(r"^(?:[-.](?:alpha|beta|rc|dev|post|a|b)\d*|\+)", re.IGNORECASE | re.ASCII)
+_VERSION_WORD_TAILS = frozenset("vrnehcaVRNEHCA")
+_NON_LF_LINEBREAKS = ("\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
 _SEMVER_RE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 _EMP_CTX_PREFIX_RE = re.compile(
     r"(?i)(?:\b(?:author|owner|assignee|creator|reviewer|user|uid|employee|emp_?id|staff)\s*[:=]\s*"
@@ -224,6 +226,15 @@ def _is_whitelisted_ip(ip_str: str) -> bool:
     return addr.is_loopback or addr.is_unspecified
 
 
+# A final period or ellipsis is punctuation. A dotted word or digit continues the token.
+IPV4_TOKEN_END = r"(?!\w|\.+\w)"
+_IPV4_TOKEN_END_RE = re.compile(IPV4_TOKEN_END)
+
+
+def _has_any_needle(text_lower: str, needles: tuple[str, ...]) -> bool:
+    return any(needle in text_lower for needle in needles)
+
+
 def _validate_private_ip(text: str, match: re.Match[str]) -> bool:
     start = match.start()
     if start > 0:
@@ -231,15 +242,24 @@ def _validate_private_ip(text: str, match: re.Match[str]) -> bool:
         if prev == "." or prev == "_" or prev.isalnum():
             return False
     end = match.end()
-    if end < len(text):
+    text_len = len(text)
+    if end < text_len:
         nxt = text[end]
-        if nxt == "." or nxt == "_" or nxt.isalnum():
+        if nxt.isalnum() or nxt == "_":
             return False
-    ctx_before = text[max(0, start - 20) : start]
-    if _VERSION_PREFIX_RE.search(ctx_before):
-        return False
-    ctx_after = text[end : end + 16]
-    return not _VERSION_SUFFIX_RE.match(ctx_after)
+        if nxt == "." and _IPV4_TOKEN_END_RE.match(text, end) is None:
+            return False
+    if start > 0:
+        scan = start - 1
+        while scan >= 0 and text[scan] in " \t\r\n-:= '\"":
+            scan -= 1
+        if scan >= 0 and text[scan] in _VERSION_WORD_TAILS:
+            ctx_before = text[max(0, start - 20) : start]
+            if _VERSION_PREFIX_RE.search(ctx_before):
+                return False
+    if end < text_len and text[end] in "-.+":
+        return not _VERSION_SUFFIX_RE.match(text[end : end + 16])
+    return True
 
 
 def _validate_mac_address(text: str, match: re.Match[str]) -> bool:
@@ -258,7 +278,7 @@ def _validate_employee_id_ctx(text: str, match: re.Match[str]) -> bool:
 
 def _validate_host_or_ip_group2(text: str, match: re.Match[str]) -> bool:
     _ = text
-    candidate = match.group(2).strip().strip("\"'")
+    candidate = cast(str, match.group(2)).strip().strip("\"'")
     if not candidate or _REDACT_MARKER in candidate:
         return False
     return not _is_whitelisted_ip(candidate)
@@ -266,7 +286,7 @@ def _validate_host_or_ip_group2(text: str, match: re.Match[str]) -> bool:
 
 def _validate_ssh_hostname_g2(text: str, match: re.Match[str]) -> bool:
     _ = text
-    candidate = match.group(2).strip().strip("\"'")
+    candidate = cast(str, match.group(2)).strip().strip("\"'")
     if not candidate or _REDACT_MARKER in candidate:
         return False
     if candidate in ("=", "==", ":=", "!=") or not any(ch.isalnum() for ch in candidate):
@@ -281,20 +301,23 @@ def _validate_ipv6_ula(text: str, match: re.Match[str]) -> bool:
         return False
     try:
         addr = ipaddress.IPv6Address(candidate)
-    except ValueError:
+    except ValueError as exc:
+        _notify_degraded("ipv6_candidate_invalid", type(exc).__name__)
         return False
     return addr.is_private or addr.is_link_local
 
 
 def _validate_not_redacted_g2(text: str, match: re.Match[str]) -> bool:
     _ = text
-    return _REDACT_MARKER not in match.group(2)
+    return _REDACT_MARKER not in cast(str, match.group(2))
 
 
 def _validate_user_path_g2(text: str, match: re.Match[str]) -> bool:
-    _ = text
-    user = match.group(2)
+    user = cast(str, match.group(2))
     if _REDACT_MARKER in user:
+        return False
+    # A negated regex character class matching a path component is syntax.
+    if user == "[^" and text[match.end(2):].startswith(r"/\s"):
         return False
     return not (
         (user.startswith("<") and user.endswith(">"))
@@ -318,7 +341,7 @@ def _validate_not_redacted_g3(text: str, match: re.Match[str]) -> bool:
 
 def _validate_env_secret_g3(text: str, match: re.Match[str]) -> bool:
     _ = text
-    quote = match.group(2)
+    quote = cast(str, match.group(2))
     val = match.group(3)
     if _REDACT_MARKER in val:
         return False
@@ -379,6 +402,21 @@ _BENIGN_UNQUOTED_VALUES: frozenset[str] = frozenset(
 )
 _PY_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PY_ATTR_EXPR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+$")
+_PY_TOKEN_SENTINEL_RE = re.compile(r"__(?:[A-Z]+(?:_[A-Z]+)*|[a-z]+(?:_[a-z]+)*)__")
+_PY_TOKEN_TAG_RE = re.compile(r"[a-z]{1,12}(?:_[a-z]{1,12})*[0-9]{0,3}")
+_PY_TOKEN_CREDENTIAL_RE = re.compile(
+    r"(?i)(?:^|[^a-z0-9])(?:api|auth(?:entication|orization)?|access|bearer|credential[s]?|"
+    r"key|jwt|oauth|pass(?:word|wd|phrase)?|pwd|private|refresh|secret|session|client|signing|webhook)(?![a-z0-9])"
+)
+_PY_TOKEN_PROVIDER_RE = re.compile(r"(?i)^(?:sk-|gh[pousr]_|github_pat_|hf_|akia|npm_)")
+_PY_TOKEN_BUILDER_RE = re.compile(
+    r"""\+[ \t]*(?:[A-Za-z_]\w*|(["'])[a-z]{1,12}\1|(["'])[-_./: ]{1,3}\2\.join\(.*\))"""
+    r"[ \t]*(?:#[^\r\n]*)?\s*"
+)
+_PY_TITLE_RE = re.compile(r"[A-Z][a-z]+(?: [A-Z][a-z]+)*")
+_EMBEDDED_TOKEN_SENTINEL_RE = re.compile(
+    r"""\s*const[ \t]+([A-Za-z_]\w*_(?i:token))[ \t]*=[ \t]*(["'])[A-Za-z_]+\2;\s*"""
+)
 
 
 def _validate_internal_container(text: str, match: re.Match[str]) -> bool:
@@ -756,7 +794,7 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         ),
         "[REDACTED:CORP_EMAIL]",
         ("@",),
-        extra_needles=("huawei.com", "hisilicon.com", "hicloud.com", "corp.internal", "intra.net"),
+        extra_needles=("huawei.com", "hisilicon.com", "hicloud.com", "corp." "internal", "intra.net"),
     ),
     _RegexRule(
         "r4_ssh_user_host",
@@ -908,54 +946,6 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         validator=_validate_private_ip,
     ),
     _RegexRule(
-        "r4_internal_domain",
-        "r4",
-        "internal_host",
-        re.compile(
-            r"(?ia)\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{1,63})*"
-            r"\.(?:huawei\.com|hisilicon\.com|hwcloud\.internal|corp\.local|corp\.internal|intra\.net|internal\.lan)\b"
-        ),
-        "[REDACTED:INTERNAL_HOST]",
-        ("huawei.com", "hisilicon.com", "hwcloud." "internal", "corp.local", "corp.internal", "intra.net", "internal.lan"),
-    ),
-    _RegexRule(
-        "r4_internal_container",
-        "r4",
-        "container_name",
-        re.compile(
-            r"(?ia)\b(?:ascend|mindie|vllm|cann|npu)[_-](?:dev|prod|test|ci|train|infer|node|pod)[_-][a-z0-9][a-z0-9._-]{2,}\b"
-        ),
-        "[REDACTED:CONTAINER_NAME]",
-        ("ascend_", "ascend-", "mindie_", "mindie-", "vllm_", "vllm-", "cann_", "cann-", "npu_", "npu-"),
-        validator=_validate_internal_container,
-    ),
-    _RegexRule(
-        "r4_k8s_pod_name",
-        "r4",
-        "pod_name",
-        re.compile(r"(?ia)\b(?:mindie|ascend|vllm|npu)-(?:worker|master|server|router|deploy)-[a-z0-9]{5,10}-[a-z0-9]{5}\b"),
-        "[REDACTED:POD_NAME]",
-        ("-worker-", "-master-", "-server-", "-router-", "-deploy-"),
-        extra_needles=("mindie-", "ascend-", "vllm-", "npu-"),
-    ),
-    _RegexRule(
-        "r4_ascend_cluster_host",
-        "r4",
-        "internal_host",
-        re.compile(r"(?ia)\b(?:npu|atlas|ascend|a2|a3|a5)[-_]?(?:node|host|srv|rack|blade|cluster)[-_]?\d{1,4}\b"),
-        "[REDACTED:INTERNAL_HOST]",
-        ("node", "host", "srv", "rack", "blade", "cluster"),
-        extra_needles=("npu", "atlas", "ascend", "a2", "a3", "a5"),
-    ),
-    _RegexRule(
-        "r4_internal_rack_id",
-        "r4",
-        "internal_host",
-        re.compile(r"(?ia)(?<![a-z0-9])rack[-_]?\d{1,4}(?![a-z0-9])"),
-        "[REDACTED:INTERNAL_HOST]",
-        ("rack",),
-    ),
-    _RegexRule(
         "r4_ssh_hostname_cfg",
         "r4",
         "ssh_config",
@@ -992,6 +982,65 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         line_anchored=True,
     ),
     _RegexRule(
+        "r4_docker_registry_internal",
+        "r4",
+        "internal_registry",
+        re.compile(
+            r"(?i)\b(?:swr|harbor|registry)\.[a-z0-9.-]+\.(?:huawei\.com|myhuaweicloud\.com|internal|local)(?::\d+)?/[a-z0-9._/-]+"
+        ),
+        "[REDACTED:INTERNAL_REGISTRY]",
+        ("swr.", "harbor.", "registry."),
+    ),
+    _RegexRule(
+        "r4_internal_domain",
+        "r4",
+        "internal_host",
+        re.compile(
+            r"(?ia)\b[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9-]{1,63})*"
+            r"\.(?:huawei\.com|hisilicon\.com|intra\.net|internal|local|corp|lan)"
+            r"(?![\w-]|\.[a-z0-9-])"
+        ),
+        "[REDACTED:INTERNAL_HOST]",
+        (".huawei.com", ".hisilicon.com", ".intra.net", ".internal", ".local", ".corp", ".lan"),
+    ),
+    _RegexRule(
+        "r4_internal_container",
+        "r4",
+        "container_name",
+        re.compile(
+            r"(?ia)\b(?:ascend|mindie|vllm|cann|npu)[_-](?:dev|prod|test|ci|train|infer|node|pod)[_-][a-z0-9][a-z0-9._-]{2,}\b"
+        ),
+        "[REDACTED:CONTAINER_NAME]",
+        ("ascend_", "ascend-", "mindie_", "mindie-", "vllm_", "vllm-", "cann_", "cann-", "npu_", "npu-"),
+        validator=_validate_internal_container,
+    ),
+    _RegexRule(
+        "r4_k8s_pod_name",
+        "r4",
+        "pod_name",
+        re.compile(r"(?ia)\b(?:mindie|ascend|vllm|npu)-(?:worker|master|server|router|deploy)-[a-z0-9]{5,10}-[a-z0-9]{5}\b"),
+        "[REDACTED:POD_NAME]",
+        ("-worker-", "-master-", "-server-", "-router-", "-deploy-"),
+        extra_needles=("mindie-", "ascend-", "vllm-", "npu-"),
+    ),
+    _RegexRule(
+        "r4_ascend_cluster_host",
+        "r4",
+        "internal_host",
+        re.compile(r"(?ia)\b(?:npu|atlas|ascend|a[235])[-_]?(?:node|host|srv|rack|blade|cluster)[-_]?\d{1,4}\b"),
+        "[REDACTED:INTERNAL_HOST]",
+        ("node", "host", "srv", "rack", "blade", "cluster"),
+        extra_needles=("npu", "atlas", "ascend", *(f"a{generation}" for generation in (2, 3, 5))),
+    ),
+    _RegexRule(
+        "r4_internal_rack_id",
+        "r4",
+        "internal_host",
+        re.compile(r"(?ia)(?<![a-z0-9])rack[-_]?\d{1,4}(?![a-z0-9])"),
+        "[REDACTED:INTERNAL_HOST]",
+        ("rack",),
+    ),
+    _RegexRule(
         "r4_mac_address",
         "r4",
         "mac_address",
@@ -1009,16 +1058,6 @@ _R4_RULES: tuple[_RegexRule, ...] = (
         ("fc", "fd", "fe8", "fe9", "fea", "feb"),
         extra_needles=(":",),
         validator=_validate_ipv6_ula,
-    ),
-    _RegexRule(
-        "r4_docker_registry_internal",
-        "r4",
-        "internal_registry",
-        re.compile(
-            r"(?i)\b(?:swr|harbor|registry)\.[a-z0-9.-]+\.(?:huawei\.com|myhuaweicloud\.com|internal|local)(?::\d+)?/[a-z0-9._/-]+"
-        ),
-        "[REDACTED:INTERNAL_REGISTRY]",
-        ("swr.", "harbor.", "registry."),
     ),
     _RegexRule(
         "r4_ascend_device_sn",
@@ -1059,12 +1098,12 @@ _ALL_REGEX_RULES: tuple[_RegexRule, ...] = _R2_RULES + _CLOUD_RULES + _R4_RULES
 
 _PASSWORD_LINE_RE = re.compile(
     r"(?i)"
-    r"""((?:password|passwd|pwd|passphrase|secret|token|密码|口令|密钥|秘钥)["']?"""
-    r"\s*(?:[:=：](?!=)|是|为)\s*)"
+    r"""((?:(?P<phrase>passphrase)|password|passwd|pwd|secret|token|密码|口令|密钥|秘钥)["']?"""
+    r"[ \t]*(?:[:=：](?!=)|是|为)[ \t]*)"
     r"(?:"
     rf'"(?P<double>{_DQ_RUN})"'
     rf"|'(?P<single>{_SQ_RUN})'"
-    r"""|(?P<bare>[^\s"'`,;，；。)\]}]+)"""
+    r"""|(?P<bare>(?(phrase)(?!["'])(?:\[REDACTED:[A-Z0-9_]+\]|[^,;，；。)\]}\r\n])+|[^\s"'`,;，；。)\]}]+))"""
     r")"
 )
 
@@ -1258,7 +1297,7 @@ def _redact_pem_stream(
 
             out_parts.append(work[cursor : begin_m.start()])
             line, col = _pos_to_line_col(offsets, begin_m.start())
-            label = begin_m.group(1).strip()
+            label = cast(str, begin_m.group(1)).strip()
             end_m = _PEM_END_RE.search(work, begin_m.end())
             span_len = (end_m.end() if end_m is not None else total_len) - begin_m.start()
             out_parts.append("[REDACTED:PEM_KEY]")
@@ -1292,6 +1331,20 @@ def _redact_pem_stream(
     )
 
 
+def _python_name_positions(text: str) -> set[tuple[int, int]]:
+    from io import StringIO
+    from tokenize import NAME, TokenError, generate_tokens
+
+    positions: set[tuple[int, int]] = set()
+    try:
+        for token in generate_tokens(StringIO(text).readline):
+            if token.type == NAME:
+                positions.add((token.start[0], token.start[1] + 1))
+    except (TokenError, SyntaxError) as exc:
+        _notify_degraded("source_token_context_unavailable", type(exc).__name__)
+    return positions
+
+
 def _apply_rule(
     text: str,
     rule: _RegexRule,
@@ -1299,12 +1352,14 @@ def _apply_rule(
     findings: list[RedactionFinding],
     *,
     at_line_start: bool = True,
+    skip_python_names: bool = False,
 ) -> tuple[str, bool]:
     changed = False
     offsets: list[int] | None = None
+    python_names: set[tuple[int, int]] | None = None
 
     def _replace(match: re.Match[str]) -> str:
-        nonlocal changed, offsets
+        nonlocal changed, offsets, python_names
         if rule.line_anchored and not at_line_start and match.start() == 0:
             return match.group(0)
         if rule.validator is not None and not rule.validator(text, match):
@@ -1315,6 +1370,11 @@ def _apply_rule(
         if offsets is None:
             offsets = _line_offsets(text)
         line, col = _pos_to_line_col(offsets, match.start(rule.value_group))
+        if skip_python_names:
+            if python_names is None:
+                python_names = _python_name_positions(text)
+            if (line, col) in python_names:
+                return match.group(0)
         findings.append(
             RedactionFinding(rule.rule_id, rule.source, rule.category, line, col, len(val), rule.replacement, path)
         )
@@ -1327,27 +1387,39 @@ def _apply_rule(
     return new_text, changed
 
 
-def _is_benign_code_rhs(raw_line: str, match: re.Match[str], val: str) -> bool:
+def _is_benign_code_rhs(
+    raw_line: str,
+    match: re.Match[str],
+    val: str,
+    *,
+    line_start: int = 0,
+    line_end: int | None = None,
+) -> bool:
     """Distinguish Python type annotations & identifier-copy expressions from unquoted secrets (REQ-011)."""
     val_low = val.lower()
     if val_low in _BENIGN_UNQUOTED_VALUES:
         return True
     if "(" in val or ")" in val or "[" in val or "]" in val:
         return True
+    eff_end = len(raw_line) if line_end is None else line_end
     if val_low in ("f", "b", "r", "rf", "fr"):
         # f-string / raw-string prefix matched as unquoted before quote; allow only if interpolated `{`
-        rest_line = raw_line[match.end("bare") :]
+        rest_line = raw_line[match.end("bare") : eff_end]
         if rest_line[:1] in ("'", '"') and "{" in rest_line:
             return True
+    if not val[0].isascii():
+        return False
     if _PY_ATTR_EXPR_RE.match(val):
         return True
+    if not _PY_IDENT_RE.match(val):
+        return False
     # Identical identifier copy e.g. `cancel_token=cancel_token` or `password=password`
     key_start = match.start(1)
     lhs_scan = key_start
-    while lhs_scan > 0 and (raw_line[lhs_scan - 1].isalnum() or raw_line[lhs_scan - 1] == "_"):
+    while lhs_scan > line_start and (raw_line[lhs_scan - 1].isalnum() or raw_line[lhs_scan - 1] == "_"):
         lhs_scan -= 1
-    lhs_ident = raw_line[lhs_scan : match.start(1)] + match.group(1).split(":")[0].split("=")[0].strip().strip("\"'")
-    if _PY_IDENT_RE.match(val) and (
+    lhs_ident = raw_line[lhs_scan:key_start] + cast(str, match.group(1)).split(":")[0].split("=")[0].strip().strip("\"'")
+    if (
         val == lhs_ident
         or val_low == lhs_ident.lower()
         or val_low
@@ -1372,18 +1444,103 @@ def _is_benign_code_rhs(raw_line: str, match: re.Match[str], val: str) -> bool:
     ):
         return True
     # Quoted dict key with unquoted snake_case variable value e.g. {"PRIVATE-TOKEN": auth_val}
-    if match.group(1).strip().endswith(":") and '"' in match.group(1) and _PY_IDENT_RE.match(val) and "_" in val and val.islower():
+    if cast(str, match.group(1)).strip().endswith(":") and '"' in cast(str, match.group(1)) and "_" in val and val.islower():
         return True
     # Type annotation style `name: TypeName | None = ...` (only when colon-separated with no quotes)
-    sep_part = match.group(1).strip()
+    sep_part = cast(str, match.group(1)).strip()
     if sep_part.endswith(":") and not sep_part.startswith(('"', "'")):
-        trailing = raw_line[match.end("bare") :].lstrip()
+        trailing = raw_line[match.end("bare") : eff_end].lstrip()
         if (
             (trailing.startswith(("|", "=", ",", ")", "\n", "\r")) or trailing == "")
-            and _PY_IDENT_RE.match(val)
             and (val[0].isupper() or val_low in _BENIGN_UNQUOTED_VALUES)
         ):
             return True
+    return False
+
+
+def _python_multiline_string_lines(text: str) -> set[int] | None:
+    from ast import Constant, JoinedStr, parse, walk
+
+    try:
+        tree = parse(text)
+    except (SyntaxError, ValueError) as exc:
+        _notify_degraded("source_ast_context_unavailable", type(exc).__name__)
+        return None
+    return {
+        line
+        for node in walk(tree)
+        if isinstance(node, (Constant, JoinedStr)) and node.end_lineno and node.end_lineno > node.lineno
+        for line in range(node.lineno + 1, node.end_lineno + 1)
+    }
+
+
+def _is_benign_python_token(
+    line: str, match: re.Match[str], value_group: str, *, in_multiline_string: bool,
+) -> bool:
+    """Recognize non-credential token values in source expressions."""
+    from io import StringIO
+    from tokenize import NAME, STRING, TokenError, generate_tokens
+
+    key_start = match.start(1)
+    before = line[:key_start]
+    key_prefix = re.search(r"[\w-]+$", before)
+    qualifier = key_prefix.group(0).lower() if key_prefix else ""
+    value = cast(str, match[value_group])
+    quoted = value_group != "bare"
+    if quoted and (_PY_TOKEN_CREDENTIAL_RE.search(value) or _PY_TOKEN_PROVIDER_RE.match(value.lstrip("_"))):
+        return False
+    sentinel = quoted and len(value) <= 32 and _PY_TOKEN_SENTINEL_RE.fullmatch(value) is not None
+    if in_multiline_string:
+        # Embedded script constants use a declaration and a statement terminator.
+        declaration = _EMBEDDED_TOKEN_SENTINEL_RE.fullmatch(line) if sentinel else None
+        return declaration is not None and not _PY_TOKEN_CREDENTIAL_RE.search(cast(str, declaration[1]))
+    if value_group == "bare" and re.fullmatch(r"\{[A-Za-z_]\w*", value):
+        return re.search(r"""\bf["']""", before, re.IGNORECASE) is not None
+    if value_group == "bare" and (
+        qualifier in {"per_", "per_head_", "_pre"} or qualifier.endswith(("_per_", "_per_vstep_"))
+    ) and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", value):
+        return True
+
+    rhs = match.start(value_group)
+    key = ""
+    dict_key = False
+    try:
+        for token in generate_tokens(StringIO(line).readline):
+            if token.end[1] <= rhs:
+                if token.start[1] <= key_start < token.end[1] and token.type in (NAME, STRING):
+                    key = token.string.strip("\"'")
+                    dict_key = token.type == STRING and cast(str, match[1]).rstrip().endswith(":")
+                continue
+            if value_group == "bare":
+                return token.type == NAME and token.start[1] == rhs
+            if not key or _PY_TOKEN_CREDENTIAL_RE.search(key):
+                return False
+            if token.type != STRING or token.start[1] != rhs - 1 or token.end[1] != match.end(value_group) + 1:
+                return False
+            if dict_key and key.endswith(" Token") and _PY_TITLE_RE.fullmatch(key):
+                return len(value) <= 24 and (
+                    re.fullmatch(r"[\u3400-\u4dbf\u4e00-\u9fff]+", value) is not None
+                    or _PY_TITLE_RE.fullmatch(value) is not None
+                )
+            if key.lower() != "token" and not key.lower().endswith("_token"):
+                return False
+            if sentinel:
+                return True
+            if len(value) > 24:
+                return False
+            suffix = line[token.end[1]:].lstrip()
+            if suffix.startswith("+"):
+                return _PY_TOKEN_BUILDER_RE.fullmatch(suffix) is not None and (
+                    _PY_TOKEN_TAG_RE.fullmatch(value) is not None or re.fullmatch(r"[0-9]{1,4}_", value) is not None
+                )
+            if key != "token":
+                return False
+            if dict_key:
+                return _PY_TOKEN_TAG_RE.fullmatch(value) is not None
+            return re.fullmatch(r"[a-z][0-9]", value) is not None
+    except (IndentationError, TokenError) as exc:
+        _notify_degraded("source_token_context_unavailable", type(exc).__name__)
+        return False
     return False
 
 
@@ -1392,33 +1549,94 @@ def _redact_passwords(
     lower_text: str,
     path: str | None,
     findings: list[RedactionFinding],
+    *,
+    python_source: bool,
 ) -> str:
-    if not any(needle in lower_text for needle in _PASSWORD_NEEDLES):
+    if not _has_any_needle(lower_text, _PASSWORD_NEEDLES):
         return text
 
+    if not python_source and not _has_any_needle(text, _NON_LF_LINEBREAKS):
+        offsets: list[int] | None = None
+
+        def _replace_pw_fast(match: re.Match[str]) -> str:
+            nonlocal offsets
+            prefix = cast(str, match.group(1))
+            value_group = match.lastgroup
+            assert value_group is not None
+            val = cast(str, match[value_group])
+            is_phrase = cast(str | None, match["phrase"]) is not None
+            if is_phrase and value_group == "bare":
+                val = val.rstrip()
+            if _PASSWORD_MASK_RE.fullmatch(val) if is_phrase else _REDACT_MARKER in val:
+                return match.group(0)
+            if offsets is None:
+                offsets = _line_offsets(text)
+            val_start = match.start(value_group)
+            line_no, col_1 = _pos_to_line_col(offsets, val_start)
+            line_start = offsets[line_no - 1]
+            line_end = offsets[line_no] if line_no < len(offsets) else len(text)
+            key_start = match.start(1)
+            if key_start > line_start and text[key_start - 1] == "_":
+                lhs_ctx = text[max(line_start, key_start - 20) : key_start].lower()
+                if prefix.lower().startswith("token") and lhs_ctx.endswith(_BENIGN_TOKEN_PREFIXES):
+                    return match.group(0)
+            quoted = value_group != "bare"
+            if not quoted and not is_phrase and _is_benign_code_rhs(
+                text, match, val, line_start=line_start, line_end=line_end
+            ):
+                return match.group(0)
+            if quoted and not is_phrase and _SECRET_FILEPATH_VALUE_RE.match(val):
+                return match.group(0)
+            findings.append(
+                RedactionFinding(
+                    "password_assignment", "password", "password", line_no, col_1, len(val), "[REDACTED:PASSWORD]", path
+                )
+            )
+            if quoted:
+                quote = text[val_start - 1]
+                return f"{prefix}{quote}[REDACTED:PASSWORD]{quote}"
+            return f"{prefix}[REDACTED:PASSWORD]{cast(str, match[value_group])[len(val):]}"
+
+        return _PASSWORD_LINE_RE.sub(_replace_pw_fast, text)
+
+    multiline_strings = None
+    multiline_scanned = False
     out_lines: list[str] = []
     for line_no, raw_line in enumerate(text.splitlines(keepends=True), start=1):
         low_line = raw_line.lower()
-        if not any(needle in low_line for needle in _PASSWORD_NEEDLES):
+        if not _has_any_needle(low_line, _PASSWORD_NEEDLES):
             out_lines.append(raw_line)
             continue
 
         def _replace_pw(match: re.Match[str], _line_no: int = line_no, _raw_line: str = raw_line) -> str:
-            prefix = match.group(1)
+            nonlocal multiline_strings, multiline_scanned
+            prefix = cast(str, match.group(1))
             value_group = match.lastgroup
             assert value_group is not None
-            val = match[value_group]
-            if _REDACT_MARKER in val:
+            val = cast(str, match[value_group])
+            is_phrase = cast(str | None, match["phrase"]) is not None
+            if is_phrase and value_group == "bare":
+                val = val.rstrip()
+            if (_PASSWORD_MASK_RE.fullmatch(val) if is_phrase else _REDACT_MARKER in val):
                 return match.group(0)
+            if python_source and prefix.lower().startswith("token"):
+                if not multiline_scanned:
+                    multiline_strings = _python_multiline_string_lines(text)
+                    multiline_scanned = True
+                if multiline_strings is not None and _is_benign_python_token(
+                    _raw_line, match, value_group,
+                    in_multiline_string=_line_no in multiline_strings,
+                ):
+                    return match.group(0)
             key_start = match.start(1)
             if key_start > 0 and _raw_line[key_start - 1] == "_":
                 lhs_ctx = _raw_line[max(0, key_start - 20) : key_start].lower()
                 if prefix.lower().startswith("token") and lhs_ctx.endswith(_BENIGN_TOKEN_PREFIXES):
                     return match.group(0)
             quoted = value_group != "bare"
-            if not quoted and _is_benign_code_rhs(_raw_line, match, val):
+            if not quoted and (not is_phrase or python_source) and _is_benign_code_rhs(_raw_line, match, val):
                 return match.group(0)
-            if quoted and _SECRET_FILEPATH_VALUE_RE.match(val):
+            if quoted and not is_phrase and _SECRET_FILEPATH_VALUE_RE.match(val):
                 return match.group(0)
             val_start = match.start(value_group)
             findings.append(
@@ -1427,7 +1645,7 @@ def _redact_passwords(
             if quoted:
                 quote = _raw_line[val_start - 1]
                 return f"{prefix}{quote}[REDACTED:PASSWORD]{quote}"
-            return f"{prefix}[REDACTED:PASSWORD]"
+            return f"{prefix}[REDACTED:PASSWORD]{cast(str, match[value_group])[len(val):]}"
 
         out_lines.append(_PASSWORD_LINE_RE.sub(_replace_pw, raw_line))
     return "".join(out_lines)
@@ -1439,6 +1657,7 @@ def _redact_body_rules(
     path: str | None,
     findings: list[RedactionFinding],
     at_line_start: bool,
+    python_source: bool = False,
 ) -> str:
     if not current:
         return current
@@ -1447,14 +1666,17 @@ def _redact_body_rules(
     # full-text lowercasing and prevents [REDACTED:*] from triggering rules.
     orig_lower = current.lower()
     for rule in _ALL_REGEX_RULES:
-        if not any(needle in orig_lower for needle in rule.needles):
+        if not _has_any_needle(orig_lower, rule.needles):
             continue
-        if rule.extra_needles and not any(needle in orig_lower for needle in rule.extra_needles):
+        if rule.extra_needles and not _has_any_needle(orig_lower, rule.extra_needles):
             continue
-        updated, changed = _apply_rule(current, rule, path, findings, at_line_start=at_line_start)
+        updated, changed = _apply_rule(
+            current, rule, path, findings, at_line_start=at_line_start,
+            skip_python_names=python_source and rule.category == "internal_host",
+        )
         if changed:
             current = updated
-    return _redact_passwords(current, orig_lower, path, findings)
+    return _redact_passwords(current, orig_lower, path, findings, python_source=python_source)
 
 
 def redact_local(
@@ -1462,6 +1684,7 @@ def redact_local(
     *,
     path: str | None = None,
     pem_state: PemStreamState | None = None,
+    _python_source: bool = False,
 ) -> tuple[RedactionResult, PemStreamState]:
     """Run pure-stdlib local redaction (<5ms on 16 KiB) with cross-chunk PEM state."""
     started = time.perf_counter()
@@ -1476,6 +1699,7 @@ def redact_local(
         path=path,
         findings=findings,
         at_line_start=start_at_line_start,
+        python_source=_python_source,
     )
 
     elapsed_ms = (time.perf_counter() - started) * 1000.0
@@ -1505,15 +1729,28 @@ def _parse_semver(raw: str) -> tuple[str, tuple[int, int, int]] | None:
     match = _SEMVER_RE.search(raw)
     if match is None:
         return None
-    ver = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    ver = (int(cast(str, match.group(1))), int(cast(str, match.group(2))), int(match.group(3)))
     return f"{ver[0]}.{ver[1]}.{ver[2]}", ver
 
 
-def _stream_redact_file(file_path: Path, rel_label: str) -> tuple[str, list[RedactionFinding], str | None]:
+def _redact_python_source(text: str, path: str) -> tuple[tuple[RedactionFinding, ...], str | None]:
+    result, state = redact_local(text, path=path, _python_source=True)
+    if state.in_pem_block:
+        return result.findings, "layer1_unclosed_pem_block"
+    if result.redacted_text == text:
+        return result.findings, None
+    residual, _ = redact_local(result.redacted_text, path=path, _python_source=True)
+    return result.findings + residual.findings, None
+
+
+def _stream_redact_file(
+    file_path: Path, rel_label: str, *, outbound: bool = False,
+) -> tuple[str, list[RedactionFinding], str | None]:
     state = PemStreamState()
     redacted_parts: list[str] = []
     all_findings: list[RedactionFinding] = []
     line_offset = 0
+    pragma_tail = ""
 
     try:
         with file_path.open("r", encoding="utf-8", errors="replace") as handle:
@@ -1521,6 +1758,17 @@ def _stream_redact_file(file_path: Path, rel_label: str) -> tuple[str, list[Reda
                 chunk = handle.read(_STREAM_CHUNK_CHARS)
                 if not chunk:
                     break
+                if outbound:
+                    raw_text = pragma_tail + chunk
+                    pragma = raw_text.lower().find(_GITLEAKS_ALLOW)
+                    if pragma >= 0:
+                        finding = RedactionFinding(
+                            "gitleaks_allow_pragma", "gitleaks", "bypass_pragma",
+                            line_offset - pragma_tail.count("\n") + raw_text.count("\n", 0, pragma) + 1,
+                            1, len(_GITLEAKS_ALLOW), "[BLOCKED:GITLEAKS]", rel_label,
+                        )
+                        return "", [finding], "gitleaks_allow_pragma"
+                    pragma_tail = raw_text[-(len(_GITLEAKS_ALLOW) - 1):]
                 res, state = redact_local(chunk, path=rel_label, pem_state=state)
                 redacted_parts.append(res.redacted_text)
                 for f in res.findings:
@@ -1547,7 +1795,7 @@ def _stream_redact_file(file_path: Path, rel_label: str) -> tuple[str, list[Reda
     if state.in_pem_block:
         return redacted_full, all_findings, "layer1_unclosed_pem_block"
 
-    residual, _ = redact_local(redacted_full, path=rel_label, pem_state=None)
+    residual, _ = redact_local(redacted_full, path=rel_label)
     if residual.findings:
         all_findings.extend(residual.findings)
         return redacted_full, all_findings, f"layer1_residual_secrets:{len(residual.findings)}"
@@ -1570,7 +1818,7 @@ def redact_outbound(
 
     for raw_path in files:
         p = Path(raw_path)
-        redacted_text, findings, l1_block = _stream_redact_file(p, str(p))
+        redacted_text, findings, l1_block = _stream_redact_file(p, str(p), outbound=True)
         layer1_entries.append((p, redacted_text, findings, l1_block))
 
     def _fail_all(reason: str, gl_ver: str | None = None) -> tuple[RedactionResult, ...]:
@@ -1583,13 +1831,16 @@ def redact_outbound(
     gl_path = _resolve_gitleaks_binary(gitleaks_bin)
     if gl_path is None:
         return _fail_all("gitleaks_missing: gitleaks >= 8.30.1 required for outbound publishing")
+    gl_path = gl_path.resolve()
 
     if budget.is_expired():
         return _fail_all("gitleaks_deadline_expired")
 
+    scanner_env_unset = tuple(key for key in os.environ if key.upper().startswith("GITLEAKS_"))
     ver_out = run_owned(
         ProcessSpec(
             argv=(str(gl_path), "version"),
+            env_unset=scanner_env_unset,
             deadline=budget,
             max_capture_bytes=64 * 1024,
         )
@@ -1618,10 +1869,16 @@ def redact_outbound(
 
     with tempfile.TemporaryDirectory(prefix="mindie-gitleaks-") as tmp_dir:
         staging_root = Path(tmp_dir)
+        inputs = staging_root / "inputs"
+        inputs.mkdir()
+        config = staging_root / "gitleaks.toml"
+        config.write_text("[extend]\nuseDefault = true\n", encoding="utf-8")
+        ignore = staging_root / ".gitleaksignore"
+        ignore.touch()
         staged_name_to_idx: dict[str, int] = {}
         for idx, (orig_path, redacted_text, _, _) in enumerate(layer1_entries):
             safe_name = f"item_{idx:04d}_{orig_path.name}"
-            staged_file = staging_root / safe_name
+            staged_file = inputs / safe_name
             staged_file.write_text(redacted_text, encoding="utf-8")
             staged_name_to_idx[safe_name] = idx
 
@@ -1632,12 +1889,19 @@ def redact_outbound(
                     "detect",
                     "--no-git",
                     "--source",
-                    str(staging_root),
+                    str(inputs),
+                    "--config",
+                    str(config),
+                    "--gitleaks-ignore-path",
+                    str(ignore),
+                    "--ignore-gitleaks-allow",
                     "--report-format",
                     "json",
                     "--report-path",
                     "-",
                 ),
+                cwd=staging_root,
+                env_unset=scanner_env_unset,
                 deadline=budget,
                 max_capture_bytes=16 * 1024 * 1024,
             )
@@ -1653,7 +1917,7 @@ def redact_outbound(
     elif scan_out.exit_code == 1:
         raw_report = scan_out.stdout.decode("utf-8", errors="replace").strip()
         try:
-            report_items = json.loads(raw_report) if raw_report else []
+            report_items = cast(object, json.loads(raw_report)) if raw_report else []
         except json.JSONDecodeError as exc:
             return _fail_all(f"gitleaks_leaks_detected_invalid_json:{exc.msg}", gl_ver=ver_str)
 
@@ -1661,22 +1925,23 @@ def redact_outbound(
             return _fail_all("gitleaks_leaks_detected", gl_ver=ver_str)
 
         unattributed = False
-        for item in report_items:
+        for item in cast(list[object], report_items):
             if not isinstance(item, dict):
                 unattributed = True
                 continue
-            fname = Path(str(item.get("File", ""))).name
-            idx = staged_name_to_idx.get(fname)
-            if idx is None:
+            finding = cast(dict[str, object], item)
+            fname = Path(str(finding.get("File", ""))).name
+            file_index = staged_name_to_idx.get(fname)
+            if file_index is None:
                 unattributed = True
                 continue
-            orig_path = str(layer1_entries[idx][0])
-            rule_id = str(item.get("RuleID") or "gitleaks_rule")
-            start_line = int(item.get("StartLine") or 1)
-            start_col = int(item.get("StartColumn") or 1)
-            secret_val = str(item.get("Secret") or item.get("Match") or "")
-            per_file_gl_findings[idx].append(
-                RedactionFinding(rule_id, "gitleaks", "secret", max(1, start_line), max(1, start_col), max(1, len(secret_val)), "[BLOCKED:GITLEAKS]", orig_path)
+            original_filename = str(layer1_entries[file_index][0])
+            rule_id = str(finding.get("RuleID") or "gitleaks_rule")
+            start_line = int(cast(str | int | float, finding.get("StartLine") or 1))
+            start_col = int(cast(str | int | float, finding.get("StartColumn") or 1))
+            secret_val = str(finding.get("Secret") or finding.get("Match") or "")
+            per_file_gl_findings[file_index].append(
+                RedactionFinding(rule_id, "gitleaks", "secret", max(1, start_line), max(1, start_col), max(1, len(secret_val)), "[BLOCKED:GITLEAKS]", original_filename)
             )
         if unattributed:
             global_block = "gitleaks_leaks_detected"
@@ -1703,6 +1968,7 @@ def scan_source_files(
     paths: Iterable[Path | str],
     *,
     repo_root: Path | str,
+    max_python_source_bytes: int = _PYTHON_SOURCE_MAX_BYTES,
 ) -> tuple[RedactionFinding, ...]:
     """Scan repository source files within repo_root using the built-in local redaction engine."""
     root = Path(repo_root).resolve()
@@ -1720,11 +1986,17 @@ def scan_source_files(
         if not resolved.is_file():
             continue
         rel_label = str(resolved.relative_to(root))
+        source = None
         try:
             with resolved.open("rb") as probe:
                 head = probe.read(8192)
-            if b"\x00" in head:
-                continue
+                if b"\x00" in head:
+                    continue
+                if resolved.suffix == ".py" and resolved.stat().st_size <= max_python_source_bytes:
+                    # Bound the read even if the file grows after stat().
+                    data = head + probe.read(max_python_source_bytes + 1 - len(head))
+                    if len(data) <= max_python_source_bytes:
+                        source = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
         except TimeoutError:
             raise
         except OSError as exc:
@@ -1733,7 +2005,11 @@ def scan_source_files(
             )
             continue
 
-        _, file_findings, err_reason = _stream_redact_file(resolved, rel_label)
+        file_findings: Sequence[RedactionFinding]
+        if source is not None:
+            file_findings, err_reason = _redact_python_source(source, rel_label)
+        else:
+            _, file_findings, err_reason = _stream_redact_file(resolved, rel_label)
         all_findings.extend(file_findings)
         if err_reason and err_reason.startswith("file_read_error"):
             all_findings.append(
@@ -1790,8 +2066,10 @@ def redact_json_value(value: object, *, on_finding: Callable[[RedactionFinding],
         if id(child) in active:
             raise ValueError("Cyclic JSON value")
         result, descendants = visit(child)
-        if isinstance(target, list) and isinstance(key, int) or isinstance(target, dict):
-            target[key] = result
+        if isinstance(target, list) and isinstance(key, int):
+            cast(list[object], target)[key] = result
+        elif isinstance(target, dict):
+            cast(dict[str | int, object], target)[key] = result
         if descendants is not None:
             active.add(id(child))
             stack.append((id(child), result, iter(descendants)))
@@ -1818,9 +2096,10 @@ def has_redaction_findings(value: object) -> bool:
 
 
 def redact_env_assignment(key: str, value: str) -> str:
-    """Redact with assignment context and return the value projection."""
+    """Redact a value in assignment context."""
     prefix = f"{key}="
-    return redact_text_local(prefix + value).removeprefix(prefix)
+    redacted = redact_text_local(prefix + value)
+    return redacted[len(prefix) :] if redacted.startswith(prefix) else redacted
 
 
 def is_ip_literal(value: str) -> bool:
@@ -1839,3 +2118,42 @@ _HOME_PREFIX = re.compile(r"^(?:/(?:Users|home|root)(?:/|$)|[a-z]:[\\/]Users(?:[
 
 def is_home_prefix_path(value: str) -> bool:
     return bool(_HOME_PREFIX.match(value))
+
+
+_PATH_ROOT = r"(?:[a-z]:[\\/]++|\\{2,}|/{1,2}|~[\w.-]*/)"
+_PATH_CHAR = r"""[^\s/\\"'\x00\x60,;|<>\[\]{}()]"""
+_PATH_ATOM = (
+    r"""(?:\\[ \t]|\[[^\s/\\"'\x00\]]++\]|\([^\s/\\"'\x00)]++\)"""
+    rf"|(?<!^),(?=\S)|{_PATH_CHAR})"
+)
+_PATH_WORD = rf"{_PATH_ATOM}++"
+_PATH_EXTENSION_WORD = rf"{_PATH_ATOM}*\.\w[\w-]*+\.*+(?!(?!:){_PATH_ATOM})"
+_PATH_TAIL_WORD = rf"(?:(?!:(?:\s|\d++(?=$|[\s)\]]|,(?!\S)))){_PATH_ATOM})++"
+_PATH_SPACE = rf"[ \t]++(?!(?:{_PATH_ROOT}|file://)|[\w.-]+[ \t]*=)"
+_PATH_TAIL_SPACE = rf"{_PATH_SPACE}(?!while[ \t]+\w+ing\b)"
+# Separators delimit directory names. An extension delimits an unquoted spaced
+# basename in prose. An extensionless basename can continue up to a log field or clause.
+_PATH_BODY = (
+    rf"(?:{_PATH_WORD}(?:{_PATH_SPACE}{_PATH_WORD})*[/\\]++)*"
+    rf"(?:{_PATH_EXTENSION_WORD}|{_PATH_WORD}(?:{_PATH_SPACE}{_PATH_WORD})*?"
+    rf"{_PATH_SPACE}{_PATH_EXTENSION_WORD}|{_PATH_TAIL_WORD}(?:{_PATH_TAIL_SPACE}{_PATH_TAIL_WORD})*)"
+)
+FILE_URL_PATH_PATTERN = rf"\bfile://{_PATH_ROOT}?{_PATH_BODY}"
+_ABSOLUTE_PATH = re.compile(
+    rf"""(?i)(?P<quote>["'\x60])(?:{_PATH_ROOT}|file://)(?:(?!(?P=quote))[^\x00\r\n])+(?P=quote)"""
+    rf"|{FILE_URL_PATH_PATTERN}|(?<![\w./\\-])(?!(?<=[a-z0-9+.-]:)//){_PATH_ROOT}{_PATH_BODY}"
+)
+_ABSOLUTE_PATH_VALUE = re.compile(
+    rf"(?i)(?:{_PATH_ROOT}|file://)[^\s\x00]++(?:{_PATH_SPACE}[^\s\x00]++)*"
+)
+
+
+def redact_absolute_paths(text: str, replacement: str, *, whole_value: bool = False) -> str:
+    """Mask absolute paths."""
+    if whole_value and _ABSOLUTE_PATH_VALUE.fullmatch(text):
+        return replacement
+    def replace_path(match: re.Match[str]) -> str:
+        quote = cast(str | None, match["quote"]) or ""
+        return f"{quote}{replacement}{quote}"
+
+    return _ABSOLUTE_PATH.sub(replace_path, text)

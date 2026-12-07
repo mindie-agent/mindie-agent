@@ -19,15 +19,15 @@ provenance:
   source_locator: djh95/runtime-guard-docs@45bc2603f48f883a448ed7c2bbeed38f9a2398e1:06_agent_skills/config-recommender/SKILL.md
   source_type: architecture_and_runtime_guide
   supersedes: []
-revision: 3
+revision: 4
 schema: mindie-graded-unit/1
 tier: L1
 title: vllm-ascend runtime_guard MRV2 hook boundary, shipped detectors, last-PP TP
   topology, and dump_kv watermark axioms
 triggers:
   error_signatures:
-  - runtime_guard enabled under VLLM_ASCEND_USE_V2_MODEL_RUNNER=0 produces no log
-    or report without MRV1 backport patch
+  - runtime_guard produces no log or report when hooks are not bound in worker/v2/model_runner.py
+    or on historical MRV1 baselines without backport patch
   - runtime_guard runtime_config_hot_reload toggled from false to true at runtime
     never reloads runtime_config_path
   - runtime_guard manual_dump set to 1 repeatedly does not trigger a second KV dump
@@ -53,7 +53,7 @@ triggers:
 
 **Constraint.**
 
-1. **ModelRunner hook boundary (`MRV2` native vs `MRV1` / `releases/v0.30.0` backports).** Native `runtime_guard` hooks `vllm_ascend/worker/v2/model_runner.py` (`ModelRunner V2`) at two points per step: post-forward (`logits` before sampling) and post-sampler (`sampled_token_ids`). Running with `VLLM_ASCEND_USE_V2_MODEL_RUNNER=0` (`ModelRunner V1` in `model_runner_v1.py`) silently bypasses `runtime_guard` unless the `05_mrv1_backport` patch series is applied; running on `releases/v0.30.0` (and its release candidates under `MRV2`) requires the `05_v030_backport` patch series on its recorded `BASE` commit in `CHANGELOG.md`. The two backport patch series target mutually exclusive baselines and must never be stacked (`叠打`).
+1. **ModelRunner hook boundary (`MRV2` native vs historical `MRV1` / `releases/v0.30.0` backports).** Native `runtime_guard` hooks `vllm_ascend/worker/v2/model_runner.py` (`RuntimeGuardProcessor.bind`, `runtime_guard_step`, `runtime_guard_sample_tokens`) at two points per step: post-forward (`logits` before sampling) and post-sampler (`sampled_token_ids`). Current upstream instantiates `worker/v2/model_runner.py` directly; on historical MRV1 baselines (where `VLLM_ASCEND_USE_V2_MODEL_RUNNER=0` selected `model_runner_v1.py`), `runtime_guard` was bypassed unless the `05_mrv1_backport` patch series was applied, while `releases/v0.30.0` (and its release candidates under `MRV2`) required the `05_v030_backport` patch series on its recorded `BASE` commit in `CHANGELOG.md`. Those historical backport series target mutually exclusive baselines and must never be stacked (`叠打`).
 
 2. **Shipped detector whitelist (`token_repeat`, `logits_finite`, `spec_acceptance` only).** Only three detectors are implemented in `RuntimeGuardConfig.from_dict()`:
    - `token_repeat`: CPU n-gram repetition check on post-sampler token IDs (`ngram_min`, `ngram_max`, `min_repeat_count`, `check_interval_steps`).

@@ -16,7 +16,53 @@
 [Side-Effect Policy] Read-only."""
 from __future__ import annotations
 
-from .vocabulary import native_tensor_contract, native_tensor_diagnostic
+from collections.abc import Mapping
+from typing import cast
+
+from .digest import canonical_sha256
+from .vocabulary import (
+    ContractDiagnostic,
+    ContractProjection,
+    ObservedContract,
+    TensorCapture,
+    TensorSlot,
+    TensorSlots,
+    _slot_dtype_layout,
+    native_tensor_contract,
+    native_tensor_diagnostic,
+)
+
+BENCH_PLAN_SCHEMA = "mindie-bench-plan/2"
+SUBGRAPH_PLAN_SCHEMA = "mindie-bench-subgraph-plan/1"
+
+
+def verify_bench_plan_wire(payload: Mapping[str, object]) -> str:
+    """Verify the producer's seal against the unreconstructed wire payload."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("bench_plan_invalid: expected JSON object")
+    schema = payload.get("schema")
+    if schema not in (BENCH_PLAN_SCHEMA, SUBGRAPH_PLAN_SCHEMA):
+        raise ValueError(f"bench_plan_schema_invalid: {schema!r}")
+    seal = payload.get("plan_sha256")
+    if not seal:
+        raise ValueError("bench_plan_sha256_missing")
+    body = {key: value for key, value in payload.items() if key != "plan_sha256"}
+    if seal != canonical_sha256(body):
+        raise ValueError("bench_plan_sha256_mismatch")
+    cases = payload.get("cases")
+    if not isinstance(cases, list) or not cases or any(not isinstance(case, dict) for case in cases):
+        raise ValueError("bench_plan_cases_invalid")
+    reverse_index = payload.get("reverse_index", {})
+    if not isinstance(reverse_index, dict):
+        raise ValueError("bench_plan_reverse_index_invalid")
+    case_ids = {case.get("case_id") for case in cast(list[dict[str, object]], cases)}
+    for case_id, refs in cast(dict[object, object], reverse_index).items():
+        if case_id not in case_ids or not isinstance(refs, list):
+            raise ValueError(f"bench_plan_reverse_index_invalid: {case_id!r}")
+        if any(not isinstance(ref, dict) for ref in cast(list[object], refs)):
+            raise ValueError(f"bench_plan_reverse_index_entry_invalid: {case_id!r}")
+    return seal
+
 
 ROUTER_TYPES = {"MoeGatingTopK", "MoeGatingTopKHash"}
 _EMPTY = ((), None, None)
@@ -24,14 +70,14 @@ TOPK_ROUTER_INPUT_SLOT_ARITIES = (2,)
 HASH_ROUTER_INPUT_SLOT_ARITIES = (4, 5)
 
 
-def _issue(row, reason, detail, *, missing=False):
+def _issue(row: TensorCapture, reason: str, detail: str, *, missing: bool = False) -> ContractDiagnostic:
     return {
         "category": "capture_metadata_missing" if missing else "contract_support_gap",
         "operator_type": row.kind, "reason": reason, "detail": detail,
     }
 
 
-def _project_router(row):
+def _project_router(row: TensorCapture) -> ContractProjection:
     native = native_tensor_contract(row)
     if native is None:
         return None, native_tensor_diagnostic(row)
@@ -51,14 +97,14 @@ def _project_router(row):
             or any(dim <= 0 for slot in (logits, weights, indices) for dim in slot[0])
             or logits[1] not in {"bf16", "fp16", "fp32"} or logits[2] != "ND"
             or weights[0][0] != logits[0][0] or weights[0][1] > logits[0][1]
-            or weights[1:] != logits[1:] or indices != (weights[0], "int32", "ND")
+            or _slot_dtype_layout(weights) != _slot_dtype_layout(logits) or indices != (weights[0], "int32", "ND")
             or bias not in {_EMPTY, ((logits[0][1],), logits[1], "ND")}
             or auxiliary != (logits[0], "fp32", "ND")):
         return None, _issue(row, "unsupported_router_active_geometry",
                             "The verified interface preserves token rows and score dtype, "
                             "with INT32 selected IDs, optional per-expert bias and FP32 auxiliary scores.")
     mode = "score_topk"
-    bias_slots = ()
+    bias_slots: tuple[()] | tuple[TensorSlot, TensorSlot] = ()
     if kind == "MoeGatingTopKHash":
         token_ids, table = inputs[2:4]
         vision_bias = inputs[4] if len(inputs) == 5 else _EMPTY
@@ -82,14 +128,15 @@ def _project_router(row):
         if bias != _EMPTY or vision_bias != _EMPTY:
             # Keep both positions, including an undefined text or vision bias.
             bias_slots = (bias, vision_bias)
-    return ("router_selection_active", kind, mode, logits, weights, indices, *bias_slots), None
+    contract: ObservedContract = ("router_selection_active", kind, mode, logits, weights, indices, *bias_slots)
+    return contract, None
 
 
-def observed_router_contract(row):
+def observed_router_contract(row: TensorCapture) -> ObservedContract | None:
     return _project_router(row)[0] if row.kind in ROUTER_TYPES else None
 
 
-def router_contract_diagnostic(row):
+def router_contract_diagnostic(row: TensorCapture) -> ContractDiagnostic:
     contract, issue = _project_router(row)
     return issue or {
         "category": "tensor_contract_available", "reason": "observed_tensor_contract_available",
@@ -98,7 +145,7 @@ def router_contract_diagnostic(row):
     }
 
 
-def router_contract_scope(row):
+def router_contract_scope(row: TensorCapture) -> dict[str, object]:
     hash_router = row.kind == "MoeGatingTopKHash"
     return {
         "kind": "router_active_selection_descriptors",
@@ -118,7 +165,7 @@ def router_contract_scope(row):
 
 
 MATRIX_BODY_TYPES = {"QuantBatchMatmulV3", "QuantBatchMatmulV4", "GroupedMatmul"}
-_DTYPES = {"DT_INT4": "int4", "INT4": "int4", "DT_FLOAT4_E2M1": "mxfp4",
+_DTYPES: dict[str | None, str] = {"DT_INT4": "int4", "INT4": "int4", "DT_FLOAT4_E2M1": "mxfp4",
            "UINT64": "uint64", "DT_UINT64": "uint64"}
 _MX_WEIGHT_DTYPES = {"mxfp4", "fp4_e2m1"}
 
@@ -139,22 +186,24 @@ GROUPED_MX_K_TILE = 32
 GROUPED_MX_N_TILE = 16
 
 
-def _mx_dtype(value):
+def _mx_dtype(value: str | None) -> str | None:
     """One canonical MXFP4 spelling for both literal and normalized sources."""
     return "mxfp4" if value in _MX_WEIGHT_DTYPES else value
 
 
-def _slots(row):
+def _slots(row: TensorCapture) -> tuple[TensorSlots, TensorSlots] | None:
     native = native_tensor_contract(row)
     if native is None:
         return None
-    return tuple(tuple((shape, _DTYPES.get(dtype, dtype), layout)
-                       for shape, dtype, layout in side) for side in native[2:])
+    _, _, inputs, outputs = native
+    return tuple((shape, _DTYPES.get(dtype, dtype), layout) for shape, dtype, layout in inputs), tuple(
+        (shape, _DTYPES.get(dtype, dtype), layout) for shape, dtype, layout in outputs
+    )
 
 
 
 
-def _nd_mx_v3(row, inputs, outputs, m, n, k):
+def _nd_mx_v3(row: TensorCapture, inputs: TensorSlots, outputs: TensorSlots, m: int, n: int, k: int) -> ContractProjection:
     """Retained ND MX weights have matching N-major or K-major scale axes."""
     x, weight, ws, xs = inputs
     y = outputs[0]
@@ -163,7 +212,7 @@ def _nd_mx_v3(row, inputs, outputs, m, n, k):
                   or (weight[0] == (k, n) and ws[0] == (groups, n, 2)))
     if (not axes_match or x[1] != "fp8_e4m3" or weight[1] != "fp8_e4m3"
             or y[1] not in {"bf16", "fp16", "fp32"}
-            or ws[1:] != ("fp8_e8m0", "ND")
+            or _slot_dtype_layout(ws) != ("fp8_e8m0", "ND")
             or xs != ((m, groups, 2), "fp8_e8m0", "ND")):
         return None, _issue(row, "unsupported_nd_mx_matrix_axes_or_scales",
                             "ND FP8 V3 requires matching weight/weight-scale axes "
@@ -172,7 +221,7 @@ def _nd_mx_v3(row, inputs, outputs, m, n, k):
     return ("matrix", (m, n, k), x[1], _mx_dtype(weight[1]), y[1], xs[0], xs[1]), None
 
 
-def _dense(row, inputs, outputs):
+def _dense(row: TensorCapture, inputs: TensorSlots, outputs: TensorSlots) -> ContractProjection:
     expected = (QUANT_MATRIX_V3_INPUT_SLOTS if row.kind == "QuantBatchMatmulV3"
                 else QUANT_MATRIX_V4_INPUT_SLOTS)
     accumulator = row.kind == "QuantBatchMatmulV3" and len(inputs) == 3
@@ -248,7 +297,7 @@ def _dense(row, inputs, outputs):
     return ("matrix", (m, n, k), x[1], _mx_dtype(weight[1]), y[1], xs[0], xs[1]), None
 
 
-def _grouped(row, inputs, outputs):
+def _grouped(row: TensorCapture, inputs: TensorSlots, outputs: TensorSlots) -> ContractProjection:
     if (len(inputs) not in {GROUPED_MATRIX_FIXED_INPUT_SLOTS,
                             GROUPED_MATRIX_TOKEN_SCALE_INPUT_SLOTS}
             or len(outputs) != 1):
@@ -261,7 +310,7 @@ def _grouped(row, inputs, outputs):
     if (len(x[0]) != 2 or len(y[0]) != 2 or x[0][0] != y[0][0]
             or any(v <= 0 for v in (*x[0], *y[0])) or x[2] != y[2] or x[2] != "ND"
             or len(group_list[0]) != 1 or group_list[0][0] <= 0
-            or group_list[1:] != ("int64", "ND")):
+            or _slot_dtype_layout(group_list) != ("int64", "ND")):
         return None, _issue(row, "unsupported_grouped_matrix_geometry",
                             "Grouped rows require ND input/output and an explicit INT64 expert-group vector.")
     m, k = x[0]
@@ -314,7 +363,7 @@ def _grouped(row, inputs, outputs):
             xs[0], xs[1] if xs[0] else ""), None
 
 
-def _project_matrix(row):
+def _project_matrix(row: TensorCapture) -> ContractProjection:
     slots = _slots(row)
     if slots is None:
         return None, native_tensor_diagnostic(row)
@@ -325,11 +374,11 @@ def _project_matrix(row):
     return None, _issue(row, "unsupported_matrix_native_type", "No matrix projection is declared.")
 
 
-def observed_matrix_contract(row):
+def observed_matrix_contract(row: TensorCapture) -> ObservedContract | None:
     return _project_matrix(row)[0]
 
 
-def matrix_contract_diagnostic(row):
+def matrix_contract_diagnostic(row: TensorCapture) -> ContractDiagnostic:
     contract, issue = _project_matrix(row)
     return issue or {
         "category": "tensor_contract_available", "reason": "observed_tensor_contract_available",
@@ -338,23 +387,29 @@ def matrix_contract_diagnostic(row):
     }
 
 
-def matrix_contract_scope(row):
+def matrix_contract_scope(row: TensorCapture) -> dict[str, object]:
     grouped = row.kind == "GroupedMatmul"
     slots = _slots(row)
     accumulator = (row.kind == "QuantBatchMatmulV3" and slots is not None
                    and len(slots[0]) == 3 and len(slots[1]) == 1
                    and slots[1][0][1] == "int32")
-    scope = {
+    validated_observed = [
+        "native_operator_type", "weight_storage_axes_layout",
+        "weight_scale_shape_dtype_layout", "activation_output_layout",
+        "supported_bias_or_quant_correction_branch",
+    ]
+    not_compared = [
+        "native_binary_or_tiling", "scale_values", "scalar_flags",
+        "weight_scale_storage_representation",
+        *(["per_expert_row_counts", "active_expert_values", "group_list_values",
+           "quant_correction_bias_values"] if grouped else []),
+    ]
+    scope: dict[str, object] = {
         "kind": "grouped_matrix_active_geometry" if grouped else "quantized_matrix_active_geometry",
         "compared": ["logical_M_N_K", "activation_weight_output_precision",
                      "activation_scale_shape_dtype", *(["expert_bank_count"] if grouped else [])],
-        "validated_observed": ["native_operator_type", "weight_storage_axes_layout",
-                               "weight_scale_shape_dtype_layout", "activation_output_layout",
-                               "supported_bias_or_quant_correction_branch"],
-        "not_compared": ["native_binary_or_tiling", "scale_values", "scalar_flags",
-                         "weight_scale_storage_representation",
-                         *(["per_expert_row_counts", "active_expert_values", "group_list_values",
-                            "quant_correction_bias_values"] if grouped else [])],
+        "validated_observed": validated_observed,
+        "not_compared": not_compared,
         "conditions": (
             "Declared routed work may use probability moments; equal total rows do not prove "
             "the captured expert histogram or active weight reads. The retained A5 MXFP4 "
@@ -370,14 +425,14 @@ def matrix_contract_scope(row):
     if accumulator:
         scope["output_boundary"] = "integer_accumulator"
         scope["compared"] = ["logical_M_N_K", "activation_weight_output_precision"]
-        scope["not_compared"].extend(["subsequent_dequantization", "subsequent_activation"])
+        not_compared.extend(["subsequent_dequantization", "subsequent_activation"])
         scope["conditions"] = (
             "The source shared-expert path requests INT32 with pertoken_scale=None. "
             "Its separate dequantization/activation kernel is outside this boundary; "
             "the weight-scale descriptor does not establish floating-point output.")
     if (row.kind == "QuantBatchMatmulV3" and slots is not None
             and len(slots[0]) == 4 and slots[0][1][2] == "ND"):
-        scope["validated_observed"].append("matching_N_major_or_K_major_weight_and_scale_axes")
+        validated_observed.append("matching_N_major_or_K_major_weight_and_scale_axes")
         scope["conditions"] = (
             "ND FP8 V3 is projected only when weight axes and both E8M0 scale "
             "descriptors agree with the measured input/output geometry. Native "

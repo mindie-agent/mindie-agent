@@ -23,6 +23,7 @@ from mindie_agent.sim.calibration.primitive_fitter import (
     LaunchSample,
 )
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.primitives.sealer import load_sku_hardware_spec
 from mindie_agent.sim.public.calibration_bundle import (
     _build_calibrated_solver_hardware,
@@ -71,11 +72,11 @@ def test_pg01_blackbox_firewall_and_physical_peaks(tmp_path):
                 payload = {"nested": [payload]}
             _write_bundle(path, metadata=payload)
             with pytest.raises(ModelingError, match=f"CALIBRATION_FIREWALL_BLACKBOX_REJECTED.*{key}"):
-                resolve_hardware_env(SKU, calibration_bundle=path)
+                resolve_hardware_env(SKU, calibration_bundle=Slot.of(path))
 
     property_examples(check, lower=0, upper=12, name="pg01_blackbox_firewall")
     _write_bundle(path)
-    after = resolve_hardware_env(SKU, calibration_bundle=path)
+    after = resolve_hardware_env(SKU, calibration_bundle=Slot.of(path))
     assert (before.cube_peaks_tflops, before.hbm_peak_gbps) == (after.cube_peaks_tflops, after.hbm_peak_gbps)
     assert tree_digest(ASSETS) == assets
 
@@ -102,7 +103,8 @@ def test_pg02_sealed_member_tampering(tmp_path):
     bundle = tmp_path / "sealed" / "calibration_bundle.v2.json"
     digest = json.loads(bundle.read_bytes())["bundle_sha256"]
     assert custody.bundle_sha256 == digest
-    assert resolve_hardware_env(SKU, calibration_bundle=bundle).calibration_receipt.bundle_sha256 == digest
+    hw = resolve_hardware_env(SKU, calibration_bundle=Slot.of(bundle))
+    assert hw.calibration_receipt.value.bundle_sha256 == digest
     members = tuple(member for member in custody.verified_members
                     if member.role in {"primitives_manifest", "primitives_table", "fabric_profile"})
     assert {member.role for member in members} == {"primitives_manifest", "primitives_table", "fabric_profile"}
@@ -117,7 +119,7 @@ def test_pg02_sealed_member_tampering(tmp_path):
             path.write_bytes(changed)
             try:
                 with pytest.raises(ModelingError, match="calibration_bundle_member_sha256_mismatch"):
-                    resolve_hardware_env(SKU, calibration_bundle=bundle)
+                    resolve_hardware_env(SKU, calibration_bundle=Slot.of(bundle))
             finally:
                 path.write_bytes(original)
 
@@ -141,14 +143,15 @@ def test_pg03_driver_quarantine_across_consumers(tmp_path):
             assert exc.value.error_code == "CALIBRATION_DRIVER_QUARANTINED"
             assert discover_calibration_bundle(SKU, data_home=tmp_path) is None
             with pytest.raises(ModelingError, match="CALIBRATION_DRIVER_QUARANTINED"):
-                resolve_hardware_env(SKU, calibration_bundle=path)
+                resolve_hardware_env(SKU, calibration_bundle=Slot.of(path))
     for sku, arch, driver in ((SKU, "A3", "26.2.rc1"), ("Ascend910B4", "A2", "26.1.1"),
                               ("Ascend950DT_9582", "A5", "26.1.1")):
         digest = _write_bundle(path, sku=sku, arch=arch, driver=driver)
         _require_calibration_driver({"soc_arch": arch, "driver_version": driver})
         assert load_calibration_bundle(path).bundle_sha256 == digest
         assert discover_calibration_bundle(sku, data_home=tmp_path) == path
-        assert resolve_hardware_env(sku, calibration_bundle=path).calibration_receipt.bundle_sha256 == digest
+        hw = resolve_hardware_env(sku, calibration_bundle=Slot.of(path))
+        assert hw.calibration_receipt.value.bundle_sha256 == digest
 
 
 def test_pg04_resume_environment_continuity():
@@ -173,20 +176,27 @@ def test_pg05_fabric_override_admission():
     profile = {"usable_for_link_override": True, "status": "calibrated",
                "tiers": {"d2d_intra_node": {"operations": {"allgather": row}}}}
     baseline = resolve_hardware_env(SKU)
-    measured = resolve_hardware_env(SKU, fabric_profile=profile)
-    assert measured.calibration_receipt.fabric_tiers_applied == ("d2d_intra_node",)
-    assert measured.fabric.tier("d2d_intra_node").service_bw_gbps == 40
-    _, kv_bw, _, _ = _build_calibrated_solver_hardware(SKU, {"fabric_profile": profile},
-                                                       deployment_mode="pd_disaggregated")
+    measured = resolve_hardware_env(SKU, fabric_profile=Slot.of(profile))
+    assert measured.calibration_receipt.value.fabric_tiers_applied == ("d2d_intra_node",)
+    assert measured.fabric.value.tier("d2d_intra_node").value.service_bw_gbps == 40
+    bundle = {"fabric_profile": profile}
+    _, kv_bw, _, _ = _build_calibrated_solver_hardware(
+        SKU, {**bundle, "bundle_sha256": canonical_bundle_sha256(bundle)},
+        deployment_mode="pd_disaggregated",
+    )
     assert kv_bw == 40
     for invalid in ({**profile, "usable_for_link_override": False}, {**profile, "status": "unmeasured"},
                     {**profile, "tiers": {"d2d_intra_node": {
                         "operations": {"allgather": {**row, "timing_mode": "host_fallback"}},
                     }}}):
         with pytest.raises(ModelingError, match="fabric_fit_unqualified"):
-            resolve_hardware_env(SKU, fabric_profile=invalid)
+            resolve_hardware_env(SKU, fabric_profile=Slot.of(invalid))
+        invalid_bundle = {"fabric_profile": invalid}
         with pytest.raises(ModelingError, match="fabric_fit_unqualified"):
-            _build_calibrated_solver_hardware(SKU, {"fabric_profile": invalid}, deployment_mode="pd_disaggregated")
+            _build_calibrated_solver_hardware(
+                SKU, {**invalid_bundle, "bundle_sha256": canonical_bundle_sha256(invalid_bundle)},
+                deployment_mode="pd_disaggregated",
+            )
     assert resolve_hardware_env(SKU).links == baseline.links
 
 
@@ -194,8 +204,8 @@ def test_pg06_sku_and_disabled_primitives():
     hw = resolve_hardware_env("a5-server-dt")
     assert (hw.canonical_sku, hw.installed_hbm_bytes) == ("Ascend950DT_9581", 144 * 2**30)
     assert resolve_hardware_env(SKU).die_count_per_node == 8
-    for sku, mode in (("Ascend910_9392", None), (SKU, "disabled"), ("Ascend950DT_9582", "disabled")):
+    for sku, mode in (("Ascend910_9392", "disabled"), (SKU, "disabled"), ("Ascend950DT_9582", "disabled")):
         hw = resolve_hardware_env(sku, mode=mode)
         assert hw.primitive_binding.mode == "disabled"
         assert hw.primitive_binding.bands == hw.primitive_binding.gather_cold_surface == ()
-        assert hw.dispatch_envelope is None
+        assert not hw.dispatch_envelope.present

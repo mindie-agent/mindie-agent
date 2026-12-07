@@ -8,71 +8,50 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Resolve onboarding profiles with task-local scaffold overrides."""
+"""Versioned Ascend SKU declarations and task-local profile bindings."""
 from __future__ import annotations
 
-import importlib
-import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from contextlib import contextmanager
-from contextvars import ContextVar
-from copy import deepcopy
-from typing import Any
+from pathlib import Path
 
-import mindie_agent.sim.backends as _backends_pkg
-import mindie_agent.sim.compose.inputs as _compose_inputs_mod
-
-_ascend_mod = importlib.import_module("mindie_agent.sim.backends.ascend")
-
-_BASE_ASCEND_PROFILES = _ascend_mod.profiles
-_SCOPED_SCAFFOLD_PROFILES: ContextVar[tuple[tuple[str, Mapping[str, Any]], ...]] = ContextVar(
-    "mindie_sim_onboarding_scoped_scaffold_profiles", default=()
+from mindie_agent.sim.backends.ascend import (
+    _SCOPED_PROFILES,
+    profile,
+    read_sku_profile_file,
+    resolved_custom_sku_profile,
 )
-_PROFILE_HOOK_LOCK = threading.Lock()
-_PROFILE_HOOK_INSTALLED = False
-
-def _scoped_ascend_profiles() -> dict[str, Any]:
-    base = _BASE_ASCEND_PROFILES()
-    scoped = _SCOPED_SCAFFOLD_PROFILES.get()
-    if not scoped:
-        return base
-    merged = dict(base)
-    for k, v in scoped:
-        merged[k] = v
-    return merged
+from mindie_agent.sim.backends.ascend import (
+    ResolvedSkuProfile as ResolvedSkuProfile,
+)
+from mindie_agent.sim.schema.common import ModelingError
 
 
-def _ensure_scoped_profiles_hook() -> None:
-    global _PROFILE_HOOK_INSTALLED
-    if _PROFILE_HOOK_INSTALLED:
-        return
-    with _PROFILE_HOOK_LOCK:
-        if _PROFILE_HOOK_INSTALLED:
-            return
-        _ascend_mod.profiles = _scoped_ascend_profiles
-        _backends_pkg.ascend_profiles = _scoped_ascend_profiles
-        _compose_inputs_mod.ascend_profiles = _scoped_ascend_profiles
-        _PROFILE_HOOK_INSTALLED = True
-
-
-def resolve_sku_profile(sku: str, profile_override: Mapping[str, Any] | None = None) -> Mapping[str, Any] | None:
+def resolve_sku_profile(sku: str, profile_override: ResolvedSkuProfile | None = None, *, profiles_path: str | Path | None = None,) -> ResolvedSkuProfile | None:
     if profile_override is not None:
+        if profile_override.sku != sku:
+            raise ModelingError(f"resolved_sku_profile_sku_mismatch:{sku}:{profile_override.sku}")
         return profile_override
-    for k, v in reversed(_SCOPED_SCAFFOLD_PROFILES.get()):
-        if k == sku:
-            return v
-    found = _BASE_ASCEND_PROFILES().get(sku)
-    return found if isinstance(found, Mapping) else None
-
+    if profiles_path is not None:
+        records = read_sku_profile_file(profiles_path)
+        if sku not in records:
+            raise ModelingError(f"resolved_sku_profile_missing:{sku}")
+        return ResolvedSkuProfile.from_dict(sku, records[sku])
+    match = resolved_custom_sku_profile(sku)
+    if match.present:
+        return match.value
+    declaration = profile(sku)
+    return None if not declaration.present else ResolvedSkuProfile.from_declaration(sku, declaration.value, abi_template_sku=sku)
 
 @contextmanager
-def temporary_scaffold_profile(sku: str, profile_override: Mapping[str, Any] | None) -> Iterator[None]:
+def temporary_scaffold_profile(sku: str, profile_override: ResolvedSkuProfile | None) -> Iterator[None]:
     if profile_override is None:
         yield
         return
-    _ensure_scoped_profiles_hook()
-    token = _SCOPED_SCAFFOLD_PROFILES.set((*_SCOPED_SCAFFOLD_PROFILES.get(), (sku, deepcopy(dict(profile_override)))))
+    if profile_override.sku != sku:
+        raise ModelingError(f"resolved_sku_profile_sku_mismatch:{sku}:{profile_override.sku}")
+    token = _SCOPED_PROFILES.set((*_SCOPED_PROFILES.get(), profile_override))
     try:
         yield
     finally:
-        _SCOPED_SCAFFOLD_PROFILES.reset(token)
+        _SCOPED_PROFILES.reset(token)

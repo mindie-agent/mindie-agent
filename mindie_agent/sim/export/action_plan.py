@@ -39,9 +39,12 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal, Protocol, TypedDict, runtime_checkable
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.export_format import label
+from mindie_agent.sim.schema.json_wire import JsonTree, normalize_json_object
 from mindie_agent.sim.schema.report import (
     BINDING_STATE_MEASURED,
     BINDING_STATE_UNBOUND_FORMULA,
@@ -52,33 +55,151 @@ from mindie_agent.sim.schema.report import (
     NS_PER_MS,
     NS_PER_US,
     OVERLAP_EXPOSED_EPS_US,
-    PENDING_KIND_AT_FLOOR,
-    PENDING_KIND_TO_IMPLEMENT,
-    PENDING_KIND_TO_OPTIMIZE,
     TRACK_CONFIG_ENV,
     TRACK_FRAMEWORK,
     TRACK_KERNEL,
     US_PER_MS,
     ActionRoadmapRow,
     AlignedComparisonRow,
+    ComparisonRequest,
     ExportBundle,
+    FormulaEvaluationReceipt,
+    KernelSramProof,
     NewKernelBacklogItem,
     OperatorExportRow,
     PendingKernelItem,
     bundle_step_int_ns,
     op_exposed_int_ns,
 )
+from mindie_agent.sim.schema.step import EngineStepReceipt, StageReceipt
 
+from .comparison import _receipt_occurrences
 from .public_view import (
     PUBLIC_PIPE_NAMES,
     THREE_TRACK_LABELS,
     diff_public_scenario_configs,
     is_same_public_config,
-    project_public_effective_config,
+    kernel_status_label,
     project_public_scenario_config,
     sanitize_public_text,
     sanitize_source_ref,
 )
+
+_ActionBucket = Literal["config", "new", "tune", "residual"]
+_KernelCategory = Literal["new_fused_kernel", "tune_existing_kernel", "at_physical_floor"]
+
+
+class _ActionGroup(TypedDict):
+    kernel_key: str
+    stem: str
+    category: _KernelCategory
+    target_kernel: str
+    backend: str
+    status: str
+    submodule: str
+    logical_role: str
+    roles: list[str]
+    replaces: list[str]
+    replaces_op_ids: list[str]
+    sources: list[str]
+    archetypes: list[str]
+    calls: int
+    hbm_delta_bytes: float
+    launch_delta: int
+    feasibility: list[KernelSramProof]
+    tier: Slot[str]
+    engineering_cost_tier: Slot[str]
+    before_ms: float
+    after_ms: float
+    lstar_ms: float
+    before_lstar_ms: float
+    gap_ms: float
+    gain_ms: float
+    before_upt: float
+    after_upt: float
+    gain_upt: float
+    attr_gain_ms: float
+    attr_gain_upt: float
+    has_split: bool
+    before_bound: str
+    after_bound: str
+    contract: str
+    single_lstar_us: float
+    single_sim_us: float
+    die_summary: str
+    core_budget: str
+    opt_pillar: str
+    math_formula: str
+    sram_residency_summary: str
+    formula_summary: str
+    binding_state: str
+    source_row_indices: list[int]
+    best_member_rank: tuple[float, float]
+    best_member_occ: tuple[str, str]
+
+
+class _PreliminaryRow(TypedDict):
+    row_index: int
+    cand_bucket: _ActionBucket
+    group_key: str
+    b_ns: int
+    a_ns: int
+    saved_ns: int
+    cfg_ns: int
+    kern_ns: int
+    b_ms: float
+    a_ms: float
+    saved_ms: float
+    b_upt: float
+    a_upt: float
+    saved_upt: float
+    pre_edit_ms: float | None
+    cfg_ms: float
+    cfg_upt: float
+    kern_ms: float
+    kern_upt: float
+    reason: str
+
+
+@runtime_checkable
+class _AuditIssue(Protocol):
+    @property
+    def title(self) -> str: ...
+    @property
+    def current_value(self) -> str: ...
+    @property
+    def recommended_value(self) -> str: ...
+    @property
+    def impact_note(self) -> str: ...
+
+
+@runtime_checkable
+class _AuditWithIssues(Protocol):
+    @property
+    def issues(self) -> Sequence[_AuditIssue] | None: ...
+
+
+@runtime_checkable
+class _AuditRecord(Protocol):
+    def to_dict(self) -> Mapping[str, JsonTree]: ...
+
+
+_ScriptAudit = _AuditWithIssues | _AuditRecord | Mapping[str, JsonTree]
+
+
+@runtime_checkable
+class _StagedReceipt(Protocol):
+    @property
+    def stages(self) -> Sequence[StageReceipt]: ...
+
+
+def _legacy_receipt_stages(receipt: Slot[EngineStepReceipt]) -> Sequence[StageReceipt]:
+    # A directly supplied legacy receipt carries stages. Slot-backed bundles
+    # retain their existing waterfall computed from the aligned rows.
+    if isinstance(receipt, _StagedReceipt) and receipt.stages:
+        return receipt.stages
+    return ()
+
 
 TUNE_MIN_SAVED_MS = 0.05
 TUNE_THRESHOLD_TOL_MS = 1e-12
@@ -120,7 +241,7 @@ class GroupAccounting:
     """Per-aligned-row signed Waterfall accounting and canonical card group assignment."""
 
     row_index: int
-    bucket: Literal["config", "new", "tune", "residual"]
+    bucket: _ActionBucket
     card_id: str
     category: str
     before_ms: float
@@ -189,7 +310,8 @@ class ComparisonPlan:
     pending_items: tuple[PendingKernelItem, ...]
     roadmap: tuple[ActionRoadmapRow, ...]
     codesign_note: str
-    stage_waterfall: tuple[dict[str, Any], ...] = ()
+    stage_waterfall: tuple[JsonObject, ...] = ()
+    lang: Literal["en", "zh"] = "en"
 
 
 def format_signed_gain_text(saved_ms: float) -> str:
@@ -216,10 +338,6 @@ def _short_arch_name(title: str) -> str:
     return re.sub(r"\s*\(×\d+[^)]*\)\s*$", "", title.split("—")[0].strip())
 
 
-def _public_effective_config(bundle: ExportBundle) -> dict[str, Any]:
-    return project_public_effective_config(bundle)
-
-
 _RUNTIME_FEATURE_SWITCH_KEYS = frozenset({
     "graph_mode", "enable_fused_mc2", "multistream_overlap_shared_expert",
 })
@@ -236,28 +354,29 @@ def _is_same_deployment_geometry(before: ExportBundle, after: ExportBundle) -> b
     """True when hardware, workload, batch, parallelism, and quantization match."""
     if abs(float(before.n_tok_per_die or 1.0) - float(after.n_tok_per_die or 1.0)) > MIN_DENOM_EPS:
         return False
-    bc = project_public_scenario_config(before)
-    ac = project_public_scenario_config(after)
+    bc: JsonObject = normalize_json_object(project_public_scenario_config(before))
+    ac: JsonObject = normalize_json_object(project_public_scenario_config(after))
     for key, b_val in bc.items():
         if key in _RUNTIME_FEATURE_SWITCH_KEYS:
             continue
         a_val = ac.get(key)
         if isinstance(b_val, float) or isinstance(a_val, float):
-            if abs(float(b_val or 0.0) - float(a_val or 0.0)) > MIN_DENOM_EPS:
+            if not isinstance(b_val, (float, int)) or not isinstance(a_val, (float, int)):
+                return False
+            if abs(b_val - a_val) > MIN_DENOM_EPS:
                 return False
         elif b_val != a_val:
             return False
     return True
 
 
-def _extract_deployment_diffs(before: ExportBundle, after: ExportBundle) -> list[tuple[str, str, str]]:
-    """Return factual ``(field_label, before_value, after_value)`` tuples strictly from allowlisted fields."""
-    return diff_public_scenario_configs(before, after)
-
-
-def build_parallelism_codesign_note(before_bundle: ExportBundle, after_bundle: ExportBundle) -> str:
-    """Render concise factual diff of resolved deployment winner fields (empty if unchanged)."""
-    return " | ".join(f"{f}: {bv} -> {av}" for f, bv, av in _extract_deployment_diffs(before_bundle, after_bundle))
+def build_parallelism_codesign_note(
+    before_bundle: ExportBundle, after_bundle: ExportBundle, *, lang: Literal["en", "zh"] = "en",
+) -> str:
+    return " | ".join(
+        f"{field} · {before} -> {after}"
+        for field, before, after in diff_public_scenario_configs(before_bundle, after_bundle, lang=lang)
+    )
 
 
 def _op_exposed_ns(op: OperatorExportRow, repeat_count: int) -> int:
@@ -286,8 +405,8 @@ def _row_exposed_metrics_ns(
 ) -> tuple[int, int, int, float, float, float, float, float, float]:
     b_reps = _row_op_repeats(row.before_ops, row.effective_before_repeat)
     a_reps = _row_op_repeats(row.after_ops, row.effective_after_repeat)
-    b_ns = sum(_op_exposed_ns(b, rep) for b, rep in zip(row.before_ops, b_reps))
-    a_ns = sum(_op_exposed_ns(a, rep) for a, rep in zip(row.after_ops, a_reps))
+    b_ns = sum(_op_exposed_ns(b, rep) for b, rep in zip(row.before_ops, b_reps, strict=True))
+    a_ns = sum(_op_exposed_ns(a, rep) for a, rep in zip(row.after_ops, a_reps, strict=True))
     saved_ns = b_ns - a_ns
     b_ms = float(b_ns) / float(NS_PER_MS)
     a_ms = float(a_ns) / float(NS_PER_MS)
@@ -297,7 +416,7 @@ def _row_exposed_metrics_ns(
     return b_ns, a_ns, saved_ns, b_ms, a_ms, saved_ms, b_upt, a_upt, b_upt - a_upt
 
 
-def _extract_clean_equations(raw_eqs: Any) -> list[str]:
+def _extract_clean_equations(raw_eqs: Sequence[str]) -> list[str]:
     if not isinstance(raw_eqs, (list, tuple)):
         return []
     out: list[str] = []
@@ -310,11 +429,12 @@ def _extract_clean_equations(raw_eqs: Any) -> list[str]:
     return out
 
 
-def _safe_nonneg_int(val: Any) -> int:
+def _safe_nonneg_int(sample: Slot[int]) -> int:
+    val = sample.value if sample.present else None
     return int(val) if isinstance(val, int) and not isinstance(val, bool) and val > 0 else 0
 
 
-def _safe_nonneg_float(val: Any) -> float:
+def _safe_nonneg_float(val: int | float | None) -> float:
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         fval = float(val)
         if math.isfinite(fval) and fval > 0.0:
@@ -322,17 +442,16 @@ def _safe_nonneg_float(val: Any) -> float:
     return 0.0
 
 
-def _format_formula_eval_receipt(formula_eval: Any) -> str:
-    if formula_eval is None:
+def _format_formula_eval_receipt(receipt: Slot[FormulaEvaluationReceipt]) -> str:
+    if not receipt.present:
         return ""
-    get = formula_eval.get if isinstance(formula_eval, Mapping) else lambda k, d=None: getattr(formula_eval, k, d)
-    eqs = _extract_clean_equations(get("composed_equations"))
-    ub_p = _safe_nonneg_int(get("ub_peak_bytes"))
-    ub_b = _safe_nonneg_int(get("ub_budget_bytes"))
-    sram_ok = bool(get("sram_verified", False)) if isinstance(get("sram_verified", False), bool) else False
-    proj_us = _safe_nonneg_float(get("projected_us"))
-    raw_pipe = get("dominant_pipe")
-    pipe_cand = sanitize_public_text(raw_pipe) if isinstance(raw_pipe, str) else ""
+    formula = receipt.value
+    eqs = _extract_clean_equations(formula.composed_equations)
+    ub_p = _safe_nonneg_int(formula.ub_peak_bytes)
+    ub_b = _safe_nonneg_int(formula.ub_budget_bytes)
+    sram_ok = formula.sram_verified.value_or(False)
+    proj_us = _safe_nonneg_float(formula.projected_us.value if formula.projected_us.status == "present" else None)
+    pipe_cand = sanitize_public_text(formula.dominant_pipe)
     pipe = pipe_cand if pipe_cand.lower() in PUBLIC_PIPE_NAMES else ""
     parts = [p for p in (
         ("Formula: " + " ; ".join(eqs)) if eqs else "",
@@ -347,12 +466,11 @@ def _after_pre_edit_exposed_ms(row: AlignedComparisonRow) -> float | None:
         return None
     a_reps = _row_op_repeats(row.after_ops, row.effective_after_repeat)
     vals: list[float] = []
-    for a_op, a_rep in zip(row.after_ops, a_reps):
-        fe = a_op.formula_eval
-        raw = fe.get("after_pre_edit_exposed_us") if isinstance(fe, Mapping) else getattr(fe, "after_pre_edit_exposed_us", None)
-        if raw is None:
+    for a_op, a_rep in zip(row.after_ops, a_reps, strict=True):
+        formula = a_op.formula_eval
+        if not formula.present or formula.value.after_pre_edit_exposed_us.status != "present":
             return None
-        vals.append(float(raw) * a_rep / US_PER_MS)
+        vals.append(formula.value.after_pre_edit_exposed_us.value * a_rep / US_PER_MS)
     return sum(vals)
 
 
@@ -362,7 +480,7 @@ def _canonical_abi_key(category_tag: str, a_op: OperatorExportRow, arch_tag: str
     return f"{category_tag}::{arch_tag}::{base_norm}", base_norm[:CARD_SLUG_MAX_LEN].rstrip("_") or "kernel_card"
 
 
-def _assign_deterministic_card_ids(groups: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+def _assign_deterministic_card_ids(groups: Sequence[_ActionGroup]) -> dict[str, str]:
     stem_counts: dict[str, int] = {}
     for entry in groups:
         stem_counts[str(entry["stem"])] = stem_counts.get(str(entry["stem"]), 0) + 1
@@ -379,7 +497,8 @@ def _assign_deterministic_card_ids(groups: Sequence[Mapping[str, Any]]) -> dict[
 
 def _applied_fuse_outputs(after_bundle: ExportBundle) -> set[str]:
     out: set[str] = set()
-    for rec in (after_bundle.applied_edit_receipts or ()):
+    receipts: Sequence[JsonValue] = after_bundle.applied_edit_receipts
+    for rec in receipts:
         if not isinstance(rec, Mapping):
             continue
         if str(rec.get("opcode") or "").strip() != "FuseRegion":
@@ -389,7 +508,7 @@ def _applied_fuse_outputs(after_bundle: ExportBundle) -> set[str]:
         if rec.get("verified") is False:
             continue
         for key in ("output_occurrences", "members"):
-            for item in (rec.get(key) or ()):
+            for item in _receipt_occurrences(rec.get(key) or ()):
                 if item:
                     out.add(str(item))
     return out
@@ -422,13 +541,12 @@ def _is_verified_new_fusion(
         return False
     if a_op.op_id in fuse_outputs:
         return True
-    if is_comparison and len(row.before_ops) >= MIN_FUSION_MEMBERS:
-        if any(b.op_id in fuse_outputs for b in row.before_ops):
-            return True
-    if len(a_op.absorbed_source_ops) >= MIN_FUSION_MEMBERS:
-        if any(src in fuse_outputs for src in a_op.absorbed_source_ops):
-            return True
-    return False
+    if (is_comparison and len(row.before_ops) >= MIN_FUSION_MEMBERS
+            and any(op.op_id in fuse_outputs for op in row.before_ops)):
+        return True
+    return len(a_op.absorbed_source_ops) >= MIN_FUSION_MEMBERS and any(
+        src in fuse_outputs for src in a_op.absorbed_source_ops
+    )
 
 
 def _is_masking_only_change(row: AlignedComparisonRow) -> bool:
@@ -459,7 +577,7 @@ def _has_tuning_evidence(
         and (b_op.dur_us - a_op.dur_us) > OVERLAP_EXPOSED_EPS_US
     )
     return (
-        a_op.formula_eval is not None or a_op.measured_sum_us is not None
+        a_op.formula_eval.present or a_op.measured_sum_us.status == "present"
         or a_op.binding_state in {BINDING_STATE_UNBOUND_FORMULA, BINDING_STATE_MEASURED}
         or a_op.opt_pillar in {"pillar2_roofline", "pillar2_tiler_extension", "pillar1_fusion"}
         or same_kernel_speedup
@@ -470,7 +588,7 @@ def _prelim_classify_row(
     row: AlignedComparisonRow, *, is_comparison: bool, same_config: bool, same_geometry: bool = False,
     saved_ms: float, saved_upt: float, after_pre_edit_ms: float | None, fuse_outputs: set[str],
     rewrite_verified: bool = False,
-) -> tuple[str, OperatorExportRow | None, str]:
+) -> tuple[_ActionBucket, OperatorExportRow | None, str]:
     if _is_verified_new_fusion(
         row, is_comparison=is_comparison, saved_ms=saved_ms,
         fuse_outputs=fuse_outputs, rewrite_verified=rewrite_verified,
@@ -517,7 +635,7 @@ def _prelim_classify_row(
 
 
 def _add_row_to_group(
-    groups: dict[str, dict[str, Any]], *, key: str, stem: str, category: str,
+    groups: dict[str, _ActionGroup], *, key: str, stem: str, category: _KernelCategory,
     row: AlignedComparisonRow, row_idx: int, a_op: OperatorExportRow, after_bundle: ExportBundle,
     b_ms: float, a_ms: float, saved_ms: float, b_upt: float, a_upt: float, saved_upt: float,
     kernel_share_ms: float, kernel_share_upt: float, has_split: bool, is_comparison: bool,
@@ -527,24 +645,21 @@ def _add_row_to_group(
     rep = row.effective_after_repeat or row.effective_before_repeat or max(1, int(row.repeat_count))
     lstar_ms = sum(
         0.0 if a.is_overlapped else (a.l_star_lean_us * r / US_PER_MS)
-        for a, r in zip(row.after_ops, a_reps)
+        for a, r in zip(row.after_ops, a_reps, strict=True)
     )
     b_lstar_ms = sum(
         0.0 if b.is_overlapped else (b.l_star_lean_us * r / US_PER_MS)
-        for b, r in zip(row.before_ops, b_reps)
+        for b, r in zip(row.before_ops, b_reps, strict=True)
     )
     gap_ms = max(0.0, a_ms - lstar_ms)
     gain_ms = saved_ms if is_comparison else gap_ms
     gain_upt = saved_upt if is_comparison else (gap_ms * US_PER_MS / max(float(after_bundle.n_tok_per_die or 1.0), MIN_DENOM_EPS))
-    fe = a_op.formula_eval
-    raw_eqs = (
-        (fe.get("composed_equations") if isinstance(fe, Mapping) else getattr(fe, "composed_equations", ()))
-        if fe is not None else ()
-    )
-    math_formula = " ; ".join(_extract_clean_equations(raw_eqs))
-    sram_sum = _format_formula_eval_receipt(fe)
+    formula = a_op.formula_eval
+    fe = formula.value if formula.present else None
+    math_formula = " ; ".join(_extract_clean_equations(fe.composed_equations)) if fe is not None else ""
+    sram_sum = _format_formula_eval_receipt(a_op.formula_eval)
     occ_tie = (row.archetype_id, a_op.op_id)
-    bef_bounds = " / ".join(dict.fromkeys(b.bound_display or b.dominant_bound for b in row.before_ops if b.bound_display or b.dominant_bound)) or (a_op.bound_display or a_op.dominant_bound)
+    bef_bounds = " / ".join({bound: None for b in row.before_ops if (bound := b.bound_display or b.dominant_bound)}) or (a_op.bound_display or a_op.dominant_bound)
 
     entry = groups.get(key)
     if entry is None:
@@ -556,7 +671,9 @@ def _add_row_to_group(
             "status": sanitize_public_text(a_op.kernel_status),
             "submodule": sanitize_public_text(a_op.submodule),
             "logical_role": sanitize_public_text(a_op.logical_role or a_op.op_id),
-            "roles": [], "replaces": [], "sources": [], "archetypes": [], "calls": 0,
+            "roles": [], "replaces": [], "replaces_op_ids": [], "sources": [], "archetypes": [], "calls": 0,
+            "hbm_delta_bytes": 0.0, "launch_delta": 0, "feasibility": [],
+            "tier": EMPTY_SLOT, "engineering_cost_tier": EMPTY_SLOT,
             "before_ms": 0.0, "after_ms": 0.0, "lstar_ms": 0.0, "before_lstar_ms": 0.0, "gap_ms": 0.0,
             "gain_ms": 0.0, "before_upt": 0.0, "after_upt": 0.0, "gain_upt": 0.0,
             "attr_gain_ms": 0.0, "attr_gain_upt": 0.0, "has_split": False,
@@ -566,7 +683,7 @@ def _add_row_to_group(
             "single_lstar_us": a_op.l_star_lean_us, "single_sim_us": a_op.dur_us,
             "die_summary": sanitize_public_text(after_bundle.hardware_die_summary),
             "core_budget": sanitize_public_text(a_op.stream_core_budget),
-            "opt_pillar": a_op.opt_pillar or ("pillar1_fusion" if category == PENDING_KIND_TO_IMPLEMENT else "pillar2_roofline"),
+            "opt_pillar": a_op.opt_pillar or ("pillar1_fusion" if category == "new_fused_kernel" else "pillar2_roofline"),
             "math_formula": math_formula, "sram_residency_summary": sram_sum,
             "formula_summary": sram_sum, "binding_state": a_op.binding_state,
             "source_row_indices": [], "best_member_rank": (gain_ms, gain_upt), "best_member_occ": occ_tie,
@@ -587,6 +704,26 @@ def _add_row_to_group(
             entry["core_budget"] = sanitize_public_text(a_op.stream_core_budget)
 
     entry["source_row_indices"].append(int(row_idx))
+    entry["replaces_op_ids"].extend(op.op_id for op in row.before_ops)
+    if is_comparison:
+        entry["hbm_delta_bytes"] += (
+            sum(op.hbm_total_bytes * calls for op, calls in zip(row.before_ops, b_reps, strict=True))
+            - sum(op.hbm_total_bytes * calls for op, calls in zip(row.after_ops, a_reps, strict=True))
+        )
+        entry["launch_delta"] += sum(b_reps) - sum(a_reps)
+    if fe is not None:
+        if fe.sram_verified.present:
+            proof = KernelSramProof(fe.sram_verified.value, *(
+                _safe_nonneg_int(sample)
+                for sample in (fe.ub_peak_bytes, fe.ub_budget_bytes, fe.l1_peak_bytes,
+                               fe.l1_budget_bytes, fe.l0_peak_bytes, fe.l0_budget_bytes)
+            ))
+            if proof not in entry["feasibility"]:
+                entry["feasibility"].append(proof)
+        if fe.tier.present:
+            entry["tier"] = fe.tier
+        if fe.engineering_cost_tier.present:
+            entry["engineering_cost_tier"] = fe.engineering_cost_tier
     if a_op.binding_state == BINDING_STATE_UNBOUND_FORMULA:
         entry["binding_state"] = BINDING_STATE_UNBOUND_FORMULA
     for b_op in row.before_ops:
@@ -604,25 +741,34 @@ def _add_row_to_group(
         entry["roles"].append(role_lbl)
     entry["archetypes"].append(f"{_short_arch_name(row.archetype_title)} (×{rep})")
     entry["calls"] += rep
-    for name, delta in (
-        ("before_ms", b_ms), ("after_ms", a_ms), ("lstar_ms", lstar_ms), ("before_lstar_ms", b_lstar_ms),
-        ("gap_ms", gap_ms), ("gain_ms", gain_ms), ("before_upt", b_upt), ("after_upt", a_upt),
-        ("gain_upt", gain_upt), ("attr_gain_ms", kernel_share_ms), ("attr_gain_upt", kernel_share_upt),
-    ):
-        entry[name] += delta
+    entry["before_ms"] += b_ms
+    entry["after_ms"] += a_ms
+    entry["lstar_ms"] += lstar_ms
+    entry["before_lstar_ms"] += b_lstar_ms
+    entry["gap_ms"] += gap_ms
+    entry["gain_ms"] += gain_ms
+    entry["before_upt"] += b_upt
+    entry["after_upt"] += a_upt
+    entry["gain_upt"] += gain_upt
+    entry["attr_gain_ms"] += kernel_share_ms
+    entry["attr_gain_upt"] += kernel_share_upt
     if has_split:
         entry["has_split"] = True
     if fe is not None and not entry["formula_summary"]:
-        entry["formula_summary"] = _format_formula_eval_receipt(fe)
+        entry["formula_summary"] = _format_formula_eval_receipt(a_op.formula_eval)
         if not entry["sram_residency_summary"]:
             entry["sram_residency_summary"] = entry["formula_summary"]
 
 
-def _materialize_card(prio: int, entry: Mapping[str, Any], card_id: str, fw_by_card: Mapping[str, str]) -> PendingKernelItem:
-    is_new = entry["category"] == PENDING_KIND_TO_IMPLEMENT
-    replaces_txt = " + ".join(dict.fromkeys(entry["replaces"])) if is_new else f"{entry['submodule']} -> {', '.join(sorted(entry['roles'])[:MAX_ROLES_IN_CHAIN])}"
-    sources_txt = "; ".join(dict.fromkeys(s for s in entry["sources"] if s))[:MAX_SOURCE_REF_SUMMARY_LEN]
-    arch_txt = "; ".join(dict.fromkeys(sorted(entry["archetypes"])))
+def _materialize_card(
+    prio: int, entry: _ActionGroup, card_id: str, fw_by_card: Mapping[str, str],
+    *, is_comparison: bool, lang: Literal["en", "zh"],
+) -> PendingKernelItem:
+    zh = lang == "zh"
+    is_new = entry["category"] == "new_fused_kernel"
+    replaces_txt = " + ".join({item: None for item in entry["replaces"]}) if is_new else f"{entry['submodule']} -> {', '.join(sorted(entry['roles'])[:MAX_ROLES_IN_CHAIN])}"
+    sources_txt = "; ".join({s: None for s in entry["sources"] if s})[:MAX_SOURCE_REF_SUMMARY_LEN]
+    arch_txt = "; ".join({item: None for item in sorted(entry["archetypes"])})
     bef_ms, aft_ms, ls_ms = float(entry["before_ms"]), float(entry["after_ms"]), float(entry["lstar_ms"])
     b_ls = float(entry["before_lstar_ms"]) or ls_ms
     bef_att = min(100.0, 100.0 * b_ls / bef_ms) if bef_ms > 0.0 and b_ls > 0.0 else 0.0
@@ -630,33 +776,44 @@ def _materialize_card(prio: int, entry: Mapping[str, Any], card_id: str, fw_by_c
     gain_ms, gain_upt = float(entry["gain_ms"]), float(entry["gain_upt"])
     is_prereq = bool(is_new and gain_ms <= CONSERVATION_EPS_MS)
 
-    budget_part = f" | Core Budget: {entry['core_budget']}" if entry.get("core_budget") else ""
-    microarch = (
-        f"Before: {entry['before_bound']} (L*/Before={bef_att:.1f}%) -> After: {entry['after_bound']} (L*/After={aft_att:.1f}%) | "
-        f"Single L*={entry['single_lstar_us']:.2f}us vs After={entry['single_sim_us']:.2f}us | {entry['die_summary']}{budget_part}"
-    )
-    kernel_receipt = " | ".join(p for p in (
+    before = "优化前" if zh else "Before"
+    after = ("优化后" if zh else "After") if is_comparison else "L*"
+    exposed = "暴露耗时" if zh else "Exposed"
+    bound = "瓶颈" if zh else "Bound"
+    cores = "核数" if zh else "Cores"
+    target_ms = aft_ms if is_comparison else ls_ms
+    change = f"{before} {bef_ms:.3f} ms -> {after} {target_ms:.3f} ms"
+    budget_part = f"{cores}={entry['core_budget']}" if entry.get("core_budget") else ""
+    attainment = f"L*/{before}={bef_att:.1f}%"
+    if is_comparison:
+        attainment += f" -> L*/{after}={aft_att:.1f}%"
+    microarch = " | ".join(filter(None, (
+        f"{bound} · {entry['before_bound']} -> {entry['after_bound']}" if is_comparison else str(entry["before_bound"]),
+        attainment, f"{entry['single_sim_us']:.2f} us / L*={entry['single_lstar_us']:.2f} us",
+        entry["die_summary"], budget_part,
+    )))
+    kernel_receipt = " | ".join(filter(None, (
         str(entry.get("sram_residency_summary") or entry.get("formula_summary") or ""),
-        f"Exposed: {bef_ms:.3f}ms -> {aft_ms:.3f}ms (Δ={format_signed_gain_text(gain_ms)}, L*={ls_ms:.3f}ms, Bound={entry['after_bound']})",
-        f"Cores: {entry['core_budget']}" if entry.get("core_budget") else "",
-    ) if p)
-    status_txt = str(entry["status"] or "")
+        f"{exposed} · {change} (Δ={format_signed_gain_text(gain_ms)}, L*={ls_ms:.3f} ms)", budget_part,
+    )))
+    status_txt = kernel_status_label(str(entry["status"] or ""), lang)
     if is_prereq:
-        status_txt = f"{status_txt} [实现前置条件 · {'flat' if abs(gain_ms) <= CONSERVATION_EPS_MS else 'regressive'}]".strip()
-    fw_receipt = fw_by_card.get(card_id, "")
+        flat = abs(gain_ms) <= CONSERVATION_EPS_MS
+        state = ("持平" if flat else "回退") if zh else ("flat" if flat else "regressive")
+        status_txt = f"{status_txt} [{'实现前置条件' if zh else 'Implementation Preconditions'} · {state}]".strip()
+    fw_receipt = fw_by_card.get(card_id) or ""
     if not fw_receipt and is_new:
-        n_mem = len(dict.fromkeys(entry["replaces"]))
-        fw_receipt = f"FuseRegion ({n_mem} ops -> {entry['target_kernel']})"
-    accept_receipt = (
-        f"Receipt: Before={bef_ms:.3f}ms, After={aft_ms:.3f}ms, Δ={format_signed_gain_text(gain_ms)}, "
-        f"Δ摊薄={gain_upt:.2f} us/(tok·die), L*={ls_ms:.3f}ms, Observed L*/After={aft_att:.1f}%"
-    )
+        n_mem = len({item: None for item in entry["replaces"]})
+        fw_receipt = f"FuseRegion ({n_mem} → {entry['target_kernel']})"
+    amortized = "摊薄" if zh else "amortized"
+    accept_receipt = (f"{change} | Δ={format_signed_gain_text(gain_ms)} | "
+                      f"Δ{amortized}={gain_upt:.2f} us/(tok·die) | {attainment}")
     return PendingKernelItem(
         priority=prio, kernel_key=str(entry["kernel_key"]), target_kernel=f"{entry['target_kernel']} [{entry['backend']}]",
         suggested_backend=str(entry["backend"]), status=status_txt, replaces_chain=replaces_txt,
         source_refs=sources_txt, archetype_summary=arch_txt, total_calls_per_step=int(entry["calls"]),
         expected_gain_ms=gain_ms, tensor_contract=str(entry["contract"]), microarch_target=microarch,
-        default_design_slot=kernel_receipt, default_acceptance_slot=accept_receipt, category=str(entry["category"]),
+        default_design_slot=kernel_receipt, default_acceptance_slot=accept_receipt, category=entry["category"],
         logical_role=", ".join(sorted(entry["roles"])[:2]) or str(entry["logical_role"]), submodule=str(entry["submodule"]),
         before_bound=str(entry["before_bound"]), after_bound=str(entry["after_bound"]),
         before_model_ms=bef_ms, after_model_ms=aft_ms, lstar_model_ms=ls_ms, gap_vs_lstar_ms=float(entry["gap_ms"]),
@@ -669,9 +826,15 @@ def _materialize_card(prio: int, entry: Mapping[str, Any], card_id: str, fw_by_c
         binding_state=str(entry.get("binding_state") or ""),
         source_row_indices=tuple(sorted(int(i) for i in entry.get("source_row_indices", ()))),
         core_budget=str(entry.get("core_budget") or ""),
-        attributable_gain_ms=(float(entry["attr_gain_ms"]) if entry.get("has_split") else None),
-        attributable_gain_us_per_tok_die=(float(entry["attr_gain_upt"]) if entry.get("has_split") else None),
+        attributable_gain_ms=Slot.of(float(entry["attr_gain_ms"])) if entry.get("has_split") else EMPTY_SLOT,
+        attributable_gain_us_per_tok_die=Slot.of(float(entry["attr_gain_upt"])) if entry.get("has_split") else EMPTY_SLOT,
         is_prerequisite=is_prereq, formula_summary=str(entry.get("formula_summary") or ""),
+        tier=entry["tier"],
+        engineering_cost_tier=entry["engineering_cost_tier"],
+        replaces_op_ids=tuple({item: None for item in entry["replaces_op_ids"]}),
+        eliminated_hbm_bytes=Slot.of(max(0, round(entry["hbm_delta_bytes"]))) if is_comparison else EMPTY_SLOT,
+        saved_kernel_launches=Slot.of(max(0, entry["launch_delta"])) if is_comparison else EMPTY_SLOT,
+        feasibility=tuple(entry["feasibility"]),
     )
 
 
@@ -688,10 +851,13 @@ def _passes_materiality_gate(
 def _build_framework_track_rows(
     aligned_rows: Sequence[AlignedComparisonRow], accounting: Sequence[GroupAccounting],
     after_bundle: ExportBundle, pending_items: Sequence[PendingKernelItem],
+    *, lang: Literal["en", "zh"],
 ) -> tuple[list[ActionRoadmapRow], dict[str, str]]:
-    fw_rows, fw_by_card = [], {}
+    fw_rows: list[ActionRoadmapRow] = []
+    fw_by_card: dict[str, str] = {}
     card_by_row = {idx: item for item in pending_items for idx in item.source_row_indices}
     seen_regions: set[tuple[str, tuple[int, ...]]] = set()
+    amortized = "摊薄" if lang == "zh" else "amortized"
 
     for rec in after_bundle.applied_edit_receipts or ():
         if not isinstance(rec, Mapping) or str(rec.get("status", "applied")).lower() != "applied":
@@ -700,8 +866,8 @@ def _build_framework_track_rows(
         if opcode not in STRUCTURAL_EDIT_OPCODES:
             continue
         edit_id = sanitize_public_text(rec.get("edit_id") or opcode) or opcode
-        in_ops = {str(x) for x in (rec.get("input_occurrences") or rec.get("affected_ops") or ()) if x}
-        out_ops = {str(x) for x in (rec.get("output_occurrences") or ()) if x}
+        in_ops = {str(x) for x in _receipt_occurrences(rec.get("input_occurrences") or rec.get("affected_ops") or ()) if x}
+        out_ops = {str(x) for x in _receipt_occurrences(rec.get("output_occurrences") or ()) if x}
         matched = [
             i for i, row in enumerate(aligned_rows)
             if (in_ops and ({op.op_id for op in row.before_ops} & in_ops)) or (out_ops and ({op.op_id for op in row.after_ops} & out_ops))
@@ -726,64 +892,69 @@ def _build_framework_track_rows(
             continue
         b_names = [sanitize_public_text(op.ascend_kernel) for i in matched for op in aligned_rows[i].before_ops]
         a_names = [sanitize_public_text(op.ascend_kernel) for i in matched for op in aligned_rows[i].after_ops]
-        chain = f"{' + '.join(dict.fromkeys(b_names))} -> {' + '.join(dict.fromkeys(a_names)) or 'eliminated'}"
+        chain = f"{' + '.join({item: None for item in b_names})} -> {' + '.join({item: None for item in a_names}) or 'eliminated'}"
         linked = [card_by_row[i] for i in matched if i in card_by_row]
-        detail = f"[{opcode}] {chain} (Δ={format_signed_gain_text(saved_ms)}, Δ摊薄={saved_upt:.2f} us/(tok·die))"
+        detail = f"[{opcode}] {chain} (Δ={format_signed_gain_text(saved_ms)}, Δ{amortized}={saved_upt:.2f} us/(tok·die))"
         for card in linked:
             fw_by_card.setdefault(card.card_id, detail)
         fw_rows.append(ActionRoadmapRow(
             track=TRACK_FRAMEWORK, track_label=THREE_TRACK_LABELS[TRACK_FRAMEWORK],
-            title=f"{opcode}: {' + '.join(dict.fromkeys(a_names)) or edit_id}", expected_gain_ms=saved_ms,
+            title=f"{opcode}: {' + '.join({item: None for item in a_names}) or edit_id}", expected_gain_ms=EMPTY_SLOT if saved_ms is None else Slot.of(saved_ms),
             action_detail=detail, cross_ref=f"Sheet 4 Card #{linked[0].priority} ({linked[0].card_id})" if linked else f"Edit {edit_id}",
         ))
 
     if not fw_rows:
         for item in pending_items:
-            if item.category == PENDING_KIND_TO_IMPLEMENT and _passes_materiality_gate(item.expected_gain_ms, item.saved_us_per_tok_die):
+            if item.category == "new_fused_kernel" and _passes_materiality_gate(item.expected_gain_ms, item.saved_us_per_tok_die):
                 detail = f"[FuseRegion] {item.replaces_chain} -> {item.target_kernel} (Δ={format_signed_gain_text(item.expected_gain_ms)})"
                 fw_by_card.setdefault(item.card_id, detail)
                 fw_rows.append(ActionRoadmapRow(
                     track=TRACK_FRAMEWORK, track_label=THREE_TRACK_LABELS[TRACK_FRAMEWORK],
                     title=f"FuseRegion: {item.target_kernel.split('[', 1)[0].strip()} ({item.submodule})",
-                    expected_gain_ms=item.expected_gain_ms, action_detail=detail,
+                    expected_gain_ms=EMPTY_SLOT if item.expected_gain_ms is None else Slot.of(item.expected_gain_ms), action_detail=detail,
                     cross_ref=f"Sheet 4 Card #{item.priority} ({item.card_id})",
                 ))
-    fw_rows.sort(key=lambda r: (-(r.expected_gain_ms or 0.0), r.title))
+    def framework_rank(row: ActionRoadmapRow) -> tuple[float, str]:
+        return -row.expected_gain_ms.value, row.title
+
+    fw_rows.sort(key=framework_rank)
     return fw_rows[:MAX_ROADMAP_FW_ITEMS], fw_by_card
 
 
-def _extract_audit_issues(script_audit: Any) -> list[tuple[str, str, str, str]]:
+def _extract_audit_issues(script_audit: _ScriptAudit | None) -> list[tuple[str, str, str, str]]:
     if script_audit is None:
         return []
-    if hasattr(script_audit, "issues"):
+    if isinstance(script_audit, _AuditWithIssues):
         return [
             (
-                sanitize_public_text(getattr(i, "title", "")),
-                sanitize_public_text(getattr(i, "current_value", "")),
-                sanitize_public_text(getattr(i, "recommended_value", "")),
-                sanitize_public_text(getattr(i, "impact_note", "")),
+                sanitize_public_text(i.title),
+                sanitize_public_text(i.current_value),
+                sanitize_public_text(i.recommended_value),
+                sanitize_public_text(i.impact_note),
             )
-            for i in (getattr(script_audit, "issues") or ())
+            for i in (script_audit.issues or ())
         ]
-    if isinstance(script_audit, Mapping):
-        return [
-            (
-                sanitize_public_text(r.get("title") or ""),
-                sanitize_public_text(r.get("current") or ""),
-                sanitize_public_text(r.get("recommended") or ""),
-                sanitize_public_text(r.get("impact") or ""),
-            )
-            for r in (script_audit.get("issues_found") or ()) if isinstance(r, Mapping)
-        ]
-    return []
+    audit = script_audit.to_dict() if isinstance(script_audit, _AuditRecord) else script_audit
+    return [
+        (
+            sanitize_public_text(r.get("title") or ""),
+            sanitize_public_text(r.get("current") or ""),
+            sanitize_public_text(r.get("recommended") or ""),
+            sanitize_public_text(r.get("impact") or ""),
+        )
+        for r in _receipt_occurrences(normalize_json_object(audit).get("issues_found", ())) if isinstance(r, Mapping)
+    ]
 
 
-def _build_track_a_rows(before_bundle: ExportBundle, after_bundle: ExportBundle, *, is_comparison: bool, script_audit: Any) -> list[ActionRoadmapRow]:
+def _build_track_a_rows(
+    before_bundle: ExportBundle, after_bundle: ExportBundle, *, is_comparison: bool,
+    script_audit: _ScriptAudit | None, lang: Literal["en", "zh"] = "en",
+) -> list[ActionRoadmapRow]:
     if script_audit is not None:
         return [
             ActionRoadmapRow(
                 track=TRACK_CONFIG_ENV, track_label=THREE_TRACK_LABELS[TRACK_CONFIG_ENV],
-                title=title, expected_gain_ms=None, action_detail=f"{cur_val} -> {rec_val} | {impact}",
+                title=title, expected_gain_ms=EMPTY_SLOT, action_detail=f"{cur_val} -> {rec_val} | {impact}",
                 cross_ref="Script Audit / optimized_serve.sh", before_value=cur_val, after_value=rec_val,
             )
             for title, cur_val, rec_val, impact in _extract_audit_issues(script_audit)
@@ -792,22 +963,22 @@ def _build_track_a_rows(before_bundle: ExportBundle, after_bundle: ExportBundle,
         return [
             ActionRoadmapRow(
                 track=TRACK_CONFIG_ENV, track_label=THREE_TRACK_LABELS[TRACK_CONFIG_ENV],
-                title=field_lbl, expected_gain_ms=None, action_detail=f"{field_lbl} · {bv} -> {av}",
+                title=field_lbl, expected_gain_ms=EMPTY_SLOT, action_detail=f"{bv} -> {av}",
                 cross_ref="Sheet 1 Block 1", before_value=bv, after_value=av,
             )
-            for field_lbl, bv, av in _extract_deployment_diffs(before_bundle, after_bundle)
+            for field_lbl, bv, av in diff_public_scenario_configs(before_bundle, after_bundle, lang=lang)
         ]
     return []
 
 
 def _qualify_action_groups(
-    groups: Mapping[str, dict[str, Any]],
+    groups: Mapping[str, _ActionGroup],
     *,
     is_comparison: bool,
     check_gap_when_single: bool,
     min_saved_ms: float = TUNE_MIN_SAVED_MS,
-) -> tuple[list[dict[str, Any]], set[str]]:
-    qualified: list[dict[str, Any]] = []
+) -> tuple[list[_ActionGroup], set[str]]:
+    qualified: list[_ActionGroup] = []
     qualified_keys: set[str] = set()
     threshold = float(min_saved_ms) - TUNE_THRESHOLD_TOL_MS
     for key, entry in groups.items():
@@ -826,8 +997,7 @@ def _qualify_action_groups(
     return qualified, qualified_keys
 
 
-def _committed_receipt_spans(receipt: Any) -> tuple[int, ...]:
-    stages = tuple(getattr(receipt, "stages", ()) or ())
+def _committed_receipt_spans(stages: Sequence[StageReceipt]) -> tuple[int, ...]:
     if not stages:
         return ()
     out: list[int] = []
@@ -845,10 +1015,7 @@ def _receipt_zero_framework_transition(
     after_bundle: ExportBundle,
 ) -> bool:
     """True when ``after_bundle.engine_step_receipt`` starts at ``before_bundle`` with 0 ns Stage 2 gain."""
-    receipt = getattr(after_bundle, "engine_step_receipt", None)
-    if receipt is None:
-        return False
-    spans = _committed_receipt_spans(receipt)
+    spans = _committed_receipt_spans(_legacy_receipt_stages(after_bundle.engine_step_receipt))
     if len(spans) < _MIN_RECEIPT_STAGES_FOR_FWK:
         return False
     b_step_ns, _ = _bundle_step_and_idle_ns(before_bundle)
@@ -917,7 +1084,7 @@ def _project_canonical_stage_waterfall(
     same_config: bool,
     accounting: Sequence[GroupAccounting] = (),
     waterfall: WaterfallSummary | None = None,
-) -> tuple[dict[str, Any], ...]:
+) -> tuple[JsonObject, ...]:
     """Project exact int-ns 4-stage waterfall aligned identically with Sheet 4 ``D3:D9``."""
     cfg_ns, fwk_ns = (
         _classified_stage_ns(accounting, waterfall, before_bundle, after)
@@ -926,15 +1093,14 @@ def _project_canonical_stage_waterfall(
     )
     s1_ns = b_step_ns - cfg_ns
     s2_ns = s1_ns - fwk_ns
-    receipt = getattr(after, "engine_step_receipt", None)
-    if receipt is not None and getattr(receipt, "stages", None):
-        stages = tuple(receipt.stages)
-        committed = _committed_receipt_spans(receipt)
+    stages = _legacy_receipt_stages(after.engine_step_receipt)
+    if stages:
+        committed = _committed_receipt_spans(stages)
         if len(committed) >= _RECEIPT_FOUR_STAGES and b_step_ns == committed[0]:
             spans_by_idx = (b_step_ns, committed[1], committed[2], a_step_ns)
         else:
             spans_by_idx = (b_step_ns, s1_ns, s2_ns, a_step_ns)
-        out: list[dict[str, Any]] = []
+        out: list[JsonObject] = []
         prev_ns = b_step_ns
         for idx, st in enumerate(stages):
             st_ns = spans_by_idx[idx] if idx < len(spans_by_idx) else a_step_ns
@@ -978,7 +1144,7 @@ def _project_canonical_stage_waterfall(
 
 
 def _assemble_waterfall_and_accounting(
-    prelim_rows: Sequence[Mapping[str, Any]],
+    prelim_rows: Sequence[_PreliminaryRow],
     *,
     before_bundle: ExportBundle,
     after: ExportBundle,
@@ -994,17 +1160,17 @@ def _assemble_waterfall_and_accounting(
     totals_ns = {k: 0 for k in ("cfg", "new", "tune", "res", "s2_b", "s2_a")}
     totals_upt = {k: 0.0 for k in ("cfg", "new", "tune", "res")}
     for rec in prelim_rows:
-        bucket: Literal["config", "new", "tune", "residual"] = rec["cand_bucket"]
+        bucket: _ActionBucket = rec["cand_bucket"]
         gkey = rec["group_key"]
         if bucket == "new" and gkey not in qualified_new_keys:
-            bucket, reason, cid, cat = "residual", "below_materiality_threshold", "", PENDING_KIND_AT_FLOOR
+            bucket, reason, cid, cat = "residual", "below_materiality_threshold", "", "at_physical_floor"
             if rec["pre_edit_ms"] is not None:
                 cfg_ns, cfg_ms, cfg_upt = rec["cfg_ns"], rec["cfg_ms"], rec["cfg_upt"]
                 kern_ns, kern_ms, kern_upt = rec["kern_ns"], rec["kern_ms"], rec["kern_upt"]
             else:
                 cfg_ns, cfg_ms, cfg_upt, kern_ns, kern_ms, kern_upt = 0, 0.0, 0.0, rec["saved_ns"], rec["saved_ms"], rec["saved_upt"]
         elif bucket == "tune" and gkey not in qualified_tune_keys:
-            bucket, reason, cid, cat = "residual", "below_tuning_threshold", "", PENDING_KIND_AT_FLOOR
+            bucket, reason, cid, cat = "residual", "below_tuning_threshold", "", "at_physical_floor"
             if rec["pre_edit_ms"] is not None:
                 cfg_ns, cfg_ms, cfg_upt = rec["cfg_ns"], rec["cfg_ms"], rec["cfg_upt"]
                 kern_ns, kern_ms, kern_upt = rec["kern_ns"], rec["kern_ms"], rec["kern_upt"]
@@ -1013,8 +1179,8 @@ def _assemble_waterfall_and_accounting(
         else:
             cfg_ns, kern_ns = rec["cfg_ns"], rec["kern_ns"]
             cfg_ms, cfg_upt, kern_ms, kern_upt, reason = rec["cfg_ms"], rec["cfg_upt"], rec["kern_ms"], rec["kern_upt"], rec["reason"]
-            cid = card_id_by_key.get(gkey, "") if gkey in displayed_keys else ""
-            cat = PENDING_KIND_TO_IMPLEMENT if bucket == "new" else (PENDING_KIND_TO_OPTIMIZE if bucket == "tune" else PENDING_KIND_AT_FLOOR)
+            cid = card_id_by_key[gkey] if gkey in displayed_keys else ""
+            cat = "new_fused_kernel" if bucket == "new" else ("tune_existing_kernel" if bucket == "tune" else "at_physical_floor")
         accounting.append(GroupAccounting(
             row_index=rec["row_index"], bucket=bucket, card_id=cid, category=cat, before_ms=rec["b_ms"], after_ms=rec["a_ms"],
             saved_ms=rec["saved_ms"], before_upt=rec["b_upt"], after_upt=rec["a_upt"], saved_upt=rec["saved_upt"],
@@ -1072,13 +1238,13 @@ def _assemble_waterfall_and_accounting(
 
 
 def build_comparison_plan(
-    before_bundle: ExportBundle, after_bundle: ExportBundle | None, aligned_rows: Sequence[AlignedComparisonRow],
-    *, top_k_optimize: int = MAX_DISPLAY_CARDS, include_to_optimize: bool = True, script_audit: Any = None,
-    comparison_request: Any = None,
+    before_bundle: ExportBundle, after_bundle: ExportBundle | None, aligned_rows: Sequence[AlignedComparisonRow] | None = None,
+    *, top_k_optimize: int = MAX_DISPLAY_CARDS, include_to_optimize: bool = True, script_audit: _ScriptAudit | None = None,
+    comparison_request: ComparisonRequest | None = None, lang: Literal["en", "zh"] = "en",
 ) -> ComparisonPlan:
     """Build single source-of-truth Waterfall, classified cards, and 3-track roadmap."""
     is_comparison = after_bundle is not None
-    if is_comparison:
+    if after_bundle is not None:
         from .comparison import assert_comparison_polarity, build_default_comparison_request
 
         eff_cmp_req = (
@@ -1087,16 +1253,29 @@ def build_comparison_plan(
             else build_default_comparison_request(before_bundle, after_bundle)
         )
         assert_comparison_polarity(before_bundle, after_bundle, eff_cmp_req)
+    if aligned_rows is None:
+        if after_bundle is not None:
+            from .comparison import align_before_after_operators
+
+            aligned_rows = align_before_after_operators(before_bundle, after_bundle, lang=lang)
+        else:
+            aligned_rows = tuple(
+                AlignedComparisonRow(
+                    op.archetype_id, op.archetype_title or op.layer_label, op.repeat_count,
+                    op.submodule, (op,), (op,), "1->1", "",
+                )
+                for op in before_bundle.operators
+            )
     after = after_bundle or before_bundle
     b_ntok, a_ntok = max(float(before_bundle.n_tok_per_die or 1.0), MIN_DENOM_EPS), max(float(after.n_tok_per_die or 1.0), MIN_DENOM_EPS)
     same_config = (not is_comparison) or _is_same_deployment_config(before_bundle, after)
     same_geometry = same_config or _is_same_deployment_geometry(before_bundle, after)
     arch_tag, fuse_outputs = _arch_tag_from_bundle(after), _applied_fuse_outputs(after)
-    rewrite_verified = bool(getattr(after, "rewrite_verification_passed", False))
+    rewrite_verified = bool(after.rewrite_verification_passed)
 
-    prelim_rows: list[dict[str, Any]] = []
-    new_groups: dict[str, dict[str, Any]] = {}
-    tune_groups: dict[str, dict[str, Any]] = {}
+    prelim_rows: list[_PreliminaryRow] = []
+    new_groups: dict[str, _ActionGroup] = {}
+    tune_groups: dict[str, _ActionGroup] = {}
     for r_idx, row in enumerate(aligned_rows):
         b_ns, a_ns, saved_ns, b_ms, a_ms, saved_ms, b_upt, a_upt, saved_upt = _row_exposed_metrics_ns(row, b_ntok, a_ntok)
         pre_edit_ms = _after_pre_edit_exposed_ms(row) if (is_comparison and not same_config) else None
@@ -1119,14 +1298,14 @@ def build_comparison_plan(
         if cand_bucket == "new" and a_op is not None:
             group_key, stem = _canonical_abi_key("new", a_op, arch_tag)
             _add_row_to_group(
-                new_groups, key=group_key, stem=stem, category=PENDING_KIND_TO_IMPLEMENT, row=row, row_idx=r_idx,
+                new_groups, key=group_key, stem=stem, category="new_fused_kernel", row=row, row_idx=r_idx,
                 a_op=a_op, after_bundle=after, b_ms=b_ms, a_ms=a_ms, saved_ms=saved_ms, b_upt=b_upt, a_upt=a_upt,
                 saved_upt=saved_upt, kernel_share_ms=kern_ms, kernel_share_upt=kern_upt, has_split=has_split, is_comparison=is_comparison,
             )
         elif cand_bucket == "tune" and include_to_optimize and a_op is not None:
             group_key, stem = _canonical_abi_key("tune", a_op, arch_tag)
             _add_row_to_group(
-                tune_groups, key=group_key, stem=stem, category=PENDING_KIND_TO_OPTIMIZE, row=row, row_idx=r_idx,
+                tune_groups, key=group_key, stem=stem, category="tune_existing_kernel", row=row, row_idx=r_idx,
                 a_op=a_op, after_bundle=after, b_ms=b_ms, a_ms=a_ms, saved_ms=saved_ms, b_upt=b_upt, a_upt=a_upt,
                 saved_upt=saved_upt, kernel_share_ms=kern_ms, kernel_share_upt=kern_upt, has_split=has_split, is_comparison=is_comparison,
             )
@@ -1147,11 +1326,14 @@ def build_comparison_plan(
         tune_groups, is_comparison=is_comparison, check_gap_when_single=True, min_saved_ms=TUNE_MIN_SAVED_MS,
     )
     card_id_by_key = _assign_deterministic_card_ids([*qualified_new, *qualified_tune])
-    ordered_new = sorted(qualified_new, key=lambda e: (-float(e["gain_upt"]), -float(e["gain_ms"]), card_id_by_key[e["kernel_key"]]))
-    ordered_tune = sorted(
-        qualified_tune,
-        key=(lambda e: (-float(e["gain_upt"]), -float(e["gain_ms"]), card_id_by_key[e["kernel_key"]])) if is_comparison else (lambda e: (-float(e["gap_ms"]), -int(e["calls"]), card_id_by_key[e["kernel_key"]])),
-    )
+    def comparison_rank(entry: _ActionGroup) -> tuple[float, float, str]:
+        return -float(entry["gain_upt"]), -float(entry["gain_ms"]), card_id_by_key[entry["kernel_key"]]
+
+    def standalone_rank(entry: _ActionGroup) -> tuple[float, int, str]:
+        return -float(entry["gap_ms"]), -int(entry["calls"]), card_id_by_key[entry["kernel_key"]]
+
+    ordered_new = sorted(qualified_new, key=comparison_rank)
+    ordered_tune = sorted(qualified_tune, key=comparison_rank if is_comparison else standalone_rank)
     cap = max(0, min(MAX_DISPLAY_CARDS, int(top_k_optimize))) if not is_comparison else MAX_DISPLAY_CARDS
     displayed_entries = [*ordered_new, *ordered_tune][:cap]
     displayed_keys = {e["kernel_key"] for e in displayed_entries}
@@ -1161,14 +1343,15 @@ def build_comparison_plan(
         qualified_tune_keys=qualified_tune_keys, card_id_by_key=card_id_by_key, displayed_keys=displayed_keys,
     )
 
-    prelim_cards = tuple(_materialize_card(p, e, card_id_by_key[e["kernel_key"]], {}) for p, e in enumerate(displayed_entries, 1))
-    fw_rows, fw_by_card = _build_framework_track_rows(aligned_rows, accounting, after, prelim_cards)
-    final_cards = tuple(_materialize_card(p, e, card_id_by_key[e["kernel_key"]], fw_by_card) for p, e in enumerate(displayed_entries, 1))
-    roadmap = _build_track_a_rows(before_bundle, after, is_comparison=is_comparison, script_audit=script_audit) + fw_rows + [
+    prelim_cards = tuple(_materialize_card(p, e, card_id_by_key[e["kernel_key"]], {}, is_comparison=is_comparison, lang=lang) for p, e in enumerate(displayed_entries, 1))
+    fw_rows, fw_by_card = _build_framework_track_rows(aligned_rows, accounting, after, prelim_cards, lang=lang)
+    final_cards = tuple(_materialize_card(p, e, card_id_by_key[e["kernel_key"]], fw_by_card, is_comparison=is_comparison, lang=lang) for p, e in enumerate(displayed_entries, 1))
+    roadmap = _build_track_a_rows(before_bundle, after, is_comparison=is_comparison, script_audit=script_audit, lang=lang) + fw_rows + [
         ActionRoadmapRow(
-            track=TRACK_KERNEL, track_label=f"{THREE_TRACK_LABELS[TRACK_KERNEL]} · {item.category}",
-            title=f"{item.target_kernel} ({item.before_model_ms:.3f} -> {item.after_model_ms:.3f} ms)",
-            expected_gain_ms=item.expected_gain_ms, action_detail=item.kernel_action,
+            track=TRACK_KERNEL, track_label=f"{THREE_TRACK_LABELS[TRACK_KERNEL]} · {label(item.category, lang)}",
+            title=(f"{item.target_kernel} ({item.before_model_ms:.3f} -> {item.after_model_ms:.3f} ms)"
+                   if is_comparison else f"{item.target_kernel} ({item.before_model_ms:.3f} -> L*={item.lstar_model_ms:.3f} ms)"),
+            expected_gain_ms=EMPTY_SLOT if item.expected_gain_ms is None else Slot.of(item.expected_gain_ms), action_detail=item.kernel_action,
             cross_ref=f"Sheet 4 Card #{item.priority} ({item.card_id})",
         )
         for item in final_cards[:MAX_ROADMAP_KERNEL_ITEMS]
@@ -1184,8 +1367,8 @@ def build_comparison_plan(
     return ComparisonPlan(
         aligned_rows=tuple(aligned_rows), group_accounting=tuple(accounting), waterfall=waterfall,
         pending_items=final_cards, roadmap=tuple(roadmap),
-        codesign_note=build_parallelism_codesign_note(before_bundle, after) if is_comparison else "",
-        stage_waterfall=anchored_stage_wf,
+        codesign_note=build_parallelism_codesign_note(before_bundle, after, lang=lang) if is_comparison else "",
+        stage_waterfall=anchored_stage_wf, lang=lang,
     )
 
 
@@ -1210,7 +1393,7 @@ def build_new_kernel_backlog(
 
 def build_actionable_roadmap(
     before_bundle: ExportBundle, after_bundle: ExportBundle, pending_items: Sequence[PendingKernelItem] = (),
-    *, aligned_rows: Sequence[AlignedComparisonRow] | None = None, script_audit: Any = None,
+    *, aligned_rows: Sequence[AlignedComparisonRow] | None = None, script_audit: _ScriptAudit | None = None,
 ) -> tuple[ActionRoadmapRow, ...]:
     """Build receipt-driven 3-track roadmap (script-free diff or explicit audit)."""
     if aligned_rows is not None:
@@ -1219,19 +1402,19 @@ def build_actionable_roadmap(
         ).roadmap
     roadmap = _build_track_a_rows(before_bundle, after_bundle, is_comparison=(after_bundle is not before_bundle), script_audit=script_audit)
     for item in pending_items:
-        if item.category == PENDING_KIND_TO_IMPLEMENT and _passes_materiality_gate(item.expected_gain_ms, item.saved_us_per_tok_die):
+        if item.category == "new_fused_kernel" and _passes_materiality_gate(item.expected_gain_ms, item.saved_us_per_tok_die):
             roadmap.append(ActionRoadmapRow(
                 track=TRACK_FRAMEWORK, track_label=THREE_TRACK_LABELS[TRACK_FRAMEWORK],
                 title=f"FuseRegion: {item.target_kernel.split('[', 1)[0].strip()} ({item.submodule})",
-                expected_gain_ms=item.expected_gain_ms,
+                expected_gain_ms=EMPTY_SLOT if item.expected_gain_ms is None else Slot.of(item.expected_gain_ms),
                 action_detail=item.framework_action or f"[FuseRegion] {item.replaces_chain} -> {item.target_kernel}",
                 cross_ref=f"Sheet 4 Card #{item.priority} ({item.card_id})",
             ))
     for item in pending_items[:MAX_ROADMAP_KERNEL_ITEMS]:
         roadmap.append(ActionRoadmapRow(
-            track=TRACK_KERNEL, track_label=f"{THREE_TRACK_LABELS[TRACK_KERNEL]} · {item.category}",
+            track=TRACK_KERNEL, track_label=f"{THREE_TRACK_LABELS[TRACK_KERNEL]} · {label(item.category, 'en')}",
             title=f"{item.target_kernel} ({item.before_model_ms:.3f} -> {item.after_model_ms:.3f} ms)",
-            expected_gain_ms=item.expected_gain_ms, action_detail=item.kernel_action,
+            expected_gain_ms=EMPTY_SLOT if item.expected_gain_ms is None else Slot.of(item.expected_gain_ms), action_detail=item.kernel_action,
             cross_ref=f"Sheet 4 Card #{item.priority} ({item.card_id})",
         ))
     return tuple(roadmap)

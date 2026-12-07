@@ -17,9 +17,8 @@
 - Non-zero remote command exit codes keep `outcome=OutcomeState.SUCCEEDED`, `is_error=False`,
   `exit_code=ExitCode.OK` (INV-REM-04); local `jobs_index.json` persistence failures attach
   `receipt_unconfirmed=True` + `receipt_warning` without flipping primary success.
-- `remote_job(action="list")` executes 0 remote probes for terminal jobs, batches active jobs
-  into 1 `subreaper.batch_status` RPC per target, and marks unreachable hosts `stale` without
-  failing other hosts.
+- `remote_job(action="list")` paginates the local tracked index before remote observation.
+  Scoped lists contact the selected target even for an empty page. Batch failures retain usable rows.
 - `dispatch_remote_admin` strictly restricts actions to read-only/artifact whitelist
   `{"probe", "artifact_manifest", "artifact_pull", "artifact_push", "auth_status"}` and never
   exposes `auth setup` or plaintext passwords.
@@ -41,7 +40,7 @@ import shlex
 import threading
 import uuid
 from collections.abc import Mapping
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -60,7 +59,9 @@ from mindie_agent.core.api import (
     record_degraded,
     start_span,
 )
+from mindie_agent.core.result import build_error_result
 from mindie_agent.remote.api import (
+    SUBREAPER_EXIT_HOOK_TIMEOUT_MS,
     SUBREAPER_STOP_DRAIN_S,
     SUBREAPER_STOP_GRACE_S,
     ContainerMode,
@@ -285,7 +286,8 @@ def _call_subreaper(
         payload["subreaper_jobs_dir"] = subreaper_jobs_dir
 
     with _SEEDED_SUBREAPER_LOCK:
-        needs_seed = ep_key not in _SEEDED_SUBREAPER_KEYS
+        # Batch observation has a single RPC budget, including on a fresh worker.
+        needs_seed = sub_op == "batch_status" or ep_key not in _SEEDED_SUBREAPER_KEYS
     if needs_seed and "subreaper_script" not in payload and "subreaper_source" not in payload:
         payload["subreaper_source"] = get_subreaper_daemon_source()
 
@@ -299,6 +301,7 @@ def _call_subreaper(
     )
     if (
         not resp.ok
+        and sub_op != "batch_status"
         and resp.error_code in (
             "subreaper_script_missing", "subreaper_lease_gate_unsupported", "subreaper_observation_unsupported",
         )
@@ -426,6 +429,38 @@ def remote_bash(
         return tool_res
 
 
+@dataclass(frozen=True, slots=True)
+class _JobListFailure:
+    target_key: str
+    result: ToolResult[dict[str, Any]]
+    job_id: str | None = None
+
+
+def _decode_batch_job(
+    job: RemoteJobState, statuses: dict[str, Any], errors: dict[str, Any],
+) -> RemoteJobState:
+    job_id = job.job_id
+    if job_id in errors:
+        if job_id in statuses:
+            raise ValueError("Job appears in both statuses and errors")
+        error = errors[job_id]
+        code, message = error["error_code"], error["error"]
+        if not isinstance(code, str) or not isinstance(message, str):
+            raise ValueError("Expected a job error code and message")
+        raise RemoteError(code, message, submission_state=SubmissionState.COMMITTED)
+
+    raw = statuses[job_id]
+    if raw is None:
+        raise RemoteError(
+            "job_not_found", f"Tracked job {job_id!r} was not found on the target",
+            submission_state=SubmissionState.COMMITTED,
+        )
+    if raw["job_id"] != job_id or raw["target_key"] != job.target_key:
+        raise ValueError("Status returned a different job ID or endpoint key")
+    JobLifecycleState(raw["state"])
+    return _parse_job_state(raw, default_target_key=job.target_key)
+
+
 def _job_list_op(
     req: RemoteJobRequest,
     *,
@@ -433,154 +468,169 @@ def _job_list_op(
     pool: RpcConnectionPool | None,
     deadline: Deadline,
     state_dir: Path | None,
+    cancel_token: CancellationToken | None,
     subreaper_run_dir: str | None,
     subreaper_jobs_dir: str | None,
 ) -> ToolResult[dict[str, Any]]:
-    stored = load_job_records(state_dir=state_dir)
-    target_filter_key: str | None = None
-    explicit_spec: TargetSpec | None = None
-    if req.target is not None:
-        try:
-            explicit_spec = resolve_target(req.target)
-            target_filter_key = endpoint_key_for_target(explicit_spec)
-        except RemoteError as exc:
-            return result_from_remote_error(op_id, exc)
+    scope = {"scope": "tracked", "targets_probed": 0, "remote_verified": False}
+    try:
+        stored = load_job_records(state_dir=state_dir)
+        explicit_spec = _resolve_target_arg(req.target) if req.target is not None else None
+    except StateCorruptError as exc:
+        return replace(build_error_result(exc, op_id=op_id), payload=scope)
+    except RemoteError as exc:
+        failure = result_from_remote_error(op_id, exc)
+        return replace(failure, payload={**(failure.payload if failure.payload is not None else {}), **scope})
 
+    target_filter_key = endpoint_key_for_target(explicit_spec) if explicit_spec is not None else None
     filtered = sorted(
         (
             job for job, _ in stored.values()
             if (target_filter_key is None or job.target_key == target_filter_key)
             and (not req.active_only or job.state not in _TERMINAL_STATES | {JobLifecycleState.STALE})
         ),
-        key=lambda job: job.started_at or 0.0,
+        key=lambda job: job.started_at if job.started_at is not None else 0.0,
         reverse=True,
     )
-    offset = max(0, req.cursor or 0)
+    offset = max(0, req.cursor if req.cursor is not None else 0)
     page = filtered[offset : offset + _JOB_LIST_PAGE_SIZE]
-    page_order = {st.job_id: i for i, st in enumerate(page)}
     end = offset + len(page)
     truncated = end < len(filtered)
-    refreshed: list[RemoteJobState] = []
-    active_by_target: dict[TargetSpec, list[RemoteJobState]] = {}
+    rows = {job.job_id: job for job in page}
+    verified: dict[str, RemoteJobState] = {}
+    failures: list[_JobListFailure] = []
+    by_target: dict[TargetSpec, list[RemoteJobState]] = {}
 
+    if explicit_spec is not None:
+        by_target[explicit_spec] = []
     for job in page:
-        if job.state in _TERMINAL_STATES:
-            refreshed.append(job)
+        if explicit_spec is None and job.state in _TERMINAL_STATES:
             continue
         endpoint = stored[job.job_id][1]
         try:
             spec = resolve_job_endpoint(job, endpoint, requested=explicit_spec)
         except RemoteError as exc:
-            refreshed.append(replace(job, state=JobLifecycleState.UNKNOWN, stale_warning=f"{exc.code}: {exc}"))
+            rows[job.job_id] = replace(job, state=JobLifecycleState.UNKNOWN, stale_warning=str(exc))
+            failures.append(_JobListFailure(job.target_key, result_from_remote_error(op_id, exc), job.job_id))
             continue
-        # Cwd and file policy do not change the transport used for batch_status.
-        probe_spec = replace(spec, cwd=None, root=None, runtime_env_file=None, machine_type=None)
-        active_by_target.setdefault(probe_spec, []).append(job)
+        probe_spec = explicit_spec if explicit_spec is not None else replace(
+            spec, cwd=None, root=None, runtime_env_file=None, machine_type=None,
+        )
+        by_target.setdefault(probe_spec, []).append(job)
 
-    rpc_pool = ensure_rpc_pool(pool) if active_by_target else None
+    if by_target:
+        rpc_pool = ensure_rpc_pool(pool)
 
-    def _probe_host(spec: TargetSpec, jobs: list[RemoteJobState]) -> list[RemoteJobState]:
-        assert rpc_pool is not None
-        t_key = endpoint_key_for_target(spec)
-        try:
-            resp = _call_subreaper(
-                rpc_pool,
-                spec,
-                "batch_status",
-                {"job_ids": [j.job_id for j in jobs]},
-                lane_control=True,
-                deadline=deadline,
-                subreaper_run_dir=subreaper_run_dir,
-                subreaper_jobs_dir=subreaper_jobs_dir,
-            )
-            if not resp.ok:
-                warn = resp.error_message or resp.error_code or "batch_status_failed"
-                return [
-                    replace(j, state=JobLifecycleState.STALE, stale_warning=warn)
-                    for j in jobs
-                ]
-            statuses = resp.result.get("statuses") or {}
-            errors = resp.result.get("errors") or {}
-            out_list: list[RemoteJobState] = []
-            for j in jobs:
-                raw_st = statuses.get(j.job_id)
-                if j.job_id in errors:
-                    err = errors[j.job_id]
-                    out_list.append(replace(
-                        j, state=JobLifecycleState.UNKNOWN,
-                        stale_warning=f"{err['error_code']}: {err['error']}",
-                    ))
-                elif isinstance(raw_st, dict):
-                    parsed = _parse_job_state(raw_st, default_target_key=t_key)
-                    if parsed.job_id != j.job_id or parsed.target_key != j.target_key:
-                        out_list.append(replace(
-                            j, state=JobLifecycleState.UNKNOWN,
-                            stale_warning="Job status returned a different job ID or endpoint key",
-                        ))
-                    else:
-                        out_list.append(parsed)
-                else:
-                    out_list.append(
-                        replace(
-                            j,
-                            state=JobLifecycleState.STALE,
-                            stale_warning="Job not found on remote subreaper_daemon",
-                        )
-                    )
-            return out_list
-        except TimeoutError as exc:
-            record_degraded("remote_job_probe_timeout", f"target={t_key}: {exc}")
-            return [
-                replace(j, state=JobLifecycleState.STALE, stale_warning="Host probe timed out")
-                for j in jobs
-            ]
-        except Exception as exc:
-            return [
-                replace(
-                    j,
-                    state=JobLifecycleState.STALE,
-                    stale_warning=f"Host unreachable: {exc}",
+        def probe_host(item: tuple[TargetSpec, list[RemoteJobState]]) -> tuple[TargetSpec, RpcResponse]:
+            spec, jobs = item
+            try:
+                resp = _call_subreaper(
+                    rpc_pool, spec, "batch_status", {"job_ids": [job.job_id for job in jobs]},
+                    lane_control=True, deadline=deadline, cancel_token=cancel_token,
+                    subreaper_run_dir=subreaper_run_dir, subreaper_jobs_dir=subreaper_jobs_dir,
                 )
-                for j in jobs
-            ]
+            except RemoteError as exc:
+                resp = RpcResponse(
+                    req_id=0, ok=False, error_code=exc.code, error_message=exc.message,
+                    error_details=exc.details, submission_state=exc.submission_state,
+                )
+            except TimeoutError as exc:
+                resp = RpcResponse(
+                    req_id=0, ok=False, error_code="job_list_timeout", error_message=str(exc),
+                    submission_state=SubmissionState.NOT_SENT,
+                )
+            except OSError as exc:
+                resp = RpcResponse(
+                    req_id=0, ok=False, error_code="batch_status_failed", error_message=str(exc),
+                    submission_state=SubmissionState.NOT_SENT,
+                )
+            return spec, resp
 
-    if len(active_by_target) == 1:
-        spec, jobs = next(iter(active_by_target.items()))
-        refreshed.extend(_probe_host(spec, jobs))
-    elif len(active_by_target) > 1:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(active_by_target))) as ex:
-            futs = [ex.submit(_probe_host, tk, js) for tk, js in active_by_target.items()]
-            for fut in concurrent.futures.as_completed(futs):
-                refreshed.extend(fut.result())
+        if len(by_target) == 1:
+            replies = [probe_host(next(iter(by_target.items())))]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(by_target))) as executor:
+                replies = list(executor.map(probe_host, by_target.items()))
 
-    # Persist refreshed states best-effort (Receipt Honesty)
+        for spec, resp in replies:
+            key = endpoint_key_for_target(spec)
+            jobs = by_target[spec]
+            if not resp.ok:
+                failure = result_from_rpc_failure(op_id, resp, "batch_status_failed")
+            else:
+                statuses, errors = resp.result.get("statuses"), resp.result.get("errors")
+                if not isinstance(statuses, dict) or not isinstance(errors, dict):
+                    failure = result_from_remote_error(op_id, RemoteError(
+                        "invalid_batch_status", "Expected statuses and errors objects in the batch response",
+                        submission_state=SubmissionState.COMMITTED,
+                    ))
+                else:
+                    for job in jobs:
+                        try:
+                            parsed = _decode_batch_job(job, statuses, errors)
+                        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                            error = RemoteError(
+                                "invalid_batch_status", f"Invalid status for {job.job_id!r}: {exc}",
+                                submission_state=SubmissionState.COMMITTED,
+                            )
+                        except RemoteError as exc:
+                            error = exc
+                        else:
+                            rows[job.job_id] = parsed
+                            if parsed.state not in (JobLifecycleState.UNKNOWN, JobLifecycleState.STALE):
+                                verified[job.job_id] = parsed
+                            continue
+                        rows[job.job_id] = replace(
+                            job, state=JobLifecycleState.UNKNOWN, stale_warning=f"{error.code}: {error.message}",
+                        )
+                        failures.append(_JobListFailure(job.target_key, result_from_remote_error(op_id, error), job.job_id))
+                    continue
+            failures.append(_JobListFailure(key, failure))
+            for job in jobs:
+                rows[job.job_id] = replace(job, state=JobLifecycleState.STALE, stale_warning=failure.message)
+
     warn_msgs: list[str] = []
-    for st in refreshed:
+    for st in verified.values():
         if st.stale_warning is None and st != stored[st.job_id][0]:
             try:
                 upsert_job_state(st, state_dir=state_dir)
             except TimeoutError:
                 raise
+            except StateCorruptError as exc:
+                failures.append(_JobListFailure(st.target_key, build_error_result(exc, op_id=op_id), st.job_id))
             except OSError as exc:
                 warn_msgs.append(str(exc))
 
-    refreshed.sort(key=lambda st: page_order[st.job_id])
-    tool_res = ToolResult(
-        outcome=OutcomeState.SUCCEEDED,
-        op_id=op_id,
-        payload={
-            "jobs": [asdict(j) for j in refreshed],
-            "count": len(refreshed),
-            "total_count": len(filtered),
-            "truncated": truncated,
-            "next_cursor": end if truncated else None,
-            "targets_probed": len(active_by_target),
-        },
-        submission=SubmissionState.COMMITTED,
-        is_error=False,
-        exit_code=ExitCode.OK,
-        effect_state=EffectState.COMPLETED,
-    )
+    payload = {
+        **scope,
+        "jobs": [asdict(row) for row in rows.values()],
+        "count": len(page),
+        "total_count": len(filtered),
+        "truncated": truncated,
+        "next_cursor": end if truncated else None,
+        "targets_probed": len(by_target),
+        "remote_verified": bool(page) and len(verified) == len(page) and not failures,
+    }
+    if failures:
+        payload["errors"] = [
+            {
+                "target_key": entry.target_key, "job_id": entry.job_id,
+                "error_code": entry.result.error_code, "message": entry.result.message,
+                "details": entry.result.payload,
+            }
+            for entry in failures
+        ]
+        tool_res = replace(failures[0].result, payload=payload)
+    else:
+        tool_res = ToolResult(
+            outcome=OutcomeState.SUCCEEDED,
+            op_id=op_id,
+            payload=payload,
+            submission=SubmissionState.COMMITTED,
+            is_error=False,
+            exit_code=ExitCode.OK,
+            effect_state=EffectState.COMPLETED,
+        )
     if warn_msgs:
         return attach_receipt_warning(tool_res, "; ".join(warn_msgs[:3]))
     return tool_res
@@ -717,7 +767,7 @@ def remote_job(
     grace_ms = int(req.grace_ms) if req.grace_ms is not None else int(SUBREAPER_STOP_GRACE_S * 1000)
     drain_ms = max(int(SUBREAPER_STOP_DRAIN_S * 1000), grace_ms + 3000)
     default_timeout_s = (
-        drain_ms / 1000 + 20.0
+        (drain_ms + SUBREAPER_EXIT_HOOK_TIMEOUT_MS) / 1000 + 10.0
         if req.action is JobAction.STOP
         else max(45.0, req.wait_ms / 1000 + 20.0)
     )
@@ -732,6 +782,7 @@ def remote_job(
                 pool=pool,
                 deadline=budget,
                 state_dir=state_dir,
+                cancel_token=cancel_token,
                 subreaper_run_dir=subreaper_run_dir,
                 subreaper_jobs_dir=subreaper_jobs_dir,
             )
@@ -1071,8 +1122,8 @@ def stop_remote_job(
     target_spec = _resolve_target_arg(target)
     ep_key = endpoint_key_for_target(target_spec)
     eff_drain_ms = max(int(drain_ms), int(grace_ms) + 3000)
-    # PERF-020: enforce >= +5s outer client margin above inner UDS drain/grace timeout.
-    min_outer_s = (eff_drain_ms / 1000.0) + 20.0
+    # Principle 15: enforce outer margin >= inner drain + exit_hook budget + grace.
+    min_outer_s = ((eff_drain_ms + SUBREAPER_EXIT_HOOK_TIMEOUT_MS) / 1000.0) + 10.0
     budget = deadline if deadline is not None else Deadline.from_timeout(min_outer_s)
     rpc_pool = ensure_rpc_pool(pool)
 

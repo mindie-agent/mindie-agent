@@ -53,7 +53,8 @@ def preflight_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[P
     ("stderr", "error_code", "retryable"),
     [
         ("Connection refused", "ssh_connect_refused", True),
-        ("Connection timed out", "ssh_connect_uncertain", True),
+        ("Connection timed out", "tcp_unreachable", True),
+        ("kex_exchange_identification: banner line contains invalid characters", "ssh_connect_uncertain", True),
         ("Permission denied (publickey).", "pubkey_auth_failed", False),
     ],
 )

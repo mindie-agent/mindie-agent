@@ -919,7 +919,7 @@ class PatrolScheduler:
             elif wave_cls == "npu-leased":
                 with concurrent.futures.ThreadPoolExecutor(
                     max_workers=self.max_total_workers,
-                    thread_name_prefix="patrol-wave-b",
+                    thread_name_prefix="patrol-worker",
                 ) as pool:
                     futures = [
                         pool.submit(
@@ -1362,7 +1362,8 @@ def build_clean_wheel_from_archive(
     with tarfile.open(archive_tar, "r:") as tf:
         tf.extractall(src_dir, filter="data")
 
-    uv_bin = shutil.which("uv")
+    # Avoid unsigned `uv venv` Rust trampolines blocked by Windows 11 Smart App Control (WinError 4551).
+    uv_bin = None if sys.platform == "win32" else shutil.which("uv")
     if uv_bin:
         build_cmd = [uv_bin, "build", "--wheel", "--out-dir", str(dist_dir), str(src_dir)]
     else:
@@ -1389,7 +1390,8 @@ def build_clean_wheel_from_archive(
 
 def install_wheel_into_clean_venv(wheel_path: Path, venv_dir: Path) -> tuple[Path, Path]:
     """Create a fresh venv and install the built wheel cleanly (no editable/PYTHONPATH=src)."""
-    uv_bin = shutil.which("uv")
+    # Avoid unsigned `uv venv` Rust trampolines blocked by Windows 11 Smart App Control (WinError 4551).
+    uv_bin = None if sys.platform == "win32" else shutil.which("uv")
     if uv_bin:
         rc, _, err, _ = _run_cmd(
             [uv_bin, "venv", "--python", sys.executable, str(venv_dir)],

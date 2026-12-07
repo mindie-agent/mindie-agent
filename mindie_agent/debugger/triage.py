@@ -38,7 +38,7 @@ import stat
 import sys
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
 
@@ -48,13 +48,19 @@ from mindie_agent.core.cli_kit import truncate_utf8
 from mindie_agent.core.outcome import EffectState, ExitCode, MindieCoreError
 from mindie_agent.core.redact import (
     PemStreamState,
+    redact_absolute_paths,
     redact_env_assignment,
     redact_local,
-    redact_optional_text,
     redact_text_local,
 )
 from mindie_agent.debugger.api import ProcAuditSummary, TriageFinding, TriageReport
-from mindie_agent.debugger.error_codes import decode_cann_error_code, deduplicate_actions
+from mindie_agent.debugger.error_codes import (
+    CANN_CODE_PREFIX_PATTERN,
+    CANN_CODES,
+    RTS_CODES,
+    decode_cann_error_code,
+    deduplicate_actions,
+)
 
 __all__ = (
     "AICORE_SUBUNITS",
@@ -117,6 +123,7 @@ AICORE_SUBUNITS: tuple[str, ...] = (
 MODEL_FAULT_CATEGORIES: tuple[str, ...] = (
     "aicore_exception",
     "hbm_oom",
+    "host_oom",
     "hccl_collective_timeout",
     "hccl_transport_or_init_error",
     "aclgraph_capture_or_replay_fault",
@@ -129,6 +136,12 @@ MODEL_FAULT_CATEGORIES: tuple[str, ...] = (
     "msmodelslim_quantization_fault",
     "mooncake_kv_transfer_fault",
     "device_hardware_or_driver_fault",
+    "memory_allocation_failure",
+    "stream_resource_exhaustion",
+    "aicpu_exception",
+    "model_execution_failure",
+    "operator_input_validation",
+    "unclassified_error",
 )
 
 _SEVERITY_PRIORITY: dict[str, int] = {"critical": 0, "error": 1, "warning": 2}
@@ -173,9 +186,10 @@ _FAULT_RULES: tuple[_FaultRule, ...] = (
         severity="critical",
         domain="aicore_compute_or_memory_fault",
         pattern=re.compile(
-            r"(?:(?<![A-Za-z0-9])507015(?![A-Za-z0-9])|"
-            r"\b(?:AICORE_ERROR|aicore\s+exception|aicore_error_code|"
-            r"illegal\s+memory\s+access|UB\s+out\s+of\s+bounds|err_type\s*=\s*0x[0-9a-f]+)\b)",
+            r"\b(?:AICORE_ERROR|ai[ _-]?core[ _-]+(?:exception|fault|error)|aicore_error_code|"
+            r"(?:vector[ _-]+core|aivector)[ _-]+(?:exception|fault|error)|"
+            r"aicore\s+kernel\s+execute\s+failed|"
+            r"illegal\s+memory\s+access|UB\s+out\s+of\s+bounds|err_type\s*=\s*0x[0-9a-f]+)\b",
             re.IGNORECASE,
         ),
         is_timeout=False,
@@ -185,12 +199,28 @@ _FAULT_RULES: tuple[_FaultRule, ...] = (
         ),
     ),
     _FaultRule(
+        category="host_oom",
+        severity="critical",
+        domain="host_memory_exhaustion",
+        pattern=re.compile(
+            r"\b(?:(?:memory cgroup )?out of memory:\s*killed process\s+\d+|"
+            r"(?:cpu|host)[\s-]+(?:device[\s-]+)?"
+            r"(?:memory\s+exhausted|out\s+of\s+memory|oom|OutOfMemoryError))\b",
+            re.IGNORECASE,
+        ),
+        is_timeout=False,
+        next_actions=(
+            "Inspect kernel OOM logs, process RSS, and cgroup memory limits.",
+            "Reduce host memory usage or increase the workload's host memory limit.",
+        ),
+    ),
+    _FaultRule(
         category="hbm_oom",
         severity="critical",
         domain="memory_hbm_exhaustion",
         pattern=re.compile(
-            r"\b(?:EA0000|107010|NPU\s+out\s+of\s+memory|rtMalloc\s+failed|"
-            r"OutOfMemoryError|HBM\s+memory\s+exhausted|alloc\s+device\s+mem\s+failed)\b",
+            r"\b(?:EA0000|out\s+of\s+memory|rtMalloc\w*.*\b(?:failed|207001)|device\s+oom|"
+            r"OutOfMemoryError|(?:HBM|device)\s+memory\s+exhausted|alloc\s+device\s+mem(?:ory)?\s+failed)\b",
             re.IGNORECASE,
         ),
         is_timeout=False,
@@ -204,7 +234,7 @@ _FAULT_RULES: tuple[_FaultRule, ...] = (
         severity="critical",
         domain="distributed_hccl_communication",
         pattern=re.compile(
-            r"\b(?:EL0001|EL0002|EL0003|EL0005|EL0006|EI0002|"
+            r"\b(?:EL0001|EL0002|EL0003|EL0005|EL0006|EI0002|EJ0001|"
             r"hccl\s+comm\s+init\s+failed|root\s+info\s+exchange\s+failed|"
             r"RoCE\s+link\s+down|QP\s+state\s+error)\b",
             re.IGNORECASE,
@@ -251,7 +281,7 @@ _FAULT_RULES: tuple[_FaultRule, ...] = (
         severity="error",
         domain="aclgraph_capture_and_replay",
         pattern=re.compile(
-            r"\b(?:161001|graph\s+capture\s+failed|stream\s+capture\s+error|"
+            r"\b(?:graph\s+capture\s+failed|stream\s+capture\s+error|"
             r"capture_mode_forbidden|is_current_stream_capturing)\b",
             re.IGNORECASE,
         ),
@@ -262,12 +292,23 @@ _FAULT_RULES: tuple[_FaultRule, ...] = (
         ),
     ),
     _FaultRule(
+        category="operator_input_validation",
+        severity="error",
+        domain="operator_parameters",
+        pattern=re.compile(r"\bCheckMlaAttrs\b.*|\bMLA\s+only\s+support\b", re.IGNORECASE),
+        is_timeout=False,
+        next_actions=(
+            "Check the MLA query-to-KV head ratio reported by the operator against the supported ratios.",
+            "Inspect model head counts and tensor-parallel partitioning for the failing rank.",
+        ),
+    ),
+    _FaultRule(
         category="custom_op_abi_or_kernel_mismatch",
         severity="critical",
         domain="custom_operator_abi_or_compile",
         pattern=re.compile(
             r"\b(?:EZ3002|EZ3003|E80000|E80001|E80012|E30001|"
-            r"undefined\s+symbol|ASCEND_CUSTOM_OPP_PATH|No\s+supported\s+op\s+kernel|"
+            r"undefined\s+symbol|ASCEND_CUSTOM_OPP_PATH.*\b(?:failed|error)|No\s+supported\s+op\s+kernel|"
             r"op_api/lib|tiling\s+failed)\b",
             re.IGNORECASE,
         ),
@@ -297,7 +338,7 @@ _FAULT_RULES: tuple[_FaultRule, ...] = (
         severity="error",
         domain="enginecore_ipc_and_shm",
         pattern=re.compile(
-            r"(?:/dev/shm/hccl|\b(?:EngineCore|shm_open|SIGBUS|shared\s+memory\s+bus\s+error|"
+            r"(?:/dev/shm/hccl|\b(?:EngineCore.*\b(?:failed|error|died|crash)|shm_open|SIGBUS|shared\s+memory\s+bus\s+error|"
             r"zmq\s+ipc\s+error|EngineCoreProc\s+died)\b)",
             re.IGNORECASE,
         ),
@@ -313,7 +354,8 @@ _FAULT_RULES: tuple[_FaultRule, ...] = (
         domain="numerical_nan_inf_or_determinism_drift",
         pattern=re.compile(
             r"\b(?:loss\s+is\s+nan|logits\s+contain\s+nan|nan\s+or\s+inf\s+detected|"
-            r"non-finite\s+tensor|determinism\s+drift|numerical\s+overflow|detected\s+NaN)\b",
+            r"non-finite\s+tensor|determinism\s+drift|numerical\s+overflow|detected\s+NaN)\b"
+            r"|\b(?:[a-z][a-z0-9_]*_)?(?:nan|inf)(?:_count)?\s*[:=]\s*0*[1-9]\d*\b",
             re.IGNORECASE,
         ),
         is_timeout=False,
@@ -327,8 +369,8 @@ _FAULT_RULES: tuple[_FaultRule, ...] = (
         severity="error",
         domain="vllm_ascend_serving",
         pattern=re.compile(
-            r"\b(?:vllm[_-]ascend|NPUWorker|NPUModelRunner|torchair\s+error|"
-            r"npugraph_ex|CaMem\s+sleep|vllm.*ascend.*failed)\b",
+            r"\b(?:torchair\s+error|(?:vllm[_-]ascend|NPUWorker|NPUModelRunner|"
+            r"npugraph_ex|CaMem\s+sleep).*\b(?:failed|error|exception|crash(?:ed)?))\b",
             re.IGNORECASE,
         ),
         is_timeout=False,
@@ -386,7 +428,7 @@ _FAULT_RULES: tuple[_FaultRule, ...] = (
         category="device_hardware_or_driver_fault",
         severity="error",
         domain="hardware_driver_and_rts",
-        pattern=re.compile(r"\b(?:507011|task\s+wait\s+timeout)\b", re.IGNORECASE),
+        pattern=re.compile(r"\btask\s+wait\s+timeout\b", re.IGNORECASE),
         is_timeout=True,
         next_actions=(
             "Compare timestamps across ranks for a preceding device fault or stalled task.",
@@ -397,8 +439,8 @@ _FAULT_RULES: tuple[_FaultRule, ...] = (
         severity="critical",
         domain="hardware_driver_and_rts",
         pattern=re.compile(
-            r"\b(?:207008|207000|207001|507018|507001|EE8888|EZ9999|"
-            r"HBM\s+ECC|device\s+reset|AICPU\s+.*failed|rtMemcpy\s+failed|driver\s+error)\b",
+            r"\b(?:507001|EE8888|EZ9999|HBM\s+ECC|device\s+reset|"
+            r"rtMemcpy\s+failed|driver\s+error)\b",
             re.IGNORECASE,
         ),
         is_timeout=False,
@@ -417,26 +459,90 @@ _FAULT_RULES: tuple[_FaultRule, ...] = (
     ),
 )
 
+_TS_PLOG_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2})[- T](\d{2}:\d{2}:\d{2})(?:\.(\d{3}\.\d{3}|\d{1,6}))?"
+)
+_LOG_PREFIX = (
+    rf"^\s*(?:\([^)\n]+\)\s*)?(?:{_TS_PLOG_RE.pattern}\s+)?"
+    r"(?:\[rank(?:_id:\s*)?\d+\]\s*:?\s*)?"
+)
+_ERROR_LEVEL_RE = re.compile(
+    r"\[(?:ERROR|FATAL|CRITICAL)\]"
+    rf"|{_LOG_PREFIX}(?:(?:ERROR|FATAL|CRITICAL)(?=[:\s]|$)|[\w.]+(?:Error|Exception):)",
+    re.IGNORECASE,
+)
+_UNCLASSIFIED = _FaultRule(
+    "unclassified_error", "error", "unknown", _ERROR_LEVEL_RE, False,
+    ("Inspect the original traceback and earlier events on the same rank.",),
+)
+_ALLOCATION = _FaultRule(
+    "memory_allocation_failure", "error", "runtime_memory_allocation",
+    re.compile(r"\brtMalloc\b|\balloc(?:ation|ate)\b", re.IGNORECASE), False, (),
+)
+_STREAM_RESOURCE = _FaultRule(
+    "stream_resource_exhaustion", "error", "runtime_stream_resources",
+    re.compile(r"\b(?:insufficient[_ ]stream[_ ]resources|stream resources (?:are )?insufficient)\b", re.IGNORECASE),
+    False, (),
+)
+_AICPU = _FaultRule(
+    "aicpu_exception", "critical", "aicpu_execution",
+    re.compile(r"\bai[ _-]?cpu.*\b(?:exception|failed|error)\b", re.IGNORECASE),
+    False, ("Inspect the AI CPU task log and the input metadata of the failing operator.",),
+)
+_MODEL_EXECUTE = _FaultRule(
+    "model_execution_failure", "error", "runtime_model_execution",
+    re.compile(r"\bmodel execute failed\b", re.IGNORECASE), False, (),
+)
+_FAULT_RULES += (_UNCLASSIFIED, _ALLOCATION, _STREAM_RESOURCE, _AICPU, _MODEL_EXECUTE)
 _FAULT_RULE_BY_CATEGORY_SEVERITY = {(rule.category, rule.severity): rule for rule in _FAULT_RULES}
+_RULE_BY_SYMBOL = {
+    "ACL_ERROR_RT_MEMORY_ALLOCATION": _ALLOCATION,
+    "ACL_ERROR_RT_DEVICE_OOM": _FAULT_RULE_BY_CATEGORY_SEVERITY["hbm_oom", "critical"],
+    "ACL_ERROR_RT_NO_STREAM_RESOURCE": _STREAM_RESOURCE,
+    "Insufficient_Stream_Resources": _STREAM_RESOURCE,
+    "ACL_ERROR_RT_AICORE_EXCEPTION": _FAULT_RULE_BY_CATEGORY_SEVERITY["aicore_exception", "critical"],
+    "ACL_ERROR_RT_VECTOR_CORE_EXCEPTION": _FAULT_RULE_BY_CATEGORY_SEVERITY["aicore_exception", "critical"],
+    "ACL_ERROR_RT_AICPU_EXCEPTION": _AICPU,
+    "ACL_ERROR_RT_TASK_TYPE_NOT_SUPPORT": _FAULT_RULE_BY_CATEGORY_SEVERITY["aclgraph_capture_or_replay_fault", "error"],
+    "ACL_ERROR_RT_STREAM_CAPTURE_INVALIDATED": _FAULT_RULE_BY_CATEGORY_SEVERITY["aclgraph_capture_or_replay_fault", "error"],
+    "ACL_ERROR_RT_MODEL_EXECUTE": _MODEL_EXECUTE,
+    "ACL_ERROR_RT_DRV_INTERNAL_ERROR": _FAULT_RULE_BY_CATEGORY_SEVERITY["device_hardware_or_driver_fault", "critical"],
+    "ACLNN_ERR_PARAM_NULLPTR": _FAULT_RULE_BY_CATEGORY_SEVERITY["operator_input_validation", "error"],
+}
 
 _CANN_OR_RTS_CODE_RE = re.compile(
     r"(?<![A-Za-z0-9])"
-    r"(ERR99999|(?:EZ|EL|E8|EI|EE|EA|EH|E1|E3|E4|EC)(?=[0-9A-Za-z]*\d)[0-9A-Za-z]{4}"
+    rf"(ERR99999|(?:{CANN_CODE_PREFIX_PATTERN})(?=[0-9A-Za-z]*\d)[0-9A-Za-z]{{4}}"
     r"|(?:107|161|207|507|561)\d{3})"
     r"(?![A-Za-z0-9])",
     re.IGNORECASE,
 )
-_GENERIC_WRAPPER_CODES: frozenset[str] = frozenset(
-    {"EZ9999", "EH9999", "EE8888", "EE9999", "E19999", "ERR99999"}
+_LOG_HEADER_PREFIX = (
+    r"(?:\[(?:ERROR|FATAL|CRITICAL|WARNING|WARN|INFO|DEBUG|EVENT)\]\s+[\w-]+|(?-i:\b[A-Z][A-Z0-9_-]*))"
+    r"\(\s*(\d+)\s*,"
 )
-_TS_PLOG_RE = re.compile(
-    r"(\d{4}-\d{2}-\d{2})[- T](\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?"
-)
-_INFO_LINE_RE = re.compile(
-    rf"^\s*(?:\([^)\n]+\)\s*)?(?:{_TS_PLOG_RE.pattern}\s+)?(?:\[INFO\]|INFO\b)\s",
+_LOG_PROCESS_THREAD_ID_RE = re.compile(
+    _LOG_HEADER_PREFIX + r"(?:\s*\d+\b)?"
+    + r"|\b(?:out of memory:\s*killed process\s+)\d+\b"
+    r"|\[[^\]\s]+:\d+\]\d+\b"
+    r"""|\b(?:ppid|pid|tid|(?:process|thread)[_ -]?id)["']?\s*(?:[:=]\s*|\s+)["']?\d+\b""",
     re.IGNORECASE,
 )
-_RUNTIME_GUARD_RE = re.compile(r"\bruntime_guard\b", re.IGNORECASE)
+_HEADER_IDS_RE = re.compile(_LOG_HEADER_PREFIX + r"(?:\s*(\d+)\b)?", re.I)
+_LINE_PID_RE = re.compile(
+    r"""\b(?:pid|process[_ -]?id)["']?\s*(?:[:=]\s*|\s+)["']?(\d+)\b"""
+    r"|\bout of memory:\s*killed process\s+(\d+)\b", re.I,
+)
+_LINE_TID_RE = re.compile(
+    r"""\b(?:tid|thread[_ -]?id)["']?\s*(?:[:=]\s*|\s+)["']?(\d+)\b"""
+    r"|\[[^\]\s]+:\d+\](\d+)\b",
+    re.I,
+)
+_PLOG_PID_RE = re.compile(r"^plog-(\d+)(?=[._-]|$)", re.I)
+_GENERIC_WRAPPER_CODES: frozenset[str] = frozenset(
+    {"EZ9999", "EH9999", "EE8888", "EE9999", "E19999", "ERR99999", "507011", "507903"}
+)
+_INFO_LINE_RE = re.compile(rf"{_LOG_PREFIX}(?:\[INFO\]|INFO\b)\s", re.IGNORECASE)
 _HCCL_TIMEOUT_INTERVAL_RE = re.compile(
     r"\btimeout interval of the HCCL operator is\s+\d+\s*s(?:econds)?\b",
     re.IGNORECASE,
@@ -446,22 +552,27 @@ _FLA_OPP_WARNING_RE = re.compile(
     re.IGNORECASE,
 )
 _RANK_LINE_RE = re.compile(
-    r"(?:\[rank_id:\s*(\d+)\]|rank[_ ]?(?:id)?\s*[=:]\s*(\d+)|device[_ ]?id\s*[=:]\s*(\d+))",
+    r"(?:\[rank(?:_id:\s*)?(\d+)\]|rank[_ ]?(?:id)?\s*[=:]\s*(\d+))",
     re.IGNORECASE,
 )
-_RANK_FILE_RE = re.compile(r"(?:rank|device)[_-]?(\d+)", re.IGNORECASE)
-_SUBUNIT_NAME_RE = re.compile(r"\b(MTE1|MTE2|MTE3|VEC|CUBE|BIU|CCU|IFU|FIXP)\b")
+_RANK_FILE_RE = re.compile(r"rank[_-]?(\d+)", re.IGNORECASE)
+_SUBUNIT_NAME_RE = re.compile(r"\b(MTE[123]?|VEC|CUBE|BIU|CCU|IFU|FIXP|aivector|vector[ _-]+core)\b", re.IGNORECASE)
 _SUBUNIT_HEX_RE = re.compile(
     r"(?:err_type|aicore_error_code|err_info)\s*[=:]\s*0x([0-9a-fA-F]+)",
     re.IGNORECASE,
 )
+_CORE_DETAIL_RE = re.compile(
+    r"\b(?:PrintCoreInfo|CheckSmmuFault|PrintErrorInfoForDavinciTask|fault\s+kernel_name)\b", re.IGNORECASE,
+)
+_CORE_OPERATOR_RE = re.compile(r"\b(?:op(?:name)?|kernel[_ ]?name)\s*[:=]", re.IGNORECASE)
 _TIMEOUT_LINE_RE = re.compile(
-    r"\b(?:EL0004|EI0001|EI0004|561\d{3}|507011|HCCL_EXEC_TIMEOUT|notify\s+wait\s+timeout|timeout)\b",
+    r"\b(?:EL0004|EI0001|EI0004|561\d{3}|HCCL_EXEC_TIMEOUT|notify\s+wait\s+timeout|timeout)\b",
     re.IGNORECASE,
 )
 _ANY_FAULT_OR_TIMEOUT_RE = re.compile(
     "|".join(f"(?:{rule.pattern.pattern})" for rule in _FAULT_RULES)
-    + f"|(?:{_TIMEOUT_LINE_RE.pattern})",
+    + f"|(?:{_TIMEOUT_LINE_RE.pattern})|(?:{_CANN_OR_RTS_CODE_RE.pattern})"
+    + f"|(?:{_SUBUNIT_NAME_RE.pattern})|(?:{_CORE_DETAIL_RE.pattern})",
     re.IGNORECASE,
 )
 _ASCEND_SO_MARKERS: tuple[str, ...] = (
@@ -476,73 +587,108 @@ _ASCEND_SO_MARKERS: tuple[str, ...] = (
     "/cann",
 )
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
+_WIN_PATH_IN_TEXT_RE = re.compile(r"[A-Za-z]:[/\\]|\\{2,}")
 
 RemoteTriageRunner = Callable[[str, str, dict[str, Any]], Mapping[str, Any]]
 
 
-def _extract_error_code(line: str) -> str | None:
-    """Extract canonical CANN/HCCL/RTS error code, preferring specific codes over generic wrappers."""
-    first_match: str | None = None
-    for match in _CANN_OR_RTS_CODE_RE.finditer(line):
-        code = match.group(1).upper()
-        if first_match is None:
-            first_match = code
-        if code not in _GENERIC_WRAPPER_CODES:
-            return code
-    return first_match
+_TASK_RE = re.compile(r"\btask(?:[ _]?id)\s*(?:[=:]|\[)\s*(\d+)", re.IGNORECASE)
+_STREAM_RE = re.compile(r"\bstream(?:[ _]?id)\s*(?:[=:]|\[)\s*(\d+)", re.IGNORECASE)
+_DEVICE_ID_RE = re.compile(r"\bdevice[_ ]?id\s*[=:]\s*(\d+)", re.IGNORECASE)
+_CORE_CONTEXT_LINES = 4
 
 
-def _resolve_root_cause_code(top_events: Sequence[TriageFinding]) -> str | None:
-    """Resolve canonical root-cause CANN/HCCL/RTS error code across ranked findings."""
-    if not top_events:
-        return None
-    primary = top_events[0]
-    if primary.error_code and primary.error_code not in _GENERIC_WRAPPER_CODES:
-        return primary.error_code
+def _code_rule(code: str) -> _FaultRule | None:
+    if code == "EJ0001":
+        return _FAULT_RULE_BY_CATEGORY_SEVERITY["hccl_transport_or_init_error", "critical"]
+    spec = RTS_CODES.get(code) or CANN_CODES.get(code)
+    return _RULE_BY_SYMBOL.get(spec.symbol) if spec and spec.symbol else None
 
-    def _pick(
-        *,
-        same_rank: bool,
-        specific_only: bool,
-    ) -> str | None:
-        for ev in top_events:
-            if not ev.error_code:
-                continue
-            if (ev.category, ev.severity) != (primary.category, primary.severity):
-                continue
-            if same_rank and (primary.rank_id is None or ev.rank_id != primary.rank_id):
-                continue
-            if specific_only and ev.error_code in _GENERIC_WRAPPER_CODES:
-                continue
-            return ev.error_code
-        return None
 
-    for same_rank in (True, False):
-        found = _pick(same_rank=same_rank, specific_only=True)
-        if found is not None:
-            return found
+def _code_priority(code: str) -> int:
+    grounded = _code_rule(code) is not None
+    if code in _GENERIC_WRAPPER_CODES:
+        return 2 if grounded else 3
+    return 0 if grounded else 1
 
-    if primary.error_code:
-        return primary.error_code
 
-    for same_rank in (True, False):
-        found = _pick(same_rank=same_rank, specific_only=False)
-        if found is not None:
-            return found
-
-    for ctx_line in reversed(primary.context_excerpt):
-        if _infer_rank(ctx_line, primary.rank_id) != primary.rank_id:
-            continue
-        if any(
-            (r.category, r.severity) != (primary.category, primary.severity)
-            and r.pattern.search(ctx_line)
-            for r in _FAULT_RULES
-        ):
-            continue
-        found = _extract_error_code(ctx_line)
-        if found is not None:
-            return found
+def _select_rule(line: str, codes: tuple[str, ...], *, is_info: bool) -> _FaultRule | None:
+    # Concrete text evidence takes precedence over a generic runtime wrapper.
+    rule = next(
+        (r for r in _FAULT_RULES
+         if r not in (_UNCLASSIFIED, _ALLOCATION) and r.pattern.search(line)),
+        None,
+    )
+    code_rule = _code_rule(codes[0]) if codes and not is_info else None
+    if rule is not None and rule.category == "host_oom":
+        return rule
+    if code_rule is not None:
+        if code_rule is _ALLOCATION and rule is not None and rule.category == "hbm_oom":
+            return rule
+        if codes[0] not in _GENERIC_WRAPPER_CODES or rule is None:
+            return code_rule
+    if rule is not None:
+        return rule
+    if _ERROR_LEVEL_RE.search(line) or (not is_info and any(code in RTS_CODES or code in CANN_CODES for code in codes)):
+        return _UNCLASSIFIED
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class _CoreEvent:
+    finding: TriageFinding
+    timestamp_order: float
+    last_line: int
+    task: str | None
+    stream: str | None
+    device: str | None
+
+    def joins(
+        self, line: int, timestamp_order: float, rank: int | None, task: str | None, stream: str | None,
+        device: str | None,
+    ) -> bool:
+        return (
+            line - self.last_line <= _CORE_CONTEXT_LINES
+            and line - self.finding.line_number < ROLLING_CONTEXT_WINDOW
+            and (
+                _NO_TS_ORD in (timestamp_order, self.timestamp_order)
+                or abs(timestamp_order - self.timestamp_order) <= 1
+            )
+            and (rank is None or self.finding.rank_id is None or rank == self.finding.rank_id)
+            and (task is None or self.task is None or task == self.task)
+            and (stream is None or self.stream is None or stream == self.stream)
+            and (device is None or self.device is None or device == self.device)
+        )
+
+
+def _extend_core_excerpt(excerpt: tuple[str, ...], line: str) -> tuple[str, ...]:
+    lines = (*excerpt, line)
+    if len(lines) <= MAX_CONTEXT_EXCERPT_LINES:
+        return lines
+
+    def importance(index: int) -> tuple[int, int]:
+        text = lines[index]
+        for priority, pattern in enumerate((_CORE_OPERATOR_RE, _TASK_RE, _SUBUNIT_NAME_RE, _CANN_OR_RTS_CODE_RE)):
+            if pattern.search(text):
+                return priority, -index
+        return 4, -index
+
+    retained = sorted(sorted(range(len(lines)), key=importance)[:MAX_CONTEXT_EXCERPT_LINES])
+    return tuple(lines[index] for index in retained)
+
+
+def _redact_windows_paths(text: str, *, whole_value: bool = False) -> str:
+    if _WIN_PATH_IN_TEXT_RE.search(text):
+        return redact_absolute_paths(text, "[REDACTED:PATH]", whole_value=whole_value)
+    return text
+
+
+def _redact_triage_text(text: str) -> str:
+    return redact_text_local(_redact_windows_paths(text))
+
+
+def _redact_optional_triage_text(text: str | None) -> str | None:
+    return _redact_triage_text(text) if text is not None else None
 
 
 def _redact_excerpt(lines: Sequence[str]) -> tuple[str, ...]:
@@ -551,7 +697,7 @@ def _redact_excerpt(lines: Sequence[str]) -> tuple[str, ...]:
     state: PemStreamState | None = None
     out: list[str] = []
     for line in lines:
-        res, state = redact_local(line, pem_state=state)
+        res, state = redact_local(_redact_windows_paths(line), pem_state=state)
         out.append(res.redacted_text)
     return tuple(out)
 
@@ -561,27 +707,32 @@ def _redact_proc_audit(audit: ProcAuditSummary | None) -> ProcAuditSummary | Non
         return None
     return ProcAuditSummary(
         pid=audit.pid,
-        ascend_env=tuple((key, redact_env_assignment(key, value)) for key, value in audit.ascend_env),
-        env_drift_warnings=tuple(redact_text_local(w) for w in audit.env_drift_warnings),
-        loaded_ascend_libs=tuple(redact_text_local(p) for p in audit.loaded_ascend_libs),
+        ascend_env=tuple(
+            (key, redact_env_assignment(key, _redact_windows_paths(value, whole_value=True)))
+            for key, value in audit.ascend_env
+        ),
+        env_drift_warnings=tuple(_redact_triage_text(w) for w in audit.env_drift_warnings),
+        loaded_ascend_libs=tuple(
+            redact_text_local(_redact_windows_paths(p, whole_value=True)) for p in audit.loaded_ascend_libs
+        ),
         environ_truncated=audit.environ_truncated,
         maps_truncated=audit.maps_truncated,
     )
 
 
 def redact_triage_report(report: TriageReport) -> TriageReport:
-    """Run `core.redact.redact_local` across all extracted lines, excerpts, paths, and metadata fields."""
+    """Scrub Windows paths and run local redaction across all report text."""
     red_events = tuple(
         TriageFinding(
             rank_id=ev.rank_id,
-            timestamp=redact_optional_text(ev.timestamp),
+            timestamp=_redact_optional_triage_text(ev.timestamp),
             category=ev.category,
             severity=ev.severity,
-            error_code=redact_optional_text(ev.error_code),
-            aicore_subunit=redact_optional_text(ev.aicore_subunit),
-            source_file=redact_text_local(ev.source_file),
+            error_code=_redact_optional_triage_text(ev.error_code),
+            aicore_subunit=_redact_optional_triage_text(ev.aicore_subunit),
+            source_file=redact_text_local(_redact_windows_paths(ev.source_file, whole_value=True)),
             line_number=ev.line_number,
-            summary=redact_text_local(ev.summary),
+            summary=_redact_triage_text(ev.summary),
             context_excerpt=_redact_excerpt(ev.context_excerpt),
         )
         for ev in report.top_events
@@ -591,18 +742,18 @@ def redact_triage_report(report: TriageReport) -> TriageReport:
         status=report.status,
         executed_remotely=report.executed_remotely,
         root_cause_category=report.root_cause_category,
-        root_cause_code=redact_optional_text(report.root_cause_code),
+        root_cause_code=_redact_optional_triage_text(report.root_cause_code),
         root_cause_rank=report.root_cause_rank,
-        root_cause_timestamp=redact_optional_text(report.root_cause_timestamp),
+        root_cause_timestamp=_redact_optional_triage_text(report.root_cause_timestamp),
         domain=report.domain,
         files_scanned=report.files_scanned,
         bytes_scanned=report.bytes_scanned,
         peak_rss_kib=report.peak_rss_kib,
         top_events=red_events,
-        cascading_timeout_lines=tuple(redact_text_local(ln) for ln in report.cascading_timeout_lines),
-        next_actions=tuple(redact_text_local(act) for act in report.next_actions),
+        cascading_timeout_lines=tuple(_redact_triage_text(ln) for ln in report.cascading_timeout_lines),
+        next_actions=tuple(_redact_triage_text(act) for act in report.next_actions),
         proc_audit=_redact_proc_audit(report.proc_audit),
-        remote_execution_guide=redact_optional_text(report.remote_execution_guide),
+        remote_execution_guide=_redact_optional_triage_text(report.remote_execution_guide),
     )
 
 
@@ -633,7 +784,7 @@ def _parse_timestamp(line: str) -> tuple[str | None, float]:
     if match is None:
         return None, _NO_TS_ORD
     date_part, time_part, frac = match.groups()
-    frac_str = f".{frac}" if frac else ""
+    frac_str = "." + frac.replace(".", "") if frac else ""
     ts_str = f"{date_part}T{time_part}{frac_str}"
     try:
         dt = _dt.datetime.fromisoformat(ts_str).replace(tzinfo=_dt.UTC)
@@ -658,9 +809,11 @@ def _infer_rank_from_path(source_name: str) -> int | None:
 
 def decode_aicore_subunit(line: str) -> str | None:
     """Extract or bitmask-decode Ascend AICore subunit (MTE1-3/VEC/CUBE/BIU/CCU/IFU/FIXP)."""
-    name_match = _SUBUNIT_NAME_RE.search(line)
-    if name_match is not None:
-        return name_match.group(1)
+    names = tuple(match[1].upper() for match in _SUBUNIT_NAME_RE.finditer(line))
+    if names:
+        return "/".join(dict.fromkeys(
+            "VEC" if unit == "AIVECTOR" or unit.startswith("VECTOR") else unit for unit in names
+        ))
     hex_match = _SUBUNIT_HEX_RE.search(line)
     if hex_match is not None:
         mask = int(hex_match.group(1), 16)
@@ -889,6 +1042,7 @@ def _scan_log_files(
     executed_remotely: bool,
     proc_audit: ProcAuditSummary | None,
     remote_execution_guide: str | None,
+    tid: int | None = None,
 ) -> tuple[TriageReport, int, bool]:
     failures: list[str] = []
     if not files:
@@ -903,7 +1057,7 @@ def _scan_log_files(
     required = len(files)
     if required > MAX_FILES_SCANNED_HARD_CAP:
         failures.append(f"Requested {required} log files; the scan limit is {MAX_FILES_SCANNED_HARD_CAP}.")
-    acc = _StreamingTriageAccumulator()
+    acc = _StreamingTriageAccumulator(pid=proc_audit.pid if proc_audit else None, tid=tid)
     for path in files[:MAX_FILES_SCANNED_HARD_CAP]:
         try:
             if not stat.S_ISREG(path.stat().st_mode):
@@ -931,6 +1085,8 @@ class _StreamingTriageAccumulator:
     """Constant-memory streaming triage state (Top-K <= 32, cascading <= 8, ctx <= 64)."""
 
     __slots__ = (
+        "_pid",
+        "_tid",
         "_heap",
         "_timeout_buf",
         "_seq",
@@ -939,8 +1095,10 @@ class _StreamingTriageAccumulator:
         "_files_scanned",
     )
 
-    def __init__(self) -> None:
-        self._heap: list[tuple[int, float, int, TriageFinding]] = []
+    def __init__(self, *, pid: int | None = None, tid: int | None = None) -> None:
+        self._pid = _positive_log_id(pid, "pid")
+        self._tid = _positive_log_id(tid, "tid")
+        self._heap: list[tuple[int, int, float, int, TriageFinding]] = []
         self._timeout_buf: list[tuple[float, int, str]] = []
         self._seq: int = 0
         self._earliest_non_timeout_ts: float | None = None
@@ -948,10 +1106,22 @@ class _StreamingTriageAccumulator:
         self._files_scanned: int = 0
 
     def _push_finding(self, finding: TriageFinding, ts_ord: float) -> None:
-        sev_rank = _SEVERITY_PRIORITY.get(finding.severity, 2)
+        severity = _SEVERITY_PRIORITY[finding.severity]
+        rule = _FAULT_RULE_BY_CATEGORY_SEVERITY[finding.category, finding.severity]
+        origin = 0
+        wrapper_category = finding.category in {
+            "device_hardware_or_driver_fault", "aclgraph_capture_or_replay_fault",
+            "unclassified_error",
+        }
+        if (
+            rule.is_timeout or finding.category == "model_execution_failure"
+            or (wrapper_category and finding.error_code in _GENERIC_WRAPPER_CODES)
+        ):
+            origin = 2
+        elif rule is _UNCLASSIFIED:
+            origin = 1
         self._seq += 1
-        # Min-heap over inverted quality so heappop evicts the worst finding.
-        entry = (-sev_rank, -ts_ord, -self._seq, finding)
+        entry = (-origin, -severity, -ts_ord, -self._seq, finding)
         if len(self._heap) < MAX_TOP_EVENTS:
             heapq.heappush(self._heap, entry)
         elif entry > self._heap[0]:
@@ -959,11 +1129,16 @@ class _StreamingTriageAccumulator:
 
     def feed_source(self, source_name: str, lines: Iterable[tuple[int, str, int]]) -> None:
         file_rank = _infer_rank_from_path(source_name)
+        file_pid = _PLOG_PID_RE.match(source_name) if self._pid is not None else None
+        source_name = _redact_windows_paths(source_name, whole_value=True)
         rolling_ctx: deque[str] = deque(maxlen=ROLLING_CONTEXT_WINDOW)
         pem_state = PemStreamState()
+        pending: _CoreEvent | None = None
 
         for lineno, line, nbytes in lines:
             self._bytes_scanned += nbytes
+            if (self._pid is not None or self._tid is not None) and not self._matches_scope(line, file_pid):
+                continue
             was_in_pem = pem_state.in_pem_block
             if was_in_pem or "-----" in line:
                 redact_chunk = (
@@ -973,12 +1148,13 @@ class _StreamingTriageAccumulator:
                 )
                 red_res, pem_state = redact_local(redact_chunk, pem_state=pem_state)
                 sanitized_line = red_res.redacted_text
-                short_line = truncate_utf8(sanitized_line, MAX_LINE_BYTES, strip_newline=True)
-                if not short_line and (was_in_pem or pem_state.in_pem_block):
-                    continue
             else:
                 sanitized_line = line
-                short_line = truncate_utf8(line, MAX_LINE_BYTES, strip_newline=True)
+            # Mask paths before truncation can split a username or leave a partial filename.
+            path_scrubbed_line = _redact_windows_paths(sanitized_line)
+            short_line = truncate_utf8(path_scrubbed_line, MAX_LINE_BYTES, strip_newline=True)
+            if not short_line and (was_in_pem or pem_state.in_pem_block):
+                continue
             rolling_ctx.append(short_line)
 
             if _ANY_FAULT_OR_TIMEOUT_RE.search(sanitized_line) is None:
@@ -988,37 +1164,61 @@ class _StreamingTriageAccumulator:
                 continue
 
             is_info = _INFO_LINE_RE.match(sanitized_line) is not None
-            runtime_guard_info = is_info and _RUNTIME_GUARD_RE.search(sanitized_line) is not None
             if not (was_in_pem or "-----" in line):
                 sanitized_line = redact_text_local(sanitized_line)
-                short_line = truncate_utf8(sanitized_line, MAX_LINE_BYTES, strip_newline=True)
+                report_line = redact_text_local(path_scrubbed_line) if path_scrubbed_line != line else sanitized_line
+                short_line = truncate_utf8(report_line, MAX_LINE_BYTES, strip_newline=True)
                 rolling_ctx[-1] = short_line
 
             signal_line = _HCCL_TIMEOUT_INTERVAL_RE.sub("", sanitized_line) if is_info else sanitized_line
-            matched_rule: _FaultRule | None = None
-            for rule in _FAULT_RULES:
-                if runtime_guard_info and rule.category == "vllm_ascend_runtime_fault":
-                    continue
-                if rule.pattern.search(signal_line) is not None:
-                    matched_rule = rule
-                    break
+            code_text = _LOG_PROCESS_THREAD_ID_RE.sub(" ", signal_line)
+            codes = tuple(dict.fromkeys(match[1].upper() for match in _CANN_OR_RTS_CODE_RE.finditer(code_text)))
+            codes = tuple(sorted(codes, key=_code_priority))
+            matched_rule = _select_rule(signal_line, codes, is_info=is_info)
+            rank_id = _infer_rank(sanitized_line, file_rank)
+            ts_str, ts_ord = _parse_timestamp(sanitized_line)
+            task_match = _TASK_RE.search(signal_line)
+            stream_match = _STREAM_RE.search(signal_line)
+            task = task_match[1] if task_match else None
+            stream = stream_match[1] if stream_match else None
+            device_match = _DEVICE_ID_RE.search(signal_line)
+            device = device_match[1] if device_match else None
+            subunit = decode_aicore_subunit(signal_line)
+            is_core = matched_rule is not None and matched_rule.category == "aicore_exception"
 
-            is_timeout_line = (
+            if pending is not None:
+                is_detail = matched_rule in (None, _UNCLASSIFIED) and (
+                    subunit is not None or _CORE_DETAIL_RE.search(signal_line) is not None
+                )
+                if (is_core or is_detail) and pending.joins(lineno, ts_ord, rank_id, task, stream, device):
+                    previous = pending.finding
+                    units = tuple(dict.fromkeys(
+                        unit for value in (previous.aicore_subunit, subunit) if value for unit in value.split("/")
+                    ))
+                    error_code = previous.error_code
+                    if codes and (error_code is None or _code_priority(codes[0]) < _code_priority(error_code)):
+                        error_code = codes[0]
+                    merged = replace(
+                        previous,
+                        rank_id=previous.rank_id if previous.rank_id is not None else rank_id,
+                        error_code=error_code,
+                        aicore_subunit="/".join(units) if units else None,
+                        context_excerpt=_extend_core_excerpt(previous.context_excerpt, short_line),
+                    )
+                    pending = _CoreEvent(
+                        merged, pending.timestamp_order, lineno, pending.task or task, pending.stream or stream,
+                        pending.device or device,
+                    )
+                    continue
+                if matched_rule is not None or lineno - pending.last_line > _CORE_CONTEXT_LINES:
+                    self._push_finding(pending.finding, pending.timestamp_order)
+                    pending = None
+
+            is_timeout = (
                 (matched_rule is not None and matched_rule.is_timeout)
                 or _TIMEOUT_LINE_RE.search(signal_line) is not None
             )
-            if matched_rule is None and not is_timeout_line:
-                continue
-
-            ts_str, ts_ord = _parse_timestamp(sanitized_line)
-            rank_id = _infer_rank(sanitized_line, file_rank)
-
-            if matched_rule is not None and not matched_rule.is_timeout:
-                if matched_rule.severity != "warning" and (
-                    self._earliest_non_timeout_ts is None or ts_ord < self._earliest_non_timeout_ts
-                ):
-                    self._earliest_non_timeout_ts = ts_ord
-            elif is_timeout_line and len(self._timeout_buf) < MAX_CASCADING_TIMEOUT_LINES * 2:
+            if is_timeout and len(self._timeout_buf) < MAX_CASCADING_TIMEOUT_LINES * 2:
                 prefix = f"[rank_id: {rank_id}] " if rank_id is not None else ""
                 formatted = truncate_utf8(
                     f"{prefix}{source_name}:{lineno}: {short_line}",
@@ -1026,34 +1226,47 @@ class _StreamingTriageAccumulator:
                     strip_newline=True,
                 )
                 self._timeout_buf.append((ts_ord, self._seq, formatted))
-
             if matched_rule is None:
                 continue
+            if not is_timeout and matched_rule.severity != "warning" and (
+                self._earliest_non_timeout_ts is None or ts_ord < self._earliest_non_timeout_ts
+            ):
+                self._earliest_non_timeout_ts = ts_ord
 
-            error_code = _extract_error_code(sanitized_line)
-            subunit = (
-                decode_aicore_subunit(sanitized_line)
-                if matched_rule.category == "aicore_exception"
-                else None
-            )
             excerpt = tuple(list(rolling_ctx)[-MAX_CONTEXT_EXCERPT_LINES:])
             rank_tag = f"[rank_id: {rank_id}] " if rank_id is not None else ""
-            summary = truncate_utf8(f"{rank_tag}{short_line}", 240, strip_newline=True)
             finding = TriageFinding(
                 rank_id=rank_id,
                 timestamp=ts_str,
                 category=matched_rule.category,
                 severity=matched_rule.severity,
-                error_code=error_code,
-                aicore_subunit=subunit,
+                error_code=codes[0] if codes else None,
+                aicore_subunit=subunit if is_core else None,
                 source_file=source_name,
                 line_number=lineno,
-                summary=summary,
+                summary=truncate_utf8(f"{rank_tag}{short_line}", 240, strip_newline=True),
                 context_excerpt=excerpt,
             )
-            self._push_finding(finding, ts_ord)
+            if is_core:
+                pending = _CoreEvent(finding, ts_ord, lineno, task, stream, device)
+            else:
+                self._push_finding(finding, ts_ord)
 
+        if pending is not None:
+            self._push_finding(pending.finding, pending.timestamp_order)
         self._files_scanned += 1
+
+    def _matches_scope(self, line: str, file_pid: re.Match[str] | None) -> bool:
+        header = _HEADER_IDS_RE.search(line)
+        pids = {int(match[1] or match[2]) for match in _LINE_PID_RE.finditer(line)}
+        tids = {int(match[1] or match[2]) for match in _LINE_TID_RE.finditer(line)}
+        if header:
+            pids.add(int(header[1]))
+            if header[2]:
+                tids.add(int(header[2]))
+        if not pids and file_pid:
+            pids.add(int(file_pid[1]))
+        return (self._pid is None or pids == {self._pid}) and (self._tid is None or tids == {self._tid})
 
     def build_report(
         self,
@@ -1063,11 +1276,8 @@ class _StreamingTriageAccumulator:
         remote_execution_guide: str | None = None,
         scan_failures: Sequence[str] = (),
     ) -> TriageReport:
-        ranked = sorted(
-            self._heap,
-            key=lambda item: (-item[0], -item[1], -item[2]),
-        )
-        top_events = tuple(item[3] for item in ranked)
+        ranked = sorted(self._heap, key=lambda item: item[:4], reverse=True)
+        top_events = tuple(item[4] for item in ranked)
         sorted_timeouts = sorted(self._timeout_buf, key=lambda item: (item[0], item[1]))
         if self._earliest_non_timeout_ts is not None:
             cascading = tuple(
@@ -1114,13 +1324,25 @@ class _StreamingTriageAccumulator:
             )
 
         primary = top_events[0]
-        root_cause_code = _resolve_root_cause_code(top_events)
+        root_cause_code = primary.error_code
+        if root_cause_code is None and primary.category == "hccl_transport_or_init_error":
+            # Link-ready/socket-failed is the originating observation; the adjacent
+            # socket error can supply its diagnostic code without changing the origin.
+            root_cause_code = next((
+                event.error_code for event in top_events
+                if event.category == primary.category and event.rank_id == primary.rank_id
+                and event.source_file == primary.source_file and event.error_code == "EI0006"
+                and 0 < event.line_number - primary.line_number <= _CORE_CONTEXT_LINES
+            ), None)
         primary_rule = _FAULT_RULE_BY_CATEGORY_SEVERITY[(primary.category, primary.severity)]
         actions: list[str] = [coverage_action] if coverage_action else []
+        if primary.category == "operator_input_validation" and root_cause_code != "161001":
+            actions.extend(primary_rule.next_actions)
         if root_cause_code:
             decoded = decode_cann_error_code(root_cause_code)
             actions.extend(decoded.next_actions)
-        actions.extend(primary_rule.next_actions)
+        if primary.category != "operator_input_validation":
+            actions.extend(primary_rule.next_actions)
 
         return redact_triage_report(
             TriageReport(
@@ -1150,9 +1372,10 @@ def triage_stream(
     source_name: str = "<stream>",
     include_guide: bool = False,
     proc_audit: ProcAuditSummary | None = None,
+    tid: int | None = None,
 ) -> TriageReport:
     """Stream-triage an iterable of text lines in O(1) memory."""
-    acc = _StreamingTriageAccumulator()
+    acc = _StreamingTriageAccumulator(pid=proc_audit.pid if proc_audit else None, tid=tid)
 
     def _gen() -> Iterator[tuple[int, str, int]]:
         for idx, text in enumerate(lines, start=1):
@@ -1173,12 +1396,13 @@ def triage_bounded_stream(
     source_name: str = "<stdin>",
     include_guide: bool = False,
     proc_audit: ProcAuditSummary | None = None,
+    tid: int | None = None,
 ) -> TriageReport:
     """Stream-triage a text stream (e.g. `sys.stdin`) with a strict `max_bytes` (4 MiB) cap (`PERF-028`)."""
     if max_bytes <= 0:
         raise ValueError(f"max_bytes must be > 0, got {max_bytes}")
 
-    acc = _StreamingTriageAccumulator()
+    acc = _StreamingTriageAccumulator(pid=proc_audit.pid if proc_audit else None, tid=tid)
     saw_non_empty = False
     line_chunk_limit = MAX_LINE_BYTES * 8
 
@@ -1243,6 +1467,7 @@ def _run_remote_triage(payload: Mapping[str, Any]) -> dict[str, Any]:
         executed_remotely=True,
         proc_audit=proc_audit,
         remote_execution_guide=None,
+        tid=payload.get("tid"),
     )
     return {**asdict(report), "files_required": required, "scan_complete": complete}
 
@@ -1422,7 +1647,7 @@ def _decode_remote_triage_report(
     if status == "error" and explicit_paths and scanned == 0 and scanned_bytes == 0:
         paths = ", ".join(repr(path) for path in explicit_paths)
         raise MindieCoreError(
-            redact_text_local(f"No remote log files could be opened at {paths}."),
+            _redact_triage_text(f"No remote log files could be opened at {paths}."),
             error_code="NO_FILES_FOUND",
             remediation="Verify the remote path and read permissions, or pass --file with an existing log.",
             reportable=False,
@@ -1452,6 +1677,12 @@ def _decode_remote_triage_report(
     )
 
 
+def _positive_log_id(value: int | None, name: str) -> int | None:
+    if value is not None and (type(value) is not int or value <= 0):
+        raise ValueError(f"{name} must be a positive integer, got {value!r}")
+    return value
+
+
 def triage_ascend_plog(
     *,
     target_spec: str | None = None,
@@ -1459,6 +1690,7 @@ def triage_ascend_plog(
     root: Path | str | None = None,
     text: str | None = None,
     pid: int | None = None,
+    tid: int | None = None,
     latest: int = DEFAULT_LATEST_FILES,
     window_sec: int = DEFAULT_WINDOW_SEC,
     include_guide: bool = False,
@@ -1466,8 +1698,8 @@ def triage_ascend_plog(
     remote_runner: RemoteTriageRunner | None = None,
 ) -> TriageReport:
     """Run O(1)-memory streaming fault triage over remote target, files, root dir, or text."""
-    if pid is not None and (isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0):
-        raise ValueError(f"pid must be a positive integer, got {pid!r}")
+    _positive_log_id(pid, "pid")
+    _positive_log_id(tid, "tid")
     if target_spec is not None:
         raw_spec = target_spec.strip()
         if ":" in raw_spec:
@@ -1540,6 +1772,8 @@ def triage_ascend_plog(
                 payload["pid"] = int(pid)
                 if str(proc_root) != "/proc":
                     payload["proc_root"] = str(proc_root)
+            if tid is not None:
+                payload["tid"] = tid
             remote_data = runner(target, build_remote_triage_script(), payload)
             return _decode_remote_triage_report(
                 remote_data,
@@ -1565,6 +1799,7 @@ def triage_ascend_plog(
             source_name="<text>",
             include_guide=include_guide,
             proc_audit=proc_audit,
+            tid=tid,
         )
 
     report, _, _ = _scan_log_files(
@@ -1574,6 +1809,7 @@ def triage_ascend_plog(
         window_sec=window_sec,
         executed_remotely=False,
         proc_audit=proc_audit,
+        tid=tid,
         remote_execution_guide=_REMOTE_GUIDE_TEXT if include_guide or (not files and root is None) else None,
     )
     if root is not None and not files and report.files_scanned == 0 and not Path(root).exists():

@@ -98,7 +98,7 @@ git checkout -b feat/<short-topic> upstream/master
 
 ### 第四步：本地运行自检与分层测试
 
-提交前请在仓库根目录运行受影响测试及门禁脚本（完整多平台验证方法见 [多平台验证手册](../../verification-4machines.md)）：
+提交前请在仓库根目录运行受影响测试及门禁脚本（完整多平台验证方法见 [多平台与实机验证体系](../../verification.md)）：
 
 ```bash
 # 1. 文档链接、AGENTS 预算与 LF 换行检查
@@ -153,7 +153,7 @@ git push -u origin <your-branch>
 
 ### Profiler、Debugger 与 Sim 引擎开发
 
-- **Profiler**：保持零原始大数据全量回传（Zero-Raw-Pull）与原地解析原则；新增算子 ABI 契约时同步校验跨 CANN 版本模板与复现单测。
+- **Profiler**：保持远端原地只读流式剖析（零原始大数据全量回传）原则；新增算子 ABI 契约时同步校验跨 CANN 版本模板与复现单测。
 - **Debugger**：保持诊断与错误码解析零 `torch` 依赖、流式低内存占用以及零 `pickle` 反序列化安全边界。
 - **Sim**：保持纯 CPU、零设备上下文与因果建模一致性，严禁在仿真模型中引入破坏守恒关系的硬编码补丁；修改仿真架构后同步更新架构文档与治理门禁。
 

@@ -1,7 +1,7 @@
 ---
 schema: mindie-graded-unit/1
 id: unit-pytorch-cuda-to-torch-npu-serving-migration-workflow
-revision: 1
+revision: 2
 tier: L3
 category: workflow
 domain_path: migration/cuda-to-npu
@@ -174,7 +174,7 @@ A shape-valid call with the wrong mask mode can produce plausible but wrong logi
 
 The common vLLM Mamba/linear-attention path uses a fused causal convolution with a recurrent cache. On Ascend it becomes either:
 
-- a vLLM-Ascend AscendC custom operator exposed as `torch.ops._C_ascend.npu_causal_conv1d_custom`, or
+- current GDN/GLM5Next AscendC kernels imported from `fla_npu.ops.ascendc` (`causal_conv1d_fn` for prefill, `causal_conv1d_update` for decode, as used in `vllm_ascend/attention/gdn.py`; historical fork commit `de55359d549d` exposed `torch.ops._C_ascend.npu_causal_conv1d_custom`, and Ascend 310P uses `torch.ops._C_ascend.npu_causal_conv1d_310`), or
 - a Triton-Ascend fallback under the model's mamba package.
 
 The port must preserve:

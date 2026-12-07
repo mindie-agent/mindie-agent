@@ -18,22 +18,40 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from heapq import merge
 from math import gcd, isqrt, lcm
-from typing import Any
+from typing import (
+    TYPE_CHECKING,
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypeGuard,
+    TypeVar,
+    runtime_checkable,
+)
 
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.runtime.memory_physics import (
+    AddressRun,
+    AddressRunPlan,
+    BoundAccess,
+    DirectionalAccessFields,
+    DirectionalAccessRecord,
+    SectorCoverage,
+)
+from mindie_agent.sim.templates.contracts import (
+    BilinearContractionSpec,
+    FusedRegionSummary,
+    TensorRangeObligation,
+    compose_step_obligations,
+)
 
-AddressRun = CanonicalOriginSpine.AddressRun
-AddressRunPlan = CanonicalOriginSpine.AddressRunPlan
-DirectionalAccessRecord = CanonicalOriginSpine.DirectionalAccessRecord
-SectorCoverage = CanonicalOriginSpine.SectorCoverage
-FusedRegionSummary = CanonicalOriginSpine.FusedRegionSummary
-TensorRangeObligation = CanonicalOriginSpine.TensorRangeObligation
-compose_step_obligations = CanonicalOriginSpine.compose_step_obligations
+if TYPE_CHECKING:
+    from typing_extensions import TypeIs
 
 SECTOR_BYTES = 32
 BITS_PER_BYTE = 8
@@ -49,6 +67,7 @@ RANK_ONE_KINDS = frozenset({
 __all__ = (
     "SECTOR_BYTES", "BITS_PER_BYTE", "MAX_EXPLICIT_STRIDED_ROWS", "EpochAccount",
     "verify_epoch_trace", "CompulsoryHbmCut", "PebbleReloadResult", "SurplusCouplingSite",
+    "SurplusCouplingMode", "SurplusResourceCharge",
     "compute_compulsory_hbm_cut", "extract_directional_access_records",
     "direct_mac_pebble_reload_bound", "build_surplus_coupling_sites",
 )
@@ -93,12 +112,153 @@ class PebbleReloadResult:
 
 
 @dataclass(frozen=True, slots=True)
+class SurplusResourceCharge:
+    resource: str
+    bytes: Fraction
+
+
+@dataclass(frozen=True, slots=True)
+class SurplusCouplingMode:
+    direction: Literal["read", "write"]
+    charges: tuple[SurplusResourceCharge, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class SurplusCouplingSite:
     die: int
     surplus_bytes: int
     read_only: bool
     alpha_rw: Fraction
-    modes: tuple[tuple[str, tuple[tuple[str, Fraction], ...]], ...]
+    modes: tuple[SurplusCouplingMode, ...]
+
+
+_T = TypeVar("_T")
+_Intervals: TypeAlias = Iterable[tuple[int, int]]
+_NO_INTERVALS: _Intervals = ()
+
+
+class _AddressGeometry(Protocol):
+    @property
+    def base_byte(self) -> int: ...
+
+    @property
+    def rows(self) -> int: ...
+
+    @property
+    def row_bytes(self) -> int: ...
+
+    @property
+    def stride_bytes(self) -> int: ...
+
+
+@runtime_checkable
+class _AddressRunConverter(Protocol):
+    def to_address_run(self) -> AddressRun: ...
+
+
+class _CoverageRun(_AddressGeometry, Protocol):
+    @property
+    def sector_bytes(self) -> int | None: ...
+
+
+_NO_PERIODIC_RUNS: Iterable[_CoverageRun] = ()
+
+
+class _Coverage(Protocol):
+    @property
+    def empty(self) -> bool: ...
+
+    @property
+    def intervals(self) -> _Intervals: ...
+
+    @property
+    def periodic(self) -> Iterable[_CoverageRun]: ...
+
+    @property
+    def scale_intervals(self) -> _Intervals: ...
+
+
+class _DirectionalGeometry(Protocol):
+    @property
+    def direction(self) -> str: ...
+
+    @property
+    def die(self) -> int: ...
+
+    @property
+    def allocation_id(self) -> str: ...
+
+    @property
+    def backing_allocation(self) -> str: ...
+
+    @property
+    def tensor_version(self) -> int: ...
+
+    @property
+    def sector_bytes(self) -> int: ...
+
+    @property
+    def ranges(self) -> _Intervals: ...
+
+    @property
+    def scale_intervals(self) -> _Intervals: ...
+
+    @property
+    def address_runs(self) -> Iterable[_AddressGeometry]: ...
+
+    @property
+    def missed_coverage(self) -> _Coverage | None: ...
+
+    @property
+    def sector_coverage(self) -> _Coverage | None: ...
+
+
+@runtime_checkable
+class _HasDirection(Protocol):
+    @property
+    def direction(self) -> str: ...
+
+
+_DirectionalRecord: TypeAlias = DirectionalAccessRecord | DirectionalAccessFields | _DirectionalGeometry
+
+
+@runtime_checkable
+class _AccessWrapper(Protocol):
+    @property
+    def access_record(self) -> _DirectionalRecord | None: ...
+
+
+@runtime_checkable
+class _DirectionalView(Protocol):
+    def directional_access_records(self) -> Iterable[_DirectionalRecord | BoundAccess] | None: ...
+
+
+def _field_or(read: Callable[[], _T], default: _T) -> _T:
+    # Legacy record objects can omit fields that canonical records always carry.
+    with suppress(AttributeError):
+        return read()
+    return default
+
+
+def _has_direction(value: _T) -> TypeGuard[_DirectionalGeometry]:
+    return isinstance(value, _HasDirection)
+
+
+_AccessRecordInput: TypeAlias = _DirectionalRecord | BoundAccess | _AccessWrapper | None
+
+
+def _is_record_mapping(
+    value: _AccessRecordInput | Iterable[_AccessRecordInput],
+) -> TypeIs[DirectionalAccessFields]:
+    return isinstance(value, Mapping)
+
+
+def _is_record_source(value: _T) -> TypeGuard[Mapping[str, Iterable[_DirectionalRecord | BoundAccess] | DirectionalAccessFields]]:
+    return isinstance(value, Mapping)
+
+
+def _is_record_iterable(value: _T) -> TypeGuard[Iterable[_DirectionalRecord | BoundAccess]]:
+    return isinstance(value, Iterable) and not isinstance(value, (str, bytes))
 
 
 def _merged_spans(spans: Iterable[tuple[int, int]]) -> Iterator[tuple[int, int]]:
@@ -142,15 +302,17 @@ class _SectorSet:
             else:
                 self.strided.add(run)
 
-    def add_coverage(self, coverage: Any, sector: int, *, rec_sector: int | None = None) -> None:
+    def add_coverage(self, coverage: _Coverage, sector: int, *, rec_sector: int | None = None) -> None:
         native_sector = sector if rec_sector is None else rec_sector
-        for lo, hi in getattr(coverage, "intervals", ()) or ():
+        for lo, hi in _field_or(lambda: coverage.intervals, _NO_INTERVALS) or ():
             alo, ahi = _align_interval_for_sector(int(lo), int(hi), native_sector, sector)
             self.add_interval(alo, ahi, sector)
-        periodic = getattr(coverage, "periodic", ()) or ()
+        periodic = _field_or(lambda: coverage.periodic, _NO_PERIODIC_RUNS) or ()
         if periodic:
             for prun in periodic:
-                raw_sector = getattr(prun, "sector_bytes", None)
+                raw_sector = None
+                with suppress(AttributeError):
+                    raw_sector = prun.sector_bytes
                 prun_sector = native_sector if raw_sector is None else int(raw_sector)
                 if prun_sector < 1:
                     raise ValueError("sector size must be positive")
@@ -186,7 +348,7 @@ class _SectorSet:
         if len(periodic) == 1:
             start, width, step, rows = next(iter(periodic))
 
-            def run_prefix(address):
+            def run_prefix(address: int) -> int:
                 completed, tail = divmod(max(0, address - start), step)
                 return min(completed, rows) * width + (min(tail, width) if completed < rows else 0)
 
@@ -210,7 +372,9 @@ class _SectorSet:
         return sector * sum(hi - lo for lo, hi in _merged_spans(merge(sorted(self.intervals), *runs)))
 
     @staticmethod
-    def _measure_periodic(intervals, periodic, period: int) -> int:
+    def _measure_periodic(
+        intervals: _Intervals, periodic: Iterable[tuple[int, int, int, int]], period: int,
+    ) -> int:
         by_res: dict[int, list[tuple[int, int]]] = defaultdict(list)
         for start, width, step, rows in periodic:
             cycle = period // step
@@ -248,38 +412,50 @@ def measure_logical_bytes(obligations: Sequence[TensorRangeObligation]) -> int:
     return sum(spans.measure(1) for spans in coverage.values())
 
 
-def _unwrap_directional_record(item: Any) -> Any | None:
-    """Unwrap ``BoundAccess`` / ``DirectionalAccessRecord`` / mapping into a directional record."""
+def _bound_directional_record(item: BoundAccess) -> DirectionalAccessRecord | None:
+    return item.access_record.value if item.access_record.present else None
+
+
+def _unwrap_directional_record(item: _AccessRecordInput) -> _DirectionalRecord | None:
+    """Unwrap a bound access, directional record, or legacy mapping."""
+    if isinstance(item, BoundAccess):
+        return _bound_directional_record(item)
+    return _unwrap_legacy_directional_record(item)
+
+
+def _unwrap_legacy_directional_record(
+    item: _DirectionalRecord | _AccessWrapper | None,
+) -> _DirectionalRecord | None:
     if item is None:
         return None
-    inner = getattr(item, "access_record", None)
-    if inner is not None:
-        return inner
-    if isinstance(item, Mapping):
+    if isinstance(item, _AccessWrapper):
+        inner = item.access_record
+        if inner is not None:
+            return inner
+    if _is_record_mapping(item):
         return item if "direction" in item else None
-    if hasattr(item, "direction"):
+    if isinstance(item, DirectionalAccessRecord) or _has_direction(item):
         return item
     return None
 
 
-def extract_directional_access_records(source: Any) -> tuple[Any, ...]:
-    """Collect directional ``(die, allocation, version, sector interval)`` records from metadata or view."""
+def extract_directional_access_records(source: _T) -> tuple[_DirectionalRecord, ...]:
+    """Collect directional records from a metadata record, bound accesses, or an admission view."""
     if source is None:
         return ()
-    records: list[Any] = []
-    view_fn = getattr(source, "directional_access_records", None)
-    if callable(view_fn):
-        for rec in view_fn() or ():
+    records: list[_DirectionalRecord] = []
+    if isinstance(source, _DirectionalView) and callable(source.directional_access_records):
+        for rec in source.directional_access_records() or ():
             unwrapped = _unwrap_directional_record(rec)
             if unwrapped is not None:
                 records.append(unwrapped)
         return tuple(records)
-    if isinstance(source, Mapping):
+    if _is_record_source(source):
         for key in ("directional_hbm_accesses", "directional_access_records", "bound_accesses"):
             raw = source.get(key)
             if raw is None:
                 continue
-            if isinstance(raw, Mapping):
+            if _is_record_mapping(raw):
                 unwrapped = _unwrap_directional_record(raw)
                 if unwrapped is not None:
                     records.append(unwrapped)
@@ -289,7 +465,7 @@ def extract_directional_access_records(source: Any) -> tuple[Any, ...]:
                 if unwrapped is not None:
                     records.append(unwrapped)
         return tuple(records)
-    if isinstance(source, Iterable) and not isinstance(source, (str, bytes)):
+    if _is_record_iterable(source):
         for item in source:
             unwrapped = _unwrap_directional_record(item)
             if unwrapped is not None:
@@ -297,18 +473,11 @@ def extract_directional_access_records(source: Any) -> tuple[Any, ...]:
     return tuple(records)
 
 
-def _record_field(rec: Any, name: str, default: Any = None) -> Any:
-    if isinstance(rec, Mapping):
-        return rec.get(name, default)
-    return getattr(rec, name, default)
-
-
-def _to_address_run(run: Any) -> AddressRun:
+def _to_address_run(run: _AddressGeometry) -> AddressRun:
     if isinstance(run, AddressRun):
         return run
-    to_run = getattr(run, "to_address_run", None)
-    if callable(to_run):
-        return to_run()
+    if isinstance(run, _AddressRunConverter) and callable(run.to_address_run):
+        return run.to_address_run()
     return AddressRun(
         int(run.base_byte), int(run.rows), int(run.row_bytes), int(run.stride_bytes),
     )
@@ -357,70 +526,108 @@ def _align_raw_intervals(
     return tuple(aligned)
 
 
-def _coverage_from_record_geometry(record: Any, rec_sector: int) -> SectorCoverage:
-    ivs = _align_raw_intervals(_record_field(record, "ranges", ()) or (), rec_sector)
-    scale_ivs = _align_raw_intervals(_record_field(record, "scale_intervals", ()) or (), rec_sector)
-    runs = tuple(_to_address_run(run) for run in (_record_field(record, "address_runs", ()) or ()))
+def _coverage_from_record_geometry(
+    record: DirectionalAccessFields | _DirectionalGeometry, rec_sector: int,
+) -> SectorCoverage:
+    ranges: _Intervals
+    scales: _Intervals
+    if _is_record_mapping(record):
+        ranges = record.get("ranges", ())
+        scales = record.get("scale_intervals", ())
+        address_runs: Iterable[_AddressGeometry] = record.get("address_runs", ())
+    else:
+        ranges = _field_or(lambda: record.ranges, _NO_INTERVALS)
+        scales = _field_or(lambda: record.scale_intervals, _NO_INTERVALS)
+        address_runs = _field_or(lambda: record.address_runs, ())
+    ivs = _align_raw_intervals(ranges or (), rec_sector)
+    scale_ivs = _align_raw_intervals(scales or (), rec_sector)
+    runs = tuple(_to_address_run(run) for run in (address_runs or ()))
     cov = SectorCoverage(intervals=ivs, scale_intervals=scale_ivs)
     if runs:
-        cov = cov.union(AddressRunPlan(runs, sector_bytes=rec_sector).sector_coverage())
+        cov = cov.union(AddressRunPlan(runs, sector_bytes=Slot.of(rec_sector)).sector_coverage())
     return cov
 
 
 def _resolve_record_coverage(
-    record: Any, rec_sector: int, *, use_missed_coverage: bool,
-) -> Any:
+    record: _DirectionalRecord, rec_sector: int, *, use_missed_coverage: bool,
+) -> _Coverage:
     if isinstance(record, DirectionalAccessRecord):
         return record.resolved_coverage(use_missed=use_missed_coverage)
-    coverage = (
-        _record_field(record, "missed_coverage", None)
-        if use_missed_coverage else None
-    )
-    if coverage is None:
-        coverage = _record_field(record, "sector_coverage", None)
+    if _is_record_mapping(record):
+        coverage: _Coverage | None = record.get("missed_coverage") if use_missed_coverage else None
+        if coverage is None:
+            coverage = record.get("sector_coverage")
+    else:
+        coverage = _field_or(lambda: record.missed_coverage, None) if use_missed_coverage else None
+        if coverage is None:
+            coverage = _field_or(lambda: record.sector_coverage, None)
     if coverage is not None:
         return coverage
     return _coverage_from_record_geometry(record, rec_sector)
 
 
+def _canonical_placement(record: DirectionalAccessRecord, default_sector: int) -> tuple[int, str, int, int]:
+    return (
+        int(record.die or 0), str(record.allocation_id), int(record.tensor_version or 0),
+        int(record.sector_bytes or default_sector),
+    )
+
+
+def _legacy_placement(record: _DirectionalGeometry, default_sector: int) -> tuple[int, str, int, int]:
+    return (
+        int(_field_or(lambda: record.die, 0) or 0),
+        str(_field_or(lambda: record.allocation_id, "")
+            or _field_or(lambda: record.backing_allocation, "") or ""),
+        int(_field_or(lambda: record.tensor_version, 0) or 0),
+        int(_field_or(lambda: record.sector_bytes, default_sector) or default_sector),
+    )
+
+
 def _add_directional_record(
     target_payload: dict[tuple[int, str, int], _SectorSet],
     target_scale: dict[tuple[int, str, int], _SectorSet],
-    record: Any,
+    record: _DirectionalRecord,
     default_sector: int,
     *,
     use_missed_coverage: bool = False,
 ) -> None:
-    die = int(_record_field(record, "die", 0) or 0)
-    alloc = str(
-        _record_field(record, "allocation_id", "")
-        or _record_field(record, "backing_allocation", "")
-        or ""
-    )
-    version = int(_record_field(record, "tensor_version", 0) or 0)
-    rec_sector = int(_record_field(record, "sector_bytes", default_sector) or default_sector)
+    if isinstance(record, DirectionalAccessRecord):
+        die, alloc, version, rec_sector = _canonical_placement(record, default_sector)
+    elif _is_record_mapping(record):
+        die = int(record.get("die", 0) or 0)
+        declared_allocation = record.get("allocation_id")
+        alloc = str(declared_allocation or record.get("backing_allocation") or "")
+        version = int(record.get("tensor_version", 0) or 0)
+        rec_sector = int(record.get("sector_bytes", default_sector) or default_sector)
+    else:
+        die, alloc, version, rec_sector = _legacy_placement(record, default_sector)
     if rec_sector < 1:
         raise ValueError("sector size must be positive")
     coverage = _resolve_record_coverage(
         record, rec_sector, use_missed_coverage=use_missed_coverage,
     )
-    if coverage is None or getattr(coverage, "empty", False):
+    if _field_or(lambda: coverage.empty, False):
         return
     key = (die, alloc, version)
-    intervals = getattr(coverage, "intervals", ()) or ()
-    periodic = getattr(coverage, "periodic", ()) or ()
+    intervals = _field_or(lambda: coverage.intervals, _NO_INTERVALS) or ()
+    periodic = _field_or(lambda: coverage.periodic, _NO_PERIODIC_RUNS) or ()
     if intervals or periodic:
         target_payload[key].add_coverage(coverage, default_sector, rec_sector=rec_sector)
-    for lo, hi in getattr(coverage, "scale_intervals", ()) or ():
+    for lo, hi in _field_or(lambda: coverage.scale_intervals, _NO_INTERVALS) or ():
         alo, ahi = _align_interval_for_sector(int(lo), int(hi), rec_sector, default_sector)
         target_scale[key].add_interval(alo, ahi, default_sector)
+
+
+def _record_direction(record: _DirectionalRecord) -> str:
+    declared = record.get("direction", "") if _is_record_mapping(record) else _field_or(lambda: record.direction, "")
+    return str(declared or "").strip().lower()
 
 
 def _compute_compulsory_hbm_cut_and_reads(
     summaries: Sequence[FusedRegionSummary] = (),
     *,
     sector_bytes: int = SECTOR_BYTES,
-    access_records: Sequence[Any] = (),
+    access_records: Sequence[_DirectionalRecord | BoundAccess | _AccessWrapper] = (),
     use_missed_coverage: bool = False,
 ) -> tuple[
     dict[int, CompulsoryHbmCut],
@@ -443,7 +650,7 @@ def _compute_compulsory_hbm_cut_and_reads(
         rec = _unwrap_directional_record(raw_rec)
         if rec is None:
             continue
-        direction = str(_record_field(rec, "direction", "") or "").strip().lower()
+        direction = _record_direction(rec)
         if direction == "read":
             _add_directional_record(reads, read_scales, rec, sector_bytes, use_missed_coverage=use_missed_coverage)
         elif direction == "write":
@@ -484,7 +691,7 @@ def compute_compulsory_hbm_cut(
     summaries: Sequence[FusedRegionSummary] = (),
     *,
     sector_bytes: int = SECTOR_BYTES,
-    access_records: Sequence[Any] = (),
+    access_records: Sequence[_DirectionalRecord | BoundAccess | _AccessWrapper] = (),
     use_missed_coverage: bool = False,
 ) -> dict[int, CompulsoryHbmCut]:
     totals, _, _ = _compute_compulsory_hbm_cut_and_reads(
@@ -509,11 +716,13 @@ def _full_epoch(capacity: int, resident: int, denom: int, bits_acc: int) -> Epoc
         split = (budget - load) // bits_acc
         return EpochAccount(complete, split, complete + split)
 
-    return max((account(load) for load in loads if 0 <= load <= capacity),
-               key=lambda epoch: epoch.epoch_pair_cap)
+    def pair_cap(epoch: EpochAccount) -> int:
+        return epoch.epoch_pair_cap
+
+    return max((account(load) for load in loads if 0 <= load <= capacity), key=pair_cap)
 
 
-def direct_mac_pebble_reload_bound(spec: Any) -> PebbleReloadResult:
+def direct_mac_pebble_reload_bound(spec: BilinearContractionSpec) -> PebbleReloadResult:
     pairs = spec.m * spec.n
     if not (spec.distinct_operands and spec.address_injective_across_k):
         return PebbleReloadResult(spec.contraction_id, spec.die, False,
@@ -538,6 +747,7 @@ def direct_mac_pebble_reload_bound(spec: Any) -> PebbleReloadResult:
     threshold = root + (root * root < target_square)
     io = max(0, threshold - entry)
     epochs = 1
+    trace: tuple[EpochAccount, ...]
     if io <= capacity:
         complete = (entry + io) ** 2 // denom
         trace = (EpochAccount(complete, 0, complete),)
@@ -568,6 +778,7 @@ def direct_mac_pebble_reload_bound(spec: Any) -> PebbleReloadResult:
         complete = (capacity + offset + 1) ** 2 // denom
         epochs = full + 1
         repeats = full - 1
+        middle: tuple[EpochAccount, ...]
         if epochs > MAX_EXPLICIT_EPOCH_ACCOUNTS:
             # Lean checks additive accounts. Fold a repeated interior run into
             # its exact sum so witness size stays bounded for extreme geometry.
@@ -584,7 +795,7 @@ def direct_mac_pebble_reload_bound(spec: Any) -> PebbleReloadResult:
 
 def build_surplus_coupling_sites(
     cuts: Mapping[int, CompulsoryHbmCut], reload_results: Sequence[PebbleReloadResult], *,
-    alpha_rw: Fraction = Fraction(1, 1), write_free_by_die: Mapping[int, bool] = (),
+    alpha_rw: Fraction = Fraction(1, 1), write_free_by_die: Mapping[int, bool] | Iterable[tuple[int, bool]] = (),
 ) -> tuple[SurplusCouplingSite, ...]:
     if not 0 <= alpha_rw <= 1:
         raise ValueError("read/write cross-charge must be in [0, 1]")
@@ -603,13 +814,17 @@ def build_surplus_coupling_sites(
         read = f"hbm_bus_r@d{die}"
         write = f"hbm_bus_w@d{die}"
         size = Fraction(surplus)
-        modes = (("mode_surplus_read", (
-            (read, size), (write, alpha_rw * size), (f"mte2_total@d{die}", size),
-        )),)
+        modes = [SurplusCouplingMode("read", (
+            SurplusResourceCharge(read, size),
+            SurplusResourceCharge(write, alpha_rw * size),
+            SurplusResourceCharge(f"mte2_total@d{die}", size),
+        ))]
         read_only = upper_reads.get(die, False)
         if not read_only:
-            modes += (("mode_surplus_write", (
-                (read, alpha_rw * size), (write, size), (f"write_total@d{die}", size),
-            )),)
-        sites.append(SurplusCouplingSite(die, surplus, read_only, alpha_rw, modes))
+            modes.append(SurplusCouplingMode("write", (
+                SurplusResourceCharge(read, alpha_rw * size),
+                SurplusResourceCharge(write, size),
+                SurplusResourceCharge(f"write_total@d{die}", size),
+            )))
+        sites.append(SurplusCouplingSite(die, surplus, read_only, alpha_rw, tuple(modes)))
     return tuple(sites)

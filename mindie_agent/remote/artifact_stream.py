@@ -32,8 +32,10 @@ Deadline via selectors (POSIX) / Event-synchronized worker thread (Windows).
 from __future__ import annotations
 
 import contextlib
+import fnmatch
 import hashlib
 import json
+import ntpath
 import os
 import posixpath
 import selectors
@@ -42,7 +44,7 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -105,11 +107,41 @@ __all__ = (
 _WIN_REPLACE_RETRY_STEP_S = 0.02
 _WIN_REPLACE_RETRY_MAX_S = 0.50
 
+DEFAULT_SENSITIVE_PATTERNS: tuple[str, ...] = (
+    ".env", ".env.*", "*.pem", "*.key", "id_rsa", "id_rsa.*", "id_ed25519", "id_ed25519.*",
+    ".aws", ".aws/**", ".gcp", ".gcp/**", "credentials.json", ".netrc",
+    ".ssh/id_*", "*/.ssh/id_*", "etc/shadow", "etc/gshadow",
+)
+
+
+def is_sensitive_rel_path(rel_path: str) -> bool:
+    """Check a normalized POSIX path against the credential exclusion rules."""
+    norm = rel_path.lstrip("/")
+    name = posixpath.basename(norm)
+    parts = norm.split("/")
+    return any(
+        pat[:-3] in parts if pat.endswith("/**") else
+        fnmatch.fnmatchcase(name, pat) or fnmatch.fnmatchcase(norm, pat)
+        for pat in DEFAULT_SENSITIVE_PATTERNS
+    )
+
+
+def validate_direct_read_path(path: str, *, root: str | None, cwd: str | None) -> str:
+    norm = posixpath.normpath(path)
+    if root is not None or cwd is not None or path.startswith("/"):
+        norm = validate_remote_path(path, root=root, cwd=cwd)
+    if is_sensitive_rel_path(norm):
+        raise PathPolicyError("sensitive_path_blocked", "Direct read of a sensitive path is blocked")
+    if not norm.startswith("/"):
+        return validate_remote_path(path, root=root, cwd=cwd)
+    return norm
+
+
 # Pure-stdlib remote artifact streaming worker (executed via `python3 -I -u`).
 # Supports NDJSON + 256 KiB raw byte streaming, 64-bucket flock, lstat symlink refusal,
 # dual-end SHA-256 verification, and fsync + os.replace atomic commit.
-REMOTE_ARTIFACT_WORKER_SOURCE: str = r'''
-import fcntl, hashlib, json, os, posixpath, stat, sys, tempfile
+REMOTE_ARTIFACT_WORKER_SOURCE: str = f"DEFAULT_SENSITIVE_PATTERNS = {DEFAULT_SENSITIVE_PATTERNS!r}\n" + r'''
+import fcntl, fnmatch, hashlib, json, os, posixpath, stat, sys, tempfile
 
 CHUNK = 256 * 1024
 LOCK_BUCKETS = 64
@@ -266,26 +298,63 @@ def _handle_put(req, inp, out):
         except OSError:
             pass
 
-def _handle_get(req, out):
+def _is_sensitive_path(path):
+    norm = path.lstrip("/")
+    name = posixpath.basename(norm)
+    parts = norm.split("/")
+    return any(
+        pat[:-3] in parts if pat.endswith("/**") else
+        fnmatch.fnmatchcase(name, pat) or fnmatch.fnmatchcase(norm, pat)
+        for pat in DEFAULT_SENSITIVE_PATTERNS
+    )
+
+def _open_direct_read(path, flags):
+    # Refuse symlinks swapped into the already resolved path.
+    components = path.lstrip("/").split("/")
+    dir_flags = (os.O_PATH if sys.platform.startswith("linux") else os.O_RDONLY) | os.O_DIRECTORY
+    dir_fd = os.open("/", dir_flags)
+    try:
+        for component in components[:-1]:
+            child_fd = os.open(component, dir_flags | os.O_NOFOLLOW, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = child_fd
+        return os.open(components[-1] or ".", flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
+def _handle_get(req, out, *, direct_read=False):
     root = str(req["root_path"])
-    root_boundary = req.get("root")
     entries = list(req.get("entries") or [])
     for rel in entries:
-        rel_norm = posixpath.normpath(str(rel))
-        if rel_norm.startswith("/") or rel_norm.startswith(".."):
+        rel_str = str(rel)
+        if not rel_str or "\x00" in rel_str or "\\" in rel_str or rel_str.startswith("/") or ".." in rel_str.split("/"):
+            _write_json(out, {"op": "error", "rel_path": rel, "error": "invalid_rel_path"})
+            return
+        rel_norm = posixpath.normpath(rel_str)
+        if rel_norm.startswith("/") or ".." in rel_norm.split("/"):
             _write_json(out, {"op": "error", "rel_path": rel, "error": "invalid_rel_path"})
             return
         full_path = root if rel_norm == "." else os.path.join(root, rel_norm)
-        if root_boundary and not _check_root_boundary(full_path, root_boundary):
+        resolved = os.path.realpath(full_path)
+        boundary = req.get("root")
+        if not direct_read:
+            boundary = (boundary or posixpath.dirname(root)) if rel_norm == "." else root
+        if not _check_root_boundary(resolved, boundary) or not _check_root_boundary(resolved, req.get("root")):
             _write_json(out, {"op": "error", "rel_path": rel, "error": "path_outside_root"})
             return
-        st = os.stat(full_path)
-        size = int(st.st_size)
-        mode = stat.S_IMODE(st.st_mode)
-        _write_json(out, {"op": "file", "rel_path": rel, "size": size, "mode": mode})
+        if direct_read and (_is_sensitive_path(posixpath.normpath(full_path)) or _is_sensitive_path(resolved)):
+            _write_json(out, {"op": "error", "rel_path": rel, "error": "sensitive_path_blocked"})
+            return
         hasher = hashlib.sha256()
         sent = 0
-        with open(full_path, "rb") as fh:
+        with open(resolved, "rb", opener=_open_direct_read) as fh:
+            st = os.fstat(fh.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                _write_json(out, {"op": "error", "rel_path": rel, "error": "not_a_regular_file"})
+                return
+            size = st.st_size
+            mode = stat.S_IMODE(st.st_mode)
+            _write_json(out, {"op": "file", "rel_path": rel, "size": size, "mode": mode})
             while sent < size:
                 chunk = fh.read(min(CHUNK, size - sent))
                 if not chunk:
@@ -310,6 +379,8 @@ def main():
             _handle_put(req, inp, out)
         elif op == "get":
             _handle_get(req, out)
+        elif op == "read":
+            _handle_get(req, out, direct_read=True)
         elif op == "quit":
             _write_json(out, {"ok": True, "bye": True})
             break
@@ -715,6 +786,99 @@ def _readline_bounded(stream: BinaryIO, deadline: Deadline, *, max_len: int = 10
     return line
 
 
+
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True if path is a POSIX/Win32 symlink or a Windows NTFS directory junction."""
+    if path.is_symlink():
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    return bool(is_junction()) if callable(is_junction) else False
+
+
+def _resolve_safe_pull_dest(dest_base: Path, rel_path: str) -> Path:
+    """Validate an artifact relative path and resolve its local destination strictly inside dest_base."""
+    if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+        raise PathPolicyError(
+            "artifact_unsafe_rel_path",
+            f"Refusing unsafe relative artifact path: {rel_path!r}",
+            submission_state=SubmissionState.NOT_SENT,
+            details={"rel_path": rel_path},
+        )
+    if rel_path == ".":
+        if _is_symlink_or_junction(dest_base):
+            raise PathPolicyError(
+                "artifact_unsafe_rel_path",
+                f"Refusing symlink/junction artifact destination: {dest_base}",
+                submission_state=SubmissionState.NOT_SENT,
+                details={"rel_path": rel_path},
+            )
+        return dest_base
+
+    if "\\" in rel_path or rel_path.startswith("/") or ntpath.splitdrive(rel_path)[0]:
+        raise PathPolicyError(
+            "artifact_unsafe_rel_path",
+            f"Refusing unsafe relative artifact path: {rel_path!r}",
+            submission_state=SubmissionState.NOT_SENT,
+            details={"rel_path": rel_path},
+        )
+    raw_parts = rel_path.split("/")
+    if any(part == ".." for part in raw_parts):
+        raise PathPolicyError(
+            "artifact_unsafe_rel_path",
+            f"Refusing traversal relative artifact path: {rel_path!r}",
+            submission_state=SubmissionState.NOT_SENT,
+            details={"rel_path": rel_path},
+        )
+    norm_rel = posixpath.normpath(rel_path)
+    norm_parts = norm_rel.split("/")
+    if (
+        norm_rel in ("", ".", "/")
+        or norm_rel.startswith("/")
+        or any(part in ("", ".", "..") or bool(ntpath.splitdrive(part)[0]) for part in norm_parts)
+    ):
+        raise PathPolicyError(
+            "artifact_unsafe_rel_path",
+            f"Refusing unsafe relative artifact path: {rel_path!r}",
+            submission_state=SubmissionState.NOT_SENT,
+            details={"rel_path": rel_path},
+        )
+
+    resolved_base = dest_base.resolve()
+    cur = dest_base
+    for part in norm_parts:
+        cur = cur / part
+        if _is_symlink_or_junction(cur):
+            raise PathPolicyError(
+                "artifact_unsafe_rel_path",
+                f"Refusing symlink/junction traversal in artifact destination: {rel_path!r}",
+                submission_state=SubmissionState.NOT_SENT,
+                details={"rel_path": rel_path},
+            )
+
+    resolved_dst = cur.resolve()
+    if resolved_dst == resolved_base or not resolved_dst.is_relative_to(resolved_base):
+        raise PathPolicyError(
+            "artifact_unsafe_rel_path",
+            f"Refusing artifact destination outside {dest_base}: {rel_path!r}",
+            submission_state=SubmissionState.NOT_SENT,
+            details={"rel_path": rel_path},
+        )
+    return cur
+
+
+def _prepare_safe_pull_parent(dest_base: Path, dst_path: Path, rel_path: str) -> None:
+    """Create destination parent directory and re-verify boundary containment before writing."""
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    if rel_path != ".":
+        resolved_base = dest_base.resolve()
+        if not dst_path.parent.resolve().is_relative_to(resolved_base):
+            raise PathPolicyError(
+                "artifact_unsafe_rel_path",
+                f"Refusing artifact parent directory outside {dest_base}: {rel_path!r}",
+                submission_state=SubmissionState.NOT_SENT,
+                details={"rel_path": rel_path},
+            )
+
 class ArtifactStream:
     """Unified 256 KiB NDJSON + raw byte streaming transport over triple-no-mux SSH stdio."""
 
@@ -928,6 +1092,9 @@ class ArtifactStream:
                 total_bytes=0,
             )
 
+        for requested_rel in entry_list:
+            _resolve_safe_pull_dest(dest_base, requested_rel)
+
         get_req: dict[str, Any] = {"op": "get", "root_path": remote_root, "entries": entry_list}
         if root is not None:
             get_req["root"] = root
@@ -955,19 +1122,8 @@ class ArtifactStream:
             size = int(hdr["size"])
             mode = int(hdr.get("mode", 0o644)) & 0o777
 
-            if rel_path == ".":
-                dst_path = dest_base
-            else:
-                norm_rel = posixpath.normpath(rel_path)
-                if norm_rel.startswith("/") or norm_rel.startswith(".."):
-                    raise PathPolicyError(
-                        "artifact_unsafe_rel_path",
-                        f"Refusing unsafe relative artifact path: {rel_path!r}",
-                        submission_state=SubmissionState.NOT_SENT,
-                    )
-                dst_path = dest_base.joinpath(*norm_rel.split("/"))
-
-            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            dst_path = _resolve_safe_pull_dest(dest_base, rel_path)
+            _prepare_safe_pull_parent(dest_base, dst_path, rel_path)
             fd, tmp_name = tempfile.mkstemp(
                 prefix=f".{dst_path.name}.",
                 suffix=".tmp",
@@ -1100,14 +1256,16 @@ class ArtifactStream:
     ) -> tuple[bytes, dict[str, Any]]:
         """Stream-pull a single remote file into bounded memory verifying dual-end SHA-256."""
         budget = deadline if deadline is not None else Deadline.from_timeout(120.0)
-        get_req: dict[str, Any] = {"op": "get", "root_path": remote_path, "entries": ["."]}
+        get_req: dict[str, Any] = {"op": "read", "root_path": remote_path, "entries": ["."]}
         if root is not None:
             get_req["root"] = root
         self._write_ndjson(get_req)
         hdr = json.loads(_readline_bounded(self._stdout, budget).decode("utf-8"))
         if hdr.get("op") != "file":
-            raise RemoteError(
-                str(hdr.get("error") or "remote_get_failed"),
+            code = str(hdr.get("error", "remote_get_failed"))
+            error_type = PathPolicyError if code == "sensitive_path_blocked" else RemoteError
+            raise error_type(
+                code,
                 f"Remote stream read failed: {hdr}",
                 submission_state=SubmissionState.NOT_SENT,
             )
@@ -1159,8 +1317,8 @@ class ArtifactStream:
             self._write_ndjson({"op": "quit"})
         except TimeoutError as exc:
             record_degraded("artifact_stream_quit_timeout", f"{exc}")
-        except OSError:
-            pass
+        except OSError as exc:
+            record_degraded("artifact_fd_close_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         with contextlib.suppress(OSError, ValueError):
             self._stdin.close()
         with contextlib.suppress(OSError, ValueError):
@@ -1174,8 +1332,8 @@ class ArtifactStream:
                 self._process.wait(timeout=1.0)
             except TimeoutError as exc:
                 record_degraded("artifact_stream_exit_wait_timeout", f"pid={pid}: {exc}")
-            except OSError:
-                pass
+            except OSError as exc:
+                record_degraded("artifact_directory_fd_close_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             if self._process.poll() is None:
                 with contextlib.suppress(OSError):
                     self._process.terminate_tree(grace_s=0.3)
@@ -1203,7 +1361,7 @@ def remote_read_bytes(
     deadline: Deadline | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Smart 1-RTT binary read: <=4 MiB via warm RPC_BIN, 4 MiB..max_bytes via ArtifactStream."""
-    norm_path = validate_remote_path(path, root=target.root, cwd=target.cwd)
+    norm_path = validate_direct_read_path(path, root=target.root, cwd=target.cwd)
     if max_bytes <= 0 or max_bytes > MAX_READ_BYTES_CAP:
         raise ValueError(f"max_bytes must be within 1..{MAX_READ_BYTES_CAP}, got {max_bytes}")
     budget = deadline if deadline is not None else Deadline.from_timeout(120.0)
@@ -1221,7 +1379,8 @@ def remote_read_bytes(
         deadline=budget,
     )
     if not resp.ok:
-        raise RemoteError(
+        error_type = PathPolicyError if resp.error_code == "sensitive_path_blocked" else RemoteError
+        raise error_type(
             resp.error_code or "read_bytes_failed",
             resp.error_message or f"Failed to read remote bytes: {norm_path}",
             submission_state=SubmissionState.NOT_SENT,
@@ -1318,13 +1477,20 @@ def artifact_pull(
 
     net_bytes = sum(e.size for e in to_fetch)
     if should_use_fast_rpc_path(net_bytes, len(to_fetch)):
+        source_root = (
+            target.root or posixpath.dirname(norm_remote)
+            if remote_man.entries[0].rel_path == "."
+            else norm_remote
+        )
+        read_target = replace(target, root=source_root)
         sha_pairs: list[tuple[str, str]] = []
         for entry in to_fetch:
+            dst_file = _resolve_safe_pull_dest(dest, entry.rel_path)
             src_remote = (
                 norm_remote if entry.rel_path == "." else posixpath.join(norm_remote, entry.rel_path)
             )
             raw_bytes, _ = remote_read_bytes(
-                target,
+                read_target,
                 src_remote,
                 max_bytes=ARTIFACT_FAST_MAX_BYTES,
                 pool=rpc_pool,
@@ -1337,18 +1503,8 @@ def artifact_pull(
                     f"SHA-256 mismatch on fast-path pull of {entry.rel_path}",
                     submission_state=SubmissionState.NOT_SENT,
                 )
-            if entry.rel_path == ".":
-                dst_file = dest
-            else:
-                norm_rel = posixpath.normpath(entry.rel_path)
-                if norm_rel.startswith("/") or norm_rel.startswith(".."):
-                    raise PathPolicyError(
-                        "artifact_unsafe_rel_path",
-                        f"Refusing unsafe relative artifact path: {entry.rel_path!r}",
-                        submission_state=SubmissionState.NOT_SENT,
-                    )
-                dst_file = dest.joinpath(*norm_rel.split("/"))
-            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            dst_file = _resolve_safe_pull_dest(dest, entry.rel_path)
+            _prepare_safe_pull_parent(dest, dst_file, entry.rel_path)
             fd, tmp_name = tempfile.mkstemp(prefix=f".{dst_file.name}.", suffix=".tmp", dir=str(dst_file.parent))
             tmp_path = Path(tmp_name)
             try:

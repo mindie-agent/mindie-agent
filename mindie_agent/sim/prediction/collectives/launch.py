@@ -30,16 +30,172 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping as _AbcMapping
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from copy import copy
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass, field, replace
 from fractions import Fraction
 from functools import partial
+from typing import (
+    TYPE_CHECKING,
+    NotRequired,
+    Protocol,
+    TypeAlias,
+    TypedDict,
+    TypeGuard,
+    TypeVar,
+    Unpack,
+    runtime_checkable,
+)
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.runtime.engine_types import (
+    Allocation,
+    Event,
+    EventCallback,
+    Resource,
+    _PreparationOptions,
+    _PreparedOptions,
+    _PreparedTask,
+    _SubmissionOptions,
+)
 from mindie_agent.sim.schema.common import ModelingError
 
+if TYPE_CHECKING:
+    from ..execution.context import _NativeTransport
+    from ..program.stages import NativeProgram, _CompiledCache, _NativeHandles
+    from ..runtime.engine import Engine
+    from ..runtime.memory_physics import HbmBusSpec
+    from ..runtime.stage import Program, Stage
+    from ..runtime.state import _OccurrenceMetrics, _PeriodicRun, _RunId
 
-def peer_class_for(rank, index, peer, *, node_ranks, peer_count, classes):
+
+_Value = TypeVar("_Value")
+_Amount: TypeAlias = float | Fraction
+_Work: TypeAlias = tuple[tuple[str, _Amount], ...]
+_PhaseWork: TypeAlias = Mapping[str, Mapping[str, _Amount]]
+_FrameInput: TypeAlias = Mapping[int, int] | Iterable[tuple[int, int]]
+_ResourceNames: TypeAlias = Mapping[str, str] | Iterable[tuple[str, str]]
+_PlaceholderKey: TypeAlias = tuple[int, int, str]
+_Placeholders: TypeAlias = dict[_PlaceholderKey, Event]
+
+
+class _LaunchInput(TypedDict, total=False):
+    program: NativeProgram
+    name: str
+    ready: Event
+    rank_index: int
+    peer_count: int
+    node_ranks: int | None
+    peer_labels: Iterable[int] | None
+    peer_classes: Iterable[tuple[int, str]] | None
+    peer_weights: Iterable[Fraction] | None
+    intra_latency_ms: _Amount | None
+    inter_latency_ms: _Amount | None
+    resource_names: _ResourceNames | None
+    payload_frames: _FrameInput | None
+    payload_packet_bytes: int | None
+    payload_basis: str | None
+    payload_local_frames: int | None
+    operator_id: str
+    transport: _NativeTransport | None
+
+
+class _Launch(TypedDict):
+    name: str
+    rank: int
+    view: Mc2LaunchView
+    program: NativeProgram
+    ready: Event
+    operator_id: str
+    resource_names: dict[str, str]
+    payload_frames: dict[int, int]
+    payload_packet_bytes: int
+    payload_basis: str
+    payload_local_frames: int
+    transport: _NativeTransport | None
+    engine_view: NotRequired[PrefixedResourceView]
+
+
+class _PartialEdge(TypedDict):
+    rank: int
+    name: str
+    phase: str
+    basis: str
+    reason: str
+    peer: NotRequired[int]
+
+
+class _EdgeBindings(TypedDict):
+    placeholders: _Placeholders
+    unresolved: list[tuple[str, int, int]]
+    partial_edges: list[_PartialEdge]
+    protocol_edges: int
+    directed_edges: int
+    directed_frames: int
+    fullmesh_by_rank: dict[str, tuple[str, ...]]
+    payload_packet_by_rank: dict[str, int]
+
+
+_HandleValue: TypeAlias = "Event | str | int | float | Fraction | Iterable[int] | None | Mapping[str, _HandleValue]"
+_Metrics: TypeAlias = dict[str, dict[str, _HandleValue]]
+
+
+class _RankResult(TypedDict):
+    parent: Event
+    start: Event
+    operators: dict[str, Event]
+    phases: dict[str, Event]
+    handles: _NativeHandles | Mapping[str, bool]
+    work: _Work
+    link_by_phase: dict[str, dict[str, float]]
+    transport: _Metrics
+    transport_work: dict[str, float]
+
+
+class _CohortSummary(TypedDict):
+    schema: str
+    finishes: dict[str, Event]
+    parents: dict[str, Event]
+    join: Event
+    starts: dict[str, Event]
+    operators: dict[str, dict[str, Event]]
+    handles: dict[str, _NativeHandles | Mapping[str, bool]]
+    phases_by_rank: dict[str, dict[str, Event]]
+    work_by_rank: dict[str, _Work]
+    link_by_phase_by_rank: dict[str, dict[str, dict[str, float]]]
+    transport_by_rank: dict[str, _Metrics]
+    transport_work_by_rank: dict[str, dict[str, float]]
+    transport_tx_bytes: float
+    transport_rx_bytes: float
+    transport_frames: int
+    transport_edges: int
+
+
+class NativeCohortResult(_CohortSummary):
+    directed_edges: int
+    directed_frames: int
+    rank_indices: dict[str, int]
+    payload_basis: dict[str, str]
+    payload_packet_bytes: dict[str, int]
+    payload_frames: dict[str, dict[int, int]]
+    protocol_edges: int
+    unresolved_edges: int
+    partial: tuple[_PartialEdge, ...]
+
+
+class _ImmediateCohortResult(NativeCohortResult):
+    by_rank: dict[int, _RankResult]
+    names_by_rank: dict[int, str]
+    phases: tuple[str, ...]
+    link_phases: tuple[str, ...]
+    fullmesh_phases: dict[str, tuple[str, ...]]
+    unresolved_peers: tuple[int, ...]
+
+
+def peer_class_for(
+    rank: int, index: int, peer: int, *, node_ranks: int, peer_count: int,
+    classes: Iterable[tuple[int, str]] | Mapping[int, str] | None,
+) -> str:
     """Classify one declared EP edge for an arbitrary launch rank."""
     declared = dict(classes or {})
     if peer in declared:
@@ -51,22 +207,62 @@ def peer_class_for(rank, index, peer, *, node_ranks, peer_count, classes):
     return "hccs" if index < local else "roce"
 
 
-@dataclass(frozen=True)
-class Mc2LaunchView:
-    """Immutable launch-local rank/topology/fabric view."""
+@dataclass(frozen=True, slots=True)
+class _LaunchResource:
+    role: str
+    physical_name: str
 
+
+@dataclass(frozen=True, slots=True)
+class _Mc2LaunchViewFields:
     rank: int
     peer_labels: tuple[int, ...]
     peer_classes: tuple[tuple[int, str], ...] = ()
     peer_weights: tuple[Fraction, ...] = ()
     node_ranks: int = 0
-    intra_latency_ms: Fraction = Fraction(0)
-    inter_latency_ms: Fraction = Fraction(0)
-    resource_names: tuple[tuple[str, str], ...] = ()
+    intra_latency_ms: _Amount = Fraction(0)
+    inter_latency_ms: _Amount = Fraction(0)
+    resources: tuple[_LaunchResource, ...] = ()
     payload_frames: tuple[tuple[int, int], ...] = ()
     payload_packet_bytes: int = 0
     payload_basis: str = "unknown"
     payload_local_frames: int = 0
+    resource_names: InitVar[tuple[tuple[str, str], ...] | None] = field(default=None, kw_only=True)
+
+
+
+class Mc2LaunchView(_Mc2LaunchViewFields):
+    """Immutable launch-local rank/topology/fabric view."""
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        rank: int,
+        peer_labels: tuple[int, ...],
+        peer_classes: tuple[tuple[int, str], ...] = (),
+        peer_weights: tuple[Fraction, ...] = (),
+        node_ranks: int = 0,
+        intra_latency_ms: _Amount = Fraction(0),
+        inter_latency_ms: _Amount = Fraction(0),
+        resource_names: tuple[tuple[str, str], ...] | None = None,
+        payload_frames: tuple[tuple[int, int], ...] = (),
+        payload_packet_bytes: int = 0,
+        payload_basis: str = 'unknown',
+        payload_local_frames: int = 0,
+        *,
+        resources: tuple[_LaunchResource, ...] = (),
+    ) -> None:
+        if resource_names is not None:
+            resources = tuple(_LaunchResource(role, physical_name) for role, physical_name in resource_names)
+        _Mc2LaunchViewFields.__init__(
+            self, rank, peer_labels, peer_classes, peer_weights, node_ranks, intra_latency_ms, inter_latency_ms,
+            resources, payload_frames, payload_packet_bytes, payload_basis, payload_local_frames,
+        )
+
+    @property
+    def resource_names(self) -> tuple[tuple[str, str], ...]:
+        return tuple((row.role, row.physical_name) for row in self.resources)
 
     def class_for(self, index: int, peer: int) -> str:
         return peer_class_for(
@@ -74,22 +270,22 @@ class Mc2LaunchView:
             peer_count=len(self.peer_labels) + 1,
             classes=self.peer_classes)
 
-    def latency_for(self, klass: str) -> Fraction:
+    def latency_for(self, klass: str) -> _Amount:
         return self.inter_latency_ms if klass == "roce" else self.intra_latency_ms
 
 
 def build_launch_view(
-    source_view,
+    source_view: Mc2LaunchView | None,
     rank: int,
     labels: tuple[int, ...],
     *,
-    node_ranks=None,
-    peer_classes=None,
-    peer_weights=None,
-    intra_latency_ms=None,
-    inter_latency_ms=None,
-    resource_names=None,
-    payload_frames=(),
+    node_ranks: int | None = None,
+    peer_classes: Iterable[tuple[int, str]] | None = None,
+    peer_weights: Iterable[Fraction] | None = None,
+    intra_latency_ms: _Amount | None = None,
+    inter_latency_ms: _Amount | None = None,
+    resource_names: _ResourceNames | None = None,
+    payload_frames: tuple[tuple[int, int], ...] = (),
     payload_packet_bytes: int = 0,
     payload_basis: str = "unknown",
     payload_local_frames: int = 0,
@@ -104,13 +300,13 @@ def build_launch_view(
         if not weights:
             weights = tuple(source_view.peer_weights)
     node = int(node_ranks if node_ranks is not None else
-               (getattr(source_view, "node_ranks", 0) if source_view is not None else 0))
-    intra = (getattr(source_view, "intra_latency_ms", 0)
-             if intra_latency_ms is None and source_view is not None
-             else (intra_latency_ms or 0))
-    inter = (getattr(source_view, "inter_latency_ms", 0)
-             if inter_latency_ms is None and source_view is not None
-             else (inter_latency_ms or 0))
+               (source_view.node_ranks if source_view is not None else 0))
+    intra = intra_latency_ms if intra_latency_ms is not None else (
+        source_view.intra_latency_ms if source_view is not None else Fraction(0)
+    )
+    inter = inter_latency_ms if inter_latency_ms is not None else (
+        source_view.inter_latency_ms if source_view is not None else Fraction(0)
+    )
     raw_res = (
         resource_names
         or (source_view.resource_names if inherit_source_resources and source_view is not None else ())
@@ -128,58 +324,228 @@ def build_launch_view(
     )
 
 
+class _SubmitOptions(_PreparationOptions, _SubmissionOptions):
+    pass
+
+
 class _RankEngine:
     """Name-mapping view over the one shared Engine."""
 
-    def __init__(self, base, resource_names):
+    def __init__(self, base: Engine, resource_names: Mapping[str, str]) -> None:
         self.base = base
-        self.resource_names = {str(key): str(value)
-                               for key, value in dict(resource_names).items()}
+        self.resource_names = {str(key): str(value) for key, value in resource_names.items()}
+        self.resources: Mapping[str, Resource] = base.resources
+        self._compiled_programs: _CompiledCache = {}
 
-    def _work(self, work):
+    @property
+    def now(self) -> float:
+        return self.base.now
+
+    @property
+    def pools(self) -> Mapping[str, float]:
+        return self.base.pools
+
+    @property
+    def occurrence_metrics(self) -> Mapping[str, _OccurrenceMetrics]:
+        return self.base.occurrence_metrics
+
+    @property
+    def _empty_task(self) -> _PreparedTask:
+        return self.base._empty_task
+
+    @property
+    def _trace_maxlen(self) -> int:
+        return self.base._trace_maxlen
+
+    @property
+    def _compact_step(self) -> bool:
+        return self.base._compact_step
+
+    @property
+    def _periodic_runs(self) -> Mapping[_RunId, _PeriodicRun]:
+        return self.base._periodic_runs
+
+    def _work(self, work: Mapping[str, float] | None) -> dict[str, float]:
+        return self._keys(work)
+
+    def _keys(self, values: Mapping[str, _Value] | Iterable[tuple[str, _Value]] | None) -> dict[str, _Value]:
         return {self.resource_names.get(str(key), str(key)): value
-                for key, value in dict(work or {}).items()}
+                for key, value in dict(values or ()).items()}
 
-    def _keys(self, values):
-        return {self.resource_names.get(str(key), str(key)): value
-                for key, value in dict(values or {}).items()}
+    def submit(self, name: str, work: Mapping[str, float] | None = None, **options: Unpack[_SubmitOptions]) -> Event:
+        if work is None:
+            return self.base.submit(name, **options)
+        return self.base.submit(name, self._work(work), **options)
 
-    def submit(self, name, work=None, **kwargs):
-        return self.base.submit(
-            name, self._work(work) if work is not None else None, **kwargs)
+    def _prepare(
+        self, name: str, work: Mapping[str, float] | None = None, **options: Unpack[_PreparationOptions],
+    ) -> _PreparedTask:
+        options["caps"] = self._keys(options.get("caps"))
+        options["placement"] = self._keys(options.get("placement"))
+        if work is None:
+            return self.base._prepare(name, **options)
+        return self.base._prepare(name, self._work(work), **options)
 
-    def _prepare(self, name, work=None, *, latency=0.0, caps=None,
-                 acquire=(), free=(), placement=None, coupled=False,
-                 priority=0):
-        return self.base._prepare(
-            name, self._work(work) if work is not None else None,
-            latency=latency, caps=self._keys(caps), acquire=acquire,
-            free=free, placement=self._keys(placement), coupled=coupled,
-            priority=priority)
+    def prepare_stage(
+        self, name: str, work: Mapping[str, float] | None = None, **options: Unpack[_PreparationOptions],
+    ) -> _PreparedTask:
+        if work is None:
+            return self.base.prepare_stage(name, **options)
+        return self.base.prepare_stage(name, work, **options)
 
-    def _submit_prepared(self, prepared, name, **kwargs):
-        return self.base._submit_prepared(prepared, name, **kwargs)
+    def prepared_stage(
+        self, stage: Stage, acquire: tuple[Allocation, ...] = (), free: tuple[Allocation, ...] = (),
+    ) -> _PreparedTask:
+        return self.base.prepared_stage(stage, acquire, free)
 
-    def future(self, name):
+    def _submit_prepared(self, prepared: _PreparedTask, name: str, **options: Unpack[_PreparedOptions]) -> Event:
+        return self.base._submit_prepared(prepared, name, **options)
+
+    def future(self, name: str) -> Event:
         return self.base.future(name)
 
-    def resolve(self, event):
-        return self.base.resolve(event)
+    def resolve(self, event: Event) -> None:
+        self.base.resolve(event)
 
-    def __getattr__(self, name):
-        return getattr(self.base, name)
+    def on_complete(self, event: Event, callback: EventCallback, *, native_hook: bool = False) -> None:
+        self.base.on_complete(event, callback, native_hook=native_hook)
+
+    def extend(self, resources: Sequence[Resource]) -> None:
+        self.base.extend(resources)
+
+    def add_hbm_bus(self, bus: HbmBusSpec, *, base: Slot[str] = EMPTY_SLOT) -> tuple[Resource, Resource]:
+        return self.base.add_hbm_bus(bus, base=base)
 
 
-def _bind_native_resource_view(program, resource_names, engine):
+class PrefixedResourceView(_RankEngine):
+    """Bind local pipes and scratch pools to a physical die on a shared engine."""
+
+    def __init__(self, engine: Engine, physical_die_id: int,
+                 resource_names: Mapping[str, str] | Iterable[tuple[str, str]] = ()) -> None:
+        prefix = f"die:{physical_die_id}:"
+        names = {name[len(prefix):]: name for name in engine.resources if name.startswith(prefix)}
+        names.update(dict(resource_names))
+        for physical in names.values():
+            if physical not in engine.resources:
+                raise ModelingError(f"cohort_resource_missing:{physical}")
+        super().__init__(engine, names)
+        self.prefix = prefix
+        self.pool_names = {name[len(prefix):]: name for name in engine.pools if name.startswith(prefix)}
+        physical_resources: Mapping[str, Resource] = engine.resources
+        self.resources: dict[str, Resource] = {
+            **physical_resources,
+            **{name: physical_resources[physical] for name, physical in names.items()},
+        }
+        self._prepared_stages: dict[tuple[Hashable, ...], _PreparedTask] = {}
+
+    def _keys(self, values: Mapping[str, _Value] | Iterable[tuple[str, _Value]] | None) -> dict[str, _Value]:
+        mapped = super()._keys(values)
+        for row in mapped:
+            if ":" not in row:
+                raise ModelingError(f"cohort_resource_missing:{self.prefix}{row}")
+            if row not in self.base.resources:
+                raise ModelingError(f"cohort_resource_missing:{row}")
+        return mapped
+
+    def _allocations(self, allocations: Sequence[Allocation]) -> tuple[Allocation, ...]:
+        return tuple(replace(alloc, pool=self.pool_names.get(alloc.pool, alloc.pool))
+                     for alloc in allocations)
+
+    def _map_preparation(self, options: _PreparationOptions) -> None:
+        if options.get("caps"):
+            options["caps"] = self._keys(options["caps"])
+        if options.get("placement"):
+            options["placement"] = self._keys(options["placement"])
+        if options.get("cohort_members"):
+            options["cohort_members"] = self._keys(options["cohort_members"])
+        if options.get("acquire"):
+            options["acquire"] = self._allocations(options["acquire"])
+        if options.get("free"):
+            options["free"] = self._allocations(options["free"])
+        if widened := options.get("cohort_widened"):
+            options["cohort_widened"] = tuple(self._keys((name, None) for name in widened))
+
+    def submit(self, name: str, work: Mapping[str, float] | None = None, **options: Unpack[_SubmitOptions]) -> Event:
+        self._map_preparation(options)
+        return super().submit(name, work, **options)
+
+    def _prepare(
+        self, name: str, work: Mapping[str, float] | None = None, **options: Unpack[_PreparationOptions],
+    ) -> _PreparedTask:
+        self._map_preparation(options)
+        return self.base._prepare(name, self._work(work), **options)
+
+    def prepared_stage(
+        self, stage: Stage, acquire: tuple[Allocation, ...] = (), free: tuple[Allocation, ...] = (),
+    ) -> _PreparedTask:
+        # Scoped buffer names differ on each tile. The physical pool geometry
+        # and work remain reusable on this rank's resource view.
+        key = (
+            self.base._hbm_bus_epoch, tuple(stage.work.items()), stage.latency, tuple(stage.caps.items()),
+            tuple(stage.placement.items()), stage.coupled, stage.priority, stage.cohort_size,
+            stage.cohort_widened, tuple(stage.cohort_members.items()), stage.latency_from_first_service,
+            tuple((item.pool, item.size, item.units) for item in acquire),
+            tuple((item.pool, item.size, item.units) for item in free),
+        )
+        if (cached := self._prepared_stages.get(key)) is not None and len({item.name for item in acquire}) == len(acquire):
+            return self.base.clone_prepared_scoped(cached, self._allocations(acquire), self._allocations(free)) if (
+                acquire or free
+            ) else cached
+        prepared = self._prepare(
+            stage.name, stage.work, latency=stage.latency, caps=stage.caps,
+            acquire=acquire, free=free, placement=stage.placement, coupled=stage.coupled,
+            priority=stage.priority, cohort_size=stage.cohort_size,
+            cohort_widened=stage.cohort_widened, cohort_members=stage.cohort_members,
+            latency_from_first_service=stage.latency_from_first_service,
+        )
+        self._prepared_stages[key] = prepared
+        return prepared
+
+    def _submit_prepared(self, prepared: _PreparedTask, name: str, **options: Unpack[_PreparedOptions]) -> Event:
+        if options.get("acquire_override"):
+            options["acquire_override"] = self._allocations(options["acquire_override"])
+        return super()._submit_prepared(prepared, name, **options)
+
+    def add_hbm_bus(self, bus: HbmBusSpec, *, base: Slot[str] = EMPTY_SLOT) -> tuple[Resource, Resource]:
+        # The typed planner registers and binds each directional bus before launch.
+        if bus.row_r in self.resource_names and bus.row_w in self.resource_names:
+            return self.resources[bus.row_r], self.resources[bus.row_w]
+        return self.base.add_hbm_bus(bus, base=base)
+
+
+@runtime_checkable
+class _Names(Protocol):
+    names: Mapping[str, str]
+
+
+@runtime_checkable
+class _ResourceRates(Protocol):
+    rates: Mapping[str, float]
+    units: Mapping[str, int]
+
+
+if TYPE_CHECKING:
+    @runtime_checkable
+    class _ResourceBoundProgram(Program, _Names, _ResourceRates, Protocol):
+        pass
+
+
+def _bind_native_resource_view(program: NativeProgram, resource_names: Mapping[str, str], engine: Engine) -> NativeProgram:
     """Shallow launch-local resource view; cached program is not mutated."""
     if not resource_names:
         return program
     from ..program import NativeProgram
+
     inner = copy(program.program)
-    names = dict(getattr(inner, "names", {}) or {})
-    rates = dict(getattr(inner, "rates", {}) or {})
-    units = dict(getattr(inner, "units", {}) or {})
-    for pipe, physical in dict(resource_names).items():
+    names = dict(inner.names) if isinstance(inner, _Names) else {}
+    match inner:
+        case _ResourceRates():
+            rates = dict(inner.rates)
+            units = dict(inner.units)
+        case _:
+            rates = {}
+            units = {}
+    for pipe, physical in resource_names.items():
         names[str(pipe)] = str(physical)
         resource = engine.resources.get(str(physical))
         if resource is not None:
@@ -187,139 +553,233 @@ def _bind_native_resource_view(program, resource_names, engine):
             rates[str(physical)] = resource.rate
             units[str(pipe)] = resource.units
             units[str(physical)] = resource.units
+    if TYPE_CHECKING:
+        assert isinstance(inner, _ResourceBoundProgram)
     inner.names = names
     inner.rates = rates
     inner.units = units
     return NativeProgram(inner, program.work)
 
 
-def _launch_field(raw, key, default=None):
-    return (raw.get(key, default) if isinstance(raw, _AbcMapping)
-            else getattr(raw, key, default))
+@runtime_checkable
+class _NativeView(Protocol):
+    @property
+    def view(self) -> Mc2LaunchView | None: ...
 
 
-def _collect_cohort_launches(launches):
+@runtime_checkable
+class _NativePeerCount(Protocol):
+    @property
+    def peer_count(self) -> int: ...
+
+
+@runtime_checkable
+class _FramesForRank(Protocol):
+    @property
+    def frames_for(self) -> Callable[[int], _FrameInput] | None: ...
+
+
+@runtime_checkable
+class _BasisForRank(Protocol):
+    @property
+    def payload_basis_for(self) -> Callable[[int], str] | None: ...
+
+
+@runtime_checkable
+class _LocalFramesForRank(Protocol):
+    @property
+    def local_frames_for(self) -> Callable[[int], int] | None: ...
+
+
+class _NamedPhase(Protocol):
+    @property
+    def name(self) -> str: ...
+
+
+@runtime_checkable
+class _NativePhases(Protocol):
+    @property
+    def phases(self) -> Sequence[_NamedPhase | str]: ...
+
+
+@runtime_checkable
+class _PhaseLinks(Protocol):
+    @property
+    def link_by_phase(self) -> _PhaseWork: ...
+
+
+@runtime_checkable
+class _RankPhaseLinks(Protocol):
+    def link_by_phase_for(self, rank: int) -> _PhaseWork: ...
+
+
+@runtime_checkable
+class _RankWork(Protocol):
+    def work_for_rank(self, rank: int) -> Iterable[tuple[str, _Amount]] | Mapping[str, _Amount]: ...
+
+
+class _ReadTransportCells(Protocol):
+    def __call__(
+        self, transport: _NativeTransport, *, count: bool,
+    ) -> Iterable[tuple[int, int, int, int, _Amount, int]]: ...
+
+
+@runtime_checkable
+class _TransportCells(Protocol):
+    @property
+    def transport_cells(self) -> _ReadTransportCells: ...
+
+
+@runtime_checkable
+class _TransportAccounting(Protocol):
+    def transport_account(self, transport: _NativeTransport, /) -> tuple[Mapping[str, _HandleValue], Mapping[str, _HandleValue]]: ...
+
+
+def _source_view(inner: Program) -> Mc2LaunchView | None:
+    return inner.view if isinstance(inner, _NativeView) else None
+
+
+def _frame_items(inner: Program, rank: int) -> _FrameInput | None:
+    return inner.frames_for(rank) if isinstance(inner, _FramesForRank) and callable(inner.frames_for) else None
+
+
+def _basis_for(inner: Program, rank: int, default: str) -> str:
+    return inner.payload_basis_for(rank) if isinstance(inner, _BasisForRank) and callable(inner.payload_basis_for) else default
+
+
+def _frame_dict(frames: _FrameInput | None) -> dict[int, int]:
+    if frames is None:
+        return {}
+    return dict(frames.items() if isinstance(frames, Mapping) else frames)
+
+
+def _phase_names(inner: Program) -> tuple[str, ...]:
+    return tuple(phase if isinstance(phase, str) else phase.name for phase in inner.phases) if isinstance(inner, _NativePhases) else ()
+
+
+def _phase_links(inner: Program) -> _PhaseWork:
+    return inner.link_by_phase if isinstance(inner, _PhaseLinks) else {}
+
+
+def _rank_links(program: NativeProgram, rank: int) -> dict[str, dict[str, float]]:
+    inner = program.program
+    links = inner.link_by_phase_for(rank) if isinstance(inner, _RankPhaseLinks) else _phase_links(inner)
+    return {phase: {str(pipe): float(amount) for pipe, amount in values.items()} for phase, values in links.items()}
+
+
+def _rank_work(program: NativeProgram, rank: int) -> _Work:
+    inner = program.program
+    if not isinstance(inner, _RankWork):
+        return program.work
+    work = inner.work_for_rank(rank)
+    return tuple(work.items() if isinstance(work, Mapping) else work)
+
+
+def _collect_cohort_launches(launches: Iterable[_LaunchInput]) -> tuple[list[_Launch], tuple[str, ...]]:
     from ..program import NativeProgram
 
-    infos, by_rank, names = [], {}, set()
-    phases = None
+    infos: list[_Launch] = []
+    by_rank: set[int] = set()
+    names: set[str] = set()
+    phases: tuple[str, ...] | None = None
     for raw in launches:
-        program = _launch_field(raw, "program")
+        program = raw.get("program")
         if not isinstance(program, NativeProgram):
             raise ModelingError("native_cohort_requires_native_program")
-        name = str(_launch_field(raw, "name") or "")
+        name = str(raw.get("name") or "")
         if not name or name in names:
             raise ModelingError(f"native_cohort_launch_name_invalid:{name}")
         names.add(name)
-        rank = _launch_field(raw, "rank_index")
-        if rank is None:
+        rank_index = raw.get("rank_index")
+        if rank_index is None:
             raise ModelingError(f"native_cohort_rank_missing:{name}")
-        rank = int(rank)
+        rank = int(rank_index)
         if rank in by_rank:
             raise ModelingError(f"native_cohort_rank_duplicate:{rank}")
         inner = program.program
-        source_view = getattr(inner, "view", None)
-        peer_count = int(_launch_field(raw, "peer_count")
-                         or getattr(inner, "peer_count", 0) or 0)
+        source_view = _source_view(inner)
+        peer_count = int(raw.get("peer_count") or (inner.peer_count if isinstance(inner, _NativePeerCount) else 0))
         if peer_count <= 0:
             raise ModelingError(f"native_cohort_peer_count_missing:{name}")
         if not 0 <= rank < peer_count:
             raise ModelingError(f"native_cohort_rank_out_of_range:{name}:{rank}")
-        labels = _launch_field(raw, "peer_labels")
-        labels = (tuple(int(item) for item in labels)
-                  if labels is not None else
+        raw_labels = raw.get("peer_labels")
+        labels = (tuple(int(item) for item in raw_labels)
+                  if raw_labels is not None else
                   tuple(item for item in range(peer_count) if item != rank))
         if len(set(labels)) != len(labels) or (
                 rank in labels
                 or any(not 0 <= item < peer_count for item in labels)):
             raise ModelingError(f"native_cohort_peer_labels_invalid:{name}")
-        node_ranks = _launch_field(raw, "node_ranks")
-        peer_classes = _launch_field(raw, "peer_classes")
-        peer_weights = _launch_field(raw, "peer_weights")
-        intra = _launch_field(raw, "intra_latency_ms")
-        inter = _launch_field(raw, "inter_latency_ms")
-        resource_names = _launch_field(raw, "resource_names")
-        frames_raw = _launch_field(raw, "payload_frames", None)
+        frames_raw = raw.get("payload_frames")
         if frames_raw is None:
-            frames_for = getattr(inner, "frames_for", None)
-            if callable(frames_for):
-                frames_raw = frames_for(rank)
+            frames_raw = _frame_items(inner, rank)
         if frames_raw is None and source_view is not None:
-            frames_raw = getattr(source_view, "payload_frames", None)
-        if isinstance(frames_raw, _AbcMapping):
-            payload_frames = tuple(sorted(
-                (int(peer), int(frames)) for peer, frames in frames_raw.items()
-                if int(frames) > 0))
-        elif frames_raw:
-            payload_frames = tuple(sorted(
-                (int(item[0]), int(item[1])) for item in frames_raw
-                if int(item[1]) > 0))
-        else:
-            payload_frames = ()
-        packet = _launch_field(raw, "payload_packet_bytes", None)
+            frames_raw = source_view.payload_frames
+        payload_frames = tuple(sorted(
+            (int(peer), int(frames)) for peer, frames in _frame_dict(frames_raw).items()
+            if int(frames) > 0))
+        packet = raw.get("payload_packet_bytes")
         if packet is None and source_view is not None:
-            packet = getattr(source_view, "payload_packet_bytes", 0)
+            packet = source_view.payload_packet_bytes
         payload_packet = int(packet or 0)
-        basis_raw = _launch_field(raw, "payload_basis", None)
-        if basis_raw is None:
-            basis_for = getattr(inner, "payload_basis_for", None)
-            if callable(basis_for):
-                basis_raw = basis_for(rank)
-        if basis_raw is None:
-            basis_raw = (getattr(source_view, "payload_basis", "unknown")
-                         if source_view is not None else "unknown")
-        payload_basis = str(basis_raw)
-        local_frames = _launch_field(raw, "payload_local_frames", None)
-        if local_frames is None:
-            local_for = getattr(inner, "local_frames_for", None)
-            if callable(local_for):
-                local_frames = local_for(rank)
+        basis = raw.get("payload_basis")
+        if basis is None:
+            basis = _basis_for(inner, rank, source_view.payload_basis if source_view is not None else "unknown")
+        local_frames = raw.get("payload_local_frames")
+        if local_frames is None and isinstance(inner, _LocalFramesForRank) and callable(inner.local_frames_for):
+            local_frames = inner.local_frames_for(rank)
         if local_frames is None and source_view is not None:
-            local_frames = getattr(source_view, "payload_local_frames", 0)
+            local_frames = source_view.payload_local_frames
         payload_local = int(local_frames or 0)
+        resource_names = dict(raw.get("resource_names") or ())
         view = build_launch_view(
             source_view, rank, labels,
-            node_ranks=node_ranks, peer_classes=peer_classes,
-            peer_weights=peer_weights, intra_latency_ms=intra,
-            inter_latency_ms=inter, resource_names=resource_names,
+            node_ranks=raw.get("node_ranks"), peer_classes=raw.get("peer_classes"),
+            peer_weights=raw.get("peer_weights"), intra_latency_ms=raw.get("intra_latency_ms"),
+            inter_latency_ms=raw.get("inter_latency_ms"), resource_names=resource_names,
             payload_frames=payload_frames, payload_packet_bytes=payload_packet,
-            payload_basis=payload_basis, payload_local_frames=payload_local,
+            payload_basis=basis, payload_local_frames=payload_local,
             inherit_source_resources=True,
         )
-        launch_phases = tuple(getattr(inner, "phases", ()))
-        phase_names = tuple(getattr(phase, "name", str(phase))
-                            for phase in launch_phases)
+        phase_names = _phase_names(inner)
         if phases is None:
             phases = phase_names
         elif set(phases) != set(phase_names):
             raise ModelingError(
                 f"native_cohort_phase_mismatch:{name}:"
                 f"{sorted(set(phases) ^ set(phase_names))}")
+        ready = raw.get("ready")
+        if ready is None:
+            raise ModelingError(f"native_cohort_ready_missing:{name}")
         infos.append({
             "name": name, "rank": rank, "view": view,
-            "program": program, "ready": _launch_field(raw, "ready"),
-            "operator_id": str(_launch_field(raw, "operator_id", "mc2")),
-            "resource_names": dict(resource_names or {}),
+            "program": program, "ready": ready,
+            "operator_id": str(raw.get("operator_id", "mc2")),
+            "resource_names": resource_names,
             "payload_frames": dict(payload_frames),
             "payload_packet_bytes": payload_packet,
-            "payload_basis": payload_basis,
+            "payload_basis": basis,
             "payload_local_frames": payload_local,
-            "transport": _launch_field(raw, "transport", None),
+            "transport": raw.get("transport"),
         })
-        by_rank[rank] = infos[-1]
-    if not infos:
+        by_rank.add(rank)
+    if phases is None:
         raise ModelingError("native_cohort_empty")
     return infos, phases
 
 
-def _bind_peer_placeholders(engine, infos, phases, name_prefix):
+def _bind_peer_placeholders(
+    engine: Engine, infos: Sequence[_Launch], phases: tuple[str, ...], name_prefix: str,
+) -> _EdgeBindings:
     programs_by_rank = {info["rank"]: info["program"] for info in infos}
-    unresolved, partial = [], []
-    placeholders = {}
+    unresolved: list[tuple[str, int, int]] = []
+    partial_edges: list[_PartialEdge] = []
+    placeholders: _Placeholders = {}
     for info in infos:
         transport = info.get("transport")
         inner = info["program"].program
-        if transport is None or not hasattr(inner, "transport_cells"):
+        if transport is None or not isinstance(inner, _TransportCells):
             continue
         for phase_name, count_phase in (
                 ("payload_exchange", False), ("count_status_exchange", True)):
@@ -343,7 +803,7 @@ def _bind_peer_placeholders(engine, infos, phases, name_prefix):
         rank = int(info["rank"])
         source_phases = tuple(
             (str(phase), links) for phase, links
-            in getattr(source_inner, "link_by_phase", {}).items() if links)
+            in _phase_links(source_inner).items() if links)
         fullmesh = tuple(sorted(
             phase for phase, _links in source_phases
             if phase != "payload_exchange"))
@@ -368,7 +828,7 @@ def _bind_peer_placeholders(engine, infos, phases, name_prefix):
             payload_packet_by_rank[info["name"]] = packet
             if frames:
                 if packet <= 0:
-                    partial.append({
+                    partial_edges.append({
                         "rank": rank, "name": info["name"],
                         "phase": "payload_exchange", "basis": basis,
                         "reason": "payload_packet_bytes_missing"})
@@ -379,7 +839,7 @@ def _bind_peer_placeholders(engine, infos, phases, name_prefix):
                     if whole_frames <= 0:
                         continue
                     if peer not in view.peer_labels:
-                        partial.append({
+                        partial_edges.append({
                             "rank": rank, "name": info["name"],
                             "phase": "payload_exchange", "peer": peer,
                             "basis": basis,
@@ -400,7 +860,7 @@ def _bind_peer_placeholders(engine, infos, phases, name_prefix):
                 continue
             if "zero" in basis.lower():
                 continue
-            partial.append({
+            partial_edges.append({
                 "rank": rank, "name": info["name"],
                 "phase": "payload_exchange", "basis": basis,
                 "reason": "payload_destinations_unknown"})
@@ -409,170 +869,182 @@ def _bind_peer_placeholders(engine, infos, phases, name_prefix):
             frames = dict(info.get("payload_frames") or {})
             basis = str(info.get("payload_basis") or "unknown")
             if not frames and "zero" not in basis.lower():
-                partial.append({
+                partial_edges.append({
                     "rank": rank, "name": info["name"],
                     "phase": "payload_exchange", "basis": basis,
                     "reason": "payload_destinations_unknown"})
-    return (placeholders, unresolved, partial, protocol_edges, directed_edges,
-            directed_frames, fullmesh_by_rank, payload_packet_by_rank)
+    return {
+        "placeholders": placeholders, "unresolved": unresolved, "partial_edges": partial_edges,
+        "protocol_edges": protocol_edges, "directed_edges": directed_edges,
+        "directed_frames": directed_frames, "fullmesh_by_rank": fullmesh_by_rank,
+        "payload_packet_by_rank": payload_packet_by_rank,
+    }
 
 
-def _declared_metrics(info):
+def _declared_metrics(info: _Launch) -> tuple[_Metrics, dict[str, float]]:
+    transport = info["transport"]
     inner = info["program"].program
-    transport = info.get("transport") or {}
-    rank = int(info["rank"])
-    payload, count = (inner.transport_account(transport)
-                      if hasattr(inner, "transport_account") else ({}, {}))
-    phases_set = {phase.name for phase in getattr(inner, "phases", ())}
-    records = {}
+    if not isinstance(inner, _TransportAccounting):
+        return {}, {}
+    if TYPE_CHECKING:
+        # A native body without an explicit launch transport accepts the empty declaration.
+        assert transport is not None
+    payload, count = inner.transport_account(transport if transport else {})
+    phases = _phase_names(inner)
+    basis = _basis_for(inner, info["rank"], info["payload_basis"])
+    records: _Metrics = {}
     if payload:
-        records["payload_exchange"] = {
-            **payload,
-            "basis": (inner.payload_basis_for(rank)
-                      if hasattr(inner, "payload_basis_for")
-                      else info["payload_basis"]),
-            "count": False,
-        }
-    if count and "count_status_exchange" in phases_set:
-        count_basis = (inner.payload_basis_for(rank)
-                       if hasattr(inner, "payload_basis_for")
-                       else info["payload_basis"])
-        records["count_status_exchange"] = {
-            **count,
-            "basis": count_basis,
-            "count": True,
-        }
-    links_for_rank = getattr(inner, "link_by_phase_for", None)
-    links = (dict(links_for_rank(rank)) if callable(links_for_rank)
-             else dict(getattr(inner, "link_by_phase", {}) or {}))
-    work_for_rank = getattr(inner, "work_for_rank", None)
-    work = (tuple(work_for_rank(rank)) if callable(work_for_rank)
-            else tuple(getattr(info["program"], "work", ()) or ()))
-    transport_work = dict(payload.get("work", {}))
-    if "count_status_exchange" in phases_set:
-        for pipe, amount in (count.get("work", {}) or {}).items():
+        records["payload_exchange"] = {**payload, "basis": basis, "count": False}
+    transport_work = _transport_work(payload.get("work"))
+    if "count_status_exchange" in phases:
+        if count:
+            records["count_status_exchange"] = {**count, "basis": basis, "count": True}
+        for pipe, amount in _transport_work(count.get("work")).items():
             transport_work[pipe] = transport_work.get(pipe, 0.0) + float(amount)
-    return records, links, work, transport_work
+    return records, transport_work
 
 
-def _begin_deferred_rank(_event, *, engine, item, promise, placeholders,
-                         remaining_starts, owner):
-    rank_engine = _RankEngine(engine, item["resource_names"])
+def _begin_deferred_rank(
+    _event: Event, *, engine: Engine, item: _Launch, promise: Event, placeholders: _Placeholders,
+    remaining_starts: list[int], owner: str,
+) -> None:
+    rank_engine = item.get("engine_view") or _RankEngine(engine, item["resource_names"])
     finish, _handles = item["program"].start_with_handles(
         rank_engine, item["name"], item["ready"],
         launch=item["view"], send_placeholders=placeholders,
-        transport=item.get("transport"))
-    engine.submit(item["name"] + ":parent_finish", after=(finish,),
-                  owner=owner,
-                  on_complete=lambda _e: engine.resolve(promise),
-                  native_hook=True)
+        transport=item["transport"])
+
+    def complete(_event: Event) -> None:
+        engine.resolve(promise)
+
+    engine.submit(item["name"] + ":parent_finish", after=(finish,), owner=owner,
+                  on_complete=complete, native_hook=True)
     remaining_starts[0] -= 1
     if remaining_starts[0] == 0:
         placeholders.clear()
 
 
-def _start_deferred_cohort(engine, infos, names_by_rank, placeholders,
-                           unresolved, partial_edges, name_prefix, owner):
-    cohort = {}
-    launch_by_rank = {info["rank"]: info for info in infos}
+def _start_deferred_cohort(
+    engine: Engine, infos: Sequence[_Launch], names_by_rank: Mapping[int, str], bindings: _EdgeBindings,
+    name_prefix: str, owner: str,
+) -> NativeCohortResult:
+    cohort: dict[int, _RankResult] = {}
     remaining_starts = [len(infos)]
+    placeholders = bindings["placeholders"]
     for info in infos:
-        name = info["name"]
+        name, rank = info["name"], info["rank"]
         parent = engine.future(name + ":program_complete")
-        records, links, work, transport_work = _declared_metrics(info)
-        cohort[info["rank"]] = {
+        records, transport_work = _declared_metrics(info)
+        cohort[rank] = {
             "parent": parent, "start": info["ready"],
             "operators": {}, "phases": {},
             "handles": {"deferred": True},
-            "work": work,
-            "link_by_phase": {
-                phase: {str(pipe): float(amount)
-                        for pipe, amount in values.items()}
-                for phase, values in links.items()},
+            "work": _rank_work(info["program"], rank),
+            "link_by_phase": _rank_links(info["program"], rank),
             "transport": records,
             "transport_work": transport_work,
         }
-        engine.submit(
-            name + ":begin", after=(info["ready"],), owner=owner, native_hook=True,
-            on_complete=partial(
-                _begin_deferred_rank, engine=engine, item=info, promise=parent,
-                placeholders=placeholders, remaining_starts=remaining_starts, owner=owner,
-            ),
+        begin: EventCallback = partial(
+            _begin_deferred_rank, engine=engine, item=info, promise=parent,
+            placeholders=placeholders, remaining_starts=remaining_starts, owner=owner,
         )
+        engine.submit(name + ":begin", after=(info["ready"],), owner=owner,
+                      native_hook=True, on_complete=begin)
     summary = _native_cohort_summary(engine, cohort, names_by_rank, name_prefix, owner)
     transport_by_rank = summary["transport_by_rank"]
+    payload_basis: dict[str, str] = {}
+    payload_packet_bytes: dict[str, int] = {}
+    payload_frames: dict[str, dict[int, int]] = {}
+    for info in infos:
+        inner = info["program"].program
+        name, rank = info["name"], info["rank"]
+        view = _source_view(inner)
+        payload_basis[name] = _basis_for(inner, rank, info["payload_basis"])
+        payload_packet_bytes[name] = view.payload_packet_bytes if view is not None else 0
+        payload_frames[name] = _frame_dict(_frame_items(inner, rank))
     return {
         **summary,
         "directed_edges": sum(
-            int(value.get("edges", 0))
+            int(_metric_number(value.get("edges", 0)))
             for details in transport_by_rank.values()
-            for phase, value in details.items()
-            if isinstance(value, _AbcMapping) and not value.get("count")),
+            for value in details.values() if not value.get("count")),
         "directed_frames": summary["transport_frames"],
         "rank_indices": {names_by_rank[rank]: rank for rank in cohort},
-        "payload_basis": {
-            names_by_rank[rank]: str(
-                getattr(launch_by_rank[rank]["program"].program,
-                        "payload_basis_for",
-                        lambda _r, info=launch_by_rank[rank]:
-                        info["payload_basis"])(rank))
-            for rank in cohort},
-        "payload_packet_bytes": {
-            names_by_rank[rank]: int(
-                getattr(launch_by_rank[rank]["program"].program, "view", None).payload_packet_bytes
-                if getattr(launch_by_rank[rank]["program"].program, "view", None) is not None else 0)
-            for rank in cohort},
-        "payload_frames": {
-            names_by_rank[rank]: dict(
-                getattr(launch_by_rank[rank]["program"].program,
-                        "frames_for", lambda _r: ())(rank))
-            for rank in cohort},
-        "protocol_edges": sum(
-            1 for key in placeholders
-            if key[2] not in {"payload_exchange"}),
-        "unresolved_edges": len(unresolved),
-        "partial": tuple(partial_edges),
+        "payload_basis": payload_basis,
+        "payload_packet_bytes": payload_packet_bytes,
+        "payload_frames": payload_frames,
+        "protocol_edges": sum(1 for key in placeholders if key[2] != "payload_exchange"),
+        "unresolved_edges": len(bindings["unresolved"]),
+        "partial": tuple(bindings["partial_edges"]),
     }
 
 
-def _start_native_ranks(engine, infos, placeholders):
-    cohort = {}
+def _event(value: _HandleValue, label: str) -> Event:
+    if isinstance(value, Event):
+        return value
+    raise ModelingError(f"native_cohort_handle_invalid:{label}")
+
+
+def _is_handle_map(value: _HandleValue) -> TypeGuard[Mapping[str, _HandleValue]]:
+    return isinstance(value, Mapping)
+
+
+def _handle_map(value: _HandleValue, label: str) -> Mapping[str, _HandleValue]:
+    if value is None:
+        return {}
+    if _is_handle_map(value):
+        return value
+    raise ModelingError(f"native_cohort_handle_invalid:{label}")
+
+
+def _metric_number(value: _HandleValue) -> int | float | str | Fraction:
+    if isinstance(value, (int, float, str, Fraction)):
+        return value
+    raise ModelingError(f"native_cohort_metric_invalid:{value}")
+
+
+def _transport_work(value: _HandleValue) -> dict[str, float]:
+    return {
+        pipe: float(_metric_number(amount))
+        for pipe, amount in _handle_map(value, "transport_work").items()
+    }
+
+
+def _start_native_ranks(
+    engine: Engine, infos: Sequence[_Launch], placeholders: _Placeholders,
+) -> dict[int, _RankResult]:
+    cohort: dict[int, _RankResult] = {}
     for info in infos:
-        rank_engine = _RankEngine(engine, info["resource_names"])
+        rank_engine = info.get("engine_view") or _RankEngine(engine, info["resource_names"])
         parent, launch_handles = info["program"].start_with_handles(
             rank_engine, info["name"], info["ready"],
             launch=info["view"], send_placeholders=placeholders,
-            transport=info.get("transport"))
-        op_id = info.get("operator_id", "mc2")
-        operators = dict(launch_handles.get("operators") or {})
+            transport=info["transport"])
+        handles: Mapping[str, _HandleValue] = launch_handles
+        op_id = info["operator_id"]
+        operators = {name: _event(value, name) for name, value in _handle_map(handles.get("operators"), "operators").items()}
         if op_id != "mc2" and "mc2" in operators:
             operators = {op_id: operators["mc2"]}
-        inner = getattr(info["program"], "program", None)
-        work_for_rank = getattr(inner, "work_for_rank", None)
-        work = (tuple(work_for_rank(info["rank"]))
-                if callable(work_for_rank)
-                else tuple(getattr(info["program"], "work", ()) or ()))
-        links_for_rank = getattr(inner, "link_by_phase_for", None)
-        links = (dict(links_for_rank(info["rank"]))
-                 if callable(links_for_rank)
-                 else dict(getattr(inner, "link_by_phase", {}) or {}))
-        cohort[info["rank"]] = {
+        rank = info["rank"]
+        cohort[rank] = {
             "parent": parent,
-            "start": launch_handles.get("start", info["ready"]),
+            "start": _event(handles.get("start", info["ready"]), "start"),
             "operators": operators,
-            "phases": dict(launch_handles.get("phase_complete") or {}),
+            "phases": {phase: _event(value, phase)
+                       for phase, value in _handle_map(handles.get("phase_complete"), "phase_complete").items()},
             "handles": launch_handles,
-            "work": work,
-            "link_by_phase": {
-                phase: {str(pipe): float(amount) for pipe, amount in values.items()}
-                for phase, values in links.items()},
-            "transport": dict(launch_handles.get("transport") or {}),
-            "transport_work": dict(launch_handles.get("transport_work") or {}),
+            "work": _rank_work(info["program"], rank),
+            "link_by_phase": _rank_links(info["program"], rank),
+            "transport": {phase: dict(_handle_map(value, phase))
+                          for phase, value in _handle_map(handles.get("transport"), "transport").items()},
+            "transport_work": _transport_work(handles.get("transport_work")),
         }
     return cohort
 
 
-def _native_cohort_summary(engine, cohort, names_by_rank, name_prefix, owner):
+def _native_cohort_summary(
+    engine: Engine, cohort: Mapping[int, _RankResult], names_by_rank: Mapping[int, str], name_prefix: str, owner: str,
+) -> _CohortSummary:
     parents = {names_by_rank[rank]: item["parent"]
                for rank, item in cohort.items()}
     starts = {names_by_rank[rank]: item["start"]
@@ -595,19 +1067,19 @@ def _native_cohort_summary(engine, cohort, names_by_rank, name_prefix, owner):
         names_by_rank[rank]: item["transport_work"]
         for rank, item in cohort.items()}
     transport_tx = sum(
-        float(phase.get("tx_bytes", 0.0))
+        float(_metric_number(phase.get("tx_bytes", 0.0)))
         for details in transport_by_rank.values()
         for phase in details.values())
     transport_rx = sum(
-        float(phase.get("rx_bytes", 0.0))
+        float(_metric_number(phase.get("rx_bytes", 0.0)))
         for details in transport_by_rank.values()
         for phase in details.values())
     transport_frames = sum(
-        int(phase.get("frames", 0))
+        int(_metric_number(phase.get("frames", 0)))
         for details in transport_by_rank.values()
         for phase in details.values())
     transport_edges = sum(
-        int(phase.get("edges", 0))
+        int(_metric_number(phase.get("edges", 0)))
         for details in transport_by_rank.values()
         for phase in details.values())
     join = engine.submit(f"{name_prefix}:join", after=tuple(parents.values()),
@@ -627,43 +1099,55 @@ def _native_cohort_summary(engine, cohort, names_by_rank, name_prefix, owner):
     }
 
 
-def launch_native_cohort(engine, launches, *, name_prefix="native_cohort",
-                         owner="native_cohort", defer=False):
+def launch_native_cohort(
+    engine: Engine, launches: Iterable[_LaunchInput], *, name_prefix: str = "native_cohort",
+    owner: str = "native_cohort", defer: bool = False, die_map: Mapping[int, int] | None = None,
+) -> NativeCohortResult:
     """Two-phase launch of native peer programs on one shared Engine."""
     infos, phases = _collect_cohort_launches(launches)
     link_phases = tuple(
         phase for phase in (phases or ())
-        if any(getattr(info["program"].program, "link_by_phase", {}).get(phase)
+        if any(_phase_links(info["program"].program).get(phase)
                for info in infos))
     for info in infos:
+        if die_map is not None:
+            rank = info["rank"]
+            if rank not in die_map:
+                raise ModelingError(f"cohort_die_map_missing:{rank}")
+            view = PrefixedResourceView(engine, die_map[rank], info["resource_names"])
+            for pipe, amount in info["program"].work:
+                if amount:
+                    view._work({pipe: float(amount)})
+            info["engine_view"] = view
+            info["resource_names"] = view.resource_names
+            info["view"] = replace(info["view"], resource_names=tuple(view.resource_names.items()))
         info["program"] = _bind_native_resource_view(
             info["program"], info["resource_names"], engine)
     names_by_rank = {info["rank"]: info["name"] for info in infos}
-    (placeholders, unresolved, partial, protocol_edges, directed_edges, directed_frames,
-     fullmesh_by_rank, payload_packet_by_rank) = _bind_peer_placeholders(
-        engine, infos, phases, name_prefix)
+    bindings = _bind_peer_placeholders(engine, infos, phases, name_prefix)
     if defer:
         return _start_deferred_cohort(
-            engine, infos, names_by_rank, placeholders, unresolved, partial, name_prefix, owner)
-    cohort = _start_native_ranks(engine, infos, placeholders)
-    return {
+            engine, infos, names_by_rank, bindings, name_prefix, owner)
+    cohort = _start_native_ranks(engine, infos, bindings["placeholders"])
+    result: _ImmediateCohortResult = {
         **_native_cohort_summary(engine, cohort, names_by_rank, name_prefix, owner),
-        "by_rank": {rank: dict(item) for rank, item in cohort.items()},
+        "by_rank": cohort,
         "names_by_rank": dict(names_by_rank),
         "phases": tuple(phases or ()), "link_phases": link_phases,
-        "fullmesh_phases": fullmesh_by_rank,
+        "fullmesh_phases": bindings["fullmesh_by_rank"],
         "payload_frames": {
             info["name"]: dict(info.get("payload_frames") or {})
             for info in infos},
         "payload_basis": {
             info["name"]: str(info.get("payload_basis") or "unknown")
             for info in infos},
-        "payload_packet_bytes": payload_packet_by_rank,
-        "partial": tuple(partial),
-        "protocol_edges": protocol_edges,
-        "directed_edges": directed_edges,
-        "directed_frames": directed_frames,
-        "unresolved_peers": tuple(sorted({peer for _, _, peer in unresolved})),
-        "unresolved_edges": len(unresolved),
+        "payload_packet_bytes": bindings["payload_packet_by_rank"],
+        "partial": tuple(bindings["partial_edges"]),
+        "protocol_edges": bindings["protocol_edges"],
+        "directed_edges": bindings["directed_edges"],
+        "directed_frames": bindings["directed_frames"],
+        "unresolved_peers": tuple(sorted({peer for _, _, peer in bindings["unresolved"]})),
+        "unresolved_edges": len(bindings["unresolved"]),
         "rank_indices": {info["name"]: info["rank"] for info in infos},
     }
+    return result

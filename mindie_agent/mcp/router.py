@@ -26,7 +26,7 @@ from mindie_agent.core.cli_kit import to_json_compatible
 from mindie_agent.core.redact import redact_text_local
 from mindie_agent.mcp import api as mcp_api
 from mindie_agent.mcp.adapters import get_adapter
-from mindie_agent.mcp.remote_results import exec_result, remote_result_fields, unwrap_remote
+from mindie_agent.mcp.remote_results import finish_remote_bash, remote_result_fields, unwrap_remote
 from mindie_agent.mcp.schemas import FORBIDDEN_HOST_CONTROLS, job_stop_timeout_s, lookup_repair_hint
 
 __all__ = ("InProcessKernelExecutor", "MCPRouter", "active_cancel_token", "active_request_context", "expose_admin_enabled")
@@ -74,10 +74,7 @@ def _apply_receipt_honesty(result: mcp_api.KernelResult, *, op_id: str, on_recei
     return dataclasses.replace(result, receipt_unconfirmed=warned.receipt_unconfirmed, receipt_warning=warned.receipt_warning)
 
 
-def _text_result(res: core_api.ToolResult[dict[str, Any]], payload: dict[str, Any]) -> mcp_api.RemoteTextResult:
-    return mcp_api.RemoteTextResult(payload=payload, **remote_result_fields(res))
-
-
+def _text_result(res: core_api.ToolResult[dict[str, Any]], payload: dict[str, Any]) -> mcp_api.RemoteTextResult: return mcp_api.RemoteTextResult(payload=payload, **remote_result_fields(res))
 def _check_reserved_keys(args, props, canonical_op):
     for key in args:
         if isinstance(key, str) and key.startswith("_mindie_") and key not in props:
@@ -105,7 +102,7 @@ def _sync_error_trace(err_resp: Mapping[str, Any], exc: BaseException) -> None:
 
 
 class InProcessKernelExecutor:
-    """Live Wave-1 in-process bridge to mindie_agent.remote and mindie_agent.knowledge."""
+    """In-process MCP router dispatching to ``mindie_agent.remote`` and ``mindie_agent.knowledge``."""
 
     def __init__(self, *, kb_engine: Any = None, rpc_pool: Any = None) -> None:
         self._kb_engine, self._rpc_pool, self._kb_lock = kb_engine, rpc_pool, threading.Lock()
@@ -118,10 +115,15 @@ class InProcessKernelExecutor:
             return self._kb_engine
 
     def execute(self, op: mcp_api.KernelOp, ctx: core_api.RequestContext) -> mcp_api.KernelResult:
-        if isinstance(op, (mcp_api.KbQueryOp, mcp_api.KbExplainOp)):
-            from mindie_agent.knowledge.api import KbExplainRequest, KbQueryRequest
-            eng = self._get_kb_engine()
-            resp = eng.kb_query(KbQueryRequest(**dataclasses.asdict(op))) if isinstance(op, mcp_api.KbQueryOp) else eng.kb_explain(KbExplainRequest(**dataclasses.asdict(op)))
+        if isinstance(op, mcp_api.KbQueryOp):
+            from mindie_agent.knowledge.api import KbQueryRequest
+            kw = dataclasses.asdict(op)
+            kw["token_budget"] = 1500 if (kw["token_budget"] is None and kw["navigation_only"]) else kw["token_budget"]
+            resp = self._get_kb_engine().kb_query(KbQueryRequest(**kw))
+            return mcp_api.KbResult(op_id=ctx.op_id, payload=to_json_compatible(resp), truncated=not resp.budget_met or bool(resp.budget_excluded))
+        if isinstance(op, mcp_api.KbExplainOp):
+            from mindie_agent.knowledge.api import KbExplainRequest
+            resp = self._get_kb_engine().kb_explain(KbExplainRequest(**dataclasses.asdict(op)))
             return mcp_api.KbResult(op_id=ctx.op_id, payload=to_json_compatible(resp), truncated=not resp.budget_met or bool(resp.budget_excluded))
         return self._execute_remote(op, ctx)
 
@@ -162,8 +164,8 @@ class InProcessKernelExecutor:
             return _text_result(*unwrap_remote(op, rem.remote_ls(rem.RemoteLsRequest(target=op.target, path=op.path, all=op.all, max_depth=op.max_depth, limit=op.limit, ignore_globs=op.ignore_globs), **kw)))
         if isinstance(op, mcp_api.RemoteBashOp):
             cmd = f"{shlex.quote(op.shell)} {'-lc' if op.login else '-c'} {shlex.quote(op.command)}" if op.shell else op.command
-            r, p = unwrap_remote(op, rem.remote_bash(rem.RemoteBashRequest(command=cmd, target=op.target, cwd=op.cwd, yield_ms=op.yield_ms, timeout_ms=op.timeout_ms, tty=op.tty, interactive=op.interactive, confirm=op.confirm, description=op.description), **kw))
-            return exec_result(r, p)
+            result = rem.remote_bash(rem.RemoteBashRequest(command=cmd, target=op.target, cwd=op.cwd, yield_ms=op.yield_ms, timeout_ms=op.timeout_ms, tty=op.tty, interactive=op.interactive, confirm=op.confirm, description=op.description), **kw)
+            return finish_remote_bash(op, result, pool=self._rpc_pool, cancel_token=ctx.cancel_token)
         if isinstance(op, mcp_api.RemoteJobOp):
             req = rem.RemoteJobRequest(
                 action=rem.JobAction(op.action), target=op.target, job_id=op.job_id,
@@ -225,8 +227,8 @@ class MCPRouter:
             canonical_op = meta.canonical_op if meta is not None else ""
             _check_reserved_keys(args, props, canonical_op)
             if meta is None:
-                hint = core_api.InputRepairHint(field="name", problem="unknown_tool", expected="exposed tool name", suggestion="Call tools/list to see the available tool names.")
-                raise mcp_api.AdapterInputError(f"Tool {tool_name!r} is not exposed on this session", error_code="unknown_tool", input_repair=hint)
+                hint = core_api.InputRepairHint(field="name", problem="unknown_tool", expected="tool name", suggestion="Call tools/list.")
+                raise mcp_api.AdapterInputError(f"Unknown tool {tool_name!r}", error_code="unknown_tool", input_repair=hint)
             op = adapter.adapt_in(tool_name, args)
             ctx = core_api.RequestContext(op_id=eff_op_id, deadline=_compute_deadline(op, meta), surface="mcp", host_id=self._session.host_id, cwd=None, cancel_token=cancel_token)
             t_ctx, t_can = _ACTIVE_CTX.set(ctx), _ACTIVE_CANCEL.set(cancel_token)

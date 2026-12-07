@@ -22,8 +22,7 @@
   - ``comparison``: two-level semantic-atom alignment, L1/L2 aggregation,
     100%-conserved Sheet 4 cards, 3-track roadmap, parallelism co-design notes,
     and turnkey ``< 8 KB`` ``agent_brief.json`` + Markdown digest;
-  - ``reconcile``: streaming ``msprof`` ``kernel_details.csv`` ingress and 1-to-N
-    sample-conserving reconciliation;
+  - ``reconciliation``: canonical profiler ingest and four-layer comparison;
   - ``bundle``: scenario composition and projection of finalized report rows;
   - ``ooxml`` & ``xlsx_exporter``: zero-dependency OOXML ``.xlsx`` workbook;
   - ``trace_exporter``: streaming 1:1 full-model ``msprof`` ``trace_view.json``.
@@ -36,12 +35,37 @@
 """
 from __future__ import annotations
 
+import json
+import os
+import tempfile
+from collections.abc import Callable, Mapping
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+from typing import Literal
+from uuid import uuid4
+from zipfile import ZipFile
+
+from mindie_agent.contracts.digest import canonical_bytes
+from mindie_agent.core.io import atomic_write_bytes, sha256_file_with_size, staged_atomic_publish
+from mindie_agent.core.locks import FileLock
+from mindie_agent.sim.reconciliation import diff_campaigns, reconcile_four_layer
+from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.export_format import (
+    ArtifactDescriptor,
+    ArtifactRole,
+    ArtifactSetReceipt,
+    plan_artifact_set,
+    resolve_dual_output_paths,
+)
+from mindie_agent.sim.schema.json_wire import PlainJsonValue, plain_json_value, project_json
 from mindie_agent.sim.schema.memory import (
     CacheLedgerRow,
     MemoryCalculatorLedger,
     StageBudgetRow,
     WeightLedgerRow,
 )
+from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.report import (
     AGENT_BRIEF_SCHEMA,
     BACKEND_ASCENDC,
@@ -94,7 +118,6 @@ from mindie_agent.sim.schema.report import (
     MODE_MODELING,
     MODE_SIMULATION,
     MXFP_GROUP_SIZE,
-    PENDING_KIND_TO_IMPLEMENT,
     PENDING_KIND_TO_OPTIMIZE,
     QUANT_RULE_CHECKPOINT_IGNORE,
     QUANT_RULE_FIXED_BF16,
@@ -124,7 +147,9 @@ from mindie_agent.sim.schema.report import (
     ReconciledKernelGroup,
     ReconciliationSummary,
     TraceExportSummary,
+    TraceProjection,
     TraceScheduleEntry,
+    XlsxProjection,
     format_binding_badge,
 )
 
@@ -134,7 +159,12 @@ from .action_plan import (
     build_parallelism_codesign_note,
     build_pending_kernel_details,
 )
-from .agent_brief import build_agent_brief, export_agent_brief, format_executive_digest_markdown
+from .agent_brief import (
+    build_agent_brief,
+    encode_agent_brief,
+    export_agent_brief,
+    format_executive_digest_markdown,
+)
 from .bundle import (
     compose_export_case,
     project_bundle,
@@ -188,12 +218,7 @@ from .public_view import (
     sanitize_public_text,
     sanitize_source_ref,
 )
-from .reconcile import (
-    load_kernel_details_csv,
-    load_observation_bundle,
-    reconcile_operators_with_kernels,
-)
-from .trace_exporter import export_msprof_trace
+from .trace_exporter import export_msprof_trace as _write_trace
 from .trace_projection import (
     MSPROF_PROCESS_SPEC,
     PID_FRAMEWORK,
@@ -211,9 +236,206 @@ from .xlsx_exporter import (
     SHEET_PENDING_KERNELS,
     SHEET_SUMMARY,
     XLSX_EXPORT_RECEIPT_SCHEMA,
+    WorkbookLanguage,
     XlsxExportSummary,
-    export_comparison_xlsx,
 )
+from .xlsx_exporter import (
+    export_comparison_xlsx as _write_workbook,
+)
+
+_ARTIFACT_MANIFEST = "artifact_manifest.json"
+_RUNS_DIRECTORY = ".runs"
+_PUBLISH_LOCK = ".publish.lock"
+
+
+def _fsync_directory(directory: Path) -> None:
+    if os.name != "nt":
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _validate_artifact(path: Path) -> str:
+    if path.suffix == ".xlsx":
+        with ZipFile(path) as workbook:
+            if "xl/workbook.xml" not in workbook.namelist() or workbook.testzip() is not None:
+                raise ValueError(f"ARTIFACT_INVALID_WORKBOOK:{path.name}")
+    if path.suffix == ".json":
+        with path.open(encoding="utf-8") as stream:
+            value: PlainJsonValue = json.load(stream)
+        # The canonical encoder rejects non-finite numbers at any depth.
+        canonical_bytes(value)
+        if isinstance(value, dict):
+            return str(value.get("schema", value.get("schema_version", "")))
+    return ""
+
+
+def _describe_artifact(
+    role: ArtifactRole, path: Path, generation: Path, lang: Literal["en", "zh"],
+) -> ArtifactDescriptor:
+    schema = _validate_artifact(path)
+    with path.open("rb+") as stream:
+        os.fsync(stream.fileno())
+    digest, size = sha256_file_with_size(path)
+    locale = (
+        "zh" if role == "xlsx_zh" else "en" if role.startswith("xlsx_") else
+        lang if role in {"html_workbench", "agent_brief"} else "neutral"
+    )
+    return ArtifactDescriptor(
+        role, locale, str(generation / path.name), path.name, f"sha256:{digest}", schema, size, digest,
+        alias_of="xlsx_en" if role == "xlsx_compat" else "",
+    )
+
+
+def _guard_artifact_plan(plan: ArtifactSetReceipt) -> ArtifactSetReceipt:
+    directory = plan.out_dir.value
+    runs = (directory / _RUNS_DIRECTORY).resolve()
+    destinations = dict(plan.destinations)
+    if "artifact_manifest" in destinations:
+        raise ValueError("ARTIFACT_MANIFEST_ROLE_RESERVED")
+    for path in destinations.values():
+        if path.resolve().is_relative_to(runs) or path.name == _ARTIFACT_MANIFEST:
+            raise ValueError(f"ARTIFACT_PATH_COLLISION:{path.name}")
+    # Include the publisher's lock inode in collision detection before opening it.
+    plan_artifact_set({**destinations, "artifact_manifest": runs / _PUBLISH_LOCK}, out_dir=Override.of(directory))
+    return plan_artifact_set(destinations, out_dir=Override.of(directory))
+
+
+def _publish_trace_last(destination: tuple[ArtifactRole, Path]) -> bool:
+    return destination[0] == "trace_view"
+
+
+def publish_artifact_set(
+    plan: ArtifactSetReceipt, render: Callable[[Path], Mapping[ArtifactRole, Path]], *, lang: Literal["en", "zh"] = "en",
+) -> ArtifactSetReceipt:
+    """Publish validated files as an immutable generation and advance the pointer last."""
+    if not plan.out_dir.present:
+        raise ValueError("ARTIFACT_GENERATION_REQUIRES_OUT_DIR")
+    plan = _guard_artifact_plan(plan)
+    directory = plan.out_dir.value
+    runs = directory / _RUNS_DIRECTORY
+    if runs.is_symlink():
+        raise ValueError("ARTIFACT_PATH_COLLISION:.runs")
+    runs.mkdir(parents=True, exist_ok=True)
+    run_id = uuid4().hex
+    generation = runs / run_id
+    with tempfile.TemporaryDirectory(dir=runs, prefix=f".{run_id}.", suffix=".staging") as temporary:
+        staging = Path(temporary)
+        files = dict(render(staging))
+        planned_roles = set(dict(plan.destinations))
+        allowed_roles = planned_roles | ({"non_kernel_ledger_json"} if "trace_view" in planned_roles else set())
+        if planned_roles - files.keys() or files.keys() - allowed_roles:
+            raise ValueError("ARTIFACT_GENERATION_ROLE_MISMATCH")
+        if (set(files.values()) != set(staging.iterdir()) or len(set(files.values())) != len(files)
+                or any(path.parent != staging or path.is_symlink() or not path.is_file()
+                       or path.name == _ARTIFACT_MANIFEST or path.stat().st_nlink != 1 for path in files.values())):
+            raise ValueError("ARTIFACT_INVALID_STAGED_FILE")
+        brief = files.pop("agent_brief", None)
+        artifacts = tuple(_describe_artifact(role, path, generation, lang) for role, path in sorted(files.items()))
+        data_digest = sha256(canonical_bytes([plain_json_value(project_json(item)) for item in artifacts])).hexdigest()
+        if brief is not None:
+            data: PlainJsonValue = json.loads(brief.read_bytes())
+            if not isinstance(data, dict):
+                raise ValueError("ARTIFACT_INVALID_AGENT_BRIEF")
+            data.update(run_id=run_id, data_manifest_sha256=data_digest)
+            atomic_write_bytes(brief, encode_agent_brief(data))
+            artifacts += (_describe_artifact("agent_brief", brief, generation, lang),)
+        receipt = ArtifactSetReceipt(
+            run_id=run_id, generation_dir=str(generation), manifest_pointer_path=str(plan.manifest_pointer_path),
+            data_manifest_sha256=data_digest, artifacts=artifacts,
+        )
+        atomic_write_bytes(staging / _ARTIFACT_MANIFEST, canonical_bytes(plain_json_value(project_json(receipt))))
+        _fsync_directory(staging)
+        lock = runs / _PUBLISH_LOCK
+        if lock.is_symlink() or (lock.exists() and lock.stat().st_nlink != 1):
+            raise ValueError(f"ARTIFACT_PATH_COLLISION:{lock.name}")
+        with FileLock(lock):
+            plan = _guard_artifact_plan(plan)
+            destinations = dict(plan.destinations)
+            if "trace_view" in destinations and "non_kernel_ledger_json" in files:
+                destinations.setdefault("non_kernel_ledger_json", destinations["trace_view"].with_name(
+                    files["non_kernel_ledger_json"].name,
+                ))
+                plan = _guard_artifact_plan(plan_artifact_set(destinations, out_dir=Override.of(directory)))
+            if generation.exists():
+                raise FileExistsError(generation)
+            staging.rename(generation)
+            _fsync_directory(runs)
+            aliases = []
+            by_role = {item.role: item for item in artifacts}
+            try:
+                # The trace alias follows its referenced ledger, when present.
+                for role, target in sorted(plan.destinations, key=_publish_trace_last):
+                    item = by_role[role]
+                    with Path(item.path).open("rb") as source:
+                        staged_atomic_publish(target, source, expected_sha256=item.sha256, expected_size=item.bytes_written)
+                    aliases.append(replace(item, path=str(target), rel_path=target.name, alias_of=item.alias_of or role))
+                atomic_write_bytes(plan.manifest_pointer_path, canonical_bytes({
+                    "run_id": run_id, "manifest": f"{_RUNS_DIRECTORY}/{run_id}/{_ARTIFACT_MANIFEST}",
+                }))
+            except TimeoutError:
+                raise
+            except OSError as error:
+                complete = {item.path for item in aliases}
+                failed = tuple(role for role, target in plan.destinations if str(target) not in complete)
+                return replace(receipt, status="partial", artifacts=artifacts + tuple(aliases),
+                               failed_roles=failed or ("artifact_manifest",), warnings=(str(error),))
+        return replace(receipt, artifacts=artifacts + tuple(aliases))
+
+
+def _published(receipt: ArtifactSetReceipt) -> None:
+    if receipt.status != "published":
+        raise ModelingError(f"artifact_publication_partial:{receipt.generation_dir}:{receipt.failed_roles}")
+
+
+def export_msprof_trace(projection: TraceProjection, output_path: str | Path) -> TraceExportSummary:
+    """Publish a sealed trace and its referenced ledger in one generation."""
+    if not str(output_path):
+        raise ValueError("export_msprof_trace_requires_output_path")
+    output = Path(output_path)
+    plan = plan_artifact_set({"trace_view": output}, out_dir=Override.of(output.parent))
+    summary = projection.summary
+
+    def render(staging: Path) -> dict[ArtifactRole, Path]:
+        nonlocal summary
+        target = staging / output.name
+        summary = _write_trace(projection, target)
+        files: dict[ArtifactRole, Path] = {"trace_view": target}
+        for ledger in staging.glob("non_kernel_ledger.*.json"):
+            if ledger != target:
+                files["non_kernel_ledger_json"] = ledger
+        return files
+
+    _published(publish_artifact_set(plan, render))
+    return replace(summary, output_path=str(output))
+
+
+def export_comparison_xlsx(
+    projection: XlsxProjection, output_path: str | Path, *,
+    agent_brief_path: str | Path | None = None, lang: WorkbookLanguage = "both",
+) -> XlsxExportSummary:
+    """Publish the requested workbook languages and optional brief in one generation."""
+    if not str(output_path):
+        raise ValueError("export_comparison_xlsx_requires_output_path")
+    output = Path(output_path)
+    destinations = dict(resolve_dual_output_paths(output, lang))
+    brief = Path(agent_brief_path) if agent_brief_path is not None else None
+    if brief is not None:
+        destinations["agent_brief"] = brief
+    plan = plan_artifact_set(destinations, out_dir=Override.of(output.parent))
+    summary = projection.summary
+
+    def render(staging: Path) -> dict[ArtifactRole, Path]:
+        nonlocal summary
+        files = {role: staging / path.name for role, path in destinations.items()}
+        summary = _write_workbook(projection, staging / output.name, agent_brief_path=files.get("agent_brief"), lang=lang)
+        return files
+
+    _published(publish_artifact_set(plan, render))
+    return replace(summary, output_path=str(output), agent_brief_path=str(brief) if brief is not None else "")
+
 
 __all__ = [
     "AGENT_BRIEF_SCHEMA",
@@ -293,7 +515,6 @@ __all__ = [
     "MemoryCalculatorLedger",
     "NewKernelBacklogItem",
     "OperatorExportRow",
-    "PENDING_KIND_TO_IMPLEMENT",
     "PENDING_KIND_TO_OPTIMIZE",
     "PID_FRAMEWORK",
     "PUBLIC_ARTIFACT_KEYS",
@@ -359,8 +580,6 @@ __all__ = [
     "format_track_label",
     "is_same_public_config",
     "iter_msprof_trace_events",
-    "load_kernel_details_csv",
-    "load_observation_bundle",
     "project_agent_brief_mapping",
     "project_artifacts",
     "project_codesign_opportunities",
@@ -371,7 +590,9 @@ __all__ = [
     "project_script_audit",
     "project_serving_rules",
     "project_two_step_gain",
-    "reconcile_operators_with_kernels",
+    "reconcile_four_layer",
+    "diff_campaigns",
+    "publish_artifact_set",
     "resolve_hardware_alias",
     "resolve_operator_display_dtype",
     "sanitize_public_text",

@@ -15,39 +15,43 @@ import io
 import json
 import os
 import sys
-import tempfile
 import time
 import unittest
-from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
 
-from mindie_agent.core.process import OutcomeState, ProcessOutcome
+import pytest
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.profiler.capture import cann_abi, native_capture
 from mindie_agent.profiler.capture.cann_abi import ProfilerUsageError
 from mindie_agent.profiler.cli import capture as capture_cli
+from test_cann9_native_capture import (
+    _ACL_EXPORTS,
+    _MSPTI_EXPORTS,
+    _cpu_capture_lease,
+    _elf_exports,
+    _write_capture_headers,
+    _write_tool,
+)
 
 
 @unittest.skipUnless(sys.platform == "linux", "native capture requires Linux")
 class TestCann93Standby(unittest.TestCase):
-    def setUp(self):
-        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+    @pytest.fixture(autouse=True)
+    def _toolkit(self, tmp_path, monkeypatch):
+        self.tmp = tmp_path
+        self.env = monkeypatch
         self.root = self.tmp / "cann"
         self.arch = self.root / "aarch64-linux"
         self.arch.mkdir(parents=True)
         self.info = self.arch / "ascend_toolkit_install.info"
         self.info.write_text("version=9.3.0\narch=aarch64\n", encoding="utf-8")
         self.mspti = self.arch / "tools" / "mspti"
-        for path in (
-            self.root / "include" / "acl" / "acl_rt.h",
-            self.root / "include" / "acl" / "acl_prof.h",
-            self.arch / "lib64" / "libascendcl.so",
-            self.mspti / "include" / "mspti.h",
-            self.mspti / "lib64" / "libmspti.so",
-        ):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.touch()
+        _write_capture_headers(self.root / "include", self.mspti / "include")
+        self.install = cann_abi.discover_cann9(self.root)
+        _elf_exports(self.tmp, self.install.libascendcl_so, _ACL_EXPORTS)
+        _elf_exports(self.tmp, self.mspti / "lib64" / "libmspti.so", _MSPTI_EXPORTS)
+        self.install = cann_abi.discover_cann9(self.root)
 
     def prepare(self, **kwargs):
         return native_capture.prepare_standby_session(
@@ -68,22 +72,25 @@ class TestCann93Standby(unittest.TestCase):
         self.assertEqual(install.mspti_include_dir, self.mspti / "include")
         self.assertEqual(install.libmspti_so, self.mspti / "lib64" / "libmspti.so")
 
-        run_owned = cann_abi.run_owned
-
-        def slow_probe(spec):
-            self.assertEqual(spec.argv[6], str(install.libmspti_so))
-            outcome = run_owned(replace(
-                spec, argv=(sys.executable, "-I", "-S", "-c", "import time; time.sleep(0.25)"),
-            ))
-            self.assertGreater(outcome.elapsed_ms, 180)
-            return outcome
-
-        with (
-            patch.object(cann_abi, "run_owned", side_effect=slow_probe),
-            patch.object(native_capture, "ensure_capture_shim_binary", return_value=self.tmp / "shim.so"),
-            patch.dict(os.environ, {"PYTHONPATH": str(self.tmp / "existing")}),
-        ):
-            receipt = self.prepare(extra_env={"PYTHONPATH": str(self.tmp / "server_env")})
+        marker = self.tmp / "abi-probed"
+        _elf_exports(
+            self.tmp, install.libmspti_so, _MSPTI_EXPORTS,
+            constructor=f"""
+#include <stdio.h>
+#include <unistd.h>
+__attribute__((constructor)) static void load(void) {{
+    usleep(250000);
+    FILE *marker = fopen({json.dumps(str(marker))}, "w");
+    if (marker) {{ fputs("loaded", marker); fclose(marker); }}
+}}
+""",
+        )
+        self.env.setenv("PYTHONPATH", str(self.tmp / "existing"))
+        started = time.monotonic()
+        receipt = self.prepare(extra_env={"PYTHONPATH": str(self.tmp / "server_env")})
+        self.assertGreaterEqual(time.monotonic() - started, 0.25)
+        self.assertEqual(marker.read_text(), "loaded")
+        self.assertGreater(Path(receipt["shim_so"]).stat().st_size, 0)
         self.assertEqual(receipt["status"], "standby_ready")
         self.assertTrue(Path(receipt["shm_path"]).is_file())
         self.assertEqual(
@@ -95,46 +102,71 @@ class TestCann93Standby(unittest.TestCase):
     def test_missing_paths_reach_standby_error(self):
         missing = self.root / "include" / "acl" / "acl_rt.h"
         missing.unlink()
-        with patch.object(cann_abi, "run_owned") as probe:
-            cap = cann_abi.capability_matrix(cann_abi.discover_cann9(self.root))
-            self.assertEqual(cap["missing_paths"], [str(missing)])
-            with self.assertRaises(ProfilerUsageError) as error:
-                self.prepare()
-        probe.assert_not_called()
+        cap = cann_abi.capability_matrix(cann_abi.discover_cann9(self.root))
+        self.assertEqual(cap["missing_paths"], [str(missing)])
+        self.assertIsNone(cap["probe_exit_code"])
+        with self.assertRaises(ProfilerUsageError) as error:
+            self.prepare()
         self.assertIn("probe_reason=missing ABI paths", str(error.exception))
         self.assertIn(f"missing_paths={[str(missing)]}", str(error.exception))
         self.assertIn("gear=fast, version=9.3.0", str(error.exception))
 
     def test_probe_failure_and_timeout_reach_standby_error(self):
-        for timed_out, exit_code, reason in (
-            (False, 1, "ABI probe failed"),
-            (True, -15, "ABI probe timed out after 2.5s"),
-        ):
-            with self.subTest(reason=reason):
-                outcome = ProcessOutcome(
-                    OutcomeState.FAILED, exit_code, b"", b"libmspti.so: undefined symbol\n",
-                    False, False, timed_out, False, 0.0,
-                )
-                with (
-                    patch.object(cann_abi, "run_owned", return_value=outcome),
-                    self.assertRaises(ProfilerUsageError) as error,
-                ):
-                    self.prepare()
-                message = str(error.exception)
-                self.assertIn(f"probe_reason={reason}", message)
-                self.assertIn(f"probe_timed_out={timed_out}", message)
-                self.assertIn(f"probe_exit_code={exit_code}", message)
-                self.assertIn("probe_stderr=libmspti.so: undefined symbol", message)
-        with (
-            patch.object(cann_abi, "run_owned", side_effect=OSError("cannot spawn probe")),
-            self.assertRaisesRegex(ProfilerUsageError, "probe_error=cannot spawn probe"),
-        ):
+        _elf_exports(self.tmp, self.install.libmspti_so, _MSPTI_EXPORTS[:-1])
+        with self.assertRaises(ProfilerUsageError) as error:
             self.prepare()
-        with (
-            patch.object(cann_abi, "run_owned", side_effect=TimeoutError("deadline exhausted")),
-            self.assertRaisesRegex(TimeoutError, "deadline exhausted"),
-        ):
+        message = str(error.exception)
+        self.assertIn("probe_reason=ABI probe failed", message)
+        self.assertIn("probe_timed_out=False", message)
+        self.assertIn("probe_exit_code=1", message)
+        self.assertIn("undefined symbol: msptiGetTimestamp", message)
+
+        # A loader constructor stalls the actual ctypes child past its deadline.
+        _elf_exports(
+            self.tmp, self.install.libmspti_so, _MSPTI_EXPORTS,
+            constructor=r"""
+#include <stdio.h>
+#include <unistd.h>
+__attribute__((constructor)) static void load(void) {
+    fputs("libmspti.so: loader entered\n", stderr);
+    sleep(30);
+}
+""",
+        )
+        cap = cann_abi.capability_matrix(self.install, probe_timeout_s=0.2)
+        assert cap["probe_timed_out"] is True
+        assert cap["probe_reason"] == "ABI probe timed out after 0.2s"
+        with self.assertRaises(ProfilerUsageError) as error:
             self.prepare()
+        message = str(error.exception)
+        self.assertIn("probe_reason=ABI probe timed out after 10s", message)
+        self.assertIn("probe_timed_out=True", message)
+        self.assertIn("probe_exit_code=-15", message)
+        self.assertIn("probe_stderr=libmspti.so: loader entered", message)
+
+        # The child interpreter can no longer exec its own entry point.
+        interpreter = self.tmp / "python"
+        interpreter.symlink_to(sys.executable)
+        outcome = run_owned(ProcessSpec(
+            argv=(str(interpreter), "-c", """
+import sys
+from pathlib import Path
+from mindie_agent.profiler.capture.native_capture import prepare_standby_session
+interpreter = Path(sys.argv[3])
+assert Path(sys.executable) == interpreter
+interpreter.unlink()
+prepare_standby_session("bad_exec", cann_root=sys.argv[1], output_dir=sys.argv[2])
+""", str(self.root), str(self.tmp / "out"), str(interpreter)),
+            deadline=Deadline.from_timeout(5),
+        ))
+        self.assertEqual(outcome.exit_code, 1)
+        message = outcome.stderr.decode()
+        self.assertIn("probe_reason=ABI probe failed", message)
+        self.assertIn("probe_timed_out=False", message)
+        self.assertIn("probe_exit_code=None", message)
+        self.assertIn("probe_stderr=FileNotFoundError: [Errno 2]", message)
+        self.assertIn(str(interpreter), message)
+        self.assertFalse((self.tmp / "out").exists())
 
     def test_older_installations_preserve_standby_prefix_and_disable_cann8_fallback(self):
         for version in ("8.2.0", "9.1.0"):
@@ -154,9 +186,12 @@ class TestCann93Standby(unittest.TestCase):
             str(install.msprof_bin.resolve()),
         )
         install.msprof_bin.unlink()
-        with patch.object(cann_abi._host_exec, "which_native", return_value="/host/bin/msprof"):
-            self.assertIsNone(cann_abi.capability_matrix(install, allow_host_msprof=False)["msprof"])
+        msprof = _write_tool(self.tmp / "bin" / "msprof", "import sys\nsys.exit(0)\n")
+        self.env.setenv("PATH", str(msprof.parent), prepend=os.pathsep)
+        self.assertIsNone(cann_abi.capability_matrix(install, allow_host_msprof=False)["msprof"])
+        self.assertEqual(cann_abi.capability_matrix(install)["msprof"], str(msprof))
 
+    @pytest.mark.case_timeout(90)
     def test_startup_wait_cli_budget_and_attach_exceed_sixty_seconds(self):
         opts = [
             "--attach", "slow_model", "--startup-wait-s", "300", "--capture-timeout-s", "20",
@@ -169,29 +204,23 @@ class TestCann93Standby(unittest.TestCase):
         with self.assertRaisesRegex(ProfilerUsageError, "321.0s"):
             capture_cli.main([*opts, "--dry-run", "--outer-timeout-s", "320"])
 
+        self.prepare()
+        lease_path = self.tmp / "lease.json"
+        lease_path.write_text(json.dumps(_cpu_capture_lease(self.tmp, self.env)), encoding="utf-8")
+        report_path = self.tmp / "report.json"
+        # Exercise the >60-second runtime boundary within the farm's case cap.
         started = time.monotonic()
-        elapsed = 0.0
-
-        def sleep(seconds):
-            nonlocal elapsed
-            elapsed += 30.0 if elapsed < 300.0 else seconds
-
-        with (
-            patch.object(native_capture, "capability_matrix", return_value={"native_shim": True}),
-            patch.object(native_capture, "ensure_capture_shim_binary", return_value=self.tmp / "shim.so"),
-            patch.object(native_capture, "time", SimpleNamespace(monotonic=lambda: started + elapsed, sleep=sleep)),
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            self.prepare()
-            report_path = self.tmp / "report.json"
-            capture_cli.main([
-                *opts, "--outer-timeout-s", "321", "--cann-root", str(self.root),
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert capture_cli.main([
+                "--attach", "slow_model", "--startup-wait-s", "61", "--capture-timeout-s", "20",
+                "--cleanup-grace-s", "1", "--outer-timeout-s", "82", "--cann-root", str(self.root),
                 "--shm-dir", str(self.tmp), "--output-dir", str(self.tmp / "out"),
-                "--output", str(report_path),
-            ])
+                "--output", str(report_path), "--lease-file", str(lease_path),
+            ]) == 1
         report = json.loads(report_path.read_text(encoding="utf-8"))
-        self.assertIn("warmup_timeout_exceeded:300.0s", report["notes"])
-        self.assertGreaterEqual(elapsed, 300.0)
+        self.assertIn("warmup_timeout_exceeded:61.0s", report["notes"])
+        self.assertEqual(report["failure_class"], "no_steps_detected")
+        self.assertGreaterEqual(time.monotonic() - started, 61.0)
 
     def test_partial_arch_acl_falls_back_to_complete_root_acl_headers(self):
         partial_arch_acl = self.arch / "include" / "acl" / "acl_rt.h"
@@ -199,13 +228,6 @@ class TestCann93Standby(unittest.TestCase):
         partial_arch_acl.touch()
         install = cann_abi.discover_cann9(self.root)
         self.assertEqual(install.acl_include_dir, self.root / "include")
-        with patch.object(cann_abi, "run_owned", return_value=ProcessOutcome(
-            OutcomeState.SUCCEEDED, 0, b"", b"", False, False, False, False, 0.0,
-        )):
-            cap = cann_abi.capability_matrix(install)
+        cap = cann_abi.capability_matrix(install)
         self.assertTrue(cap["native_shim"])
         self.assertEqual(cap["missing_paths"], [])
-
-
-if __name__ == "__main__":
-    unittest.main()

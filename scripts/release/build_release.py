@@ -15,7 +15,7 @@
 - Enforces Layout S1 wheel size ceilings: <= 12 MiB compressed (`MAX_WHEEL_BYTES`) and
   <= 45 MiB unpacked (`MAX_WHEEL_UNPACKED_BYTES`).
 - Enforces exact 2 core runtime dependencies (`PyYAML`, `packaging`); ignores optional extras.
-- Rejects wheels containing `tests/`, `docs/`, `scripts/`, `corpora/`, bytecode, or leaked local home paths.
+- Rejects development trees and bytecode in wheels. The bundled feed has its own file allowlist.
 - Generates `<30`-line `release-channel.json` (`mindie-release-channel/1`) validated via real
   `mindie_agent.install.channel.parse_release_channel()` and deterministic `SHA256SUMS`.
 - Never writes into repository `dist/` or `build/`; cleans all temporary directories in `finally`.
@@ -24,9 +24,9 @@
 [Side-Effect Policy] Writes only inside `--output-dir` (and cleans up temp staging dirs).
 """
 
-from __future__ import annotations
-
 import argparse
+import configparser
+import csv
 import email.parser
 import gzip
 import importlib.metadata as importlib_metadata
@@ -35,6 +35,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -45,7 +46,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, BinaryIO
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 _SRC_DIR = REPO_ROOT / "src" if (REPO_ROOT / "src").is_dir() else REPO_ROOT
@@ -62,21 +63,39 @@ from mindie_agent.install.channel import (  # noqa: E402
     parse_release_channel,
     validate_channel_url,
 )
-from mindie_agent.install.plugins_gen import load_ssot  # noqa: E402
-from packaging.requirements import InvalidRequirement, Requirement  # noqa: E402
-from packaging.version import InvalidVersion, Version  # noqa: E402
+from mindie_agent.knowledge.uri import (  # noqa: E402
+    derive_node_path,
+    validate_corpus_relpath,
+    validate_unit_id,
+)
 
 MAX_WHEEL_BYTES: int = 12 * 1024 * 1024  # 12 MiB compressed hard ceiling (Layout S1 single wheel)
 MAX_WHEEL_UNPACKED_BYTES: int = 45 * 1024 * 1024  # 45 MiB unpacked hard ceiling (Layout S1 single wheel)
 MAX_CHANNEL_LINES: int = 30
 REQUIRED_CORE_DEPS: frozenset[str] = frozenset({"pyyaml", "packaging"})
+_REQUIRED_ENTRY_POINTS = {
+    "console_scripts": {
+        "mindie": "mindie_agent.cli:main",
+        "mindie-agent": "mindie_agent.cli:main",
+        "mindie-askpass": "mindie_agent.remote.auth:askpass_main",
+    },
+    "mindie_agent.sim.bootstrap": {
+        "builtin": "mindie_agent.sim.stacks.registry:register_stack_hooks",
+    },
+}
 FORBIDDEN_WHEEL_DIRS: frozenset[str] = frozenset({"tests", "docs", "scripts", "corpora", "__pycache__"})
 FORBIDDEN_WHEEL_FILENAMES: frozenset[str] = frozenset({"test.mjs", "agents.md"})
 FORBIDDEN_WHEEL_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo", ".ds_store", ".test.mjs")
 _CORPORA_MTIME: int = 1767225600
-_FORBIDDEN_CORPORA_SUFFIXES: frozenset[str] = frozenset(
-    {".py", ".pyc", ".pyo", ".sh", ".bash", ".zsh", ".bat", ".cmd", ".ps1", ".exe", ".dll", ".so"}
-)
+_BUNDLED_FEED = "mindie_agent/_bundled/corpora.tar.gz"
+_CORPUS_MANIFEST = "corpus-manifest.json"
+_CORPUS_ROOT_FILES = frozenset({"LICENSE", _CORPUS_MANIFEST})
+_CORPUS_VOCAB_FILES = frozenset({
+    "vocab/vocab-manifest.json",
+    "vocab/ascend_compounds.yaml",
+    "vocab/cjk_en_aliases.yaml",
+    "vocab/stopwords.yaml",
+})
 _ZERO_SHA256: str = "0" * 64
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _PEP503_RE = re.compile(r"[-_.]+")
@@ -126,6 +145,8 @@ class ReleaseBuildResult:
 
 def load_ssot_host_compat(repo_root: Path | str = REPO_ROOT) -> dict[str, str]:
     """Load authoritative 8-host forward SemVer ranges dynamically from `<repo_root>/plugins/ssot.yaml`."""
+    from mindie_agent.install.plugins_gen import load_ssot
+
     ssot_path = Path(repo_root).resolve() / "plugins" / "ssot.yaml"
     try:
         ssot = load_ssot(ssot_path)
@@ -166,8 +187,165 @@ def _subproc_kwargs() -> dict[str, Any]:
     return kwargs
 
 
+def _is_corpus_release_file(relative: str) -> bool:
+    if relative in _CORPUS_ROOT_FILES or relative in _CORPUS_VOCAB_FILES:
+        return True
+    path = PurePosixPath(relative)
+    if relative.startswith("nodes/") and path.suffix == ".md":
+        validate_corpus_relpath(relative)
+        derive_node_path(relative.removeprefix("nodes/"))
+        validate_unit_id(path.stem)
+        return True
+    if relative.startswith("evidence/") and path.suffix == ".json":
+        validate_corpus_relpath(relative)
+        return re.fullmatch(r"evidence/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_.-]+\.json", relative) is not None
+    return False
+
+
+def _validate_corpus_manifest(data: bytes) -> None:
+    try:
+        manifest = json.loads(data)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ReleaseBuildError("Invalid corpus-manifest.json") from exc
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("schema") != "mindie-corpus/3"
+        or not isinstance(manifest.get("corpus_version"), str)
+        or not manifest["corpus_version"].strip()
+        or any(manifest.get(f"{tree}_dir") != tree for tree in ("nodes", "vocab", "evidence"))
+    ):
+        raise ReleaseBuildError("Invalid mindie-corpus/3 release manifest")
+
+
+def _corpus_release_files(root: Path) -> dict[str, Path]:
+    files = {name: root / name for name in _CORPUS_ROOT_FILES}
+    for file in files.values():
+        if not file.is_file() or file.is_symlink():
+            raise ReleaseBuildError(f"Missing required corpus file: {file}")
+    _validate_corpus_manifest(files[_CORPUS_MANIFEST].read_bytes())
+    for tree in ("nodes", "vocab", "evidence"):
+        directory = root / tree
+        if not directory.is_dir() or directory.is_symlink():
+            raise ReleaseBuildError(f"Missing required corpus directory: {directory}")
+        for file in directory.rglob("*"):
+            relative = file.relative_to(root).as_posix()
+            if _is_corpus_release_file(relative):
+                if not file.is_file() or file.is_symlink():
+                    raise ReleaseBuildError(f"Invalid corpus release file: {file}")
+                files[relative] = file
+    return dict(sorted(files.items()))
+
+
+def _require_full_corpus(files: Mapping[str, object]) -> None:
+    missing = (_CORPUS_ROOT_FILES | _CORPUS_VOCAB_FILES) - files.keys()
+    if missing:
+        raise ReleaseBuildError(f"Incomplete bundled feed: missing {', '.join(sorted(missing))}")
+    for tree in ("nodes/", "evidence/"):
+        if not any(name.startswith(tree) for name in files):
+            raise ReleaseBuildError(f"Incomplete bundled feed: no files in {tree}")
+
+
+def _write_corpus_archive(
+    files: Mapping[str, Path], output: BinaryIO, *, mtime: int = 0, compresslevel: int = 9,
+) -> None:
+    with (
+        gzip.GzipFile(filename="", mode="wb", compresslevel=compresslevel, fileobj=output, mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w") as archive,
+    ):
+        for name, path in files.items():
+            with path.open("rb") as stream:
+                info = tarfile.TarInfo(name)
+                info.size = os.fstat(stream.fileno()).st_size
+                info.mtime = mtime
+                archive.addfile(info, stream)
+
+
+def _validate_bundled_corpus(data: bytes) -> None:
+    files: dict[str, tarfile.TarInfo] = {}
+    folded: set[str] = set()
+    total = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+            for member in archive:
+                name = validate_corpus_relpath(member.name)
+                if (
+                    member.type != tarfile.REGTYPE
+                    or member.sparse is not None
+                    or member.size < 0
+                    or not _is_corpus_release_file(name)
+                    or name.casefold() in folded
+                ):
+                    raise ReleaseBuildError(f"Forbidden bundled feed member: {name}")
+                total += member.size
+                if total > MAX_DOWNLOAD_BYTES:
+                    raise ReleaseBuildError("Bundled feed exceeds the corpus size limit")
+                files[name] = member
+                folded.add(name.casefold())
+            _require_full_corpus(files)
+            with archive.extractfile(files[_CORPUS_MANIFEST]) as manifest:
+                _validate_corpus_manifest(manifest.read())
+    except (EOFError, tarfile.TarError, ValueError, gzip.BadGzipFile) as exc:
+        raise ReleaseBuildError(f"Invalid bundled feed archive: {exc}") from exc
+
+
+def _bundled_corpus_bytes(src_root: Path) -> bytes:
+    corpus = src_root / "corpora"
+    if not corpus.is_dir():
+        # An sdist already carries the projected archive used to build the wheel.
+        archive = src_root / _BUNDLED_FEED
+        if not archive.is_file():
+            raise ReleaseBuildError(f"Missing corpus sources under {src_root}")
+        data = archive.read_bytes()
+        _validate_bundled_corpus(data)
+        return data
+    files = _corpus_release_files(corpus)
+    _require_full_corpus(files)
+    output = io.BytesIO()
+    _write_corpus_archive(files, output)
+    return output.getvalue()
+
+
+def get_build_hook():
+    """Give Hatch the same feed projection used by the offline release builders."""
+    from hatchling.builders.hooks.plugin.interface import BuildHookInterface
+
+    class CorpusBuildHook(BuildHookInterface):
+        def initialize(self, version: str, build_data: dict[str, Any]) -> None:
+            data = _bundled_corpus_bytes(Path(self.root))
+            self._staging = tempfile.TemporaryDirectory(prefix="mindie-build-corpora-")
+            archive = Path(self._staging.name) / "corpora.tar.gz"
+            archive.write_bytes(data)
+            build_data["force_include"][str(archive)] = _BUNDLED_FEED
+
+        def finalize(self, version: str, build_data: dict[str, Any], artifact_path: str) -> None:
+            self._staging.cleanup()
+
+    return CorpusBuildHook
+
+
+def _validate_wheel_record(zf: zipfile.ZipFile, record: str) -> None:
+    if record not in zf.namelist():
+        raise ReleaseBuildError("Wheel is missing RECORD")
+    members = {info.filename: info for info in zf.infolist() if not info.is_dir()}
+    for row in csv.reader(io.StringIO(zf.read(record).decode("utf-8"))):
+        if len(row) != 3 or row[0] not in members:
+            raise ReleaseBuildError("Wheel RECORD contains an unknown or duplicate entry")
+        name, digest, size = row
+        info = members.pop(name)
+        expected = ("", "") if name == record else (
+            f"sha256={wheel_record_sha256(zf.read(info))}", str(info.file_size),
+        )
+        if (digest, size) != expected:
+            raise ReleaseBuildError(f"Wheel RECORD digest or size mismatch: {name}")
+    if members:
+        raise ReleaseBuildError("Wheel RECORD does not cover every file")
+
+
 def validate_wheel(wheel_path: Path | str) -> WheelAudit:
-    """Audit wheel size (<=12 MiB compressed / <=45 MiB unpacked), exact 2 core deps, and clean contents."""
+    """Audit wheel size, contents, dependencies and required entry points."""
+    from packaging.requirements import InvalidRequirement, Requirement
+    from packaging.version import InvalidVersion, Version
+
     path = Path(wheel_path)
     if not path.is_file():
         raise ReleaseBuildError(f"Wheel file does not exist: {path}")
@@ -191,12 +369,21 @@ def validate_wheel(wheel_path: Path | str) -> WheelAudit:
                 f"Wheel unpacked size {unpacked_bytes} B violates <45 MiB ({MAX_WHEEL_UNPACKED_BYTES} B) gate"
             )
 
+        if len(set(zf.namelist())) != len(infos):
+            raise ReleaseBuildError("Wheel contains duplicate members")
         meta_members: list[str] = []
         for info in infos:
             member = info.filename
             if member.startswith("/") or ".." in PurePosixPath(member).parts:
                 raise ReleaseBuildError(f"Unsafe wheel member path: {member!r}")
+            if member == _BUNDLED_FEED:
+                if stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG):
+                    raise ReleaseBuildError(f"Invalid bundled feed file: {member}")
+                _validate_bundled_corpus(zf.read(info))
+                continue
             parts_lower = [part.lower() for part in PurePosixPath(member).parts]
+            if parts_lower[:3] == ["mindie_agent", "knowledge", "_bundled"]:
+                raise ReleaseBuildError(f"Forbidden knowledge bundle member: {member}")
             for forbidden in FORBIDDEN_WHEEL_DIRS:
                 if forbidden in parts_lower:
                     raise ReleaseBuildError(
@@ -218,6 +405,20 @@ def validate_wheel(wheel_path: Path | str) -> WheelAudit:
         if len(meta_members) != 1:
             raise ReleaseBuildError(f"Expected exactly 1 .dist-info/METADATA in wheel, found {meta_members!r}")
         raw_meta = zf.read(meta_members[0]).decode("utf-8")
+        _validate_wheel_record(zf, str(PurePosixPath(meta_members[0]).with_name("RECORD")))
+        entry_points_path = str(PurePosixPath(meta_members[0]).with_name("entry_points.txt"))
+        if zf.namelist().count(entry_points_path) != 1:
+            raise ReleaseBuildError(f"Expected exactly one {entry_points_path} in wheel")
+        entry_points = configparser.ConfigParser(interpolation=None)
+        entry_points.optionxform = str
+        try:
+            entry_points.read_string(zf.read(entry_points_path).decode("utf-8"))
+        except (configparser.Error, UnicodeDecodeError) as exc:
+            raise ReleaseBuildError(f"Invalid {entry_points_path}: {exc}") from exc
+        for group, expected in _REQUIRED_ENTRY_POINTS.items():
+            actual = dict(entry_points.items(group)) if entry_points.has_section(group) else {}
+            if actual != expected:
+                raise ReleaseBuildError(f"Unexpected wheel entry points for {group}: {actual!r}; expected {expected!r}")
 
     parsed = email.parser.Parser().parsestr(raw_meta)
     pkg_name = (parsed.get("Name") or "").strip()
@@ -279,6 +480,7 @@ def _build_wheel_pure_stdlib(src_root: Path, dest: Path) -> Path:
     )
     packages = wheel_cfg.get("packages", ['mindie_agent'])
     force_include = wheel_cfg.get("force-include") or {}
+    corpus = _bundled_corpus_bytes(src_root)
 
     license_value = project.get("license")
     license_expr = license_value if isinstance(license_value, str) else ""
@@ -310,16 +512,25 @@ def _build_wheel_pure_stdlib(src_root: Path, dest: Path) -> Path:
         for dep in extra_deps:
             meta_lines.append(f"Requires-Dist: {dep}; extra == '{extra_name}'")
 
-    scripts = project.get("scripts") or {}
-    ep_lines = ["[console_scripts]"] + [f"{k} = {v}" for k, v in scripts.items()]
+    entry_points = {
+        **project.get("entry-points", {}),
+        "console_scripts": project.get("scripts", {}),
+        "gui_scripts": project.get("gui-scripts", {}),
+    }
+    ep_sections = [
+        "\n".join([f"[{group}]", *(f"{name} = {target}" for name, target in entries.items())])
+        for group, entries in entry_points.items()
+        if entries
+    ]
 
     dest.mkdir(parents=True, exist_ok=True)
-    record_lines: list[str] = []
+    record = io.StringIO(newline="")
+    rows = csv.writer(record, lineterminator="\n")
     with zipfile.ZipFile(whl_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         def _add_bytes(arcname: str, payload: bytes) -> None:
-            zf.writestr(arcname, payload)
+            zf.writestr(zipfile.ZipInfo(arcname), payload, compress_type=zipfile.ZIP_DEFLATED)
             digest = wheel_record_sha256(payload)
-            record_lines.append(f"{arcname},sha256={digest},{len(payload)}")
+            rows.writerow((arcname, f"sha256={digest}", len(payload)))
 
         for pkg_rel in packages:
             pkg_dir = (src_root / pkg_rel).resolve()
@@ -329,7 +540,9 @@ def _build_wheel_pure_stdlib(src_root: Path, dest: Path) -> Path:
                     continue
                 rel = file_path.relative_to(base_parent)
                 if (
-                    "__pycache__" in rel.parts
+                    rel.as_posix() == _BUNDLED_FEED
+                    or rel.parts[:3] == ("mindie_agent", "knowledge", "_bundled")
+                    or "__pycache__" in rel.parts
                     or file_path.name == ".DS_Store"
                     or file_path.suffix in (".pyc", ".pyo")
                     or file_path.name.lower() in FORBIDDEN_WHEEL_FILENAMES
@@ -344,6 +557,8 @@ def _build_wheel_pure_stdlib(src_root: Path, dest: Path) -> Path:
                 raise ReleaseBuildError(f"force-include source missing: {src_rel}")
             _add_bytes(PurePosixPath(dst_rel).as_posix(), src_path.read_bytes())
 
+        _add_bytes(_BUNDLED_FEED, corpus)
+
         for lic_name in license_files:
             lic_path = (src_root / lic_name).resolve()
             _add_bytes(f"{dist_info}/licenses/{lic_path.name}", lic_path.read_bytes())
@@ -353,11 +568,14 @@ def _build_wheel_pure_stdlib(src_root: Path, dest: Path) -> Path:
             f"{dist_info}/WHEEL",
             b"Wheel-Version: 1.0\nGenerator: mindie-build-release\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
         )
-        if scripts:
-            _add_bytes(f"{dist_info}/entry_points.txt", ("\n".join(ep_lines) + "\n").encode("utf-8"))
+        if ep_sections:
+            _add_bytes(f"{dist_info}/entry_points.txt", ("\n\n".join(ep_sections) + "\n").encode("utf-8"))
         record_rel = f"{dist_info}/RECORD"
-        record_lines.append(f"{record_rel},,")
-        zf.writestr(record_rel, ("\n".join(record_lines) + "\n").encode("utf-8"))
+        rows.writerow((record_rel, "", ""))
+        zf.writestr(
+            zipfile.ZipInfo(record_rel), record.getvalue().encode("utf-8"),
+            compress_type=zipfile.ZIP_DEFLATED,
+        )
     return whl_path
 
 
@@ -385,7 +603,8 @@ def build_wheel_from_source(repo_root: Path | str, out_dir: Path | str) -> Path:
             os.chdir(old_cwd)
 
     # Strategy 2: `uv build --wheel --offline` into isolated out_dir (never reaches network in offline envs).
-    uv_bin = shutil.which("uv")
+    # Windows Smart App Control (WDAC, WinError 4551) blocks unsigned uv trampoline launchers.
+    uv_bin = None if sys.platform == "win32" else shutil.which("uv")
     if uv_bin is not None:
         for extra_flags in (("--offline", "--no-build-isolation"), ("--offline",)):
             cmd = [uv_bin, "build", "--wheel", *extra_flags, "--out-dir", str(dest), str(src_root)]
@@ -669,18 +888,16 @@ def _build_pure_pyyaml_wheel_from_sdist(sdist_path: Path, out_dir: Path) -> Path
 
 def _validate_and_index_wheelhouse(
     wheels: Sequence[Path],
-    *,
-    single_platform_dev: bool = False,
 ) -> dict[str, str]:
     """Fail closed if required core runtime dep wheels (`mindie-agent`, `pyyaml`, `packaging`) are absent."""
     versions: dict[str, str] = {}
-    has_pure_pyyaml = False
+    universal: dict[str, str] = {}
     for whl in wheels:
         pkg_name, pkg_ver, tag = _extract_wheel_identity(whl)
         if pkg_name and pkg_ver:
             versions.setdefault(pkg_name, pkg_ver)
-        if pkg_name == "pyyaml" and (tag == "py3-none-any" or whl.name.lower().endswith("-py3-none-any.whl")):
-            has_pure_pyyaml = True
+        if pkg_name in REQUIRED_CORE_DEPS and tag == "py3-none-any":
+            universal.setdefault(pkg_name, pkg_ver)
 
     required = {"mindie-agent", *REQUIRED_CORE_DEPS}
     missing = sorted(required - set(versions))
@@ -688,12 +905,14 @@ def _validate_and_index_wheelhouse(
         raise ReleaseBuildError(
             f"Offline wheelhouse missing required core dependency wheel(s): {', '.join(missing)}"
         )
-    if not single_platform_dev and not has_pure_pyyaml:
+    missing_universal = sorted(REQUIRED_CORE_DEPS - universal.keys())
+    if missing_universal:
         raise ReleaseBuildError(
-            "Offline wheelhouse missing universal pure-Python PyYAML fallback wheel "
-            "(pyyaml-*-py3-none-any.whl); pass --pyyaml-sdist or omit --no-auto-bundle-deps "
-            "(or pass --single-platform-dev for single-host dev builds)."
+            f"Offline wheelhouse missing universal py3-none-any wheels: {', '.join(missing_universal)}. "
+            "Supply universal dependency wheels, pass --pyyaml-sdist, or enable auto-bundling."
         )
+    # Pin versions installable even on interpreters without a native extension wheel.
+    versions.update(universal)
     return versions
 
 
@@ -743,28 +962,9 @@ def build_sdist_from_source(repo_root: Path | str, out_dir: Path | str) -> Path:
         pkg_info_lines.append(f"Requires-Dist: {dep}")
     pkg_info_bytes = ("\n".join(pkg_info_lines) + "\n").encode("utf-8")
 
-    # Collect strictly source + runtime bundle assets (never tests/, corpora/, __pycache__, or test.mjs).
+    # Use the same runtime source and asset allowlist as Hatch.
     collected: list[Path] = []
-    for single in (
-        "pyproject.toml",
-        "README.md",
-        "LICENSE",
-        "LICENSE.md",
-        "LICENSE.txt",
-        "THIRD_PARTY_NOTICES.md",
-    ):
-        cand = src_root / single
-        if cand.is_file() and not cand.is_symlink():
-            collected.append(cand)
-    for rel_tree in (
-        'mindie_agent',
-        'mindie_agent/profiler',
-        'mindie_agent/sim',
-        "plugins/ssot.yaml",
-        "plugins/templates",
-        "packages/mindie-host-js",
-        "skills",
-    ):
+    for rel_tree in data["tool"]["hatch"]["build"]["targets"]["sdist"]["only-include"]:
         node = src_root / rel_tree
         if node.is_file() and not node.is_symlink():
             collected.append(node)
@@ -773,7 +973,9 @@ def build_sdist_from_source(repo_root: Path | str, out_dir: Path | str) -> Path:
                 if not file_path.is_file() or file_path.is_symlink():
                     continue
                 rel = file_path.relative_to(src_root)
-                if "__pycache__" in rel.parts or file_path.name == ".DS_Store":
+                if rel.as_posix() == _BUNDLED_FEED or rel.parts[:3] == ("mindie_agent", "knowledge", "_bundled"):
+                    continue
+                if {"__pycache__", "node_modules"}.intersection(rel.parts) or file_path.name == ".DS_Store":
                     continue
                 if file_path.suffix.lower() in (".pyc", ".pyo"):
                     continue
@@ -781,6 +983,7 @@ def build_sdist_from_source(repo_root: Path | str, out_dir: Path | str) -> Path:
                     continue
                 collected.append(file_path)
 
+    corpus = _bundled_corpus_bytes(src_root)
     unique_files = sorted(set(collected), key=lambda p: p.relative_to(src_root).as_posix())
     with (
         sdist_path.open("wb") as raw_fh,
@@ -806,70 +1009,18 @@ def build_sdist_from_source(repo_root: Path | str, out_dir: Path | str) -> Path:
             info.mode = 0o644
             with file_path.open("rb") as fh:
                 tf.addfile(info, fh)
+        corpus_info = tarfile.TarInfo(f"{top_dir}/{_BUNDLED_FEED}")
+        corpus_info.size = len(corpus)
+        tf.addfile(corpus_info, io.BytesIO(corpus))
     return sdist_path
 
 
 def _pack_corpora_archive(corpora_dir: Path, archive_path: Path) -> tuple[str, int]:
     """Pack a deterministic `mindie-corpus/3` archive with its root license and manifest."""
-    src = Path(corpora_dir).resolve()
-    if not src.is_dir():
-        raise ReleaseBuildError(f"Corpora directory not found: {src}")
-    manifest_path = src / "corpus-manifest.json"
-    if not manifest_path.is_file() or manifest_path.is_symlink():
-        raise ReleaseBuildError(f"Missing corpus-manifest.json under {src}")
-    try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except TimeoutError:
-        raise
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ReleaseBuildError(f"Invalid corpus-manifest.json under {src}: {exc}") from exc
-    if not isinstance(manifest, Mapping) or manifest.get("schema") != "mindie-corpus/3":
-        raise ReleaseBuildError(f"Expected corpus-manifest.json schema='mindie-corpus/3' under {src}")
-    for sub in ("nodes", "vocab", "evidence"):
-        sub_dir = src / sub
-        if not sub_dir.is_dir() or sub_dir.is_symlink():
-            raise ReleaseBuildError(f"Missing required corpora subdirectory {sub!r} under {src}")
-
-    license_path = src / "LICENSE"
-    if not license_path.is_file() or license_path.is_symlink():
-        raise ReleaseBuildError(f"Missing corpus license: {license_path}")
-    collected: list[Path] = [license_path, manifest_path]
-    for sub in ("nodes", "vocab", "evidence"):
-        sub_dir = src / sub
-        for dirpath, dirnames, filenames in os.walk(sub_dir, followlinks=False):
-            dirnames[:] = sorted(
-                d
-                for d in dirnames
-                if d != "__pycache__" and not (Path(dirpath) / d).is_symlink()
-            )
-            for fname in sorted(filenames):
-                if fname == ".DS_Store":
-                    continue
-                fpath = Path(dirpath) / fname
-                if fpath.is_symlink() or not fpath.is_file():
-                    continue
-                if fpath.suffix.lower() in _FORBIDDEN_CORPORA_SUFFIXES:
-                    continue
-                collected.append(fpath)
-
-    files = sorted(collected, key=lambda item: item.relative_to(src).as_posix())
+    files = _corpus_release_files(corpora_dir.resolve())
     archive_path.parent.mkdir(parents=True, exist_ok=True)
-    with (
-        archive_path.open("wb") as raw_fh,
-        gzip.GzipFile(filename="", mode="wb", compresslevel=6, fileobj=raw_fh, mtime=0) as gz_fh,
-        tarfile.open(fileobj=gz_fh, mode="w") as tf,
-    ):
-        for file_path in files:
-            arcname = file_path.relative_to(src).as_posix()
-            info = tf.gettarinfo(str(file_path), arcname=arcname)
-            info.uid = 0
-            info.gid = 0
-            info.uname = ""
-            info.gname = ""
-            info.mtime = _CORPORA_MTIME
-            info.mode = 0o644
-            with file_path.open("rb") as fh:
-                tf.addfile(info, fh)
+    with archive_path.open("wb") as stream:
+        _write_corpus_archive(files, stream, mtime=_CORPORA_MTIME, compresslevel=6)
 
     sha = _validate_real_sha256(sha256_file(archive_path), "corpora_archive")
     size = _validate_real_bytes(archive_path.stat().st_size, "corpora_archive")
@@ -1029,7 +1180,7 @@ def build_release(
                     copied_wheels.append(packed_pkg)
                     seen_names.add(packed_pkg.name.lower())
 
-            if "pyyaml" not in present_pkgs:
+            if "pyyaml" not in present_pkgs and not single_platform_dev:
                 # Bundle host C-extension wheel (fast CSafeLoader) when available on this platform.
                 packed_native = _repack_installed_dep_wheel("PyYAML", wh_dir, force_pure_python=False)
                 if packed_native is not None and packed_native.name.lower() not in seen_names:
@@ -1038,17 +1189,14 @@ def build_release(
                     if packed_native.name.lower().endswith("-py3-none-any.whl"):
                         has_pure_pyyaml = True
 
-            if not single_platform_dev and not has_pure_pyyaml:
+            if not has_pure_pyyaml:
                 # Bundle universal pure-Python PyYAML fallback wheel (PYYAML_NO_LIBYAML=1 equivalent).
                 packed_pure = _repack_installed_dep_wheel("PyYAML", wh_dir, force_pure_python=True)
                 if packed_pure is not None and packed_pure.name.lower() not in seen_names:
                     copied_wheels.append(packed_pure)
                     seen_names.add(packed_pure.name.lower())
 
-    bundled_versions = _validate_and_index_wheelhouse(
-        copied_wheels,
-        single_platform_dev=single_platform_dev,
-    )
+    bundled_versions = _validate_and_index_wheelhouse(copied_wheels)
     req_path = _write_wheelhouse_requirements(wh_dir, bundled_versions)
 
     archive_name = f"mindie-agent-{audit.version}-wheelhouse.tar.gz"
@@ -1134,16 +1282,21 @@ def build_release(
         resolved_corpora_sha = _validate_real_sha256(corpora_sha256, "corpora_sha256")
         resolved_corpora_bytes = _validate_real_bytes(corpora_bytes, "corpora_bytes")
     else:
-        auto_corpora_dir = Path(repo_root).resolve() / "corpora"
-        if not (auto_corpora_dir / "corpus-manifest.json").is_file():
-            raise ReleaseBuildError(
-                f"In-repo corpora/ missing corpus-manifest.json under {auto_corpora_dir}; "
-                "pass --corpora-dir, --corpora-bundle, or explicit --corpora-sha256/--corpora-bytes"
-            )
+        auto_corpora_dir = resolved_repo / "corpora"
         dest_bundle = out / corpora_archive_name
-        resolved_corpora_sha, resolved_corpora_bytes = _pack_corpora_archive(
-            auto_corpora_dir, dest_bundle
-        )
+        if (auto_corpora_dir / _CORPUS_MANIFEST).is_file():
+            resolved_corpora_sha, resolved_corpora_bytes = _pack_corpora_archive(auto_corpora_dir, dest_bundle)
+        else:
+            with zipfile.ZipFile(dest_main_whl) as wheel:
+                if _BUNDLED_FEED not in wheel.namelist():
+                    raise ReleaseBuildError(
+                        f"No corpus-manifest.json under {auto_corpora_dir} and no bundled feed in {dest_main_whl.name}. "
+                        "Pass --corpora-dir, --corpora-bundle, or explicit --corpora-sha256/--corpora-bytes."
+                    )
+                archive_data = wheel.read(_BUNDLED_FEED)
+            dest_bundle.write_bytes(archive_data)
+            resolved_corpora_sha = _validate_real_sha256(sha256_file(dest_bundle), "corpora_archive")
+            resolved_corpora_bytes = _validate_real_bytes(len(archive_data), "corpora_archive")
         resolved_corpora_archive = dest_bundle
 
     sums_lines = [f"{archive_sha}  {archive_name}"]
@@ -1235,7 +1388,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--extra-wheelhouse", type=Path, default=None, help="Optional dir of dependency wheels to bundle.")
     parser.add_argument("--pyyaml-sdist", type=Path, default=None, help="Optional PyYAML sdist to build pure-Python wheel via PYYAML_NO_LIBYAML=1.")
     parser.add_argument("--no-auto-bundle-deps", action="store_true", help="Disable auto-bundling of installed PyYAML/packaging wheels (fail closed unless supplied via --extra-wheelhouse).")
-    parser.add_argument("--single-platform-dev", action="store_true", help="Allow omitting universal py3-none-any PyYAML fallback wheel for local dev builds.")
+    parser.add_argument("--single-platform-dev", action="store_true", help="Skip repacking the optional native PyYAML wheel for local dev builds.")
     parser.add_argument("--base-url", default=None, help="HTTPS release base URL (default: GitCode release tag URL).")
     parser.add_argument("--revision", type=int, default=1, help="Monotonic channel revision (>=1).")
     parser.add_argument("--published-at", default=None, help="UTC ISO-8601 timestamp.")

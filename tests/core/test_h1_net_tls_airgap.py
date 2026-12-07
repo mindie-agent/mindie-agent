@@ -26,6 +26,8 @@ Covers:
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import http.client
 import http.server
 import json
@@ -33,34 +35,42 @@ import os
 import shutil
 import socket
 import ssl
-import subprocess
 import sys
 import threading
 import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any
+from zipfile import ZipFile
 
 import pytest
-
 from mindie_agent.core import net as core_net
 from mindie_agent.core.observability import OpTraceSnapshot, register_trace_sink, trace_operation
-from mindie_agent.core.outcome import Deadline, OutcomeState
-from mindie_agent.core.process import ProcessOutcome, ProcessSpec, run_owned
+from mindie_agent.core.outcome import Deadline, OutcomeState, PreconditionError
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.install import channel, updater
 
 
 def _make_self_signed_cert(cert_dir: Path, cn: str = "127.0.0.1", san: str = "IP:127.0.0.1") -> tuple[Path, Path]:
     openssl_bin = shutil.which("openssl")
-    if openssl_bin is None:
-        pytest.skip("openssl binary required for ephemeral local TLS cert")
+    if openssl_bin is None and os.name == "nt":
+        git_bin = shutil.which("git")
+        if git_bin:
+            cand = Path(git_bin).resolve().parent.parent / "usr" / "bin" / "openssl.exe"
+            if cand.is_file():
+                openssl_bin = str(cand)
+    assert openssl_bin is not None, "OpenSSL is required to generate the local TLS test certificate"
     cert_dir.mkdir(parents=True, exist_ok=True)
     cert_file = cert_dir / "server.pem"
     key_file = cert_dir / "server.key"
-    proc = subprocess.run(
-        [
+    config_file = cert_dir / "openssl.cnf"
+    # Some OpenSSL builds ship a default config path from their build machine.
+    config_file.write_text("[req]\ndistinguished_name = dn\n[dn]\n", encoding="utf-8")
+    proc = run_owned(ProcessSpec(
+        argv=(
             openssl_bin,
             "req",
+            "-config",
+            str(config_file),
             "-x509",
             "-newkey",
             "rsa:2048",
@@ -75,13 +85,10 @@ def _make_self_signed_cert(cert_dir: Path, cn: str = "127.0.0.1", san: str = "IP
             f"/CN={cn}",
             "-addext",
             f"subjectAltName={san}",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        pytest.skip(f"openssl cert gen failed: {proc.stderr.strip()}")
+        ),
+        deadline=Deadline.from_timeout(5.0),
+    ))
+    assert proc.outcome is OutcomeState.SUCCEEDED, proc.stderr.decode(errors="replace")
     return cert_file, key_file
 
 
@@ -93,12 +100,14 @@ def _make_self_signed_cert(cert_dir: Path, cn: str = "127.0.0.1", san: str = "IP
 @pytest.mark.tier1
 def test_codex2_https_proxy_not_prerejected_and_emits_actionable_hint_on_protocol_failure(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Codex #2: Do not pre-reject https:// proxies; attach sanitized hint ONLY on TLS/EOF/protocol failure."""
     proxy_password = "ProxySecret" + "99!"
+    origin = "origin.example"
 
     # (a) https:// proxy pointing to plain HTTP CONNECT proxy succeeds (not pre-rejected!)
-    cert_file, key_file = _make_self_signed_cert(tmp_path / "proxy_ok", cn="example.com", san="DNS:example.com")
+    cert_file, key_file = _make_self_signed_cert(tmp_path / "proxy_ok", cn=origin, san=f"DNS:{origin}")
     srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     srv_ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
 
@@ -134,12 +143,15 @@ def test_codex2_https_proxy_not_prerejected_and_emits_actionable_hint_on_protoco
     t_ok = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
     t_ok.start()
     try:
-        env_ok = {"HTTPS_PROXY": f"https://127.0.0.1:{proxy_port}"}
-        assert core_net.resolve_proxies_for_url("https://example.com/ok", env=env_ok) == {
-            "https": f"https://127.0.0.1:{proxy_port}"
-        }
-        opener_ok = core_net.build_outbound_opener(ca_bundle=cert_file, env=env_ok)
-        with opener_ok.open("https://example.com/ok", timeout=5.0) as resp:
+        url = f"https://{origin}/ok"
+        proxy_url = f"https://127.0.0.1:{proxy_port}"
+        monkeypatch.setenv("HTTPS_PROXY", proxy_url)
+        monkeypatch.setenv("NO_PROXY", origin)
+        assert core_net.resolve_proxies_for_url(url) == {}
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+        assert core_net.resolve_proxies_for_url(url) == {"https": proxy_url}
+        opener_ok = core_net.build_outbound_opener(ca_bundle=cert_file)
+        with opener_ok.open(url, timeout=5.0) as resp:
             assert json.loads(resp.read().decode("utf-8")) == {"via": "https-scheme-connect-proxy"}
     finally:
         proxy_srv.shutdown()
@@ -147,51 +159,39 @@ def test_codex2_https_proxy_not_prerejected_and_emits_actionable_hint_on_protoco
         t_ok.join(timeout=2.0)
 
     # (b) https:// proxy returning TLS alert (BadStatusLine) attaches exact hint & strips credentials
-    tls_alert_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    tls_alert_sock.bind(("127.0.0.1", 0))
-    tls_alert_sock.listen(4)
-    alert_port = int(tls_alert_sock.getsockname()[1])
+    class _TlsAlertProxy(http.server.BaseHTTPRequestHandler):
+        def do_CONNECT(self) -> None:
+            self.wfile.write(b"\x15\x03\x01\x00\x02\x02\x28")
 
-    def _serve_tls_alert() -> None:
-        try:
-            conn, _ = tls_alert_sock.accept()
-            with conn:
-                conn.recv(4096)
-                conn.sendall(b"\x15\x03\x01\x00\x02\x02\x28")
-        except OSError:
-            return
-
-    t_alert = threading.Thread(target=_serve_tls_alert, daemon=True)
+    alert_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TlsAlertProxy)
+    alert_port = int(alert_server.server_address[1])
+    t_alert = threading.Thread(target=alert_server.serve_forever, daemon=True)
     t_alert.start()
     try:
-        env_alert = {"HTTPS_PROXY": f"https://alice:{proxy_password}@127.0.0.1:{alert_port}"}
-        opener_alert = core_net.build_outbound_opener(env=env_alert)
+        url = f"https://{origin}/fail"
+        monkeypatch.setenv("HTTPS_PROXY", f"https://alice:{proxy_password}@127.0.0.1:{alert_port}")
+        opener_alert = core_net.build_outbound_opener()
         with pytest.raises(urllib.error.URLError) as err_info:
-            opener_alert.open("https://example.com/fail", timeout=5.0)
+            opener_alert.open(url, timeout=5.0)
         msg = str(err_info.value)
         assert "HTTPS_PROXY=http://..." in msg, f"Missing HTTP CONNECT proxy hint: {msg}"
         assert "curl" in msg and "--airgap" in msg, f"Missing TLS-to-proxy escape hint: {msg}"
         assert proxy_password not in msg, f"Proxy credentials leaked in error: {msg}"
         assert f"127.0.0.1:{alert_port}" in msg
 
-        # Also verify classify_network_failure attaches hint for https:// proxy, and NOT for http:// proxy
-        classified_https = core_net.classify_network_failure(
-            http.client.BadStatusLine("\x15\x03\x01"),
-            url="https://example.com/fail",
-            env=env_alert,
-        )
+        protocol_error = err_info.value.__cause__
+        assert isinstance(protocol_error, http.client.BadStatusLine)
+        classified_https = core_net.classify_network_failure(protocol_error, url=url)
         blob_https = json.dumps(classified_https.to_dict())
         assert "HTTPS_PROXY=http://..." in blob_https
         assert proxy_password not in blob_https
 
-        classified_http = core_net.classify_network_failure(
-            ConnectionResetError("peer reset"),
-            url="https://example.com/fail",
-            env={"HTTPS_PROXY": f"http://127.0.0.1:{alert_port}"},
-        )
+        monkeypatch.setenv("HTTPS_PROXY", f"http://127.0.0.1:{alert_port}")
+        classified_http = core_net.classify_network_failure(protocol_error, url=url)
         assert "HTTPS_PROXY=http://..." not in json.dumps(classified_http.to_dict())
     finally:
-        tls_alert_sock.close()
+        alert_server.shutdown()
+        alert_server.server_close()
         t_alert.join(timeout=2.0)
 
 
@@ -279,6 +279,9 @@ def test_codex3_respects_user_git_ssl_override_and_explicit_insecure_tls_opt_in(
             strict_ctx = core_net.build_ssl_context(env={})
             assert strict_ctx.verify_mode == ssl.CERT_REQUIRED
             assert strict_ctx.check_hostname is True
+            with pytest.raises(urllib.error.URLError) as strict_error:
+                core_net.build_outbound_opener(env={}).open(url, timeout=5.0)
+            assert isinstance(strict_error.value.reason, ssl.SSLCertVerificationError)
 
             with trace_operation("test_ssl_opt_in_insecure"):
                 insec_ctx = core_net.build_ssl_context(env={"MINDIE_INSECURE_TLS": "1"})
@@ -308,101 +311,88 @@ def test_codex3_respects_user_git_ssl_override_and_explicit_insecure_tls_opt_in(
 # ---------------------------------------------------------------------------
 
 
+def _write_candidate_wheel(wheelhouse: Path) -> None:
+    dist_info = "mindie_agent-0.2.0.dist-info"
+    files = {
+        "mindie_agent/__init__.py": b'__version__ = "0.2.0"\n',
+        f"{dist_info}/METADATA": b"Metadata-Version: 2.1\nName: mindie-agent\nVersion: 0.2.0\n",
+        f"{dist_info}/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+    }
+    record_path = f"{dist_info}/RECORD"
+    records = []
+    with ZipFile(wheelhouse / "mindie_agent-0.2.0-py3-none-any.whl", "w") as wheel:
+        for path, content in files.items():
+            wheel.writestr(path, content)
+            digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=")
+            records.append(f"{path},sha256={digest.decode('ascii')},{len(content)}\n")
+        wheel.writestr(record_path, "".join(records) + f"{record_path},,\n")
+
+
 @pytest.mark.tier1
 def test_codex4_airgap_clears_pip_env_and_isolates_pip_conf_while_online_preserves_it(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Codex #4: --airgap clears PIP_FIND_LINKS/INDEX_URL/EXTRA_INDEX_URL/REQUIREMENT/CONSTRAINT + PIP_CONFIG_FILE=devnull."""
-    # First verify core.process ProcessSpec.env_unset genuinely removes inherited env vars in real subprocess
-    monkeypatch.setenv("PIP_FIND_LINKS", "https://corp.invalid/wheels")
-    monkeypatch.setenv("PIP_INDEX_URL", "https://corp.invalid/simple")
-    monkeypatch.setenv("PIP_EXTRA_INDEX_URL", "https://corp.invalid/extra")
-    monkeypatch.setenv("PIP_REQUIREMENT", str(tmp_path / "missing-req.txt"))
-    monkeypatch.setenv("PIP_CONSTRAINT", str(tmp_path / "missing-con.txt"))
-    monkeypatch.setenv("PIP_CONFIG_FILE", str(tmp_path / "corp-pip.conf"))
+    """Codex #4: air-gap pip ignores corporate requirements and config while online pip honors them."""
+    for key in tuple(os.environ):
+        if key.upper().startswith("PIP_"):
+            monkeypatch.delenv(key)
+
+    pip_env = {
+        "PIP_FIND_LINKS": (tmp_path / "corporate-wheels").as_uri(),
+        "PIP_INDEX_URL": "https://packages.example/simple",
+        "PIP_EXTRA_INDEX_URL": "https://packages.example/extra",
+        "PIP_REQUIREMENT": str(tmp_path / "missing-req.txt"),
+        "PIP_CONSTRAINT": str(tmp_path / "missing-con.txt"),
+    }
+    for key, value in pip_env.items():
+        monkeypatch.setenv(key, value)
+    pip_log = tmp_path / "corporate-pip.log"
+    pip_config = tmp_path / "corporate-pip.conf"
+    pip_config.write_text(f"[global]\nlog = {pip_log}\n", encoding="utf-8")
+    monkeypatch.setenv("PIP_CONFIG_FILE", str(pip_config))
 
     proc_out = run_owned(
         ProcessSpec(
             argv=(
                 sys.executable,
                 "-c",
-                "import json, os; print(json.dumps({k: os.environ.get(k) for k in "
-                "('PIP_FIND_LINKS','PIP_INDEX_URL','PIP_EXTRA_INDEX_URL','PIP_REQUIREMENT','PIP_CONSTRAINT','PIP_CONFIG_FILE')}))",
+                "import json, os, sys; print(json.dumps({key: os.getenv(key) for key in sys.argv[1:]}))",
+                *pip_env,
+                "PIP_CONFIG_FILE",
             ),
             deadline=Deadline.from_timeout(10.0),
             env_overrides=(("PIP_CONFIG_FILE", os.devnull),),
-            env_unset=("PIP_FIND_LINKS", "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_REQUIREMENT", "PIP_CONSTRAINT"),
+            env_unset=tuple(pip_env),
         )
     )
     assert proc_out.outcome is OutcomeState.SUCCEEDED
-    child_env = json.loads(proc_out.stdout.decode("utf-8"))
-    for k in ("PIP_FIND_LINKS", "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_REQUIREMENT", "PIP_CONSTRAINT"):
-        assert child_env[k] is None, f"{k} was not unset in child env: {child_env}"
-    assert child_env["PIP_CONFIG_FILE"] == os.devnull
+    assert json.loads(proc_out.stdout) == dict.fromkeys(pip_env) | {"PIP_CONFIG_FILE": os.devnull}
 
-    # Now verify updater.build_candidate_slot(..., no_uv=True, airgap=True vs False)
     wh_dir = tmp_path / "wh"
     wh_dir.mkdir()
-    (wh_dir / "mindie_agent-0.2.0-py3-none-any.whl").write_bytes(b"PK")
-
-    captured_specs: list[ProcessSpec] = []
-
-    def _recording_run_owned(spec: ProcessSpec) -> ProcessOutcome:
-        captured_specs.append(spec)
-        if len(spec.argv) >= 4 and spec.argv[1:3] == ('-m', 'venv'):
-            venv_dir = Path(spec.argv[3])
-            pkg_dir = venv_dir / 'lib' / 'python3.12' / 'site-packages' / 'mindie_agent'
-            pkg_dir.mkdir(parents=True, exist_ok=True)
-            (pkg_dir / '__init__.py').write_text('__version__ = "0.2.0"\n', encoding='utf-8')
-        return ProcessOutcome(
-            outcome=OutcomeState.SUCCEEDED,
-            exit_code=0,
-            stdout=b"",
-            stderr=b"",
-            stdout_truncated=False,
-            stderr_truncated=False,
-            timed_out=False,
-            cancelled=False,
-            elapsed_ms=1.0,
-        )
-
-    monkeypatch.setattr(updater, "run_owned", _recording_run_owned)
-
-    # Airgap=True: clears all 5 PIP_* vars via env_unset AND sets PIP_CONFIG_FILE=os.devnull
-    captured_specs.clear()
-    updater.build_candidate_slot(
+    _write_candidate_wheel(wh_dir)
+    _, slot_dir = updater.build_candidate_slot(
         data_home=tmp_path / "data_airgap",
         wheelhouse_dir=wh_dir,
         version="0.2.0",
         no_uv=True,
         airgap=True,
-        index_url="https://corp.invalid/simple",
+        index_url=pip_env["PIP_INDEX_URL"],
     )
-    pip_specs = [s for s in captured_specs if "pip" in s.argv]
-    assert pip_specs, f"Expected pip invocation, got {captured_specs}"
-    air_spec = pip_specs[-1]
-    air_overrides = dict(air_spec.env_overrides)
-    assert air_overrides.get("PIP_CONFIG_FILE") == os.devnull
-    assert "PIP_INDEX_URL" not in air_overrides
-    for key in ("PIP_FIND_LINKS", "PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL", "PIP_REQUIREMENT", "PIP_CONSTRAINT"):
-        assert key in air_spec.env_unset, f"Expected {key} in env_unset under --airgap: {air_spec.env_unset}"
+    assert updater.probe_slot_interpreter(slot_dir, expected_version="0.2.0").ok
+    assert not pip_log.exists()
 
-    # Airgap=False (non-airgap): respects corporate pip.conf & PIP_* env vars
-    captured_specs.clear()
-    updater.build_candidate_slot(
-        data_home=tmp_path / "data_online",
-        wheelhouse_dir=wh_dir,
-        version="0.2.0",
-        no_uv=True,
-        airgap=False,
-    )
-    online_pip_specs = [s for s in captured_specs if "pip" in s.argv]
-    assert online_pip_specs
-    online_spec = online_pip_specs[-1]
-    online_overrides = dict(online_spec.env_overrides)
-    assert "PIP_CONFIG_FILE" not in online_overrides
-    assert "PIP_FIND_LINKS" not in online_spec.env_unset
+    with pytest.raises(PreconditionError, match=r"missing-(req|con)\.txt") as online_error:
+        updater.build_candidate_slot(
+            data_home=tmp_path / "data_online",
+            wheelhouse_dir=wh_dir,
+            version="0.2.0",
+            no_uv=True,
+            airgap=False,
+        )
+    assert online_error.value.error_code == "SLOT_BUILD_FAILED"
+    assert pip_log.is_file()
 
 
 # ---------------------------------------------------------------------------
@@ -524,49 +514,35 @@ def test_codex6_channel_sanitizes_credentials_and_signed_tokens_on_all_error_pat
 
 
 @pytest.mark.tier1
+@pytest.mark.parametrize("expired", [False, True], ids=["connection-refused", "deadline-expired"])
 def test_rc3a_updater_check_for_update_last_error_is_json_serializable_str(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    expired: bool,
 ) -> None:
     """RC3A-UPDATER-REDACT-TUPLE-004: last_error must be plain str (never RedactionResult tuple)."""
-    timeout_password = "TopSecretToken" + "99"
-
-    data_home = tmp_path / "data"
+    query_secret = "SignedValue" + "99"
     cache_home = tmp_path / "cache"
+    # Hold the port without listening so the kernel refuses connections and the port cannot be reused.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed_port:
+        closed_port.bind(("127.0.0.1", 0))
+        port = closed_port.getsockname()[1]
+        result = updater.check_for_update(
+            channel_url=f"https://127.0.0.1:{port}/release.json?token={query_secret}",
+            data_home=tmp_path / "data",
+            cache_home=cache_home,
+            force=True,
+            deadline=Deadline.from_timeout(0.0 if expired else 5.0, cleanup_grace_s=0.0),
+        )
 
-    # (a) ChannelError path
-    missing_uri = (tmp_path / "does-not-exist-release-channel.json").as_uri()
-    res_err = updater.check_for_update(
-        channel_url=missing_uri,
-        data_home=data_home,
-        cache_home=cache_home,
-        allow_file_url=True,
-        force=True,
-    )
-    assert res_err.ok is False
-    assert isinstance(res_err.error, str), f"Expected str error, got {type(res_err.error)}: {res_err.error!r}"
-    assert isinstance(res_err.state.last_error, str), (
-        f"Expected str state.last_error, got {type(res_err.state.last_error)}: {res_err.state.last_error!r}"
-    )
-    dumped = json.dumps({"ok": res_err.ok, "error": res_err.error, "last_error": res_err.state.last_error})
-    assert isinstance(json.loads(dumped)["last_error"], str)
+    assert result.ok is False
+    assert isinstance(result.error, str)
+    assert result.state is not None
+    assert isinstance(result.state.last_error, str)
+    assert result.error == result.state.last_error
+    expected_prefix = "timeout:Download deadline expired" if expired else "Network error fetching"
+    assert result.error.startswith(expected_prefix)
+    dumped = json.dumps({"ok": result.ok, "error": result.error, "last_error": result.state.last_error})
+    assert query_secret not in dumped
+    assert json.loads(dumped)["last_error"] == result.error
     reloaded = updater.read_update_state(cache_home=cache_home)
-    assert reloaded is not None and isinstance(reloaded.last_error, str) and reloaded.last_error
-
-    # (b) TimeoutError path (including secret redaction)
-    def _raise_timeout(*_a: Any, **_kw: Any) -> Any:
-        raise TimeoutError(f"timed out contacting https://alice:{timeout_password}@mirror.example/ch.json")
-
-    monkeypatch.setattr(updater, "fetch_release_channel", _raise_timeout)
-    res_to = updater.check_for_update(
-        channel_url="https://mirror.example/ch.json",
-        data_home=data_home,
-        cache_home=cache_home,
-        force=True,
-    )
-    assert res_to.ok is False
-    assert isinstance(res_to.error, str)
-    assert isinstance(res_to.state.last_error, str)
-    assert timeout_password not in res_to.state.last_error
-    dumped_to = json.dumps({"ok": res_to.ok, "error": res_to.error, "last_error": res_to.state.last_error})
-    assert "timeout:" in json.loads(dumped_to)["last_error"]
+    assert reloaded is not None and reloaded.last_error == result.error

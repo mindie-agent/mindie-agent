@@ -1,84 +1,54 @@
 groups:
-- - 显存
-  - 内存
-  - hbm
-  - oom
-  - memory
-- - 图模式
-  - 静态图
-  - 捕获
-  - aclgraph
-  - graph
-  - capture
-- - 量化
-  - quant
-  - quantization
-  - w8a8
-  - mxfp8
-  - modelslim
-  - msmodelslim
-- - 通信
-  - 集合通信
-  - hccl
-  - allreduce
-  - allgather
-  - reducescatter
-  - communication
-- - 算子
-  - 核函数
-  - operator
-  - kernel
-  - ascendc
-  - tiling
-- - 性能
-  - 时延
-  - 吞吐
-  - latency
-  - throughput
-  - profiling
-  - msprof
-- - 精度
-  - 误差
-  - 溢出
-  - precision
-  - accuracy
-  - nan
-  - overflow
-- - 缓存
-  - kvcache
-  - cache
-  - prefixcache
-- - 并行
-  - 张量并行
-  - 流水线
-  - 专家并行
-  - parallel
-  - pipeline
-  - tp
-  - pp
-  - ep
-- - 多缓冲
-  - 双缓冲
-  - multibuffer
-  - doublebuffer
-  - ub
-- - 预填充
-  - 解码
-  - 分离部署
-  - prefill
-  - decode
-  - pd
-- - 编译
-  - 图编译
-  - compile
-  - jit
-  - torchair
-- - 融合
-  - 融合算子
-  - fusion
-  - fused
-- - 对齐
-  - 内存对齐
-  - alignment
-  - fractal
-  - nz
+- [显存, hbm]
+- [内存溢出, 显存不足, oom]
+- [图模式, graph]
+- [图捕获, 捕获, capture]
+- [静态图, aclgraph]
+- [量化, quantization]
+- [集合通信, collective]
+- [通信, communication]
+- [超时, timeout]
+- [算子, operator]
+- [核函数, kernel]
+- [性能, performance]
+- [时延, latency]
+- [吞吐, throughput]
+- [精度, precision]
+- [误差, accuracy]
+- [缓存, cache]
+- [张量并行, tp]
+- [流水线, pipeline]
+- [专家并行, ep]
+- [双缓冲, doublebuffer]
+- [预填充, prefill]
+- [解码, decode, decoding]
+- [分离部署, disaggregation]
+- [图编译, compile]
+- [融合, fusion, fused]
+- [内存对齐, alignment]
+- [双芯粒, 双晶粒, 双die, dual-die]
+- [拓扑, topology]
+- [卡号, phy-id]
+- [映射, mapping]
+- [投机解码, speculative]
+- [线性注意力, linear-attention]
+- [门控增量, gated-delta]
+- [专家负载均衡, eplb]
+- [吸收矩阵, absorb]
+- [采集开销, overhead]
+- [首个根因, causal]
+- [流资源不足, stream-resource]
+directions:
+  上下文并行: [context, parallelism]
+  吸收矩阵: [absorb, absorption]
+  投机解码: [speculative, decode]
+  预填充上下文并行: [pcp, prefill, context, parallelism]
+  解码上下文并行: [dcp, decode, context, parallelism]
+  线性注意力: [linear, attention]
+  门控增量: [gated, delta]
+  双: [dual]
+  采集开销: [capture, overhead]
+  首个根因: [first, causal]
+  "950": [ascend950]
+  专家负载均衡: [expert, load, balance, balancing]
+  集合通信: [hccl, collective]

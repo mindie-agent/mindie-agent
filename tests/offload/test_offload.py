@@ -39,12 +39,12 @@ from mindie_agent.core.api import (
     ProcessSpec,
     run_owned,
 )
+from mindie_agent.core.io import sha256_file
 from mindie_agent.offload import (
     LocalProbeSnapshot,
     LocalRamCircuitBreakerError,
     OffloadPolicy,
     OffloadRoutingError,
-    RemoteExecResult,
     RemoteHostCandidate,
     WheelSyncError,
     WorkloadTier,
@@ -66,7 +66,7 @@ from mindie_agent.offload import (
     validate_zero_raw_pull_transfer,
 )
 from mindie_agent.offload import executor as ex
-from mindie_agent.remote.artifact_stream import ArtifactPushResult
+from tests.offload.test_executor_hardening import LocalStaging
 
 
 def _sample_lease_dict(*, gang: bool = False) -> dict[str, Any]:
@@ -425,15 +425,29 @@ def test_route_t2_heavy_and_zero_raw_pull_and_t3_lease_injection(tmp_path: Path)
     assert inj.allowed_phy_ids == (4, 5)
 
 
+def _require_c11_compiler() -> Path:
+    from mindie_agent.sim.prediction.runtime import accel_build
+
+    compiler, _ = accel_build.discover_compiler()
+    if compiler is None:
+        pytest.skip("Requires a C11 compiler for the cold-cache toolchain check")
+    return compiler
+
+
 @pytest.mark.tier1
 def test_sim11_public_report_accepts_confirmed_python_and_refuses_build_only(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from mindie_agent.sim import runtime_advisor
     from mindie_agent.sim.prediction.runtime import accel_build
 
-    # Supply the build-layer observation while exercising the public Sim advisor and Offload doctor.
-    monkeypatch.setattr(accel_build, "build_accel", lambda **_: {"ok": False, "reason": "compiler missing"})
+    monkeypatch.setenv("MINDIE_CACHE_HOME", str(tmp_path / "sim-cache"))
+    compiler = _require_c11_compiler()
+    monkeypatch.setenv("MINDIE_SIM_CC", str(compiler))
+    status = accel_build.build_accel(check_only=True)
+    assert status["ok"] is True and status["toolchain_ready"] is True
+    assert status["library_ready"] is False and status["reason"] == "library_not_built"
+
     report = collect_doctor_readiness(sim_runtime_advisor=runtime_advisor)
     assert report.ok is False
     assert report.execution_backend == "python_fallback"
@@ -441,9 +455,12 @@ def test_sim11_public_report_accepts_confirmed_python_and_refuses_build_only(
     assert report.severity == "warn"
     assert "c11_accel_unavailable" in report.reasons
 
-    monkeypatch.setattr(accel_build, "build_accel", lambda **_: {"ok": True})
-    with pytest.raises(OffloadRoutingError) as exc_info:
-        run_fixed_sim_doctor_report(runtime_advisor)
+    class BuildStatusAdvisor:
+        def doctor_report(self, *, compile_accel: bool) -> dict:
+            return {"runtime_environment": accel_build.build_accel(check_only=not compile_accel)}
+
+    with pytest.raises(OffloadRoutingError, match="execution and C11 ABI evidence") as exc_info:
+        run_fixed_sim_doctor_report(BuildStatusAdvisor())
     assert exc_info.value.error_code == "SIM_READINESS_UNCONFIRMED"
 
 
@@ -556,7 +573,7 @@ def test_execute_offloaded_local_sets_sim_zero_device_context(tmp_path: Path) ->
     assert json.loads(out_json.read_text(encoding="utf-8")) == {"zctx": "1"}
 
 @pytest.mark.tier1
-def test_wheel_sync_all_three_modes_and_isolated_smoke(tmp_path: Path) -> None:
+def test_wheel_sync_all_three_modes_and_isolated_smoke(tmp_path: Path, local_staging: LocalStaging) -> None:
     src_root = tmp_path / "prof_repo"
     pkg = src_root / "mindie_agent"
     for rel in (
@@ -568,8 +585,6 @@ def test_wheel_sync_all_three_modes_and_isolated_smoke(tmp_path: Path) -> None:
         "profiler/bench/__init__.py",
         "profiler/bench/operators.py",
         "profiler/bench/observations.py",
-        "profiler/memory/__init__.py",
-        "profiler/memory/memory_profile.py",
         "profiler/abi/__init__.py",
         "profiler/abi/op_api_registry.py",
         "profiler/data/ascend_op_abi_registry.json",
@@ -579,7 +594,7 @@ def test_wheel_sync_all_three_modes_and_isolated_smoke(tmp_path: Path) -> None:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text('{"schema": "mindie-op-abi-registry/3"}\n' if rel.endswith(".json") else "VALUE = 1\n", encoding="utf-8")
     (src_root / "pyproject.toml").write_text(
-        '[project]\nname = "mindie-agent"\ndependencies = []\n', encoding="utf-8"
+        '[project]\nname = "mindie-agent"\ndependencies = ["PyYAML>=6.0,<7", "packaging>=24.0"]\n', encoding="utf-8"
     )
     # Put __pycache__ file to confirm it's excluded.
     (pkg / "__pycache__").mkdir()
@@ -635,103 +650,65 @@ def test_wheel_sync_all_three_modes_and_isolated_smoke(tmp_path: Path) -> None:
 
     expected_digest = ex._compute_local_package_tree_digest("mindie-profiler", source_root=src_root)
 
-    def probe(installed, *, pip):
-        return RemoteExecResult(True, 0, json.dumps({
-            "installed_ver": installed,
-            "has_module": installed is not None,
-            "has_pip": pip,
-            "has_venv": True,
-            "missing_runtime_deps": [],
-            "python_version_info": [3, 12, 0],
-        }), "")
+    base_python = local_staging.create_python("with-pip", with_pip=True)
+    sync_options = {
+        "target_host": "ascend.example",
+        "remote_runner": local_staging.run,
+        "push_file_fn": local_staging.push,
+        "discover_python": False,
+    }
 
-    def smoke(digest=None):
-        return RemoteExecResult(True, 0, json.dumps({
-            "ok": True, "version": "0.2.0", "digest": digest,
-        }), "")
-
-    # Mode 1: already_compatible (0 pushes).
-    pushes: list[str] = []
-
-    def fake_push(host: str, local_p: Path, remote_p: str) -> ArtifactPushResult:
-        pushes.append(remote_p)
-        return ArtifactPushResult(local_p.name, remote_p, local_p.stat().st_size, "a" * 64, False, "rpc_bin")
-
-    def compat_runner(host: str, cmd: str, cwd: str | None, timeout_s: float) -> RemoteExecResult:
-        if "importlib.metadata.version" in cmd:
-            return probe("0.2.0", pip=True)
-        return smoke()
-
-    r_compat = sync_remote_package(
-        "mindie-profiler",
-        ">=0.2.0,<1.0",
-        target_host="asc-01",
-        remote_runner=compat_runner,
-        require_exact_digest=False,
-        push_file_fn=fake_push,
+    installed = sync_remote_package(
+        "mindie-profiler", source_root=src_root, python_bin=str(base_python), **sync_options,
     )
-    assert r_compat.mode == "already_compatible"
-    assert r_compat.import_smoke_passed is True
-    assert pushes == []
+    assert installed.mode == "wheel_installed"
+    assert installed.remote_pythonpath is None
+    assert installed.import_smoke_passed is True
+    assert installed.remote_python_bin is not None
+    installed_python = Path(installed.remote_python_bin)
+    assert installed_python.is_file()
+    assert installed_python.is_relative_to(local_staging.home)
+    wheels = local_staging.uploads.copy()
+    assert len(wheels) == 3  # Unified wheel and its two offline dependencies.
+    unified_wheel, = (wheel for wheel in wheels if wheel.name.startswith("mindie_agent-"))
+    assert installed.wheel_sha256 == sha256_file(unified_wheel)
 
-    # Mode 2: wheel_installed (has_pip=True, not installed).
-    def pip_runner(host: str, cmd: str, cwd: str | None, timeout_s: float) -> RemoteExecResult:
-        if "importlib.metadata.version" in cmd:
-            return probe(None, pip=True)
-        if "pip install --no-deps --no-index" in cmd:
-            return RemoteExecResult(True, 0, "Successfully installed", "")
-        return smoke(expected_digest)
-
-    r_whl = sync_remote_package(
-        "mindie-profiler",
-        ">=0.2.0,<1.0",
-        target_host="asc-01",
-        source_root=src_root,
-        package_version="0.2.0",
-        remote_runner=pip_runner,
-        push_file_fn=fake_push,
+    compatible = sync_remote_package(
+        "mindie-profiler", ">=0.2.0,<1.0", python_bin=str(installed_python),
+        require_exact_digest=False, **sync_options,
     )
-    assert r_whl.mode == "wheel_installed"
-    assert r_whl.wheel_sha256 is not None and len(r_whl.wheel_sha256) == 64
-    assert r_whl.remote_pythonpath is None
-    assert len(pushes) == 1
+    assert compatible.mode == "already_compatible"
+    assert compatible.installed_version == "0.2.0"
+    assert compatible.import_smoke_passed is True
+    assert local_staging.uploads == wheels
 
-    # Mode 3: source_tree_fallback (has_pip=False, closed container).
-    def nopip_runner(host: str, cmd: str, cwd: str | None, timeout_s: float) -> RemoteExecResult:
-        if "importlib.metadata.version" in cmd:
-            return probe(None, pip=False)
-        if "tar -xzf" in cmd:
-            return RemoteExecResult(True, 0, f"/tmp/mindie-agent-cache/staged/mindie-profiler-0.2.0-{expected_digest[:12]}", "")
-        return smoke(expected_digest)
-
-    r_src = sync_remote_package(
-        "mindie-profiler",
-        ">=0.2.0,<1.0",
-        target_host="asc-01",
-        source_root=src_root,
-        package_version="0.2.0",
-        remote_runner=nopip_runner,
-        push_file_fn=fake_push,
+    tar_host = LocalStaging(tmp_path / "no-pip-host")
+    no_pip_python = tar_host.create_python("without-pip", with_pip=False)
+    staged = sync_remote_package(
+        "mindie-profiler", source_root=src_root, python_bin=str(no_pip_python),
+        target_host="no-pip.example", remote_runner=tar_host.run, push_file_fn=tar_host.push,
+        discover_python=False,
     )
-    assert r_src.mode == "source_tree_fallback"
-    assert r_src.remote_pythonpath == f"/tmp/mindie-agent-cache/staged/mindie-profiler-0.2.0-{expected_digest[:12]}"
-    assert r_src.import_smoke_passed is True
+    stage_path = tar_host.home / ".cache" / "mindie-agent" / "staged" / f"mindie-profiler-0.2.0-{expected_digest[:12]}"
+    assert staged.mode == "source_tree_fallback"
+    assert staged.remote_pythonpath == str(stage_path)
+    assert staged.import_smoke_passed is True
+    archive, = tar_host.uploads
+    assert staged.wheel_sha256 == sha256_file(archive)
+    asset = Path("mindie_agent/profiler/data/ascend_op_abi_registry.json")
+    assert (stage_path / asset).read_bytes() == (src_root / asset).read_bytes()
 
-    # Smoke failure raises WheelSyncError.
-    def failing_smoke(host: str, cmd: str, cwd: str | None, timeout_s: float) -> RemoteExecResult:
-        if "importlib.metadata.version" in cmd:
-            return probe("0.2.0", pip=True)
-        return RemoteExecResult(False, 1, "", 'ModuleNotFoundError: mindie_agent.profiler.bench')
-
-    with pytest.raises(WheelSyncError):
+    # Drop a required module from the real installation while preserving version metadata.
+    modules = installed_python.parent.parent.glob("lib/python*/site-packages/mindie_agent/profiler/bench/operators.py")
+    operators, = modules
+    operators.unlink()
+    with pytest.raises(WheelSyncError) as failed:
         sync_remote_package(
-            "mindie-profiler",
-            ">=0.2.0,<1.0",
-            target_host="asc-01",
-            remote_runner=failing_smoke,
-            require_exact_digest=False,
-            push_file_fn=fake_push,
+            "mindie-profiler", python_bin=str(installed_python),
+            require_exact_digest=False, **sync_options,
         )
+    assert failed.value.error_code == "REMOTE_SMOKE_FAILED"
+    assert local_staging.uploads == wheels
 
     assert "torch" not in sys.modules
     assert "torch_npu" not in sys.modules

@@ -35,6 +35,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Literal
 
+from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.outcome import iter_causal_chain
 from mindie_agent.core.redact import has_redaction_findings
 from mindie_agent.diagnostics.api import ExceptionEvidence, StackFrameEvidence
@@ -92,7 +93,8 @@ def _lexical_subpath(child: str, root: str) -> str | None:
 
     try:
         common = os.path.commonpath([norm_child, norm_root])
-    except ValueError:
+    except ValueError as exc:
+        record_degraded("evidence_path_comparison_failed", type(exc).__name__)
         return None
     if common != norm_root:
         return None

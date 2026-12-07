@@ -10,12 +10,13 @@
 
 """Bounded JSON and JSONL readers for public wire ingress."""
 
+from __future__ import annotations
+
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import BinaryIO, Literal
 
 from mindie_agent.contracts.errors import CodecError
-
 
 MAX_JSONL_BYTES = 512 << 20
 MAX_JSONL_ROW_BYTES = 4 << 20

@@ -29,6 +29,7 @@ from typing import Any
 from mindie_agent.contracts.digest import canonical_bytes, canonical_sha256
 from mindie_agent.core.io import safe_read_bounded
 from mindie_agent.core.outcome import PreconditionError
+from mindie_agent.profiler.sources import _dfx_trace
 
 from .compare_acceptance_contract import (
     _close,
@@ -49,13 +50,15 @@ STRUCTURE_BASIS = "structure.operator_sequence"
 def _canon(value: Any) -> str | None:
     try:
         return canonical_bytes(value).decode("ascii")
-    except (TypeError, ValueError, RecursionError):
+    except (TypeError, ValueError, RecursionError) as exc:
+        _dfx_trace.record_degraded("comparison_canonicalization_failed", str(exc))
         return None
 
 def _hash(value: Any) -> str | None:
     try:
         return canonical_sha256(value)
-    except (TypeError, ValueError, RecursionError):
+    except (TypeError, ValueError, RecursionError) as exc:
+        _dfx_trace.record_degraded("comparison_digest_failed", str(exc))
         return None
 
 def _lim(code: str, message: str, **extra: Any) -> dict[str, Any]:

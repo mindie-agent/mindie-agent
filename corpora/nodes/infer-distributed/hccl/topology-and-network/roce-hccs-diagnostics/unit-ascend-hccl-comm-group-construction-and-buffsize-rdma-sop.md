@@ -24,7 +24,7 @@ provenance:
   source_digest: d6c40aa1ba022f59bcc69f94a43215e9f01f4bdb22fe4627a493db48c4376def
   source_locator: https://gitcode.com/cann/cannbot-knowledge/blob/be5882ef29fa9943305085652d2025a038ba491c/knowledge/model/inference/runbooks/compilation/hccl_comm_group_construction_pitfalls.md
   source_type: curated_repo
-revision: 3
+revision: 4
 schema: mindie-graded-unit/1
 status: active
 supersedes: []
@@ -33,7 +33,8 @@ title: Ascend HCCL Communicator Group Construction, HCCL_BUFFSIZE Sizing, and PD
   RDMA Budget SOP
 triggers:
   error_signatures:
-  - 'EI0006: HCCL buffer size is too small'
+  - 'HCCL_BUFFSIZE is too SMALL or operator tiling/buffer-size error'
+  - 'EI0006: socket acquisition timeout during HCCL setup'
   - Notify wait timeout during first collective on sub-group
   - PD disaggregated KV transfer RDMA timeout under burst load
   - hcclCommInitRootInfo rank order mismatch across sub-groups
@@ -61,11 +62,10 @@ triggers:
 
 ### Step 2: Size `HCCL_BUFFSIZE` for MoE AllToAll & Multi-Communicator Workloads
 
-1. **Prevent `EI0006` (Buffer Too Small) and Silent Multi-Chunk Serialization**:
-   - Each active `HcclComm` allocates $2 \times \text{HCCL\_BUFFSIZE}$ (default `200 MB` per communicator) of NPU HBM for RDMA/SDMA staging.
-   - For MoE models using `npu_moe_distribute_dispatch` / `npu_moe_distribute_combine` or large-batch `AlltoAllV`, a single communication buffer must hold worst-case token routing imbalance:
-     $$\text{HCCL\_BUFFSIZE (MB)} \ge \left\lceil \frac{2 \times B_{\text{micro}} \times S_{\text{seq}} \times K_{\text{top}} \times H \times \text{sizeof(dtype)} \times \text{EP\_world\_size}}{1024^2} \right\rceil$$
-   - Set `export HCCL_BUFFSIZE=512` (or `768` for wide EP $\ge 32$) while auditing total HBM footprint across TP + DP + EP + PP communicators:
+1. **Prevent Undersized HCCL Buffers and Silent Multi-Chunk Serialization**:
+   - Each active `HcclComm` allocates $2 \times \text{HCCL\_BUFFSIZE}$ of NPU HBM (`HCCL_BUFFSIZE` defaults to `200 MB` per send/receive buffer, i.e., `~400 MB` total per communicator for the pair). Note that `EI0006` is a socket acquisition timeout in HCOMM; diagnose undersized buffers from operator buffer-size or tiling errors (such as `HCCL_BUFFSIZE is too SMALL`).
+   - For MoE models using `npu_moe_distribute_dispatch_v2` / `npu_moe_distribute_combine_v2` or large-batch `AlltoAllV`, compute the required buffer from the specific product, operator, and communication branch (for example, the `aclnnMoeDistributeDispatchV2` formula for worst-case token routing imbalance) rather than copying a fixed number across models.
+   - Audit total HBM footprint across TP + DP + EP + PP communicators before raising `HCCL_BUFFSIZE` (e.g., `512`–`768 MB` for wide EP):
      $$\text{Total HCCL HBM} \approx N_{\text{active\_comms}} \times 2 \times \text{HCCL\_BUFFSIZE}$$
 
 ### Step 3: Tune RoCE RDMA Retransmission Budget for PD-Disaggregated KV Transfer

@@ -20,21 +20,89 @@
 from __future__ import annotations
 
 import heapq
+from collections import defaultdict
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 
 from . import frontier
 from ._engine_hbm_bus import (
+    _HbmTaskRuntime,
     _split_uncoupled_hbm_bus_task,
     _task_needs_hbm_bus_split,
 )
-from .contracts import OccurrenceKey
+from .accel_runtime import NativeRuntime
+from .contracts import EngineObserver, OccurrenceKey
 from .engine_prepare import _STAGE_PREPARATION_CACHE_LIMIT
+from .engine_solo_step import _LiveStepRecord
 from .engine_types import (
-    Allocation, Event, ExecutionError, _Task, _binding_for, _memory_binding,
+    Allocation,
+    Event,
+    EventCallback,
+    ExecutionError,
+    _binding_for,
+    _memory_binding,
+    _MemoryField,
+    _MemoryGrant,
+    _Task,
     _units_to_mask,
 )
+from .state import RuntimeState, _OccurrenceMetrics
+
+_GRAPH_PERIODIC_OPAQUE_TASK_LIMIT = 256
 
 
-class _EngineLifecycleMixin:
+if TYPE_CHECKING:
+    from .accel_bridge import NativeBackend
+
+
+@runtime_checkable
+class _ReleaseByGeneration(Protocol):
+    def release_grant(
+        self, replica: int, name: str, *, generation: Slot[int], event: Slot[_MemoryField],
+    ) -> bool: ...
+
+
+@runtime_checkable
+class _LifecycleRuntime(NativeRuntime, _HbmTaskRuntime, Protocol):
+    """Live frontier and service callbacks required during task lifecycle changes."""
+
+
+class _EngineLifecycleMixin(RuntimeState):
+    if TYPE_CHECKING:
+        _accel: Slot[NativeBackend]
+        _wave_recorder: Slot[EngineObserver]
+        _live_read_step_rec: Slot[_LiveStepRecord]
+        _native_slots: dict[int, int]
+        _native_seqs: set[int]
+        _native_active: int
+        _hbm_accounting_serviced: dict[str, float]
+        _hbm_acct_live: int
+        _fifo_live: int
+        _inline_blocked: int
+        _partial_placed_live: dict[str, int]
+        _seen_floor_peaks: set[int]
+
+        def _is_live_fold_task(self, key: int, task: _Task) -> bool: ...
+        def task_uses_fifo(self, task: _Task) -> bool: ...
+        def task_blocks_native(self, task: _Task) -> bool: ...
+        def fifo_resource_names(self) -> frozenset[str]: ...
+        def _wake(self, event: Event, *, native: bool = False) -> None: ...
+        def _push_ready(self, key: int) -> None: ...
+        def resolve(self, event: Event) -> None: ...
+        def submit(
+            self, name: str, *, after: tuple[Event, ...], on_complete: EventCallback,
+        ) -> Event: ...
+
+    _limit_periodic_graph_snapshots = False
+
+    def _periodic_graph_snapshot_blocked(self) -> bool:
+        # Pending host and graph tasks carry absolute occurrence identities.
+        # Capturing a large tail at each tile boundary costs more than replay.
+        return (self._limit_periodic_graph_snapshots
+                and len(self._tasks) - len(self._periodic_tasks) > _GRAPH_PERIODIC_OPAQUE_TASK_LIMIT)
+
     def _can_allocate(self, task: _Task) -> bool:
         if not task.acquire and not task.allocation_demands:
             # No live buffer, no pool demand and no grant: admission is exact.
@@ -44,16 +112,16 @@ class _EngineLifecycleMixin:
             for item in task.acquire:
                 if item.name in allocs:
                     raise ExecutionError(f"allocation_already_live:{item.name}")
-        ledger = task.memory_ledger
+        ledger = task.memory_ledger.value if task.memory_ledger.present else None
         pools = task.memory_pools or self.memory_pools
-        prep = task.prepared
+        prep = task.prepared.value if task.prepared.present else None
         if (prep is not None
                 and (ledger is None or prep.acquire_pools.isdisjoint(pools))):
             p_masks = prep.pool_unit_masks
-            if p_masks is not None:
+            if p_masks.present:
                 pool_masks = self._pool_unit_masks
                 disjoint = True
-                for p_name, p_m in p_masks:
+                for p_name, p_m in p_masks.value:
                     if pool_masks.get(p_name, 0) & p_m:
                         disjoint = False
                         break
@@ -79,55 +147,41 @@ class _EngineLifecycleMixin:
                 return False
         if (ledger is not None and not task.memory_granted
                 and any(item.pool in pools for item in task.acquire)):
-            metadata = task.metadata
-            defaults = _memory_binding(metadata)
-            bindings = task.memory_bindings or {}
-            grants = []
+            defaults = _memory_binding(task.metadata)
+            bindings = task.memory_bindings.value_or({})
+            grants: list[dict[str, _MemoryField]] = []
             for item in task.acquire:
                 if item.pool not in pools:
                     continue
-                spec = {"name": item.name, "bytes": float(item.size)}
+                spec: dict[str, _MemoryField] = {"name": item.name, "bytes": float(item.size)}
                 spec.update(defaults)
                 override = _binding_for(item.name, bindings)
                 if override:
                     spec.update(override)
-                spec["stage"] = int(spec.get("stage", stage))
+                stage_value = spec.get("stage", stage)
+                if not isinstance(stage_value, (int, float, str)):
+                    raise ExecutionError(f"memory_grant_stage_invalid:{item.name}")
+                spec["stage"] = int(stage_value)
                 # A binding may declare the range/bytes in its own physical
                 # unit. Engine keeps the declared unit for T08 range checks and
                 # never silently rescales a caller's bytes.
                 spec.setdefault("replica", replica)
                 grants.append(spec)
             if grants:
-                # T08's native Memory accepts per-item mappings. A routing
-                # ledger (PD endpoint dispatch) may still accept only legacy
-                # (name, bytes) pairs plus uniform keywords; use that path
-                # only when every item really has the same binding.
-                if getattr(ledger, "grant_records", None) is not None:
-                    granted = ledger.grant_batch(replica, grants, stage=stage)
-                else:
-                    uniform = {}
-                    for field in ("owner", "storage", "ranges", "generation",
-                                  "event", "host_bytes"):
-                        values = [spec.get(field) for spec in grants]
-                        if any(value != values[0] for value in values[1:]):
-                            raise ExecutionError(
-                                "memory_ledger_requires_per_item_binding:"
-                                + str(field))
-                        uniform[field] = values[0]
-                    items = [(spec["name"], spec["bytes"]) for spec in grants]
-                    granted = ledger.grant_batch(
-                        replica, items, stage=stage, **uniform)
+                granted = ledger.grant_batch(replica, grants, stage=stage)
                 if not granted:
                     return False
                 task.memory_granted = True
                 task.memory_grant_names = tuple(
-                    spec["name"] for spec in grants)
+                    str(spec["name"]) for spec in grants)
                 for spec in grants:
-                    name = spec["name"]
-                    record = {
+                    name = str(spec["name"])
+                    grant_stage = spec["stage"]
+                    assert isinstance(grant_stage, int)
+                    record: _MemoryGrant = {
                         "replica": replica, "ledger": ledger,
                         "binding": dict(spec),
-                        "stage": spec["stage"],
+                        "stage": grant_stage,
                     }
                     self._memory_grants[name] = record
                 self._alloc_state_version += 1
@@ -146,25 +200,28 @@ class _EngineLifecycleMixin:
             # that event instead of reusing the block for another request.
             if name not in self._memory_pending:
                 self._memory_pending.add(name)
+                def release(_event: Event) -> None:
+                    self._release_memory_grant(name)
+
                 self.submit(
                     f"memory_last_use:{name}", after=(last_use,),
-                    on_complete=lambda _event: self._release_memory_grant(name))
+                    on_complete=release)
             return
         self._memory_pending.discard(name)
         record = self._memory_grants.pop(name)
         self._alloc_state_version += 1
         ledger = record["ledger"]
         binding = record["binding"]
-        release = getattr(ledger, "release_grant", None)
-        if callable(release):
-            released = release(
+        if isinstance(ledger, _ReleaseByGeneration):
+            generation = binding.get("generation")
+            released = ledger.release_grant(
                 record["replica"], name,
-                generation=binding.get("generation"),
-                event=binding.get("event"))
+                generation=Slot.of(int(generation)) if isinstance(generation, (int, float, str)) else EMPTY_SLOT,
+                event=Slot.of(bound_event) if (bound_event := binding.get("event")) is not None else EMPTY_SLOT)
         else:
             # Routing ledger used by PD endpoints: it dispatches a real
             # endpoint release by name and has no per-generation overload.
-            released = ledger.release_grants(record["replica"], [name])
+            released = bool(ledger.release_grants(record["replica"], [name]))
         if not released:
             # Re-insert so the real holder is not silently forgotten, then
             # surface the mismatch instead of freeing a younger generation.
@@ -172,10 +229,9 @@ class _EngineLifecycleMixin:
             self._alloc_state_version += 1
             raise ExecutionError(f"memory_release_binding_mismatch:{name}")
 
-    def _complete(self, task: _Task, moment: float | None = None,
-                  native: bool = False) -> None:
+    def _complete(self, task: _Task, moment: Slot[float] = EMPTY_SLOT, native: bool = False) -> None:
         key = task.event.sequence
-        now = self.now if moment is None else moment
+        now = moment.value_or(self.now)
         task.event.time = now
         if self._periodic_runs:
             if key not in self._periodic_tasks and not self._is_live_fold_task(key, task):
@@ -185,28 +241,32 @@ class _EngineLifecycleMixin:
             self._periodic_tasks.pop(key, None)
         if task.free:
             self._release_task_allocations(task, now)
-        live_rec = self._live_read_step_rec
+        live_rec = self._live_read_step_rec.value if self._live_read_step_rec.present else None
         if task.deliveries:
             deliv = self.delivered
             acc = task.delivered_acc
-            totals: dict[str, float] = {}
+            totals: defaultdict[str, float] = defaultdict(float)
             for ctr_id, amt in task.deliveries:
                 if amt > 0.0:
-                    totals[ctr_id] = totals.get(ctr_id, 0.0) + amt
+                    totals[ctr_id] += amt
             for ctr_id, total_amt in totals.items():
-                prev = acc.get(ctr_id, 0.0) if acc is not None else 0.0
+                previous = acc.value.get(ctr_id) if acc.present else None
+                prev = 0.0 if previous is None else previous
                 rem_amt = total_amt - prev
                 if rem_amt > 0.0:
-                    deliv[ctr_id] = deliv.get(ctr_id, 0.0) + rem_amt
+                    if ctr_id in deliv:
+                        deliv[ctr_id] += rem_amt
+                    else:
+                        deliv[ctr_id] = rem_amt
                     if live_rec is not None:
                         live_rec["delivered"].setdefault(ctr_id, []).append(rem_amt)
-                    if acc is not None:
-                        acc[ctr_id] = total_amt
+                    if acc.present:
+                        acc.value[ctr_id] = total_amt
             if self._delivery_live > 0:
                 self._delivery_live -= 1
         if task.hbm_accounting:
             acct_serviced = self._hbm_accounting_serviced
-            credited = task.hbm_credited or {}
+            credited = task.hbm_credited.value_or({})
             for entry in task.hbm_accounting:
                 base = entry[0]
                 rem_at_bind = entry[2] + entry[3]
@@ -221,16 +281,15 @@ class _EngineLifecycleMixin:
             if self._hbm_acct_live > 0:
                 self._hbm_acct_live -= 1
         if not task.is_split_child and task.metadata:
-            occurrence = task.metadata.get("occurrence")
+            occurrence = (task.occurrence.value if task.occurrence.present else None)
             if isinstance(occurrence, OccurrenceKey):
-                record = self.occurrence_metrics.setdefault(
-                    str(occurrence.launch),
-                    {"occurrence": occurrence, "submitted": 0, "completed": 0,
-                     "service": {}, "started": 0})
-                record["completed"] += 1
+                metrics = self.occurrence_metrics.setdefault(
+                    str(occurrence.launch), _OccurrenceMetrics(occurrence),
+                )
+                metrics.completed += 1
                 for resource, amount in task.service.items():
-                    record["service"][resource] = (
-                        record["service"].get(resource, 0.0) + amount)
+                    prior = metrics.service.get(resource)
+                    metrics.service[resource] = amount if prior is None else prior + amount
         if key in self._active:
             self._active.discard(key)
             if task.latency > 0.0 and self._latency_active:
@@ -245,7 +304,7 @@ class _EngineLifecycleMixin:
             self._fifo_live -= 1
         if self._inline_blocked and self.task_blocks_native(task):
             self._inline_blocked -= 1
-        prep = task.prepared
+        prep = task.prepared.value if task.prepared.present else None
         if prep is not None and prep.partial_placed_resources:
             live_partial = self._partial_placed_live
             for rname in prep.partial_placed_resources:
@@ -263,13 +322,15 @@ class _EngineLifecycleMixin:
                 if t_ml > 0 and len(tdq) == t_ml:
                     self.trace_dropped += 1
                     evicted = tdq[0]
-                    if evicted.__class__ is dict:
+                    if isinstance(evicted, dict):
                         ev_svc = evicted.get("serviced")
                         ev_s_raw, ev_e_raw = evicted.get("start_ms"), evicted.get("end_ms")
                         ev_name_raw = evicted.get("task")
                     else:
-                        ev_name_raw, _, ev_s_raw, ev_e_raw, _, ev_svc = evicted[:6]
-                    if ev_svc and ev_e_raw > ev_s_raw:
+                        ev_name_raw, _, start, ev_e_raw, _, ev_svc, _, _, _ = evicted
+                        ev_s_raw = start.value if start.present else None
+                    if (isinstance(ev_svc, dict) and isinstance(ev_s_raw, (int, float))
+                            and isinstance(ev_e_raw, (int, float)) and ev_e_raw > ev_s_raw):
                         ev_name = str(ev_name_raw)
                         parts = ev_name.split(":")
                         ev_key = ":".join(parts[:3]) if len(parts) >= 3 else ev_name
@@ -280,7 +341,8 @@ class _EngineLifecycleMixin:
                         else:
                             spans.append((ev_s, ev_e))
                 tdq.append((
-                    task.event.name, task.owner, task.start, now,
+                    task.event.name, task.owner,
+                    Slot.of(task.event.started) if task.event.started is not None else EMPTY_SLOT, now,
                     task.demand, task.service, task.metadata,
                     task.placement, task.coupled,
                 ))
@@ -291,12 +353,12 @@ class _EngineLifecycleMixin:
             if self._native_active > 0:
                 self._native_active -= 1
         waiters = task.event._waiters
-        ledger_state = self.state_ledger
+        ledger_state = self.state_ledger.value if self.state_ledger.present else None
         saved_waiters = (
             tuple(waiters)
             if (ledger_state is not None and waiters
                 and (ledger_state._event_commits or ledger_state._causal_stack
-                     or task.callback is not None))
+                     or task.callback.present))
             else ()
         )
         if native or self._native_seqs:
@@ -304,8 +366,8 @@ class _EngineLifecycleMixin:
                 self._wake(task.event, native=native)
         elif waiters:
             self._wake_python_task_waiters(task, now, waiters)
-        if task.callback is not None:
-            task.callback(task.event)
+        if task.callback.present:
+            task.callback.value(task.event)
         if (ledger_state is not None
                 and (ledger_state._event_commits or ledger_state._causal_stack)):
             ledger_state._propagate_to_waiters(key, saved_waiters, at=now)
@@ -324,7 +386,7 @@ class _EngineLifecycleMixin:
         tname = task.event.name
         popped_pools = []
         for item in task.free:
-            iname = item if item.__class__ is str else item.name
+            iname = item.name
             if has_mem and (iname in mem_grants or iname in mem_pending):
                 self._release_memory_grant(iname)
             live = allocs.pop(iname, None)
@@ -333,8 +395,8 @@ class _EngineLifecycleMixin:
             allocated[live.pool] -= live.size * len(live.units)
             popped_pools.append(live)
             if alloc_dq is not None:
-                alloc_dq.append((now, 0, live, tname))
-        wave_rec = self._wave_recorder
+                alloc_dq.append((now, False, live, tname))
+        wave_rec = self._wave_recorder.value if self._wave_recorder.present else None
         if wave_rec is not None:
             for live in popped_pools:
                 for unit in live.units:
@@ -410,7 +472,7 @@ class _EngineLifecycleMixin:
                     if not new_m:
                         allocated[lpool] = 0
 
-    def _wake_python_task_waiters(self, task: _Task, now: float, waiters) -> None:
+    def _wake_python_task_waiters(self, task: _Task, now: float, waiters: list[int]) -> None:
         tasks = self._tasks
         ready_seen = self._ready_seen
         ready_heap = self._ready_heap
@@ -419,24 +481,21 @@ class _EngineLifecycleMixin:
             successor = waiters.pop()
             dependent = tasks.get(successor)
             if dependent is not None:
-                if dependent.pending_preds is not None:
-                    try:
-                        dependent.pending_preds.remove(task.event)
-                    except ValueError:
-                        pass
-                    if len(dependent.pending_preds) == 1:
-                        sole = dependent.pending_preds[0]
+                if dependent.pending_preds.present:
+                    dependent.pending_preds.value.remove(task.event)
+                    if len(dependent.pending_preds.value) == 1:
+                        sole = dependent.pending_preds.value[0]
                         dependent.blocker_event = sole.name
                         dependent.blocker_reason = "publish"
-                        dependent.ready_at = now if now >= dependent.release else dependent.release
+                        dependent.ready_at = Slot.of(now if now >= dependent.release else dependent.release)
                 w = dependent.waiting - 1
                 dependent.waiting = w
                 if not w:
                     if not dependent.blocker_event:
                         dependent.blocker_event = task.event.name
                         dependent.blocker_reason = "publish"
-                    if dependent.ready_at is None:
-                        dependent.ready_at = now
+                    if not dependent.ready_at.present:
+                        dependent.ready_at = Slot.of(now)
                     if dependent.release <= now:
                         if successor not in ready_seen:
                             ready_seen.add(successor)
@@ -448,23 +507,20 @@ class _EngineLifecycleMixin:
                 dependent = tasks.get(successor)
                 if dependent is None:
                     continue
-                if dependent.pending_preds is not None:
-                    try:
-                        dependent.pending_preds.remove(task.event)
-                    except ValueError:
-                        pass
-                    if len(dependent.pending_preds) == 1:
-                        sole = dependent.pending_preds[0]
+                if dependent.pending_preds.present:
+                    dependent.pending_preds.value.remove(task.event)
+                    if len(dependent.pending_preds.value) == 1:
+                        sole = dependent.pending_preds.value[0]
                         dependent.blocker_event = sole.name
                         dependent.blocker_reason = "publish"
-                        dependent.ready_at = now if now >= dependent.release else dependent.release
+                        dependent.ready_at = Slot.of(now if now >= dependent.release else dependent.release)
                 dependent.waiting -= 1
                 if not dependent.waiting:
                     if not dependent.blocker_event:
                         dependent.blocker_event = task.event.name
                         dependent.blocker_reason = "publish"
-                    if dependent.ready_at is None:
-                        dependent.ready_at = now
+                    if not dependent.ready_at.present:
+                        dependent.ready_at = Slot.of(now)
                     if dependent.release <= now:
                         if successor not in ready_seen:
                             ready_seen.add(successor)
@@ -480,35 +536,36 @@ class _EngineLifecycleMixin:
         self._alloc_state_version += 1
         if self._alloc_trace_maxlen:
             self._alloc_trace_dq.append((
-                self.now, 1 if action == "acquire" else 0, item, task,
+                self.now, action == "acquire", item, task,
             ))
 
     def _start_ready(self, key: int) -> None:
+        if TYPE_CHECKING:
+            assert isinstance(self, _LifecycleRuntime)
         task = self._tasks[key]
         now = self.now
-        task.start = task.event.started = now
+        task.event.started = now
         if task.metadata:
-            occurrence = task.metadata.get("occurrence")
+            occurrence = (task.occurrence.value if task.occurrence.present else None)
             if isinstance(occurrence, OccurrenceKey):
                 record = self.occurrence_metrics.setdefault(
                     str(occurrence.launch),
-                    {"occurrence": occurrence, "submitted": 0, "completed": 0,
-                     "service": {}, "started": 0})
-                record["started"] += 1
-        if task.start_observer is not None or self._start_waiters or task.start_callback is not None:
+                    _OccurrenceMetrics(occurrence))
+                record.started += 1
+        if task.start_observer.present or self._start_waiters or task.start_callback.present:
             self._notify_task_start(task, key, now)
         if task.acquire:
-            prep = task.prepared
+            prep = task.prepared.value if task.prepared.present else None
             sid = prep.static_id if prep is not None else 0
             pool_masks = self._pool_unit_masks
-            p_masks = prep.pool_unit_masks if prep is not None else None
-            if sid != 0 and p_masks is not None:
+            p_masks = prep.pool_unit_masks if prep is not None else EMPTY_SLOT
+            if sid != 0 and p_masks.present:
                 empty_pools = True
-                for p_name, p_m in p_masks:
+                for p_name, p_m in p_masks.value:
                     if pool_masks.get(p_name, 0) & p_m:
                         empty_pools = False
                         break
-            elif sid != 0:
+            elif prep is not None and sid != 0:
                 unit_alloc_chk = self._sync_unit_allocated()
                 empty_pools = (
                     not unit_alloc_chk
@@ -520,15 +577,15 @@ class _EngineLifecycleMixin:
                         if self._alloc_trace_maxlen else None)
             tname = task.event.name
             n_acq = len(task.acquire)
-            if empty_pools and p_masks is not None and sid in self._seen_floor_peaks:
+            if empty_pools and p_masks.present and sid in self._seen_floor_peaks:
                 allocs = self.allocations
                 allocated = self.allocated
                 for item in task.acquire:
                     allocs[item.name] = item
                     allocated[item.pool] += item.size * len(item.units)
                     if alloc_dq is not None:
-                        alloc_dq.append((now, 1, item, tname))
-                for p_name, p_m in p_masks:
+                        alloc_dq.append((now, True, item, tname))
+                for p_name, p_m in p_masks.value:
                     pool_masks[p_name] = pool_masks.get(p_name, 0) | p_m
                 self._unit_alloc_dirty = True
                 self.allocation_event_count += n_acq
@@ -560,7 +617,7 @@ class _EngineLifecycleMixin:
                             p_max = val
                     peak_pool[ipool] = p_max
                     if alloc_dq is not None:
-                        alloc_dq.append((now, 1, item, tname))
+                        alloc_dq.append((now, True, item, tname))
                 self.allocation_event_count += n_acq
                 self._alloc_state_version += n_acq
                 if empty_pools:
@@ -568,7 +625,7 @@ class _EngineLifecycleMixin:
                         self._seen_floor_peaks.clear()
                     self._seen_floor_peaks.add(sid)
             admit_gen = 0
-            wave_rec = self._wave_recorder
+            wave_rec = self._wave_recorder.value if self._wave_recorder.present else None
             if wave_rec is not None:
                 first_gen = True
                 for item in task.acquire:
@@ -585,54 +642,52 @@ class _EngineLifecycleMixin:
                         )
         else:
             admit_gen = 0
-        wave_rec = self._wave_recorder
+        wave_rec = self._wave_recorder.value if self._wave_recorder.present else None
         if wave_rec is not None:
             owners = tuple(
                 sorted({u for units in (task.placement or {}).values() for u in units})
             ) or (0,)
-            if task.metadata and "generation" in task.metadata:
-                admit_gen = int(task.metadata["generation"])
-            blockers = ()
+            admit_gen = task.admission_generation.value_or(admit_gen)
+            blockers: tuple[tuple[str, str, float, str], ...] = ()
             if task.blocker_event:
                 p_pipe = next(iter(task.demand), "")
                 if p_pipe:
-                    r_ms = task.ready_at if task.ready_at is not None else now
+                    r_ms = task.ready_at.value_or(now)
                     blockers = ((p_pipe, task.blocker_event, r_ms, task.blocker_reason or "publish"),)
             wave_rec.on_admit(
                 key, now, owners=owners, generation=admit_gen, blockers=blockers,
             )
         if _task_needs_hbm_bus_split(task):
-            if self._accel is not None and self._accel.enabled and self._native_slots:
-                self._accel.disable(self, "hbm_bus_split")
+            if self._accel.present and self._accel.value.enabled and self._native_slots:
+                self._accel.value.disable(self, "hbm_bus_split")
             _split_uncoupled_hbm_bus_task(self, task, admit_gen=admit_gen)
             return
         if task.latency_from_first_service and not task.demand:
-            task.first_service = now
-        if self._accel is not None and key in self._native_seqs:
-            self._accel.activate(self, key)
+            task.first_service = Slot.of(now)
+        if self._accel.present and key in self._native_seqs:
+            self._accel.value.activate(self, key)
         if task.demand or task.latency > 0.0:
             self._active.add(key)
             if task.latency > 0.0 and (
-                    self._accel is None or key not in self._native_seqs):
+                    not self._accel.present or key not in self._native_seqs):
                 self._latency_active.add(key)
             if task.coupled:
                 self._coupled_active += 1
             if task.placement:
                 self._placed_active += 1
-            if not task.remaining and now >= now + task.latency:
-                if key not in self._completable_seen:
-                    self._completable_seen.add(key)
-                    heapq.heappush(self._completable, key)
+            if not task.remaining and now >= now + task.latency and key not in self._completable_seen:
+                self._completable_seen.add(key)
+                heapq.heappush(self._completable, key)
         else:
             if key not in self._completable_seen:
                 self._completable_seen.add(key)
                 heapq.heappush(self._completable, key)
 
     def _notify_task_start(self, task: _Task, key: int, now: float) -> None:
-        obs1 = task.start_observer
+        obs1 = task.start_observer.value if task.start_observer.present else None
         if obs1 is not None:
-            task.start_observer = None
-            if not obs1._waiters and obs1._callbacks is None:
+            task.start_observer = EMPTY_SLOT
+            if not obs1._waiters and not obs1._callbacks:
                 del self._promises[obs1.sequence]
                 obs1.started = obs1.time = now
             else:
@@ -642,16 +697,20 @@ class _EngineLifecycleMixin:
             for observer in self._start_waiters.pop(key, ()):
                 observer.started = now
                 self.resolve(observer)
-        if task.start_callback is not None:
+        if task.start_callback.present:
             # The callback runs before grants so a visibility/contract failure
             # cannot leak a buffer into the caller's engine.
-            task.start_callback(task.event)
+            task.start_callback.value(task.event)
 
     def _settle(self) -> None:
+        if TYPE_CHECKING:
+            assert isinstance(self, _LifecycleRuntime)
         self._settle_rounds = 0
-        accel = self._accel
-        if accel is not None and accel.pending:
-            accel.admit(self)
+        accel = self._accel.value if self._accel.present else None
+        if accel is not None:
+            pending: Sequence[tuple[Event, _Task, tuple[Event, ...]]] = accel.pending
+            if pending:
+                accel.admit(self)
         if self._releases and self._releases[0][0] <= self.now:
             for key in frontier.pop_due_releases(self):
                 self._push_ready(key)
@@ -665,19 +724,23 @@ class _EngineLifecycleMixin:
             if len(latency_active) == 1:
                 lkey = next(iter(latency_active))
                 ltask = tasks_map[lkey]
-                anchor = ltask.first_service if ltask.latency_from_first_service else ltask.start
-                if not ltask.remaining and anchor is not None and now >= anchor + ltask.latency:
-                    if lkey not in self._completable_seen:
-                        self._completable_seen.add(lkey)
-                        heapq.heappush(self._completable, lkey)
+                anchor = (ltask.first_service.value if ltask.first_service.present else None) if ltask.latency_from_first_service else ltask.event.started
+                if (
+                    not ltask.remaining and anchor is not None and now >= anchor + ltask.latency
+                    and lkey not in self._completable_seen
+                ):
+                    self._completable_seen.add(lkey)
+                    heapq.heappush(self._completable, lkey)
             else:
                 for key in latency_active:
-                    task = tasks_map[key]
-                    anchor = task.first_service if task.latency_from_first_service else task.start
-                    if not task.remaining and anchor is not None and now >= anchor + task.latency:
-                        if key not in self._completable_seen:
-                            self._completable_seen.add(key)
-                            heapq.heappush(self._completable, key)
+                    delayed = tasks_map[key]
+                    anchor = (delayed.first_service.value if delayed.first_service.present else None) if delayed.latency_from_first_service else delayed.event.started
+                    if (
+                        not delayed.remaining and anchor is not None and now >= anchor + delayed.latency
+                        and key not in self._completable_seen
+                    ):
+                        self._completable_seen.add(key)
+                        heapq.heappush(self._completable, key)
         ready_heap = self._ready_heap
         ready_seen = self._ready_seen
         tasks = self._tasks
@@ -687,7 +750,7 @@ class _EngineLifecycleMixin:
         _complete = self._complete
         _heappop = heapq.heappop
         while True:
-            deferred: list[int] | None = None
+            deferred: list[int] = []
             while ready_heap:
                 if len(ready_heap) == 1:
                     _, key = ready_heap.pop()
@@ -695,26 +758,22 @@ class _EngineLifecycleMixin:
                     _, key = _heappop(ready_heap)
                 task = tasks.get(key)
                 ready_seen.discard(key)
-                if task is None or task.start is not None:
+                if task is None or task.event.started is not None:
                     continue
                 if ((task.acquire or task.allocation_demands)
                         and not self._can_allocate(task)):
                     if task.blocker_reason != "credit":
-                        task.ready_at = self.now
+                        task.ready_at = Slot.of(self.now)
                         task.blocker_reason = "credit"
                         if task.acquire:
                             task.blocker_event = task.acquire[0].name
                         elif task.allocation_demands:
                             task.blocker_event = f"pool:{task.allocation_demands[0][0][0]}"
-                    if deferred is None:
-                        deferred = [key]
-                    else:
-                        deferred.append(key)
+                    deferred.append(key)
                     continue
                 _start_ready(key)
-            if deferred is not None:
-                for key in deferred:
-                    self._push_ready(key)
+            for key in deferred:
+                self._push_ready(key)
             if not completable:
                 return
             # Drain the snapshot before starting tasks woken by these callbacks.
@@ -724,7 +783,7 @@ class _EngineLifecycleMixin:
                 completable_seen.discard(key)
                 task = tasks.get(key)
                 if task is not None and not task.remaining:
-                    anchor = task.first_service if task.latency_from_first_service else task.start
+                    anchor = (task.first_service.value if task.first_service.present else None) if task.latency_from_first_service else task.event.started
                     if anchor is not None and self.now >= anchor + task.latency:
                         _complete(task)
             else:
@@ -732,7 +791,7 @@ class _EngineLifecycleMixin:
                     task = tasks.get(key)
                     if task is None or task.remaining:
                         continue
-                    anchor = task.first_service if task.latency_from_first_service else task.start
+                    anchor = (task.first_service.value if task.first_service.present else None) if task.latency_from_first_service else task.event.started
                     if anchor is None or self.now < anchor + task.latency:
                         continue
                     _complete(task)
@@ -754,9 +813,11 @@ class _EngineLifecycleMixin:
 
     def _split_asymmetric_cohorts(self) -> bool:
         """Split active cohorts on FIFO resources or asymmetric peer unit overlap."""
+        if TYPE_CHECKING:
+            assert isinstance(self, _LifecycleRuntime)
         if not self._active or (self._placed_active == 0 and self._fifo_live == 0):
             return False
-        from .engine_types import _EMPTY_FROZENSET, _EMPTY_METADATA
+        from .engine_types import _EMPTY_FROZENSET
         fifo_names = self.fifo_resource_names() if self._fifo_live else _EMPTY_FROZENSET
         to_split: list[int] = []
         tasks = self._tasks
@@ -799,8 +860,8 @@ class _EngineLifecycleMixin:
                 to_split.append(key)
         if not to_split:
             return False
-        if self._accel is not None and any(k in self._native_slots for k in to_split):
-            self._accel.disable(self, "asymmetric_cohort_split")
+        if self._accel.present and any(k in self._native_slots for k in to_split):
+            self._accel.value.disable(self, "asymmetric_cohort_split")
             to_split = [k for k in to_split if k in active and tasks[k].remaining]
             if not to_split:
                 return False

@@ -17,12 +17,16 @@
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import replace
+from typing import Protocol
 
 from mindie_agent.sim.schema.common import ModelingError
 
 from ..cache_path.geometry import (
     CacheAccessGeometry,
+    Spans,
+    TransactionSummary,
     full_line_spans,
     intersect_spans,
     lines_of_byte_spans,
@@ -36,14 +40,30 @@ from .contracts import (
     CacheAccessResult,
     CachePolicy,
     _byte_spans_of_lines,
+    _Eviction,
+    _ReservationState,
     _Resident,
 )
 
 
+class _AccessState(_ReservationState, Protocol):
+    _recency: dict[str, int]
+
+    @property
+    def _writeback_in_flight(self) -> bool: ...
+
+    def _identity_held(self, identity: str) -> bool: ...
+    def _claim(self, holder: int, identities: Iterable[str]) -> None: ...
+    def _new_holder(self) -> int: ...
+    def _drop_recency(self, identity: str) -> None: ...
+    def _evict_ranges(self, needed_lines: int, keep: str) -> tuple[int, int, tuple[_Eviction, ...]]: ...
+    def _apply_evictions(self, plans: Iterable[_Eviction]) -> None: ...
+
+
 def _prepare_access(
-    self, identity: str, geometry: CacheAccessGeometry, *,
+    self: _AccessState, identity: str, geometry: CacheAccessGeometry, *,
     write: bool = False, policy: CachePolicy | None = None,
-):
+) -> CacheAccessReservation:
     """Reserve an access against current state for event-time execution.
 
     Existing lines of the same identity move to the reserved set. The
@@ -57,7 +77,7 @@ def _prepare_access(
         raise ModelingError("cache_access_identity_must_be_nonempty_string")
     if not isinstance(geometry, CacheAccessGeometry):
         raise ModelingError("cache_access_requires_typed_geometry")
-    if self._pending_writeback is not None:
+    if self._writeback_in_flight:
         raise ModelingError("cache_state_writeback_in_flight")
     if self._identity_held(identity):
         raise ModelingError("cache_identity_access_in_flight")
@@ -99,9 +119,9 @@ def _prepare_access(
 
 
 def _reserve_bypass(
-    self, identity, existing, summary, policy, write,
-    line, line_count, transfer_bytes, staging,
-):
+    self: _AccessState, identity: str, existing: _Resident | None, summary: TransactionSummary,
+    policy: CachePolicy, write: bool, line: int, line_count: int, transfer_bytes: int, staging: int,
+) -> CacheAccessReservation:
     request_ranges = summary.line_segments
     bypass_existing = None
     existing_recency = -1
@@ -182,9 +202,10 @@ def _reserve_bypass(
 
 
 def _reserve_resident(
-    self, identity, geometry, existing, summary, policy, write,
-    line, line_count, request_ranges, capacity, staging,
-):
+    self: _AccessState, identity: str, geometry: CacheAccessGeometry, existing: _Resident | None,
+    summary: TransactionSummary, policy: CachePolicy, write: bool, line: int,
+    line_count: int, request_ranges: Spans, capacity: int, staging: int,
+) -> CacheAccessReservation:
     resident_ranges = () if existing is None else existing.ranges
     resident_valid = () if existing is None else existing.valid_bytes
     dirty_lines = () if existing is None else existing.dirty_ranges
@@ -201,7 +222,7 @@ def _reserve_resident(
     candidates = subtract_spans(request_lines, resident_ranges)
     need = max(0, min(range_count(candidates), max_new) - max(0, free))
     evicted_lines = victim_writeback = 0
-    victims = ()
+    victims: tuple[_Eviction, ...] = ()
     if need:
         evicted_lines, victim_writeback, victims = self._evict_ranges(
             need, identity)
@@ -218,7 +239,7 @@ def _reserve_resident(
     miss_bytes = subtract_spans(request_bytes, resident_valid)
     hit_lines_ranges = lines_of_byte_spans(hit_bytes, line)
     miss_lines_ranges = lines_of_byte_spans(miss_bytes, line)
-    rmw_lines = ()
+    rmw_lines: Spans = ()
     if write and geometry.partial_line == "read_modify_write":
         covered = union_spans(request_bytes, resident_valid)
         rmw_lines = subtract_spans(
@@ -227,7 +248,7 @@ def _reserve_resident(
     dirty_bytes_new = dirty_bytes
     hbm_read_lines = hbm_write_lines = direct_lines = 0
     writeback_bytes = victim_writeback
-    preflushed_ranges = ()
+    preflushed_ranges: Spans = ()
     if write and policy.write_policy == "write_through":
         preflush_lines = subtract_spans(dirty_lines, request_lines)
         preflushed_ranges = preflush_lines
@@ -262,12 +283,7 @@ def _reserve_resident(
             _byte_spans_of_lines(
                 union_spans(retain, fetched_resident), line))
     hbm_read_lines += range_count(rmw_lines)
-    if write and policy.write_policy == "write_through":
-        hbm_write_lines += victim_writeback // line
-    elif write:
-        hbm_write_lines += victim_writeback // line
-    else:
-        hbm_write_lines = victim_writeback // line
+    hbm_write_lines += victim_writeback // line
     direct_write_bytes = direct_lines * line
     if hbm_write_lines * line != direct_write_bytes + writeback_bytes:
         raise ModelingError("cache_write_conservation_failed")

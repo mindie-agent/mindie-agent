@@ -10,10 +10,8 @@
 
 """Exact resource-choice and dependent-event lower bounds.
 
-[Role] Own the canonical ``OptimalityCertificate`` and ``certify_lower_bound``
-  concepts while delegating all replica-preserving demand assembly, rational
-  Farkas dual solving, and checked critical-path verification to
-  ``mindie_sim.rewrite.dual_cert``.
+[Role] Expose the canonical IR certificate through the optimization API and
+  delegate exact bound solving and verification to ``sim.rewrite.dual_cert``.
 [Invariants] One replica-preserving normalization covers all placements keyed
   strictly by ``(replica, op_id)``. Checkers mirror Lean Int/Nat and never
   synthesize phantom cross-replica chains or zero-rate ``sort_topk`` modes.
@@ -23,8 +21,15 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
+from mindie_agent.sim.ir.ceiling_ir import (
+    BoundScope,
+    DagEdge,
+    DualBoundCertificate,
+    EventDagSpec,
+    FarkasCertificate,
+)
 from mindie_agent.sim.primitives.schema import PrimitiveTable
 from mindie_agent.sim.rewrite.dual_cert import (
     BINARY64_ULP_SHIFT,
@@ -32,25 +37,9 @@ from mindie_agent.sim.rewrite.dual_cert import (
     C11_ULP_GUARD_FACTOR,
     ENDPOINT_ROUND_GUARD_NS,
     NS_PER_MS,
-    NS_PER_SECOND,
-    BoundScope,
-    DagEdge,
-    DualBoundCertificate,
     DualSubgradientReport,
     EpochAccount,
-    EventDagSpec,
-    FarkasCertificate,
     ResourceChoiceProgram,
-    _Demands,
-    _atomic_ops,
-    _check_region_summary_bindings,
-    _engine_modes,
-    _machine,
-    _memory_demands,
-    _op_contract_key,
-    _scenario_rank_ops,
-    _semantic_ops,
-    _unique_ops,
     build_dual_inputs_from_scenario,
     build_global_pre_lowering_inputs,
     check_farkas_dual,
@@ -64,6 +53,23 @@ from mindie_agent.sim.rewrite.dual_cert import (
     solve_global_pre_lowering_bound,
     verify_epoch_trace,
 )
+from mindie_agent.sim.rewrite.dual_cert import (
+    _atomic_ops as _atomic_ops,
+)
+from mindie_agent.sim.rewrite.dual_cert import (
+    _machine as _machine,
+)
+from mindie_agent.sim.rewrite.dual_cert import (
+    _op_contract_key as _op_contract_key,
+)
+from mindie_agent.sim.rewrite.dual_cert import (
+    _unique_ops as _unique_ops,
+)
+from mindie_agent.sim.schema.step import NS_PER_SECOND
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.ir.bindings import ResolvedHardwareEnv
+    from mindie_agent.sim.rewrite.apply import ResolvedScenario
 
 __all__ = (
     "BoundScope",
@@ -73,6 +79,7 @@ __all__ = (
     "EpochAccount",
     "DagEdge",
     "EventDagSpec",
+    "DualBoundCertificate",
     "OptimalityCertificate",
     "DualSubgradientReport",
     "BINARY64_ULP_SHIFT",
@@ -96,30 +103,27 @@ __all__ = (
 )
 
 
-@dataclass(frozen=True, slots=True)
-class OptimalityCertificate(DualBoundCertificate):
-    """Canonical optimality certificate pairing Farkas dual and checked critical path."""
+OptimalityCertificate = DualBoundCertificate
 
 
 def certify_lower_bound(
     prog: ResourceChoiceProgram, dag: EventDagSpec,
 ) -> tuple[OptimalityCertificate, DualSubgradientReport]:
     """Solve and independently check a formal primal-dual lower-bound certificate."""
-    cert, report = solve_dual_lower_bound(prog, dag, cert_cls=OptimalityCertificate)
-    return cert, report  # type: ignore[return-value]
+    return solve_dual_lower_bound(prog, dag)
 
 
 def certify_global_pre_lowering_bound(
-    scenario,
+    scenario: ResolvedScenario,
     *,
     primitive_table: PrimitiveTable,
     rate_mode: str = "engine_ceiling",
+    hardware_env: ResolvedHardwareEnv | None = None,
 ) -> tuple[OptimalityCertificate, DualSubgradientReport]:
     """Solve and independently check a pre-lowering ``L_global`` lower-bound certificate."""
-    cert, report = solve_global_pre_lowering_bound(
+    return solve_global_pre_lowering_bound(
         scenario,
         primitive_table=primitive_table,
         rate_mode=rate_mode,
-        cert_cls=OptimalityCertificate,
+        hardware_env=hardware_env,
     )
-    return cert, report  # type: ignore[return-value]

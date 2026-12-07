@@ -25,13 +25,13 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Literal
 
 from mindie_agent.contracts.ascend_identity import detect_chip_family
 from mindie_agent.contracts.cann_abi import extract_cann_version_from_text, parse_cann_version
 from mindie_agent.coord.api import ChipFamily, FrameworkName
 from mindie_agent.core.api import ExitCode, MindieCoreError
+from mindie_agent.core.timestamps import parse_iso_epoch_or_warn
 
 __all__ = (
     "ImageResolution",
@@ -45,7 +45,7 @@ __all__ = (
 )
 
 _IMAGE_TOKEN_RE = re.compile(r"[a-z0-9]+(?:_\d+)?", re.IGNORECASE)
-_CANN_MARKER_RE = re.compile(r"(?:^|[-_.:/])cann[-_]?", re.IGNORECASE)
+_CANN_MARKER_RE = re.compile(r"(?:^|[-_.:/])cann[-_:]?v?", re.IGNORECASE)
 # Keep older image tags detectable so the compatibility floor can reject them.
 _LEGACY_CANN_TAG_RE = re.compile(
     r"(?<![\d.])(?!(?:8|9|26)\.)(\d+\.\d+(?:\.(?:\d+|rc\d+|t\d+|alpha\d+|beta\d+))?)"
@@ -259,28 +259,13 @@ def _parse_created_at_sort_key(created_at: str) -> tuple[int, float, str]:
     raw = created_at.strip()
     if not raw:
         return (0, 0.0, "")
-    # ISO-8601 (e.g. 2026-03-10T12:30:00Z or 2026-03-10T12:30:00+08:00)
-    iso_candidate = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
-    try:
-        dt = datetime.fromisoformat(iso_candidate)
-        return (1, dt.timestamp(), raw)
-    except ValueError:
-        pass
-    # Docker standard format: "2026-03-10 14:22:01 +0800 CST" or "2026-03-10 14:22:01 +0800"
+    # Docker may append a timezone name after the numeric offset.
     tokens = raw.split()
-    if len(tokens) >= 3:
-        try:
-            dt = datetime.strptime(" ".join(tokens[:3]), "%Y-%m-%d %H:%M:%S %z")
-            return (1, dt.timestamp(), raw)
-        except ValueError:
-            pass
-    if len(tokens) >= 2:
-        try:
-            dt = datetime.strptime(" ".join(tokens[:2]), "%Y-%m-%d %H:%M:%S")
-            return (1, dt.timestamp(), raw)
-        except ValueError:
-            pass
-    return (0, 0.0, raw)
+    candidate = " ".join(tokens[:3]) if (
+        len(tokens) == 4 and re.fullmatch(r"[+-][0-9]{4}", tokens[2])
+    ) else raw
+    epoch = parse_iso_epoch_or_warn(candidate, component="image_created_at")
+    return (0, 0.0, raw) if epoch is None else (1, epoch, raw)
 
 
 def _matches_framework(entry: LocalImageEntry, framework: FrameworkName) -> bool:

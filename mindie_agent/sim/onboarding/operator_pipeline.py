@@ -8,35 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Turnkey 4-stage New-Operator onboarding pipeline (scaffold/contract -> cliff -> score -> certify).
-
-[Role] Orchestrate standardized onboarding of a new Ascend operator family or
-  template across four stages:
-  * Stage 1A (``scaffold_operator``): scaffold governed operator packages under
-    ``mindie_sim/prediction/operators/<family>/{__init__,common,arch22,arch35}.py``
-    or templates under ``mindie_sim/templates/<family>_spec.py`` with AST
-    ``Upstream-ABI:``, pinned ``SourceRef``, ``TILING_AXES``,
-    ``SemanticWorkItem`` + ``TensorRangeObligation``, paired profiler builder,
-    and orthogonal Tier-0 test + ``TAXONOMY.toml`` snippet.
-  * Stage 1B (``validate_operator_contract``): validate AST ``Upstream-ABI:``,
-    verified Git blob ``SourceRef`` provenance, real Sim ``FamilyRegistry`` /
-    ``TemplateCatalog`` lowering + formal optimality-certificate dual-bound certification, paired 1:1
-    ``mindie-profiler`` ``resolve_builder_strict``, and ``TAXONOMY.toml``.
-  * Stage 2 (``generate_operator_cliff_plan``): synthesize disjoint Anchor +
-    Off-Grid Cliff + ABI-rejection bench plan.
-  * Stage 3 (``bench_and_score_operator``): dispatch via ``mindie-profiler`` or
-    score captured silicon observations against pure white-box ``mindie-sim``
-    (zero ``service_regimes``).
-  * Stage 4 (``certify_operator`` & ``run_operator_onboarding``): enforce
-    pointwise ``max(10%, 2.0 us)`` cliff tolerance, ``0`` Lean inversions,
-    ``0`` strict governance/orthogonality violations, auto-trigger
-    ``diagnose_tail_cluster.py`` on failure, and seal a SHA-256 receipt.
-[Invariants] Strictly read-only on validation; zero hardware tokens in family
-  stems; zero ``service_regimes``; ``TimeoutError`` propagates before ``OSError``.
-[Timeouts & Locks] Bounded ``git cat-file`` (15s) and repo-gate subprocesses
-  (120s); zero local locks or device contexts.
-[Side-Effect Policy] Writes only explicitly requested scaffold/output paths.
-"""
+"""Scaffold, validate, benchmark, and certify Ascend operators and templates."""
 from __future__ import annotations
 
 import ast
@@ -44,62 +16,45 @@ import hashlib
 import keyword
 import math
 import re
-import subprocess
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Any, Literal
-
-from mindie_agent.sim.backends import ascend, parse_hardware
-from mindie_agent.sim.observations.multilevel import SHA256_HEX_LENGTH
-from mindie_agent.sim.optimization.dual_bound import (
-    NS_PER_SECOND,
-    DagEdge,
-    EventDagSpec,
-    ResourceChoiceProgram,
-    certify_lower_bound,
-    check_optimality_certificate,
-    inward_floor_ns,
+from textwrap import dedent
+from typing import (
+    TYPE_CHECKING,
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypeGuard,
+    TypeVar,
+    runtime_checkable,
 )
-from mindie_agent.sim.prediction.mechanism import Geometry, OperatorPlan
-from mindie_agent.sim.prediction.operators.contracts import OperatorPlanningContext
-from mindie_agent.sim.prediction.operators.registry import FamilyRegistry, builtin_family_registry
+
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, run_owned
+from mindie_agent.sim.backends import ascend, parse_hardware
+from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
+from mindie_agent.sim.ir import ResolvedHardwareEnv
+from mindie_agent.sim.ir.hub_contracts import LeafFamilyRegistry
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.observations.multilevel import SHA256_HEX_LENGTH
+from mindie_agent.sim.optimization import dual_bound
+from mindie_agent.sim.optimization.dual_bound import NS_PER_SECOND
+from mindie_agent.sim.prediction.mechanism import Geometry
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import datapath_for_die
-from mindie_agent.sim.schema.operators import OpSpec
-from mindie_agent.sim.schema.step import OpOccurrence
+from mindie_agent.sim.templates import dsl_catalog
+from mindie_agent.sim.templates.catlass_catalog import CatlassProblem
+from mindie_agent.sim.templates.contracts import CatlassKernelSpec
 from mindie_agent.sim.templates.registry import TemplateCatalog, builtin_template_catalog
 
-from .contracts import (
-    CONTEXT_MAX_TOKENS,
-    CONTEXT_MIN_TOKENS,
-    DEFAULT_GATE_SUBPROCESS_TIMEOUT_S,
-    DEFAULT_HELDOUT_APE_THRESHOLD_PCT,
-    DEFAULT_PHYSICAL_ATOL_NS,
-    DEFAULT_TILE_DIM,
-    HEX_COMMIT_LEN,
-    NS_PER_MS,
-    OPERATOR_ONBOARDING_RECEIPT_SCHEMA,
-    GateCheckOutcome,
-    OperatorCliffParameters,
-    assert_sanitized_payload,
-    collect_receipt_warnings,
-    evaluate_abi_rejections,
-    finalize_stage4_certification,
-    read_bounded_json,
-    resolve_repo_root,
-    run_template_provenance_gate,
-    subprocess_window_kwargs,
-    synthesize_operator_cliff_plan,
-    validate_strict_atol_ns,
-    validate_strict_threshold_pct,
-    verify_cliff_plan_integrity,
-    write_atomic_bytes,
-    write_atomic_json,
-)
+from . import contracts
+from .contracts import GateCheckOutcome, OperatorCliffParameters
 from .profiler_normalizer import (
     acquire_stage3_observations,
     assign_plan_point_level,
@@ -107,26 +62,46 @@ from .profiler_normalizer import (
 )
 from .whitebox_runner import score_sealed_gate_cases
 
+if TYPE_CHECKING:
+    from mindie_agent.sim.observations.acquisition import _LeaseValue
+    from mindie_agent.sim.observations.multilevel import EvaluationRunner
+    from mindie_agent.sim.prediction.runtime.engine_types import Event
+    from mindie_agent.sim.prediction.runtime.stage import ProgramRuntime
+    from mindie_agent.sim.templates.contracts import TemplateProgram
+
+    from .profiler_normalizer import _Document, _DocumentDict, _ProfilerJson
+
+_SCAFFOLD_LICENSE = """# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# MindIE is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+"""
+
 _FORBIDDEN_FAMILY_RE = re.compile(r"(?:arch22|arch35|cann|(?:^|_)(?:a2|a3|a5)(?:$|_))", re.IGNORECASE)
 _ABI_SYMBOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:/-]{3,}$")
 _UPSTREAM_ABI_LINE_RE = re.compile(r"^\s*Upstream-ABI\s*:\s*([A-Za-z_][A-Za-z0-9_:.<>/-]*)\s*$")
 _HEX_40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _HEX_64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _ABI_GENERIC = frozenset({"v1", "v2", "v3", "v4", "legacy", "internal", "custom", "default", "none", "todo", "refactor", "fallback"})
-_TEMPLATE_ID_NAMES = frozenset({"TEMPLATE_ID", "TEMPLATE_IDS", "CATLASS_TEMPLATE_IDS", "DSL_KERNEL_IDS"})
-_REQUIRED_FAMILY_FILES = ("__init__.py", "common.py", "arch22.py", "arch35.py")
+_REQUIRED_FAMILY_FILES = ("__init__.py", "leaf.py")
 _GIT_CAT_TIMEOUT_S = 15
-_DEFAULT_PROBE_SKU = "Ascend910B2"
-_DEFAULT_PROBE_SKU_A5 = "Ascend950DT_9582"
+_DEFAULT_PROBE_SKU, _DEFAULT_PROBE_SKU_A5 = "Ascend910B2", "Ascend950DT_9582"
 _DEFAULT_PROBE_SHAPE = (1, 128)
 _DEFAULT_TEMPLATE_DIM = 128
 _MAX_STAGE_DEPTH = 16
-_SOURCE_REF_POS_ARGS = 4
+_REGISTRATION_ANCHOR = "_DEFAULT_DESCRIPTORS = (\n"
+_BUILTIN_FAMILIES_MODULE = "mindie_agent/sim/hub/leaf_registry.py"
+_TEMPLATE_CATALOG_MODULE = "mindie_agent/sim/templates/registry.py"
+_TEMPLATE_IDS_ANCHOR = '            return (*DSL_KERNEL_IDS, "fuse_region"'
 
-
-def _render_source_refs_code(source_refs: Sequence[Mapping[str, Any]]) -> str:
-    if not source_refs:
-        raise ModelingError("operator_scaffold_requires_source_refs")
+def _render_source_refs_code(source_refs: Sequence[_Document]) -> str:
+    contracts._require(bool(source_refs), "operator_scaffold_requires_source_refs")
     lines = ["SOURCES: tuple[SourceRef, ...] = ("]
     for ref in source_refs:
         repo, rev = str(ref.get("repository") or "").strip(), str(ref.get("revision") or "").strip()
@@ -137,102 +112,148 @@ def _render_source_refs_code(source_refs: Sequence[Mapping[str, Any]]) -> str:
     lines.append(")")
     return "\n".join(lines)
 
+_MAPPING_IMPORTS = "from __future__ import annotations\n\nfrom types import MappingProxyType\n\n"
 
-def scaffold_operator(
-    *, family: str, upstream_abi_arch22: str, upstream_abi_arch35: str,
-    source_refs: Sequence[Mapping[str, Any]], target_root: str | Path,
-    target_kind: Literal["operator_family", "template"] = "operator_family",
-    profiler_builder: str = "", tile_dim: int = DEFAULT_TILE_DIM,
-    overwrite: bool = False, scaffold_test: bool = True,
-) -> dict[str, Any]:
+_ABI_REGION_IMPORTS = """\
+from mindie_agent.contracts.abi_invocation import AbiInvocationSpec
+from mindie_agent.contracts.abi_registry import resolve_captured_signature
+from mindie_agent.contracts.abi_signatures import DEFAULT_ABI_REGISTRY, AbiSignatureRegistry
+from mindie_agent.sim.ir.abi_derivation import derive_modeled_abi_invocation
+from mindie_agent.sim.ir.feature_plan import SubgraphRegion
+from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.schema.common import ModelingError
+"""
+
+def _render_region_binder(family: str, upstream_abis: tuple[str, ...]) -> str:
+    return dedent(f'''
+        def bind_region(
+            kernel: PhysicalKernelOp, upstream_abi: str, *,
+            registry: AbiSignatureRegistry = DEFAULT_ABI_REGISTRY,
+        ) -> tuple[SubgraphRegion, AbiInvocationSpec]:
+            """Bind a compiled occurrence to the declared upstream ABI."""
+            signature = resolve_captured_signature(registry, name=upstream_abi, op_type=upstream_abi)
+            if signature is None:
+                raise ModelingError(f"scaffold_abi_unregistered:{{upstream_abi}}")
+            if upstream_abi not in {upstream_abis!r}:
+                raise ModelingError(f"scaffold_abi_undeclared:{{upstream_abi}}")
+            invocation = derive_modeled_abi_invocation(kernel, registry=registry).invocation
+            if invocation.abi_id != signature.abi_id:
+                raise ModelingError(f"scaffold_abi_mismatch:{{upstream_abi}}:{{invocation.abi_id}}")
+            if invocation.status != "complete":
+                raise ModelingError(f"scaffold_abi_incomplete:{{upstream_abi}}:{{invocation.status}}")
+            op_id = kernel.occurrence_key[-1]
+            region = SubgraphRegion(
+                region_id=op_id,
+                hook_id={family!r},
+                op_ids=(op_id,),
+                input_port_ids=tuple(f"{{op_id}}:{{port.name}}" for port in kernel.inputs),
+                output_port_ids=tuple(f"{{op_id}}:{{port.name}}" for port in kernel.outputs),
+            )
+            return region, invocation
+    ''')
+
+def _scaffold_registration(root: Path, family: str, target_kind: Literal["operator_family", "template"],) -> tuple[Path, str] | None:
+    """Wire a scaffold into an existing target checkout's production registry."""
+    if target_kind == "operator_family":
+        path = root / _BUILTIN_FAMILIES_MODULE
+        anchor = _REGISTRATION_ANCHOR
+        family_symbol = f"{family.upper()}_DESCRIPTOR"
+        replacement = (f"from mindie_agent.sim.prediction.operators.{family} import {family_symbol}\n\n" f"{anchor}    {family_symbol},\n")
+    else:
+        path = root / _TEMPLATE_CATALOG_MODULE
+        anchor = '        if tier == "K2":\n'
+        family_symbol = f"template_id == {family!r}"
+        replacement = (f'        if tier == "K3" and {family_symbol}:\n' f"            from .{family}_spec import enumerate_template_specs\n\n"
+                       "            return enumerate_template_specs(problem, datapath, **options)\n" + anchor)
+    if not path.is_file():
+        return None
+    source = path.read_text(encoding="utf-8")
+    if family_symbol in source:
+        return None
+    if target_kind == "template":
+        start = source.index("    def enumerate(")
+        before, source = source[:start], source[start:]
+    else:
+        before = ""
+    contracts._require(source.count(anchor) == 1, f"scaffold_registration_anchor_missing:{path.name}")
+    if target_kind == "template":
+        contracts._require(before.count(_TEMPLATE_IDS_ANCHOR) == 1, f"scaffold_template_ids_anchor_missing:{path.name}")
+        before = before.replace(_TEMPLATE_IDS_ANCHOR, f"{_TEMPLATE_IDS_ANCHOR}, {family!r}", 1)
+    return path, before + source.replace(anchor, replacement, 1)
+
+def scaffold_operator(*, family: str, upstream_abi_arch22: str, upstream_abi_arch35: str,
+    source_refs: Sequence[_Document], target_root: str | Path, target_kind: Literal["operator_family", "template"] = "operator_family",
+    profiler_builder: str = "", tile_dim: int = contracts.DEFAULT_TILE_DIM, overwrite: bool = False, scaffold_test: bool = True,) -> _DocumentDict:
     """Stage 1A: Scaffold a governed operator family package or template skeleton."""
-    if not family or not family.isidentifier() or keyword.iskeyword(family):
-        raise ModelingError(f"operator_family_identifier_invalid:{family}")
-    if _FORBIDDEN_FAMILY_RE.search(family):
-        raise ModelingError(f"operator_family_forbidden_hardware_token:{family}")
+    contracts._require(not (not family or not family.isidentifier() or keyword.iskeyword(family)), f"operator_family_identifier_invalid:{family}")
+    contracts._require(not _FORBIDDEN_FAMILY_RE.search(family), f"operator_family_forbidden_hardware_token:{family}")
+    if type(tile_dim) is not int or tile_dim <= 0:
+        raise ModelingError(f"operator_scaffold_tile_dim_invalid:{tile_dim}")
+    contracts._require(target_kind in {"operator_family", "template"}, f"operator_scaffold_target_kind_invalid:{target_kind}")
     for lbl, abi in (("arch22", upstream_abi_arch22), ("arch35", upstream_abi_arch35)):
-        if not abi or not _ABI_SYMBOL_RE.fullmatch(abi) or abi.lower() in _ABI_GENERIC:
-            raise ModelingError(f"operator_upstream_abi_invalid:{lbl}:{abi}")
-    if target_kind == "operator_family" and upstream_abi_arch22 == upstream_abi_arch35:
-        raise ModelingError("operator_scaffold_duplicate_leaf_abi")
+        contracts._require(not (not abi or not _ABI_SYMBOL_RE.fullmatch(abi) or abi.lower() in _ABI_GENERIC), f"operator_upstream_abi_invalid:{lbl}:{abi}")
     builder_name = (profiler_builder or family).strip()
     root = Path(target_root).resolve()
     src_block = _render_source_refs_code(source_refs)
-
     if target_kind == "template":
-        rel_target = f"mindie_sim/templates/{family}_spec.py"
-        files_to_write: dict[Path, str] = {
-            root / rel_target: (
-                f'"""Governed template specification for ``{family}``.\n\nUpstream-ABI: {upstream_abi_arch35}\n\n'
+        rel_target = f"mindie_agent/sim/templates/{family}_spec.py"
+        files_to_write: dict[Path, str] = {root / rel_target: (f'"""Governed template specification for ``{family}``.\n\nUpstream-ABI: {upstream_abi_arch35}\n\n'
                 f"[Role] Declare pinned provenance, ``TILING_AXES``, ``SemanticWorkItem``, and ``TensorRangeObligation`` for ``{family}``.\n"
                 "[Invariants] Verified SourceRef provenance.\n[Timeouts & Locks] Deterministic; no locks.\n[Side-Effect Policy] Zero side effects.\n\"\"\"\n"
-                "from __future__ import annotations\n\nfrom mindie_sim.onboarding import TilingAxes\n"
-                "from mindie_sim.schema.datapath import SourceRef\nfrom mindie_sim.templates.contracts import SemanticWorkItem, TensorRangeObligation\n\n"
-                f"UPSTREAM_ABI = {upstream_abi_arch35!r}\nPROFILER_BENCH_BUILDER = {builder_name!r}\nTILING_AXES = TilingAxes(tile_dims=({int(tile_dim)},))\n{src_block}\n\n\n"
-                f"def build_template_obligations(problem: object) -> tuple[tuple[SemanticWorkItem, ...], tuple[TensorRangeObligation, ...]]:\n    del problem\n    raise NotImplementedError('implement_{family}_template_obligations')\n"
-            )
-        }
+                + _MAPPING_IMPORTS + _ABI_REGION_IMPORTS +
+                "from mindie_agent.sim.schema.datapath import SourceRef\nfrom mindie_agent.sim.templates.contracts import SemanticWorkItem, TensorRangeObligation\n\n"
+                f"TARGET_BACKEND = 'ascend'\nUPSTREAM_ABI = {upstream_abi_arch35!r}\nPROFILER_BENCH_BUILDER = {builder_name!r}\n"
+                f"TILING_AXES = MappingProxyType(dict(tile_dims=({tile_dim},)))\n{src_block}\n" + _render_region_binder(family, (upstream_abi_arch35,)) +
+                "\n\ndef build_template_obligations(problem: object) -> tuple[tuple[SemanticWorkItem, ...], tuple[TensorRangeObligation, ...]]:\n"
+                f"    del problem\n    raise ModelingError('scaffold_semantic_work_required:{family}')\n"
+                "\n\ndef enumerate_template_specs(problem, datapath, **options):\n" "    del datapath, options\n    build_template_obligations(problem)\n"
+                f"    raise ModelingError('scaffold_template_lowering_required:{family}')\n")}
     else:
-        rel_target = f"mindie_sim/prediction/operators/{family}"
+        rel_target = f"mindie_agent/sim/prediction/operators/{family}"
         pkg = root / rel_target
 
-        def _leaf(lbl: str, aid: str, abi: str) -> str:
-            return (
-                f'"""{lbl} ISA lowering strategy for ``{family}``.\n\nUpstream-ABI: {abi}\n\n'
-                f"[Role] Lower ``{family}`` via ``{abi}`` on ``{aid}``.\n[Invariants] Verified SourceRef.\n[Timeouts & Locks] O(1); no locks.\n[Side-Effect Policy] Pure output.\n\"\"\"\n"
-                "from __future__ import annotations\n\nfrom dataclasses import dataclass\nfrom mindie_sim.schema.datapath import ArchId, SourceRef\n"
-                "from mindie_sim.schema.operators import OpSpec\nfrom ...mechanism import OperatorPlan\nfrom ..contracts import OperatorPlanningContext\nfrom .common import build_plan\n\n"
-                f"ARCH_ID = ArchId({aid!r})\nUPSTREAM_ABI = {abi!r}\n{src_block}\n\n\n@dataclass(frozen=True, slots=True)\nclass _Strategy:\n"
-                "    arch_id: ArchId = ARCH_ID\n    abi: str = UPSTREAM_ABI\n    sources: tuple[SourceRef, ...] = SOURCES\n"
-                "    def accepts(self, op: OpSpec, ctx: OperatorPlanningContext, /) -> bool:\n        del op\n        return ctx.compute_arch.arch_id == self.arch_id\n"
-                "    def build(self, op: OpSpec, ctx: OperatorPlanningContext, /) -> OperatorPlan:\n        return build_plan(op, ctx, self.abi, self.sources)\n\n\nSTRATEGY = _Strategy()\n"
-            )
-
-        files_to_write = {
-            pkg / "__init__.py": (
-                f'"""Single public entrypoint for governed ``{family}`` operator family.\n\n[Role] Register ``{family}`` in ``FamilyRegistry``.\n'
-                "[Invariants] Never re-exports internal leaves.\n[Timeouts & Locks] O(1); no locks.\n[Side-Effect Policy] Pure output.\n\"\"\"\n"
-                "from __future__ import annotations\n\nfrom mindie_sim.schema.common import ModelingError\nfrom mindie_sim.schema.operators import OpSpec\n"
-                "from ..contracts import OperatorFamilySpec, OperatorPlanningContext, ResolvedOperator\nfrom . import arch22 as _arch22, arch35 as _arch35\n"
-                "from .common import FAMILY, PROFILER_BENCH_BUILDER, describe\n\n_STRATEGIES = {_arch22.ARCH_ID: _arch22.STRATEGY, _arch35.ARCH_ID: _arch35.STRATEGY}\n\n\n"
-                "def resolve_operator_plan(op: OpSpec, ctx: OperatorPlanningContext, /) -> ResolvedOperator:\n"
-                "    strategy = _STRATEGIES.get(ctx.compute_arch.arch_id)\n    if strategy is None:\n        raise ModelingError(f'unsupported_arch:{FAMILY}:{ctx.compute_arch.arch_id}')\n"
-                "    plan = strategy.build(op, ctx)\n    return ResolvedOperator(occurrence=ctx.occurrence, op=op, recipe=plan, implementation=strategy.abi, sources=strategy.sources, descriptor=describe(op, ctx, plan))\n\n\n"
-                "def register_family() -> OperatorFamilySpec:\n    return OperatorFamilySpec(name=FAMILY, families=frozenset({FAMILY}), owned_recipe_ids=frozenset({FAMILY}), resolve=resolve_operator_plan)\n\n\n"
-                '__all__ = ["PROFILER_BENCH_BUILDER", "register_family", "resolve_operator_plan"]\n'
-            ),
-            pkg / "common.py": (
-                f'"""Shared work conservation, obligations, and TilingAxes for ``{family}``.\n\n[Role] Declare ``TILING_AXES``, ``SemanticWorkItem``, ``TensorRangeObligation``.\n'
-                "[Invariants] Zero SKU-name sniffing.\n[Timeouts & Locks] O(1); no locks.\n[Side-Effect Policy] Pure output.\n\"\"\"\n"
-                "from __future__ import annotations\n\nfrom mindie_sim.onboarding import TilingAxes\nfrom mindie_sim.schema.operators import OpSpec\n"
-                "from mindie_sim.templates.contracts import SemanticWorkItem, TensorRangeObligation\nfrom ...mechanism import OperatorPlan\n"
-                "from ...results import FusedPipelineDescriptor, FusedPipelineSpec\nfrom ..contracts import OperatorPlanningContext\n\n"
-                f"FAMILY = {family!r}\nDEFAULT_TILE_DIM = {int(tile_dim)}\nPROFILER_BENCH_BUILDER = {builder_name!r}\n"
-                'TILING_AXES = TilingAxes(tile_dims=(DEFAULT_TILE_DIM,), core_product_axes=("tokens", "batch_x_kv_heads"))\n\n\n'
-                f"def build_semantic_work(op: OpSpec, *, die: int = 0) -> tuple[SemanticWorkItem, ...]:\n    del op, die\n    raise NotImplementedError('implement_{family}_semantic_work')\n\n\n"
-                f"def build_tensor_obligations(op: OpSpec, *, die: int = 0) -> tuple[tuple[TensorRangeObligation, ...], tuple[TensorRangeObligation, ...]]:\n    del op, die\n    raise NotImplementedError('implement_{family}_obligations')\n\n\n"
-                f"def build_plan(op: OpSpec, ctx: OperatorPlanningContext, abi: str, sources) -> OperatorPlan:\n    del op, ctx, abi, sources\n    raise NotImplementedError('implement_{family}_plan')\n\n\n"
-                "def describe(op: OpSpec, ctx: OperatorPlanningContext, plan: OperatorPlan) -> FusedPipelineDescriptor:\n"
-                "    spec = plan.pipeline_spec\n    assert isinstance(spec, FusedPipelineSpec)\n"
-                "    return FusedPipelineDescriptor(owner=ctx.occurrence, family=spec.family, implementation=spec.implementation, member_op_ids=(op.op_id,), absorbed_source_op_ids=(), phases=spec.phases, sources=spec.sources, repeats=spec.repeats)\n"
-            ),
-            pkg / "arch22.py": _leaf("Arch22", "npu_arch_2201", upstream_abi_arch22),
-            pkg / "arch35.py": _leaf("Arch35", "npu_arch_3510", upstream_abi_arch35),
-        }
+        descriptor = family.upper() + "_DESCRIPTOR"
+        files_to_write = {pkg / "__init__.py": (f'"""Track A descriptor for {family}."""\n\n' f"from .leaf import {descriptor} as {descriptor}\n"), pkg / "leaf.py": (
+                f'"""Typed {family} leaf and pinned upstream provenance."""\n\n' + _MAPPING_IMPORTS + _ABI_REGION_IMPORTS
+                + "from mindie_agent.sim.ir import ResolvedHardwareEnv\n" + "from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor\n"
+                + "from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram\n" + "from mindie_agent.sim.schema.datapath import SourceRef\n"
+                + "from mindie_agent.sim.templates.contracts import SemanticWorkItem, TensorRangeObligation\n\n"
+                + f"TARGET_BACKEND = 'ascend'\nUPSTREAM_ABI_ARCH22 = {upstream_abi_arch22!r}\n"
+                + f"UPSTREAM_ABI_ARCH35 = {upstream_abi_arch35!r}\n" + f"PROFILER_BENCH_BUILDER = {builder_name!r}\n"
+                + f"TILING_AXES = MappingProxyType(dict(tile_dims=({tile_dim},)))\n{src_block}\n"
+                + _render_region_binder(family, (upstream_abi_arch22, upstream_abi_arch35)) + "\n\nclass Physics:\n"
+                + "    def build_program(self, op: PhysicalKernelOp, hw: ResolvedHardwareEnv, /) -> LeafExecutionProgram:\n"
+                + f"        raise NotImplementedError('scaffold_operator_lowering_required:{family}')\n\n" + f"{descriptor} = LeafKernelDescriptor(\n"
+                + f"    {family!r}, frozenset(), frozenset({(upstream_abi_arch22, upstream_abi_arch35)!r}), Physics(),\n"
+                + "    upstream_sources=tuple(source.relative_path for source in SOURCES),\n)\n"),}
     test_rel = f"tests/operators/test_{family}.py"
     if scaffold_test:
-        files_to_write[root / test_rel] = f'"""Orthogonal Tier-0 tests for ``{family}``.\n\n[Role] Verify ``{family}`` invariants.\n[Invariants] Isolated.\n[Timeouts & Locks] Fast.\n[Side-Effect Policy] None.\n"""\nimport pytest\npytestmark = pytest.mark.tier0\n\ndef test_{family}_placeholder() -> None:\n    assert True\n'
+        module = (rel_target.removesuffix(".py").replace("/", ".") if target_kind == "template" else f"{rel_target.replace('/', '.')}.leaf")
+        files_to_write[root / test_rel] = dedent(f'''\
+            """Check the generated {family} tiling declaration."""
+            import pytest
+            from {module} import TILING_AXES
+            from mindie_agent.sim.onboarding import TilingAxes
+            pytestmark = pytest.mark.tier0
+
+            def test_{family}_tiling_axes() -> None:
+                axes = TilingAxes(**TILING_AXES)
+                assert axes.tile_dims == ({tile_dim},)
+        ''')
     if not overwrite:
         existing = [str(p.relative_to(root)) for p in files_to_write if p.exists()]
         if existing:
             raise ModelingError(f"operator_scaffold_files_exist:{','.join(existing)}")
+    registration = _scaffold_registration(root, family, target_kind)
     written = []
     for path, content in files_to_write.items():
-        write_atomic_bytes(path, content.encode("utf-8"))
+        contracts.write_atomic_bytes(path, (_SCAFFOLD_LICENSE + content).encode("utf-8"))
         written.append(str(path.relative_to(root)))
-    return {"stage": "scaffold", "ok": True, "status": "scaffolded", "family": family, "target_kind": target_kind, "package_rel": rel_target, "files_written": sorted(written), "taxonomy_snippet": f'[[module]]\npath = "operators/test_{family}.py"\ntier = "tier0"\nowns = ["{rel_target}"]\n'}
-
-
+    if registration is not None:
+        path, content = registration
+        contracts.write_atomic_bytes(path, content.encode("utf-8"))
+        written.append(str(path.relative_to(root)))
+    return {"stage": "scaffold", "ok": True, "status": "requires_implementation", "family": family, "target_kind": target_kind, "package_rel": rel_target, "files_written": sorted(written), "taxonomy_snippet": f'[[module]]\npath = "operators/test_{family}.py"\ntier = "tier0"\nowns = ["{rel_target}"]\n'}
 def _eval_str(node: ast.AST | None, consts: Mapping[str, str]) -> str | None:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
@@ -242,8 +263,6 @@ def _eval_str(node: ast.AST | None, consts: Mapping[str, str]) -> str | None:
         lo, hi = _eval_str(node.left, consts), _eval_str(node.right, consts)
         return (lo + hi) if (lo is not None and hi is not None) else None
     return None
-
-
 def _has_not_implemented_stub(fn_node: ast.AST) -> bool:
     for inner in ast.walk(fn_node):
         if isinstance(inner, ast.Raise) and inner.exc is not None:
@@ -251,175 +270,256 @@ def _has_not_implemented_stub(fn_node: ast.AST) -> bool:
             ename = ex.id if isinstance(ex, ast.Name) else (ex.func.id if isinstance(ex, ast.Call) and isinstance(ex.func, ast.Name) else "")
             if ename == "NotImplementedError":
                 return True
+            match ex:
+                case ast.Call(func=ast.Name(id="ModelingError"), args=[first, *_]):
+                    message = _eval_str(first, {})
+                    if message and message.startswith("scaffold_") and "_required:" in message:
+                        return True
     return False
 
+_SOURCE_REF_FIELDS = ("repository", "revision", "relative_path", "source_sha256")
 
-def _walk_file_ast_nodes(
-    f: Path, tree: ast.Module, shared: Mapping[str, str],
-    symbols: set[str], refs: list[dict[str, str]], viols: list[str],
-) -> None:
+def _assignment_names(node: ast.stmt) -> tuple[str, ...]:
+    if isinstance(node, ast.Assign):
+        return tuple(target.id for target in node.targets if isinstance(target, ast.Name))
+    return (node.target.id,) if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) else ()
+def _walk_file_ast_nodes(f: Path, tree: ast.Module, shared: Mapping[str, str], symbols: set[str], refs: list[dict[str, str]], viols: list[str],) -> None:
     """Collect symbol references, SourceRef calls, and unimplemented stubs from one file AST."""
     for n in ast.walk(tree):
         if isinstance(n, ast.Name):
             symbols.add(n.id)
-            continue
-        if isinstance(n, ast.Attribute):
+        elif isinstance(n, ast.Attribute):
             symbols.add(n.attr)
-            continue
-        if isinstance(n, ast.ImportFrom):
-            symbols.update(a.name for a in n.names)
-            continue
-        if isinstance(n, ast.Call):
+        elif isinstance(n, ast.ImportFrom):
+            symbols.update(alias.name for alias in n.names)
+        elif isinstance(n, ast.Call):
             fn = n.func.id if isinstance(n.func, ast.Name) else (n.func.attr if isinstance(n.func, ast.Attribute) else "")
             if fn in {"SourceRef", "TemplateSourceRef"}:
-                pos = [_eval_str(a, shared) for a in n.args]
-                kw = {str(k.arg): _eval_str(k.value, shared) for k in n.keywords if k.arg}
-                refs.append({"file": f.name, "repository": kw.get("repository") or (pos[0] if len(pos) > 0 else "") or "", "revision": kw.get("revision") or (pos[1] if len(pos) > 1 else "") or "", "relative_path": kw.get("relative_path") or (pos[2] if len(pos) > 2 else "") or "", "source_sha256": kw.get("source_sha256") or (pos[3] if len(pos) >= _SOURCE_REF_POS_ARGS else "") or ""})
-            continue
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and _has_not_implemented_stub(n):
+                values = {_SOURCE_REF_FIELDS[i]: _eval_str(arg, shared) for i, arg in enumerate(n.args[:len(_SOURCE_REF_FIELDS)])}
+                overrides = {kw.arg: _eval_str(kw.value, shared) for kw in n.keywords if kw.arg}
+                values.update({key: value for key, value in overrides.items() if value})
+                refs.append({"file": f.name, **{name: values.get(name) or "" for name in _SOURCE_REF_FIELDS}})
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and _has_not_implemented_stub(n):
             viols.append(f"operator_target_unimplemented_stub:{f.name}:{n.name}")
-
-
-def _scan_ast_files(files: Sequence[Path], *, is_pkg: bool) -> tuple[dict[str, str], list[dict[str, str]], set[str], str, set[str], list[str]]:
-    abis, refs, symbols, decl_builder, decl_tids, shared, viols = {}, [], set(), "", set(), {}, []
+def _scan_ast_files(files: Sequence[Path], *, is_pkg: bool) -> tuple[dict[str, str], list[dict[str, str]], set[str], str, list[str]]:
+    abis: dict[str, str] = {}
+    refs: list[dict[str, str]] = []
+    symbols: set[str] = set()
+    shared: dict[str, str] = {}
+    viols: list[str] = []
     trees = [(f, ast.parse(f.read_text(encoding="utf-8"), filename=str(f))) for f in files]
-    for _f, tree in trees:
-        for st in tree.body:
-            if isinstance(st, ast.Assign) and (val := _eval_str(st.value, shared)) is not None:
-                for t in st.targets:
-                    if isinstance(t, ast.Name):
-                        shared[t.id] = val
-            elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value and (val := _eval_str(st.value, shared)) is not None:
-                shared[st.target.id] = val
+    for _file, tree in trees:
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and (value := _eval_str(stmt.value, shared)) is not None:
+                shared.update(dict.fromkeys(_assignment_names(stmt), value))
     for f, tree in trees:
-        top = {t.id for st in tree.body if isinstance(st, ast.Assign) for t in st.targets if isinstance(t, ast.Name)} | {st.target.id for st in tree.body if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name)} | {st.name for st in tree.body if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+        top = {name for stmt in tree.body for name in _assignment_names(stmt)}
+        top.update(stmt.name for stmt in tree.body if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)))
         _walk_file_ast_nodes(f, tree, shared, symbols, refs, viols)
-        for st in tree.body:
-            tname = [t.id for t in st.targets if isinstance(t, ast.Name)] if isinstance(st, ast.Assign) else ([st.target.id] if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) else [])
-            vnode = st.value if isinstance(st, (ast.Assign, ast.AnnAssign)) else None
-            if any(x in _TEMPLATE_ID_NAMES for x in tname) and vnode is not None:
-                if (s1 := _eval_str(vnode, shared)):
-                    decl_tids.add(s1)
-                elif isinstance(vnode, (ast.Tuple, ast.List, ast.Set)):
-                    decl_tids.update(s for e in vnode.elts if (s := _eval_str(e, shared)))
-        abi = next((m.group(1).strip() for ln in (ast.get_docstring(tree) or "").splitlines() if (m := _UPSTREAM_ABI_LINE_RE.match(ln))), "")
-        if f.name in {"arch22.py", "arch35.py"} or not is_pkg:
+        docstring: str | None = ast.get_docstring(tree)
+        abi = ""
+        for line in (docstring or "").splitlines():
+            if (match := _UPSTREAM_ABI_LINE_RE.match(line)) is not None:
+                symbol: str = match.group(1)
+                abi = symbol.strip()
+                break
+        if is_pkg and f.name == "leaf.py":
+            for arch in ("ARCH22", "ARCH35"):
+                name = f"UPSTREAM_ABI_{arch}"
+                if name in top and shared.get(name):
+                    abis[f"{f.name}:{arch.lower()}"] = shared[name]
+                else:
+                    viols.append(f"missing_upstream_abi_header:{f.name}:{arch.lower()}")
+            if "SOURCES" not in top and not any(r["file"] == f.name for r in refs):
+                viols.append(f"missing_sources_declaration:{f.name}")
+        elif not is_pkg:
             if not abi:
                 viols.append(f"missing_upstream_abi_header:{f.name}")
             else:
                 abis[f.name] = abi
-            if is_pkg and "STRATEGY" not in top:
-                viols.append(f"missing_strategy_export:{f.name}")
             if "SOURCES" not in top and not any(r["file"] == f.name for r in refs):
                 viols.append(f"missing_sources_declaration:{f.name}")
-        if not decl_builder and "PROFILER_BENCH_BUILDER" in shared:
-            decl_builder = shared["PROFILER_BENCH_BUILDER"]
-    if is_pkg and len(abis) >= 2 and len(set(abis.values())) < len(abis):
-        viols.append("duplicate_upstream_abi_across_arch_leaves")
-    return abis, refs, symbols, decl_builder, decl_tids, viols
+    return abis, refs, symbols, shared.get("PROFILER_BENCH_BUILDER", ""), viols
+def _probe_geometry(sku: str) -> Geometry:
+    die = parse_hardware(ascend({"sku": sku, "num_devices": 1})).dies[0]
+    return Geometry(compute_units=die.compute_units, resource_units=dict(die.resource_units), buffers=dict(die.buffers),
+                    buffer_units=dict(die.buffer_units), rates=dict(die.rates), compute_peaks=dict(die.compute_peaks),
+                    compute_arch=die.compute_arch, datapath=datapath_for_die(die))
+_NodeT = TypeVar("_NodeT")
 
+@runtime_checkable
+class _StageWork(Protocol):
+    @property
+    def work(self) -> Mapping[str, float] | None: ...
+@runtime_checkable
+class _NamedStage(_StageWork, Protocol):
+    name: str
+    after: Sequence[str] | None
+@runtime_checkable
+class _ExecutableStage(_StageWork, Protocol):
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event: ...
+@runtime_checkable
+class _StageLatency(Protocol):
+    latency: float | None
+@runtime_checkable
+class _StageName(Protocol):
+    name: str
+@runtime_checkable
+class _StageAfter(Protocol):
+    after: Sequence[str] | None
+@runtime_checkable
+class _StageGroup(Protocol):
+    stages: Sequence[TemplateProgram] | None
+@runtime_checkable
+class _PhaseCount(Protocol):
+    count: int | None
+@runtime_checkable
+class _Phase(_StageGroup, _PhaseCount, Protocol): ...
+@runtime_checkable
+class _PhasedProgram(Protocol):
+    phases: Sequence[_StageGroup] | None
+    setup: Sequence[TemplateProgram] | None
+    drain: Sequence[TemplateProgram] | None
+@runtime_checkable
+class _ProgramChild(Protocol):
+    program: TemplateProgram | None
+@runtime_checkable
+class _IndexedPanels(Protocol):
+    indexed_panels: int | None
+    index_of: Callable[[int], tuple[int, ...]] | None
+@runtime_checkable
+class _Residues(Protocol):
+    residue_stages: Sequence[_Residue] | None
+@runtime_checkable
+class _Setup(Protocol):
+    setup: Sequence[TemplateProgram] | None
+@runtime_checkable
+class _Drain(Protocol):
+    drain: Sequence[TemplateProgram] | None
+@runtime_checkable
+class _Branches(Protocol):
+    branches: Sequence[TemplateProgram] | None
+@runtime_checkable
+class _Programs(Protocol):
+    programs: Sequence[TemplateProgram] | None
+@runtime_checkable
+class _Phases(Protocol):
+    phases: Sequence[_StageGroup] | None
+@runtime_checkable
+class _Placed(Protocol):
+    placed: TemplateProgram | None
+@runtime_checkable
+class _Inner(Protocol):
+    inner: TemplateProgram | None
+@runtime_checkable
+class _Body(Protocol):
+    body: TemplateProgram | None
+@runtime_checkable
+class _Template(Protocol):
+    template: TemplateProgram | None
 
-def _build_default_planning_context(op: OpSpec, *, sku: str = _DEFAULT_PROBE_SKU) -> OperatorPlanningContext:
-    hw = parse_hardware(ascend({"sku": sku, "num_devices": 1}))
-    die = hw.dies[0]
-    dp = datapath_for_die(die)
-    geom = Geometry(compute_units=die.compute_units, resource_units=die.resource_units, buffers=die.buffers, buffer_units=die.buffer_units, rates=die.rates, compute_peaks=die.compute_peaks, compute_arch=die.compute_arch, datapath=dp)
-    return OperatorPlanningContext(occurrence=OpOccurrence(0, 0, 0, op.op_id), geometry=geom, datapath=dp)
-
-
-_SHARED_STAGE_LIST_ATTRS = ("stages", "setup", "drain")
-_BRANCH_CONTAINER_ATTRS = ("branches", "phases", "programs")
-_SINGLE_WRAPPER_ATTRS = ("placed", "program", "inner", "body", "template")
-
-
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _ScopedStage:
-    stage: Any
+    stage: _StageWork
     scope: tuple[str | int, ...] = ()
     repeat: int = 1
+def _program_child(node: _NodeT) -> TemplateProgram | None:
+    return node.program if isinstance(node, _ProgramChild) else None
+
+_ChildT = TypeVar("_ChildT")
+_Residue: TypeAlias = "Sequence[TemplateProgram] | TemplateProgram"
 
 
-def _collect_phase_stages(ph: Any, depth: int, scope: tuple[str | int, ...], repeat: int, offset: int = 0) -> tuple[list[_ScopedStage], int]:
-    cnt = int(getattr(ph, "count", 1) or 0)
+def _stage_sequence(value: Sequence[_ChildT] | None) -> TypeGuard[Sequence[_ChildT]]:
+    return isinstance(value, (tuple, list))
+def _residue_group(group: _Residue) -> TypeGuard[Sequence[TemplateProgram]]:
+    return isinstance(group, (tuple, list))
+def _phase_residues(phase: _NodeT) -> Sequence[_Residue] | None:
+    return phase.residue_stages if isinstance(phase, _Residues) else None
+def _collect_phase_stages(ph: _NodeT, depth: int, scope: tuple[str | int, ...], repeat: int, offset: int = 0) -> tuple[list[_ScopedStage], int]:
+    cnt = int((ph.count or 0) if isinstance(ph, _PhaseCount) else 1)
     if cnt <= 0:
         return [], 0
     found: list[_ScopedStage] = []
-    res = getattr(ph, "residue_stages", None)
-    if isinstance(res, (tuple, list)) and res:
+    res = _phase_residues(ph)
+    if _stage_sequence(res) and res:
         period = len(res)
         q, rem = divmod(cnt, period)
         for r, grp in enumerate(res):
             r_cnt = q + (1 if ((r - offset) % period) < rem else 0)
             if r_cnt > 0:
-                for c in (grp if isinstance(grp, (tuple, list)) else (grp,)):
+                children = grp if _residue_group(grp) else (grp,)
+                for c in children:
                     found.extend(_collect_stages(c, depth + 1, (*scope, "residue", r), repeat * r_cnt))
-    elif isinstance(getattr(ph, "stages", None), (tuple, list)):
-        for c in ph.stages:
+    elif isinstance(ph, _StageGroup) and _stage_sequence(stages := ph.stages):
+        for c in stages:
             found.extend(_collect_stages(c, depth + 1, (*scope, "phase"), repeat * cnt))
     return found, cnt
-
-
-def _collect_stages(obj: Any, depth: int = 0, scope: tuple[str | int, ...] = (), repeat: int = 1) -> list[_ScopedStage]:
-    if obj is None or depth > _MAX_STAGE_DEPTH or repeat <= 0 or isinstance(obj, (tuple, list, dict, str, bytes, int, float, bool)):
+def _indexed_panels(node: _NodeT) -> _IndexedPanels | None:
+    return node if isinstance(node, _IndexedPanels) else None
+def _collect_stages(obj: _NodeT, depth: int = 0, scope: tuple[str | int, ...] = (), repeat: int = 1) -> list[_ScopedStage]:
+    if obj is None or depth > _MAX_STAGE_DEPTH or repeat <= 0 or isinstance(obj, (tuple, list, dict, str, bytes, int, float)):
         return []
     found: list[_ScopedStage] = []
-    if hasattr(obj, "work") and hasattr(obj, "name") and hasattr(obj, "after"):
-        found.append(_ScopedStage(obj, scope, repeat))
-        if getattr(obj, "program", None) is not None:
-            found.extend(_collect_stages(obj.program, depth + 1, (*scope, "sub"), repeat))
-        return found
-    if hasattr(obj, "phases") and hasattr(obj, "setup") and hasattr(obj, "drain"):
-        for attr in ("setup", "drain"):
-            for c in (getattr(obj, attr, ()) or ()):
-                found.extend(_collect_stages(c, depth + 1, (*scope, attr), repeat))
-        idx_panels = getattr(obj, "indexed_panels", None)
-        if idx_panels is not None and callable(getattr(obj, "index_of", None)):
-            counts: dict[tuple[int, int], int] = {}
-            for i in range(int(idx_panels)):
-                pid = int(obj.index_of(i)[0])
-                res = getattr(obj.phases[pid], "residue_stages", ()) or ()
-                counts[(pid, i % len(res) if res else -1)] = counts.get((pid, i % len(res) if res else -1), 0) + 1
-            for (pid, r), r_cnt in counts.items():
-                grp = obj.phases[pid].residue_stages[r] if r >= 0 else obj.phases[pid].stages
-                for c in grp:
-                    found.extend(_collect_stages(c, depth + 1, (*scope, "phases", pid, "residue" if r >= 0 else "phase", r), repeat * r_cnt))
+    match obj:
+        case _NamedStage():
+            found.append(_ScopedStage(obj, scope, repeat))
+            child = _program_child(obj)
+            return found if child is None else [*found, *_collect_stages(child, depth + 1, (*scope, "sub"), repeat)]
+        case _PhasedProgram():
+            for attr, children in (("setup", obj.setup), ("drain", obj.drain)):
+                for c in children or ():
+                    found.extend(_collect_stages(c, depth + 1, (*scope, attr), repeat))
+            indexed = _indexed_panels(obj)
+            if indexed is not None and indexed.indexed_panels is not None and callable(index_of := indexed.index_of):
+                phases = obj.phases
+                assert phases is not None
+                counts: dict[tuple[int, int], int] = {}
+                residues: dict[int, Sequence[Sequence[TemplateProgram] | TemplateProgram]] = {}
+                for i in range(int(indexed.indexed_panels)):
+                    pid = int(index_of(i)[0])
+                    ph = phases[pid]
+                    res = _phase_residues(ph)
+                    key = (pid, i % len(res) if res else -1)
+                    counts[key] = counts.get(key, 0) + 1
+                    if res:
+                        residues[pid] = res
+                for (pid, r), r_cnt in counts.items():
+                    grp = residues[pid][r] if r >= 0 else phases[pid].stages
+                    if not isinstance(grp, Sequence):
+                        raise TypeError("indexed_operator_phase_requires_stage_sequence")
+                    for c in grp:
+                        found.extend(_collect_stages(c, depth + 1, (*scope, "phases", pid, "residue" if r >= 0 else "phase", r), repeat * r_cnt))
+                return found
+            offset = 0
+            for pidx, ph in enumerate(obj.phases or ()):
+                p_found, cnt = _collect_phase_stages(ph, depth + 1, (*scope, "phases", pidx), repeat, offset)
+                found.extend(p_found)
+                offset += cnt
             return found
-        offset = 0
-        for pidx, ph in enumerate(obj.phases or ()):
-            p_found, cnt = _collect_phase_stages(ph, depth + 1, (*scope, "phases", pidx), repeat, offset)
-            found.extend(p_found)
-            offset += cnt
-        return found
-    if hasattr(obj, "stages") and hasattr(obj, "count"):
-        return _collect_phase_stages(obj, depth, scope, repeat)[0]
-    for attr in _SHARED_STAGE_LIST_ATTRS:
-        ch = getattr(obj, attr, None)
-        if isinstance(ch, (tuple, list)):
-            for c in ch:
-                found.extend(_collect_stages(c, depth + 1, (*scope, attr), repeat))
-    for attr in _BRANCH_CONTAINER_ATTRS:
-        ch = getattr(obj, attr, None)
-        if isinstance(ch, (tuple, list)):
-            for idx, c in enumerate(ch):
-                found.extend(_collect_stages(c, depth + 1, (*scope, attr, idx), repeat))
-    for attr in _SINGLE_WRAPPER_ATTRS:
-        sub = getattr(obj, attr, None)
-        if sub is not None and sub is not obj:
-            found.extend(_collect_stages(sub, depth + 1, (*scope, attr), repeat))
-    if not found and hasattr(obj, "work") and callable(getattr(obj, "start", None)):
-        found.append(_ScopedStage(obj, scope, repeat))
+        case _Phase():
+            return _collect_phase_stages(obj, depth, scope, repeat)[0]
+    for attr in ("stages", "setup", "drain", "branches", "phases", "programs"):
+        match attr, obj:
+            case (("stages", _StageGroup(stages=group)) | ("setup", _Setup(setup=group)) | ("drain", _Drain(drain=group))
+                  | ("branches", _Branches(branches=group)) | ("phases", _Phases(phases=group)) | ("programs", _Programs(programs=group))):
+                if _stage_sequence(group):
+                    for idx, member in enumerate(group):
+                        child_scope = (*scope, attr) if attr in ("stages", "setup", "drain") else (*scope, attr, idx)
+                        found.extend(_collect_stages(member, depth + 1, child_scope, repeat))
+    for attr in ("placed", "program", "inner", "body", "template"):
+        match attr, obj:
+            case (("placed", _Placed(placed=sub)) | ("program", _ProgramChild(program=sub)) | ("inner", _Inner(inner=sub))
+                  | ("body", _Body(body=sub)) | ("template", _Template(template=sub))) if sub is not None and sub is not obj:
+                found.extend(_collect_stages(sub, depth + 1, (*scope, attr), repeat))
+    match obj:
+        case _ExecutableStage() if not found and callable(obj.start):
+            found.append(_ScopedStage(obj, scope, repeat))
     return found
 
+_STAGE_RESOURCE_ALIASES: Mapping[str, str] = {"hbm_bytes": "hbm", "mte2_bytes": "mte2_aiv", "mte2": "mte2_aiv", "mte3_bytes": "mte3", "vector_ops": "vector",}
 
-_STAGE_RESOURCE_ALIASES: Mapping[str, str] = {
-    "hbm_bytes": "hbm", "mte2_bytes": "mte2_aiv", "mte2": "mte2_aiv",
-    "mte3_bytes": "mte3", "vector_ops": "vector",
-}
-
-
-def _resolve_stage_resource(
-    raw_name: str, rates: Mapping[str, Any], peaks: Mapping[str, Any],
-) -> tuple[str, float]:
+def _resolve_stage_resource(raw_name: str, rates: Mapping[str, float], peaks: Mapping[str, float],) -> tuple[str, float]:
     rk = str(raw_name)
     alias_rk = _STAGE_RESOURCE_ALIASES.get(rk, rk)
     if rk in rates:
@@ -428,30 +528,30 @@ def _resolve_stage_resource(
         return alias_rk, float(rates[alias_rk] or 0.0)
     if rk in peaks:
         return "cube", float(peaks[rk] or 0.0)
-    if rk.startswith("cube"):
-        return "cube", float(peaks.get(rk.split(":", 1)[-1], peaks.get("bf16", 0.0)) or 0.0)
-    return alias_rk, 0.0
-
-
-def _certify_stages_dual_bound(stages: Sequence[Any], geom: Geometry) -> tuple[bool, int, str]:
+    return ("cube", float(peaks.get(rk.split(":", 1)[-1], peaks.get("bf16", 0.0)) or 0.0)) if rk.startswith("cube") else (alias_rk, 0.0)
+def _certify_stages_dual_bound(stages: Sequence[_ScopedStage | _StageWork], geom: Geometry) -> tuple[bool, int, str]:
     rates, peaks = dict(geom.rates), dict(geom.compute_peaks)
     res_exact_ns: dict[str, Fraction] = {}
     quanta: list[int] = []
     scope_name_idx: dict[tuple[tuple[str | int, ...], str], int] = {}
-    edges: list[DagEdge] = []
+    edges: list[dual_bound.DagEdge] = []
     unresolved_deps: list[tuple[int, tuple[str | int, ...], str]] = []
     has_executable_work = False
     for item in stages:
         st, scope, rep = (item.stage, item.scope, item.repeat) if isinstance(item, _ScopedStage) else (item, (), 1)
         if rep <= 0:
             continue
-        lat_ms = float(getattr(st, "latency", 0.0) or 0.0)
+        match st:
+            case _StageLatency(latency=latency) if latency is not None:
+                lat_ms = float(latency)
+            case _:
+                lat_ms = 0.0
         if not math.isfinite(lat_ms) or lat_ms < 0.0:
             return False, 0, "resolved_stage_latency_invalid"
-        st_exact_ns = Fraction(lat_ms) * NS_PER_MS if lat_ms > 0.0 else Fraction(0)
+        st_exact_ns = Fraction(lat_ms) * contracts.NS_PER_MS if lat_ms > 0.0 else Fraction(0)
         if lat_ms > 0.0:
             has_executable_work = True
-        wmap = getattr(st, "work", None)
+        wmap = st.work
         if isinstance(wmap, Mapping):
             for rn, amt_raw in wmap.items():
                 amt = float(amt_raw)
@@ -468,112 +568,128 @@ def _certify_stages_dual_bound(stages: Sequence[Any], geom: Geometry) -> tuple[b
                 if dur_ns > st_exact_ns:
                     st_exact_ns = dur_ns
         idx = len(quanta)
-        quanta.append(inward_floor_ns(st_exact_ns))
-        for dep in (getattr(st, "after", ()) or ()):
+        quanta.append(dual_bound.inward_floor_ns(st_exact_ns))
+        for dep in ((st.after if isinstance(st, _StageAfter) else None) or ()):
             dname = str(dep)
             if (scope, dname) in scope_name_idx and scope_name_idx[(scope, dname)] != idx:
-                edges.append(DagEdge(scope_name_idx[(scope, dname)], idx, 0))
+                edges.append(dual_bound.DagEdge(scope_name_idx[(scope, dname)], idx, 0))
             else:
                 unresolved_deps.append((idx, scope, dname))
-        scope_name_idx[(scope, str(getattr(st, "name", f"s{idx}")))] = idx
+        scope_name_idx[(scope, str(st.name if isinstance(st, _StageName) else f"s{idx}"))] = idx
     if not quanta or not has_executable_work:
         return False, 0, "resolved_operator_program_zero_executable_events"
     for dst, scope, dname in unresolved_deps:
         if (scope, dname) in scope_name_idx and scope_name_idx[(scope, dname)] != dst:
-            edges.append(DagEdge(scope_name_idx[(scope, dname)], dst, 0))
-    gwork = tuple(sorted(inward_floor_ns(total_ns) for total_ns in res_exact_ns.values())) if res_exact_ns else (max(quanta),)
-    prog, dag = ResourceChoiceProgram(len(gwork), gwork, ()), EventDagSpec(tuple(quanta), tuple(edges))
-    cert, _ = certify_lower_bound(prog, dag)
-    if not check_optimality_certificate(prog, dag, cert) or cert.l_star_lean_ns < 0:
+            edges.append(dual_bound.DagEdge(scope_name_idx[(scope, dname)], dst, 0))
+    gwork = tuple(sorted(dual_bound.inward_floor_ns(total_ns) for total_ns in res_exact_ns.values())) if res_exact_ns else (max(quanta),)
+    prog, dag = dual_bound.ResourceChoiceProgram(len(gwork), gwork, ()), dual_bound.EventDagSpec(tuple(quanta), tuple(edges))
+    cert, _ = dual_bound.certify_lower_bound(prog, dag)
+    if not dual_bound.check_optimality_certificate(prog, dag, cert) or cert.l_star_lean_ns < 0:
         return False, int(cert.l_star_lean_ns), "lean_optimality_certificate_rejected"
     return True, int(cert.l_star_lean_ns), "verified"
-
-
-def _verify_resolved_operator_dual_bound(resolved: Any, ctx: OperatorPlanningContext) -> tuple[bool, int, str]:
-    recipe = getattr(resolved, "recipe", None)
-    if not isinstance(recipe, OperatorPlan) or not callable(recipe.program):
-        return False, 0, "resolved_operator_missing_operator_plan"
-    from mindie_agent.sim.prediction.program.binding import RecipeContext
-
-    r_ctx = RecipeContext(op=getattr(resolved, "op", None), work=dict(recipe.work.resources), resource_names={str(k): str(k) for k in dict(ctx.geometry.rates)}, rates=dict(ctx.geometry.rates), core_count=max(1, int(ctx.geometry.compute_units)), resource_units=dict(ctx.geometry.resource_units), compute_peaks=dict(ctx.geometry.compute_peaks))
-    try:
-        lowered = recipe.lower(r_ctx)
-    except TimeoutError:
-        raise
-    except Exception as exc:
-        return False, 0, f"resolved_operator_program_lower_failed:{exc}"
-    stages = _collect_stages(lowered) if (lowered is not None and callable(getattr(lowered, "start", None))) else []
-    return _certify_stages_dual_bound(stages, ctx.geometry) if stages else (False, 0, "resolved_operator_program_zero_executable_events")
-
-
-def _verify_sim_owner(is_pkg: bool, target_path: Path, family: str, template_id: str, family_registry: FamilyRegistry | None, template_catalog: TemplateCatalog | None) -> tuple[bool, dict[str, Any], list[str]]:
+@runtime_checkable
+class _LeafWithReferenceProbe(Protocol):
+    def reference_probe(self, hw: ResolvedHardwareEnv, /) -> PhysicalKernelOp: ...
+def _verify_sim_owner(is_pkg: bool, target_path: Path, family: str, template_id: str, family_registry: LeafFamilyRegistry | None,
+    template_catalog: TemplateCatalog | None, abis: Mapping[str, str]) -> tuple[bool, _DocumentDict, list[str]]:
     if is_pkg:
-        reg = family_registry or builtin_family_registry()
-        spec = reg.spec_for_family(family) or next((c for c in reg.specs() if c.name == family or family in c.families), None)
-        if spec is None:
-            return False, {"owner": "builtin_family_registry", "checked": True, "matched": False, "lowered": False}, [f"sim_registry_unmatched:{family}"]
-        op = OpSpec(f"probe_{family}", sorted(spec.families)[0] if spec.families else family, sorted(spec.owned_recipe_ids)[0] if spec.owned_recipe_ids else "", "decode", "bf16", (), _DEFAULT_PROBE_SHAPE, _DEFAULT_PROBE_SHAPE, _DEFAULT_PROBE_SHAPE, _DEFAULT_PROBE_SHAPE)
-        matched = reg.match(op)
-        if matched is None:
-            return False, {"owner": "builtin_family_registry", "checked": True, "matched": False, "lowered": False}, [f"sim_registry_unmatched:{family}"]
-        ctx = _build_default_planning_context(op)
-        try:
-            resolved = matched.resolve(op, ctx)
-        except TimeoutError:
-            raise
-        except Exception as exc:
-            return False, {"owner": "builtin_family_registry", "checked": True, "matched": True, "lowered": False}, [f"sim_owner_resolve_failed:{family}:{exc}"]
-        ok_l, l_star, reason = _verify_resolved_operator_dual_bound(resolved, ctx)
-        det = {"owner": "builtin_family_registry", "checked": True, "matched": True, "lowered": ok_l, "owned_recipe_ids": sorted(str(x) for x in matched.owned_recipe_ids), "resolved_implementation": str(getattr(resolved, "implementation", "")), "lean_lower_bound_ns": l_star, "lean_status": reason}
-        return ok_l, det, ([] if ok_l else [f"sim_owner_dual_bound_failed:{family}:{reason}"])
-
+        registry = family_registry or DefaultLeafFamilyRegistry()
+        match = registry.descriptor_for_family(family)
+        detail: _DocumentDict = {"owner": "leaf_registry", "checked": True, "matched": match.found, "lowered": False}
+        if not match.found:
+            return False, detail, [f"sim_registry_unmatched:{family}"]
+        descriptor = match.value
+        kernel = descriptor.kernel
+        if not isinstance(kernel, _LeafWithReferenceProbe):
+            return False, detail, [f"sim_leaf_reference_probe_required:{family}"]
+        proofs: list[_DocumentDict] = []
+        violations: list[str] = []
+        for sku in (_DEFAULT_PROBE_SKU, _DEFAULT_PROBE_SKU_A5):
+            hw = resolve_hardware_env(sku)
+            try:
+                physical = kernel.reference_probe(hw)
+                if not isinstance(physical, PhysicalKernelOp):
+                    raise ModelingError("sim_leaf_probe_requires_physical_operator")
+                contracts._require(registry.lookup(physical) is descriptor, "sim_leaf_probe_owner_mismatch")
+                abi = physical.validate_executable_abi()
+                contracts._require(abi.aclnn_symbol in abis.values(), f"sim_leaf_probe_abi_undeclared:{abi.aclnn_symbol}")
+                program = descriptor.kernel.build_program(physical, hw)
+                proofs.append({"sku": sku, "soc_arch": hw.soc_arch, "resolved_implementation": abi.implementation_id,
+                               "lean_lower_bound_ns": dual_bound.inward_floor_ns(Fraction(str(program.floor.minimum_ms)) * 1_000_000)})
+            except (ModelingError, NotImplementedError) as exc:
+                violations.append(f"sim_leaf_probe_failed:{family}:{sku}:{exc}")
+        detail.update(lowered=not violations, architecture_proofs=proofs, owned_implementation_ids=sorted(descriptor.owned_implementation_ids))
+        return not violations, detail, violations
     cat = template_catalog or builtin_template_catalog()
     k2, k3 = set(cat.ids("K2")), set(cat.ids("K3"))
     req_id = template_id.strip() or family
     if req_id not in (k2 | k3):
         return False, {"owner": "builtin_template_catalog", "checked": True, "matched": False, "lowered": False}, [f"template_catalog_unregistered:{req_id}"]
-    tier = "K2" if req_id in k2 else "K3"
+    tier: Literal["K2", "K3"] = "K2" if req_id in k2 else "K3"
     if template_catalog is None:
-        from mindie_agent.sim.templates import catlass_catalog, catlass_lower, dsl_catalog
+        from mindie_agent.sim.templates import catlass_catalog, catlass_lower
         modules = (catlass_catalog, catlass_lower) if tier == "K2" else (dsl_catalog,)
-        owners = {Path(module.__file__).resolve() for module in modules}
+        owners = set()
+        for module in modules:
+            module_path = module.__file__
+            assert module_path is not None
+            owners.add(Path(module_path).resolve())
         if target_path not in owners:
             return False, {"owner": "builtin_template_catalog", "checked": True, "matched": False, "lowered": False}, [f"template_id_not_owned_by_target:{req_id}:{target_path.name}"]
-    problem = {"m": _DEFAULT_TEMPLATE_DIM, "n": _DEFAULT_TEMPLATE_DIM, "k": _DEFAULT_TEMPLATE_DIM, "dtype_a": "bf16", "dtype_b": "bf16", "dtype_c": "bf16"}
+    problem = CatlassProblem(_DEFAULT_TEMPLATE_DIM, _DEFAULT_TEMPLATE_DIM, _DEFAULT_TEMPLATE_DIM) if tier == "K2" else None
+    probe_skus = (_DEFAULT_PROBE_SKU, _DEFAULT_PROBE_SKU_A5) if tier == "K2" else (_DEFAULT_PROBE_SKU_A5,)
     probe_errors: list[str] = []
-    for sku in (_DEFAULT_PROBE_SKU, _DEFAULT_PROBE_SKU_A5):
-        hw = parse_hardware(ascend({"sku": sku, "num_devices": 1}))
-        die = hw.dies[0]
-        dp = datapath_for_die(die)
-        geom = Geometry(compute_units=die.compute_units, resource_units=die.resource_units, buffers=die.buffers, buffer_units=die.buffer_units, rates=die.rates, compute_peaks=die.compute_peaks, compute_arch=die.compute_arch, datapath=dp)
+    for sku in probe_skus:
+        geom = _probe_geometry(sku)
+        dp = geom.datapath
+        assert dp is not None
         try:
-            specs = tuple(cat.enumerate(tier, problem, dp, template_id=req_id))  # type: ignore[arg-type]
+            probe = problem if problem is not None else dsl_catalog.reference_probe_problem(req_id)
+            specs = tuple(cat.enumerate(tier, probe, dp, template_id=Slot.of(req_id)))
             if not specs:
                 continue
-            low = cat.lower(tier, specs[0], problem, dp)  # type: ignore[arg-type]
-            ok_l, l_star, reason = _certify_stages_dual_bound(_collect_stages(getattr(low, "program", low)), geom)
+            if tier == "K3":
+                return True, {"owner": "builtin_template_catalog", "checked": True, "matched": True, "tier": "K3",
+                              "template_id": req_id, "lowered": False, "verification": "reference_enumeration_only"}, []
+            spec = specs[0]
+            if not isinstance(spec, CatlassKernelSpec) or problem is None:
+                raise ModelingError(f"template_tier_spec_mismatch:{tier}:{type(spec).__name__}")
+            low = cat.lower(tier, spec, problem, dp)
+            lowered_program = _program_child(low) if isinstance(low, _ProgramChild) else low
+            ok_l, l_star, reason = _certify_stages_dual_bound(_collect_stages(lowered_program), geom)
             return ok_l, {"owner": "builtin_template_catalog", "checked": True, "matched": True, "tier": tier, "template_id": req_id, "lowered": ok_l, "lean_lower_bound_ns": l_star, "lean_status": reason}, ([] if ok_l else [f"template_lower_verification_failed:{req_id}:{reason}"])
         except TimeoutError:
             raise
         except ModelingError as exc:
             probe_errors.append(f"template_probe_failed:{req_id}:{sku}:{exc}")
     return False, {"owner": "builtin_template_catalog", "checked": True, "matched": True, "lowered": False}, probe_errors or [f"template_enumeration_empty:{req_id}"]
+def _read_document(source: str | Path | _Document) -> _Document:
+    return _document(contracts.read_bounded_json(source)) if isinstance(source, (str, Path)) else source
+def _is_document(value: _ProfilerJson) -> TypeGuard[_Document]:
+    return isinstance(value, Mapping)
+def _document(value: _ProfilerJson) -> _Document:
+    if not _is_document(value):
+        raise TypeError("onboarding_expected_mapping")
+    return value
+def _document_rows(value: _ProfilerJson) -> list[_Document]:
+    return [_document(row) for row in _wire_items(value)]
+def _wire_items(value: _ProfilerJson) -> Sequence[_ProfilerJson]:
+    if isinstance(value, Sequence):
+        return value
+    if _is_document(value):
+        return tuple(value)
+    raise TypeError("onboarding_expected_iterable")
 
-
-def validate_operator_contract(
-    *, target_path: str | Path, repo_root: str | Path | None = None, refs_root: str | Path | None = None,
+def validate_operator_contract(*, target_path: str | Path, repo_root: str | Path | None = None, refs_root: str | Path | None = None,
     repo_map: Mapping[str, str | Path] | None = None, profiler_root: str | Path | None = None,
     profiler_family: str = "", profiler_recipe: str = "", profiler_impl: str = "", template_id: str = "",
-    family_registry: FamilyRegistry | None = None, template_catalog: TemplateCatalog | None = None,
-    require_sim_owner: bool = True, require_taxonomy: bool = True,
-    require_profiler_builder: bool = True, require_tiling_axes: bool = True, require_mounted_refs: bool = False,
-) -> dict[str, Any]:
+    family_registry: LeafFamilyRegistry | None = None, template_catalog: TemplateCatalog | None = None, require_sim_owner: bool = True, require_taxonomy: bool = True,
+    require_profiler_builder: bool = True, require_tiling_axes: bool = True, require_mounted_refs: bool = False,) -> _DocumentDict:
     """Stage 1B: Validate ABI, SourceRef Git blob SHAs, Sim/Profiler owners, obligations, and taxonomy."""
-    root = resolve_repo_root(repo_root)
+    root = contracts.resolve_repo_root(repo_root)
     raw_t = Path(target_path)
     target = (raw_t if raw_t.is_absolute() else (root / raw_t)).resolve()
-    if not target.exists():
-        raise ModelingError(f"operator_target_not_found:{target}")
+    contracts._require(bool(target.exists()), f"operator_target_not_found:{target}")
     is_pkg = target.is_dir()
     family = target.name if is_pkg else target.stem.removesuffix("_spec")
     viols: list[str] = []
@@ -582,7 +698,7 @@ def validate_operator_contract(
         viols.extend(f"missing_required_family_file:{fn}" for fn in _REQUIRED_FAMILY_FILES if not (target / fn).is_file())
     else:
         files = [target]
-    abis, refs, symbols, decl_builder, _decl_tids, ast_v = _scan_ast_files(files, is_pkg=is_pkg)
+    abis, refs, symbols, decl_builder, ast_v = _scan_ast_files(files, is_pkg=is_pkg)
     viols.extend(ast_v)
     has_sem, has_obl, has_axes = "SemanticWorkItem" in symbols, "TensorRangeObligation" in symbols, "TilingAxes" in symbols or "TILING_AXES" in symbols
     if not has_sem:
@@ -591,47 +707,50 @@ def validate_operator_contract(
         viols.append("missing_tensor_range_obligation_declaration")
     if require_tiling_axes and not has_axes:
         viols.append("missing_tiling_axes_declaration")
-
     r_root = Path(refs_root).resolve() if refs_root is not None else None
     r_map = {str(k): Path(v).resolve() for k, v in (repo_map or {}).items()}
     if not refs:
         viols.append("source_ref_missing")
-    all_blobs_ok = bool(refs)
+    verified_blob_count = 0
+    verified_source_files: set[str] = set()
     for ref in refs:
         repo, rev, rel, exp_sha = ref["repository"], ref["revision"], ref["relative_path"], ref["source_sha256"].lower()
-        if not repo or len(rev) < HEX_COMMIT_LEN or not rel or rel.startswith("/") or len(exp_sha) != SHA256_HEX_LENGTH:
+        if not repo or len(rev) < contracts.HEX_COMMIT_LEN or not rel or rel.startswith("/") or len(exp_sha) != SHA256_HEX_LENGTH:
             viols.append(f"source_ref_invalid:{ref['file']}")
-            all_blobs_ok = False
             continue
         rdir = r_map.get(repo) or r_map.get(repo.rsplit("/", 1)[-1]) or (next((r_root / c for c in (repo, repo.rsplit("/", 1)[-1]) if (r_root / c).exists()), None) if r_root else None)
         if rdir is None:
-            all_blobs_ok = False
             if r_root is not None or r_map or require_mounted_refs:
                 viols.append(f"source_repo_not_mounted:{repo}")
             continue
         try:
-            done = subprocess.run(["git", "-C", str(rdir), "cat-file", "-p", f"{rev}:{rel}"], capture_output=True, timeout=_GIT_CAT_TIMEOUT_S, check=False, **subprocess_window_kwargs())
-        except subprocess.TimeoutExpired as exc:
-            raise TimeoutError(f"git_cat_file_timeout:{repo}:{rel}") from exc
+            done = run_owned(ProcessSpec(("git", "-C", str(rdir), "cat-file", "-p", f"{rev}:{rel}"), Deadline.from_timeout(_GIT_CAT_TIMEOUT_S),))
         except TimeoutError:
             raise
         except OSError as exc:
             viols.append(f"git_cat_file_error:{repo}:{exc}")
-            all_blobs_ok = False
             continue
-        if done.returncode != 0 or hashlib.sha256(done.stdout).hexdigest().lower() != exp_sha:
+        if done.timed_out:
+            raise TimeoutError(f"git_cat_file_timeout:{repo}:{rel}")
+        if done.exit_code != 0 or done.stdout_truncated or hashlib.sha256(done.stdout).hexdigest() != exp_sha:
             viols.append(f"source_sha256_mismatch:{repo}:{rel}")
-            all_blobs_ok = False
-
-    sim_disp: dict[str, Any] = {"checked": False, "matched": False, "lowered": False, "lean_status": "skipped"}
-    if require_sim_owner:
-        _ok_s, sim_disp, s_v = _verify_sim_owner(is_pkg, target, family, template_id, family_registry, template_catalog)
+        else:
+            verified_blob_count += 1
+            verified_source_files.add(ref["file"])
+    all_blobs_ok = bool(refs) and verified_blob_count == len(refs)
+    shared_abi = len(abis) != len(set(abis.values()))
+    abi_source_files = {name.partition(":")[0] for name in abis}
+    if shared_abi and (not all_blobs_ok or abi_source_files - verified_source_files):
+        viols.append("shared_operator_abi_requires_verified_source_per_architecture")
+    requires_implementation = any(error.startswith("operator_target_unimplemented_stub:") for error in ast_v)
+    sim_disp: _DocumentDict = {"checked": False, "matched": False, "lowered": False, "lean_status": "skipped"}
+    if (require_sim_owner or shared_abi) and not requires_implementation:
+        _ok_s, sim_disp, s_v = _verify_sim_owner(is_pkg, target, family, template_id, family_registry, template_catalog, abis)
         viols.extend(s_v)
-
-    prof_disp: dict[str, Any] = {"checked": False, "verified": False}
-    if require_profiler_builder:
+    prof_disp: _DocumentDict = {"checked": False, "verified": False}
+    if require_profiler_builder and not requires_implementation:
         pfam, prec = profiler_family or family, profiler_recipe or decl_builder or family
-        pimpl = profiler_impl or str(sim_disp.get("resolved_implementation") or next(iter(abis.values()), ""))
+        pimpl = profiler_impl or next(iter(abis.values()), "")
         try:
             bname, r_abi = resolve_profiler_builder_strict(pfam, prec, pimpl, profiler_root=profiler_root)
             prof_disp = {"checked": True, "verified": True, "builder": bname, "resolved_abi": r_abi}
@@ -640,18 +759,17 @@ def validate_operator_contract(
         except ModelingError as exc:
             prof_disp = {"checked": True, "verified": False, "error": str(exc)}
             viols.append(str(exc))
-
-    tax_info: dict[str, Any] = {"checked": False, "registered": False}
+    tax_info: _DocumentDict = {"checked": False, "registered": False}
     if require_taxonomy:
         t_rel = str(target.relative_to(root)) if target.is_relative_to(root) else str(target_path)
         tax_f = root / "tests" / "TAXONOMY.toml"
         reg_ok, reg_det = False, "taxonomy_toml_missing"
         if tax_f.is_file():
-            parsed = tomllib.loads(tax_f.read_text(encoding="utf-8"))
-            for mod in parsed.get("module", ()):
-                if isinstance(mod, Mapping):
+            parsed: _DocumentDict = tomllib.loads(tax_f.read_text(encoding="utf-8"))
+            for mod in _wire_items(parsed.get("module", ())):
+                if _is_document(mod):
                     mpath = str(mod.get("path") or "")
-                    owns = [str(o).rstrip("/") for o in mod.get("owns", ())]
+                    owns = [str(o).rstrip("/") for o in _wire_items(mod.get("owns", ()))]
                     if any(t_rel.rstrip("/") == o or t_rel.rstrip("/").startswith(o + "/") for o in owns) or f"test_{family}.py" in mpath:
                         reg_ok = (root / "tests" / mpath).is_file()
                         reg_det = mpath if reg_ok else f"taxonomy_module_missing_on_disk:{mpath}"
@@ -661,147 +779,114 @@ def validate_operator_contract(
         tax_info = {"checked": True, "registered": reg_ok, "detail": reg_det}
         if not reg_ok:
             viols.append(reg_det)
-
     if r_root is not None and (root / "scripts" / "check_template_provenance.py").is_file():
-        prov_gate = run_template_provenance_gate(repo_root=root, refs_root=r_root, repo_map=r_map or None)
+        prov_gate = contracts.run_template_provenance_gate(repo_root=root, refs_root=r_root, repo_map=r_map or None)
         if not prov_gate.passed:
             viols.append(f"template_provenance_gate_failed:{prov_gate.detail}")
-
     ok = not viols
-    out = {
-        "stage": "validate-contract", "ok": ok, "status": "pass" if ok else "fail", "family": family,
-        "upstream_abis": abis, "source_blobs_verified": all_blobs_ok,
+    out: _DocumentDict = {"stage": "validate-contract", "ok": ok, "status": "requires_implementation" if requires_implementation else "pass" if ok else "fail",
+        "family": family, "upstream_abis": abis, "source_blobs_verified": all_blobs_ok,
         "semantic_work_declared": has_sem, "tensor_obligations_declared": has_obl, "tiling_axes_declared": has_axes,
-        "sim_owner_dispatch": sim_disp, "profiler_builder": prof_disp, "taxonomy": tax_info, "violations": viols,
-    }
-    assert_sanitized_payload(out, field_name="operator_contract_report")
+        "sim_owner_dispatch": sim_disp, "profiler_builder": prof_disp, "taxonomy": tax_info, "violations": viols,}
+    contracts.assert_sanitized_payload(out, field_name="operator_contract_report")
     return out
 
-
-def generate_operator_cliff_plan(
-    *, operator_id: str, family: str, sku: str, tile_dim: int, core_count: int, l2_bytes: int,
-    bytes_per_token: int = 0, topk_threshold: int | None = None,
-    context_min: int = CONTEXT_MIN_TOKENS, context_max: int = CONTEXT_MAX_TOKENS,
-    campaign_id: str = "onboard-op", plan_out: str | Path | None = None, local_kv_heads: int = 1,
-) -> dict[str, Any]:
+def generate_operator_cliff_plan(*, operator_id: str, family: str, sku: str, tile_dim: int, core_count: int, l2_bytes: int,
+    bytes_per_token: int = 0, topk_threshold: int | None = None, context_min: int = contracts.CONTEXT_MIN_TOKENS, context_max: int = contracts.CONTEXT_MAX_TOKENS,
+    campaign_id: str = "onboard-op", plan_out: str | Path | None = None, local_kv_heads: int = 1,) -> _DocumentDict:
     """Stage 2: Synthesize disjoint Anchor + Off-Grid Cliff + ABI-rejection plan for an operator."""
-    plan = synthesize_operator_cliff_plan(
+    plan: _DocumentDict = contracts.synthesize_operator_cliff_plan(
         OperatorCliffParameters(operator_id, family, int(tile_dim), int(core_count), int(l2_bytes), int(bytes_per_token), topk_threshold, int(context_min), int(context_max), local_kv_heads=int(local_kv_heads)),
-        sku=sku, campaign_id=campaign_id,
-    ).to_dict()
+        sku=sku, campaign_id=campaign_id,).to_dict()
     if plan_out is not None:
-        write_atomic_json(plan_out, plan)
+        contracts.write_atomic_json(plan_out, plan)
     return {"stage": "generate-cliff-plan", "ok": True, "status": "pass", "plan": plan}
 
-
-def bench_and_score_operator(
-    *, cliff_plan: str | Path | Mapping[str, Any], sku: str,
-    captured_json: str | Path | Sequence[Mapping[str, Any]] | None = None,
+def bench_and_score_operator(*, cliff_plan: str | Path | _Document, sku: str, captured_json: str | Path | Sequence[_Document] | None = None,
     live_profiler: bool = False, endpoint_alias: str = "", profiler_root: str | Path | None = None,
-    coordinator_bin: str = "", threshold_pct: float = DEFAULT_HELDOUT_APE_THRESHOLD_PCT,
-    atol_ns: int = DEFAULT_PHYSICAL_ATOL_NS, out_score: str | Path | None = None,
-    capture_root: str | Path | None = None, require_capture_files: bool = False,
-    runner: Any = None, bench_dispatcher: Callable[[Mapping[str, Any], int], Sequence[Mapping[str, Any]]] | None = None,
-    abi_rejection_results: Sequence[Mapping[str, Any]] | None = None,
-    lease_acquirer: Callable[[str, int], AbstractContextManager[Mapping[str, Any]]] | None = None,
-) -> dict[str, Any]:
+    coordinator_bin: str = "", threshold_pct: float = contracts.DEFAULT_HELDOUT_APE_THRESHOLD_PCT,
+    atol_ns: int = contracts.DEFAULT_PHYSICAL_ATOL_NS, out_score: str | Path | None = None, capture_root: str | Path | None = None, require_capture_files: bool = False,
+    runner: EvaluationRunner | None = None, bench_dispatcher: Callable[[_Document, int], Sequence[_Document]] | None = None,
+    abi_rejection_results: Sequence[_Document] | None = None,
+    lease_acquirer: Callable[[str, int], AbstractContextManager[Mapping[str, _LeaseValue]]] | None = None,) -> _DocumentDict:
     """Stage 3: Dispatch operator bench plan or score captured silicon rows against white-box ``mindie-sim``."""
-    cap_pct, eff_atol = validate_strict_threshold_pct(threshold_pct), validate_strict_atol_ns(atol_ns)
-    plan_doc = dict(read_bounded_json(cliff_plan) if isinstance(cliff_plan, (str, Path)) else cliff_plan)
-    plan_sha = verify_cliff_plan_integrity(plan_doc)
+    cap_pct, eff_atol = contracts.validate_strict_threshold_pct(threshold_pct), contracts.validate_strict_atol_ns(atol_ns)
+    plan_doc = dict(_read_document(cliff_plan))
+    plan_sha = contracts.verify_cliff_plan_integrity(plan_doc)
     plan_sku = str(plan_doc.get("sku") or "").strip()
-    if plan_sku and plan_sku != sku:
-        raise ModelingError(f"cliff_plan_sku_mismatch:expected={sku}:plan={plan_sku}")
+    contracts._require(not (plan_sku and plan_sku != sku), f"cliff_plan_sku_mismatch:expected={sku}:plan={plan_sku}")
     plan_family = str(plan_doc.get("family") or "").strip()
-    custom_run = (lambda p: bench_dispatcher(p, DEFAULT_GATE_SUBPROCESS_TIMEOUT_S)) if bench_dispatcher is not None else None
-    rows, abi_obs, lease_pub, req_npus = acquire_stage3_observations(
-        plan_doc, sku=sku, raw_source=captured_json, custom_runner=custom_run,
+    custom_run: Callable[[_Document], Sequence[_Document]] | None = None
+    if bench_dispatcher is not None:
+        dispatch = bench_dispatcher
+
+        def custom_run(plan: _Document) -> Sequence[_Document]:
+            return dispatch(plan, contracts.DEFAULT_GATE_SUBPROCESS_TIMEOUT_S)
+    rows, abi_obs, lease_pub, req_npus = acquire_stage3_observations(plan_doc, sku=sku, raw_source=captured_json, custom_runner=custom_run,
         live_profiler=live_profiler, endpoint_alias=endpoint_alias, profiler_root=profiler_root,
-        coordinator_bin=coordinator_bin, capture_root=capture_root,
-        abi_rejection_results=abi_rejection_results, lease_acquirer=lease_acquirer,
-    )
-    exp_levels = {str(p["point_id"]): assign_plan_point_level(plan_doc, p) for sk in ("train_points", "heldout_points") for p in (plan_doc.get(sk) or ()) if isinstance(p, Mapping) and p.get("point_id")}
-    scored = score_sealed_gate_cases(
-        rows, sku=sku, runner=runner, threshold_pct=cap_pct, atol_ns=eff_atol,
+        coordinator_bin=coordinator_bin, capture_root=capture_root, abi_rejection_results=abi_rejection_results, lease_acquirer=lease_acquirer,)
+    train_points = _document_rows(plan_doc.get("train_points") or ())
+    heldout_points = _document_rows(plan_doc.get("heldout_points") or ())
+    exp_levels = {str(p["point_id"]): assign_plan_point_level(plan_doc, p) for p in (*train_points, *heldout_points) if p.get("point_id")}
+    scored: _DocumentDict = score_sealed_gate_cases(rows, sku=sku, runner=runner, threshold_pct=cap_pct, atol_ns=eff_atol,
         external_train_roots=[str(plan_doc["train_lineage_root"])] if plan_doc.get("train_lineage_root") else [],
-        expected_points=plan_doc.get("heldout_points") or (), expected_train_points=plan_doc.get("train_points") or (),
-        expected_levels=exp_levels, expected_family=plan_family, require_disjoint_level_roots=False,
-        capture_root=capture_root, require_capture_files=require_capture_files,
-    )
-    abi_chk = evaluate_abi_rejections(plan_doc.get("abi_rejection_points") or (), abi_obs)
+        expected_points=heldout_points, expected_train_points=train_points, expected_levels=exp_levels, expected_family=plan_family, require_disjoint_level_roots=False,
+        capture_root=capture_root, require_capture_files=require_capture_files,)
+    abi_chk: _DocumentDict = contracts.evaluate_abi_rejections(_document_rows(plan_doc.get("abi_rejection_points") or ()), abi_obs)
     ok = bool(scored["ok"]) and bool(abi_chk["ok"])
     status = "insufficient_evidence" if scored["status"] == "insufficient_evidence" else ("pass" if ok else "fail")
-    report: dict[str, Any] = {
-        "stage": "bench-and-score", "ok": ok, "status": status, "sku": sku,
+    report: _DocumentDict = {"stage": "bench-and-score", "ok": ok, "status": status, "sku": sku,
         "threshold_pct": cap_pct, "atol_ns": eff_atol, "target_id": str(plan_doc.get("target_id") or ""),
-        "family": plan_family, "plan_sha256": plan_sha, "required_ranks": req_npus,
-        "acquisition_mode": "live_silicon" if live_profiler else "offline_reverify",
+        "family": plan_family, "plan_sha256": plan_sha, "required_ranks": req_npus, "acquisition_mode": "live_silicon" if live_profiler else "offline_reverify",
         "capture_files_verified": bool(scored["capture_files_verified"]), "lease": lease_pub,
         "missing_heldout_points": scored["missing_plan_points"], "missing_train_points": scored["missing_train_points"],
-        "over_budget_points": scored["over_budget_points"], "failing_cases": scored["failing_cases"],
-        "abi_rejection_check": abi_chk, "lineage": scored["lineage"],
-        "heldout_summary": scored["heldout_summary"], "train_summary": scored["train_summary"], "residuals": scored["residuals"],
-    }
-    rec_u, rec_w = collect_receipt_warnings(lease_pub)
-    if rec_u or rec_w:
-        report["receipt_unconfirmed"], report["receipt_warning"] = rec_u, rec_w
-    assert_sanitized_payload(report, field_name="bench_and_score_report")
-    if out_score is not None:
-        write_atomic_json(out_score, report)
-    return report
+        "over_budget_points": scored["over_budget_points"], "failing_cases": scored["failing_cases"], "abi_rejection_check": abi_chk, "lineage": scored["lineage"],
+        "heldout_summary": scored["heldout_summary"], "train_summary": scored["train_summary"], "residuals": scored["residuals"],}
+    return contracts._finish_report(report, lease_pub, "bench_and_score_report", out_score)
 
-
-def certify_operator(
-    *, operator_id: str, sku: str, contract_report: str | Path | Mapping[str, Any],
-    score_report: str | Path | Mapping[str, Any], lean_bounds_json: str | Path | Sequence[Mapping[str, Any]] | None = None,
-    capture_root: str | Path | None = None, require_capture_files: bool = False,
-    repo_root: str | Path | None = None, threshold_pct: float = DEFAULT_HELDOUT_APE_THRESHOLD_PCT,
-    atol_ns: int = DEFAULT_PHYSICAL_ATOL_NS, run_repo_gates: bool = True, orthogonality_base: str | None = None,
-    out_receipt: str | Path | None = None, diagnosis_out: str | Path | None = None,
-) -> dict[str, Any]:
+def certify_operator(*, operator_id: str, sku: str, contract_report: str | Path | _Document, score_report: str | Path | _Document,
+    lean_bounds_json: str | Path | Sequence[_Document] | None = None, capture_root: str | Path | None = None, require_capture_files: bool = False,
+    repo_root: str | Path | None = None, threshold_pct: float = contracts.DEFAULT_HELDOUT_APE_THRESHOLD_PCT,
+    atol_ns: int = contracts.DEFAULT_PHYSICAL_ATOL_NS, run_repo_gates: bool = True, orthogonality_base: str | None = None,
+    out_receipt: str | Path | None = None, diagnosis_out: str | Path | None = None, ) -> _DocumentDict:
     """Stage 4: Certify operator contract, pointwise cliff APE, certified lower-bound non-inversion, and repo gates."""
-    cap_pct, eff_atol = validate_strict_threshold_pct(threshold_pct), validate_strict_atol_ns(atol_ns)
-    c_doc = dict(read_bounded_json(contract_report) if isinstance(contract_report, (str, Path)) else contract_report)
-    s_doc = dict(read_bounded_json(score_report) if isinstance(score_report, (str, Path)) else score_report)
+    cap_pct, eff_atol = contracts.validate_strict_threshold_pct(threshold_pct), contracts.validate_strict_atol_ns(atol_ns)
+    c_doc = dict(_read_document(contract_report))
+    s_doc = dict(_read_document(score_report))
     c_sku = str(c_doc.get("sku") or "").strip()
-    id_ok = str(s_doc.get("target_id") or "") == operator_id and bool(c_doc.get("ok")) and (not c_sku or c_sku == sku)
-    pre = (GateCheckOutcome("operator_contract", id_ok, "pass" if id_ok else "fail", "contract valid" if id_ok else f"contract_or_id_invalid:{operator_id}"),)
-    all_ok, status, receipt, diagnosis = finalize_stage4_certification(
-        schema=OPERATOR_ONBOARDING_RECEIPT_SCHEMA, target_kind="operator", target_id=operator_id, sku=sku,
-        score_doc=s_doc, lean_bounds_json=lean_bounds_json, cap_pct=cap_pct, eff_atol=eff_atol,
-        pre_gates=pre, ape_gate_name="cliff_heldout_ape", artifacts={"plan_sha256": str(s_doc.get("plan_sha256") or "")},
-        capture_root=capture_root, require_capture_files=require_capture_files,
-        repo_root=repo_root, run_repo_gates=run_repo_gates, orthogonality_base=orthogonality_base,
-        out_receipt=out_receipt, diagnosis_out=diagnosis_out,
-    )
-    out: dict[str, Any] = {"stage": "certify", "ok": all_ok, "status": status, "operator_id": operator_id, "sku": sku, "receipt": receipt}
-    if diagnosis is not None:
-        out["diagnosis"] = diagnosis
-    return out
+    id_ok = (s_doc.get("target_id") == operator_id and s_doc.get("family") == c_doc.get("family") and bool(c_doc.get("ok")) and (not c_sku or c_sku == sku))
+    lowered = _document(c_doc.get("sim_owner_dispatch", {})).get("lowered") is True
+    sources_verified = c_doc.get("source_blobs_verified") is True
+    pre = (GateCheckOutcome("operator_contract", id_ok, "pass" if id_ok else "fail", "contract valid" if id_ok else f"contract_or_id_invalid:{operator_id}"),
+        GateCheckOutcome("operator_semantic_lowering", lowered, "pass" if lowered else "fail",
+                         "semantic lowering verified" if lowered else "semantic lowering evidence required"),
+        GateCheckOutcome("operator_source_evidence", sources_verified, "pass" if sources_verified else "fail",
+                         "source blobs verified" if sources_verified else "verified source blobs required"),)
+    all_ok, status, receipt, diagnosis = contracts.finalize_stage4_certification( schema=contracts.OPERATOR_ONBOARDING_RECEIPT_SCHEMA,
+        target_kind="operator", target_id=operator_id, sku=sku, score_doc=s_doc, lean_bounds_json=lean_bounds_json, cap_pct=cap_pct, eff_atol=eff_atol,
+        pre_gates=pre, ape_gate_name="cliff_heldout_ape", artifacts={"plan_sha256": str(s_doc.get("plan_sha256") or "")}, capture_root=capture_root,
+        require_capture_files=require_capture_files, repo_root=repo_root, run_repo_gates=run_repo_gates, orthogonality_base=orthogonality_base,
+        out_receipt=out_receipt, diagnosis_out=diagnosis_out,)
+    out: _DocumentDict = {"stage": "certify", "ok": all_ok, "status": status, "operator_id": operator_id, "sku": sku, "receipt": receipt}
+    return out if diagnosis is None else {**out, "diagnosis": diagnosis}
 
-
-def run_operator_onboarding(
-    *, operator_id: str, family: str, target_path: str | Path, sku: str, tile_dim: int, core_count: int, l2_bytes: int,
-    bytes_per_token: int = 0, topk_threshold: int | None = None,
-    captured_json: str | Path | Sequence[Mapping[str, Any]] | None = None,
-    lean_bounds_json: str | Path | Sequence[Mapping[str, Any]] | None = None,
-    repo_root: str | Path | None = None, refs_root: str | Path | None = None,
-    repo_map: Mapping[str, str | Path] | None = None, profiler_root: str | Path | None = None,
-    profiler_family: str = "", profiler_recipe: str = "", profiler_impl: str = "", template_id: str = "",
-    family_registry: FamilyRegistry | None = None, template_catalog: TemplateCatalog | None = None,
-    require_sim_owner: bool = True, require_taxonomy: bool = True, require_profiler_builder: bool = True,
-    require_tiling_axes: bool = True, require_mounted_refs: bool = False,
-    out_dir: str | Path | None = None, run_repo_gates: bool = True, orthogonality_base: str | None = None,
-    threshold_pct: float = DEFAULT_HELDOUT_APE_THRESHOLD_PCT, live_profiler: bool = False,
-    endpoint_alias: str = "", coordinator_bin: str = "", capture_root: str | Path | None = None,
-    require_capture_files: bool = False, runner: Any = None,
-    abi_rejection_results: Sequence[Mapping[str, Any]] | None = None,
-) -> dict[str, Any]:
+def run_operator_onboarding(*, operator_id: str, family: str, target_path: str | Path, sku: str, tile_dim: int, core_count: int, l2_bytes: int,
+    bytes_per_token: int = 0, topk_threshold: int | None = None, captured_json: str | Path | Sequence[_Document] | None = None,
+    lean_bounds_json: str | Path | Sequence[_Document] | None = None, repo_root: str | Path | None = None, refs_root: str | Path | None = None,
+    repo_map: Mapping[str, str | Path] | None = None, profiler_root: str | Path | None = None, profiler_family: str = "", profiler_recipe: str = "",
+    profiler_impl: str = "", template_id: str = "", family_registry: LeafFamilyRegistry | None = None, template_catalog: TemplateCatalog | None = None,
+    require_sim_owner: bool = True, require_taxonomy: bool = True, require_profiler_builder: bool = True, require_tiling_axes: bool = True,
+    require_mounted_refs: bool = False, out_dir: str | Path | None = None, run_repo_gates: bool = True, orthogonality_base: str | None = None,
+    threshold_pct: float = contracts.DEFAULT_HELDOUT_APE_THRESHOLD_PCT, live_profiler: bool = False, endpoint_alias: str = "",
+    coordinator_bin: str = "", capture_root: str | Path | None = None, require_capture_files: bool = False, runner: EvaluationRunner | None = None,
+    abi_rejection_results: Sequence[_Document] | None = None, ) -> _DocumentDict:
     """Execute all 4 New-Operator onboarding stages end-to-end."""
     base_out = Path(out_dir) if out_dir is not None else None
     s1 = validate_operator_contract(target_path=target_path, repo_root=repo_root, refs_root=refs_root, repo_map=repo_map, profiler_root=profiler_root, profiler_family=profiler_family, profiler_recipe=profiler_recipe, profiler_impl=profiler_impl, template_id=template_id, family_registry=family_registry, template_catalog=template_catalog, require_sim_owner=require_sim_owner, require_taxonomy=require_taxonomy, require_profiler_builder=require_profiler_builder, require_tiling_axes=require_tiling_axes, require_mounted_refs=require_mounted_refs)
+    if not s1["ok"]:
+        return {"stage": "run-all", "ok": False, "status": s1["status"], "operator_id": operator_id, "sku": sku, "stages": {"validate-contract": s1}}
     s2 = generate_operator_cliff_plan(operator_id=operator_id, family=family, sku=sku, tile_dim=tile_dim, core_count=core_count, l2_bytes=l2_bytes, bytes_per_token=bytes_per_token, topk_threshold=topk_threshold, plan_out=(base_out / "cliff_plan.json") if base_out else None)
-    s3 = bench_and_score_operator(cliff_plan=s2["plan"], sku=sku, captured_json=captured_json, live_profiler=live_profiler, endpoint_alias=endpoint_alias, profiler_root=profiler_root, coordinator_bin=coordinator_bin, threshold_pct=threshold_pct, out_score=(base_out / "score_report.json") if base_out else None, capture_root=capture_root, require_capture_files=require_capture_files, runner=runner, abi_rejection_results=abi_rejection_results)
+    s3 = bench_and_score_operator(cliff_plan=_document(s2["plan"]), sku=sku, captured_json=captured_json, live_profiler=live_profiler, endpoint_alias=endpoint_alias, profiler_root=profiler_root, coordinator_bin=coordinator_bin, threshold_pct=threshold_pct, out_score=(base_out / "score_report.json") if base_out else None, capture_root=capture_root, require_capture_files=require_capture_files, runner=runner, abi_rejection_results=abi_rejection_results)
     s4 = certify_operator(operator_id=operator_id, sku=sku, contract_report=s1, score_report=s3, lean_bounds_json=lean_bounds_json, capture_root=capture_root, require_capture_files=require_capture_files, repo_root=repo_root, threshold_pct=threshold_pct, run_repo_gates=run_repo_gates, orthogonality_base=orthogonality_base, out_receipt=(base_out / "operator_onboarding_receipt.json") if base_out else None, diagnosis_out=(base_out / "tail_diagnosis.json") if base_out else None)
     ok = bool(s1["ok"] and s2["ok"] and s3["ok"] and s4["ok"])
     return {"stage": "run-all", "ok": ok, "status": s4["status"] if ok else "failed", "operator_id": operator_id, "sku": sku, "stages": {"validate-contract": s1, "generate-cliff-plan": s2, "bench-and-score": s3, "certify": s4}}

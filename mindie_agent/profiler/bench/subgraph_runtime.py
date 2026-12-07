@@ -70,8 +70,14 @@ from .operators import (
     supports_cold_ring,
     torch_dtype,
 )
-from .operators_common import shape_evidence_problem, shape_of
-from .planner import BackendCapabilities, GangPlan, compile_wire_case, node_group_for_rank, timed_leaf_for_rank
+from .operators_common import require_declared_dtype, shape_evidence_problem, shape_of
+from .planner import (
+    BackendCapabilities,
+    GangPlan,
+    compile_wire_case,
+    node_group_for_rank,
+    timed_leaf_for_rank,
+)
 from .profiles import profile_section
 from .timing import (
     COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE,
@@ -823,7 +829,7 @@ def _same_outputs(left: Any, right: Any, torch: Any) -> bool | None:
             return False
         if len(left) != len(right):
             return False
-        results = [_same_outputs(a, b, torch) for a, b in zip(left, right, strict=False)]
+        results = [_same_outputs(a, b, torch) for a, b in zip(left, right, strict=True)]
         if any(result is False for result in results):
             return False
         return True if any(result is True for result in results) else None
@@ -951,10 +957,10 @@ class OperatorExecutor:
         return [self.outputs[node_id] for node_id in node_ids if node_id in self.outputs]
 
     def supply_boundary(self, node: Mapping[str, Any]) -> Any:
-        name = str(node.get("dtype") or "bf16")
-        dtype = (torch_dtype(self.torch, name)
-                 or getattr(self.torch, "bfloat16", None)
-                 or getattr(self.torch, FLOAT32_NAME, None))
+        name = require_declared_dtype(node).lower()
+        dtype = torch_dtype(self.torch, name)
+        if dtype is None:
+            raise ProfilerUsageError(f"bench_boundary_dtype_unavailable: {name!r}")
         shape = node.get("shape") if isinstance(node.get("shape"), Mapping) else {}
         tokens, width = shape.get("tokens"), shape.get("width")
         m, n, k = shape.get("m"), shape.get("n"), shape.get("k")
@@ -1210,9 +1216,11 @@ def _capture_and_time_graph(
     del reference
     runtime.synchronize()
     timed_ids = [str(node.get("node_id")) for node in timed]
+    if len(timed_ids) != len(ref_outputs):
+        raise ValueError("timed node and reference output counts differ")
     post_restore: dict[str, Any] = {}
     if preserve_post_outputs:
-        for nid, value in zip(timed_ids, ref_outputs, strict=False):
+        for nid, value in zip(timed_ids, ref_outputs, strict=True):
             if value is not None:
                 post_restore[nid] = value
         for nid, value in ref_snapshot.items():
@@ -1243,8 +1251,14 @@ def _capture_and_time_graph(
             replay_outputs = runtime.replay(captured)
             runtime.synchronize()
         comparisons: list[bool | None] = []
-        if isinstance(replay_outputs, (list, tuple)) and len(ref_outputs) == len(replay_outputs):
-            comparisons = [_same_outputs(a, b, executor.torch) for a, b in zip(ref_outputs, replay_outputs, strict=False)]
+        if isinstance(replay_outputs, (list, tuple)):
+            if len(ref_outputs) != len(replay_outputs):
+                comparisons = [False]
+            else:
+                comparisons = [
+                    _same_outputs(a, b, executor.torch)
+                    for a, b in zip(ref_outputs, replay_outputs, strict=True)
+                ]
             if comparisons and all(item is None for item in comparisons):
                 outputs = getattr(executor, "outputs", {})
                 comparisons = [_same_outputs(value, outputs.get(nid), executor.torch) for nid, value in ref_snapshot.items()]

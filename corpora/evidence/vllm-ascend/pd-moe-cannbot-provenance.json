@@ -36,7 +36,7 @@
       "bytes": 5245,
       "claims_used": [
         "Mooncake Ascend direct transport needs a build with USE_ASCEND_DIRECT.",
-        "torch_npu.set_device must precede engine construction.",
+        "torch.npu.set_device must precede engine construction.",
         "TransferEngine.initialize takes four positional arguments.",
         "HCCS IPC registration requires 2 MiB-aligned base addresses."
       ]

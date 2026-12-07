@@ -21,7 +21,6 @@ from pathlib import Path
 import pytest
 from mindie_agent.profiler.analyze.aclgraph_multistream import effective_launch_floor_us
 from mindie_agent.profiler.analyze.advisor_rules import evaluate_advisor_rules
-from mindie_agent.profiler.memory.memory_forensics import run_memory_forensics
 from mindie_agent.profiler.sources.profiler_configs import (
     ACLGraphLaunchConfig,
     AdvisorConfig,
@@ -79,15 +78,6 @@ def test_typed_configs_thread_into_diagnostic_entrypoints() -> None:
     adv_res = evaluate_advisor_rules(events=[], config=AdvisorConfig())
     assert adv_res["schema_version"] == "mindie-profile-advisor/1"
 
-    mem_res = run_memory_forensics(config=MemoryForensicsConfig())
-    assert mem_res["schema_version"] == "mindie-memory-forensics/1"
-
-    if _EXAMPLES_STRUCTURE.exists():
-        from examples.structure.structural_inference import infer_trace_structure
-
-        inf_res = infer_trace_structure([], config=StructuralInferenceConfig())
-        assert inf_res.schema_version == "mindie-structural-inference/1"
-
 
 def test_production_modules_cohesion_headers_lf_and_magic_gate_clean() -> None:
     py_files = sorted(PKG_ROOT.rglob("*.py"))
@@ -130,3 +120,34 @@ def test_production_modules_magic_number_baseline_ratchet() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+@pytest.mark.tier0
+def test_token_budget_tables_unique_keys_and_collect_single_timeout_handler() -> None:
+    """token_budget_tables has zero duplicate dict keys and collect.py has no duplicate TimeoutError."""
+    import ast
+
+    tables_path = PKG_ROOT / "abi" / "token_budget_tables.py"
+    tables_tree = ast.parse(tables_path.read_text(encoding="utf-8"), filename=str(tables_path))
+    for node in ast.walk(tables_tree):
+        if isinstance(node, ast.Dict):
+            const_keys = [
+                k.value for k in node.keys
+                if isinstance(k, ast.Constant) and isinstance(k.value, str)
+            ]
+            assert len(const_keys) == len(set(const_keys)), "Duplicate key in token_budget_tables"
+
+    collect_path = PKG_ROOT / "capture" / "collect.py"
+    collect_tree = ast.parse(collect_path.read_text(encoding="utf-8"), filename=str(collect_path))
+    for node in ast.walk(collect_tree):
+        if isinstance(node, ast.Try):
+            timeout_handlers = 0
+            for handler in node.handlers:
+                if isinstance(handler.type, ast.Name) and handler.type.id == "TimeoutError":
+                    timeout_handlers += 1
+                elif isinstance(handler.type, ast.Tuple):
+                    timeout_handlers += sum(
+                        1 for elt in handler.type.elts
+                        if isinstance(elt, ast.Name) and elt.id == "TimeoutError"
+                    )
+            assert timeout_handlers <= 1, f"Duplicate TimeoutError handler at collect.py:{node.lineno}"

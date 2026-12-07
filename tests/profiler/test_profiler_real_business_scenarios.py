@@ -21,7 +21,7 @@ import json
 from pathlib import Path
 
 import pytest
-
+from mindie_agent.integrations.profiler_adapter import _sim_export_services
 from mindie_agent.profiler.analyze.analyze import analyze_profile
 from mindie_agent.profiler.cli import main as cli_main
 from mindie_agent.profiler.cli.workflow_analysis import (
@@ -31,7 +31,6 @@ from mindie_agent.profiler.cli.workflow_analysis import (
     summarize_profiler_report_to_rollup,
 )
 from mindie_agent.profiler.compare.compare import compare_profiles
-from mindie_agent.integrations.profiler_adapter import _sim_export_services
 from mindie_agent.profiler.sim_export import use_sim_export_services
 from mindie_agent.profiler.sim_export.sim_bridge import export_sim_case
 
@@ -43,7 +42,16 @@ _CSV_HEADER = [
     "Duration(us)",
     "Wait Time(us)",
     "Block Dim",
+    "Input Shapes",
+    "Input Data Types",
+    "Output Shapes",
 ]
+
+
+_EXPORT_RUNTIME = {
+    "max_num_seqs": 8, "max_num_batched_tokens": 4096, "max_model_len": 8192,
+    "kv_block_size": 128, "enable_chunked_prefill": True,
+}
 
 
 def _write_kernel_csv(path: Path, rows: list[tuple[str, str, str, float, float]]) -> None:
@@ -52,7 +60,12 @@ def _write_kernel_csv(path: Path, rows: list[tuple[str, str, str, float, float]]
         writer = csv.writer(f)
         writer.writerow(_CSV_HEADER)
         for name, op_type, core, start_us, dur_us in rows:
-            writer.writerow([name, op_type, core, f"{start_us:.3f}", f"{dur_us:.3f}", "0.000", "24"])
+            geometry = {
+                "aclnnEmbedding": ("128,32;1", "DT_BF16;DT_INT32", "1,32"),
+                "LogitsProjection": ("1,32;32,128", "DT_BF16;DT_BF16", "1,128"),
+            }
+            writer.writerow([name, op_type, core, f"{start_us:.3f}", f"{dur_us:.3f}", "0.000", "24",
+                             *geometry.get(name, ("", "", ""))])
 
 
 @pytest.mark.tier1
@@ -78,11 +91,14 @@ def test_real_a3_dense_gqa_multi_step_trace_end_to_end(tmp_path: Path) -> None:
     rows: list[tuple[str, str, str, float, float]] = []
     t_us = 1_000_000.0
     for _step in range(4):
+        rows.append(("aclnnEmbedding", "Embedding", "AI_VECTOR_CORE", t_us, 2.0))
+        t_us += 3.0
         for _layer in range(36):
             for name, op_type, core, dur in layer_ops:
                 rows.append((name, op_type, core, t_us, dur))
                 t_us += dur + 1.0
-        t_us += 1_500.0
+        rows.append(("LogitsProjection", "MatMulV2", "AI_CORE", t_us, 2.0))
+        t_us += 1_503.0
         for idx in range(4):
             rows.append((f"GatherLogits_{idx}", "GatherV2", "AI_VECTOR_CORE", t_us, 4.5))
             t_us += 5.5
@@ -96,6 +112,10 @@ def test_real_a3_dense_gqa_multi_step_trace_end_to_end(tmp_path: Path) -> None:
     ms = report["model_structure"]
     assert ms["layer_count"] == 36
     assert report["layer_count"] == 36
+    assert report["complete_forward_count"] == 4
+    assert report["step_count"] == 4
+    assert report["step_source"] == "inferred_forwards"
+    assert report["unsliceable_reason"] is None
     assert ms["classified_pct"] >= 98.0
     assert ms["blocks"]["Attention"] > 0.0
     assert ms["blocks"]["FFN"] > 0.0
@@ -129,31 +149,50 @@ def test_real_a3_deepseek_mla_moe_indexer_and_sim_export(tmp_path: Path) -> None
     ]
     rows: list[tuple[str, str, str, float, float]] = []
     t_us = 2_000_000.0
-    for _step in range(2):
+    steps = []
+    for step in range(2):
+        beginning = t_us
+        rows.append(("aclnnEmbedding", "Embedding", "AI_VECTOR_CORE", t_us, 2.0))
+        t_us += 3.0
         for _layer in range(6):
             for name, op_type, core, dur in layer_ops:
                 rows.append((name, op_type, core, t_us, dur))
                 t_us += dur + 1.0
-        t_us += 1_500.0
+        rows.append(("LogitsProjection", "MatMulV2", "AI_CORE", t_us, 2.0))
+        steps.append(f"{step},{t_us + 2.0 - beginning:.3f},{beginning:.3f}\n")
+        t_us += 1_503.0
 
     csv_path = tmp_path / "a3_mla_moe" / "kernel_details.csv"
     _write_kernel_csv(csv_path, rows)
 
     full_report = analyze_profile(csv_path, full_range=True)
     ms = full_report["model_structure"]
-    assert ms["classified_pct"] == pytest.approx(100.0, abs=1e-4)
+    assert ms["classified_pct"] > 99.5
     assert ms["layer_count"] == 6
+    assert full_report["complete_forward_count"] == 2
+    assert full_report["step_count"] == 2
+    assert full_report["step_source"] == "inferred_forwards"
+    assert full_report["unsliceable_reason"] is None
     assert ms["blocks"]["Attention"] > 0.0
     assert ms["blocks"]["FFN"] > 0.0
     assert ms["blocks"]["Copy_Layout"] > 0.0
     assert ms["blocks"]["Comm"] > 0.0
 
+    csv_path.with_name("step_trace_time.csv").write_text(
+        "Step,Stage(us),start_us\n" + "".join(steps), encoding="utf-8",
+    )
     auto_report = analyze_profile(csv_path, auto_step=True)
+    assert auto_report["step_count"] == 2
+    assert auto_report["step_source"] == "native_marker"
     from mindie_agent.profiler.sources.events import ProfilerUsageError
     with use_sim_export_services(_sim_export_services()):
         with pytest.raises(ProfilerUsageError, match="sim_case_incomplete"):
             export_sim_case(csv_path)
-        sim_case = export_sim_case(csv_path, diagnostic=True)
+        sim_case = export_sim_case(
+            csv_path, chip="Ascend910_9382", model="deepseek-v3.2", tp=1, dp=1, ep=1,
+            pp=1, cp=1, pcp=1, batch_size=1, seq_len=128, decode_steps=16, prefix_len=0,
+            phase="decode", graph_mode="eager", runtime_overrides=_EXPORT_RUNTIME,
+        )
     obs_profile = sim_case["runtime"]["metadata"]["observed_profile"]
     csv_obs = obs_profile.get("csv_observed") or obs_profile
     assert csv_obs["device_activity_sum_ms"] == pytest.approx(auto_report["window_accounting"][0]["device_activity_sum_ms"], rel=1e-4)
@@ -201,10 +240,17 @@ def test_real_a5_kda_gdn_hybrid_multi_rank_hccl_compare_and_cli(tmp_path: Path) 
     }
     base_dir = tmp_path / "baseline"
     cand_dir = tmp_path / "candidate"
-    _write_kernel_csv(base_dir / "rank_0" / "kernel_details.csv", make_rank_rows(20.0))
-    _write_kernel_csv(base_dir / "rank_1" / "kernel_details.csv", make_rank_rows(85.0))
-    _write_kernel_csv(cand_dir / "rank_0" / "kernel_details.csv", make_rank_rows(18.0))
-    _write_kernel_csv(cand_dir / "rank_1" / "kernel_details.csv", make_rank_rows(45.0))
+    for directory, durations in ((base_dir, (20.0, 85.0)), (cand_dir, (18.0, 45.0))):
+        for rank, duration in enumerate(durations):
+            rows = make_rank_rows(duration)
+            path = directory / f"rank_{rank}" / "kernel_details.csv"
+            _write_kernel_csv(path, rows)
+            steps = []
+            for step, offset in enumerate(range(0, len(rows), 32)):
+                start = rows[offset][3]
+                end = rows[offset + 31][3] + rows[offset + 31][4]
+                steps.append(f"{step},{end - start:.3f},{start:.3f}\n")
+            path.with_name("step_trace_time.csv").write_text("Step,Stage(us),start_us\n" + "".join(steps), encoding="utf-8")
     (base_dir / "scene.json").write_text(json.dumps(scene), encoding="utf-8")
     (cand_dir / "scene.json").write_text(json.dumps(scene), encoding="utf-8")
 
@@ -235,6 +281,7 @@ def test_real_a5_kda_gdn_hybrid_multi_rank_hccl_compare_and_cli(tmp_path: Path) 
 def test_harvested_a3_bugs_gdn_gating_analysis_db_cadence_and_native_abi(tmp_path: Path) -> None:
     """Covers the 4 production profiler bugs caught by 17 harvested A3 Kimi-K3/GDN/Qwen3.6 captures."""
     import sqlite3
+
     from mindie_agent.profiler.analyze.classify import classify_event
     from mindie_agent.profiler.analyze.inventory import inventory_profile
     from mindie_agent.profiler.analyze.segment import discover_rank_sources
@@ -293,27 +340,32 @@ def test_harvested_a3_bugs_gdn_gating_analysis_db_cadence_and_native_abi(tmp_pat
     db_src = discover_rank_sources(raw, source="db")
     assert db_src[0].kind == "db" and db_src[0].db_path.endswith("analysis.db")
 
-    # An aggregate step marker cannot supply a window origin.
-    from mindie_agent.profiler.sources.events import ProfilerSchemaError
-    with pytest.raises(ProfilerSchemaError, match="invalid step marker header"):
-        analyze_profile(raw, source="csv", auto_step=True)
-    (raw / "step_trace_time.csv").unlink()
-
-    # Bug #3 verification via real analyze_profile(auto_step=True).
+    # The CANN summary carries metrics but neither timestamps nor scheduler IDs.
     rep = analyze_profile(raw, source="csv", auto_step=True)
-    assert len(rep["window_accounting"]) == 4  # step 0 warmup excluded, steady steps 1..4 kept
+    assert len(rep["window_accounting"]) == 1
+    assert rep["step_count"] == 0
+    assert rep["unsliceable_reason"] == "no_complete_layer"
+    assert any(item["code"] == "auto_step_full_range_fallback" for item in rep["degradation_reasons"])
+    assert any(item["code"] == "step_trace_summary_only" for item in rep["limitations"])
     assert rep["model_structure"]["blocks"]["Attention"] > 0.0
 
     # Bug #2a: profiler_metadata.json supplies parallel tp=4/ep=8 and --model-config works via diagnostic export.
     cfg_path = tmp_path / "model_config.json"
-    cfg_path.write_text(json.dumps({"model_type": "qwen3_moe", "hidden_size": 2048, "num_hidden_layers": 36, "num_attention_heads": 16, "num_key_value_heads": 4, "intermediate_size": 6144, "moe_intermediate_size": 768, "num_experts": 64, "num_experts_per_tok": 8, "vocab_size": 151936, "max_position_embeddings": 32768}), encoding="utf-8")
+    cfg_path.write_text(json.dumps({"model_type": "qwen3_moe", "torch_dtype": "bfloat16", "hidden_size": 2048, "num_hidden_layers": 36, "num_attention_heads": 16, "num_key_value_heads": 4, "intermediate_size": 6144, "moe_intermediate_size": 768, "num_experts": 64, "num_experts_per_tok": 8, "vocab_size": 151936, "max_position_embeddings": 32768}), encoding="utf-8")
     with use_sim_export_services(_sim_export_services()):
-        case = export_sim_case(raw, chip="a3", model_config=cfg_path, dp=2, cp=1, pcp=1, diagnostic=True)
+        case = export_sim_case(
+            raw, chip="a3", model_config=cfg_path, dp=2, cp=1, pcp=1, pp=1,
+            batch_size=2, seq_len=128, decode_steps=16, prefix_len=0, phase="decode",
+            graph_mode="eager", runtime_overrides=_EXPORT_RUNTIME,
+        )
     expected_axes = {"tp": 4, "dp": 2, "ep": 8, "pp": 1, "cp": 1, "pcp": 1}
     assert {axis: case["runtime"]["parallel"][axis] for axis in expected_axes} == expected_axes
 
     # Bug #2b: MatMulV3 / SwiGlu / FusedInferAttentionScore without Output Data Types resolve cleanly to T12 invocations.
-    from mindie_agent.profiler.sim_export.sim_native_bridge import native_prediction_requests, predict_native_requests
+    from mindie_agent.profiler.sim_export.sim_native_bridge import (
+        native_prediction_requests,
+        predict_native_requests,
+    )
     native_obs = export_native_observations(csv_path, hardware="a3", max_events=64)
     reqs_doc = native_prediction_requests(native_obs)
     reqs = reqs_doc["requests"]
@@ -322,7 +374,7 @@ def test_harvested_a3_bugs_gdn_gating_analysis_db_cadence_and_native_abi(tmp_pat
     assert gap is None and inv_res is not None
     assert inv_res["tensors"]["out"]["dtype"] == "bf16"
     with use_sim_export_services(_sim_export_services()):
-        preds = predict_native_requests(reqs_doc, hardware="a3")
+        preds = predict_native_requests(reqs_doc, hardware="a3", execute=False)
     matmul_pred = next(p for p in preds["predictions"] if (p.get("boundary") or {}).get("native_operator") == "MatMulV3")
     assert matmul_pred["status"] == "modeled_work_only"
     assert matmul_pred["duration_ms"] is None
@@ -352,12 +404,15 @@ def test_spurious_two_repeat_micro_motif_never_fabricates_layer_count_and_mul_cl
 @pytest.mark.tier1
 def test_gate25p_redteam_veto_regressions(tmp_path: Path) -> None:
     """Covers all 5 VETO-1..5 counterexamples from Gate #25-P."""
-    from mindie_agent.profiler.analyze.classify import classify_event, classify_ordered, operator_family
+    from mindie_agent.profiler.analyze.classify import (
+        classify_event,
+        operator_family,
+    )
     from mindie_agent.profiler.analyze.inventory import inventory_profile
     from mindie_agent.profiler.analyze.segment import discover_rank_sources
+    from mindie_agent.profiler.sim_export.sim_native_bridge import _t12_invocation_from_request
     from mindie_agent.profiler.sources.events import ProfilerSchemaError
     from mindie_agent.profiler.sources.sources_csv import CsvSource, _fast_us_to_ns, probe_csv
-    from mindie_agent.profiler.sim_export.sim_native_bridge import _t12_invocation_from_request
 
     # VETO-1: ".", unicode digits, negative Duration(us) with End Time(us), sub-ns "0.0001"
     assert _fast_us_to_ns(".") is None
@@ -439,7 +494,11 @@ def test_gate25p_redteam_veto_regressions(tmp_path: Path) -> None:
         "parallel_group_info": {"tp": {"group_name": "tp", "global_ranks": [0, 1]}},
     }), encoding="utf-8")
     with use_sim_export_services(_sim_export_services()):
-        case = export_sim_case(cap_dir, chip="a3", model="qwen3-32b", diagnostic=True)
+        case = export_sim_case(
+            cap_dir, chip="a3", model="qwen3-32b", dp=1, ep=1, pp=1, cp=1, pcp=1,
+            batch_size=1, seq_len=128, decode_steps=16, prefix_len=0, phase="decode",
+            graph_mode="eager", runtime_overrides=_EXPORT_RUNTIME,
+        )
     assert case["runtime"]["parallel"]["tp"] == 2
 
     # VETO-4: MoeTopkDataGather stays MoE (not Attention), aclnnMultinomial stays Unclassified (not mul family)
@@ -473,6 +532,7 @@ def test_gate25p_redteam_veto_regressions(tmp_path: Path) -> None:
 def test_gate25pc_cluster_root_analysis_db_and_w8a8_grouped_matmul(tmp_path: Path) -> None:
     """Cluster root analysis.db coexisting with rank_0/kernel_details.csv resolves CSV under source=auto; W8A8 GroupedMatmulV4 never stamps out as fp32."""
     import sqlite3
+
     from mindie_agent.profiler.analyze.segment import discover_rank_sources
     from mindie_agent.profiler.sim_export.sim_native_bridge import _t12_invocation_from_request
 

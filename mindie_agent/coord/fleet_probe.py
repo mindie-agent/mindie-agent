@@ -33,15 +33,23 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from mindie_agent.contracts.ascend_smi import parse_npu_smi_topology
+from mindie_agent.contracts.ascend_identity import detect_chip_family, normalize_soc_name
+from mindie_agent.contracts.ascend_smi import (
+    SmiMappingObservation,
+    parse_npu_smi_mapping,
+    parse_npu_smi_topology,
+    parse_npu_smi_usages,
+)
 from mindie_agent.contracts.ascend_topology import (
     is_a3_dual_die_aligned,
     is_contiguous,
     is_power_of_two,
     partition_a3_siblings,
+    phy_id_to_card_chip,
 )
 from mindie_agent.contracts.cann_abi import extract_cann_version_from_text
 from mindie_agent.coord.api import (
+    EXCLUSIVE_HBM_BUSY_MB,
     PROBE_CACHE_TTL_S,
     PROBE_GLOBAL_DEADLINE_S,
     PROBE_MAX_CONCURRENCY,
@@ -55,6 +63,7 @@ from mindie_agent.coord.api import (
     MountSpec,
     NpuDeviceState,
     NpuProcessInfo,
+    RunningContainer,
     redact_canonical_host_id,
 )
 from mindie_agent.coord.continuation import lazy_cleanup_stale_files, record_coord_event
@@ -100,8 +109,9 @@ __all__ = (
 # Signature: (machine, probe_script, timeout_s, cancel_token) -> (exit_code, stdout, stderr)
 ProbeRunner = Callable[[MachineRecord, str, float, CancellationToken], tuple[int, str, str]]
 
+DOCKER_PS_COMMAND = "timeout 5 docker ps --no-trunc --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}'"
+
 FLEET_PROBE_SCRIPT: str = r"""#!/bin/sh
-# MindIE Fleet Probe (~2.4 KiB): 6 sections + embedded parallel HBM 0/0 fallback (<=4s fail-closed)
 set +e
 echo "===NPU_SMI==="
 NPU_OUT=$(timeout 10 npu-smi info 2>&1)
@@ -110,14 +120,14 @@ printf '%s\n' "$NPU_OUT"
 echo "===NPU_SMI_RC===$NPU_RC"
 
 ZERO_NIDS=$(printf '%s\n' "$NPU_OUT" | awk -F '|' '
-  function is_bus(s) {
-    return s ~ /^[[:space:]]*([[:xdigit:]]+:[[:xdigit:]]+:[[:xdigit:]]+\.[[:xdigit:]]+|N\/?A)[[:space:]]*$/
-  }
-  $2 ~ /^[[:space:]]*[0-9]+[[:space:]]+[[:alnum:]_. -]*[[:alpha:]_.-][[:alnum:]_. -]*$/ {
-    split($0, words, /[[:space:]]+/); cur_npu=words[2]
-  }
-  (is_bus($2) || ($2 ~ /^[[:space:]]*[0-9]+([[:space:]]+[0-9]+)?[[:space:]]*$/ && is_bus($3))) &&
-  /[[:space:]]0[[:space:]]*\/[[:space:]]*0[[:space:]]*\|[[:space:]]*$/ { if (cur_npu != "" && !seen[cur_npu]++) print cur_npu }
+  function tr(s){ gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+  function bus(s){ return s ~ /^([[:xdigit:]]+:[[:xdigit:]]+:[[:xdigit:]]+\.[[:xdigit:]]+|N\/?A)$/ }
+  tolower($0) ~ /process (id|name)/ { exit }
+  { c2=tr($2); c3=tr($3); c4=tr($4) }
+  c2 ~ /^[0-9]+[ \t]+[[:alnum:]_. -]*[[:alpha:]_.-][[:alnum:]_. -]*$/ { split(c2, w, /[ \t]+/); u=w[1] }
+  c2 ~ /^[0-9]+$/ && c3 ~ /[[:alpha:]]/ && !bus(c3) { u=c2 }
+  (bus(c2) || (c2 ~ /^[0-9]+([ \t]+[0-9]+)?$/ && bus(c3)) || (c2 == "" && c3 == "" && bus(c4))) &&
+  /[ \t]0[ \t]*\/[ \t]*0[ \t]*\|[ \t]*$/ { if (u != "" && !seen[u]++) print u }
 ' | head -n 8)
 if [ "$NPU_RC" -eq 0 ] && [ -n "$ZERO_NIDS" ]; then
   TMPD=$(mktemp -d "${TMPDIR:-/tmp}/mindie-hbm-XXXXXX")
@@ -135,9 +145,20 @@ if [ "$NPU_RC" -eq 0 ] && [ -n "$ZERO_NIDS" ]; then
 fi
 
 echo "===DOCKER_PS==="
-timeout 5 docker ps --no-trunc --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}' 2>&1
+DOCKER_ERR=$(mktemp) || exit 1
+DOCKER_PS_COMMAND 2>"$DOCKER_ERR"
+echo "===DOCKER_PS_RC===$?"
+echo "===DOCKER_PS_STDERR==="
+cat "$DOCKER_ERR"
+rm -f "$DOCKER_ERR"
 echo "===PROC_NPU==="
-for pid in $(printf '%s\n' "$NPU_OUT" | awk '/^\|[[:space:]]*[0-9]+/ && $0 ~ /\|/ { if ($3 ~ /^[0-9]+$/ && $4 !~ /^\//) print $3 }' | sort -u | head -n 64); do
+for pid in $(printf '%s\n' "$NPU_OUT" | awk -F '|' '
+  function tr(s){ gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+  tolower($0) ~ /process (id|name)/ { p=1; next }
+  p { c2=tr($2); c3=tr($3) }
+  p && c3 ~ /^[0-9]+$/ { print c3; next }
+  p && NF == 5 && c2 ~ /^[0-9]+[ \t]+[0-9]+$/ { split(c2, a, /[ \t]+/); print a[2] }
+' | sort -u | head -n 64); do
   [ -r "/proc/$pid/stat" ] && printf 'PID:%s STAT:%s WCHAN:%s\n' "$pid" "$(cat /proc/$pid/stat 2>/dev/null)" "$(cat /proc/$pid/wchan 2>/dev/null)"
   [ -r "/proc/$pid/cgroup" ] && printf 'PID:%s CGROUP:%s\n' "$pid" "$(head -n 3 /proc/$pid/cgroup 2>/dev/null | tr '\n' ';')"
 done
@@ -151,13 +172,12 @@ timeout 3 df -PT -BG 2>/dev/null | tail -n +2
 echo "===TOP_CPU==="
 ps -eo pid,pcpu,pmem,user,comm --sort=-pcpu 2>/dev/null | head -n 11
 echo "===CANN_INFO==="
-for f in /usr/local/Ascend/ascend-toolkit/latest/version.cfg /etc/ascend_install.info; do
-  [ -r "$f" ] && head -n 8 "$f" && break
-done
-[ -e /dev/davinci_manager ] && [ -d /usr/local/Ascend/driver/lib64 ] && echo "DRIVER_READY=1" || echo "DRIVER_READY=0"
+A=/usr/local/Ascend
+for f in $A/ascend-toolkit/latest/version.cfg $A/cann/*/ascend_toolkit_install.info $A/cann/version.cfg /etc/ascend_install.info; do [ -r "$f" ] && head -n 8 "$f" && break; done
+[ -e /dev/davinci_manager ] && [ -d $A/driver/lib64 ] && echo DRIVER_READY=1 || echo DRIVER_READY=0
 echo "===NPU_TOPO==="
 timeout 2 npu-smi info -t topo 2>/dev/null | head -n 20
-"""
+""".replace("DOCKER_PS_COMMAND", DOCKER_PS_COMMAND)
 
 _SECTION_MARKER_RE = re.compile(r"^===([A-Z0-9_]+)===(.*)$")
 _FALLBACK_HDR_RE = re.compile(r"^---NPU:(\d+)\s+RC:(\d+)---$")
@@ -286,35 +306,18 @@ def _parse_hbm_fallback_section(text: str) -> dict[int, HbmFallbackSample]:
     return samples
 
 
-def _parse_docker_ps_with_images(text: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    names: list[str] = []
-    images: list[str] = []
-    seen_images: set[str] = set()
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or "|" not in line:
-            continue
-        parts = line.split("|")
-        cid_prefix = parts[0].strip()[:12]
-        if (
-            len(parts) >= 2
-            and parts[1].strip()
-            and len(parts[0].strip()) >= 12
-            and all(ch in "0123456789abcdefABCDEF" for ch in cid_prefix)
-        ):
-            names.append(parts[1].strip())
-            if len(parts) >= 3:
-                img = parts[2].strip()
-                if img and img not in seen_images and len(images) < 32:
-                    seen_images.add(img)
-                    images.append(img)
-    return (tuple(names), tuple(images))
-
-
-def _parse_docker_ps(text: str) -> tuple[str, ...]:
-    return _parse_docker_ps_with_images(text)[0]
-
-
+def parse_docker_ps(text: str) -> tuple[RunningContainer, ...]:
+    """Decode Docker's formatted running inventory, where a valid empty result has no rows."""
+    containers: dict[str, RunningContainer] = {}
+    for row in text.splitlines():
+        columns = row.split("|")
+        if len(columns) != 4 or not all(columns):
+            raise ValueError("Docker returned a malformed inventory row")
+        container_id, name, image, status = columns
+        if not re.fullmatch(r"[0-9a-f]{64}", container_id) or container_id in containers:
+            raise ValueError("Docker returned an invalid or duplicate container ID")
+        containers[container_id] = RunningContainer(container_id, name, image, status)
+    return tuple(containers.values())
 
 
 def _parse_cann_info_section(text: str) -> tuple[str | None, bool | None]:
@@ -473,7 +476,20 @@ def parse_fleet_probe_output(
     ts_str = probed_at or _utc_now_iso()
     sections, npu_rc = _split_probe_sections(raw_output)
 
-    docker_containers, local_images = _parse_docker_ps_with_images(sections.get("DOCKER_PS", ""))
+    docker_rc_text = sections.get("DOCKER_PS_RC", "")
+    docker_rc = int(docker_rc_text) if re.fullmatch(r"[0-9]{1,3}", docker_rc_text) else None
+    docker_stderr = sections.get("DOCKER_PS_STDERR", "")
+    docker_error = None
+    containers = ()
+    if docker_rc != 0 or "DOCKER_PS" not in sections:
+        docker_error = "container_list_failed"
+    else:
+        try:
+            containers = parse_docker_ps(sections["DOCKER_PS"])
+        except ValueError:
+            docker_error = "container_list_failed"
+    docker_containers = tuple(container.name for container in containers)
+    local_images = tuple(dict.fromkeys(container.image for container in containers))[:32]
     cpu_cores, load_avg, mem_total_mb, mem_avail_mb = _parse_sys_section(_sys_probe_text(sections))
     mounts = parse_df_mounts(sections.get("DF", ""))
     top_cpu = _parse_top_cpu(sections.get("TOP_CPU", ""))
@@ -529,6 +545,9 @@ def parse_fleet_probe_output(
         hardware=hardware,
         devices=devices,
         containers=docker_containers,
+        docker_exit_code=docker_rc,
+        docker_stderr=docker_stderr,
+        docker_error_code=docker_error,
         mounts=mounts,
         load_avg=load_avg,
         top_cpu_processes=top_cpu,
@@ -575,6 +594,8 @@ def run_probe_via_ssh(
     if outcome.cancelled:
         return (130, stdout, stderr or "ssh probe cancelled")
     rc = 0 if outcome.outcome is OutcomeState.SUCCEEDED else (outcome.exit_code or 1)
+    if outcome.stdout_truncated:
+        return (1, stdout, "SSH probe output exceeded the capture limit")
     return (rc, stdout, stderr)
 
 
@@ -585,6 +606,9 @@ def _host_result_to_dict(res: HostProbeResult) -> dict[str, Any]:
         "reachable": res.reachable,
         "probed_at": res.probed_at,
         "latency_ms": res.latency_ms,
+        "cpu_cores": res.cpu_cores,
+        "memory_total_mb": res.memory_total_mb,
+        "memory_avail_mb": res.memory_avail_mb,
         "hardware": (
             {
                 "machine_type": res.hardware.machine_type,
@@ -636,6 +660,9 @@ def _host_result_to_dict(res: HostProbeResult) -> dict[str, Any]:
             for d in res.devices
         ],
         "containers": list(res.containers),
+        "docker_exit_code": res.docker_exit_code,
+        "docker_stderr": res.docker_stderr,
+        "docker_error_code": res.docker_error_code,
         "mounts": [
             {
                 "path": m.path,
@@ -737,9 +764,15 @@ def _host_result_from_dict(raw: dict[str, Any]) -> HostProbeResult:
         reachable=bool(raw["reachable"]),
         probed_at=str(raw["probed_at"]),
         latency_ms=int(raw["latency_ms"]),
+        cpu_cores=raw.get("cpu_cores", hardware.cpu_cores if hardware else None),
+        memory_total_mb=raw.get("memory_total_mb", hardware.memory_total_mb if hardware else None),
+        memory_avail_mb=raw.get("memory_avail_mb", hardware.memory_avail_mb if hardware else None),
         hardware=hardware,
         devices=devices,
         containers=tuple(str(c) for c in raw.get("containers", [])),
+        docker_exit_code=raw.get("docker_exit_code"),
+        docker_stderr=raw.get("docker_stderr", ""),
+        docker_error_code=raw.get("docker_error_code"),
         mounts=mounts,
         load_avg=load_avg,
         top_cpu_processes=tuple(str(t) for t in raw.get("top_cpu_processes", [])),
@@ -865,7 +898,7 @@ def _read_probe_cache(cache_path: Path) -> dict[str, Any] | None:
     if not cache_path.is_file():
         return None
     try:
-        doc = json.loads(cache_path.read_text(encoding="utf-8"))
+        doc = json.loads(cache_path.read_text(encoding="utf-8-sig"))
     except TimeoutError:
         raise
     except (OSError, ValueError) as exc:
@@ -888,7 +921,7 @@ def read_probe_cache_entries(
     if not resolved.is_file():
         return {}, (), ()
     try:
-        doc = json.loads(resolved.read_text(encoding="utf-8"))
+        doc = json.loads(resolved.read_text(encoding="utf-8-sig"))
     except TimeoutError:
         raise
     except (OSError, ValueError) as exc:
@@ -954,6 +987,164 @@ def _write_probe_cache(
     )
 
 
+_SCOPED_PROCESS = re.compile(
+    r"Process id\s*:\s*(\d+)\s+Process name\s*:\s*(.+?)\s+Process memory\(MB\)\s*:\s*(\d+)",
+    re.IGNORECASE,
+)
+_EMPTY_PROCESSES = re.compile(
+    r"No (?:running processes found(?: in NPU \d+)?|process(?:es)? found|process(?:es)? in device(?: \d+)?|process is running(?: on device \d+)?)[.!]?",
+    re.IGNORECASE,
+)
+
+
+def _scoped_processes(text: str) -> tuple[NpuProcessInfo, ...]:
+    processes = []
+    empty_observed = False
+    for raw in text.splitlines():
+        line = raw.strip().strip("|").strip()
+        if not line or re.fullmatch(r"[+|= -]+", line):
+            continue
+        if _EMPTY_PROCESSES.fullmatch(line):
+            empty_observed = True
+            continue
+        if re.fullmatch(r"(?:NPU ID|Chip ID|Chip Count|Process Count)\s*:\s*\d+", line, re.IGNORECASE):
+            continue
+        process = _SCOPED_PROCESS.fullmatch(line)
+        if process is None or int(process[1]) <= 0:
+            raise ValueError("Unrecognized scoped process response")
+        processes.append(NpuProcessInfo(int(process[1]), process[2], int(process[3])))
+    if not processes and not empty_observed:
+        raise ValueError("Missing scoped process observation")
+    if processes and empty_observed:
+        raise ValueError("Conflicting scoped process observations")
+    return tuple(processes)
+
+
+def _scoped_topology_row(text: str, phy: int) -> SmiMappingObservation:
+    fields = {
+        key.strip().lower(): value.strip()
+        for line in text.splitlines() if ":" in line
+        for key, value in (line.split(":", 1),)
+    }
+    npu, chip, physical = (fields.get(key, "") for key in ("npu id", "chip id", "chip physical id"))
+    if not (npu.isdecimal() and chip.isdecimal() and physical == str(phy)):
+        raise ValueError(f"No driver topology mapping for physical device {phy}")
+    return SmiMappingObservation(int(npu), int(chip), phy)
+
+
+def _parse_scoped_device(
+    sections: Mapping[str, str], row: SmiMappingObservation, dual_die: bool,
+) -> NpuDeviceState:
+    board = sections.get("BOARD", "")
+    identity = re.search(r"^[ \t]*Chip Name[ \t]*:[ \t]*([^\r\n]+)", board, re.M | re.I)
+    if identity is None:
+        raise ValueError(f"Device {row.phy_id} identity is unavailable")
+    soc = identity[1].strip()
+    sku = re.search(r"^[ \t]*NPU Name[ \t]*:[ \t]*(\S+)", board, re.M | re.I)
+    if soc.casefold() == "ascend" and sku:
+        soc += sku[1]
+    family = detect_chip_family(soc, has_dual_die=dual_die)
+    if family == "unknown" and sku:
+        family = detect_chip_family(f"{soc}_{sku[1]}", has_dual_die=dual_die)
+    if family == "unknown":
+        raise ValueError(f"Device {row.phy_id} has unrecognized identity {soc!r}")
+    observed = tuple(
+        usage for usage in parse_npu_smi_usages(sections.get("USAGES", ""))
+        if usage.memory_capacity_mb is not None or usage.hbm_capacity_mb is not None
+    )
+    if len(observed) != 1 or observed[0].chip_id not in (None, row.chip_id):
+        raise ValueError(f"Device {row.phy_id} has missing or ambiguous memory observations")
+    (usage,) = observed
+    if family == "310P":
+        total, used, pct = usage.memory_capacity_mb, usage.memory_used_mb, usage.memory_usage_pct
+    else:
+        total, used, pct = usage.hbm_capacity_mb, usage.hbm_used_mb, usage.hbm_usage_pct
+    if used is None and total and pct is not None and 0 <= pct <= 100:
+        used = round(total * pct / 100)
+    if not total or used is None or not 0 <= used <= total:
+        raise ValueError(f"Device {row.phy_id} HBM is unobserved")
+    processes = _scoped_processes(sections.get("PROCESSES", ""))
+    return NpuDeviceState(
+        npu_id=row.npu_id, chip_id=row.chip_id, phy_id=row.phy_id,
+        package_id=phy_id_to_card_chip(row.phy_id)[0] if family == "A3" else row.phy_id,
+        chip_family=family, soc_name=normalize_soc_name(soc, hbm_mb=total),
+        health="Unknown", temp_c=None, power_w=None, thermal_throttle=False,
+        aicore_util_pct=None, hbm_used_mb=used, hbm_total_mb=total,
+        vram_free_observed=True, hbm_probe_error=None, processes=processes,
+        busy_exclusive=bool(processes) or (family != "A5" and used >= EXCLUSIVE_HBM_BUSY_MB),
+        foreign_pids=tuple(sorted({proc.pid for proc in processes})),
+    )
+
+
+def _probe_scoped_devices(
+    machine: MachineRecord, runner: ProbeRunner, deadline: Deadline,
+    cancel_token: CancellationToken, phy_ids: tuple[int, ...], now_ts: float,
+) -> HostProbeResult:
+    started = time.monotonic()
+    reachable = False
+    devices: list[NpuDeviceState] = []
+    error_code = error_message = None
+
+    def observe(script: str) -> tuple[int, str, str]:
+        if deadline.is_expired() or cancel_token.is_cancelled:
+            raise TimeoutError("Scoped probe exceeded the fleet deadline")
+        result = runner(machine, script, deadline.remaining_s(), cancel_token)
+        if deadline.is_expired() or cancel_token.is_cancelled:
+            raise TimeoutError("Scoped probe exceeded the fleet deadline")
+        return result
+
+    try:
+        rc, output, stderr = observe("echo ===TOPOLOGY===\nexec timeout 4 npu-smi info -m\n")
+        sections, _ = _split_probe_sections(output)
+        mapping_text = sections.get("TOPOLOGY")
+        if mapping_text is None:
+            error_code = "probe_ssh_failed"
+            error_message = stderr or "SSH did not return a topology response"
+        else:
+            reachable = True
+            mapping_rows = parse_npu_smi_mapping(mapping_text) if rc == 0 else ()
+            mapping = {row.phy_id: row for row in mapping_rows}
+            if len(mapping) != len(mapping_rows):
+                raise ValueError("Driver returned duplicate physical device mappings")
+            dual_die = len({row.npu_id for row in mapping_rows}) < len(mapping_rows)
+            single_chip_driver = machine.machine_type == "A5" or (
+                machine.machine_type == "unknown" and re.search(r"\b(?:Ascend\s*)?950", mapping_text, re.I)
+            )
+            for phy in phy_ids:
+                row = mapping.get(phy)
+                if row is None:
+                    rc, remap, stderr = observe(f"exec timeout 4 npu-smi info -t phyid-remap -p {phy}\n")
+                    if rc:
+                        error_code, error_message = "npu_smi_failed", f"Device {phy} topology query failed: {stderr or remap}"
+                        break
+                    row = _scoped_topology_row(remap, phy)
+                selector = f"-i {row.npu_id}"
+                if not single_chip_driver or dual_die:
+                    selector += f" -c {row.chip_id}"
+                script = "set -e\n" + "\n".join(
+                    f"echo ==={section}===\ntimeout 4 npu-smi info -t {command} {selector}"
+                    for section, command in (("BOARD", "board"), ("USAGES", "usages"), ("PROCESSES", "proc-mem"))
+                )
+                rc, output, stderr = observe(script)
+                if rc:
+                    error_code = "probe_ssh_failed" if rc == 255 else "npu_smi_failed"
+                    error_message = f"Device {phy} observation exited with code {rc}: {stderr or output}"
+                    break
+                sections, _ = _split_probe_sections(output)
+                devices.append(_parse_scoped_device(sections, row, dual_die))
+    except TimeoutError as exc:
+        error_code, error_message = "probe_deadline_exceeded", str(exc)
+    except ValueError as exc:
+        error_code, error_message = "npu_smi_invalid_response", str(exc)
+
+    return HostProbeResult(
+        alias=machine.alias, canonical_host_id=machine.canonical_host_id, reachable=reachable,
+        probed_at=_utc_now_iso(now_ts), latency_ms=int((time.monotonic() - started) * 1000),
+        hardware=summarize_hardware(tuple(devices)) if error_code is None else None, devices=tuple(devices),
+        scoped_phy_ids=phy_ids, error_code=error_code, error_message=error_message,
+    )
+
+
 def _probe_single_machine(
     machine: MachineRecord,
     runner: ProbeRunner,
@@ -961,6 +1152,7 @@ def _probe_single_machine(
     cancel_token: CancellationToken,
     now_ts: float,
     *,
+    devices: tuple[int, ...] = (),
     effective_deadline_s: float = PROBE_GLOBAL_DEADLINE_S,
     os_families_out: dict[str, str],
     cpu_sections_out: dict[str, str],
@@ -977,6 +1169,9 @@ def _probe_single_machine(
             error_code="probe_deadline_exceeded",
             error_message="Global probe deadline reached before dispatch",
         )
+
+    if devices:
+        return _probe_scoped_devices(machine, runner, global_deadline, cancel_token, devices, now_ts)
 
     min_retry_window = (
         _TRANSIENT_RETRY_MIN_REMAINING_S
@@ -1096,8 +1291,12 @@ def probe_hosts(
     cache_path: Path | None = None,
     cache_ttl_s: float = PROBE_CACHE_TTL_S,
     now_fn: Callable[[], float] | None = None,
+    devices: Sequence[int] = (),
 ) -> FleetProbeSnapshot:
     """Concurrently probe target hosts (<=8 workers, <=15s global deadline) with 30s atomic cache."""
+    device_scope = tuple(dict.fromkeys(devices))
+    if any(type(phy) is not int or phy < 0 for phy in device_scope):
+        raise ValueError("Physical device IDs must be nonnegative integers")
     clock = time.time if now_fn is None else now_fn
     now_ts = float(clock())
     resolved_cache = cache_path if cache_path is not None else default_probe_cache_path()
@@ -1121,7 +1320,7 @@ def probe_hosts(
         )
 
     # Fast cache hit path (<1ms)
-    if not refresh and cache_ttl_s > 0.0:
+    if not device_scope and not refresh and cache_ttl_s > 0.0:
         cached_doc = _read_probe_cache(resolved_cache)
         if cached_doc is not None:
             entries = cached_doc["entries"]
@@ -1186,6 +1385,7 @@ def probe_hosts(
                 global_deadline,
                 cancel_token,
                 now_ts,
+                devices=device_scope,
                 effective_deadline_s=effective_deadline_s,
                 os_families_out=os_families,
                 cpu_sections_out=cpu_sections,
@@ -1232,20 +1432,21 @@ def probe_hosts(
 
     ordered = tuple(results_by_alias[rec.alias] for rec in records)
     persist_errors: tuple[str, ...] = ()
-    if reg_for_persist is not None:
+    if not device_scope and reg_for_persist is not None:
         persist_errors = persist_probe_metadata_to_machines(
             ordered,
             registry=reg_for_persist,
             os_families=os_families,
             cpu_sections=cpu_sections,
         )
-    try:
-        _write_probe_cache(resolved_cache, ordered, now_ts, persist_errors=persist_errors)
-        lazy_cleanup_stale_files(state_dir=resolved_cache.parent, now=now_ts)
-    except TimeoutError:
-        raise
-    except OSError as exc:
-        record_degraded("probe_cache_persist_failed", f"cache_path={resolved_cache}: {exc}")
+    if not device_scope:
+        try:
+            _write_probe_cache(resolved_cache, ordered, now_ts, persist_errors=persist_errors)
+            lazy_cleanup_stale_files(state_dir=resolved_cache.parent, now=now_ts)
+        except TimeoutError:
+            raise
+        except OSError as exc:
+            record_degraded("probe_cache_persist_failed", f"cache_path={resolved_cache}: {exc}")
 
     return FleetProbeSnapshot(
         probed_at=_utc_now_iso(now_ts),
@@ -1256,12 +1457,12 @@ def probe_hosts(
     )
 
 
-def _pick_recommended_devices(
+def _pick_recommended_pool(
     eligible: Sequence[NpuDeviceState],
     count: int,
     chip_family: ChipFamily,
 ) -> tuple[tuple[int, ...], bool, bool]:
-    """Select preferred contiguous power-of-2 / A3 dual-Die sibling aligned Phy-IDs."""
+    """Select preferred contiguous power-of-2 / A3 dual-Die sibling aligned Phy-IDs within one health tier."""
     by_phy = {d.phy_id: d for d in eligible}
     phys = sorted(by_phy.keys())
     if len(phys) < count:
@@ -1308,6 +1509,33 @@ def _pick_recommended_devices(
     return (tuple(phys[:count]), False, chip_family != "A3")
 
 
+def _pick_recommended_devices(
+    eligible: Sequence[NpuDeviceState],
+    count: int,
+    chip_family: ChipFamily,
+) -> tuple[tuple[int, ...], bool, bool]:
+    """Select preferred Phy-IDs prioritizing health tier OK > Warning > Alarm before topology."""
+    if len(eligible) < count:
+        return ((), False, False)
+    chosen: list[int] = []
+    for tier in (0, 1, 2):
+        rem = count - len(chosen)
+        if rem <= 0:
+            break
+        tier_devs = [d for d in eligible if d.health_tier == tier]
+        if not tier_devs:
+            continue
+        if len(tier_devs) <= rem:
+            chosen.extend(d.phy_id for d in tier_devs)
+        else:
+            picked, _, _ = _pick_recommended_pool(tier_devs, rem, chip_family)
+            chosen.extend(picked)
+    chosen_t = tuple(sorted(chosen[:count]))
+    contiguous_pow2 = is_power_of_two(count) and is_contiguous(chosen_t)
+    dual_aligned = chip_family != "A3" or is_a3_dual_die_aligned(chosen_t, allow_single=True)
+    return (chosen_t, contiguous_pow2, dual_aligned)
+
+
 def recommend_capacity(
     snapshot: FleetProbeSnapshot,
     *,
@@ -1320,7 +1548,7 @@ def recommend_capacity(
     if count <= 0:
         raise ValueError(f"count must be >= 1, got {count}")
 
-    ranked: list[tuple[tuple[int, int, int, int, int, float], CapacityRecommendation]] = []
+    ranked: list[tuple[tuple[int, int, int, int, int, int, float], CapacityRecommendation]] = []
     for host in snapshot.hosts:
         host_chip: ChipFamily = host.hardware.machine_type if host.hardware else "unknown"
         if not host.reachable or host.error_code is not None:
@@ -1337,11 +1565,13 @@ def recommend_capacity(
                 score=0.0,
                 shortfall_reason=reason,
             )
-            ranked.append(((0, 0, 0, 0, 0, 0.0), rec))
+            ranked.append(((0, 0, 0, 0, 0, 0, 0.0), rec))
             continue
 
         eligible: list[NpuDeviceState] = []
         for dev in host.devices:
+            if not dev.is_healthy:
+                continue
             if shared:
                 if dev.can_admit_shared(per_die_hbm_mb):
                     eligible.append(dev)
@@ -1366,7 +1596,7 @@ def recommend_capacity(
                 score=0.0,
                 shortfall_reason=f"only {len(eligible)}/{count} eligible dies available",
             )
-            ranked.append(((0, chip_match, 0, 0, 0, 0.0), rec))
+            ranked.append(((0, chip_match, 0, 0, 0, 0, 0.0), rec))
             continue
 
         chosen_phys, is_contig_pow2, is_dual_aligned = _pick_recommended_devices(
@@ -1376,12 +1606,14 @@ def recommend_capacity(
         min_free = min(by_phy[p].hbm_free_mb for p in chosen_phys)
         # Measure fragmentation as number of gaps inside chosen range
         span = (chosen_phys[-1] - chosen_phys[0] + 1) - len(chosen_phys)
+        alarm_count = sum(1 for p in chosen_phys if by_phy[p].health_tier >= 2)
         score = (
             (1000.0 if chip_match else 0.0)
             + (200.0 if is_contig_pow2 else 0.0)
             + (100.0 if is_dual_aligned else 0.0)
             + min(min_free / 1024.0, 256.0)
             - float(span * 10)
+            - float(alarm_count * 250)
         )
         rec = CapacityRecommendation(
             alias=host.alias,
@@ -1398,6 +1630,7 @@ def recommend_capacity(
         sort_key = (
             1,
             chip_match,
+            -alarm_count,
             1 if is_contig_pow2 else 0,
             1 if is_dual_aligned else 0,
             min_free,

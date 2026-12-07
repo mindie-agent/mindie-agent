@@ -22,18 +22,42 @@ from __future__ import annotations
 
 import heapq
 import math
+from collections.abc import Callable, Mapping, Sequence
+from typing import Protocol, TypedDict
+
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 
 from ..runtime.coupled import _coupled_demand_and_cap_limit
 from ._engine_hbm_bus import _hbm_delivery_fraction, _sync_task_hbm_accounting
-from .engine_types import ExecutionError, _Task
+from .contracts import EngineObserver
+from .engine_types import ExecutionError, Resource, _Task
 from .prepared_terms import RESIDUAL_SNAP_ULPS
+from .state import RuntimeState
+
+_DemandAndLimit = Callable[[Mapping[str, Resource], _Task], tuple[dict[str, float], float]]
+_demand_and_limit: _DemandAndLimit = _coupled_demand_and_cap_limit
+
+
+class _ServiceObserver(Protocol):
+    def on_service(
+        self, task_id: int, physical_row: str, owner: int,
+        t0_ms: float, t1_ms: float, delivered: float, /,
+    ) -> None: ...
+
+
+class _LiveStepRecord(TypedDict):
+    clock: list[float]
+    serviced: dict[str, list[float]]
+    busy_ms: dict[str, list[float]]
+    delivered: dict[str, list[float]]
+    hbm_accounting: dict[str, list[float]]
 
 
 def _emit_wave_service(
-    wave_rec, key: int, rname: str, placement,
+    wave_rec: _ServiceObserver, key: int, rname: str, placement: Mapping[str, tuple[int, ...]],
     t0_ms: float, t1_ms: float, used: float,
     *, units: int = 1,
-    owner_weights: tuple[tuple[int, float], ...] | None = None,
+    owner_weights: tuple[tuple[int, float], ...] = (),
 ) -> None:
     """Publish service across exact per-owner weights or uniform owners with conservation."""
     if owner_weights:
@@ -80,11 +104,14 @@ def _emit_wave_service(
         wave_rec.on_service(key, rname, owner_u, t0_ms, t1_ms, share)
 
 
-class _EngineSoloStepMixin:
+class _EngineSoloStepMixin(RuntimeState):
+    _hbm_accounting_serviced: dict[str, float]
+    _wave_recorder: Slot[EngineObserver]
+    _live_read_step_rec: Slot[_LiveStepRecord]
+
     def _step_solo_fast(
         self, key: int, task: _Task, now: float, horizon: float,
-        max_steps: int | None,
-    ) -> float | None:
+    ) -> Slot[float]:
         rem = task.remaining
         releases = self._releases
         latency_active = self._latency_active
@@ -100,7 +127,7 @@ class _EngineSoloStepMixin:
         if latency_active:
             if len(latency_active) == 1:
                 ltask = tasks[next(iter(latency_active))]
-                anchor = ltask.first_service if ltask.latency_from_first_service else ltask.start
+                anchor = (ltask.first_service.value if ltask.first_service.present else None) if ltask.latency_from_first_service else ltask.event.started
                 if anchor is not None and anchor + ltask.latency > now:
                     lat_dt = anchor + ltask.latency - now
                     if lat_dt < stop_dt:
@@ -108,7 +135,7 @@ class _EngineSoloStepMixin:
             else:
                 for lkey in latency_active:
                     ltask = tasks[lkey]
-                    anchor = ltask.first_service if ltask.latency_from_first_service else ltask.start
+                    anchor = (ltask.first_service.value if ltask.first_service.present else None) if ltask.latency_from_first_service else ltask.event.started
                     if anchor is not None and anchor + ltask.latency > now:
                         lat_dt = anchor + ltask.latency - now
                         if lat_dt < stop_dt:
@@ -120,16 +147,19 @@ class _EngineSoloStepMixin:
             next_time = now + stop_dt
             if stop_dt > 0 and next_time == now:
                 next_time = _nextafter(now, _inf)
-            return next_time
+            return Slot.of(next_time)
         if task.coupled:
             return self._step_solo_coupled(key, task, now, stop_dt)
-        prep = task.prepared
-        s_rates = prep.solo_rates if prep is not None else None
+        prep = task.prepared.value if task.prepared.present else None
+        s_rates = (prep.solo_rates or {}) if prep is not None else {}
         if len(rem) == 1:
-            return self._step_solo_resource(key, task, now, stop_dt, s_rates)
-        return self._step_solo_uncoupled(key, task, now, stop_dt, max_steps, s_rates)
+            return Slot.of(self._step_solo_resource(key, task, now, stop_dt, s_rates))
+        return Slot.of(self._step_solo_uncoupled(key, task, now, stop_dt, s_rates))
 
-    def _step_solo_resource(self, key, task, now, stop_dt, s_rates):
+    def _step_solo_resource(
+        self, key: int, task: _Task, now: float, stop_dt: float,
+        s_rates: Mapping[str, float],
+    ) -> float:
         rem = task.remaining
         tasks = self._tasks
         resources = self.resources
@@ -143,7 +173,7 @@ class _EngineSoloStepMixin:
         _heappush = heapq.heappush
         _inf = math.inf
         rname, remaining = next(iter(rem.items()))
-        if s_rates is not None:
+        if s_rates:
             rate = s_rates[rname]
         else:
             res = resources[rname]
@@ -180,7 +210,7 @@ class _EngineSoloStepMixin:
         service = task.service
         service[rname] = service.get(rname, 0.0) + used
         serviced[rname] += used
-        wave_rec = self._wave_recorder
+        wave_rec = self._wave_recorder.value if self._wave_recorder.present else None
         if wave_rec is not None and dt > 0.0:
             _emit_wave_service(
                 wave_rec, key, rname, task.placement, now, next_time, used,
@@ -195,7 +225,10 @@ class _EngineSoloStepMixin:
                 _heappush(completable, key)
         return next_time
 
-    def _step_solo_uncoupled(self, key, task, now, stop_dt, max_steps, s_rates):
+    def _step_solo_uncoupled(
+        self, key: int, task: _Task, now: float, stop_dt: float,
+        s_rates: Mapping[str, float],
+    ) -> float:
         rem = task.remaining
         tasks = self._tasks
         resources = self.resources
@@ -210,11 +243,10 @@ class _EngineSoloStepMixin:
         _inf = math.inf
         entries = []
         min_wdt = stop_dt
-        max_wdt = 0.0
         t_place = task.placement
         t_caps = task.caps
         for rname, remaining in rem.items():
-            if s_rates is not None:
+            if s_rates:
                 rate = s_rates[rname]
             else:
                 res = resources[rname]
@@ -233,29 +265,7 @@ class _EngineSoloStepMixin:
             wdt = remaining / rate
             if wdt < min_wdt:
                 min_wdt = wdt
-            if wdt > max_wdt:
-                max_wdt = wdt
-            entries.append((rname, remaining, rate, wdt))
-        if max_steps is None and _isfinite(max_wdt) and max_wdt <= stop_dt:
-            next_time = now + max_wdt
-            if max_wdt > 0 and next_time == now:
-                next_time = _nextafter(now, _inf)
-            service = task.service
-            wave_rec = self._wave_recorder
-            for rname, remaining, _rate, wdt in entries:
-                busy_ms[rname] += wdt
-                service[rname] = service.get(rname, 0.0) + remaining
-                serviced[rname] += remaining
-                if wave_rec is not None and wdt > 0.0:
-                    _emit_wave_service(
-                        wave_rec, key, rname, task.placement, now, now + wdt, remaining,
-                        units=resources[rname].units,
-                    )
-            rem.clear()
-            if task.latency <= 0.0:
-                completable_seen.add(key)
-                _heappush(completable, key)
-            return next_time
+            entries.append((rname, remaining, rate))
         dt = min_wdt
         if not _isfinite(dt):
             names = ",".join(t.event.name for t in tasks.values())
@@ -264,8 +274,8 @@ class _EngineSoloStepMixin:
         if dt > 0 and next_time == now:
             next_time = _nextafter(now, _inf)
         service = task.service
-        wave_rec = self._wave_recorder
-        for rname, remaining, rate, _wdt in entries:
+        wave_rec = self._wave_recorder.value if self._wave_recorder.present else None
+        for rname, remaining, rate in entries:
             busy_ms[rname] += dt
             scaled = dt * rate
             if scaled >= remaining:
@@ -292,7 +302,7 @@ class _EngineSoloStepMixin:
             _heappush(completable, key)
         return next_time
 
-    def _step_solo_coupled(self, key, task, now, stop_dt):
+    def _step_solo_coupled(self, key: int, task: _Task, now: float, stop_dt: float) -> Slot[float]:
         rem = task.remaining
         tasks = self._tasks
         resources = self.resources
@@ -305,14 +315,14 @@ class _EngineSoloStepMixin:
         _nextafter = math.nextafter
         _heappush = heapq.heappush
         _inf = math.inf
-        prep = task.prepared
-        c_rates = (prep.coupled_solo_rates
+        prep = task.prepared.value if task.prepared.present else None
+        c_rates: Sequence[tuple[str, float]] = (prep.coupled_solo_rates
                    if (prep is not None
                        and not task.service
-                       and prep.coupled_solo_rates is not None
+                       and prep.coupled_solo_rates
                        and len(rem) == len(prep.coupled_solo_rates))
-                   else None)
-        if c_rates is not None:
+                   else ())
+        if c_rates:
             dt = stop_dt
             for rname, rate in c_rates:
                 if rate == 0.0:
@@ -321,7 +331,7 @@ class _EngineSoloStepMixin:
                 if wdt < dt:
                     dt = wdt
         elif all(resources[rname].policy != "fifo" for rname in rem):
-            c_demand, c_limit = _coupled_demand_and_cap_limit(resources, task)
+            c_demand, c_limit = _demand_and_limit(resources, task)
             t_place = task.placement
             for rname, amount in c_demand.items():
                 if amount:
@@ -345,8 +355,8 @@ class _EngineSoloStepMixin:
                         dt = wdt
                     c_rates_list.append((rname, rate))
                 c_rates = c_rates_list
-        if c_rates is None:
-            return None
+        if not c_rates:
+            return EMPTY_SLOT
         if not _isfinite(dt):
             names = ",".join(t.event.name for t in tasks.values())
             raise ExecutionError(f"execution_stalled:{names[:300]}")
@@ -354,7 +364,7 @@ class _EngineSoloStepMixin:
         if dt > 0 and next_time == now:
             next_time = _nextafter(now, _inf)
         service = task.service
-        wave_rec = self._wave_recorder
+        wave_rec = self._wave_recorder.value if self._wave_recorder.present else None
         for rname, rate in c_rates:
             busy_ms[rname] += dt
             remaining = rem[rname]
@@ -381,14 +391,14 @@ class _EngineSoloStepMixin:
         if not rem and task.latency <= 0.0:
             completable_seen.add(key)
             _heappush(completable, key)
-        return next_time
+        return Slot.of(next_time)
 
     def _update_task_deliveries(self, task: _Task) -> None:
         if not task.deliveries:
             return
-        hbm_frac = _hbm_delivery_fraction(task) if task.hbm_accounting else None
-        if hbm_frac is not None:
-            frac = hbm_frac
+        hbm_frac = _hbm_delivery_fraction(task)
+        if hbm_frac.present:
+            frac = hbm_frac.value
         else:
             ref_r = next(iter(task.demand), None)
             if ref_r is None:
@@ -397,30 +407,35 @@ class _EngineSoloStepMixin:
             frac = min(1.0, task.service.get(ref_r, 0.0) / ref_d) if ref_d > 0.0 else 1.0
         deliv = self.delivered
         acc = task.delivered_acc
-        live_rec = self._live_read_step_rec
+        live_rec = self._live_read_step_rec.value if self._live_read_step_rec.present else None
         for ctr_id, total_amt in task.deliveries:
-            prev = acc.get(ctr_id, 0.0) if acc is not None else 0.0
+            previous = acc.value.get(ctr_id) if acc.present else None
+            prev = 0.0 if previous is None else previous
             target = total_amt * frac
             delta = target - prev
             if delta > 0.0:
-                deliv[ctr_id] = deliv.get(ctr_id, 0.0) + delta
+                if ctr_id in deliv:
+                    deliv[ctr_id] += delta
+                else:
+                    deliv[ctr_id] = delta
                 if live_rec is not None:
                     live_rec["delivered"].setdefault(ctr_id, []).append(delta)
-                if acc is not None:
-                    acc[ctr_id] = target
+                if acc.present:
+                    acc.value[ctr_id] = target
 
     def _emit_fast_step_observers(
-        self, wave_rec, watched, now: float, next_time: float,
+        self, wave_rec: Slot[_ServiceObserver], watched: Sequence[tuple[int, _Task, dict[str, float]]],
+        now: float, next_time: float,
     ) -> None:
         for k, t, prev_svc in watched:
-            if wave_rec is not None and next_time > now:
+            if wave_rec.present and next_time > now:
                 resources = self.resources
                 for rn, post in t.service.items():
                     delta = post - prev_svc.get(rn, 0.0)
                     if delta > 0.0:
                         res = resources.get(rn)
                         _emit_wave_service(
-                            wave_rec, k, rn, t.placement, now, next_time, delta,
+                            wave_rec.value, k, rn, t.placement, now, next_time, delta,
                             units=res.units if res is not None else 1,
                         )
             if t.hbm_accounting:

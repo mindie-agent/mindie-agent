@@ -10,6 +10,8 @@
 
 """Physical card and chip numbering and placement predicates."""
 
+from __future__ import annotations
+
 from collections.abc import Iterable, Sequence
 
 
@@ -73,7 +75,7 @@ def is_power_of_two(value: int) -> bool:
 
 
 def is_contiguous(phy_ids: Sequence[int]) -> bool:
-    return bool(phy_ids) and all(a + 1 == b for a, b in zip(phy_ids, phy_ids[1:], strict=False))
+    return bool(phy_ids) and all(phy_ids[i] + 1 == phy_ids[i + 1] for i in range(len(phy_ids) - 1))
 
 
 def is_contiguous_pow2(phy_ids: Sequence[int]) -> bool:

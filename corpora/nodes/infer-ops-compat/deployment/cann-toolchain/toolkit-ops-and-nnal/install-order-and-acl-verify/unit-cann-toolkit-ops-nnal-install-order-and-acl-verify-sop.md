@@ -1,7 +1,7 @@
 ---
 schema: mindie-graded-unit/1
 id: unit-cann-toolkit-ops-nnal-install-order-and-acl-verify-sop
-revision: 1
+revision: 2
 title: "CANN Toolchain Installation Order: Toolkit -> Kernels -> NNAL (ATB) Layering and Environment Verification SOP"
 tier: L2
 category: sop
@@ -39,14 +39,14 @@ provenance:
 
 ## Falsifiable Claim
 
-Deploying CANN for LLM inference or AscendC operator development requires installing packages in a strict three-stage dependency order: (1) `Ascend-cann-toolkit`, (2) SoC-matched `Ascend-cann-kernels-<soc>`, and (3) `Ascend-cann-nnal` (ATB neural network acceleration library), followed by sourcing **both** `/usr/local/Ascend/ascend-toolkit/set_env.sh` and `/usr/local/Ascend/nnal/atb/set_env.sh`. Installing `kernels` before `toolkit`, installing a mismatched `<soc>` kernel package (`910b` vs `910_93` vs `310p`), or omitting `nnal/atb/set_env.sh` causes missing `ASCEND_OPP_PATH` (`EZ1001` operator binary not found) or `libatb.so` dynamic linker failures.
+Deploying CANN for LLM inference or AscendC operator development requires installing packages in a strict three-stage dependency order: (1) `Ascend-cann-toolkit`, (2) the SoC-matched ops/kernels package (`Ascend-cann-<soc>-ops_<ver>_linux-<arch>.run` on newer releases, or legacy `Ascend-cann-kernels-<soc>`), and (3) `Ascend-cann-nnal` (ATB neural network acceleration library), followed by sourcing **both** `/usr/local/Ascend/ascend-toolkit/set_env.sh` and `/usr/local/Ascend/nnal/atb/set_env.sh`. Installing ops/kernels before `toolkit`, installing a mismatched `<soc>` package (`910b` vs `910_93` vs `310p`), or omitting `nnal/atb/set_env.sh` causes missing `ASCEND_OPP_PATH` / missing operator binaries or `libatb.so` dynamic linker failures (note: `EZ1001` is `AclNN_Parameter_Error`—always read the detailed message and check `ASCEND_OPP_PATH` directly before concluding a binary is missing).
 
 ## Three-Stage Package Dependency & SoC Mapping
 
 | Stage | Package Pattern | Role & Mandatory Precondition |
 | :--- | :--- | :--- |
 | **1. Base Toolkit** | `Ascend-cann-toolkit_<ver>_linux-<arch>.run` | Installs ACL runtime (`libascendcl.so`), GE compiler, `bisheng`/`ccec` compiler toolchain, `msprof`, and creates the base `/usr/local/Ascend/ascend-toolkit/latest/opp` directory structure. |
-| **2. SoC Precompiled Kernels** | `Ascend-cann-kernels-<soc>_<ver>_linux-<arch>.run` | Populates precompiled `aclnn` / TBE / AscendC binary kernels into `opp/built-in/op_impl/ai_core/tbe/kernel/<soc>`. **Must match `npu-smi info` Chip Name**: `910b` for Ascend 910B1–B4, `910_93` (or `a3`) for Ascend 910C, `310p` for Ascend 310P. |
+| **2. SoC Precompiled Ops / Kernels** | `Ascend-cann-<soc>-ops_<ver>_linux-<arch>.run` (or legacy `Ascend-cann-kernels-<soc>_<ver>_linux-<arch>.run`) | Populates precompiled `aclnn` / TBE / AscendC binary kernels under `opp/` for the target SoC. **Must match `npu-smi info` Chip Name**: `910b` for Ascend 910B1–B4, `910_93` (or `a3`) for Ascend 910C, `310p` for Ascend 310P. |
 | **3. NNAL (ATB Library)** | `Ascend-cann-nnal_<ver>_linux-<arch>.run` | Installs Ascend Transformer Boost (`atb` and `asdops`) under `/usr/local/Ascend/nnal/atb`. Required by MindIE LLM, `vllm-ascend`, and fused attention/MoE kernels. |
 
 ## Standard Operating Procedure (SOP)

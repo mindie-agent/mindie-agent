@@ -16,6 +16,7 @@ import base64
 import hashlib
 import io
 import json
+import select
 import shutil
 import socket
 import ssl
@@ -32,9 +33,11 @@ import pytest
 from mindie_agent.core import io as core_io
 from mindie_agent.core import net as core_net
 from mindie_agent.core import platform as core_platform
-from mindie_agent.core.outcome import PreconditionError
+from mindie_agent.core.outcome import Deadline, PreconditionError
 from mindie_agent.install import channel, updater
 from mindie_agent.knowledge.snapshot import load_compact_feed_manifest
+
+from scripts import install as standalone_install
 
 _NET_ENV_VARS: tuple[str, ...] = (
     "HTTP_PROXY",
@@ -68,9 +71,24 @@ def _clean_net_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg_cache"))
 
 
+def _find_openssl_binary() -> str | None:
+    found = shutil.which("openssl")
+    if found is not None:
+        return found
+    git_bin = shutil.which("git")
+    if git_bin is not None:
+        git_path = Path(git_bin).resolve()
+        for base in (git_path.parent, git_path.parent.parent):
+            for rel in (Path("usr") / "bin" / "openssl.exe", Path("mingw64") / "bin" / "openssl.exe"):
+                cand = base / rel
+                if cand.is_file():
+                    return str(cand)
+    return None
+
+
 def _generate_mitm_ca_and_leaf_cert(cert_dir: Path) -> tuple[Path, Path, Path]:
     """Generate a real self-signed MITM root CA + 127.0.0.1 leaf cert using LibreSSL/OpenSSL-portable config."""
-    openssl_bin = shutil.which("openssl")
+    openssl_bin = _find_openssl_binary()
     assert openssl_bin is not None, "openssl binary required for real MITM TLS test"
     cert_dir.mkdir(parents=True, exist_ok=True)
 
@@ -406,26 +424,26 @@ def test_ent_t1_03_real_html_sso_interstitial_detected_fail_closed(tmp_path: Pat
 
 
 @pytest.mark.tier1
+@pytest.mark.parametrize("airgap", [True, False], ids=["option", "environment"])
 def test_ent_t1_04_airgap_zero_network_fails_outbound_and_succeeds_offline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    airgap: bool,
 ) -> None:
-    """ENT-T1-04: --airgap/MINDIE_OFFLINE=1 blocks outbound immediately and verifies/ingests local 5-file bundle with 0 sockets."""
-    # Poison proxy and block all real socket connections to prove zero outbound traffic
-    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
-    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
-    monkeypatch.setenv("MINDIE_OFFLINE", "1")
-
-    def _forbid_socket(*_a: Any, **_kw: Any) -> Any:
-        raise AssertionError("Air-gap mode must NEVER open an outbound socket!")
-
-    monkeypatch.setattr(socket, "create_connection", _forbid_socket)
-
-    # 1. Outbound fetch fails fast with INCOMPLETE_AIRGAP_BUNDLE (exit 10)
-    with pytest.raises(core_net.EnterpriseNetworkError) as air_exc:
-        core_net.assert_network_allowed("https://gitcode.com/Ascend/MindIE-Agent", airgap=True)
-    assert air_exc.value.exit_code == 10
-    assert air_exc.value.structured.error_code == "INCOMPLETE_AIRGAP_BUNDLE"
+    """ENT-T1-04: Offline mode rejects channel fetches before connecting and permits local ingestion."""
+    if not airgap:
+        monkeypatch.setenv("MINDIE_OFFLINE", "1")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}/release-channel.json"
+        with pytest.raises(core_net.EnterpriseNetworkError) as air_exc:
+            channel.fetch_release_channel(
+                url, airgap=airgap, allow_loopback_http=True, deadline=Deadline.from_timeout(2),
+            )
+        assert air_exc.value.exit_code == 10
+        assert air_exc.value.structured.error_code == "INCOMPLETE_AIRGAP_BUNDLE"
+        assert not select.select([listener], [], [], 0)[0], "Offline fetch opened a TCP connection"
 
     # 2. Local offline bundle discovery + strict filename-bound SHA256SUMS + corpora ingest succeed offline
     bundle_dir = tmp_path / "offline-drop"
@@ -520,7 +538,6 @@ def test_ent_t1_05_loopback_proxy_bypass_cidr_no_proxy_and_socks5_fail_closed(
 @pytest.mark.tier0
 def test_ent_t1_07_max_path_260_extended_path_preflight_and_deep_archive_extraction(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """ENT-T1-07: Windows MAX_PATH=260 extended path prefixing, >110-char preflight fail-closed, and 180-char archive extraction."""
     deep_win_path = "C:\\Users\\testuser\\AppData\\Local\\mindie-agent\\" + ("nested_segment\\" * 16) + "unit.md"
@@ -532,21 +549,27 @@ def test_ent_t1_07_max_path_260_extended_path_preflight_and_deep_archive_extract
     ext_unc = core_platform.to_win_extended_path(unc_deep, force=True)
     assert ext_unc.startswith("\\\\?\\UNC\\corp-nas\\share\\")
 
-    # Mock Windows LongPathsEnabled=0 with >110-char MINDIE_DATA_HOME -> preflight fails with zero writes
-    monkeypatch.setattr(core_platform, "current_platform", lambda: core_platform.PlatformKind.WIN32)
-    monkeypatch.setattr(core_platform, "is_win_long_paths_enabled", lambda: False)
     long_data_home = "C:\\Users\\" + ("very_long_username_segment_" * 4) + "\\mindie_data"
     assert len(long_data_home) > 110
+    allow_long_paths = core_platform.is_win_long_paths_enabled()
     ok_budget, msg = core_platform.check_win_path_budget(long_data_home)
-    assert ok_budget is False
-    assert msg is not None and "MAX_PATH=260" in msg
+    assert ok_budget is allow_long_paths
+    if allow_long_paths:
+        assert msg is None
+    else:
+        assert msg is not None and "MAX_PATH=260" in msg
+
+    # Exercise the standalone installer's path length check on every platform.
+    with pytest.raises(standalone_install._InstallCliError, match="MAX_PATH") as too_long:
+        standalone_install._check_win_path_length("slot_python", Path(ext), 260)
+    assert too_long.value.error_code == "LONG_PATH_EXCEEDED"
+    standalone_install._check_win_path_length("slot_python", Path(r"C:\ma\python.exe"), 260)
 
     # Short data_home passes budget even on LongPathsEnabled=0
     ok_short, msg_short = core_platform.check_win_path_budget("C:\\ma")
     assert ok_short is True and msg_short is None
 
     # Real archive extraction with 180-char member path succeeds via safe_extract_archive
-    monkeypatch.undo()
     deep_member = "corpora/nodes/" + ("ascend_subsystem_hierarchy/" * 5) + "unit_long_path_verified_v1.md"
     assert len(deep_member) >= 165
     arc_path = tmp_path / "deep.tar.gz"
@@ -557,4 +580,6 @@ def test_ent_t1_07_max_path_260_extended_path_preflight_and_deep_archive_extract
         tf.addfile(ti, io.BytesIO(body))
     dest = tmp_path / "feeds" / "r" / "0123456789abcdef"
     core_io.safe_extract_archive(arc_path, dest)
-    assert (dest / deep_member).is_file()
+    extracted = Path(core_platform.to_win_extended_path(dest / deep_member))
+    assert extracted.is_file()
+    assert extracted.read_text(encoding="utf-8") == "# Deep unit\n"

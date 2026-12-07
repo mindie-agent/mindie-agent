@@ -35,10 +35,8 @@ from mindie_agent.knowledge.api import (
     KnowledgeReadEngine,
 )
 from mindie_agent.knowledge.budget import (
-    _estimate_query_skeleton_bytes,
+    KnowledgeBudgetError,
     assemble_query_response,
-    estimate_card_bytes,
-    estimate_tokens_from_bytes,
 )
 from mindie_agent.knowledge.conditions import (
     combine_applicability,
@@ -533,7 +531,7 @@ def test_tokenizer_external_vocab_subwords_and_cjk_en_bridge(tmp_path: Path) -> 
         encoding="utf-8",
     )
     (vocab_dir / "cjk_en_aliases.yaml").write_text(
-        "- [显存, 内存, hbm, oom, memory]\n- [图模式, 静态图, aclgraph, graph, capture]\n",
+        "groups:\n- [显存, 内存, hbm, oom, memory]\n- [图模式, 静态图, aclgraph, graph, capture]\n",
         encoding="utf-8",
     )
     (vocab_dir / "stopwords.yaml").write_text("- the\n- 的\n", encoding="utf-8")
@@ -1171,28 +1169,24 @@ def test_pr140_reference_intent_stale_ancestors_and_explore_mode() -> None:
     assert "unit-aclgraph-capture-sop" not in {u.unit_id for u in bare_known_resp.units}
     assert any("unit-aclgraph-capture-sop@1" in r for r in bare_known_resp.known_ref_hits)
 
-    # H. Budget never truncates already-loaded L1 & reports honest budget_met=False + minimum_tokens
-    tiny_budget_resp = engine.kb_query(
-        KbQueryRequest(
-            query="aclgraph capture",
-            conditions={"soc": "Ascend910_93"},
-            navigation_only=False,
-            token_budget=50,
+    # H. An envelope that cannot fit is an explicit error.
+    with pytest.raises(KnowledgeBudgetError) as too_small:
+        engine.kb_query(
+            KbQueryRequest(
+                query="aclgraph capture",
+                conditions={"soc": "Ascend910_93"},
+                navigation_only=False,
+                token_budget=50,
+            )
         )
-    )
-    assert tiny_budget_resp.budget_met is False
-    assert tiny_budget_resp.minimum_tokens > 50
-    l1_loaded = [u for u in tiny_budget_resp.units if u.unit_id == "unit-ascend-hbm-baseline"]
-    assert len(l1_loaded) == 1
-    assert l1_loaded[0].body == u_l1_common.body
-    assert len(tiny_budget_resp.budget_excluded) >= 1
+    assert too_small.value.minimum_tokens > 50
 
     # I. kb_explain atomic dependency closure exclusion when budget fits L1 but not L2+L3
     atomic_explain = engine.kb_explain(
         KbExplainRequest(
             refs=("mindie://vllm-ascend/aclgraph/capture/unit-aclgraph-end2end-workflow@1",),
             conditions={"soc": "Ascend910_93"},
-            token_budget=tiny_budget_resp.minimum_tokens + 20,
+            token_budget=512,
         )
     )
     assert atomic_explain.budget_met is False
@@ -1393,16 +1387,11 @@ def test_large_snapshot_round_trip_and_query_token_budget(large_snapshot: Frozen
         navigation_only=True,
     )
     response = engine.kb_query(req)
-    assert response.cards and response.foundation_cards
-    assert response.budget_met
+    assert response.cards and response.budget_met
     assert 0 < response.usage.estimated_tokens <= 8_000
 
-    shell_bytes = _estimate_query_skeleton_bytes((), ())
-    card_bytes = sum(
-        estimate_card_bytes(card)
-        for card in (*response.cards, *response.foundation_cards, *response.reference_cards)
-    )
-    exact_budget = estimate_tokens_from_bytes(shell_bytes + card_bytes)
+    complete = _assemble_navigation_cards(response, 8_000)
+    exact_budget = complete.usage.estimated_tokens
     assembled = _assemble_navigation_cards(response, exact_budget)
     assert assembled.budget_met and not assembled.budget_excluded
     assert assembled.cards == response.cards
@@ -1413,7 +1402,7 @@ def test_large_snapshot_round_trip_and_query_token_budget(large_snapshot: Frozen
     trimmed = _assemble_navigation_cards(response, exact_budget - 1)
     assert trimmed.budget_met
     assert trimmed.usage.estimated_tokens <= exact_budget - 1
-    assert len(trimmed.cards) < len(assembled.cards)
+    assert len(trimmed.cards) + len(trimmed.foundation_cards) < len(assembled.cards) + len(assembled.foundation_cards)
 
 
 @pytest.mark.skipif(
@@ -1623,3 +1612,14 @@ def test_bidirectional_cjk_en_query_ancestor_conditions_batch_dedup_and_cold_rea
     ]
     assert not hasattr(batch_exp, "_legacy_view")
     assert not (kb_root / "snapshots").exists()
+
+
+@pytest.mark.tier0
+def test_v1_unit_status_migrates_only_when_absent() -> None:
+    unit_id = "unit-aclgraph-capture-guard"
+    node_path = "vllm-ascend/runtime"
+    assert parse_unit_text(_make_unit_md(unit_id), node_path=node_path).status == "active"
+    for raw_status in (None, "", "  ", False):
+        document = _make_unit_md(unit_id, extra_frontmatter={"status": raw_status})
+        with pytest.raises(UnitValidationError, match="Field 'status' is required"):
+            parse_unit_text(document, node_path=node_path)

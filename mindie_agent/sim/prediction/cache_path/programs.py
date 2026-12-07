@@ -19,9 +19,13 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 from mindie_agent.sim.ir import CacheTransferContract
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.runtime.stage import ProgramRuntime
 from mindie_agent.sim.schema.common import ModelingError
 
 from ..engine import Allocation, Engine, Event
@@ -49,7 +53,7 @@ class AccessSummary:
     def hbm_bytes(self) -> int:
         return self.hbm_read_bytes + self.hbm_write_bytes
 
-    def add(self, result: CacheAccessResult) -> "AccessSummary":
+    def add(self, result: CacheAccessResult) -> AccessSummary:
         self.accesses += 1
         self.logical_bytes += result.logical_bytes
         self.gm_bytes += result.gm_bytes
@@ -62,7 +66,7 @@ class AccessSummary:
         self.resident_peak_bytes = max(self.resident_peak_bytes, result.resident_bytes)
         return self
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, int]:
         return {
             "accesses": self.accesses, "logical_bytes": self.logical_bytes,
             "gm_bytes": self.gm_bytes, "onchip_bytes": self.onchip_bytes,
@@ -82,7 +86,7 @@ class CacheStage:
     label: str
     resource: str | None = None
     amount: float = 0.0
-    after: tuple[str, ...] = ()
+    after: tuple[str, ...] = field(default_factory=tuple)
     publish: bool = False
     terminal: bool = False
 
@@ -129,8 +133,8 @@ def cache_work_stages(result: CacheAccessResult, *,
     stages: list[CacheStage] = []
     labels: set[str] = set()
 
-    def add(label, resource=None, amount=0.0, *, after, publish=False,
-            terminal=False):
+    def add(label: str, resource: str | None = None, amount: float = 0.0, *,
+            after: Iterable[str], publish: bool = False, terminal: bool = False) -> str:
         predecessors = tuple(after)
         if not predecessors:
             raise ModelingError(f"cache_stage_requires_predecessor:{label}")
@@ -146,7 +150,7 @@ def cache_work_stages(result: CacheAccessResult, *,
             predecessors, publish, terminal))
         return label
 
-    basis = ("ready",)
+    basis: tuple[str, ...] = ("ready",)
     if source_bytes:
         if source_residency != "on_chip":
             label = add(
@@ -189,9 +193,9 @@ def cache_work_stages(result: CacheAccessResult, *,
                 "drain", hbm_resource,
                 _round_hbm_bytes(drain_bytes, transaction_bytes), after=basis)
             basis = (label,)
-        stage = add("stage", write_resource or onchip_resource,
+        staged = add("stage", write_resource or onchip_resource,
                     result.onchip_bytes, after=basis, publish=True)
-        terminal = (stage,)
+        terminal = (staged,)
         if direct_bytes:
             label = add(
                 "writeback", hbm_resource,
@@ -223,15 +227,45 @@ def cache_work_stages(result: CacheAccessResult, *,
     return tuple(stages)
 
 
-@dataclass(frozen=True)
-class CacheTransfer:
-    """Finite byte transfer with the same credit/response parameters for both
-    cache adapters. This is a transport declaration, not a T08 grant."""
+@dataclass(frozen=True, slots=True)
+class _CacheTransferWork:
+    resource: str
+    amount: float
 
-    work: tuple[tuple[str, float], ...]
+
+@dataclass(frozen=True, slots=True)
+class _CacheTransferFields:
+    work_items: tuple[_CacheTransferWork, ...]
     transaction_bytes: int = A5_LINE_BYTES
     outstanding: int | None = None
     response_ms: float = 0.0
+
+
+class CacheTransfer(_CacheTransferFields):
+    """Finite byte transfer with the same credit/response parameters for both
+    cache adapters. This is a transport declaration, not a T08 grant."""
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        work: tuple[tuple[str, float], ...] | None = None,
+        transaction_bytes: int = A5_LINE_BYTES,
+        outstanding: int | None = None,
+        response_ms: float = 0.0,
+        *,
+        work_items: tuple[_CacheTransferWork, ...] = (),
+    ) -> None:
+        if work is not None:
+            work_items = tuple(_CacheTransferWork(resource, amount) for resource, amount in work)
+        _CacheTransferFields.__init__(
+            self, work_items, transaction_bytes, outstanding, response_ms,
+        )
+        self.__post_init__()
+
+    @property
+    def work(self) -> tuple[tuple[str, float], ...]:
+        return tuple((row.resource, row.amount) for row in self.work_items)
 
     @classmethod
     def from_contract(
@@ -241,12 +275,12 @@ class CacheTransfer:
         payload = transfer.payload_bytes + transfer.scale_bytes
         if min(transfer.payload_bytes, transfer.scale_bytes) < 0 or transfer.wire_bytes < payload:
             raise ModelingError("cache_transfer_wire_bytes_below_payload")
-        work = ((transport_resource, transfer.wire_bytes),)
+        work: tuple[tuple[str, float], ...] = ((transport_resource, transfer.wire_bytes),)
         if transfer.direction != "host_to_ssd":
             work += ((hbm_resource, payload),)
         return cls(work, transaction_bytes, outstanding, response_ms)
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if type(self.transaction_bytes) is not int or self.transaction_bytes < 1:
             raise ModelingError("cache_transfer_transaction_bytes_invalid")
         if self.outstanding is not None and (
@@ -256,27 +290,19 @@ class CacheTransfer:
                 or isinstance(self.response_ms, bool) or self.response_ms < 0):
             raise ModelingError("cache_transfer_response_invalid")
 
-    def start(self, engine: Engine, name: str, ready: Event, *,
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *,
               owner: str = "") -> Event:
+        if TYPE_CHECKING:
+            assert isinstance(engine, Engine)
         return FiniteTransfer(
             dict(self.work), transaction_bytes=self.transaction_bytes,
-            outstanding=self.outstanding, response_ms=self.response_ms,
+            outstanding=Slot.of(self.outstanding) if self.outstanding is not None else Slot.empty(),
+            response_ms=self.response_ms,
         ).start(engine, name, ready, owner=owner)
 
 
-@dataclass(frozen=True)
-class CacheAccessProgram:
-    """Executable access path for callers that own a Stage/Program boundary.
-
-    The cache resolves state when the access is built; this program submits the
-    resolved physical path. It is the runnable form that includes ready delay,
-    source read/conversion, staging allocation and all HBM work (read fill plus
-    any eviction writeback), which a graph envelope cannot express by bytes
-    alone. ``outstanding``/``response_ms`` are the request's real transfer
-    parameters and are applied to every HBM phase by the same ``CacheTransfer``
-    used by the event-time adapter.
-    """
-
+@dataclass(frozen=True, slots=True)
+class _CacheAccessProgramFields:
     result: CacheAccessResult
     hbm_resource: str = "hbm"
     onchip_resource: str = "mte2"
@@ -290,22 +316,52 @@ class CacheAccessProgram:
     write_resource: str | None = None
     outstanding: int = 0
     response_ms: float = 0.0
-    transaction_bytes: int | None = None
+    transaction_bytes: int = A5_LINE_BYTES
 
-    def __post_init__(self):
+
+class CacheAccessProgram(_CacheAccessProgramFields):
+    """Executable access path for callers that own a Stage/Program boundary.
+
+    The cache resolves state when the access is built; this program submits the
+    resolved physical path. It is the runnable form that includes ready delay,
+    source read/conversion, staging allocation and all HBM work (read fill plus
+    any eviction writeback), which a graph envelope cannot express by bytes
+    alone. ``outstanding``/``response_ms`` are the request's real transfer
+    parameters and are applied to every HBM phase by the same ``CacheTransfer``
+    used by the event-time adapter.
+    """
+
+    __slots__ = ()
+
+    def __init__(
+        self, result: CacheAccessResult, hbm_resource: str = "hbm", onchip_resource: str = "mte2",
+        pool: str | None = None, source_required: bool = False, source: Event | None = None,
+        source_bytes: int = 0, convert_ops: float = 0.0, source_residency: str = "on_chip",
+        vector_resource: str = "vector", write_resource: str | None = None,
+        outstanding: int = 0, response_ms: float = 0.0, transaction_bytes: int | None = None,
+    ) -> None:
+        if transaction_bytes is not None and (
+                type(transaction_bytes) is not int or transaction_bytes < 1):
+            raise ModelingError("cache_access_program_transaction_bytes_invalid")
+        _CacheAccessProgramFields.__init__(
+            self, result, hbm_resource, onchip_resource, pool, source_required, source,
+            source_bytes, convert_ops, source_residency, vector_resource, write_resource,
+            outstanding, response_ms,
+            _result_line_bytes(result) if transaction_bytes is None else transaction_bytes,
+        )
+        self._validate_transfer()
+
+    def _validate_transfer(self) -> None:
         if type(self.outstanding) is not int or self.outstanding < 0:
             raise ModelingError("cache_access_program_outstanding_invalid")
         if (not isinstance(self.response_ms, (int, float))
                 or isinstance(self.response_ms, bool) or self.response_ms < 0):
             raise ModelingError("cache_access_program_response_invalid")
-        if self.transaction_bytes is None:
-            object.__setattr__(
-                self, "transaction_bytes", _result_line_bytes(self.result))
-        elif type(self.transaction_bytes) is not int or self.transaction_bytes < 1:
-            raise ModelingError("cache_access_program_transaction_bytes_invalid")
 
-    def start(self, engine: Engine, name: str, ready: Event, *,
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *,
               source: Event | None = None, owner: str = "") -> Event:
+        if TYPE_CHECKING:
+            assert isinstance(engine, Engine)
         source = self.source if source is None else source
         if self.source_required and source is None:
             raise ModelingError("cache_access_program_source_missing")
@@ -332,9 +388,9 @@ class CacheAccessProgram:
         if self.convert_ops and self.vector_resource not in engine.resources:
             raise ModelingError(
                 f"cache_access_vector_resource_missing:{self.vector_resource}")
-        staging = ()
+        staging: tuple[Allocation, ...] = ()
         if self.result.staging_bytes:
-            if self.pool not in engine.pools:
+            if self.pool is None or self.pool not in engine.pools:
                 raise ModelingError(f"cache_access_pool_missing:{self.pool}")
             staging = (Allocation(name + ":staging", self.pool,
                                   self.result.staging_bytes),)
@@ -356,7 +412,7 @@ class CacheAccessProgram:
                     f"cache_access_resource_missing:{item.resource}")
             if (item.resource == self.hbm_resource
                     and (self.outstanding or self.response_ms)
-                    and engine.resources[item.resource].unit != "bytes"):
+                    and engine.resources[self.hbm_resource].unit != "bytes"):
                 raise ModelingError(
                     f"cache_access_hbm_resource_not_bytes:{self.hbm_resource}")
         start_ready = ready
@@ -371,12 +427,12 @@ class CacheAccessProgram:
                     and (self.outstanding or self.response_ms)):
                 work = {}
                 transfer = CacheTransfer(
-                    ((item.resource, item.amount),),
+                    ((self.hbm_resource, item.amount),),
                     transaction_bytes=self.transaction_bytes,
                     outstanding=self.outstanding or None,
                     response_ms=self.response_ms)
                 stages.append(Stage(item.label, after=item.after,
-                                    program=transfer))
+                                    program=Slot.of(transfer)))
             else:
                 stages.append(Stage(item.label, work, after=item.after))
         if staging:

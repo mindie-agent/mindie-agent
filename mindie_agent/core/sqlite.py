@@ -28,20 +28,25 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import sqlite3
-from collections.abc import Iterator
+import threading
+import time
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal, ParamSpec, Protocol, TypeVar, cast, overload
 
 from mindie_agent.core.outcome import Deadline, DrvFSUnsupportedError, PreconditionError
 from mindie_agent.core.platform import is_wsl_drvfs, sqlite_file_uri
+from mindie_agent.core.result import CancellationToken
 
 __all__ = [
     "SqlitePolicy",
     "apply_deadline_busy_timeout",
     "execute_with_deadline",
     "open_database",
+    "readonly_snapshot_policy",
     "transaction",
 ]
 
@@ -67,6 +72,33 @@ class SqlitePolicy:
     sealed_snapshot: bool = False
 
 
+def readonly_snapshot_policy(
+    path: Path | str,
+    *,
+    create: bool = False,
+    busy_timeout_ms: int = 5000,
+    progress_steps: int = 1000,
+) -> SqlitePolicy:
+    """Return a read-only policy, sealing the snapshot only when WAL sidecars are absent."""
+    db_path = Path(path)
+    return SqlitePolicy(
+        create=create,
+        readonly=True,
+        busy_timeout_ms=busy_timeout_ms,
+        progress_steps=progress_steps,
+        sealed_snapshot=not (Path(f"{db_path}-wal").exists() or Path(f"{db_path}-shm").exists()),
+    )
+
+
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+_CursorT = TypeVar("_CursorT", bound=sqlite3.Cursor)
+
+
+class _FetchMany(Protocol):
+    def __call__(self, size: int = 1, /) -> list[object]: ...
+
+
 _DEFAULT_SQLITE_POLICY = SqlitePolicy()
 
 
@@ -84,22 +116,37 @@ def _tighter_deadline(
     return over_dl if base is None else base.tighter(over_dl)
 
 
-def _check_cancel_token(cancel_token: Any | None, *, context: str) -> None:
-    if cancel_token is not None and bool(getattr(cancel_token, "is_cancelled", False)):
-        reason = getattr(cancel_token, "reason", None) or "cancelled"
-        raise TimeoutError(f"SQLite {context} cancelled: {reason}")
+def _token_cancelled(cancel_token: object | None) -> bool:
+    if cancel_token is None:
+        return False
+    try:
+        is_cancelled = cast(CancellationToken, cancel_token).is_cancelled
+    except AttributeError:
+        # Callers can supply opaque tokens without a cancellation flag.
+        is_cancelled = False
+    return bool(is_cancelled)
+
+
+def _check_cancel_token(cancel_token: object | None, *, context: str) -> None:
+    if _token_cancelled(cancel_token):
+        try:
+            reason = cast(CancellationToken, cancel_token).reason
+        except AttributeError:
+            reason = "cancelled"
+        raise TimeoutError(f"SQLite {context} cancelled: {reason or 'cancelled'}")
 
 
 def _set_raw_busy_timeout(conn: sqlite3.Connection, busy_ms: int) -> None:
     cur = sqlite3.Cursor(conn)
-    prev = bool(getattr(conn, "_mindie_internal_busy_timeout", False))
+    managed = conn if isinstance(conn, _DeadlineConnection) else None
+    prev = bool(managed._mindie_internal_busy_timeout) if managed is not None else False
     try:
-        if isinstance(conn, _DeadlineConnection):
-            conn._mindie_internal_busy_timeout = True
+        if managed is not None:
+            managed._mindie_internal_busy_timeout = True
         cur.execute(f"PRAGMA busy_timeout = {int(busy_ms)};")
     finally:
-        if isinstance(conn, _DeadlineConnection):
-            conn._mindie_internal_busy_timeout = prev
+        if managed is not None:
+            managed._mindie_internal_busy_timeout = prev
         cur.close()
 
 
@@ -130,7 +177,7 @@ def _translate_operational_error(
     exc: sqlite3.OperationalError,
     *,
     deadline: Deadline | float | None,
-    cancel_token: Any | None,
+    cancel_token: object | None,
     clamped_by_deadline: bool,
 ) -> None:
     msg_lower = str(exc).lower()
@@ -145,18 +192,20 @@ class _DeadlineCursor(sqlite3.Cursor):
     """Cursor wrapper enforcing per-statement busy_timeout clamping and TimeoutError translation."""
 
     def _prepare_statement(self, sql: str | None = None) -> bool:
-        cancel_token: Any = getattr(self.connection, "_mindie_cancel_token", None)
-        _check_cancel_token(cancel_token, context="operation")
-        deadline: Deadline | None = getattr(self.connection, "_mindie_deadline", None)
+        conn = self.connection
+        if not isinstance(conn, _DeadlineConnection):
+            return False
+        _check_cancel_token(conn._mindie_cancel_token, context="operation")
+        deadline = conn._mindie_deadline
         if deadline is None:
             return False
         if deadline.is_expired():
             raise TimeoutError("SQLite operation deadline already expired")
         if sql is not None and sql.lstrip().lower().startswith("pragma busy_timeout"):
             return False
-        policy_ms = int(getattr(self.connection, "_mindie_busy_timeout_ms", 5000))
+        policy_ms = int(conn._mindie_busy_timeout_ms)
         applied_ms = apply_deadline_busy_timeout(
-            self.connection,
+            conn,
             deadline,
             max_busy_timeout_ms=policy_ms,
         )
@@ -164,66 +213,75 @@ class _DeadlineCursor(sqlite3.Cursor):
 
     def _run_checked(
         self,
-        fn: Any,
-        *args: Any,
-        sql: str | None = None,
-        pre_clamped: bool = False,
-        **kwargs: Any,
-    ) -> Any:
+        sql: str | None,
+        pre_clamped: bool,
+        fn: Callable[_P, _T],
+        /,
+        *args: _P.args,
+        **kwargs: _P.kwargs,
+    ) -> _T:
         clamped = self._prepare_statement(sql=sql) if sql is not None else pre_clamped
         try:
             return fn(*args, **kwargs)
         except sqlite3.OperationalError as exc:
-            _translate_operational_error(
-                exc,
-                deadline=getattr(self.connection, "_mindie_deadline", None),
-                cancel_token=getattr(self.connection, "_mindie_cancel_token", None),
-                clamped_by_deadline=clamped,
-            )
+            conn = self.connection
+            if isinstance(conn, _DeadlineConnection):
+                _translate_operational_error(
+                    exc,
+                    deadline=conn._mindie_deadline,
+                    cancel_token=conn._mindie_cancel_token,
+                    clamped_by_deadline=clamped,
+                )
             raise
 
     def _execute_prepared(
         self,
         sql: str,
-        parameters: Any = (),
+        parameters: object = (),
         *,
         clamped: bool = False,
     ) -> _DeadlineCursor:
-        return self._run_checked(super().execute, sql, parameters, sql=None, pre_clamped=clamped)
+        execute = cast(Callable[[str, object], _DeadlineCursor], super().execute)
+        return self._run_checked(None, clamped, execute, sql, parameters)
 
-    def execute(self, sql: str, parameters: Any = ()) -> _DeadlineCursor:
-        return self._run_checked(super().execute, sql, parameters, sql=sql)
+    def execute(self, sql: str, parameters: object = ()) -> _DeadlineCursor:
+        execute = cast(Callable[[str, object], _DeadlineCursor], super().execute)
+        return self._run_checked(sql, False, execute, sql, parameters)
 
-    def executemany(self, sql: str, seq_of_parameters: Any) -> _DeadlineCursor:
-        return self._run_checked(super().executemany, sql, seq_of_parameters, sql=sql)
+    def executemany(self, sql: str, seq_of_parameters: Iterable[object]) -> _DeadlineCursor:
+        executemany = cast(Callable[[str, Iterable[object]], _DeadlineCursor], super().executemany)
+        return self._run_checked(sql, False, executemany, sql, seq_of_parameters)
 
     def executescript(self, sql_script: str) -> _DeadlineCursor:
-        return self._run_checked(super().executescript, sql_script, sql=sql_script)
+        return cast(_DeadlineCursor, self._run_checked(sql_script, False, super().executescript, sql_script))
 
-    def fetchone(self) -> Any:
-        return self._run_checked(super().fetchone)
+    def fetchone(self) -> object:
+        return self._run_checked(None, False, cast(Callable[[], object], super().fetchone))
 
-    def fetchmany(self, size: int | None = None) -> list[Any]:
+    def fetchmany(self, size: int | None = None) -> list[object]:
+        fetchmany = cast(_FetchMany, super().fetchmany)
         if size is None:
-            return self._run_checked(super().fetchmany)
-        return self._run_checked(super().fetchmany, size)
+            return self._run_checked(None, False, fetchmany)
+        return self._run_checked(None, False, fetchmany, size)
 
-    def fetchall(self) -> list[Any]:
-        return self._run_checked(super().fetchall)
+    def fetchall(self) -> list[object]:
+        return self._run_checked(None, False, cast(Callable[[], list[object]], super().fetchall))
 
-    def __next__(self) -> Any:
-        return self._run_checked(super().__next__)
+    def __next__(self) -> object:
+        return self._run_checked(None, False, cast(Callable[[], object], super().__next__))
 
 
 class _DeadlineConnection(sqlite3.Connection):
     """Connection subclass wiring _DeadlineCursor for automatic TimeoutError translation."""
 
     _mindie_deadline: Deadline | None = None
-    _mindie_cancel_token: Any = None
+    _mindie_cancel_token: object | None = None
     _mindie_busy_timeout_ms: int = 5000
     _mindie_internal_busy_timeout: bool = False
 
-    def set_authorizer(self, authorizer_callback: Any) -> None:
+    def set_authorizer(
+        self, authorizer_callback: Callable[[int, str | None, str | None, str | None, str | None], int] | None,
+    ) -> None:
         if authorizer_callback is None:
             super().set_authorizer(None)
             return
@@ -245,33 +303,46 @@ class _DeadlineConnection(sqlite3.Connection):
 
         super().set_authorizer(_wrapped_authorizer)
 
-    def cursor(self, factory: Any = _DeadlineCursor) -> Any:
-        return super().cursor(factory)
+    @overload
+    def cursor(self, factory: None = None) -> sqlite3.Cursor: ...
 
-    def execute(self, sql: str, parameters: Any = ()) -> _DeadlineCursor:
-        return self.cursor().execute(sql, parameters)
+    @overload
+    def cursor(self, factory: Callable[[sqlite3.Connection], _CursorT]) -> _CursorT: ...
 
-    def executemany(self, sql: str, seq_of_parameters: Any) -> _DeadlineCursor:
-        return self.cursor().executemany(sql, seq_of_parameters)
+    def cursor(
+        self, factory: Callable[[sqlite3.Connection], sqlite3.Cursor] | None = _DeadlineCursor,
+    ) -> sqlite3.Cursor:
+        create_cursor = cast(
+            Callable[[Callable[[sqlite3.Connection], sqlite3.Cursor] | None], sqlite3.Cursor],
+            super().cursor,
+        )
+        return create_cursor(factory)
+
+    def execute(self, sql: str, parameters: object = ()) -> _DeadlineCursor:
+        return cast(_DeadlineCursor, self.cursor()).execute(sql, parameters)
+
+    def executemany(self, sql: str, seq_of_parameters: Iterable[object]) -> _DeadlineCursor:
+        return cast(_DeadlineCursor, self.cursor()).executemany(sql, seq_of_parameters)
 
     def executescript(self, sql_script: str) -> _DeadlineCursor:
-        return self.cursor().executescript(sql_script)
+        return cast(_DeadlineCursor, self.cursor()).executescript(sql_script)
 
 
 def execute_with_deadline(
     conn: sqlite3.Connection,
     sql: str,
-    parameters: Any = (),
+    parameters: object = (),
     *,
     deadline: Deadline | float | None = None,
     max_busy_timeout_ms: int | None = None,
 ) -> sqlite3.Cursor:
     """Execute a SQLite statement after clamping PRAGMA busy_timeout to the remaining deadline."""
-    cancel_token: Any = getattr(conn, "_mindie_cancel_token", None)
+    dl_conn = conn if isinstance(conn, _DeadlineConnection) else None
+    cancel_token = dl_conn._mindie_cancel_token if dl_conn is not None else None
     _check_cancel_token(cancel_token, context="execute")
-    prev_deadline: Deadline | None = getattr(conn, "_mindie_deadline", None)
+    prev_deadline = dl_conn._mindie_deadline if dl_conn is not None else None
     eff_deadline = _tighter_deadline(prev_deadline, deadline)
-    prev_busy_ms = int(getattr(conn, "_mindie_busy_timeout_ms", 5000))
+    prev_busy_ms = int(dl_conn._mindie_busy_timeout_ms) if dl_conn is not None else _DEFAULT_SQLITE_POLICY.busy_timeout_ms
     if max_busy_timeout_ms is not None and int(max_busy_timeout_ms) < 0:
         raise ValueError("max_busy_timeout_ms must be >= 0")
     cap_ms = int(max_busy_timeout_ms) if max_busy_timeout_ms is not None else prev_busy_ms
@@ -281,17 +352,17 @@ def execute_with_deadline(
         clamped = applied < cap_ms
     elif max_busy_timeout_ms is not None:
         apply_deadline_busy_timeout(conn, None, max_busy_timeout_ms=cap_ms)
-    is_dl_conn = isinstance(conn, _DeadlineConnection)
-    swapped_dl = is_dl_conn and eff_deadline is not prev_deadline
-    swapped_busy = is_dl_conn and cap_ms != prev_busy_ms
-    if swapped_dl:
-        conn._mindie_deadline = eff_deadline
-    if swapped_busy:
-        conn._mindie_busy_timeout_ms = cap_ms
+    swapped_dl = eff_deadline is not prev_deadline
+    swapped_busy = cap_ms != prev_busy_ms
+    if dl_conn is not None:
+        if swapped_dl:
+            dl_conn._mindie_deadline = eff_deadline
+        if swapped_busy:
+            dl_conn._mindie_busy_timeout_ms = cap_ms
     try:
-        if is_dl_conn:
-            return conn.cursor()._execute_prepared(sql, parameters, clamped=clamped)
-        return conn.execute(sql, parameters)
+        if dl_conn is not None:
+            return cast(_DeadlineCursor, dl_conn.cursor())._execute_prepared(sql, parameters, clamped=clamped)
+        return cast(Callable[[str, object], sqlite3.Cursor], conn.execute)(sql, parameters)
     except sqlite3.OperationalError as exc:
         _translate_operational_error(
             exc,
@@ -301,10 +372,11 @@ def execute_with_deadline(
         )
         raise
     finally:
-        if swapped_dl:
-            conn._mindie_deadline = prev_deadline
-        if swapped_busy:
-            conn._mindie_busy_timeout_ms = prev_busy_ms
+        if dl_conn is not None:
+            if swapped_dl:
+                dl_conn._mindie_deadline = prev_deadline
+            if swapped_busy:
+                dl_conn._mindie_busy_timeout_ms = prev_busy_ms
 
 
 @contextlib.contextmanager
@@ -320,19 +392,20 @@ def transaction(
         raise ValueError(f"Unsupported SQLite transaction mode: {mode!r}")
     if max_busy_timeout_ms is not None and int(max_busy_timeout_ms) < 0:
         raise ValueError("max_busy_timeout_ms must be >= 0")
-    cancel_token: Any = getattr(conn, "_mindie_cancel_token", None)
+    dl_conn = conn if isinstance(conn, _DeadlineConnection) else None
+    cancel_token = dl_conn._mindie_cancel_token if dl_conn is not None else None
     _check_cancel_token(cancel_token, context="transaction")
-    prev_deadline: Deadline | None = getattr(conn, "_mindie_deadline", None)
+    prev_deadline = dl_conn._mindie_deadline if dl_conn is not None else None
     eff_deadline = _tighter_deadline(prev_deadline, deadline)
-    prev_busy_ms = int(getattr(conn, "_mindie_busy_timeout_ms", 5000))
+    prev_busy_ms = int(dl_conn._mindie_busy_timeout_ms) if dl_conn is not None else _DEFAULT_SQLITE_POLICY.busy_timeout_ms
     cap_ms = int(max_busy_timeout_ms) if max_busy_timeout_ms is not None else prev_busy_ms
-    is_dl_conn = isinstance(conn, _DeadlineConnection)
-    swapped_dl = is_dl_conn and eff_deadline is not prev_deadline
-    swapped_busy = is_dl_conn and cap_ms != prev_busy_ms
-    if swapped_dl:
-        conn._mindie_deadline = eff_deadline
-    if swapped_busy:
-        conn._mindie_busy_timeout_ms = cap_ms
+    swapped_dl = eff_deadline is not prev_deadline
+    swapped_busy = cap_ms != prev_busy_ms
+    if dl_conn is not None:
+        if swapped_dl:
+            dl_conn._mindie_deadline = eff_deadline
+        if swapped_busy:
+            dl_conn._mindie_busy_timeout_ms = cap_ms
     try:
         execute_with_deadline(
             conn,
@@ -352,25 +425,30 @@ def transaction(
             if not conn.in_transaction:
                 raise
             raw_cur = sqlite3.Cursor(conn)
-            if is_dl_conn:
+            if isinstance(conn, _DeadlineConnection):
                 conn._mindie_deadline = None
                 conn._mindie_cancel_token = None
             try:
                 raw_cur.execute("ROLLBACK;")
             except sqlite3.Error as rb_exc:
                 _LOGGER.warning("SQLite rollback failed after %s: %s", type(exc).__name__, rb_exc)
-                exc.add_note(f"SQLite rollback failed: {rb_exc}")
+                add_note: object
+                add_note = getattr(exc, "add_note", None)
+                note = cast(object, add_note)
+                if callable(note):
+                    cast(Callable[[str], None], note)(f"SQLite rollback failed: {rb_exc}")
             finally:
-                if is_dl_conn:
-                    conn._mindie_deadline = eff_deadline
-                    conn._mindie_cancel_token = cancel_token
+                if dl_conn is not None:
+                    dl_conn._mindie_deadline = eff_deadline
+                    dl_conn._mindie_cancel_token = cancel_token
                 raw_cur.close()
             raise
     finally:
-        if swapped_dl:
-            conn._mindie_deadline = prev_deadline
-        if swapped_busy:
-            conn._mindie_busy_timeout_ms = prev_busy_ms
+        if dl_conn is not None:
+            if swapped_dl:
+                dl_conn._mindie_deadline = prev_deadline
+            if swapped_busy:
+                dl_conn._mindie_busy_timeout_ms = prev_busy_ms
 
 
 def _validate_policy(policy: SqlitePolicy) -> None:
@@ -390,13 +468,76 @@ def _validate_policy(policy: SqlitePolicy) -> None:
         raise ValueError(f"Unsupported SqlitePolicy.journal_mode: {policy.journal_mode!r}")
 
 
+def _is_sqlite_busy_or_locked(exc: sqlite3.OperationalError) -> bool:
+    code: object
+    code = getattr(exc, "sqlite_errorcode", None)
+    error_code = cast(object, code)
+    if isinstance(error_code, int) and error_code:
+        return (error_code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    msg = str(exc).lower()
+    return "database is locked" in msg or "database table is locked" in msg or "busy" in msg
+
+
+def _ensure_wal_mode(
+    conn: _DeadlineConnection,
+    db_path: Path,
+    policy: SqlitePolicy,
+    deadline: Deadline | None,
+    cancel_token: object | None,
+) -> None:
+    """Ensure writable WAL mode without redundant write-lock upgrades, retrying SQLITE_BUSY/LOCKED."""
+    budget_s = max(0.0, policy.busy_timeout_ms / 1000.0)
+    if deadline is not None:
+        budget_s = min(budget_s, max(0.0, deadline.remaining_s()))
+    wait_until = time.monotonic() + budget_s
+    delay = 0.005
+    attempt = 0
+    while True:
+        _check_cancel_token(cancel_token, context="open")
+        if deadline is not None and deadline.is_expired():
+            raise TimeoutError(f"SQLite WAL setup deadline expired: {db_path}")
+        try:
+            mode = conn.execute("PRAGMA journal_mode;").fetchone()
+            if mode != ("wal",):
+                mode = conn.execute(f"PRAGMA journal_mode = {policy.journal_mode};").fetchone()
+            break
+        except TimeoutError:
+            raise
+        except sqlite3.OperationalError as exc:
+            if not _is_sqlite_busy_or_locked(exc):
+                raise
+            rem = wait_until - time.monotonic()
+            if deadline is not None:
+                rem = min(rem, deadline.remaining_s())
+            if rem <= 0.0:
+                if deadline is not None and deadline.is_expired():
+                    raise TimeoutError(f"SQLite WAL setup deadline expired: {db_path}") from exc
+                raise
+            _LOGGER.debug("SQLite WAL setup lock retry attempt=%d for %s: %s", attempt + 1, db_path, exc)
+            jitter_ms = (
+                os.getpid() ^ threading.get_ident() ^ (time.monotonic_ns() >> 7) ^ (attempt * 13)
+            ) & 15
+            time.sleep(min(delay + jitter_ms * 0.001, rem))
+            delay = min(delay * 2.0, 0.05)
+            attempt += 1
+            if deadline is not None:
+                apply_deadline_busy_timeout(conn, deadline, max_busy_timeout_ms=int(policy.busy_timeout_ms))
+    if mode != ("wal",):
+        raise PreconditionError(
+            "SQLITE_WAL_UNAVAILABLE",
+            f"SQLite reported journal mode {mode!r} for {db_path}.",
+            "Use a database and filesystem that support writable SQLite WAL.",
+        )
+
+
 def open_database(
     path: Path | str,
     *,
     policy: SqlitePolicy = _DEFAULT_SQLITE_POLICY,
     deadline: Deadline | None = None,
-    cancel_token: Any | None = None,
+    cancel_token: object | None = None,
     mountinfo_path: Path | None = None,
+    _uri_override: str | None = None,
 ) -> sqlite3.Connection | None:
     """Open a SQLite database enforcing zero-empty-DB, DrvFS blocking, bounded WAL, Deadline, and cancel_token."""
     _validate_policy(policy)
@@ -415,9 +556,7 @@ def open_database(
         if is_drvfs:
             raise DrvFSUnsupportedError(db_path, "drvfs")
 
-    if cancel_token is not None and bool(getattr(cancel_token, "is_cancelled", False)):
-        reason = getattr(cancel_token, "reason", None) or "cancelled"
-        raise TimeoutError(f"SQLite open cancelled: {reason}")
+    _check_cancel_token(cancel_token, context="open")
     if deadline is not None and deadline.is_expired():
         raise TimeoutError(f"SQLite open deadline already expired: {db_path}")
 
@@ -430,7 +569,7 @@ def open_database(
             raise
 
     # Step 3: Build Windows-long-path-safe file:// URI and open with autocommit.
-    uri = sqlite_file_uri(db_path, readonly=policy.readonly)
+    uri = sqlite_file_uri(db_path, readonly=policy.readonly) if _uri_override is None else _uri_override
     # The caller must guarantee the snapshot stays sealed for the connection's lifetime.
     if policy.sealed_snapshot and "immutable=" not in uri:
         uri += f"{'&' if '?' in uri else '?'}immutable=1"
@@ -454,9 +593,7 @@ def open_database(
         def _progress() -> int:
             active_token = conn._mindie_cancel_token
             active_deadline = conn._mindie_deadline
-            if active_token is not None and bool(getattr(active_token, "is_cancelled", False)):
-                return 1
-            return int(active_deadline is not None and active_deadline.is_expired())
+            return int(_token_cancelled(active_token) or (active_deadline is not None and active_deadline.is_expired()))
 
         conn.set_progress_handler(_progress, policy.progress_steps)
 
@@ -468,17 +605,14 @@ def open_database(
                 try:
                     conn.execute("SELECT 1 FROM sqlite_master LIMIT 1;").fetchone()
                 except sqlite3.OperationalError as exc:
-                    if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY) and not (Path(f"{db_path}-wal").exists() or Path(f"{db_path}-shm").exists()):
+                    error_data = cast(Mapping[str, object], vars(exc))
+                    sqlite_code = cast(int, error_data.get("sqlite_errorcode", 0))
+                    if (sqlite_code & 0xFF) in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY) and not (Path(f"{db_path}-wal").exists() or Path(f"{db_path}-shm").exists()):
                         conn.close()
                         return open_database(db_path, policy=replace(policy, sealed_snapshot=True), deadline=deadline, cancel_token=cancel_token, mountinfo_path=mountinfo_path)
                     raise
         else:
-            mode = conn.execute(f"PRAGMA journal_mode = {policy.journal_mode};").fetchone()
-            if mode != ("wal",):
-                raise PreconditionError(
-                    "SQLITE_WAL_UNAVAILABLE", f"SQLite reported journal mode {mode!r} for {db_path}.",
-                    "Use a database and filesystem that support writable SQLite WAL.",
-                )
+            _ensure_wal_mode(conn, db_path, policy, deadline, cancel_token)
             conn.execute(f"PRAGMA wal_autocheckpoint = {int(policy.wal_autocheckpoint)};")
             conn.execute(f"PRAGMA journal_size_limit = {int(policy.journal_size_limit)};")
             conn.execute(f"PRAGMA synchronous = {policy.synchronous};")

@@ -37,11 +37,15 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Literal, TypeAlias, TypeVar, cast
 
+from .cann_op_taxonomy import CannOpFamily, classify_cann_op
 from .digest import canonical_sha256
 from .vocabulary import _norm_dtype
+
+_CanonicalValue = TypeVar("_CanonicalValue")
 
 AbiEcosystem = Literal[
     "cann_aclnn",
@@ -126,6 +130,11 @@ AbiScalarValue = (
     | None
 )
 
+_CompactValue: TypeAlias = (
+    None | bool | int | float | str | Sequence["_CompactValue"] | Mapping[str, "_CompactValue"]
+)
+_AdditionalValue = TypeVar("_AdditionalValue")
+
 _VALID_DIRECTIONS = frozenset({"input", "output"})
 _VALID_TENSOR_STATES = frozenset(
     {"tensor", "scalar", "null", "absent", "missing", "invalid", "tensor_list"}
@@ -201,7 +210,7 @@ def normalize_abi_dtype(raw_dtype: str | None) -> str | None:
     """Normalize a captured/modeled dtype token using canonical contracts vocabulary."""
     if raw_dtype is None:
         return None
-    norm = _norm_dtype(raw_dtype)
+    norm = cast(Callable[[str], str | None], _norm_dtype)(raw_dtype)
     if norm is None:
         return None
     if isinstance(norm, str) and norm.upper() in {"NULL", "NONE", "UNDEFINED", "DT_UNDEFINED", "N/A", "NA", ""}:
@@ -280,7 +289,7 @@ class AbiTensorArg:
             shape_part = f"[{logical_s}]"
         return f"{self.name}: {dt}{shape_part}@{fmt}"
 
-    def canonical_key(self) -> tuple[Any, ...]:
+    def canonical_key(self) -> tuple[object, ...]:
         """Return timing-free canonical tuple for SHA-256 signature hashing."""
         return (
             self.name,
@@ -293,8 +302,8 @@ class AbiTensorArg:
             tuple(item.canonical_key() for item in self.list_items),
         )
 
-    def to_compact_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+    def to_compact_dict(self) -> dict[str, _CompactValue]:
+        payload: dict[str, _CompactValue] = {
             "abi_index": self.abi_index,
             "name": self.name,
             "direction": self.direction,
@@ -321,6 +330,25 @@ class AbiTensorArg:
         if self.list_items:
             payload["list_items"] = [item.to_compact_dict() for item in self.list_items]
         return payload
+
+    def canonical_fields(self, encode: Callable[[object], _CanonicalValue]) -> dict[str, _CanonicalValue]:
+        return {
+            "abi_index": encode(self.abi_index),
+            "c_name": encode(self.c_name),
+            "direction": encode(self.direction),
+            "dtype": encode(self.dtype),
+            "list_items": encode(self.list_items),
+            "name": encode(self.name),
+            "optional": encode(self.optional),
+            "physical_shape": encode(self.physical_shape),
+            "provenance": encode(self.provenance),
+            "raw_dtype": encode(self.raw_dtype),
+            "raw_format": encode(self.raw_format),
+            "role": encode(self.role),
+            "shape": encode(self.shape),
+            "state": encode(self.state),
+            "storage_format": encode(self.storage_format),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -373,8 +401,8 @@ class AbiAttrArg:
             val_s = str(self.value)
         return f"{self.name}={val_s}[{prov_tag}]"
 
-    def to_compact_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+    def to_compact_dict(self) -> dict[str, _CompactValue]:
+        payload: dict[str, _CompactValue] = {
             "name": self.name,
             "value": list(self.value) if isinstance(self.value, tuple) else self.value,
             "value_kind": self.value_kind,
@@ -386,6 +414,21 @@ class AbiAttrArg:
         if self.source_ref:
             payload["source_ref"] = self.source_ref
         return payload
+
+    def canonical_fields(self, encode: Callable[[object], _CanonicalValue]) -> dict[str, _CanonicalValue]:
+        return {
+            "derivation_rule": encode(self.derivation_rule),
+            "name": encode(self.name),
+            "provenance": encode(self.provenance),
+            "required": encode(self.required),
+            "source_ref": encode(self.source_ref),
+            "value": encode(self.value),
+            "value_kind": encode(self.value_kind),
+        }
+
+
+def _attr_name(attr: AbiAttrArg) -> str:
+    return attr.name
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,6 +451,11 @@ class AbiInvocationSpec:
     notes: tuple[str, ...] = ()
     schema_version: Literal["mindie.abi_invocation/1"] = "mindie.abi_invocation/1"
 
+    @property
+    def cann_op_family(self) -> CannOpFamily | None:
+        """Canonical family, independent of whether an exact ABI was bound."""
+        return classify_cann_op(self.symbol, self.family).family
+
     def __post_init__(self) -> None:
         if self.schema_version != "mindie.abi_invocation/1":
             raise ValueError(f"unsupported schema_version {self.schema_version!r}")
@@ -417,17 +465,17 @@ class AbiInvocationSpec:
             raise ValueError(f"invalid source_origin {self.source_origin!r}")
         if self.status not in _VALID_STATUSES:
             raise ValueError(f"invalid status {self.status!r}")
-        for seq_name in (
-            "inputs",
-            "outputs",
-            "attrs",
-            "missing_required_inputs",
-            "missing_required_attrs",
-            "extra_unmatched_inputs",
-            "extra_unmatched_outputs",
-            "notes",
+        for seq_name, sequence in (
+            ("inputs", self.inputs),
+            ("outputs", self.outputs),
+            ("attrs", self.attrs),
+            ("missing_required_inputs", self.missing_required_inputs),
+            ("missing_required_attrs", self.missing_required_attrs),
+            ("extra_unmatched_inputs", self.extra_unmatched_inputs),
+            ("extra_unmatched_outputs", self.extra_unmatched_outputs),
+            ("notes", self.notes),
         ):
-            if not isinstance(getattr(self, seq_name), tuple):
+            if not isinstance(sequence, tuple):
                 raise ValueError(f"{seq_name} must be a tuple")
 
         in_names = [arg.name for arg in self.inputs]
@@ -496,7 +544,7 @@ class AbiInvocationSpec:
         return {arg.name: arg for arg in self.outputs}
 
     @staticmethod
-    def _canonical_attr_value(value_kind: AbiAttrKind, value: AbiScalarValue) -> Any:
+    def _canonical_attr_value(value_kind: AbiAttrKind, value: AbiScalarValue) -> object:
         if value_kind == "float" and isinstance(value, (int, float)) and not isinstance(value, bool):
             fval = float(value)
             return 0.0 if fval == 0.0 else fval
@@ -522,7 +570,7 @@ class AbiInvocationSpec:
                     attr.value_kind,
                     self._canonical_attr_value(attr.value_kind, attr.value),
                 )
-                for attr in sorted(self.attrs, key=lambda item: item.name)
+                for attr in sorted(self.attrs, key=_attr_name)
                 if attr.provenance != "unobserved"
             ],
         }
@@ -574,8 +622,9 @@ class AbiInvocationSpec:
             lines.append("notes=[" + "; ".join(self.notes) + "]")
         return "\n".join(lines)
 
-    def to_compact_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
+    def to_compact_dict(self) -> dict[str, _CompactValue | _AdditionalValue]:
+        # Callers can widen the value type of this freshly allocated dictionary.
+        payload: dict[str, _CompactValue | _AdditionalValue] = {
             "schema_version": self.schema_version,
             "abi_id": self.abi_id,
             "symbol": self.symbol,
@@ -604,6 +653,25 @@ class AbiInvocationSpec:
         if self.notes:
             payload["notes"] = list(self.notes)
         return payload
+
+    def canonical_fields(self, encode: Callable[[object], _CanonicalValue]) -> dict[str, _CanonicalValue]:
+        return {
+            "abi_id": encode(self.abi_id),
+            "attrs": encode(self.attrs),
+            "ecosystem": encode(self.ecosystem),
+            "extra_unmatched_inputs": encode(self.extra_unmatched_inputs),
+            "extra_unmatched_outputs": encode(self.extra_unmatched_outputs),
+            "family": encode(self.family),
+            "inputs": encode(self.inputs),
+            "missing_required_attrs": encode(self.missing_required_attrs),
+            "missing_required_inputs": encode(self.missing_required_inputs),
+            "notes": encode(self.notes),
+            "outputs": encode(self.outputs),
+            "schema_version": encode(self.schema_version),
+            "source_origin": encode(self.source_origin),
+            "status": encode(self.status),
+            "symbol": encode(self.symbol),
+        }
 
 
 __all__ = [

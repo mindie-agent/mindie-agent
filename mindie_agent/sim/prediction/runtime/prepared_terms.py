@@ -23,7 +23,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import Literal
 
 from mindie_agent.sim.schema.common import ModelingError
 
@@ -32,6 +33,7 @@ from .stage import Stage
 RESIDUAL_SNAP_ULPS = 4.0
 MS_PER_SECOND = 1000.0
 VALID_VECTOR_PIPES = frozenset({"vec_alu", "vec_sfu", "vec_reduce"})
+_DEFAULT_RESOURCE_NAMES: Mapping[str, str] = MappingProxyType({})
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,11 +73,21 @@ class BoundVectorOp:
     vector_projection: float
     raw_latency_ms: float
     span_ms: float
-    stages: tuple[Any, ...] = ()
+    stages: tuple[Stage, ...] = ()
 
 
-def _append_vector_group_stages(stages, grp, issue_res, pipe_res, deps_after,
-                                issue_w, exec_w, raw_lat_ms, target_eff, pl):
+def _append_vector_group_stages(
+    stages: list[Stage],
+    grp: VectorInstructionGroup,
+    issue_res: str,
+    pipe_res: str,
+    deps_after: tuple[str, ...],
+    issue_w: float,
+    exec_w: float,
+    raw_lat_ms: float,
+    target_eff: float,
+    pl: Mapping[str, tuple[int, ...]],
+) -> None:
     if grp.count > 1 and raw_lat_ms > 0.0 and grp.last_issue_mark:
         prefix_count = grp.count - 1
         stages.append(Stage(
@@ -174,10 +186,14 @@ def _causal_vector_lower_bound(
         return 0.0
     topo_pos = {gid: idx for idx, gid in enumerate(ordered_ids)}
     best = 0.0
+
+    def tail_priority(gid: str) -> tuple[float, int]:
+        return -tail_by_id[gid], topo_pos[gid]
+
     for r_thresh in sorted({start_by_id[gid] for gid in pos_ids}):
         eligible = sorted(
             (gid for gid in pos_ids if start_by_id[gid] >= r_thresh),
-            key=lambda gid: (-tail_by_id[gid], topo_pos[gid]),
+            key=tail_priority,
         )
         in_sub: set[str] = set()
         upgraded: set[str] = set()
@@ -211,7 +227,7 @@ def bind_vector_groups(
     pipe_rates_per_ms: Mapping[str, float],
     clock_hz: float,
     target_eff: float = 1.0,
-    resource_names: Mapping[str, str] | None = None,
+    resource_names: Mapping[str, str] = _DEFAULT_RESOURCE_NAMES,
 ) -> BoundVectorOp:
     """Lower AIV instruction groups onto ``vec_issue`` and declared sub-pipes.
 
@@ -228,7 +244,7 @@ def bind_vector_groups(
         pipe: float(rate) * target_eff
         for pipe, rate in pipe_rates_per_ms.items()
     }
-    res_map = dict(resource_names or {})
+    res_map = dict(resource_names)
     if not groups:
         return BoundVectorOp(
             owner=0, issue_work=0.0, pipe_work={}, vector_projection=0.0,

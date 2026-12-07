@@ -28,14 +28,16 @@
 #include "_engine_accel_core.h"
 
 /* -- rate arbitration (exact Python arbiter.py order) ------------------- */
-static void rates_fair(msim_ctx *c, const int32_t *idx, int32_t n, double capacity)
+static bool rates_fair(msim_ctx *c, const int32_t *idx, int32_t n, double capacity)
 {
     int32_t i, j, *order = c->pend;
     double remaining = capacity;
+    msim_sum consumed;
+    consumed.count = 0;
     if (n == 1) {
         double cap = c->link[idx[0]].cap;
         c->link[idx[0]].rate = cap < capacity ? cap : capacity;
-        return;
+        return true;
     }
     if (n == 2) {
         int32_t a = idx[0], b = idx[1];
@@ -49,7 +51,7 @@ static void rates_fair(msim_ctx *c, const int32_t *idx, int32_t n, double capaci
         c->link[a].rate = ca < share ? ca : share;
         rest = capacity - c->link[a].rate;
         c->link[b].rate = cb < rest ? cb : rest;
-        return;
+        return true;
     }
     for (i = 0; i < n; i++) order[i] = idx[i];
     for (i = 1; i < n; i++) {
@@ -72,8 +74,13 @@ static void rates_fair(msim_ctx *c, const int32_t *idx, int32_t n, double capaci
             break;
         }
         c->link[order[i]].rate = cap;
-        remaining -= cap;
+        if (n <= 3) remaining -= cap;
+        else {
+            if (!msim_sum_add(&consumed, cap)) return false;
+            remaining = fmax(0.0, capacity - msim_sum_value(&consumed));
+        }
     }
+    return true;
 }
 
 static void rates_fifo(msim_ctx *c, const int32_t *idx, int32_t n, double capacity)
@@ -173,6 +180,9 @@ static bool rates_partition(msim_ctx *c, const int32_t *idx, int32_t n,
                             }
                             members[j + 1] = key;
                         }
+                        double initial = cap_pool;
+                        msim_sum consumed;
+                        consumed.count = 0;
                         for (i = 0; i < m; i++) {
                             double share = cap_pool / (double)(m - i);
                             double mc = c->link[members[i]].cap / d_coh;
@@ -190,7 +200,11 @@ static bool rates_partition(msim_ctx *c, const int32_t *idx, int32_t n,
                                 for (ci = 0; ci < coh; ci++) acc += mc;
                                 c->link[members[i]].rate = acc;
                             }
-                            cap_pool -= mc;
+                            if (m <= 3) cap_pool -= mc;
+                            else {
+                                if (!msim_sum_add(&consumed, mc)) return false;
+                                cap_pool = fmax(0.0, initial - msim_sum_value(&consumed));
+                            }
                         }
                         continue;
                     }
@@ -217,6 +231,9 @@ static bool rates_partition(msim_ctx *c, const int32_t *idx, int32_t n,
                 }
                 members[j + 1] = key;
             }
+            double initial = capacity;
+            msim_sum consumed;
+            consumed.count = 0;
             for (i = 0; i < m; i++) {
                 double share = capacity / (double)(m - i), cap = c->link[members[i]].cap;
                 if (cap >= share) {
@@ -225,7 +242,11 @@ static bool rates_partition(msim_ctx *c, const int32_t *idx, int32_t n,
                     break;
                 }
                 c->link[members[i]].rate = cap;
-                capacity -= cap;
+                if (m <= 3) capacity -= cap;
+                else {
+                    if (!msim_sum_add(&consumed, cap)) return false;
+                    capacity = fmax(0.0, initial - msim_sum_value(&consumed));
+                }
             }
         }
     }
@@ -374,7 +395,7 @@ static int32_t rates_coupled(msim_ctx *c)
         int32_t na = 0, groups, gi;
         ti = c->idx[i];
         t = &T[ti];
-        if (t->nlink > 0 && !msim_grow((void **)&c->act_links, &c->act_links_cap,
+        if (t->nlink > 0 && !msim_grow(&c->act_links, &c->act_links_cap,
                                        (int32_t)t->nlink, sizeof(int32_t)))
             return MSIM_E_ARITH;
         for (k = 0; k < (int32_t)t->nlink; k++) {
@@ -617,15 +638,14 @@ static int32_t rates_coupled(msim_ctx *c)
         }
         for (i = 0; i < nslot; i++) {
             int32_t e2;
-            double s0 = 0.0, c0 = 0.0;
+            msim_sum sum;
+            sum.count = 0;
             rem_slot[i] = slot[i].cap;
             for (e2 = slot[i].start; e2 < slot[i].start + slot[i].count; e2++)
                 if (active[entry[e2].flow]) {
-                    double x = entry[e2].amount, t = s0 + x;
-                    c0 += (fabs(s0) >= fabs(x)) ? ((s0 - t) + x) : ((x - t) + s0);
-                    s0 = t;
+                    if (!msim_sum_add(&sum, entry[e2].amount)) return MSIM_E_ARITH;
                 }
-            slope[i] = s0 + c0;
+            slope[i] = msim_sum_value(&sum);
             if (compact_s && slope[i] != 0.0) live_s_buf[n_live_s++] = i;
         }
         while (np > 0 && guard++ <= nf + 1) {
@@ -701,18 +721,17 @@ static int32_t rates_coupled(msim_ctx *c)
                     changed[s] = false;
                     if (slope[s] == 0.0) continue;
                     {
-                        double s0 = 0.0, c0 = 0.0;
+                        msim_sum sum;
                         int32_t w = slot[s].start, end_i = slot[s].start + slot[s].count;
+                        sum.count = 0;
                         for (i = slot[s].start; i < end_i; i++)
                             if (active[entry[i].flow]) {
-                                double x = entry[i].amount, t = s0 + x;
-                                c0 += (s0 >= x) ? ((s0 - t) + x) : ((x - t) + s0);
-                                s0 = t;
+                                if (!msim_sum_add(&sum, entry[i].amount)) return MSIM_E_ARITH;
                                 if (w != i) entry[w] = entry[i];
                                 w++;
                             }
                         slot[s].count = w - slot[s].start;
-                        slope[s] = s0 + c0;
+                        slope[s] = msim_sum_value(&sum);
                     }
                 }
                 for (i = 0; i < n_live_s; i++) {
@@ -721,14 +740,13 @@ static int32_t rates_coupled(msim_ctx *c)
                 n_live_s = keep;
             } else {
                 for (s = 0; s < nslot; s++) if (changed[s]) {
-                    double s0 = 0.0, c0 = 0.0;
+                    msim_sum sum;
+                    sum.count = 0;
                     for (i = slot[s].start; i < slot[s].start + slot[s].count; i++)
                         if (active[entry[i].flow]) {
-                            double x = entry[i].amount, t = s0 + x;
-                            c0 += (fabs(s0) >= fabs(x)) ? ((s0 - t) + x) : ((x - t) + s0);
-                            s0 = t;
+                            if (!msim_sum_add(&sum, entry[i].amount)) return MSIM_E_ARITH;
                         }
-                    slope[s] = s0 + c0; changed[s] = false;
+                    slope[s] = msim_sum_value(&sum); changed[s] = false;
                 }
             }
         }
@@ -746,10 +764,44 @@ static int32_t rates_coupled(msim_ctx *c)
     return 0;
 }
 
+static bool link_seq_greater(const msim_ctx *c, int32_t a, int32_t b)
+{
+    uint64_t sa = c->task[c->link[a].task].seq, sb = c->task[c->link[b].task].seq;
+    return sa > sb || (sa == sb && a > b);
+}
+
+static void sort_links_by_seq(const msim_ctx *c, int32_t *idx, int32_t n)
+{
+    int32_t end;
+    for (end = n / 2 - 1; end >= 0; end--) {
+        int32_t root = end;
+        while (root < n / 2) {
+            int32_t child = 2 * root + 1, swap;
+            if (child + 1 < n && link_seq_greater(c, idx[child + 1], idx[child])) child++;
+            if (!link_seq_greater(c, idx[child], idx[root])) break;
+            swap = idx[root]; idx[root] = idx[child]; idx[child] = swap;
+            root = child;
+        }
+    }
+    for (end = n - 1; end > 0; end--) {
+        int32_t root = 0, swap = idx[0];
+        idx[0] = idx[end]; idx[end] = swap;
+        while (root < end / 2) {
+            int32_t child = 2 * root + 1;
+            if (child + 1 < end && link_seq_greater(c, idx[child + 1], idx[child])) child++;
+            if (!link_seq_greater(c, idx[child], idx[root])) break;
+            swap = idx[root]; idx[root] = idx[child]; idx[child] = swap;
+            root = child;
+        }
+    }
+}
+
 static int32_t compute_rates(msim_ctx *c)
 {
-    int32_t *idx = c->idx, r, a, k, ri, n_act_res = 0, any_c = 0, any_u = 0;
-    if (c->nl > 0 && !msim_grow((void **)&c->link_rnext, &c->link_rnext_cap,
+    int32_t *idx, r, a, k, ri, n_act_res = 0, any_c = 0, any_u = 0;
+    if (!msim_index_reserve(c, c->nl > c->act_n ? c->nl : c->act_n)) return MSIM_E_ARITH;
+    idx = c->idx;
+    if (c->nl > 0 && !msim_grow(&c->link_rnext, &c->link_rnext_cap,
                                 c->nl, sizeof(int32_t)))
         return MSIM_E_ARITH;
     for (a = 0; a < c->act_n; a++) {
@@ -771,6 +823,7 @@ static int32_t compute_rates(msim_ctx *c)
         if (is_c) { t->coupled_comp = 1; any_c = 1; }
         else any_u = 1;
     }
+    if (any_c && !msim_coupled_reserve(c, c->nl)) return MSIM_E_ARITH;
     if (any_c && any_u) {
         /* Per-link unit-granularity closure: uncoupled links only join a coupled
          * component when they overlap coupled-hot units (or FIFO) on the SAME
@@ -922,7 +975,7 @@ static int32_t compute_rates(msim_ctx *c)
             continue;
         }
         if (placed) {
-            msim_heapsort_i32(idx, n);
+            sort_links_by_seq(c, idx, n);
             if (rates_partition(c, idx, n, res)) {
                 if (msim_res_mode_get(c, r) != 4) msim_res_mode_set(c, r, 2);
                 continue;
@@ -931,7 +984,7 @@ static int32_t compute_rates(msim_ctx *c)
             if (msim_res_mode_get(c, r) != 4) msim_res_mode_set(c, r, 3);
             continue;
         }
-        rates_fair(c, idx, n, res->rate);
+        if (!rates_fair(c, idx, n, res->rate)) return MSIM_E_ARITH;
         if (msim_res_mode_get(c, r) != 4) msim_res_mode_set(c, r, 0);
     }
     return 0;

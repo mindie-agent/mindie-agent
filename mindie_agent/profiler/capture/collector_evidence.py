@@ -38,6 +38,7 @@ Reads the exported DB and writes only the caller-requested steps JSON.
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
@@ -46,6 +47,7 @@ from typing import Any
 from mindie_agent.core.io import atomic_write_text
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
+from mindie_agent.profiler.capture.bundle_verify import verify_kernel_csv
 from mindie_agent.profiler.sources.events import ProfilerUsageError, Window
 
 SCHEMA_VERSION = "mindie-steps-evidence/1"
@@ -156,12 +158,26 @@ def find_capture_db(capture: Mapping[str, Any]) -> Path | None:
     return Path(str(chosen["path"]))
 
 
+def _readonly_authorizer(
+    action: int, arg1: str | None, arg2: str | None, _db: str | None, _trigger: str | None,
+) -> int:
+    if action in (sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION):
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA and (arg1 or "").lower() == "query_only" and arg2 is None:
+        return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
 def _connect_ro(path: Path, timeout_s: float = 2.0) -> sqlite3.Connection:
-    return open_database(
+    conn = open_database(
         path,
-        policy=SqlitePolicy(read_only=True, allow_pragma=True),
+        policy=SqlitePolicy(readonly=True, create=False, busy_timeout_ms=max(1, int(timeout_s * 1000))),
         deadline=Deadline.from_timeout(timeout_s, cleanup_grace_s=0.0),
     )
+    if conn is None:
+        raise CollectorEvidenceError("db_missing", f"kernel DB not found: {path}")
+    conn.set_authorizer(_readonly_authorizer)
+    return conn
 
 
 def inspect_kernel_db_clock_range(
@@ -172,17 +188,12 @@ def inspect_kernel_db_clock_range(
     path = Path(db_path)
     if not path.is_file():
         raise CollectorEvidenceError("db_missing", f"kernel DB not found: {path}")
-    deadline = Deadline.from_timeout(busy_timeout_ms / 1000.0)
     try:
-        connection = open_database(
-            path, policy=SqlitePolicy(readonly=True, busy_timeout_ms=busy_timeout_ms), deadline=deadline,
-        )
+        connection = _connect_ro(path, timeout_s=busy_timeout_ms / 1000.0)
     except TimeoutError as exc:
         raise CollectorEvidenceError("db_clock_query_timeout", f"TASK timestamp query timed out: {exc}") from exc
     except sqlite3.Error as exc:
         raise CollectorEvidenceError("db_open_failed", f"cannot open kernel DB read-only: {exc}") from exc
-    if connection is None:
-        raise CollectorEvidenceError("db_missing", f"kernel DB not found: {path}")
     try:
         try:
             row = connection.execute(
@@ -309,3 +320,58 @@ __all__ = [
     "inspect_kernel_db_clock_range",
     "write_steps_file",
 ]
+
+
+def make_text_profiler(
+    torch_npu: Any, output_dir: Path, *, aic_metrics: str,
+    data_simplification: bool, worker_name: str | None = None,
+) -> Any:
+    """Build a synchronous torch_npu text export with an explicitly named metric."""
+    profiler = torch_npu.profiler
+    metric = vars(profiler.AiCMetrics).get(aic_metrics)
+    if metric is None or aic_metrics.startswith("_"):
+        raise ProfilerUsageError(f"unknown torch_npu AiCMetrics member: {aic_metrics!r}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    experimental = profiler._ExperimentalConfig(
+        export_type=[profiler.ExportType.Text], profiler_level=profiler.ProfilerLevel.Level1,
+        aic_metrics=metric, data_simplification=data_simplification,
+    )
+    return profiler.profile(
+        activities=[profiler.ProfilerActivity.CPU, profiler.ProfilerActivity.NPU],
+        experimental_config=experimental,
+        on_trace_ready=profiler.tensorboard_trace_handler(
+            str(output_dir), worker_name=worker_name, analyse_flag=True, async_mode=False,
+        ),
+    )
+
+
+def text_profile_output(root: Path) -> Path:
+    """Require exactly one complete text export in an isolated profile session."""
+    outputs = sorted(path for path in root.rglob("ASCEND_PROFILER_OUTPUT") if path.is_dir()
+                     and (path / "kernel_details.csv").is_file()
+                     and (path / "trace_view.json").is_file())
+    if len(outputs) != 1:
+        raise CollectorEvidenceError(
+            "text_export_incomplete", f"expected one complete kernel/trace export in {root}, found {len(outputs)}",
+        )
+    return outputs[0]
+
+
+def collect_text_profile(
+    source: Path, bundle: Path, *, rank: int | None = None,
+) -> dict[str, Any]:
+    """Copy an export and return the verified, bundle-relative kernel declaration."""
+    relative = Path("ASCEND_PROFILER_OUTPUT") if rank is None else Path(f"rank{rank}/ASCEND_PROFILER_OUTPUT")
+    target = bundle / relative
+    shutil.copytree(source, target)
+    kernel = target / "kernel_details.csv"
+    result = verify_kernel_csv(kernel, root=bundle)
+    if result.errors:
+        raise CollectorEvidenceError("kernel_csv_invalid", "; ".join(result.errors))
+    return {
+        "file": result.relative_path,
+        "relative_path": result.relative_path,
+        "sha256": result.sha256,
+        "row_count": result.row_count,
+        "pipe_utilization_present": result.has_pipe_utilization,
+    }

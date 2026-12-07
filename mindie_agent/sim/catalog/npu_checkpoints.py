@@ -36,7 +36,12 @@ import urllib.parse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from types import MappingProxyType
+
+from mindie_agent.sim.schema.json_wire import wire_integer
+from mindie_agent.sim.ir.total_values import JsonNull, JsonValue
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.schema.json_wire import is_wire_null, normalize_json, project_json, wire_array, wire_mapping
 
 from mindie_agent.sim.catalog.checkpoint_reader import (
     FP8_DEFAULT_BLOCK_SIZE as FP8_BLOCK_SIZE,
@@ -44,8 +49,12 @@ from mindie_agent.sim.catalog.checkpoint_reader import (
 from mindie_agent.sim.catalog.checkpoint_reader import (
     MXFP_GROUP_SIZE,
     _arch_flags_for_checkpoint_map,
+    _extract_native_float_dtype,
+    _has_quant_config,
+    _optional_record,
     classify_tensor_categories,
     curated_checkpoint_data,
+    curated_default_rows,
     curated_weight_pattern_map,
     list_curated_checkpoint_ids,
     lookup_curated_checkpoint,
@@ -65,8 +74,11 @@ from mindie_agent.sim.catalog.fleet import (
     CORE_CATALOG_ENTRIES,
     CORE_MODEL_ALIASES,
 )
+from mindie_agent.sim.ir.cache_abi import KvChannelQuantization
+from mindie_agent.sim.schema.checkpoint import ModelScope, TensorQuantRule
 from mindie_agent.sim.schema.checkpoint import CheckpointProvenance, CheckpointQuantMap
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.model_types import QuantSpec, merge_source
 
 from .hardware_family import (
@@ -75,6 +87,7 @@ from .hardware_family import (
 from .hardware_family import (
     normalize_hw_family as normalize_hw_family,
 )
+from .hf_config import canonical_kv_dtype, exact_quant_preset
 
 DEFAULT_HTTP_TIMEOUT_S = 5.0
 MAX_LOCAL_METADATA_BYTES = 50 * 1024 * 1024
@@ -98,7 +111,39 @@ A2_A3_ALLOWED_WEIGHT_PRESETS = frozenset({
 A2_A3_ALLOWED_KV_DTYPES = frozenset({"bf16", "fp16", "int8", "c8", "auto", ""})
 A5_ONLY_QUANT_TOKENS = ("mxfp", "fp8", "fp4")
 
-ECO_TECH_REPOS: tuple[str, ...] = tuple(curated_checkpoint_data()["eco_tech_repos"])
+# attention_v1.py: AscendC8AttentionBackendImpl._nz_5d_view uses a 32-byte D0.
+DENSE_C8_NZ_D0 = 32
+
+
+def declared_kv_quant_tag(quant: QuantSpec, plan: LayerPlan) -> str:
+    """Read a layer's cache recipe from its preset or checkpoint declaration."""
+    source = dict(quant.source)
+    if checkpoint_id := source.get("checkpoint"):
+        checkpoint = lookup_curated_checkpoint(checkpoint_id)
+        if checkpoint.present and checkpoint.value.cache_rule.scope == "target":
+            native = plan.native_layer_id if plan.native_layer_id >= 0 else plan.index
+            return checkpoint.value.cache_rule.kv_tag_for_layer(Slot.of(native))
+    return source.get("kv_cache_tag", "")
+
+
+def dense_c8_channel_quantization(
+    plan: LayerPlan, kv_tag: str, compute_dtype: str, local_heads: int, block_size: int,
+) -> Slot[tuple[KvChannelQuantization, KvChannelQuantization]]:
+    """Per-plane bindings for the ModelSlim dense C8 attention method."""
+    key_dim, value_dim = plan.head_dim, plan.v_head_dim or plan.head_dim
+    if (plan.attention != "gqa" or plan.cache_kind == "none" or plan.indexer
+            or kv_tag.lower() not in {"c8", "kv_c8"} or compute_dtype not in {"bf16", "fp16"}
+            or any(dim % DENSE_C8_NZ_D0 for dim in (key_dim, value_dim, block_size))):
+        return EMPTY_SLOT
+    return Slot.of((
+        KvChannelQuantization((local_heads, key_dim), compute_dtype),
+        KvChannelQuantization((local_heads, value_dim), compute_dtype),
+    ))
+
+
+ECO_TECH_REPOS: tuple[str, ...] = tuple(
+    str(value) for value in wire_array(curated_checkpoint_data()["eco_tech_repos"], "invalid_eco_tech_repos")
+)
 _ECO_TECH_LOWER_INDEX: dict[str, str] = {repo.lower(): repo for repo in ECO_TECH_REPOS}
 
 def _build_scanned_quant_patterns() -> dict[str, dict[str, tuple[str, ...]]]:
@@ -106,8 +151,8 @@ def _build_scanned_quant_patterns() -> dict[str, dict[str, tuple[str, ...]]]:
     out: dict[str, dict[str, tuple[str, ...]]] = {}
     for repo_id in list_curated_checkpoint_ids():
         pats = curated_weight_pattern_map(repo_id)
-        if pats:
-            out[repo_id] = pats
+        if pats.present:
+            out[repo_id] = pats.value
     return out
 
 
@@ -129,7 +174,7 @@ class WeightTensorQuant:
     matched_pattern: str
     category: str
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, JsonValue]:
         return {
             "raw_tag": self.raw_tag, "weight_format": self.weight_format,
             "activation_format": self.activation_format, "ledger_format": self.ledger_format,
@@ -168,29 +213,29 @@ class NpuCheckpointSpec:
     def weight_pattern_map(self) -> dict[str, tuple[str, ...]]:
         return {tag: patterns for tag, patterns in self.weight_patterns}
 
-    def _curated_if_isa_compatible(self) -> CheckpointQuantMap | None:
+    def _curated_if_isa_compatible(self) -> Slot[CheckpointQuantMap]:
         curated = lookup_curated_checkpoint(self.repo_id)
-        if curated is None:
-            return None
+        if not curated.present:
+            return EMPTY_SLOT
         if normalize_hw_family(self.hw_family) in A2_A3_INT_ONLY_FAMILIES:
-            curated_q = quant_spec_from_checkpoint_map(curated)
-            if _validate_quant_spec_for_hardware(curated_q, self.hw_family):
-                return None
+            curated_q = quant_spec_from_checkpoint_map(curated.value)
+            if _validate_quant_spec_for_hardware(Slot.of(curated_q), self.hw_family):
+                return EMPTY_SLOT
         return curated
 
     def build_checkpoint_quant_map(
-        self, *, base_config: Mapping[str, Any] | None = None,
+        self, *, base_config: Mapping[str, JsonValue] = MappingProxyType({}),
     ) -> CheckpointQuantMap:
         """Build a lossless ``CheckpointQuantMap`` from curated data or descriptor."""
         curated = self._curated_if_isa_compatible()
-        if curated is not None:
-            if not curated.native_float_dtype and isinstance(base_config, Mapping):
-                native = _extract_native_format(base_config)
-                return replace(curated, native_float_dtype=native)
-            return curated
+        if curated.present:
+            if not curated.value.native_float_dtype and isinstance(base_config, Mapping):
+                native = _extract_native_float_dtype(base_config)
+                return replace(curated.value, native_float_dtype=native)
+            return curated.value
         if self.weight_patterns:
             return read_modelslim_description_mapping(
-                self.weight_pattern_map(),
+                {tag: [*patterns] for tag, patterns in self.weight_patterns},
                 checkpoint_id=self.repo_id,
                 base_config=base_config,
             )
@@ -204,25 +249,25 @@ class NpuCheckpointSpec:
                 source_format="explicit_synthetic_preset",
                 origin="explicit_synthetic_preset",
             ),
-            native_float_dtype=_extract_native_format(base_config) if base_config else "",
+            native_float_dtype=_extract_native_float_dtype(base_config),
             model_quant_type=str(self.quant_preset).upper(),
         )
 
     def build_quant_spec(
-        self, *, base_config: Mapping[str, Any] | None = None,
+        self, *, base_config: Mapping[str, JsonValue] = MappingProxyType({}),
     ) -> QuantSpec:
         """Build an exact ``QuantSpec`` backed by ``checkpoint_reader`` and curated data."""
         primary_url = self.modelers_url or self.modelscope_url or self.hf_url
         curated = self._curated_if_isa_compatible()
-        if curated is not None:
+        if curated.present:
             return quant_spec_from_checkpoint_map(
-                curated,
+                curated.value,
                 base_config=base_config,
                 checkpoint_url=primary_url,
             )
         if self.weight_patterns:
             parsed = parse_quant_model_description(
-                self.weight_pattern_map(), base_config=base_config,
+                {tag: [*patterns] for tag, patterns in self.weight_patterns}, base_config=base_config,
                 checkpoint_repo=self.repo_id, checkpoint_url=primary_url,
             )
             return replace(
@@ -235,7 +280,7 @@ class NpuCheckpointSpec:
             checkpoint_url=primary_url, base_config=base_config,
         )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, JsonValue]:
         return {
             "canonical_model": self.canonical_model, "hw_family": self.hw_family,
             "repo_id": self.repo_id, "modelers_url": self.modelers_url,
@@ -262,17 +307,17 @@ class CheckpointMetadataResult:
     modelers_url: str
     modelscope_url: str
     hf_url: str
-    config: Mapping[str, Any]
-    quant_model_description: Mapping[str, Any]
-    quantize_config: Mapping[str, Any]
-    quant_spec: QuantSpec | None
-    checkpoint: NpuCheckpointSpec | None
-    checkpoint_quant_map: CheckpointQuantMap | None = None
+    config: Mapping[str, JsonValue]
+    quant_model_description: Mapping[str, JsonValue]
+    quantize_config: Mapping[str, JsonValue]
+    quant_spec: Slot[QuantSpec]
+    checkpoint: Slot[NpuCheckpointSpec]
+    checkpoint_quant_map: Slot[CheckpointQuantMap] = EMPTY_SLOT
     from_cache: bool = False
     offline_fallback: bool = False
     warnings: tuple[str, ...] = ()
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, JsonValue]:
         return {
             "spec_or_url": self.spec_or_url, "source_kind": self.source_kind,
             "repo_id": self.repo_id, "canonical_model": self.canonical_model,
@@ -281,9 +326,9 @@ class CheckpointMetadataResult:
             "has_config": bool(self.config),
             "has_quant_model_description": bool(self.quant_model_description),
             "has_quantize_config": bool(self.quantize_config),
-            "has_checkpoint_quant_map": self.checkpoint_quant_map is not None,
-            "quant_spec": self.quant_spec.to_dict() if self.quant_spec else None,
-            "checkpoint": self.checkpoint.to_dict() if self.checkpoint else None,
+            "has_checkpoint_quant_map": self.checkpoint_quant_map.present,
+            "quant_spec": self.quant_spec.value.to_dict() if self.quant_spec.present else JsonNull.NULL,
+            "checkpoint": self.checkpoint.value.to_dict() if self.checkpoint.present else JsonNull.NULL,
             "from_cache": self.from_cache, "offline_fallback": self.offline_fallback,
             "warnings": list(self.warnings),
         }
@@ -305,7 +350,7 @@ _ISA_FORMAT_KEYS = frozenset({
 })
 
 
-def _collect_nested_isa_formats(obj: Any, out: list[tuple[str, str]]) -> None:
+def _collect_nested_isa_formats(obj: JsonValue, out: list[tuple[str, str]]) -> None:
     if isinstance(obj, Mapping):
         for key, value in obj.items():
             if key in _ISA_FORMAT_KEYS and isinstance(value, str) and value.strip():
@@ -329,27 +374,28 @@ def _collect_nested_isa_formats(obj: Any, out: list[tuple[str, str]]) -> None:
 
 
 def _validate_quant_spec_for_hardware(
-    qspec: QuantSpec | None,
+    qspec: Slot[QuantSpec],
     hw_family: str,
     *,
     strict: bool = False,
 ) -> tuple[str, ...]:
-    if qspec is None:
+    if not qspec.present:
         return ()
+    quant = qspec.value
     warns: list[str] = list(
         validate_quant_for_hardware(
-            qspec.name, hw_family, kv_cache_dtype=qspec.kv_dtype, strict=strict,
+            quant.name, hw_family, kv_cache_dtype=quant.kv_dtype, strict=strict,
         )
     )
     nested: list[tuple[str, str]] = [
-        ("weight_format", qspec.weight_format),
-        ("expert_weight_format", qspec.expert_weight_format),
-        ("activation_format", qspec.activation_format),
+        ("weight_format", quant.weight_format),
+        ("expert_weight_format", quant.expert_weight_format),
+        ("activation_format", quant.activation_format),
     ]
-    _collect_nested_isa_formats(getattr(qspec, "category_overrides", ()), nested)
-    _collect_nested_isa_formats(getattr(qspec, "expert_quant_overrides", ()), nested)
-    if getattr(qspec, "layer_quant_overrides", ()):
-        _collect_nested_isa_formats(qspec.layer_quant_overrides_dict(), nested)
+    _collect_nested_isa_formats(project_json(quant.category_overrides), nested)
+    _collect_nested_isa_formats(project_json(quant.expert_quant_overrides), nested)
+    if quant.layer_quant_overrides:
+        _collect_nested_isa_formats(quant.layer_quant_overrides_dict(), nested)
     for key, fmt in nested:
         if not fmt:
             continue
@@ -365,7 +411,7 @@ def _validate_quant_spec_for_hardware(
                     fmt, hw_family, kv_cache_dtype="bf16", strict=strict,
                 )
             )
-    return tuple(dict.fromkeys(warns))
+    return tuple(dict.fromkeys(warns, True))
 
 
 def validate_quant_for_hardware(
@@ -380,8 +426,8 @@ def validate_quant_for_hardware(
     warnings: list[str] = []
     if hw in A2_A3_INT_ONLY_FAMILIES:
         q_lower = str(quant_preset_or_tag or "").strip().lower()
-        kv_lower = str(kv_cache_dtype or "bf16").strip().lower()
-        if any(tok in q_lower for tok in A5_ONLY_QUANT_TOKENS):
+        kv_lower = canonical_kv_dtype(str(kv_cache_dtype or ""))
+        if "nvfp4" in q_lower or any(tok in q_lower for tok in A5_ONLY_QUANT_TOKENS):
             msg = (
                 f"hw_isa_incompatible:{hw}:weight_quant={quant_preset_or_tag}:"
                 "A2/A3 lacks hardware FP8/MXFP; use W8A8_DYNAMIC or W4A8_DYNAMIC"
@@ -405,7 +451,7 @@ def rank_checkpoint_candidates(
     *,
     hw_family: str = "a5",
     prefer_quarot: bool = True,
-    preferred_quant: str | None = None,
+    preferred_quant: str = "",
 ) -> tuple[str, ...]:
     """Rank checkpoint repo IDs for one ``(model, hw_family, bitwidth)`` with QuaRot first."""
     hw = normalize_hw_family(hw_family)
@@ -419,13 +465,13 @@ def rank_checkpoint_candidates(
         c8_pen = 0 if "c8" in lower else 1
         return (isa_pen, quant_pen, quarot_pen, c8_pen, lower)
 
-    unique = list(dict.fromkeys(str(c).strip() for c in candidates if str(c).strip()))
+    unique = list(dict.fromkeys((str(c).strip() for c in candidates if str(c).strip()), True))
     return tuple(sorted(unique, key=_score))
 
 
 def msmodelslim_quarot_guidance(
     hw_family: str = "a5", *, quant_preset: str = "",
-) -> dict[str, Any]:
+) -> dict[str, JsonValue]:
     """Return structured ``msmodelslim`` QuaRot Hadamard outlier-rotation guidance."""
     hw = normalize_hw_family(hw_family)
     if hw in A2_A3_INT_ONLY_FAMILIES:
@@ -470,14 +516,14 @@ def _infer_pair_repo_ids(
 
 
 def _ckpt(
-    canonical_model: str, hw_family: str, repo_id: str, quant_preset: str, **opts: Any,
+    canonical_model: str, hw_family: str, repo_id: str, quant_preset: str, **opts: JsonValue,
 ) -> NpuCheckpointSpec:
     validate_quant_for_hardware(quant_preset, hw_family, strict=True)
     m_url, ms_url, hf_url = _repo_urls(repo_id)
     raw_pats = SCANNED_QUANT_PATTERNS.get(repo_id)
-    alts = tuple(opts.get("alternatives", ()))
+    alts = tuple(str(value) for value in wire_array(opts.get("alternatives", []), "invalid_alternatives"))
     w8, w4 = _infer_pair_repo_ids(
-        repo_id, quant_preset, alts, str(opts.get("w8a8_repo_id", "")), str(opts.get("w4a8_repo_id", "")),
+        repo_id, quant_preset, alts, str(opts["w8a8_repo_id"] if "w8a8_repo_id" in opts else ""), str(opts["w4a8_repo_id"] if "w4a8_repo_id" in opts else ""),
     )
     spec = NpuCheckpointSpec(
         canonical_model=canonical_model, hw_family=hw_family, repo_id=repo_id,
@@ -487,7 +533,7 @@ def _ckpt(
         w8a8_repo_id=w8, w4a8_repo_id=w4,
         weight_patterns=tuple(sorted(raw_pats.items())) if raw_pats else (),
         alternatives=alts,
-        source_origin=str(opts.get("source_origin", "eco_tech_scan+vllm_ascend_tutorial")),
+        source_origin=str(opts.get("source_origin", "eco_tech_scan+serving_stack_tutorial")),
         notes=str(opts.get("notes", "")),
     )
 
@@ -497,26 +543,31 @@ def _ckpt(
 
 def _build_default_npu_checkpoints() -> dict[tuple[str, str], NpuCheckpointSpec]:
     registry: dict[tuple[str, str], NpuCheckpointSpec] = {}
-    for model, defaults in curated_checkpoint_data()["default_checkpoints"].items():
-        a5 = defaults["a5"]
-        a3 = defaults.get("a3", a5)
-        for hw, (repo, preset, opts) in (("a5", a5), ("a3", a3), ("a2", defaults.get("a2", a3))):
-            registry[model, hw] = _ckpt(model, hw, repo, preset, **opts)
+    for model, hw, repo, preset, opts in curated_default_rows():
+        registry[model, hw] = _ckpt(model, hw, repo, preset, **opts)
     return registry
 
 
+_CURATED_MODEL_ALIASES = wire_mapping(curated_checkpoint_data()["model_aliases"], "curated_model_aliases_invalid")
 _MODEL_ALIASES = {
     **{key.lower(): value for key, value in CORE_MODEL_ALIASES.items()},
     **{key.lower(): value for key, value in ARCHITECTURE_PRESET_ALIASES.items()},
-    **curated_checkpoint_data()["model_aliases"],
+    **{key: str(value) for key, value in _CURATED_MODEL_ALIASES.items()},
 }
 _KNOWN_MODELS = (set(CORE_CATALOG_ENTRIES) | set(ARCHITECTURE_PRESET_CATALOG)
-                 | set(curated_checkpoint_data()["default_checkpoints"]))
+                 | set(wire_mapping(curated_checkpoint_data()["default_checkpoints"], "invalid_default_checkpoints")))
+
+
+def declared_parent_model(model_id: str) -> Slot[str]:
+    """Return the full-body parent model key when a catalog entry declares one in curated aliases."""
+    normalized = str(model_id).strip().lower()
+    parent = _CURATED_MODEL_ALIASES.get(normalized)
+    return Slot.of(parent) if isinstance(parent, str) and parent != normalized else EMPTY_SLOT
 
 
 def normalize_model_key(model_id: str) -> str:
     """Resolve a catalog key, alias, or ``owner/repo`` checkpoint ID to a canonical model key."""
-    text = str(model_id or "").strip()
+    text = model_id.strip()
     if not text:
         return ""
     repo_tail = text.rsplit("/", 1)[-1] if "/" in text else text
@@ -543,21 +594,13 @@ def normalize_model_key(model_id: str) -> str:
 
 def resolve_default_checkpoint(
     model_id: str, hw_family: str = "a5",
-) -> NpuCheckpointSpec | None:
+) -> Slot[NpuCheckpointSpec]:
     """Look up the curated default NPU checkpoint for ``(model_id, hw_family)``."""
     canon = normalize_model_key(model_id)
     hw = normalize_hw_family(hw_family)
     if hw not in _SUPPORTED_HW_FAMILIES:
-        return None
-    direct = DEFAULT_NPU_CHECKPOINTS.get((canon, hw))
-    if direct is not None:
-        return direct
-    order = ("a3", "a2") if hw in A2_A3_INT_ONLY_FAMILIES else ("a5", "a3", "a2")
-    for fallback_hw in order:
-        found = DEFAULT_NPU_CHECKPOINTS.get((canon, fallback_hw))
-        if found is not None:
-            return found
-    return None
+        return EMPTY_SLOT
+    return Slot.of(found) if (found := DEFAULT_NPU_CHECKPOINTS.get((canon, hw))) is not None else EMPTY_SLOT
 
 
 def select_checkpoint_for_capacity(
@@ -567,14 +610,14 @@ def select_checkpoint_for_capacity(
     w8a8_fits_hbm: bool = True,
     hbm_constrained: bool = False,
     long_context: bool = False,
-) -> tuple[NpuCheckpointSpec | None, tuple[str, ...]]:
+) -> tuple[Slot[NpuCheckpointSpec], tuple[str, ...]]:
     """Select an ISA-valid checkpoint with capacity-driven ``w8a8 -> w4a8 + c8`` upgrade on A2/A3."""
     hw = normalize_hw_family(hw_family)
     base = resolve_default_checkpoint(model_id, hw_family=hw)
-    if base is None:
-        return None, ()
+    if not base.present:
+        return EMPTY_SLOT, ()
     notes: list[str] = []
-    selected = base
+    selected = base.value
     needs_w4a8 = hw in A2_A3_INT_ONLY_FAMILIES and (not w8a8_fits_hbm or hbm_constrained)
     if needs_w4a8 and selected.quant_preset in {"w8a8_dynamic", "w8a8"}:
         if selected.w4a8_repo_id:
@@ -594,7 +637,7 @@ def select_checkpoint_for_capacity(
     if hw in A2_A3_INT_ONLY_FAMILIES and long_context and selected.kv_cache_dtype == "bf16":
         selected = replace(selected, kv_cache_dtype="int8")
         notes.append(f"long_context_{hw}_kv_promoted_to_c8_int8")
-    return selected, tuple(notes)
+    return Slot.of(selected), tuple(notes)
 
 
 def list_model_checkpoints(model_id: str) -> dict[str, NpuCheckpointSpec]:
@@ -607,32 +650,21 @@ def list_model_checkpoints(model_id: str) -> dict[str, NpuCheckpointSpec]:
     }
 
 
-def lookup_eco_tech_repo(repo_or_name: str) -> str | None:
+def lookup_eco_tech_repo(repo_or_name: str) -> Slot[str]:
     """Return the exact canonical ``Eco-Tech/<repo>`` casing if present in the 165-repo scan."""
     text = str(repo_or_name or "").strip()
     if not text:
-        return None
+        return EMPTY_SLOT
     lower = text.lower()
     if lower in _ECO_TECH_LOWER_INDEX:
-        return _ECO_TECH_LOWER_INDEX[lower]
-    return _ECO_TECH_LOWER_INDEX.get(f"eco-tech/{lower}") if "/" not in text else None
-
-
-def _extract_native_format(base_config: Mapping[str, Any] | None) -> str:
-    if not isinstance(base_config, Mapping):
-        return "bf16"
-    text_cfg = base_config.get("text_config")
-    cfg = text_cfg if isinstance(text_cfg, Mapping) else base_config
-    raw = str(cfg.get("torch_dtype") or cfg.get("dtype") or base_config.get("torch_dtype") or "bf16").lower()
-    if "16" in raw and "bf" not in raw and "bfloat" not in raw:
-        return "fp16"
-    return "fp32" if "32" in raw else "bf16"
+        return Slot.of(_ECO_TECH_LOWER_INDEX[lower])
+    return Slot.of(repo) if "/" not in text and (repo := _ECO_TECH_LOWER_INDEX.get(f"eco-tech/{lower}")) is not None else EMPTY_SLOT
 
 
 def parse_quant_model_description(
-    desc_mapping: Mapping[str, Any],
+    desc_mapping: Mapping[str, JsonValue],
     *,
-    base_config: Mapping[str, Any] | None = None,
+    base_config: Mapping[str, JsonValue] = MappingProxyType({}),
     checkpoint_repo: str = "",
     checkpoint_url: str = "",
 ) -> QuantSpec:
@@ -651,29 +683,26 @@ def parse_quant_model_description(
 
 def _quant_spec_from_preset(
     preset: str, *, kv_dtype: str = "bf16", index_dtype: str = "bf16",
-    checkpoint_repo: str = "", checkpoint_url: str = "", base_config: Mapping[str, Any] | None = None,
+    checkpoint_repo: str = "", checkpoint_url: str = "", base_config: Mapping[str, JsonValue] = MappingProxyType({}),
 ) -> QuantSpec:
     from mindie_agent.sim.catalog.quant import quant_preset as resolve_catalog_preset
 
-    native = _extract_native_format(base_config)
-    key = str(preset or "bf16").strip().lower().replace("-", "_")
+    key = str(preset).strip().lower().replace("-", "_")
     src = merge_source({
         "quant_method": key,
         **({"checkpoint": checkpoint_repo} if checkpoint_repo else {}),
         **({"checkpoint_url": checkpoint_url} if checkpoint_url else {}),
     })
     try:
-        base_q = resolve_catalog_preset(key)
-    except ValueError:
-        return QuantSpec(
-            name=native, weight_format=native, activation_format=native,
-            expert_weight_format=native, kv_dtype=kv_dtype or native,
-            index_dtype=index_dtype or native, index_scale_dtype="none",
-            exclusions=(), native_format=native, source=src,
-        )
+        base_q = (QuantSpec(name="fp32", weight_format="fp32", activation_format="fp32",
+                            expert_weight_format="fp32", native_format="fp32")
+                  if key == "fp32" else exact_quant_preset(key, QuantSpec(name="bf16")) or resolve_catalog_preset(key))
+    except ValueError as exc:
+        raise ModelingError(f"checkpoint_quantization_preset_unknown:{checkpoint_repo}:{key}") from exc
+    native = _extract_native_float_dtype(base_config) or base_q.native_format
     idx_dt = index_dtype or ("int8" if key == "fp8_dynamic+mxfp4_experts" else base_q.index_dtype)
     idx_scale = "fp8_e8m0" if "fp8" in idx_dt else ("fp16" if idx_dt == "int8" else "none")
-    eff_kv = kv_dtype or base_q.kv_dtype
+    eff_kv = base_q.kv_dtype if key == "fp8_kv" else canonical_kv_dtype(kv_dtype or base_q.kv_dtype)
     if key in {"bf16", "fp16"}:
         return replace(
             base_q,
@@ -697,7 +726,7 @@ def _weight_quant_from_tag(
     wf = str(spec["weight_format"]) if is_q else native_format
     af = str(spec["activation_format"]) if is_q else native_format
     ledger = str(spec["ledger_format"]) if is_q else ("FP32" if native_format == "fp32" else "BF16")
-    group = int(spec["expert_block"] if wf in {"mxfp4", "int4"} else spec["weight_block"][1])
+    group = wire_integer(spec["expert_block"] if wf in {"mxfp4", "int4"} else spec["weight_block"][1], "invalid_expert_block")
     return WeightTensorQuant(
         raw_tag=str(raw_tag).upper(), weight_format=wf, activation_format=af,
         ledger_format=ledger, scale_format=str(spec["scale_format"]),
@@ -731,7 +760,9 @@ def _classify_from_quant_spec(
         is_mx = sf in {"fp8_e8m0", "ue8m0"} and group == MXFP_GROUP_SIZE
         eff_group = group or (MXFP_GROUP_SIZE if is_mx else FP8_BLOCK_SIZE)
         return WeightTensorQuant("W8A8_MXFP8" if is_mx else "FP8_DYNAMIC", w_canon, af, "MXFP8" if is_mx else "FP8", sf, eff_group, True, f"quant_spec:{role_name}", role_name)
-    s_eff = sf if sf not in {"", "none"} else (native_format or "bf16")
+    s_eff = sf if sf not in {"", "none"} else native_format
+    if af in _FLOAT_WEIGHT_TOKENS and not s_eff:
+        raise ModelingError(f"checkpoint_weight_scale_dtype_required:{role_name}")
     if wf in {"int4", "w4a8", "w4a16"}:
         if af in _FLOAT_WEIGHT_TOKENS:
             return WeightTensorQuant("W4A16", "int4", af, "W4A16", s_eff, group or 1, True, f"quant_spec:{role_name}", role_name)
@@ -747,7 +778,7 @@ _TENSOR_LAYER_RE = re.compile(
 _TENSOR_EXPERT_RE = re.compile(r"(?:^|\.)experts\.(\d+)(?=\.|$)")
 
 
-def _infer_tensor_coords(tensor_path: str) -> tuple[str, int | None, int | None]:
+def _infer_tensor_coords(tensor_path: str) -> tuple[ModelScope, Slot[int], Slot[int]]:
     lower = tensor_path.lower()
     parts = set(lower.split("."))
     if (
@@ -758,7 +789,7 @@ def _infer_tensor_coords(tensor_path: str) -> tuple[str, int | None, int | None]
         or "mtp_block" in parts
         or "shared_head" in parts
     ):
-        scope = "draft"
+        scope: ModelScope = "draft"
     elif "vision_tower" in parts or "vision_model" in parts or "visual" in parts:
         scope = "vision"
     elif (
@@ -775,13 +806,13 @@ def _infer_tensor_coords(tensor_path: str) -> tuple[str, int | None, int | None]
     expert_m = _TENSOR_EXPERT_RE.search(lower)
     return (
         scope,
-        int(layer_m.group(1)) if layer_m is not None else None,
-        int(expert_m.group(1)) if expert_m is not None else None,
+        Slot.of(int(layer_m.group(1))) if layer_m is not None else EMPTY_SLOT,
+        Slot.of(int(expert_m.group(1))) if expert_m is not None else EMPTY_SLOT,
     )
 
 
 def _weight_quant_from_rule(
-    rule: Any, *, matched_pattern: str, category: str, native_format: str,
+    rule: TensorQuantRule, *, matched_pattern: str, category: str, native_format: str,
 ) -> WeightTensorQuant:
     raw_tag = str(rule.raw_tag).upper()
     wf = str(rule.weight_dtype).strip().lower()
@@ -814,50 +845,52 @@ def _weight_quant_from_rule(
     )
 
 
-def _resolve_checkpoint_rule(qmap: CheckpointQuantMap, tensor_path: str) -> tuple[str | None, Any | None]:
+def _resolve_checkpoint_rule(qmap: CheckpointQuantMap, tensor_path: str) -> tuple[Slot[str], Slot[TensorQuantRule]]:
     """Resolve ``(exception_or_ignored_tag, matched_TensorQuantRule)`` preserving full HF rule fields."""
     raw = str(tensor_path or "").strip()
     if not raw:
-        return None, None
+        return EMPTY_SLOT, EMPTY_SLOT
     mod_path = raw[:-len(".weight")] if raw.endswith(".weight") else raw
     scope, layer_id, expert_id = _infer_tensor_coords(mod_path)
+    layer = layer_id
+    expert = expert_id
     candidates = (mod_path, raw) if mod_path != raw else (mod_path,)
     for candidate in candidates:
         exc = qmap.resolve_exception_or_ignored(
-            candidate, scope=scope, source_native_layer_id=layer_id, expert_id=expert_id,
+            candidate, scope=scope, source_native_layer_id=layer, expert_id=expert,
         )
-        if exc is not None:
-            return exc, None
+        if exc.found:
+            return Slot.of(exc.value), EMPTY_SLOT
     for pat in qmap.ignored_modules:
         if pat.startswith("re:"):
             expr = pat[len("re:"):]
             if expr and any(re.search(expr, candidate) is not None for candidate in candidates):
-                return "FLOAT", None
+                return Slot.of("FLOAT"), EMPTY_SLOT
     for candidate in candidates:
         for rule in qmap.rules:
             if rule.matches(
-                candidate, scope=scope, source_native_layer_id=layer_id, expert_id=expert_id,
+                candidate, scope=scope, source_native_layer_id=layer, expert_id=expert,
             ):
-                return None, rule
+                return EMPTY_SLOT, Slot.of(rule)
     if qmap.source_format == "hf_quantization_config":
         for rule in qmap.rules:
             if rule.pattern.startswith("re:"):
                 expr = rule.pattern[len("re:"):]
                 if expr and any(re.search(expr, candidate) is not None for candidate in candidates):
-                    return None, rule
+                    return EMPTY_SLOT, Slot.of(rule)
         if "experts" in set(mod_path.lower().split(".")):
             for rule in qmap.rules:
                 if rule.pattern == "*.experts.*":
-                    return None, rule
+                    return EMPTY_SLOT, Slot.of(rule)
         for rule in qmap.rules:
             if rule.pattern == "*":
-                return None, rule
-    return None, None
+                return EMPTY_SLOT, Slot.of(rule)
+    return EMPTY_SLOT, EMPTY_SLOT
 
 
 def classify_weight_tensor_quant(
     tensor_or_role_name: str,
-    desc_or_quant_spec: Mapping[str, Any] | NpuCheckpointSpec | QuantSpec | CheckpointQuantMap,
+    desc_or_quant_spec: Mapping[str, JsonValue] | NpuCheckpointSpec | QuantSpec | CheckpointQuantMap,
     *,
     native_format: str = "bf16",
 ) -> WeightTensorQuant:
@@ -869,31 +902,32 @@ def classify_weight_tensor_quant(
         cat = cats[0] if cats else name
         eff_native = desc_or_quant_spec.native_float_dtype or native_format
         exc_tag, matched_rule = _resolve_checkpoint_rule(desc_or_quant_spec, name)
-        if exc_tag is not None:
+        if exc_tag.present:
             return _weight_quant_from_tag(
-                exc_tag, matched_pattern=name, category=cat, native_format=eff_native,
+                exc_tag.value, matched_pattern=name, category=cat, native_format=eff_native,
             )
-        if matched_rule is not None:
-            if matched_rule.weight_dtype:
+        if matched_rule.present:
+            if matched_rule.value.weight_dtype:
                 return _weight_quant_from_rule(
-                    matched_rule, matched_pattern=name, category=cat, native_format=eff_native,
+                    matched_rule.value, matched_pattern=name, category=cat, native_format=eff_native,
                 )
             return _weight_quant_from_tag(
-                matched_rule.raw_tag, matched_pattern=name, category=cat, native_format=eff_native,
+                matched_rule.value.raw_tag, matched_pattern=name, category=cat, native_format=eff_native,
             )
         raw_tag = resolve_checkpoint_tensor_tag(desc_or_quant_spec, name)
-        if raw_tag is not None:
+        if raw_tag.present:
             return _weight_quant_from_tag(
-                raw_tag, matched_pattern=name, category=cat, native_format=eff_native,
+                raw_tag.value, matched_pattern=name, category=cat, native_format=eff_native,
             )
         qspec = quant_spec_from_checkpoint_map(desc_or_quant_spec)
         return _classify_from_quant_spec(cat, qspec, native_format=native_format)
     if isinstance(desc_or_quant_spec, NpuCheckpointSpec):
         curated = desc_or_quant_spec._curated_if_isa_compatible()
-        if curated is not None:
-            return classify_weight_tensor_quant(name, curated, native_format=native_format)
+        if curated.present:
+            return classify_weight_tensor_quant(name, curated.value, native_format=native_format)
         if desc_or_quant_spec.weight_patterns:
-            return classify_weight_tensor_quant(name, desc_or_quant_spec.weight_pattern_map(), native_format=native_format)
+            desc: dict[str, JsonValue] = {tag: [*patterns] for tag, patterns in desc_or_quant_spec.weight_patterns}
+            return classify_weight_tensor_quant(name, desc, native_format=native_format)
         return _classify_from_quant_spec(name, desc_or_quant_spec.build_quant_spec(), native_format=native_format)
     if isinstance(desc_or_quant_spec, QuantSpec):
         cats = classify_tensor_categories(name, has_mla=True, has_kda=True)
@@ -902,10 +936,10 @@ def classify_weight_tensor_quant(
     return classify_weight_tensor_quant(name, qmap, native_format=native_format)
 
 
-def checkpoint_cache_dir(cache_dir: str | Path | None = None) -> Path:
+def checkpoint_cache_dir(cache_dir: Slot[str | Path] = EMPTY_SLOT) -> Path:
     """Return isolated checkpoint metadata cache root honoring XDG/MINDIE/HOME env vars."""
-    if cache_dir is not None:
-        return Path(cache_dir).expanduser()
+    if cache_dir.present:
+        return Path(cache_dir.value).expanduser()
     xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
     if xdg:
         return Path(xdg).expanduser() / "mindie-sim" / "checkpoints"
@@ -923,18 +957,28 @@ def _cache_file_for(identifier: str, cache_root: Path) -> Path:
     return cache_root / f"{stem}.json"
 
 
-def _read_local_json_bounded(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    if path.stat().st_size > MAX_LOCAL_METADATA_BYTES:
-        raise ModelingError(f"checkpoint_metadata_exceeds_50MiB:{path.name}")
+def _read_local_json_bounded(path: Path) -> Slot[dict[str, JsonValue]]:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        with path.open("rb") as stream:
+            blob = stream.read(MAX_LOCAL_METADATA_BYTES + 1)
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise ModelingError(f"checkpoint_metadata_unreadable:{path.name}:dangling_symlink") from None
+        return EMPTY_SLOT
     except TimeoutError:
         raise
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
         raise ModelingError(f"checkpoint_metadata_unreadable:{path.name}:{type(exc).__name__}") from exc
-    return dict(raw) if isinstance(raw, Mapping) else {}
+    if len(blob) > MAX_LOCAL_METADATA_BYTES:
+        raise ModelingError(f"checkpoint_metadata_exceeds_50MiB:{path.name}")
+    try:
+        declared: JsonValue = json.loads(blob)
+        raw = normalize_json(declared)
+    except ValueError as exc:
+        raise ModelingError(f"checkpoint_metadata_json_invalid:{path.name}:{exc}") from exc
+    if not isinstance(raw, dict):
+        raise ModelingError(f"checkpoint_metadata_requires_object:{path.name}")
+    return Slot.of(raw)
 
 
 def _parse_repository_id(identifier: str) -> str:
@@ -945,59 +989,44 @@ def _parse_repository_id(identifier: str) -> str:
             parts = parts[1:]
         identifier = "/".join(parts[:MIN_REPO_PATH_SEGMENTS])
     curated = lookup_curated_checkpoint(identifier)
-    if curated is not None:
-        return curated.provenance.checkpoint_id
-    return lookup_eco_tech_repo(identifier) or identifier
+    if curated.present:
+        return curated.value.provenance.checkpoint_id
+    return lookup_eco_tech_repo(identifier).value_or(identifier)
 
 
-def lookup_registered_checkpoint(repo_id: str, hw_family: str) -> NpuCheckpointSpec | None:
-    """Find a repository's registry entry, preferring the exact hardware row."""
-    matches = tuple(spec for spec in DEFAULT_NPU_CHECKPOINTS.values()
-                    if spec.repo_id.casefold() == repo_id.casefold())
-    return next((spec for spec in matches if spec.hw_family == hw_family),
-                next(iter(matches), None))
+def lookup_registered_checkpoint(repo_id: str, hw_family: str) -> Slot[NpuCheckpointSpec]:
+    """Find an exact repository and hardware family registry row."""
+    hw = normalize_hw_family(hw_family)
+    found = next((spec for spec in DEFAULT_NPU_CHECKPOINTS.values()
+                 if spec.hw_family == hw and spec.repo_id.casefold() == repo_id.casefold()), None)
+    return Slot.of(found) if found is not None else EMPTY_SLOT
 
 
 def _infer_offline_spec_for_repo(
     repo_id: str, hw_family: str,
-) -> tuple[NpuCheckpointSpec | None, QuantSpec | None, CheckpointQuantMap | None, tuple[str, ...]]:
+) -> tuple[Slot[NpuCheckpointSpec], Slot[QuantSpec], Slot[CheckpointQuantMap], tuple[str, ...]]:
     hw = normalize_hw_family(hw_family)
     matched_spec = lookup_registered_checkpoint(repo_id, hw)
     curated = lookup_curated_checkpoint(repo_id)
-    if curated is not None:
+    if curated.present:
         m_url, ms_url, hf_url = _repo_urls(repo_id)
-        qspec = quant_spec_from_checkpoint_map(curated, checkpoint_url=m_url or ms_url or hf_url)
-        warnings = _validate_quant_spec_for_hardware(qspec, hw)
-        if not warnings or matched_spec is None or matched_spec.hw_family != hw:
-            return matched_spec, qspec, curated, warnings
-    if matched_spec is not None:
-        qspec = matched_spec.build_quant_spec()
+        qspec = quant_spec_from_checkpoint_map(curated.value, checkpoint_url=m_url or ms_url or hf_url)
+        warnings = _validate_quant_spec_for_hardware(Slot.of(qspec), hw)
+        if not warnings or not matched_spec.present or matched_spec.value.hw_family != hw:
+            return matched_spec, Slot.of(qspec), curated, warnings
+    if matched_spec.present:
+        qspec = matched_spec.value.build_quant_spec()
         return (
-            matched_spec, qspec, matched_spec.build_checkpoint_quant_map(),
-            _validate_quant_spec_for_hardware(qspec, hw),
+            matched_spec, Slot.of(qspec), Slot.of(matched_spec.value.build_checkpoint_quant_map()),
+            _validate_quant_spec_for_hardware(Slot.of(qspec), hw),
         )
-    lower = repo_id.lower()
-    kv = "fp8" if ("c8" in lower and "mxfp" in lower) else ("int8" if "c8" in lower else "bf16")
-    preset = (
-        "w4a4_mxfp4" if ("w4a4" in lower and "mxfp" in lower) else
-        "w4a8_mxfp" if ("w4a8" in lower and "mxfp" in lower) else
-        "w8a8_mxfp8" if "mxfp8" in lower else
-        "w4a8_dynamic" if "w4a8" in lower else
-        "w8a8_dynamic" if "w8a8" in lower else ""
-    )
-    if preset:
-        m_url, ms_url, hf_url = _repo_urls(repo_id)
-        qspec = _quant_spec_from_preset(preset, kv_dtype=kv, checkpoint_repo=repo_id, checkpoint_url=m_url or ms_url or hf_url)
-        return None, qspec, None, _validate_quant_spec_for_hardware(qspec, hw)
-    m_url, ms_url, hf_url = _repo_urls(repo_id)
-    qspec = _quant_spec_from_preset("bf16", kv_dtype=kv, checkpoint_repo=repo_id, checkpoint_url=m_url or ms_url or hf_url)
-    return None, qspec, None, _validate_quant_spec_for_hardware(qspec, hw)
+    return EMPTY_SLOT, EMPTY_SLOT, EMPTY_SLOT, (f"checkpoint_quantization_unresolved:{repo_id}:{hw}",)
 
 
-def _standalone_quant_config(qcfg: Mapping[str, Any] | None) -> dict[str, Any] | None:
+def _standalone_quant_config(qcfg: Mapping[str, JsonValue]) -> Slot[dict[str, JsonValue]]:
     """Normalize a standalone ``quantize_config.json`` mapping for HF quant parsing."""
-    if not isinstance(qcfg, Mapping) or not qcfg:
-        return None
+    if not qcfg:
+        return EMPTY_SLOT
     out = dict(qcfg)
     if "group_size" not in out and out.get("q_group_size") is not None:
         out["group_size"] = out["q_group_size"]
@@ -1007,108 +1036,96 @@ def _standalone_quant_config(qcfg: Mapping[str, Any] | None) -> dict[str, Any] |
         k in out for k in ("bits", "w_bit", "group_size", "q_group_size", "sym", "desc_act", "zero_point")
     ):
         out["quant_method"] = "awq" if ("zero_point" in out or "w_bit" in out or "q_group_size" in out) else "gptq"
-    return out if out.get("quant_method") else None
+    return Slot.of(out) if out.get("quant_method") else EMPTY_SLOT
 
 
 def _resolve_local_checkpoint(path: Path, hw_family: str) -> CheckpointMetadataResult:
     hw = normalize_hw_family(hw_family)
     base_dir = path if path.is_dir() else path.parent
-    cfg = _read_local_json_bounded(path if path.is_file() and path.name == "config.json" else base_dir / "config.json")
+    cfg = _read_local_json_bounded(path if path.is_file() and path.name == "config.json" else base_dir / "config.json").value_or({})
     desc_path = path if path.is_file() and "quant_model_description" in path.name else base_dir / "quant_model_description.json"
     qcfg = _read_local_json_bounded(path if path.is_file() and path.name == "quantize_config.json" else base_dir / "quantize_config.json")
+    if qcfg.present and not _standalone_quant_config(qcfg.value).present:
+        raise ModelingError(f"checkpoint_quantization_invalid:{base_dir.name}:quantize_config.json")
     repo_label = base_dir.name
     canon = normalize_model_key(repo_label)
-    ckpt = resolve_default_checkpoint(canon, hw_family=hw)
-
-    desc: dict[str, Any] = {}
-    qmap: CheckpointQuantMap | None = None
+    desc: dict[str, JsonValue] = {}
+    qmap: Slot[CheckpointQuantMap] = EMPTY_SLOT
     if desc_path.is_file():
-        qmap = read_modelslim_description_file(
-            desc_path, checkpoint_id=f"local://{repo_label or desc_path.stem}", base_config=cfg or None,
-        )
-        qspec: QuantSpec | None = quant_spec_from_checkpoint_map(qmap, base_config=cfg or None)
+        qmap = Slot.of(read_modelslim_description_file(
+            desc_path, checkpoint_id=f"local://{repo_label or desc_path.stem}", base_config=cfg,
+        ))
+        qspec: Slot[QuantSpec] = Slot.of(quant_spec_from_checkpoint_map(qmap.value, base_config=cfg))
         if desc_path.stat().st_size <= MAX_LOCAL_METADATA_BYTES:
-            desc = _read_local_json_bounded(desc_path)
-    elif (
-        (isinstance(cfg.get("quantization_config"), Mapping) and cfg.get("quantization_config"))
-        or (
-            isinstance(cfg.get("text_config"), Mapping)
-            and isinstance(cfg["text_config"].get("quantization_config"), Mapping)
-            and cfg["text_config"].get("quantization_config")
-        )
-    ):
-        qmap = read_hf_quantization_config(
+            desc = _read_local_json_bounded(desc_path).value_or({})
+    elif _has_quant_config(cfg):
+        qmap = Slot.of(read_hf_quantization_config(
             cfg, checkpoint_id=f"local://{repo_label or 'checkpoint'}",
-        )
-        qspec = quant_spec_from_checkpoint_map(qmap, base_config=cfg or None)
-    elif (standalone_q := _standalone_quant_config(qcfg)) is not None:
-        qmap = read_hf_quantization_config(
-            standalone_q,
+        ))
+        qspec = Slot.of(quant_spec_from_checkpoint_map(qmap.value, base_config=cfg))
+    elif (standalone_q := _standalone_quant_config(qcfg.value_or({}))).present:
+        qmap = Slot.of(read_hf_quantization_config(
+            standalone_q.value,
             checkpoint_id=f"local://{repo_label or 'checkpoint'}",
-            base_config=cfg or None,
+            base_config=cfg,
             descriptor_path="quantize_config.json",
-        )
-        qspec = quant_spec_from_checkpoint_map(qmap, base_config=cfg or None)
+        ))
+        qspec = Slot.of(quant_spec_from_checkpoint_map(qmap.value, base_config=cfg))
     else:
-        qmap = ckpt.build_checkpoint_quant_map(base_config=cfg or None) if ckpt else None
-        qspec = ckpt.build_quant_spec(base_config=cfg or None) if ckpt else None
+        qspec = EMPTY_SLOT
+        if cfg:
+            qmap = Slot.of(read_hf_quantization_config(cfg, checkpoint_id=f"local://{repo_label or 'checkpoint'}"))
+            qspec = Slot.of(quant_spec_from_checkpoint_map(qmap.value, base_config=cfg))
 
     warns = _validate_quant_spec_for_hardware(qspec, hw)
     return CheckpointMetadataResult(
         spec_or_url=str(path), source_kind="local_dir" if path.is_dir() else "local_file",
         repo_id=repo_label, canonical_model=canon, hw_family=hw,
         modelers_url="", modelscope_url="", hf_url="", config=cfg,
-        quant_model_description=desc, quantize_config=qcfg,
-        quant_spec=qspec, checkpoint=ckpt, checkpoint_quant_map=qmap, warnings=warns,
+        quant_model_description=desc, quantize_config=qcfg.value_or({}),
+        quant_spec=qspec, checkpoint=EMPTY_SLOT, checkpoint_quant_map=qmap, warnings=warns,
     )
 
 
 def _build_metadata_result(
     raw: str, source_kind: str, repo_id: str, hw: str,
-    cfg: Mapping[str, Any], desc: Mapping[str, Any], qcfg: Mapping[str, Any],
+    cfg: Mapping[str, JsonValue], desc: Mapping[str, JsonValue], qcfg: Mapping[str, JsonValue],
     *, from_cache: bool = False, offline_fallback: bool = False, warnings: Sequence[str] = (),
 ) -> CheckpointMetadataResult:
     m_url, ms_url, hf_url = _repo_urls(repo_id)
     ckpt, fallback_q, fallback_qmap, isa_warns = _infer_offline_spec_for_repo(repo_id, hw)
     if desc:
-        qmap: CheckpointQuantMap | None = read_modelslim_description_mapping(
-            desc, checkpoint_id=repo_id or "remote://modelslim", base_config=cfg or None,
-        )
-        qspec = quant_spec_from_checkpoint_map(
-            qmap, base_config=cfg or None, checkpoint_url=m_url or ms_url or hf_url,
-        )
-    elif (
-        (isinstance(cfg.get("quantization_config"), Mapping) and cfg.get("quantization_config"))
-        or (
-            isinstance(cfg.get("text_config"), Mapping)
-            and isinstance(cfg["text_config"].get("quantization_config"), Mapping)
-            and cfg["text_config"].get("quantization_config")
-        )
-    ):
-        qmap = read_hf_quantization_config(cfg, checkpoint_id=repo_id or "remote://hf")
-        qspec = quant_spec_from_checkpoint_map(
-            qmap, base_config=cfg or None, checkpoint_url=m_url or ms_url or hf_url,
-        )
-    elif (standalone_q := _standalone_quant_config(qcfg)) is not None:
-        qmap = read_hf_quantization_config(
-            standalone_q,
+        qmap: Slot[CheckpointQuantMap] = Slot.of(read_modelslim_description_mapping(
+            desc, checkpoint_id=repo_id or "remote://modelslim", base_config=cfg,
+        ))
+        qspec = Slot.of(quant_spec_from_checkpoint_map(
+            qmap.value, base_config=cfg, checkpoint_url=m_url or ms_url or hf_url,
+        ))
+    elif _has_quant_config(cfg):
+        qmap = Slot.of(read_hf_quantization_config(cfg, checkpoint_id=repo_id or "remote://hf"))
+        qspec = Slot.of(quant_spec_from_checkpoint_map(
+            qmap.value, base_config=cfg, checkpoint_url=m_url or ms_url or hf_url,
+        ))
+    elif (standalone_q := _standalone_quant_config(qcfg)).present:
+        qmap = Slot.of(read_hf_quantization_config(
+            standalone_q.value,
             checkpoint_id=repo_id or "remote://hf",
-            base_config=cfg or None,
+            base_config=cfg,
             descriptor_path="quantize_config.json",
-        )
-        qspec = quant_spec_from_checkpoint_map(
-            qmap, base_config=cfg or None, checkpoint_url=m_url or ms_url or hf_url,
-        )
-    elif cfg and ckpt is None:
-        qmap = read_hf_quantization_config(cfg, checkpoint_id=repo_id or "remote://hf")
-        qspec = quant_spec_from_checkpoint_map(
-            qmap, base_config=cfg, checkpoint_url=m_url or ms_url or hf_url,
-        )
+        ))
+        qspec = Slot.of(quant_spec_from_checkpoint_map(
+            qmap.value, base_config=cfg, checkpoint_url=m_url or ms_url or hf_url,
+        ))
+    elif cfg and not ckpt.present:
+        qmap = Slot.of(read_hf_quantization_config(cfg, checkpoint_id=repo_id or "remote://hf"))
+        qspec = Slot.of(quant_spec_from_checkpoint_map(
+            qmap.value, base_config=cfg, checkpoint_url=m_url or ms_url or hf_url,
+        ))
     else:
         qmap = fallback_qmap
         qspec = fallback_q
     all_warns = list(warnings)
-    all_warns.extend(_validate_quant_spec_for_hardware(qspec, hw) if qspec is not None else isa_warns)
+    all_warns.extend(_validate_quant_spec_for_hardware(qspec, hw) if qspec.present else isa_warns)
     return CheckpointMetadataResult(
         spec_or_url=raw, source_kind=source_kind, repo_id=repo_id,
         canonical_model=normalize_model_key(repo_id), hw_family=hw,
@@ -1116,7 +1133,7 @@ def _build_metadata_result(
         config=dict(cfg), quant_model_description=dict(desc), quantize_config=dict(qcfg),
         quant_spec=qspec, checkpoint=ckpt, checkpoint_quant_map=qmap,
         from_cache=from_cache, offline_fallback=offline_fallback,
-        warnings=tuple(dict.fromkeys(all_warns)),
+        warnings=tuple(dict.fromkeys(all_warns, True)),
     )
 
 
@@ -1126,7 +1143,7 @@ def resolve_checkpoint_metadata(
     hw_family: str = "a5",
     timeout_s: float = DEFAULT_HTTP_TIMEOUT_S,
     allow_network: bool = False,
-    cache_dir: str | Path | None = None,
+    cache_dir: Slot[str | Path] = EMPTY_SLOT,
 ) -> CheckpointMetadataResult:
     """Resolve local or packaged metadata, treating URLs as repository identifiers.
 
@@ -1143,21 +1160,22 @@ def resolve_checkpoint_metadata(
         return _resolve_local_checkpoint(local_probe, hw)
     if "/" not in raw:
         ckpt = resolve_default_checkpoint(raw, hw_family=hw)
-        if ckpt is None:
+        if not ckpt.present:
             raise ModelingError(f"checkpoint_model_unknown:{raw}")
-        repo_id = ckpt.repo_id
+        repo_id = ckpt.value.repo_id
     else:
         repo_id = _parse_repository_id(raw)
 
     cache_root = checkpoint_cache_dir(cache_dir)
     cache_path = _cache_file_for(repo_id, cache_root)
     cached = _read_local_json_bounded(cache_path)
-    if not cached and raw != repo_id and "/" in raw and not raw.startswith(("http://", "https://")):
+    if not cached.present and raw != repo_id and "/" in raw and not raw.startswith(("http://", "https://")):
         cached = _read_local_json_bounded(_cache_file_for(raw, cache_root))
-    if cached:
+    if cached.present:
         return _build_metadata_result(
-            raw, "cache", repo_id, hw, cached.get("config") or {},
-            cached.get("quant_model_description") or {}, cached.get("quantize_config") or {},
+            raw, "cache", repo_id, hw, _optional_record(cached.value.get("config", JsonNull.NULL)),
+            _optional_record(cached.value.get("quant_model_description", JsonNull.NULL)),
+            _optional_record(cached.value.get("quantize_config", JsonNull.NULL)),
             from_cache=True,
         )
     warnings = ("network_disabled_using_builtin_registry",) if allow_network else ()

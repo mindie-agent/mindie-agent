@@ -25,24 +25,24 @@ with 300s cooldown and 2.0s monotonic budget for lazy state pruning.
 
 from __future__ import annotations
 
-import fnmatch
 import getpass
 import hashlib
+import importlib.util
 import json
 import math
+import ntpath
 import os
 import posixpath
 import re
 import shlex
-import threading
-import time
-from collections.abc import Mapping
-from dataclasses import asdict, fields, replace
 import stat
 import struct
 import tempfile
-from collections.abc import Sequence
-from pathlib import Path
+import threading
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, fields, replace
+from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
 
 from mindie_agent.core.api import (
@@ -62,8 +62,9 @@ from mindie_agent.core.api import (
     try_singleflight_lock,
     which_native,
 )
-from mindie_agent.core.platform import is_pe_binary_header
-from mindie_agent.core.platform import resolve_data_home
+from mindie_agent.core.observability import record_degraded
+from mindie_agent.core.platform import is_pe_binary_header, resolve_data_home
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.core.redact import is_ip_literal
 from mindie_agent.remote.api import (
     ContainerMode,
@@ -117,6 +118,7 @@ __all__ = (
 MACHINES_SCHEMA_V2 = "mindie-machines/2"
 MAX_READ_LEDGER_ENTRIES = 4096
 _HEX_LOWER = frozenset("0123456789abcdef")
+_WINDOWS_DRIVE_ROOT = r"[A-Za-z]:[/\\]"
 _READ_LEDGER_RETENTION_S = 7.0 * 86400.0
 _JOB_TERMINAL_RETENTION_S = 14.0 * 86400.0
 _JOB_TERMINAL_MAX_COUNT = 128
@@ -228,7 +230,7 @@ def load_machines_doc(*, machines_path: Path | None = None) -> dict[str, Any]:
             return json.loads(json.dumps(cached[1]))
 
     try:
-        raw_text = path.read_text(encoding="utf-8")
+        raw_text = path.read_text(encoding="utf-8-sig")
     except TimeoutError:
         raise
     except FileNotFoundError:
@@ -367,199 +369,174 @@ def remove_machine_auth_ref(
     return updated
 
 
-_SSH_CONFIG_CAPTURED_KEYS = frozenset(
-    {"hostname", "user", "port", "identityfile", "proxyjump", "proxycommand"}
-)
-_SSH_CONFIG_MAX_INCLUDE_DEPTH = 8
+@dataclass(frozen=True, slots=True)
+class _SshConfigLookup:
+    path: Path | None
+
+    def __getitem__(self, alias: str) -> dict[str, str]:
+        options, matched, _ = resolve_ssh_config(alias, ssh_config_path=self.path)
+        if not matched:
+            raise KeyError(alias)
+        return options
 
 
-def _resolve_ssh_include_paths(pattern: str, *, base_dir: Path) -> list[Path]:
-    candidate = Path(pattern).expanduser()
-    if not candidate.is_absolute():
-        candidate = base_dir / candidate
-    if not any(ch in str(candidate) for ch in ("*", "?", "[")):
-        try:
-            candidate.lstat()
-        except FileNotFoundError:
-            return []
-        return [candidate]
-
-    paths = [Path(candidate.anchor)]
-    for part in candidate.parts[1:]:
-        next_paths: list[Path] = []
-        for parent in paths:
-            if not any(ch in part for ch in ("*", "?", "[")):
-                candidate_path = parent / part
-                try:
-                    candidate_path.lstat()
-                except (FileNotFoundError, NotADirectoryError):
-                    continue
-                next_paths.append(candidate_path)
-                continue
-            try:
-                next_paths.extend(
-                    child for child in parent.iterdir()
-                    if (not child.name.startswith(".") or part.startswith("."))
-                    and fnmatch.fnmatchcase(child.name, part)
-                )
-            except (FileNotFoundError, NotADirectoryError):
-                continue
-        paths = next_paths
-    return sorted(paths)
+def parse_ssh_config(*, ssh_config_path: Path | None = None) -> _SshConfigLookup:
+    """Provide indexed lookup of a known alias through OpenSSH."""
+    return _SshConfigLookup(ssh_config_path)
 
 
-def _read_ssh_config(path: Path, *, optional: bool = False) -> str | None:
-    try:
-        return path.read_text(encoding="utf-8")
-    except TimeoutError:
-        raise
-    except (OSError, UnicodeError) as exc:
-        if optional and isinstance(exc, FileNotFoundError) and not path.is_symlink():
-            return None
-        raise RemoteError(
-            "ssh_config_unreadable", f"Cannot read SSH configuration {path}: {exc}",
-            details={"path": str(path)},
-        ) from exc
-
-
-def _parse_ssh_config_blocks(
-    text: str,
+def resolve_ssh_config(
+    host: str,
     *,
-    source: Path,
-    base_dir: Path,
-    ancestors: tuple[Path, ...],
-) -> tuple[tuple[tuple[str, ...], dict[str, str]], ...]:
-    blocks: list[tuple[tuple[str, ...], dict[str, str]]] = []
-    current_patterns: tuple[str, ...] = ()
-    current_opts: dict[str, str] = {}
-
-    for lineno, raw_line in enumerate(text.splitlines(), 1):
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        details = {"path": str(source), "line": lineno}
-        try:
-            parts = shlex.split(line, comments=True)
-            if not parts:
-                continue
-            key, equal, value = parts[0].partition("=")
-            key = key.lower()
-            vals = ([value] if equal and value else []) + parts[1:]
-            if not equal and vals and vals[0].startswith("="):
-                separator = vals.pop(0)[1:]
-                if separator:
-                    vals.insert(0, separator)
-            if key in _SSH_CONFIG_CAPTURED_KEYS | {"host", "include", "match"} and not vals:
-                raise ValueError(f"{key} needs an argument")
-            if key in _SSH_CONFIG_CAPTURED_KEYS - {"proxycommand"} and len(vals) != 1:
-                raise ValueError(f"{key} needs exactly one argument")
-            if key == "port":
-                _parse_port_str(vals[0], str(source))
-        except (ValueError, RemoteError) as exc:
-            raise RemoteError(
-                "ssh_config_invalid", f"{source}:{lineno}: {exc}", details=details,
-            ) from exc
-
-        if key == "include":
-            if current_patterns:
-                blocks.append((current_patterns, current_opts))
-                current_patterns = ()
-                current_opts = {}
-            for pattern in vals:
-                try:
-                    includes = _resolve_ssh_include_paths(pattern, base_dir=base_dir)
-                    for include in includes:
-                        resolved = include.resolve()
-                        if resolved in ancestors or len(ancestors) > _SSH_CONFIG_MAX_INCLUDE_DEPTH:
-                            raise ValueError(f"recursive or excessively nested Include: {include}")
-                        inc_text = _read_ssh_config(include)
-                        assert inc_text is not None
-                        blocks.extend(
-                            _parse_ssh_config_blocks(
-                                inc_text, source=include, base_dir=base_dir,
-                                ancestors=(*ancestors, resolved),
-                            )
-                        )
-                except TimeoutError:
-                    raise
-                except (OSError, RuntimeError, ValueError) as exc:
-                    raise RemoteError(
-                        "ssh_config_include_failed", f"{source}:{lineno}: {exc}", details=details,
-                    ) from exc
-        elif key in ("host", "match"):
-            if current_patterns:
-                blocks.append((current_patterns, current_opts))
-            current_patterns = tuple(vals) if key == "host" else ()
-            current_opts = {}
-        elif current_patterns and key in _SSH_CONFIG_CAPTURED_KEYS and key not in current_opts:
-            current_opts[key] = " ".join(vals) if key == "proxycommand" else vals[0]
-
-    if current_patterns:
-        blocks.append((current_patterns, current_opts))
-    return tuple(blocks)
-
-
-def _load_ssh_config_blocks(
     ssh_config_path: Path | None = None,
-) -> tuple[tuple[tuple[str, ...], dict[str, str]], ...]:
-    env_path = os.environ.get("MINDIE_SSH_CONFIG", "").strip()
-    if ssh_config_path is not None:
-        path = Path(ssh_config_path).expanduser()
-    elif env_path:
-        path = Path(env_path).expanduser()
+    port: int | None = None,
+    user: str | None = None,
+    proxy_jump: str | None = None,
+    extra_ssh_opts: Sequence[str] = (),
+    ssh_bin: str | None = None,
+    deadline: Deadline | None = None,
+    include_default_identities: bool = True,
+) -> tuple[dict[str, str], bool, str | None]:
+    """Ask OpenSSH for effective values and whether a destination-specific stanza matched."""
+    _validate_ssh_arg_token(host, "host")
+    config = ssh_config_path or os.environ.get("MINDIE_SSH_CONFIG")
+    if config:
+        selected = str(Path(config).expanduser().absolute())
+        if not Path(selected).is_file():
+            raise RemoteError("ssh_config_unreadable", f"Cannot read SSH configuration {selected}",
+                              details={"path": selected})
+        config_opts = ("-F", selected)
+    elif not (Path.home() / ".ssh" / "config").is_file() and not any(
+        opt.startswith(("-F", "-J", "ProxyCommand=", "ProxyJump=")) for opt in extra_ssh_opts
+    ):
+        return {}, False, None
     else:
-        path = Path.home() / ".ssh" / "config"
-    config = _read_ssh_config(path, optional=ssh_config_path is None and not env_path)
-    if config is None:
-        return ()
-    return _parse_ssh_config_blocks(
-        config, source=path, base_dir=path.parent, ancestors=(path.resolve(),),
+        config_opts = effective_ssh_config_opts(extra_ssh_opts)
+        selected = config_opts[1] if config_opts else None
+    bom_tmp_dir: str | None = None
+    effective_config_opts = config_opts
+    try:
+        if selected is not None and config_opts == ("-F", selected):
+            try:
+                raw_cfg = Path(selected).read_bytes()
+            except TimeoutError:
+                raise
+            except OSError:
+                raw_cfg = b""
+            if raw_cfg.startswith(b"\xef\xbb\xbf"):
+                import tempfile
+
+                bom_tmp_dir = tempfile.mkdtemp(prefix="mindie-sshcfg-")
+                bom_clean = Path(bom_tmp_dir) / "ssh_config"
+                bom_clean.write_bytes(raw_cfg[3:].replace(b"\r\n", b"\n"))
+                effective_config_opts = ("-F", str(bom_clean))
+        argv = [ssh_bin or discover_ssh_binary(), "-vv", "-G", "-T", *effective_config_opts]
+        if not include_default_identities:
+            # An IdentityFile entry keeps OpenSSH from populating its built-in list.
+            argv.extend(("-o", "IdentityFile=none"))
+        if user is not None:
+            argv.extend(("-l", _validate_ssh_arg_token(user, "user")))
+        if port is not None:
+            argv.extend(("-p", str(port)))
+        if proxy_jump is not None:
+            argv.extend(("-J", validate_proxy_jump(proxy_jump)))
+        argv.extend((*extra_ssh_opts, "--", host))
+        budget = Deadline.from_timeout(3.0, cleanup_grace_s=0.0)
+        result = run_owned(ProcessSpec(
+            argv=tuple(argv), deadline=budget if deadline is None else deadline.tighter(budget),
+            max_capture_bytes=128 * 1024, env_overrides=(("LC_ALL", "C"),),
+        ))
+    finally:
+        if bom_tmp_dir is not None:
+            import shutil
+
+            shutil.rmtree(bom_tmp_dir, ignore_errors=True)
+    diagnostic = result.stderr.decode("utf-8", errors="replace")
+    if result.outcome is not OutcomeState.SUCCEEDED or result.stderr_truncated or result.stdout_truncated:
+        raise RemoteError(
+            "ssh_config_invalid", f"OpenSSH could not resolve {host!r} (exit={result.exit_code}): {diagnostic[-2000:]}",
+            submission_state=SubmissionState.NOT_SENT,
+        )
+
+    options: dict[str, str] = {}
+    for line in result.stdout.decode("utf-8", errors="replace").splitlines():
+        key, _, value = line.partition(" ")
+        if value and value != "none":
+            options.setdefault(key, value)
+    matched = False
+    host_match = False
+    for line in diagnostic.splitlines():
+        if re.match(r"debug1: .* line \d+: Applying options for (?!\*$)", line):
+            matched = True
+        criteria = re.match(r"debug2: checking match for '(.*)' host ", line)
+        if criteria:
+            host_match = re.search(
+                r"(?:^| )!?(?:host|originalhost) (?!\*(?: |$))\S|(?:^| )!?exec .*%[hn]",
+                criteria[1],
+            ) is not None
+        if line == "debug2: match found" and host_match:
+            matched = True
+    return options, matched, selected
+
+
+def validate_proxy_jump(value: str) -> str:
+    """Validate an explicit comma-separated OpenSSH jump chain."""
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_@.:/%+,\[\]-]+", value):
+        raise RemoteError("invalid_ssh_argument", "Supply one nonempty OpenSSH argument in proxy_jump",
+                          submission_state=SubmissionState.NOT_SENT)
+    return _validate_ssh_arg_token(value, "proxy_jump")
+
+
+def with_ssh_route(
+    target: TargetSpec,
+    *,
+    ssh_config_path: Path | None = None,
+    extra_ssh_opts: Sequence[str] = (),
+    ssh_bin: str | None = None,
+    deadline: Deadline | None = None,
+) -> TargetSpec:
+    """Resolve effective routing without changing the durable target address."""
+    routed, _ = resolve_ssh_route(
+        target, ssh_config_path=ssh_config_path, extra_ssh_opts=extra_ssh_opts,
+        ssh_bin=ssh_bin, deadline=deadline,
     )
+    return routed
 
 
-def _host_pattern_matches(patterns: tuple[str, ...], alias: str) -> bool:
-    positive = False
-    for pat in patterns:
-        if pat.startswith("!"):
-            if fnmatch.fnmatchcase(alias, pat[1:]):
-                return False
-        elif fnmatch.fnmatchcase(alias, pat):
-            positive = True
-    return positive
-
-
-def parse_ssh_config(*, ssh_config_path: Path | None = None) -> dict[str, dict[str, str]]:
-    """Return concrete (non-wildcard) Host aliases from the selected SSH config."""
-    blocks = _load_ssh_config_blocks(ssh_config_path)
-    aliases: set[str] = set()
-    for patterns, _ in blocks:
-        for pat in patterns:
-            if not pat.startswith("!") and "*" not in pat and "?" not in pat:
-                aliases.add(pat)
-    resolved: dict[str, dict[str, str]] = {}
-    for alias in sorted(aliases):
-        entry = _lookup_ssh_config_host(alias, blocks)
-        if entry is not None:
-            resolved[alias] = entry
-    return resolved
-
-
-def _lookup_ssh_config_host(
-    alias: str,
-    blocks: tuple[tuple[tuple[str, ...], dict[str, str]], ...],
-) -> dict[str, str] | None:
-    merged: dict[str, str] = {}
-    matched_concrete = False
-    for patterns, opts in blocks:
-        if _host_pattern_matches(patterns, alias):
-            if any(p == alias for p in patterns):
-                matched_concrete = True
-            for k, v in opts.items():
-                if k not in merged:
-                    merged[k] = v
-    if not matched_concrete:
-        return None
-    return merged
+def resolve_ssh_route(
+    target: TargetSpec,
+    *,
+    ssh_config_path: Path | None = None,
+    extra_ssh_opts: Sequence[str] = (),
+    ssh_bin: str | None = None,
+    deadline: Deadline | None = None,
+) -> tuple[TargetSpec, bool]:
+    """Resolve the route and report whether matched SSH config supplies an identity or proxy."""
+    options, matched, selected = resolve_ssh_config(
+        ssh_destination(target), ssh_config_path=ssh_config_path or target.ssh_config_file,
+        port=target.port, user=target.user, proxy_jump=target.proxy_jump,
+        extra_ssh_opts=extra_ssh_opts, ssh_bin=ssh_bin, deadline=deadline,
+        include_default_identities=False,
+    )
+    if not options:
+        return target, False
+    proxy_override = target.proxy_jump is not None or any(
+        opt.startswith("-J") or re.match(r"(?:-o\s*)?proxy(?:jump|command)[\s=]", opt, re.IGNORECASE)
+        for opt in extra_ssh_opts
+    )
+    identity_override = any(
+        opt.startswith("-i") or re.match(r"(?:-o\s*)?identityfile[\s=]", opt, re.IGNORECASE)
+        for opt in extra_ssh_opts
+    )
+    config_supplies_identity_or_proxy = matched and (
+        ("identityfile" in options and not identity_override)
+        or (not proxy_override and ("proxyjump" in options or "proxycommand" in options))
+    )
+    routed = replace(
+        target, effective_host=options.get("hostname"), config_proxy_jump=options.get("proxyjump"),
+        proxy_command=options.get("proxycommand"), ssh_config_file=selected,
+    )
+    return routed, config_supplies_identity_or_proxy
 
 
 def _validate_host_and_user(host: str, user: str, port: int) -> None:
@@ -584,12 +561,12 @@ def _validate_host_and_user(host: str, user: str, port: int) -> None:
 
 
 def _split_target_cwd(raw_target: str) -> tuple[str, str | None]:
-    """Split optional trailing `:<abs_cwd>` (starting with `:/`) without breaking IPv6 or ports."""
-    idx = raw_target.find(":/")
-    if idx < 0:
+    """Split the first POSIX or drive-letter cwd delimiter without consuming the port."""
+    delimiter = re.search(rf":(?=/|{_WINDOWS_DRIVE_ROOT})", raw_target)
+    if delimiter is None:
         return raw_target, None
-    endpoint = raw_target[:idx]
-    cwd = raw_target[idx + 1 :]
+    endpoint = raw_target[:delimiter.start()]
+    cwd = raw_target[delimiter.end():]
     return endpoint, validate_remote_path(cwd)
 
 
@@ -871,11 +848,7 @@ def target_from_machine_entry(
         final_python = c_python
 
     raw_proxy_jump = entry.get("proxy_jump")
-    proxy_jump = (
-        str(raw_proxy_jump).strip()
-        if isinstance(raw_proxy_jump, str) and raw_proxy_jump.strip()
-        else None
-    )
+    proxy_jump = validate_proxy_jump(raw_proxy_jump) if raw_proxy_jump is not None else None
     _validate_host_and_user(host, final_user, final_port)
     return TargetSpec(
         host=host,
@@ -928,33 +901,36 @@ def _lookup_machine_alias(
     return None
 
 
-def _spec_from_ssh_config(
-    alias: str,
-    cfg: dict[str, str],
+def _target_from_ssh_config(
+    host: str,
     *,
-    cwd_override: str | None,
-    user_override: str | None = None,
-    port_override: int | None = None,
-    container_override: str | None = None,
-) -> TargetSpec:
-    host = cfg.get("hostname", alias)
-    user = user_override or cfg.get("user") or getpass.getuser()
-    port = port_override if port_override is not None else int(cfg.get("port", "22"))
-    identity_file = cfg.get("identityfile")
-    if identity_file:
-        identity_file = str(Path(identity_file).expanduser())
-    _validate_host_and_user(host, user, port)
+    ssh_config_path: Path | None,
+    cwd: str | None,
+    user: str | None = None,
+    port: int | None = None,
+    container: str | None = None,
+) -> TargetSpec | None:
+    cfg, matched, selected = resolve_ssh_config(host, ssh_config_path=ssh_config_path, port=port, user=user)
+    if not cfg or (not matched and port is None):
+        return None
+    effective_host = cfg["hostname"]
+    effective_user = cfg["user"]
+    effective_port = int(cfg["port"])
+    _validate_host_and_user(effective_host, effective_user, effective_port)
+    configured_alias = matched and not is_ip_literal(host)
     return TargetSpec(
-        host=host,
-        port=port,
-        user=user,
-        alias=alias,
-        identity_file=identity_file,
-        container_mode=ContainerMode.DOCKER_EXEC if container_override else ContainerMode.NONE,
-        container_name=container_override,
-        cwd=cwd_override,
-        source="ssh_config",
-        proxy_jump=cfg.get("proxyjump"),
+        host=effective_host if configured_alias else host,
+        port=effective_port,
+        user=effective_user,
+        alias=host if configured_alias else None,
+        effective_host=effective_host,
+        container_mode=ContainerMode.DOCKER_EXEC if container else ContainerMode.NONE,
+        container_name=container,
+        cwd=cwd,
+        source="ssh_config" if configured_alias else "explicit",
+        config_proxy_jump=cfg.get("proxyjump"),
+        proxy_command=cfg.get("proxycommand"),
+        ssh_config_file=selected,
     )
 
 
@@ -974,12 +950,12 @@ def resolve_target(
         if not isinstance(default_alias, str) or not default_alias.strip():
             raise RemoteError(
                 "no_default_target",
-                "No target specified and no default_alias configured in ~/.mindie/machines.json",
+                "No target or default_alias",
                 submission_state=SubmissionState.NOT_SENT,
                 input_repair={
                     "field": "target",
-                    "problem": "Missing target and default_alias is unset",
-                    "suggestion": "Pass target='user@host:port' or configure default via `mindie-agent remote auth setup --save-default`",
+                    "problem": "missing_target",
+                    "suggestion": "Pass target or set default_alias.",
                 },
             )
         raw_str = default_alias.strip()
@@ -1024,20 +1000,21 @@ def resolve_target(
                 container_override=None,
             )
 
-        ssh_blocks = _load_ssh_config_blocks(ssh_config_path)
-        ssh_hit = _lookup_ssh_config_host(endpoint_part, ssh_blocks)
-        if ssh_hit is not None:
-            return _spec_from_ssh_config(endpoint_part, ssh_hit, cwd_override=cwd_override)
+        configured = _target_from_ssh_config(
+            endpoint_part, ssh_config_path=ssh_config_path, cwd=cwd_override,
+        )
+        if configured is not None:
+            return configured
 
         if not allow_default_port:
             raise RemoteError(
                 "target_port_required",
-                f"Unregistered target {endpoint_part!r} omits port; refusing to guess port 22",
+                f"{endpoint_part!r} omits port",
                 submission_state=SubmissionState.NOT_SENT,
                 input_repair={
                     "field": "target",
-                    "problem": f"Target {endpoint_part!r} not found in machines.json or ~/.ssh/config and has no explicit port",
-                    "suggestion": f"Specify explicit port '{endpoint_part}:22' or register it in ~/.mindie/machines.json",
+                    "problem": "missing_port",
+                    "suggestion": "Add :port or host add",
                 },
             )
         user = getpass.getuser()
@@ -1065,29 +1042,12 @@ def resolve_target(
                 cwd_override=cwd_override,
                 container_override=container,
             )
-        ssh_blocks = _load_ssh_config_blocks(ssh_config_path)
-        ssh_hit = _lookup_ssh_config_host(host, ssh_blocks)
-        if ssh_hit is not None:
-            return _spec_from_ssh_config(
-                host,
-                ssh_hit,
-                cwd_override=cwd_override,
-                container_override=container,
-            )
-
-    # If port omitted on explicit address, try ssh_config fallback before rejecting
+    configured = _target_from_ssh_config(
+        host, ssh_config_path=ssh_config_path, cwd=cwd_override, user=user, port=port, container=container,
+    )
+    if configured is not None:
+        return configured
     if port is None:
-        ssh_blocks = _load_ssh_config_blocks(ssh_config_path)
-        ssh_hit = _lookup_ssh_config_host(host, ssh_blocks)
-        if ssh_hit is not None:
-            return _spec_from_ssh_config(
-                host,
-                ssh_hit,
-                cwd_override=cwd_override,
-                user_override=user,
-                port_override=None,
-                container_override=container,
-            )
         if not allow_default_port:
             raise RemoteError(
                 "target_port_required",
@@ -1110,14 +1070,17 @@ def validate_remote_path(
     root: str | None = None,
     cwd: str | None = None,
 ) -> str:
-    """Validate and normalize a remote POSIX path against optional cwd and root boundary."""
+    """Normalize remote POSIX or absolute drive-letter paths within an optional root."""
     if not path or "\x00" in path:
         raise PathPolicyError(
             "invalid_remote_path",
             f"Remote path must be non-empty and NUL-free: {path!r}",
             submission_state=SubmissionState.NOT_SENT,
         )
-    if path.startswith("/"):
+    windows_path = re.match(_WINDOWS_DRIVE_ROOT, path) is not None
+    if windows_path:
+        norm = ntpath.normpath(path)
+    elif path.startswith("/"):
         norm = posixpath.normpath(path)
     else:
         base = cwd or root
@@ -1135,14 +1098,21 @@ def validate_remote_path(
         norm = posixpath.normpath(posixpath.join(base, path))
 
     if root is not None:
-        root_norm = posixpath.normpath(root)
-        if not root_norm.startswith("/"):
+        if windows_path and re.match(_WINDOWS_DRIVE_ROOT, root):
+            root_norm = ntpath.normpath(root)
+            within_root = PureWindowsPath(norm).is_relative_to(PureWindowsPath(root_norm))
+        elif root.startswith("/"):
+            root_norm = posixpath.normpath(root)
+            within_root = not windows_path and (
+                root_norm == "/" or norm == root_norm or norm.startswith(root_norm + "/")
+            )
+        else:
             raise PathPolicyError(
                 "invalid_root",
                 f"Endpoint root must be absolute: {root!r}",
                 submission_state=SubmissionState.NOT_SENT,
             )
-        if root_norm != "/" and norm != root_norm and not norm.startswith(root_norm + "/"):
+        if not within_root:
             raise PathPolicyError(
                 "path_outside_root",
                 f"Remote path {norm!r} escapes configured endpoint root {root_norm!r}",
@@ -1173,12 +1143,10 @@ def endpoint_key_for_target(spec: TargetSpec) -> str:
     return f"{label}:{spec.port}:{spec.user}:{scope}"
 
 
-# ---------------------------------------------------------------------------
-# Lean local state storage (~/.mindie/state/remote-dev; zero log mirroring)
-# ---------------------------------------------------------------------------
 def _job_route_binding(target: TargetSpec) -> TargetSpec:
     return replace(
         target, cwd=None, root=None, runtime_env_file=None, machine_type=None, default_python=None,
+        effective_host=None, config_proxy_jump=None, proxy_command=None, ssh_config_file=None,
     )
 
 
@@ -1265,7 +1233,7 @@ def _read_json_dict(
     native_escape_hint: str | None = None,
 ) -> dict[str, Any] | None:
     try:
-        raw_text = path.read_text(encoding="utf-8")
+        raw_text = path.read_text(encoding="utf-8-sig")
         data = json.loads(raw_text)
         if not isinstance(data, dict):
             raise ValueError(f"expected JSON object, got {type(data).__name__}")
@@ -1545,8 +1513,8 @@ def upsert_job_state(
         lazy_prune_state(state_dir=base)
     except TimeoutError:
         raise
-    except (OSError, StateCorruptError):
-        pass
+    except (OSError, StateCorruptError) as exc:
+        record_degraded("job_state_prune_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
 
 
 def write_receipt(
@@ -1568,8 +1536,8 @@ def write_receipt(
         lazy_prune_state(state_dir=base)
     except TimeoutError:
         raise
-    except (OSError, StateCorruptError):
-        pass
+    except (OSError, StateCorruptError) as exc:
+        record_degraded("receipt_prune_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
     return receipt_path
 
 
@@ -1673,12 +1641,12 @@ def lazy_prune_state(
                 try:
                     st = item.stat()
                     if (now - st.st_mtime) > _RECEIPT_RETENTION_S:
-                        item.unlink()
+                        item.unlink(missing_ok=True)
                         counts["receipts_pruned"] += 1
                 except TimeoutError:
                     raise
-                except OSError:
-                    continue
+                except OSError as exc:
+                    record_degraded("remote_receipt_prune_failed", f"{item.name}: errno={exc.errno}")
 
         atomic_write_text(
             hk_path,
@@ -1730,7 +1698,8 @@ def _mountinfo_fingerprint(mountinfo_path: Path) -> str:
         raw = mountinfo_path.read_bytes()
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("mountinfo_read_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return ""
     return hashlib.sha256(raw).hexdigest()
 
@@ -1809,7 +1778,8 @@ def discover_ssh_binary(
                     continue
             except TimeoutError:
                 raise
-            except OSError:
+            except OSError as exc:
+                record_degraded("ssh_candidate_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
                 continue
             if is_wsl_drvfs(candidate):
                 continue
@@ -1831,7 +1801,8 @@ def discover_ssh_binary(
                         break
                 except TimeoutError:
                     raise
-                except OSError:
+                except OSError as exc:
+                    record_degraded("ssh_candidate_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
                     continue
 
     if found_str is None:
@@ -1908,7 +1879,8 @@ def _resolve_short_mux_dir() -> Path:
             return cand
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            record_degraded("ssh_mux_dir_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             continue
     fallback = Path(tempfile.gettempdir()) / tag
     fallback.mkdir(parents=True, exist_ok=True)
@@ -1937,15 +1909,18 @@ def effective_ssh_config_opts(extra_ssh_opts: Sequence[str] = ()) -> tuple[str, 
     home_cfg = Path.home() / ".ssh" / "config"
     if not home_cfg.is_file():
         return ()
-    try:
-        import pwd
+    if importlib.util.find_spec("pwd") is None:
+        return ()
+    import pwd
 
+    try:
         pw_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
         cur_home = Path.home().resolve()
     except TimeoutError:
         raise
-    except (ImportError, KeyError, OSError):
-        return ()
+    except (KeyError, OSError) as exc:
+        record_degraded("ssh_account_home_probe_failed", type(exc).__name__)
+        return ("-F", str(home_cfg))
     if cur_home != pw_home:
         return ("-F", str(home_cfg))
     return ()
@@ -1953,7 +1928,7 @@ def effective_ssh_config_opts(extra_ssh_opts: Sequence[str] = ()) -> tuple[str, 
 
 def ssh_destination(target: TargetSpec) -> str:
     """Keep the SSH config alias so OpenSSH applies its routing options."""
-    return target.alias if target.source == "ssh_config" and target.alias else target.host
+    return target.ssh_token
 
 
 def build_ssh_argv(
@@ -1988,6 +1963,8 @@ def build_ssh_argv(
             submission_state=SubmissionState.NOT_SENT,
         )
 
+    if use_mux and target.source != "ssh_config" and target.effective_host is None:
+        target = with_ssh_route(target, extra_ssh_opts=extra_ssh_opts, ssh_bin=ssh_bin)
     ssh_dest = ssh_destination(target)
     _validate_ssh_arg_token(target.host, "host", allow_spaces=False)
     _validate_ssh_arg_token(ssh_dest, "host", allow_spaces=False)
@@ -2006,7 +1983,11 @@ def build_ssh_argv(
     argv: list[str] = [exe]
     if verbose:
         argv.append("-v")
-    cfg_opts = effective_ssh_config_opts(extra_ssh_opts)
+    cfg_opts = (
+        ("-F", target.ssh_config_file)
+        if target.ssh_config_file and not any(opt.startswith("-F") for opt in extra_ssh_opts)
+        else effective_ssh_config_opts(extra_ssh_opts)
+    )
     if cfg_opts:
         argv.extend(cfg_opts)
 
@@ -2024,7 +2005,7 @@ def build_ssh_argv(
         mux_dir = _resolve_short_mux_dir()
         id_tag = (identity_sha256 or "default")[:12]
         token = hashlib.blake2s(
-            f"{ssh_dest}:{target.port}:{target.user}:{id_tag}".encode(),
+            repr((ssh_dest, target.route_key, target.ssh_config_file, target.port, target.user, id_tag)).encode(),
             digest_size=8,
         ).hexdigest()
         control_path = f"{mux_dir}/{token}"
@@ -2058,9 +2039,8 @@ def build_ssh_argv(
         if key_file:
             argv.extend(("-i", strip_extended_path_prefix(key_file)))
     # OpenSSH evaluates ProxyJump and ProxyCommand precedence for its config aliases.
-    if target.proxy_jump and target.source != "ssh_config":
-        _validate_ssh_arg_token(target.proxy_jump, "proxy_jump", allow_spaces=False)
-        argv.extend(["-J", target.proxy_jump])
+    if target.proxy_jump is not None:
+        argv.extend(("-J", validate_proxy_jump(target.proxy_jump)))
     if extra_ssh_opts:
         argv.extend(extra_ssh_opts)
     argv.extend(["-l", target.user, "-p", str(target.port), "--", ssh_dest, remote_cmd])

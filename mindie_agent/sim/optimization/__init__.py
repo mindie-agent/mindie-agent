@@ -18,16 +18,36 @@
 [Timeouts & Locks] No import-time replay or locks.
 [Side-Effect Policy] Re-exports only.
 """
-from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.prediction.runtime.exposed_observer import (
+    ServiceGrantObserver,
+    attribute_engine_exposure,
+)
 from mindie_agent.sim.rewrite.catalog_replay import (
     bind_catalog_recipe,
     replay_catalog_binding,
     streamk_crossing_partials,
 )
+from mindie_agent.sim.rewrite.template_calibration import (
+    evaluate_formula_kernel,
+    resolve_tilelang_dual_tier_bounds,
+    simulate_formula_kernel,
+    solve_formula_sram,
+)
 from mindie_agent.sim.schema.step import (
     compute_acceptance_tail_closure,
     resolve_barrier_predecessors,
 )
+from mindie_agent.sim.templates.contracts import (
+    DualTierLoweringReceipt,
+    FormulaKernelEvaluation,
+    FormulaKernelSpec,
+    FormulaTensorSpec,
+    KernelSynthesisSpec,
+    PipeStageSpec,
+    TierLoweringOutcome,
+    UbAdmissionReceipt,
+)
+from mindie_agent.sim.templates.fuse_region import FusedPipelineRecipe
 
 from .abi_attribution import (
     UNRESOLVED_LADDER_TAIL_REGION_ID,
@@ -52,11 +72,14 @@ from .contracts import (
     CatlassKernelSpec,
     DslKernelSpec,
     EdgeRouteBinding,
+    ElimWitness,
     EvgVisitorNode,
     FusedRegionSummary,
     FuseRegionSpec,
     SemanticWorkItem,
+    SuperKernelRegionSpec,
     TensorRangeObligation,
+    TieredOptimizationLadder,
 )
 from .dual_bound import (
     BINARY64_ULP_SHIFT,
@@ -85,20 +108,20 @@ from .dual_bound import (
     verify_epoch_trace,
 )
 from .framework_solver import (
+    BeamReplayBinding,
     CandidateSearchStats,
     CoreLatticePoint,
+    FrameworkSolveBudget,
     FrameworkSolveResult,
+    SolveBudgetController,
+    SolveBudgetExhausted,
+    SolveCoverageReceipt,
     generate_gcd_core_lattice,
+    inner_beam_key,
     solve_framework,
 )
 from .fusion_witness import (
-    FORWARD_WITNESS_FAMILIES,
     PREVIOUS_EDIT_REF,
-    WITNESS_FAMILY_ATTENTION_MLA_SPARSE,
-    WITNESS_FAMILY_LINEAR_ATTN_RECOVER_SSM,
-    WITNESS_FAMILY_MOE_BLOCK,
-    WITNESS_FAMILY_NORM_QUANT_EPILOGUE,
-    WITNESS_FAMILY_SIBLING_PROJECTION,
     FlashMlaScoreSlotCheck,
     ForwardWitnessResult,
     GroupedGemmTailSplitLegality,
@@ -110,7 +133,6 @@ from .fusion_witness import (
     evaluate_forward_witnesses,
     generate_forward_witness_candidates,
     recompute_witness_memory_receipt,
-    register_witness_family,
     validate_flash_mla_score_slot_sync,
     validate_fuse_region_hardware_legality,
     validate_linear_attn_wy_and_state_equivalence,
@@ -125,28 +147,14 @@ from .ladder import (
     LooMarginalImpact,
     OrderedTelescopeStep,
     RegionWallAttribution,
+    SuperKernelCandidate,
     UnifiedRegionSolveResult,
     partition_step_wall_ns,
     solve_five_level_ladder,
     solve_target_step_receipt,
+    solve_tiered_optimization_ladder,
     solve_unified_regions,
 )
-
-ServiceGrantObserver = CanonicalOriginSpine.ServiceGrantObserver
-attribute_engine_exposure = CanonicalOriginSpine.attribute_engine_exposure
-DualTierLoweringReceipt = CanonicalOriginSpine.DualTierLoweringReceipt
-FormulaKernelEvaluation = CanonicalOriginSpine.FormulaKernelEvaluation
-FormulaKernelSpec = CanonicalOriginSpine.FormulaKernelSpec
-FormulaTensorSpec = CanonicalOriginSpine.FormulaTensorSpec
-KernelSynthesisSpec = CanonicalOriginSpine.KernelSynthesisSpec
-PipeStageSpec = CanonicalOriginSpine.PipeStageSpec
-TierLoweringOutcome = CanonicalOriginSpine.TierLoweringOutcome
-UbAdmissionReceipt = CanonicalOriginSpine.UbAdmissionReceipt
-FusedPipelineRecipe = CanonicalOriginSpine.FusedPipelineRecipe
-evaluate_formula_kernel = CanonicalOriginSpine.evaluate_formula_kernel
-resolve_tilelang_dual_tier_bounds = CanonicalOriginSpine.resolve_tilelang_dual_tier_bounds
-simulate_formula_kernel = CanonicalOriginSpine.simulate_formula_kernel
-solve_formula_sram = CanonicalOriginSpine.solve_formula_sram
 
 __all__ = (
     "UNRESOLVED_LADDER_TAIL_REGION_ID",
@@ -170,12 +178,15 @@ __all__ = (
     "BilinearContractionSpec",
     "CatlassKernelSpec",
     "DslKernelSpec",
+    "ElimWitness",
     "EdgeRouteBinding",
     "EvgVisitorNode",
     "FuseRegionSpec",
     "FusedRegionSummary",
     "SemanticWorkItem",
+    "SuperKernelRegionSpec",
     "TensorRangeObligation",
+    "TieredOptimizationLadder",
     "BINARY64_ULP_SHIFT",
     "BOUND_SCOPES",
     "C11_ULP_GUARD_FACTOR",
@@ -200,18 +211,18 @@ __all__ = (
     "solve_checked_critical_path",
     "solve_farkas_dual",
     "verify_epoch_trace",
+    "BeamReplayBinding",
+    "FrameworkSolveBudget",
+    "SolveBudgetController",
+    "SolveBudgetExhausted",
+    "SolveCoverageReceipt",
+    "inner_beam_key",
     "CandidateSearchStats",
     "CoreLatticePoint",
     "FrameworkSolveResult",
     "generate_gcd_core_lattice",
     "solve_framework",
-    "FORWARD_WITNESS_FAMILIES",
     "PREVIOUS_EDIT_REF",
-    "WITNESS_FAMILY_ATTENTION_MLA_SPARSE",
-    "WITNESS_FAMILY_LINEAR_ATTN_RECOVER_SSM",
-    "WITNESS_FAMILY_MOE_BLOCK",
-    "WITNESS_FAMILY_NORM_QUANT_EPILOGUE",
-    "WITNESS_FAMILY_SIBLING_PROJECTION",
     "FlashMlaScoreSlotCheck",
     "ForwardWitnessResult",
     "GroupedGemmTailSplitLegality",
@@ -223,7 +234,6 @@ __all__ = (
     "evaluate_forward_witnesses",
     "generate_forward_witness_candidates",
     "recompute_witness_memory_receipt",
-    "register_witness_family",
     "validate_flash_mla_score_slot_sync",
     "validate_fuse_region_hardware_legality",
     "validate_linear_attn_wy_and_state_equivalence",
@@ -236,10 +246,12 @@ __all__ = (
     "LooMarginalImpact",
     "OrderedTelescopeStep",
     "RegionWallAttribution",
+    "SuperKernelCandidate",
     "UnifiedRegionSolveResult",
     "partition_step_wall_ns",
     "solve_five_level_ladder",
     "solve_target_step_receipt",
+    "solve_tiered_optimization_ladder",
     "solve_unified_regions",
     "bind_catalog_recipe",
     "replay_catalog_binding",

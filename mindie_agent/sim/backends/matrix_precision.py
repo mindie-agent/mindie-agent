@@ -38,12 +38,22 @@
 from __future__ import annotations
 
 import math
-from dataclasses import replace
-from typing import Any, Literal, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Literal
 
+from mindie_agent.sim.ir import op_enums
+from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.domain_types import DTypeFlops
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.compute_peak_aliases import canonical_format, native_compute_peak_items
 from mindie_agent.sim.schema.datapath import SourceRef
-from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.hardware import Device
+from mindie_agent.sim.schema.operators import OpSpec, TensorPrecisionABI
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.schema.case import Case
 
 TARGET_BACKEND: Literal["ascend", "hardware_neutral"] = "ascend"
 _OPS_NN_REV = "238f76a06d0cfc5ee90071e2c08310e2b517c3a6"
@@ -71,10 +81,6 @@ ORIGIN_RESOLVED_FP8 = "resolved_generic_fp8"
 ORIGIN_RESOLVED_FP4 = "resolved_native_fp4"
 RESOLVED_ORIGINS = frozenset({ORIGIN_RESOLVED_FP8, ORIGIN_RESOLVED_FP4})
 EXPLICIT_ORIGINS = frozenset({"explicit", "source", "typed", "calibrated"})
-EXPLICIT_METADATA_KEYS = frozenset({
-    "native_call", "native_operator", "native_kind", "source_implementation",
-    "compute_format_override", "calibrated_service",
-})
 REASON_UNAVAILABLE = "fp8_unavailable"
 REASON_FP4_UNAVAILABLE = "fp4_unavailable"
 REASON_SOURCE = "explicit_compute_identity"
@@ -82,55 +88,69 @@ REASON_GENERIC_FP8 = "generic_fp8_dequant"
 REASON_NATIVE_FP4 = "native_fp4_mmad"
 
 
-def _metadata(op: OpSpec) -> dict[str, Any]:
-    return dict(op.metadata)
+@dataclass(frozen=True, slots=True)
+class _PrecisionDeclaration:
+    weight_format: str
+    activation_format: str
+    origin: str
+    reason: str
+    declared_format: str
+    compute_format: str
+    execution_format: str
+    source_backed: bool
+    weight_scale: str
+    activation_scale: str
+
+    @classmethod
+    def from_operator(cls, op: OpSpec) -> _PrecisionDeclaration:
+        quant = op.quant
+        lowering = op.execution.lowering
+
+        source_backed = (
+            lowering.native_call.present or lowering.native_kind.present or lowering.kernel.present
+            or lowering.native_implementation.present or bool(lowering.implementation.value_or(""))
+        )
+        return cls(
+            weight_format=quant.weight_format.text_or("") or (
+                quant.weight_dtype.value.value if quant.weight_dtype.present else ""
+            ),
+            activation_format=(quant.activation_format.value.value if quant.activation_format.present
+                               else quant.input_format.text_or("")),
+            origin=quant.compute_format_origin.text_or(""),
+            reason=quant.precision_resolution_reason.text_or(""),
+            declared_format=quant.declared_compute_format.text_or(""),
+            compute_format=quant.compute_format.text_or(""),
+            execution_format=quant.execution_compute_format.text_or(""),
+            source_backed=source_backed,
+            weight_scale=quant.weight_scale_format.text_or("") or quant.scale_format.text_or(""),
+            activation_scale=quant.activation_scale_format.text_or(""),
+        )
 
 
-def _declared_weight_format(meta: Mapping[str, Any]) -> str:
-    return str(meta.get("weight_format") or meta.get("weight_dtype") or "")
+def _matrix_work(op: OpSpec) -> tuple[tuple[str, float], ...]:
+    return tuple((work.dtype.value, work.flops) for work in op.matrix_flops_typed) or op.matrix_flops
 
 
-def _declared_activation(meta: Mapping[str, Any]) -> str:
-    return str(meta.get("activation_format") or meta.get("input_format") or "")
-
-
-def _explicit_identity(op: OpSpec, meta: Mapping[str, Any], recipe: Any) -> bool:
-    if op.source_boundary:
-        return True
-    if op.matrix_flops and (
-        len(op.matrix_flops) > 1 or op.matrix_flops[0][0] != op.dtype
-    ):
-        return True
-    origin = str(meta.get("compute_format_origin", ""))
-    if origin in EXPLICIT_ORIGINS:
-        return True
-    if any(key in meta for key in EXPLICIT_METADATA_KEYS):
-        return True
-    if meta.get("implementation"):
-        return True
-    if meta.get("kernel") or meta.get("kernel_name"):
-        return True
-    if recipe is not None and bool(getattr(recipe, "source_bound", False)):
-        return True
-    return False
-
-
-def _validate_native_call_precision(
-    op: OpSpec, meta: Mapping[str, Any], devices: Sequence[Any],
-) -> None:
-    """Reject explicitly declared native calls whose precision is unsupported on executing dies."""
-    native = meta.get("native_call")
-    if not isinstance(native, Mapping) or not devices:
-        return
-    typed = native.get("typed")
-    typed_dtype = (
-        str(typed.get("dtype") or "").strip().lower()
-        if isinstance(typed, Mapping) else ""
+def _explicit_identity(op: OpSpec, declaration: _PrecisionDeclaration, source_bound: bool) -> bool:
+    work = _matrix_work(op)
+    return bool(
+        op.source_boundary
+        or work and (len(work) > 1 or work[0][0] != op.dtype)
+        or declaration.origin in EXPLICIT_ORIGINS
+        or declaration.source_backed
+        or source_bound
     )
+
+
+def _validate_native_call_precision(op: OpSpec, devices: Sequence[Device]) -> None:
+    """Reject explicitly declared native calls whose precision is unsupported on executing dies."""
+    if not devices or not op.execution.lowering.native_call.present:
+        return
+    typed_dtype = op.quant.compute_dtype.value.value if op.quant.compute_dtype.present else ""
     op_dtype = str(op.dtype or "").strip().lower()
     explicit_matrix_dtypes = tuple(
         str(dt).strip().lower()
-        for dt, amount in op.matrix_flops
+        for dt, amount in _matrix_work(op)
         if dt and float(amount or 0.0) > 0.0
     )
     if explicit_matrix_dtypes and (not typed_dtype or typed_dtype == op_dtype):
@@ -148,66 +168,36 @@ def _validate_native_call_precision(
             raise ModelingError(f"matrix_native_call_precision_unsupported:{declared}")
 
 
-def _is_native_mxfp4_eligible(op: OpSpec, meta: Mapping[str, Any]) -> bool:
+def _is_native_mxfp4_eligible(op: OpSpec, declaration: _PrecisionDeclaration) -> bool:
     """Gate native MXFP4 Cube rate on group=32, fp8_e8m0 scales, and paired layout."""
-    abi = op.precision_abi
-    w_scale = str(
-        (abi.weight_scale_dtype if abi is not None else "")
-        or meta.get("weight_scale_format")
-        or meta.get("scale_format")
-        or ""
-    ).strip().lower()
-    a_scale = str(
-        (abi.act_scale_dtype if abi is not None else "")
-        or meta.get("activation_scale_format")
-        or ""
-    ).strip().lower()
+    abi = op.precision_abi.value if op.precision_abi.present else None
+    weight_scale = abi.weight_scale_dtype if abi is not None and abi.weight_scale_dtype else declaration.weight_scale
+    activation_scale = abi.act_scale_dtype if abi is not None and abi.act_scale_dtype else declaration.activation_scale
+    w_scale = weight_scale.strip().lower()
+    a_scale = activation_scale.strip().lower()
     if w_scale not in MXFP4_SCALE_FORMATS or a_scale not in MXFP4_SCALE_FORMATS:
         return False
-    w_block = abi.weight_block if (abi is not None and abi.weight_block) else ()
-    if w_block:
-        if int(w_block[-1]) != MXFP4_SCALE_GROUP_SIZE:
-            return False
-    else:
-        raw_block = meta.get("weight_block") or meta.get("expert_block")
-        if isinstance(raw_block, (tuple, list)) and raw_block:
-            if int(raw_block[-1]) != MXFP4_SCALE_GROUP_SIZE:
-                return False
-        elif raw_block is not None and int(raw_block) != MXFP4_SCALE_GROUP_SIZE:
-            return False
-    act_group = int(
-        meta.get("activation_group_size")
-        or (abi.act_group_size if abi is not None else 0)
-        or 0
-    )
+    w_block = abi.weight_block if abi is not None and abi.weight_block else op.quant.weight_block.value_or(())
+    if w_block and w_block[-1] != MXFP4_SCALE_GROUP_SIZE:
+        return False
+    act_group = op.quant.activation_group_size.value_or(abi.act_group_size if abi is not None else 0)
     if act_group != MXFP4_SCALE_GROUP_SIZE:
         return False
-    act_pack = str(
-        (abi.act_scale_pack if abi is not None else "")
-        or meta.get("activation_scale_pack")
-        or ""
-    ).strip().lower()
-    if act_pack in MXFP4_PACKED_SCALE_TAGS:
+    if abi is not None and abi.act_scale_pack.strip().lower() in MXFP4_PACKED_SCALE_TAGS:
         return True
-    act_shape = meta.get("activation_scale_shape")
-    return (
-        isinstance(act_shape, (tuple, list))
-        and len(act_shape) == MXFP4_PACKED_SCALE_RANK
-        and int(act_shape[-1]) == MXFP4_SCALE_PACK_WIDTH
-    )
+    act_shape = op.quant.activation_scale_shape.value_or(())
+    return len(act_shape) == MXFP4_PACKED_SCALE_RANK and act_shape[-1] == MXFP4_SCALE_PACK_WIDTH
 
 
-def _sync_precision_abi(op: OpSpec, meta: dict[str, Any], dtype: str):
+def _sync_precision_abi(op: OpSpec, dtype: str) -> Slot[TensorPrecisionABI]:
     abi = op.precision_abi
-    if abi is None or abi.compute_dtype == dtype:
+    if not abi.present or abi.value.compute_dtype == dtype:
         return abi
-    updated = replace(abi, compute_dtype=dtype)
-    meta["precision_abi_signature"] = updated.abi_signature
-    return updated
+    return Slot.of(replace(abi.value, compute_dtype=dtype))
 
 
-def _native_peak_checked(device: Any, dtype: str) -> float:
-    aliases = dict(getattr(device, "compute_peak_aliases", ()) or ())
+def _native_peak_checked(device: Device, dtype: str) -> float:
+    aliases = dict(device.compute_peak_aliases)
     if dtype in aliases:
         raise ModelingError(f"matrix_precision_not_native:{dtype}")
     peak = float(device.peak(dtype))
@@ -216,8 +206,8 @@ def _native_peak_checked(device: Any, dtype: str) -> float:
     return peak
 
 
-def _supported_precision(devices: Sequence[Any], activation: str) -> str | None:
-    """Return the common native FP4/FP8 dtype, or ``None`` when unavailable."""
+def _supported_precision(devices: Sequence[Device], activation: str) -> Slot[str]:
+    """Return the common native FP4 or FP8 dtype when available."""
     candidates = (
         ("mxfp4", "fp4_e2m1") if activation in FP4_ACTIVATION_FORMATS
         else ("fp8_e4m3",) if activation in E4M3_ACTIVATIONS
@@ -225,146 +215,140 @@ def _supported_precision(devices: Sequence[Any], activation: str) -> str | None:
         else ()
     )
     for dtype in candidates:
-        try:
-            for device in devices:
-                _native_peak_checked(device, dtype)
-        except ModelingError:
-            continue
-        return dtype
-    return None
+        if _all_dies_support(devices, dtype):
+            return Slot.of(dtype)
+    return EMPTY_SLOT
 
 
-def _all_dies_support(devices: Sequence[Any], dtype: str) -> bool:
-    if not devices or not dtype:
+def _supports_native_peak(device: Device, dtype: str) -> bool:
+    name = canonical_format(dtype)
+    aliases = dict(device.compute_peak_aliases)
+    if any(canonical_format(alias) == name for alias in aliases):
         return False
-    try:
-        for device in devices:
-            _native_peak_checked(device, dtype)
-    except ModelingError:
+    arch = device.compute_arch
+    if arch.has_native_modes() and not arch.native_modes_for("matrix", name):
         return False
-    return True
+    peaks = dict(native_compute_peak_items(device.compute_peaks, aliases))
+    peak = peaks.get(name)
+    if peak is None and name in {"fp8_e4m3", "fp8_e5m2"}:
+        peak = peaks.get("fp8")
+    return peak is not None and math.isfinite(peak) and peak > 0
 
 
-def _with_reason(op: OpSpec, reason: str) -> OpSpec:
-    meta = _metadata(op)
-    if meta.get("precision_resolution_reason") == reason:
+def _all_dies_support(devices: Sequence[Device], dtype: str) -> bool:
+    return bool(devices and dtype) and all(_supports_native_peak(device, dtype) for device in devices)
+
+
+def _with_reason(op: OpSpec, declaration: _PrecisionDeclaration, reason: str) -> OpSpec:
+    if declaration.reason == reason:
         return op
-    meta["precision_resolution_reason"] = reason
-    return replace(op, metadata=tuple(sorted(meta.items())))
+    return op.with_quant(replace(op.quant, precision_resolution_reason=Slot.of(op_enums.parse_precision_resolution_reason(reason))))
 
 
 def _fallback_bf16_with_reason(
-    op: OpSpec, devices: Sequence[Any], reason: str, *, force: bool = False,
+    op: OpSpec, declaration: _PrecisionDeclaration, devices: Sequence[Device], reason: str, *,
+    force: bool = False,
 ) -> OpSpec:
-    meta = _metadata(op)
-    origin = str(meta.get("compute_format_origin", ""))
+    origin = declaration.origin
     if (
         (origin in ("", CATALOG_DEFAULT) or origin in RESOLVED_ORIGINS)
         and op.dtype in (PACKED_FP4_FORMATS | FP8_ACTIVATION_FORMATS)
-        and (force or not _all_dies_support(devices, str(op.dtype)))
+        and (force or not _all_dies_support(devices, op.dtype))
         and _all_dies_support(devices, "bf16")
     ):
-        meta["precision_resolution_reason"] = reason
-        meta["compute_format"] = "bf16"
-        meta.pop("execution_compute_format", None)
-        if origin in RESOLVED_ORIGINS:
-            meta["compute_format_origin"] = CATALOG_DEFAULT
-        abi = _sync_precision_abi(op, meta, "bf16")
-        return replace(
-            op, dtype="bf16", matrix_flops=(), precision_abi=abi,
-            metadata=tuple(sorted(meta.items())),
+        abi = _sync_precision_abi(op, "bf16")
+        quant = replace(
+            op.quant, precision_resolution_reason=Slot.of(op_enums.parse_precision_resolution_reason(reason)), compute_format=Slot.of("bf16"),
+            execution_compute_format=EMPTY_SLOT,
+            compute_format_origin=Slot.of(op_enums.parse_compute_format_origin(CATALOG_DEFAULT)) if origin in RESOLVED_ORIGINS else op.quant.compute_format_origin,
         )
-    return _with_reason(op, reason)
+        if abi.present and abi != op.precision_abi:
+            quant = replace(quant, precision_abi_signature=Slot.of(abi.value.abi_signature))
+        typed_work = (DTypeFlops(DTypeCode.BF16, op.flops),) if op.flops else ()
+        return replace(op, dtype="bf16", matrix_flops_typed=typed_work, precision_abi=abi, quant=quant)
+    return _with_reason(op, declaration, reason)
 
 
 def resolve_matrix_precision(
-    op: OpSpec, *, devices: Sequence[Any], policy: str, recipe: Any,
+    op: OpSpec, *, devices: Sequence[Device], policy: str, source_bound: bool = False,
 ) -> OpSpec:
-    """Resolve one operator's execution compute identity (idempotent)."""
+    """Resolve one operator's execution compute identity."""
     if policy == "declared":
         return op
     if policy != "auto":
         raise ModelingError(f"matrix_compute_policy_unsupported:{policy}")
-    if not op.metadata:
-        return op
-    meta = _metadata(op)
-    _validate_native_call_precision(op, meta, devices)
-    weight = _declared_weight_format(meta).strip().lower()
+    declaration = _PrecisionDeclaration.from_operator(op)
+    _validate_native_call_precision(op, devices)
+    weight = declaration.weight_format.strip().lower()
     if weight not in PACKED_FP4_FORMATS:
         return op
-    activation = _declared_activation(meta).strip().lower()
+    activation = declaration.activation_format.strip().lower()
     is_fp4_act = activation in FP4_ACTIVATION_FORMATS
     is_fp8_act = activation in FP8_ACTIVATION_FORMATS
     if not (is_fp4_act or is_fp8_act):
         return op
-    origin = str(meta.get("compute_format_origin", ""))
-    if origin not in RESOLVED_ORIGINS and _explicit_identity(op, meta, recipe):
-        return _with_reason(op, REASON_SOURCE)
-    if is_fp4_act and not _is_native_mxfp4_eligible(op, meta):
-        return _fallback_bf16_with_reason(op, devices, REASON_FP4_UNAVAILABLE, force=True)
-    target = _supported_precision(devices, activation)
-    if target is None:
+    if declaration.origin not in RESOLVED_ORIGINS and _explicit_identity(op, declaration, source_bound):
+        return _with_reason(op, declaration, REASON_SOURCE)
+    if is_fp4_act and not _is_native_mxfp4_eligible(op, declaration):
+        return _fallback_bf16_with_reason(op, declaration, devices, REASON_FP4_UNAVAILABLE, force=True)
+    native_precision = _supported_precision(devices, activation)
+    if not native_precision.present:
         reason = REASON_FP4_UNAVAILABLE if is_fp4_act else REASON_UNAVAILABLE
-        return _fallback_bf16_with_reason(op, devices, reason)
-    expected_mflops = (
-        ((target, op.flops),)
-        if op.flops else op.matrix_flops
-    )
+        return _fallback_bf16_with_reason(op, declaration, devices, reason)
+    target = native_precision.value
+    work = _matrix_work(op)
+    expected_mflops = ((target, op.flops),) if op.flops else work
     if (
         op.dtype == target
-        and meta.get("execution_compute_format") == target
-        and op.matrix_flops == expected_mflops
-        and (op.precision_abi is None or op.precision_abi.compute_dtype == target)
+        and declaration.execution_format == target
+        and work == expected_mflops
+        and (not op.precision_abi.present or op.precision_abi.value.compute_dtype == target)
     ):
         return op
-    declared = str(meta.get("declared_compute_format") or meta.get("compute_format") or op.dtype or "")
-    updated = dict(meta)
-    updated["declared_compute_format"] = declared
-    updated["execution_compute_format"] = target
-    updated["compute_format"] = target
-    updated["compute_format_origin"] = ORIGIN_RESOLVED_FP4 if is_fp4_act else ORIGIN_RESOLVED_FP8
-    updated["precision_resolution_reason"] = REASON_NATIVE_FP4 if is_fp4_act else REASON_GENERIC_FP8
-    abi = _sync_precision_abi(op, updated, target)
-    return replace(
-        op,
-        dtype=target,
-        matrix_flops=expected_mflops,
-        precision_abi=abi,
-        metadata=tuple(sorted(updated.items())),
+    declared_format = declaration.declared_format or declaration.compute_format or op.dtype
+    origin = ORIGIN_RESOLVED_FP4 if is_fp4_act else ORIGIN_RESOLVED_FP8
+    reason = REASON_NATIVE_FP4 if is_fp4_act else REASON_GENERIC_FP8
+    abi = _sync_precision_abi(op, target)
+    quant = replace(
+        op.quant, declared_compute_format=Slot.of(op_enums.parse_numeric_format(declared_format)), execution_compute_format=Slot.of(op_enums.parse_numeric_format(target)),
+        compute_format=Slot.of(op_enums.parse_numeric_format(target)), compute_format_origin=Slot.of(op_enums.parse_compute_format_origin(origin)), precision_resolution_reason=Slot.of(op_enums.parse_precision_resolution_reason(reason)),
     )
+    if abi.present and abi != op.precision_abi:
+        quant = replace(quant, precision_abi_signature=Slot.of(abi.value.abi_signature))
+    typed_work = tuple(DTypeFlops(DTypeCode(dtype), amount) for dtype, amount in expected_mflops)
+    return replace(op, dtype=target, matrix_flops_typed=typed_work, precision_abi=abi, quant=quant)
 
 
 def resolve_case_matrix_precision(
-    op: OpSpec, case: Any, *, replica: int = 0, recipe: Any = None,
+    op: OpSpec, case: Case, *, replica: int = 0, source_bound: bool = False,
 ) -> OpSpec:
-    """Resolve ``op`` against its executing stage dies from ``case``."""
-    dies = tuple(getattr(getattr(case, "machine", None), "dies", ()) or ())
+    """Resolve the operator against the executing stage's dies."""
+    dies = case.machine.dies
     if not dies:
         return op
-    parallel = getattr(getattr(case, "runtime", None), "parallel", None)
-    width = (int(parallel.tp) * int(parallel.pcp)) if parallel is not None else 1
-    pp_stages = int(parallel.pp) if parallel is not None else 1
-    start = (int(replica) * pp_stages + int(getattr(op, "stage", 0))) * width
+    parallel = case.runtime.parallel
+    width = parallel.tp * parallel.pcp
+    start = (replica * parallel.pp + op.stage) * width
     stage_dies = dies[start:start + width] or (dies[0],)
-    policy = str(getattr(getattr(case, "runtime", None), "matrix_compute_policy", "auto") or "auto")
-    return resolve_matrix_precision(op, devices=stage_dies, policy=policy, recipe=recipe)
+    return resolve_matrix_precision(
+        op, devices=stage_dies, policy=case.runtime.matrix_compute_policy or "auto", source_bound=source_bound,
+    )
 
 
 def execution_compute_peaks(
-    op: OpSpec, *, devices: Sequence[Any], base_peaks: Mapping[str, float],
+    op: OpSpec, *, devices: Sequence[Device], base_peaks: Mapping[str, float],
 ) -> dict[str, float]:
     """Return every peak the bound context needs, validated on all dies."""
     aliases = {str(key): str(value) for device in devices
-               for key, value in dict(getattr(device, "compute_peak_aliases", ()) or ()).items()}
+               for key, value in dict(device.compute_peak_aliases).items()}
     if op.dtype and str(op.dtype) in aliases:
         raise ModelingError(f"matrix_precision_not_native:{op.dtype}")
     if not devices:
         return base_peaks if isinstance(base_peaks, dict) else dict(base_peaks)
-    metadata = dict(op.metadata)
     dtypes: list[str] = []
-    resolved = str(metadata.get("execution_compute_format", ""))
+    resolved = _PrecisionDeclaration.from_operator(op).execution_format
     explicit_matrix_dtypes = [
-        str(dtype) for dtype, amount in op.matrix_flops
+        str(dtype) for dtype, amount in _matrix_work(op)
         if dtype and float(amount or 0.0) > 0.0
     ]
     if op.dtype and (
@@ -373,7 +357,7 @@ def execution_compute_peaks(
         or (op.flops and not explicit_matrix_dtypes)
     ):
         dtypes.append(str(op.dtype))
-    dtypes.extend(str(dtype) for dtype, _amount in op.matrix_flops if dtype)
+    dtypes.extend(str(dtype) for dtype, _amount in _matrix_work(op) if dtype)
     seen: set[str] = set()
     additions: dict[str, float] = {}
     for dtype in dtypes:

@@ -15,48 +15,36 @@ from __future__ import annotations
 import json
 import os
 import sys
+import sysconfig
+import time
 import unittest
 from io import StringIO
 from pathlib import Path
-from tempfile import TemporaryDirectory
-from threading import Barrier
-from unittest.mock import patch
 
-from mindie_agent.core.outcome import OutcomeState
-from mindie_agent.core.process import ProcessOutcome
+import pytest
 from mindie_agent.profiler import ProfilerError, ProfilerUsageError, analyze_profile
 from mindie_agent.profiler.capture import offline_export
 from mindie_agent.profiler.cli.main import main
+from test_cann9_native_capture import _create_synthetic_cann_tree
 
 _KERNEL_CSV = "Name,Start Time(us),Duration(us),Accelerator Core\naclnnMatmul,0,10,AI_CORE\n"
 _TASK_CSV = "kernel_name,kernel_type,task_start(us),task_time(us)\naclnnMatmul,AI_CORE,0,10\n"
-_EXPORT_OK = ProcessOutcome(
-    outcome=OutcomeState.SUCCEEDED, exit_code=0, stdout=b"", stderr=b"",
-    stdout_truncated=False, stderr_truncated=False, timed_out=False, cancelled=False, elapsed_ms=0,
-)
 
 
 class TestOfflineExport(unittest.TestCase):
-    def setUp(self):
-        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+    @pytest.fixture(autouse=True)
+    def _isolated_export_environment(self, tmp_path, monkeypatch):
+        self.root = tmp_path.resolve()
+        self.env = monkeypatch
         self.capture = self.root / "capture"
         self.capture.mkdir()
-        self.tools = self.root / "tools"
+        self.tools = self.root / "bin"
         self.tools.mkdir()
-        isolated = (
-            "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CACHE_HOME",
-            "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
-            "UV_CACHE_DIR", "TMPDIR",
-        )
-        env = dict.fromkeys(isolated, str(self.root))
-        env.update(PATH=str(self.tools), PYTHONPATH=str(self.tools))
-        self.enterContext(patch.dict(os.environ, env))
-        for name in tuple(os.environ):
-            if name.startswith("MINDIE_"):
-                del os.environ[name]
-        self.enterContext(patch.object(
-            offline_export, "discover_cann9", side_effect=ProfilerUsageError("no test toolkit"),
-        ))
+        toolkit = _create_synthetic_cann_tree(self.root / "cann")
+        (toolkit / "tools" / "profiler" / "bin" / "msprof").unlink()
+        self.env.setenv("MINDIE_CANN_ROOT", str(toolkit))
+        self.env.setenv("PATH", str(self.tools))
+        self.env.setenv("PYTHONPATH", str(self.tools))
 
     def _torch_module(self, source):
         package = self.tools / "torch_npu"
@@ -133,19 +121,23 @@ class TestOfflineExport(unittest.TestCase):
         self.assertEqual(report["offline_exported_dirs"], [str(raw)])
         self.assertEqual(report["window_accounting"][0]["event_count"], 1)
         (self.capture / "rank_1_ascend_pt" / "FRAMEWORK").mkdir(parents=True)
-        with (
-            patch.object(offline_export, "export_raw_trace_dirs") as export,
-            self.assertRaisesRegex(ProfilerUsageError, "source=csv"),
-        ):
+        with self.assertRaisesRegex(ProfilerUsageError, "source=csv"):
             analyze_profile(self.capture, source="csv", full_range=True)
-        export.assert_not_called()
+        assert not (self.capture / "rank_1_ascend_pt" / "ASCEND_PROFILER_OUTPUT").exists()
 
+    @unittest.skipUnless(os.name == "posix", "Isolated stdlib uses POSIX symlinks")
     def test_missing_torch_npu_fails_loudly(self):
         self._ascend_dir()
-        (self.tools / "torch_npu.py").write_text(
-            "raise ModuleNotFoundError('No module named torch_npu')\n", encoding="utf-8",
-        )
-        with self.assertRaisesRegex(ProfilerError, "ModuleNotFoundError: No module named torch_npu"):
+        prefix = self.root / "python-prefix"
+        stdlib = Path(sysconfig.get_path("stdlib"))
+        isolated_stdlib = prefix / "lib" / stdlib.name
+        isolated_stdlib.mkdir(parents=True)
+        for child in stdlib.iterdir():
+            if child.name not in {"site-packages", "dist-packages"}:
+                (isolated_stdlib / child.name).symlink_to(child, target_is_directory=child.is_dir())
+        self.env.setenv("PYTHONHOME", str(prefix))
+        self.env.setenv("PYTHONNOUSERSITE", "1")
+        with self.assertRaisesRegex(ProfilerError, "ModuleNotFoundError: No module named 'torch_npu'"):
             analyze_profile(self.capture, source="csv", full_range=True)
 
     def test_missing_analyse_fails_loudly(self):
@@ -180,25 +172,43 @@ class TestOfflineExport(unittest.TestCase):
 
     def test_eight_rank_exports_overlap_with_individual_deadlines(self):
         ranks = [self._ascend_dir(index) for index in range(8)]
-        ready = Barrier(len(ranks), timeout=5)
+        self._torch_module(f"""from pathlib import Path
+import time
 
-        def export(spec):
-            ready.wait()
-            rank = Path(spec.argv[3])
-            output = rank / "ASCEND_PROFILER_OUTPUT"
-            output.mkdir()
-            (output / "kernel_details.csv").write_text(_KERNEL_CSV, encoding="utf-8")
-            return _EXPORT_OK
-
-        with patch.object(offline_export, "run_owned", side_effect=export) as owned:
-            report = offline_export.export_raw_trace_dirs(self.capture, jobs=8)
-
+def analyse(*, profiler_path, max_process_number, export_type):
+    assert max_process_number == 4 and export_type == ["text", "db"]
+    rank = Path(profiler_path)
+    started = time.monotonic()
+    (rank / "started").write_text(str(started))
+    if rank.parent.name == "capture":
+        while len(list(rank.parent.glob("*/started"))) < {len(ranks)}:
+            if time.monotonic() - started >= 3:
+                raise RuntimeError("exporters did not overlap")
+            time.sleep(0.01)
+    else:
+        time.sleep(0.2)
+    output = rank / "ASCEND_PROFILER_OUTPUT"
+    output.mkdir()
+    (output / "kernel_details.csv").write_text({_KERNEL_CSV!r})
+    (rank / "finished").write_text(str(time.monotonic()))
+""")
+        report = offline_export.export_raw_trace_dirs(self.capture, jobs=8, timeout_s=4)
         self.assertEqual(report["offline_exported_dirs"], [str(rank) for rank in ranks])
         self.assertEqual(report["csv_dir_count"], 8)
         self.assertEqual(report["missing_csv_dirs"], [])
-        specs = [call.args[0] for call in owned.call_args_list]
-        self.assertEqual(len({id(spec.deadline) for spec in specs}), 8)
-        self.assertEqual({spec.argv[-1] for spec in specs}, {"4"})
+        assert max(float((rank / "started").read_text()) for rank in ranks) < min(
+            float((rank / "finished").read_text()) for rank in ranks
+        )
+
+        # Serial work exceeds one rank's deadline in aggregate, with every rank
+        # still completing under its own budget.
+        serial = self.root / "serial"
+        for index in range(4):
+            (serial / f"rank_{index}_ascend_pt" / "PROF_nested").mkdir(parents=True)
+        started = time.monotonic()
+        serial_report = offline_export.export_raw_trace_dirs(serial, jobs=1, timeout_s=0.65)
+        assert serial_report["csv_dir_count"] == 4
+        assert time.monotonic() - started > 0.65
 
     def test_interrupted_export_cleans_stale_journals_and_skips_queued_ranks(self):
         rank = self._ascend_dir()
@@ -212,23 +222,29 @@ class TestOfflineExport(unittest.TestCase):
             output.mkdir()
         for journal in journals:
             journal.write_bytes(b"stale")
-        interrupted = TimeoutError("interrupted vendor export")
+        self._torch_module("""from pathlib import Path
+import sqlite3
+import time
 
-        def export(spec):
-            self.assertEqual(spec.argv[3], str(rank))
-            self.assertTrue(all(not journal.exists() for journal in journals))
-            (outputs[0] / "unfinished.db").write_bytes(b"unfinished")
-            (outputs[1] / "unfinished.db").touch()
-            for journal in journals:
-                journal.write_bytes(b"interrupted")
-            raise interrupted
-
-        with patch.object(offline_export, "run_owned", side_effect=export) as owned:
-            with self.assertRaises(TimeoutError) as caught:
-                offline_export.export_raw_trace_dirs(self.capture, max_process_number=1)
-
-        self.assertIs(caught.exception, interrupted)
-        owned.assert_called_once()
+def analyse(*, profiler_path, max_process_number, export_type):
+    rank = Path(profiler_path)
+    (rank / "started").touch()
+    first = rank / "ASCEND_PROFILER_OUTPUT"
+    second = rank / "mindstudio_profiler_output"
+    assert not list(first.glob("unfinished.db-*"))
+    assert not list(second.glob("unfinished.db-*"))
+    db = sqlite3.connect(first / "unfinished.db")
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("CREATE TABLE captured (id INTEGER)")
+    (second / "unfinished.db").touch()
+    (rank / "wal-ready").touch()
+    time.sleep(30)
+""")
+        with self.assertRaisesRegex(ProfilerError, "analyse timed out"):
+            offline_export.export_raw_trace_dirs(self.capture, max_process_number=1, timeout_s=0.5)
+        assert (rank / "started").is_file()
+        assert (rank / "wal-ready").is_file()
+        assert not (later_rank / "started").exists()
         self.assertFalse((later_rank / "ASCEND_PROFILER_OUTPUT").exists())
         self.assertTrue(all(not journal.exists() for journal in journals))
         self.assertFalse((outputs[0] / "unfinished.db").exists())
@@ -238,50 +254,60 @@ class TestOfflineExport(unittest.TestCase):
             {"ascend_pt": [rank, later_rank], "prof": []},
         )
 
+    @unittest.skipUnless(os.name == "posix", "Cleanup error fixture requires symlinks")
     def test_interrupted_export_cleanup_error_preserves_original_exception(self):
         rank = self._ascend_dir()
-        original = TimeoutError("timed out during export")
+        outside = self.root / "protected"
+        outside.mkdir()
+        journal = outside / "protected.db-wal"
+        journal.write_bytes(b"protected")
+        self._torch_module(f"""from pathlib import Path
+import time
 
-        def fail_cleanup(output, *, after_failure=False):
-            if after_failure:
-                raise ProfilerError("cleanup failed")
-            return True
-
-        with (
-            patch.object(offline_export, "_clean_stale_journals", side_effect=fail_cleanup),
-            patch.object(offline_export, "run_owned", side_effect=original),
-            self.assertRaises(TimeoutError) as caught,
-        ):
-            offline_export.export_raw_trace_dirs(self.capture, max_process_number=1)
-
-        self.assertIs(caught.exception, original)
-        notes = getattr(caught.exception, "__notes__", [])
-        self.assertTrue(any("cleanup failed" in note for note in notes))
+def analyse(*, profiler_path, **kwargs):
+    output = Path(profiler_path) / "ASCEND_PROFILER_OUTPUT"
+    output.symlink_to({str(outside)!r}, target_is_directory=True)
+    time.sleep(30)
+""")
+        with self.assertRaisesRegex(ProfilerError, "analyse timed out") as caught:
+            offline_export.export_raw_trace_dirs(self.capture, max_process_number=1, timeout_s=0.5)
+        notes = caught.exception.__notes__
+        assert len(notes) == 1
+        assert "SQLite journal cleanup failed" in notes[0]
+        assert f"is a symlink: {rank / 'ASCEND_PROFILER_OUTPUT'}" in notes[0]
+        assert journal.read_bytes() == b"protected"
 
     def test_failed_export_poisoned_db_cleaned_so_retry_still_exports_rank(self):
         rank = self._ascend_dir()
         output = rank / "ASCEND_PROFILER_OUTPUT"
-        calls = 0
+        self._torch_module(f"""import os
+import sqlite3
+import sys
+from pathlib import Path
 
-        def export(spec):
-            nonlocal calls
-            calls += 1
-            output.mkdir(exist_ok=True)
-            if calls == 1:
-                (output / "ascend_pytorch_profiler.db").write_bytes(b"partial")
-                (output / "ascend_pytorch_profiler.db-wal").write_bytes(b"hot wal")
-                raise ProfilerError("simulated crash")
-            (output / "kernel_details.csv").write_text(_KERNEL_CSV, encoding="utf-8")
-            return _EXPORT_OK
+def analyse(*, profiler_path, **kwargs):
+    rank = Path(profiler_path)
+    output = rank / "ASCEND_PROFILER_OUTPUT"
+    output.mkdir(exist_ok=True)
+    marker = rank / "attempts"
+    with marker.open("a") as attempts:
+        attempts.write("export\\n")
+    if marker.read_text().count("export") == 1:
+        db = sqlite3.connect(output / "ascend_pytorch_profiler.db")
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE captured (id INTEGER)")
+        sys.stderr.write("export crashed with a hot WAL\\n")
+        sys.stderr.flush()
+        os._exit(1)
+    (output / "kernel_details.csv").write_text({_KERNEL_CSV!r})
+""")
+        with self.assertRaisesRegex(ProfilerError, "exit 1.*export crashed with a hot WAL"):
+            offline_export.export_raw_trace_dirs(self.capture, max_process_number=1)
+        self.assertFalse((output / "ascend_pytorch_profiler.db").exists())
+        self.assertFalse((output / "ascend_pytorch_profiler.db-wal").exists())
+        report = offline_export.export_raw_trace_dirs(self.capture, max_process_number=1)
 
-        with patch.object(offline_export, "run_owned", side_effect=export):
-            with self.assertRaisesRegex(ProfilerError, "simulated crash"):
-                offline_export.export_raw_trace_dirs(self.capture, max_process_number=1)
-            self.assertFalse((output / "ascend_pytorch_profiler.db").exists())
-            self.assertFalse((output / "ascend_pytorch_profiler.db-wal").exists())
-            report = offline_export.export_raw_trace_dirs(self.capture, max_process_number=1)
-
-        self.assertEqual(calls, 2)
+        self.assertEqual((rank / "attempts").read_text().splitlines(), ["export", "export"])
         self.assertEqual(report["offline_exported_dirs"], [str(rank)])
         self.assertEqual(report["csv_dir_count"], 1)
 
@@ -294,23 +320,29 @@ class TestOfflineExport(unittest.TestCase):
         trace_rank = self._ascend_dir(2)
         wal = db_rank / "ASCEND_PROFILER_OUTPUT" / "ascend_pytorch_profiler.db-wal"
 
-        def export(spec):
-            rank = Path(spec.argv[3])
-            output = rank / "ASCEND_PROFILER_OUTPUT"
-            output.mkdir()
-            if rank == db_rank:
-                (output / "ascend_pytorch_profiler.db").write_bytes(b"db artifact")
-                wal.write_bytes(b"existing journal")
-                (output / "kernel_details.csv").touch()
-            else:
-                self.assertEqual(rank, trace_rank)
-                (output / "trace_view.json").write_text("[]", encoding="utf-8")
-            return _EXPORT_OK
+        self._torch_module(f"""import os
+import sqlite3
+from pathlib import Path
 
-        with patch.object(offline_export, "run_owned", side_effect=export) as owned:
-            report = offline_export.export_raw_trace_dirs(self.capture)
-            repeated = offline_export.export_raw_trace_dirs(self.capture)
-        self.assertEqual(owned.call_count, 2)
+def analyse(*, profiler_path, **kwargs):
+    rank = Path(profiler_path)
+    output = rank / "ASCEND_PROFILER_OUTPUT"
+    output.mkdir()
+    (rank / "started").touch()
+    if rank.name == {db_rank.name!r}:
+        db = sqlite3.connect(output / "ascend_pytorch_profiler.db")
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("CREATE TABLE captured (id INTEGER)")
+        (output / "kernel_details.csv").touch()
+        os._exit(0)
+    assert rank.name == {trace_rank.name!r}
+    (output / "trace_view.json").write_text("[]")
+""")
+        report = offline_export.export_raw_trace_dirs(self.capture)
+        original_wal = wal.read_bytes()
+        timestamps = [(rank / "started").stat().st_mtime_ns for rank in (db_rank, trace_rank)]
+        repeated = offline_export.export_raw_trace_dirs(self.capture)
+        assert [(rank / "started").stat().st_mtime_ns for rank in (db_rank, trace_rank)] == timestamps
         self.assertEqual(report, {
             "offline_exported_dirs": [str(db_rank), str(trace_rank)],
             "coverage_by_dir": {
@@ -324,7 +356,8 @@ class TestOfflineExport(unittest.TestCase):
             "missing_csv_dirs": [str(db_rank), str(trace_rank)],
         })
         self.assertEqual(repeated, {**report, "offline_exported_dirs": []})
-        self.assertEqual(wal.read_bytes(), b"existing journal")
+        assert original_wal[:4] == bytes.fromhex("377f0682")
+        self.assertEqual(wal.read_bytes(), original_wal)
 
     def test_export_rejects_invalid_jobs(self):
         for jobs in (0, -1, True, 1.5, "8"):
@@ -332,15 +365,14 @@ class TestOfflineExport(unittest.TestCase):
                 offline_export.export_raw_trace_dirs(self.capture, jobs=jobs)
 
     def test_parsed_bundle_skips_export_even_with_raw_siblings(self):
-        self._ascend_dir()
+        raw = self._ascend_dir()
         parsed = self.capture / "rank_1" / "ASCEND_PROFILER_OUTPUT"
         parsed.mkdir(parents=True)
         (parsed / "kernel_details.csv").write_text(_KERNEL_CSV, encoding="utf-8")
-        with patch.object(offline_export, "export_raw_trace_dirs") as export:
-            report = analyze_profile(self.capture, source="csv", full_range=True)
-            with self.assertRaisesRegex(ProfilerUsageError, "source=trace"):
-                analyze_profile(self.capture, source="trace", full_range=True)
-        export.assert_not_called()
+        report = analyze_profile(self.capture, source="csv", full_range=True)
+        with self.assertRaisesRegex(ProfilerUsageError, "source=trace"):
+            analyze_profile(self.capture, source="trace", full_range=True)
+        assert sorted(path.name for path in raw.iterdir()) == ["PROF_nested"]
         self.assertNotIn("offline_exported_dirs", report)
 
     def test_export_raw_cli(self):
@@ -373,6 +405,7 @@ class TestOfflineExport(unittest.TestCase):
 
     def test_cli_rejects_nonfinite_or_nonpositive_timeout_budgets(self):
         import time
+
         from mindie_agent.profiler.cli import main as cli_main
 
         for bad in ("inf", "-inf", "nan", "0", "-1"):

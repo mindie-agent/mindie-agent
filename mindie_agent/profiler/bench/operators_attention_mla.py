@@ -36,6 +36,8 @@ import types
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from mindie_agent.profiler.sources.events import ProfilerUsageError
+
 from .operators_common import (
     BFLOAT16,
     FA_CAUSAL_MASK_BYTES,
@@ -62,6 +64,7 @@ from .operators_common import (
     ones,
     raise_unmodeled,
     record_actual_shape,
+    require_declared_dtype,
     require_kernel,
     require_npu_surface,
     resolve_case_dtype,
@@ -134,9 +137,11 @@ def _build_attention(
     tokens, heads, kv_heads, head_dim = _attention_dims(shape, case, context)
     seq_mode = "tokens" if builder == "incre_flash_attention" else "one"
     geom = resolve_kv_sequence_geometry(case, context, default_sequences_mode=seq_mode)
+    if len(geom.q_lens) != len(geom.kv_lens):
+        raise ValueError("attention query and KV sequence counts differ")
     seq_len = geom.max_kv
     dtype = resolve_case_dtype(torch, case)
-    eb = element_bytes(case.get("dtype", "bf16"))
+    eb = element_bytes(require_declared_dtype(case))
     block_size = geom.block_size
     num_blocks = geom.pages_per_seq
     extra_actual: dict[str, Any] = {"total_kv_tokens": geom.total_kv_tokens}
@@ -188,15 +193,15 @@ def _build_attention(
         )
         q_ring = slice_ring_tensors(
             torch, context, num_slots=slots, dims=(batch, max_q, heads * head_dim), dtype=dtype,
-            dtype_name=str(case.get("dtype", "bf16")), device=device,
+            dtype_name=require_declared_dtype(case), device=device,
         )
         k_ring = slice_ring_tensors(
             torch, context, num_slots=slots, dims=(batch, max_kv, kv_heads * head_dim),
-            dtype=dtype, dtype_name=str(case.get("dtype", "bf16")), device=device,
+            dtype=dtype, dtype_name=require_declared_dtype(case), device=device,
         )
         v_ring = slice_ring_tensors(
             torch, context, num_slots=slots, dims=(batch, max_kv, kv_heads * head_dim),
-            dtype=dtype, dtype_name=str(case.get("dtype", "bf16")), device=device,
+            dtype=dtype, dtype_name=require_declared_dtype(case), device=device,
         )
         ifa_kw: dict[str, Any] = (
             {
@@ -218,7 +223,7 @@ def _build_attention(
                 atten_mask_bytes=FA_CAUSAL_MASK_BYTES,
                 sparse_mode=FA_RIGHT_DOWN_CAUSAL_SPARSE_MODE,
                 query_key_pairs=sum(
-                    right_aligned_causal_pairs(ql, kvl) for ql, kvl in zip(q_lens, kv_lens, strict=False)
+                    right_aligned_causal_pairs(ql, kvl) for ql, kvl in zip(q_lens, kv_lens, strict=True)
                 ),
             )
         return wrap_ring_step(
@@ -259,15 +264,15 @@ def _build_attention(
     slots = cold_ring_slot_count(case, context, footprint)
     q_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=(tokens, heads, head_dim), dtype=dtype,
-        dtype_name=str(case.get("dtype", "bf16")), device=device,
+        dtype_name=require_declared_dtype(case), device=device,
     )
     k_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=kv_dims, dtype=dtype,
-        dtype_name=str(case.get("dtype", "bf16")), device=device,
+        dtype_name=require_declared_dtype(case), device=device,
     )
     v_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=kv_dims, dtype=dtype,
-        dtype_name=str(case.get("dtype", "bf16")), device=device,
+        dtype_name=require_declared_dtype(case), device=device,
     )
     if builder == "fusion_attention":
         fa_scale = 1.0 / math.sqrt(head_dim)
@@ -281,7 +286,7 @@ def _build_attention(
                 context, atten_mask_shape=list(mask.shape), atten_mask_dtype=UINT8,
                 atten_mask_bytes=FA_CAUSAL_MASK_BYTES, sparse_mode=FA_CAUSAL_SPARSE_MODE,
                 query_key_pairs=sum(
-                    causal_attention_pairs(ql, kvl) for ql, kvl in zip(q_lens, kv_lens, strict=False)
+                    causal_attention_pairs(ql, kvl) for ql, kvl in zip(q_lens, kv_lens, strict=True)
                 ),
             )
 
@@ -454,7 +459,51 @@ def build_sparse_attention(
         seq_len = geom.max_kv
         total_kv = geom.total_kv_tokens
         dtype = resolve_case_dtype(torch, case)
-        dtype_name = str(case.get("dtype", "bf16"))
+        dtype_name = require_declared_dtype(case)
+        if resolved_kernel_name(torch, op, candidates, context) == "npu_block_sparse_attention":
+            kv_label = case.get("kv_dtype") or shape.get("kv_dtype")
+            if (
+                dtype_name.lower() not in {"bf16", BFLOAT16, "fp16", "float16"}
+                or (kv_label is not None and resolve_case_dtype(torch, {"dtype": kv_label}) != dtype)
+            ):
+                raise_unmodeled(
+                    case, builder=builder, upstream_abi="npu_block_sparse_attention",
+                    reason="native_block_sparse_attention_requires_matching_float_qkv", context=context,
+                )
+            block = geom.block_size
+            mask_dims = (geom.sequences, heads, -(-geom.max_q // block), -(-seq_len // block))
+            charge_alloc_bytes(context, math.prod(mask_dims) * element_bytes(INT8))
+            mask = ones(torch, *mask_dims, dtype=resolve_case_dtype(torch, {"dtype": INT8}), device=device)
+            slots = cold_ring_slot_count(
+                case, context, (tokens * heads + 2 * total_kv * kv_heads) * head_dim * element_bytes(dtype_name)
+            )
+            q_ring = slice_ring_tensors(
+                torch, context, num_slots=slots, dims=(tokens, heads, head_dim),
+                dtype=dtype, dtype_name=dtype_name, device=device,
+            )
+            k_ring, v_ring = (
+                slice_ring_tensors(
+                    torch, context, num_slots=slots, dims=(total_kv, kv_heads, head_dim),
+                    dtype=dtype, dtype_name=dtype_name, device=device,
+                )
+                for _ in range(2)
+            )
+            record_actual_shape(
+                context, tokens=tokens, heads=heads, kv_heads=kv_heads, head_dim=head_dim,
+                seq_len=seq_len, block_size=block, kv_dtype=dtype_name,
+                actual_executed_shape=[tokens, heads, head_dim],
+            )
+            soc_arch = str(context.get("soc_arch") or context.get("arch") or "").strip().upper()
+            scale = 1.0 / math.sqrt(head_dim)
+            seq_q, seq_kv = list(geom.actual_seq_q_tnd), list(geom.actual_seq_kv_tnd)
+            return wrap_ring_step(
+                slots, lambda s: op(
+                    q_ring[s], k_ring[s], v_ring[s], mask, [block, block],
+                    q_input_layout="TND", kv_input_layout="TND", num_key_value_heads=kv_heads,
+                    scale_value=scale, inner_precise=4 if soc_arch == "A5" else 0,
+                    actual_seq_lengths=seq_q, actual_seq_lengths_kv=seq_kv,
+                ), retain_outputs=True,
+            )
         kv_name = INT8 if builder == "block_sparse_attention_c8" else dtype_name
         kv_dtype = getattr(torch, INT8, dtype) if kv_name == INT8 else dtype
         rope_dim = int(shape.get("qk_rope_head_dim") or (OP_CFG["mla_rope_dim"] if head_dim == int(OP_CFG["mla_latent_dim"]) else 0))
@@ -549,15 +598,24 @@ def _read_internal_format_setting(
     npu_cfg: Any, context: Mapping[str, Any] | None
 ) -> bool | None:
     """Read the current ``allow_internal_format`` bool once, or ``None`` if unreadable."""
-    prev_allow = getattr(npu_cfg, "allow_internal_format", None)
+    prev_allow = vars(npu_cfg).get("allow_internal_format", vars(type(npu_cfg)).get("allow_internal_format"))
     if isinstance(prev_allow, bool):
         return prev_allow
     torch_npu_mod = (context or {}).get("torch_npu") or sys.modules.get("torch_npu")
-    get_opt = getattr(getattr(torch_npu_mod, "_C", None), "_npu_getOption", None)
-    if not callable(get_opt):
+    if torch_npu_mod is None:
         return None
-    raw_opt = get_opt("ALLOW_INTERNAL_FORMAT")
-    text = (raw_opt.decode() if isinstance(raw_opt, bytes) else str(raw_opt)).strip().lower()
+    npu_c = vars(torch_npu_mod).get("_C")
+    if npu_c is None:
+        return None
+    get_option = vars(npu_c).get("_npu_getOption")
+    if get_option is None:
+        return None
+    raw_opt = get_option("ALLOW_INTERNAL_FORMAT")
+    if isinstance(raw_opt, bytes):
+        raw_opt = raw_opt.decode("ascii")
+    if not isinstance(raw_opt, str):
+        return None
+    text = raw_opt.strip().lower()
     if text in {"enable", "1", "true"}:
         return True
     if text in {"disable", "0", "false"}:
@@ -606,7 +664,7 @@ def _mla_prolog_builder(
         ).block_size
         num_blocks = max(1, -(-tokens // block_size))
         dtype = resolve_case_dtype(torch, case)
-        dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+        dtype_name = require_declared_dtype(case)
         live_runtime = isinstance(torch, types.ModuleType) and not bool((context or {}).get("allow_cpu_smoke"))
         eff_width = (
             _mla_prolog_legal_he(width, latent, live_runtime=live_runtime)
@@ -730,6 +788,12 @@ def build_key_pool(
 ) -> Callable[[], Any]:
     """Invoke ``cann_ops_transformer.key_pool`` (or mock ``npu_key_pool``)."""
     candidates = ("npu_key_pool", "key_pool")
+    dtype_name = require_declared_dtype(case)
+    if dtype_name.lower() not in {"bf16", BFLOAT16, "fp16", "float16"}:
+        raise_unmodeled(
+            case, builder="key_pool", upstream_abi="aclnnKeyPool",
+            reason=f"key_pool_dtype_unsupported:{dtype_name}", candidates=candidates, context=context,
+        )
     op = require_kernel(
         torch, case, context, candidates, builder="key_pool", upstream_abi="aclnnKeyPool"
     )
@@ -739,10 +803,11 @@ def build_key_pool(
     geom = resolve_kv_sequence_geometry(
         case, context, builder="key_pool", tokens_override=tokens, default_sequences_mode="one"
     )
+    if len(geom.q_lens) != len(geom.kv_lens):
+        raise ValueError("key pool query and KV sequence counts differ")
     seq_len = geom.max_kv
     cache_rows = geom.total_kv_tokens
     dtype = resolve_case_dtype(torch, case)
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
     extra_actual: dict[str, Any] = {"total_kv_tokens": cache_rows}
     if shape.get("kv_len") is not None:
         extra_actual["kv_len"] = seq_len
@@ -760,14 +825,8 @@ def build_key_pool(
             "key_pool_op_builder",
             context,
         )
-        fp32 = getattr(torch, FLOAT32, dtype)
-        int32_dt = getattr(torch, INT32, None)
-        kp_dt = (
-            dtype
-            if dtype_name.lower() in {"bf16", "bfloat16", "fp16", "float16"}
-            else (torch_dtype(torch, BFLOAT16) or dtype)
-        )
-        kp_name = dtype_name if kp_dt is dtype else BFLOAT16
+        fp32 = resolve_case_dtype(torch, {"dtype": FLOAT32})
+        int32_dt = resolve_case_dtype(torch, {"dtype": INT32})
         pool_dim = _infer_key_pool_dim(case, width)
         cmp_ratio = dim_int(
             shape, "cmp_ratio", dim_int(case, "cmp_ratio", int(OP_CFG["hc_pre_mult_default"]))
@@ -782,15 +841,14 @@ def build_key_pool(
         slots = cold_ring_slot_count(
             case,
             context,
-            tokens * width * element_bytes(kp_name)
-            + num_blocks * block_size * 2 * pool_dim * fp32_eb,
+            tokens * width * eb + num_blocks * block_size * 2 * pool_dim * fp32_eb,
         )
         hidden_ring = slice_ring_tensors(
             torch, context, num_slots=slots, dims=(tokens, width),
-            dtype=kp_dt, dtype_name=kp_name, device=device,
+            dtype=dtype, dtype_name=dtype_name, device=device,
         )
-        wk = zeros(torch, pool_dim, width, dtype=kp_dt, device=device)
-        gate_weight = zeros(torch, pool_dim, width, dtype=kp_dt, device=device)
+        wk = zeros(torch, pool_dim, width, dtype=dtype, device=device)
+        gate_weight = zeros(torch, pool_dim, width, dtype=dtype, device=device)
         ape = ones(torch, cmp_ratio, pool_dim, dtype=fp32, device=device)
         state_cache = zeros(torch, num_blocks, block_size, 2 * pool_dim, dtype=fp32, device=device)
         block_table = device_values(
@@ -801,7 +859,7 @@ def build_key_pool(
             ],
             dtype=int32_dt, device=device,
         )
-        start_pos_vals = [max(0, kvl - ql) for ql, kvl in zip(geom.q_lens, geom.kv_lens, strict=False)]
+        start_pos_vals = [max(0, kvl - ql) for ql, kvl in zip(geom.q_lens, geom.kv_lens, strict=True)]
         pooled_rows = sum(
             (start + q_len) // cmp_ratio - start // cmp_ratio
             for start, q_len in zip(start_pos_vals, geom.q_lens, strict=True)
@@ -816,7 +874,7 @@ def build_key_pool(
 
         def kp_source(slot: int) -> Any:
             return upstream_2d_input(
-                context, hidden_ring[slot], (tokens, width), dtype=kp_dt, error="bench_kv_input_mismatch"
+                context, hidden_ring[slot], (tokens, width), dtype=dtype, error="bench_kv_input_mismatch"
             )
 
         return wrap_ring_step(
@@ -851,7 +909,7 @@ def build_indexer_quant_cache(
 ) -> Callable[[], Any]:
     """[Cohesive-Pipeline] Invoke ``cann_ops_transformer.indexer_quant_cache`` (A5) or Triton ``indexer_quant_cache_int8`` (A3)."""
     soc_arch = str((context or {}).get("soc_arch") or (context or {}).get("arch") or "").strip().upper()
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     lower_dt = dtype_name.lower()
     use_int8_first = lower_dt == "int8" or soc_arch in {"A2", "A3"}
     candidates = (
@@ -1032,7 +1090,7 @@ def _indexer_or_cache_builder(
         seq_len = geom.max_kv
         cache_rows = geom.total_kv_tokens
         dtype = resolve_case_dtype(torch, case)
-        dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+        dtype_name = require_declared_dtype(case)
         extra_actual: dict[str, Any] = {"total_kv_tokens": cache_rows}
         if shape.get("kv_len") is not None:
             extra_actual["kv_len"] = seq_len
@@ -1082,7 +1140,7 @@ def build_pool_key_indexer(
         case, context, builder="pool_key_indexer", tokens_override=tokens, default_sequences_mode="phase_aware"
     )
     pool_size = dim_int(shape, "pool_size", int(OP_CFG["pool_key_size_default"]))
-    dtype_name = str(case.get("dtype") or BFLOAT16).strip().lower() or BFLOAT16
+    dtype_name = require_declared_dtype(case).lower()
     dtype = resolve_case_dtype(torch, case)
     fp32 = getattr(torch, FLOAT32, dtype)
     fp16 = getattr(torch, "float16", fp32)
@@ -1174,7 +1232,7 @@ def build_scatter_index_cache(
     )
     seq_len = geom.max_kv
     cache_rows = geom.total_kv_tokens
-    dtype_name = str(case.get("dtype") or "bf16").strip().lower() or "bf16"
+    dtype_name = require_declared_dtype(case).lower()
     dtype = resolve_case_dtype(torch, case)
     # CANN npu_scatter_nd_update supports fp32/fp16/bf16/int8/int64/bool; use 1-byte int8
     # carrier for 1-byte FP8/MXFP4 cache rows so byte footprint and scatter width match.
@@ -1241,18 +1299,43 @@ def build_mixed_quant_sparse_mla(
 ) -> Callable[[], Any]:
     """[Cohesive-Pipeline] Mixed-quant sparse MLA (c8/INT8 or A5 FP8/BF16 KV + rope + paged PA_BBND)."""
     shape, device = shape_of(case), device_of(context)
-    q_dtype_name = str(case.get("dtype") or BFLOAT16).strip().lower() or BFLOAT16
-    raw_kv_dtype = str(shape.get("kv_dtype") or case.get("kv_dtype") or "").strip().lower()
+    q_dtype_name = require_declared_dtype(case).lower()
     bf16_aliases = frozenset({"bf16", BFLOAT16})
+    query_dtypes = bf16_aliases | {"fp16", "float16"}
+    quant_kv_dtypes = frozenset({"fp8_e4m3", "fp8", "float8_e4m3fn", "mxfp8", INT8})
+    kv_name = None
+    if shape.get("kv_dtype") is not None:
+        kv_name = require_declared_dtype(shape, field="kv_dtype").lower()
+    elif case.get("kv_dtype") is not None:
+        kv_name = require_declared_dtype(case, field="kv_dtype").lower()
     explicit_mixed = (
         str(case.get("recipe") or "").strip().lower() == "aclnn_mixed_quant_sparse_flash_mla"
         or str(case.get("implementation") or "").strip() == "aclnnMixedQuantSparseFlashMla"
     )
-    quant_requested = (
-        (bool(raw_kv_dtype) and raw_kv_dtype not in bf16_aliases)
-        or (not raw_kv_dtype and q_dtype_name not in bf16_aliases)
-        or (explicit_mixed and raw_kv_dtype not in bf16_aliases)
+    if kv_name is None and q_dtype_name in quant_kv_dtypes:
+        # The quantized case label can describe packed KV. The kernel query is BF16.
+        kv_name = q_dtype_name
+    if kv_name is None and (explicit_mixed or q_dtype_name not in query_dtypes):
+        raise ProfilerUsageError("bench_kv_dtype_missing: mixed_quant_sparse_mla requires explicit kv_dtype")
+    if kv_name is not None and kv_name not in bf16_aliases | quant_kv_dtypes:
+        raise ProfilerUsageError(f"bench_kv_dtype_unsupported: mixed_quant_sparse_mla: {kv_name}")
+    if q_dtype_name not in query_dtypes | quant_kv_dtypes:
+        raise ProfilerUsageError(f"bench_query_dtype_unsupported: mixed_quant_sparse_mla: {q_dtype_name}")
+    dtypes = case.get("dtypes") or {}
+    query_declared = next(
+        (value for value in (case.get("query_dtype"), shape.get("query_dtype"), dtypes.get("query"))
+         if value is not None), None,
     )
+    if query_declared is not None:
+        q_label = str(query_declared).strip().lower()
+        if q_label not in query_dtypes:
+            raise ProfilerUsageError(f"bench_query_dtype_unsupported: mixed_quant_sparse_mla: {q_label}")
+    elif q_dtype_name in query_dtypes:
+        q_label = q_dtype_name
+    else:
+        # A packed KV case label leaves the floating query at the kernel's BF16 default.
+        q_label = BFLOAT16
+    quant_requested = kv_name in quant_kv_dtypes
     extra_mods = ("cann_ops_transformer", "vllm_ascend.ops", "vllm_ascend.ops.attention")
     mixed_candidates = ("mixed_quant_sparse_flash_mla", "npu_mixed_quant_sparse_flash_mla")
     candidates = (
@@ -1298,14 +1381,14 @@ def build_mixed_quant_sparse_mla(
     sparse_count, _ = resolve_topk_dim(
         shape, int(OP_CFG["dsa_index_topk"]), keys=("sparse_count", "top_k", "topk")
     )
-    q_dtype = torch_dtype(torch, BFLOAT16) or resolve_case_dtype(torch, case)
-    scale_dt = getattr(torch, FLOAT32, q_dtype)
-    int32_dt = getattr(torch, INT32, None)
-    q_eb = element_bytes(BFLOAT16)
+    q_dtype = resolve_case_dtype(torch, {"dtype": q_label})
+    int32_dt = resolve_case_dtype(torch, {"dtype": INT32})
+    q_eb = element_bytes(q_label)
     extra_actual: dict[str, Any] = {
         "sequences": sequences,
         "q_len": q_len,
         "total_kv_tokens": geom.total_kv_tokens,
+        "query_dtype": q_label,
     }
     if "width" in shape:
         extra_actual["width"] = dim_int(shape, "width")
@@ -1328,12 +1411,11 @@ def build_mixed_quant_sparse_mla(
     kv_lens = list(geom.kv_lens)
     if resolved_name == "npu_sparse_flash_mla":
         if quant_requested:
-            req_kv = raw_kv_dtype or (q_dtype_name if q_dtype_name not in bf16_aliases else INT8)
             raise_unmodeled(
                 case,
                 builder="mixed_quant_sparse_mla",
                 upstream_abi="aclnnMixedQuantSparseFlashMla",
-                reason=f"npu_sparse_flash_mla_bf16_only:quantized_kv_unsupported:{req_kv}",
+                reason=f"npu_sparse_flash_mla_bf16_only:quantized_kv_unsupported:{kv_name}",
                 candidates=mixed_candidates,
                 context=context,
             )
@@ -1349,7 +1431,7 @@ def build_mixed_quant_sparse_mla(
             seq_len=seq_len,
             top_k=sparse_count,
             sparse_count=sparse_count,
-            kv_dtype="bf16",
+            kv_dtype=q_label,
             kv_bytes_per_token=total_dim * q_eb,
             actual_executed_shape=[tokens, heads, total_dim],
             **extra_actual,
@@ -1358,11 +1440,11 @@ def build_mixed_quant_sparse_mla(
         slots = cold_ring_slot_count(case, context, per_slot)
         q_ring = slice_ring_tensors(
             torch, context, num_slots=slots, dims=(tokens, heads, total_dim),
-            dtype=q_dtype, dtype_name=BFLOAT16, device=device,
+            dtype=q_dtype, dtype_name=q_label, device=device,
         )
         ori_kv_ring = slice_ring_tensors(
             torch, context, num_slots=slots, dims=(total_blocks, block_size, kv_heads, total_dim),
-            dtype=q_dtype, dtype_name=BFLOAT16, device=device,
+            dtype=q_dtype, dtype_name=q_label, device=device,
         )
         cu_q = device_values(torch, cu_q_vals, dtype=int32_dt, device=device)
         seq_ori = device_values(torch, kv_lens, dtype=int32_dt, device=device)
@@ -1415,9 +1497,8 @@ def build_mixed_quant_sparse_mla(
             ),
             retain_outputs=True,
         )
-    kv_name = raw_kv_dtype or (
-        q_dtype_name if q_dtype_name in {"fp8_e4m3", "fp8", "float8_e4m3fn", "mxfp8", INT8} else INT8
-    )
+    if kv_name is None:
+        raise ProfilerUsageError("bench_kv_dtype_missing: mixed_quant_sparse_mla requires explicit kv_dtype")
     kv_dtype = torch_dtype(torch, kv_name)
     if kv_dtype is None:
         raise_unmodeled(
@@ -1462,7 +1543,7 @@ def build_mixed_quant_sparse_mla(
     slots = cold_ring_slot_count(case, context, per_slot)
     q_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=(tokens, heads, q_dim),
-        dtype=q_dtype, dtype_name=BFLOAT16, device=device,
+        dtype=q_dtype, dtype_name=q_label, device=device,
     )
     ori_kv_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=(total_blocks, block_size, kv_heads, packed_kv_elems),
@@ -1480,8 +1561,8 @@ def build_mixed_quant_sparse_mla(
         torch, tokens=tokens, kv_heads=kv_heads, seq_len=kv_per_seq,
         dsa_topk=sparse_count, int32_dt=int32_dt, device=device,
     )
-    ori_topk_len = device_values(torch, [eff_topk] * tokens, dtype=int32_dt, device=device)
-    sinks = zeros(torch, heads, dtype=scale_dt, device=device)
+    ori_topk_len = device_values(torch, [eff_topk] * tokens, dtype=int32_dt, device=device).reshape(tokens, 1)
+    sinks = zeros(torch, heads, dtype=resolve_case_dtype(torch, {"dtype": FLOAT32}), device=device)
     mq_meta_op = (
         resolve_op(
             torch, "mixed_quant_sparse_flash_mla_metadata",
@@ -1573,7 +1654,7 @@ def build_dcp_query_pack(
         head_dim = raw_width if raw_width is not None else _default_hd
     dcp = max(1, dim_int(shape, "dcp", dim_int(shape, "dcp_size", dim_int(shape, "partial_count", 2))))
     dtype = resolve_case_dtype(torch, case)
-    dtype_name = str(case.get("dtype") or BFLOAT16)
+    dtype_name = require_declared_dtype(case)
     eb = element_bytes(dtype_name)
     record_actual_shape(
         context, tokens=tokens, heads=heads, head_dim=head_dim,
@@ -1620,7 +1701,7 @@ def build_dcp_output_pack(
     elif scatter_dim == 0 and tokens % dcp != 0:
         dcp = 1
     dtype = resolve_case_dtype(torch, case)
-    dtype_name = str(case.get("dtype") or BFLOAT16)
+    dtype_name = require_declared_dtype(case)
     fp32 = getattr(torch, FLOAT32, dtype)
     eb = element_bytes(dtype_name)
     fp32_eb = int(OP_CFG["float32_element_bytes"])
@@ -1669,7 +1750,7 @@ def build_dcp_lse_attention_merge(
     geom = resolve_kv_sequence_geometry(
         case, context, builder="dcp_lse_attention_merge", tokens_override=tokens, default_sequences_mode="one"
     )
-    case_dtype = str(case.get("dtype", "bf16"))
+    case_dtype = require_declared_dtype(case)
     record_actual_shape(
         context, tokens=tokens, heads=heads, kv_heads=kv_heads, head_dim=head_dim,
         width=dim_int(shape, "width", heads * head_dim), sequences=geom.sequences, q_len=geom.max_q,
@@ -1802,7 +1883,7 @@ def build_rotary_embedding(
         if rope_key is not None
         else eff_head_dim
     )
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     extra_rope_actual: dict[str, Any] = {}
     if "kv_heads" in shape:
         extra_rope_actual["kv_heads"] = kv_heads
@@ -1939,7 +2020,7 @@ def build_split_qkv_rmsnorm_rope(
     tokens = tensor_dims[0]
     width = math.prod(tensor_dims[1:])
     head_dim = dim_int(shape, "head_dim", int(OP_CFG["attention_head_dim"]))
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     dtype = resolve_case_dtype(torch, case)
     if resolved in {"split_qkv_rmsnorm_rope_impl", "qkv_rmsnorm_rope"}:
         min_sum = int(OP_CFG["split_qkv_min_heads_sum"])
@@ -2037,11 +2118,11 @@ def build_indexer_topk(
         extra_actual["seq_len"] = dim_int(shape, "seq_len", last_dim)
     record_actual_shape(context, top_k=top_k, **actual_meta, **extra_actual)
     dtype = resolve_case_dtype(torch, case)
-    eb = element_bytes(case.get("dtype", "bf16"))
+    eb = element_bytes(require_declared_dtype(case))
     slots = cold_ring_slot_count(case, context, math.prod(tensor_dims) * eb)
     scores = slice_ring_tensors(
         torch, context, num_slots=slots, dims=tensor_dims, dtype=dtype,
-        dtype_name=str(case.get("dtype", "bf16")), device=device,
+        dtype_name=require_declared_dtype(case), device=device,
     )
     return wrap_ring_step(slots, lambda s: op(scores[s], top_k), retain_outputs=True)
 
@@ -2050,8 +2131,14 @@ def build_lightning_indexer(
     torch: Any, case: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Callable[[], Any]:
     """[Cohesive-Pipeline] Build paged/TND BF16 or quantized LightningIndexer step."""
-    dtype_name = str(case.get("dtype", "bf16")).strip().lower() or "bf16"
-    quant = dtype_name in {"fp8_e4m3", "float8_e4m3fn", "fp8", "int8", "hif8", "mxfp8", "mxfp4"}
+    dtype_name = require_declared_dtype(case).lower()
+    quant = dtype_name in {"fp8_e4m3", "float8_e4m3fn", "fp8", INT8, "hif8", "mxfp8", "mxfp4"}
+    if dtype_name == INT8:
+        scale_name = "fp16"
+    elif quant or dtype_name in {"bf16", BFLOAT16, "fp16", "float16"}:
+        scale_name = "fp32"
+    else:
+        raise ProfilerUsageError(f"bench_lightning_indexer_dtype_unsupported: {dtype_name}")
     if quant:
         ensure_vllm_ascend_custom_ops(torch, context)
     candidates = (
@@ -2121,9 +2208,7 @@ def build_lightning_indexer(
     seq_len = geom.max_kv
     total_kv = geom.total_kv_tokens
     dtype = resolve_case_dtype(torch, case)
-    fp32 = getattr(torch, FLOAT32, dtype)
-    scale_name = "fp16" if dtype_name == "int8" else "fp32"
-    scale_dt = getattr(torch, "float16", fp32) if scale_name == "fp16" else fp32
+    scale_dt = resolve_case_dtype(torch, {"dtype": scale_name})
     eb = element_bytes(dtype_name)
     topk_limit = int(OP_CFG["dsa_index_topk"])
     block_topk, explicit_topk_key = resolve_topk_dim(
@@ -2314,3 +2399,79 @@ ATTENTION_MLA_BUILDERS: dict[str, Callable[..., Callable[[], Any]]] = {
 }
 
 __all__ = ["ATTENTION_MLA_BUILDERS"]
+
+
+def build_kv_rmsnorm_rope_cache(
+    torch: Any, case: Mapping[str, Any], context: Mapping[str, Any],
+) -> Callable[[], Any]:
+    op = require_kernel(
+        torch, case, context, ("npu_kv_rmsnorm_rope_cache",),
+        builder="kv_rmsnorm_rope_cache", upstream_abi="aclnnKvRmsNormRopeCache",
+    )
+    shape, device = shape_of(case), device_of(context)
+    tokens, latent = dim_int(shape, "tokens"), dim_int(shape, "kv_lora_rank")
+    rope, block = dim_int(shape, "rope_dim"), dim_int(shape, "block_size")
+    dtype = resolve_case_dtype(torch, case)
+    blocks = -(-tokens // block)
+    kv = torch.ones((tokens, 1, 1, latent + rope), dtype=dtype, device=device)
+    gamma = torch.ones((latent,), dtype=dtype, device=device)
+    cos = torch.ones((tokens, 1, 1, rope), dtype=dtype, device=device)
+    sin = torch.zeros_like(cos)
+    idx = torch.arange(tokens, dtype=torch.int64, device=device)
+    k_cache = torch.zeros((blocks, block, 1, rope), dtype=dtype, device=device)
+    ckv_cache = torch.zeros((blocks, block, 1, latent), dtype=dtype, device=device)
+    return lambda: op(kv, gamma, cos, sin, idx, k_cache, ckv_cache, cache_mode="PA")
+
+
+def build_transpose_batchmatmul(
+    torch: Any, case: Mapping[str, Any], context: Mapping[str, Any],
+) -> Callable[[], Any]:
+    op = require_kernel(
+        torch, case, context, ("npu_transpose_batchmatmul",),
+        builder="transpose_batchmatmul", upstream_abi="aclnnTransposeBatchMatMul",
+    )
+    shape, device = shape_of(case), device_of(context)
+    batch, heads = dim_int(shape, "batch"), dim_int(shape, "heads")
+    k, n = dim_int(shape, "k"), dim_int(shape, "n")
+    dtype = resolve_case_dtype(torch, case)
+    x = torch.ones((batch, heads, k), dtype=dtype, device=device)
+    weight = torch.ones((heads, k, n), dtype=dtype, device=device)
+    # CANN aclnnTransposeBatchMatMul requires perm_y=(1, 0, 2) to restore [batch, heads, n].
+    return lambda: op(x, weight, perm_x1=(1, 0, 2), perm_y=(1, 0, 2))
+
+
+def build_paged_dsa(
+    torch: Any, case: Mapping[str, Any], context: Mapping[str, Any],
+) -> Callable[[], Any]:
+    """Build the TND-query, PA_BSND-cache ABI for measured DSA suite cases."""
+    builder = str(case["op"])
+    indexer = builder == "lightning_indexer"
+    candidates = ("npu_lightning_indexer",) if indexer else ("npu_sparse_flash_attention",)
+    op = require_kernel(torch, case, context, candidates, builder=builder, upstream_abi=case["upstream_abi"])
+    shape, device = shape_of(case), device_of(context)
+    dtype = resolve_case_dtype(torch, case)
+    tokens, heads, head_dim = (dim_int(shape, name) for name in ("tokens", "heads", "head_dim"))
+    block, topk = (dim_int(shape, name) for name in ("block_size", "topk"))
+    geom = resolve_kv_sequence_geometry(case, context, tokens_override=tokens)
+    q = torch.ones((tokens, heads, head_dim), dtype=dtype, device=device)
+    cache = torch.ones((geom.total_blocks, block, 1, head_dim), dtype=dtype, device=device)
+    blocks = torch.arange(geom.sequences * geom.pages_per_seq, dtype=torch.int32, device=device)
+    table = blocks.reshape(geom.sequences, geom.pages_per_seq)
+    q_lens = device_values(torch, geom.actual_seq_q_tnd, dtype=torch.int32, device=device)
+    kv_lens = device_values(torch, geom.kv_lens, dtype=torch.int32, device=device)
+    if indexer:
+        weights = torch.ones((tokens, heads), dtype=dtype, device=device)
+        return lambda: op(
+            q, cache, weights, actual_seq_lengths_query=q_lens, actual_seq_lengths_key=kv_lens,
+            block_table=table, layout_query="TND", layout_key="PA_BSND", sparse_count=topk, sparse_mode=3,
+        )
+    indices = _dsa_sparse_indices(
+        torch, tokens=tokens, kv_heads=1, seq_len=geom.max_kv, dsa_topk=topk,
+        int32_dt=torch.int32, device=device,
+    )
+    return lambda: op(
+        query=q, key=cache, value=cache, sparse_indices=indices, scale_value=1.0 / math.sqrt(head_dim),
+        block_table=table, actual_seq_lengths_query=q_lens, actual_seq_lengths_kv=kv_lens,
+        sparse_block_size=1, layout_query="TND", layout_kv="PA_BSND", sparse_mode=3, attention_mode=2,
+        return_softmax_lse=False,
+    )

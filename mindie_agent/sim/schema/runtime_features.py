@@ -19,9 +19,6 @@
 
 [Invariants]
   * Inputs are never mutated; every function returns a fresh copy.
-  * Only the declared canonical names are emitted.  ``kda_proj_tp`` is an input
-    alias of ``linear_proj_tp``; equal duplicates are accepted, unequal ones
-    raise ``runtime_feature_conflict:<canonical>``.
   * Booleans are not integers, widths/counts are nonnegative integers and
     modes come from fixed registries.
   * ``runtime.routing.redundant_experts_per_rank`` is lifted into
@@ -39,10 +36,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any
+from typing import Protocol, TypeGuard
 
+from mindie_agent.sim.ir.total_values import JsonNull, JsonObject, JsonValue
 from mindie_agent.sim.schema.common import ModelingError
-
 
 EMPTY_PREFIX_CACHE_KEY: str = ""
 DEFAULT_PREFIX_CACHE_KEY: str = "default-prefix"
@@ -68,25 +65,6 @@ EXPERT_SLOT_POLICY_KEY = "expert_slot_policy"
 EXPERT_SLOT_MAP_KEY = "expert_slot_map"
 EXPERT_SLOT_SCOPE_KEY = "expert_slot_scope"
 REDUNDANT_EXPERTS_KEY = "redundant_experts_per_rank"
-LOCAL_TP_AXIS_NAMES = (
-    "q_proj_tp",
-    "o_proj_tp",
-    "dcp_linear_tp",
-    "mlp_tp",
-    "shared_expert_tp",
-    "linear_proj_tp",
-    "lm_head_tp",
-)
-LOCAL_PARALLEL_DEFAULTS = MappingProxyType({
-    "q_proj_tp": 1,
-    "o_proj_tp": 1,
-    "dcp_linear_tp": 1,
-    "mlp_tp": 1,
-    "shared_expert_tp": 1,
-    "linear_proj_tp": 1,
-    "lm_head_tp": 1,
-    REDUNDANT_EXPERTS_KEY: 0,
-})
 RUNTIME_MODE_DEFAULTS = MappingProxyType({
     "collective_startup_mode": "legacy",
     "matrix_compute_policy": "auto",
@@ -94,13 +72,10 @@ RUNTIME_MODE_DEFAULTS = MappingProxyType({
     "prefix_read_mode": "auto",
     "homogeneous_graph_reuse": "off",
 })
-KDA_PROJ_TP_ALIAS = "kda_proj_tp"
-LINEAR_PROJ_TP = "linear_proj_tp"
 COMPILATION_BOOL_NAMES = (
     "enable_torch_compile",
     "enable_npugraph_ex",
 )
-PARALLEL_FEATURE_NAMES = frozenset(LOCAL_PARALLEL_DEFAULTS) | {KDA_PROJ_TP_ALIAS}
 RUNTIME_FEATURE_NAMES = (
     frozenset(RUNTIME_MODE_DEFAULTS)
     | {"recover_ssm"}
@@ -115,7 +90,11 @@ SLOT_KEYS = (EXPERT_SLOT_POLICY_KEY, EXPERT_SLOT_MAP_KEY, EXPERT_SLOT_SCOPE_KEY,
              REDUNDANT_EXPERTS_KEY)
 
 
-def _feature_int(value: Any, name: str, *, minimum: int = 0) -> int:
+def _is_feature_mapping(value: JsonValue) -> TypeGuard[Mapping[str, JsonValue]]:
+    return isinstance(value, Mapping)
+
+
+def _feature_int(value: JsonValue, name: str, *, minimum: int = 0) -> int:
     if isinstance(value, bool):
         raise ModelingError(f"runtime_feature_invalid:{name}:{value!r}")
     if isinstance(value, float):
@@ -127,13 +106,13 @@ def _feature_int(value: Any, name: str, *, minimum: int = 0) -> int:
     return int(value)
 
 
-def _feature_bool(value: Any, name: str) -> bool:
+def _feature_bool(value: JsonValue, name: str) -> bool:
     if not isinstance(value, bool):
         raise ModelingError(f"runtime_feature_invalid:{name}:{value!r}")
     return value
 
 
-def _feature_mode(value: Any, name: str, allowed: frozenset[str]) -> str:
+def _feature_mode(value: JsonValue, name: str, allowed: frozenset[str]) -> str:
     if not isinstance(value, str):
         raise ModelingError(f"runtime_feature_invalid:{name}:{value!r}")
     mode = value.strip().lower()
@@ -142,51 +121,23 @@ def _feature_mode(value: Any, name: str, allowed: frozenset[str]) -> str:
     return COLLECTIVE_STARTUP_NORMALIZED.get(mode, mode)
 
 
-def _parallel_int(raw: Mapping[str, Any], canonical: str) -> tuple[bool, int]:
-    present = canonical in raw
-    value: Any = raw.get(canonical)
-    alias_present = canonical == LINEAR_PROJ_TP and KDA_PROJ_TP_ALIAS in raw
-    if alias_present:
-        alias_value = _feature_int(raw[KDA_PROJ_TP_ALIAS], KDA_PROJ_TP_ALIAS)
-        if present:
-            declared = _feature_int(value, canonical)
-            if declared != alias_value:
-                raise ModelingError(f"runtime_feature_conflict:{canonical}")
-            return True, declared
-        return True, alias_value
-    if not present:
-        return False, LOCAL_PARALLEL_DEFAULTS[canonical]
-    return True, _feature_int(value, canonical)
-
-
-def normalize_parallel_features(raw: Mapping[str, Any]) -> dict[str, Any]:
-    """Return a copy with canonical local projection widths and slot count."""
-    if not isinstance(raw, Mapping):
-        raise ModelingError("runtime_feature_invalid:parallel")
-    result = dict(raw)
-    for canonical in LOCAL_PARALLEL_DEFAULTS:
-        present, value = _parallel_int(raw, canonical)
-        if present:
-            result[canonical] = value
-    result.pop(KDA_PROJ_TP_ALIAS, None)
-    return result
-
-
-def normalize_runtime_features(raw: Mapping[str, Any]) -> dict[str, Any]:
+def normalize_runtime_features(raw: Mapping[str, JsonValue]) -> JsonObject:
     """Normalize runtime feature fields without mutating the caller."""
     if not isinstance(raw, Mapping):
         raise ModelingError("runtime_feature_invalid:runtime")
     result = dict(raw)
     parallel = result.get(PARALLEL_KEY)
-    if parallel is None:
+    if parallel is None or parallel is JsonNull.NULL:
         parallel = {}
-    elif not isinstance(parallel, Mapping):
+    elif not _is_feature_mapping(parallel):
         raise ModelingError("runtime_feature_invalid:parallel")
     routing = result.get(ROUTING_KEY)
-    if routing is not None and not isinstance(routing, Mapping):
+    if routing is JsonNull.NULL:
+        routing = None
+    if routing is not None and not _is_feature_mapping(routing):
         raise ModelingError("runtime_feature_invalid:routing")
     routing_copy = dict(routing or {})
-    normalized_parallel = normalize_parallel_features(parallel)
+    normalized_parallel = dict(parallel)
     if REDUNDANT_EXPERTS_KEY in routing_copy:
         lifted = _feature_int(routing_copy[REDUNDANT_EXPERTS_KEY], REDUNDANT_EXPERTS_KEY)
         if REDUNDANT_EXPERTS_KEY in parallel:
@@ -211,15 +162,6 @@ def normalize_runtime_features(raw: Mapping[str, Any]) -> dict[str, Any]:
                 if existing != alias_val:
                     raise ModelingError("runtime_feature_conflict:multistream_overlap_shared_expert")
             result["multistream_overlap_shared_expert"] = alias_val
-    dbo_aliases = ("dbo", "dual_batch_overlap", "enable_dual_batch_overlap")
-    for alias in dbo_aliases:
-        if alias in result:
-            alias_val = _feature_bool(result.pop(alias), alias)
-            if "enable_dbo" in result:
-                existing = _feature_bool(result["enable_dbo"], "enable_dbo")
-                if existing != alias_val:
-                    raise ModelingError("runtime_feature_conflict:enable_dbo")
-            result["enable_dbo"] = alias_val
     for name in RUNTIME_MODE_DEFAULTS:
         if name in result:
             result[name] = _feature_mode(result[name], name, _MODES[name])
@@ -243,20 +185,20 @@ _MODES = {
 }
 
 
-def _merge_software_alias(raw: dict[str, Any]) -> None:
+def _merge_software_alias(raw: JsonObject) -> None:
     alias = raw.pop(SOFTWARE_ALIAS, None)
-    if alias is None:
+    if alias is None or alias is JsonNull.NULL:
         return
-    if not isinstance(alias, Mapping):
+    if not _is_feature_mapping(alias):
         raise ModelingError("case_software_alias_invalid")
     unknown = set(alias) - SOFTWARE_ALIAS_KEYS
     if unknown:
         raise ModelingError(
             "case_software_alias_unknown:" + ",".join(sorted(unknown)))
     runtime = raw.get(RUNTIME_KEY)
-    if runtime is None:
+    if runtime is None or runtime is JsonNull.NULL:
         runtime = {}
-    elif not isinstance(runtime, Mapping):
+    elif not _is_feature_mapping(runtime):
         raise ModelingError("runtime_feature_invalid:runtime")
     merged = dict(runtime)
     for key, value in alias.items():
@@ -269,29 +211,29 @@ def _merge_software_alias(raw: dict[str, Any]) -> None:
     raw[RUNTIME_KEY] = merged
 
 
-def normalize_case_runtime(raw_case: Mapping[str, Any]) -> dict[str, Any]:
+def normalize_case_runtime(raw_case: Mapping[str, JsonValue]) -> JsonObject:
     """Normalize a case mapping's runtime/parallel feature declarations."""
     if not isinstance(raw_case, Mapping):
         raise ModelingError("case_invalid")
     result = dict(raw_case)
     _merge_software_alias(result)
     runtime = result.get(RUNTIME_KEY)
-    if runtime is None:
+    if runtime is None or runtime is JsonNull.NULL:
         return result
-    if not isinstance(runtime, Mapping):
+    if not _is_feature_mapping(runtime):
         raise ModelingError("runtime_feature_invalid:runtime")
     result[RUNTIME_KEY] = normalize_runtime_features(runtime)
     return result
 
 
 def split_routing_features(
-    raw: Mapping[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any]]:
+    raw: Mapping[str, JsonValue],
+) -> tuple[JsonObject, JsonObject]:
     """Split logical routing from physical expert-slot declarations."""
     if not isinstance(raw, Mapping):
         raise ModelingError("routing_invalid")
-    logical: dict[str, Any] = {}
-    slots: dict[str, Any] = {}
+    logical: JsonObject = {}
+    slots: JsonObject = {}
     for key, value in raw.items():
         if key in SLOT_KEYS:
             slots[key] = value
@@ -303,38 +245,76 @@ def split_routing_features(
     if EXPERT_SLOT_SCOPE_KEY in slots:
         slots[EXPERT_SLOT_SCOPE_KEY] = _feature_mode(
             slots[EXPERT_SLOT_SCOPE_KEY], EXPERT_SLOT_SCOPE_KEY, EXPERT_SLOT_SCOPES)
-    if EXPERT_SLOT_MAP_KEY in slots and not isinstance(slots[EXPERT_SLOT_MAP_KEY], Mapping):
+    if EXPERT_SLOT_MAP_KEY in slots and not _is_feature_mapping(slots[EXPERT_SLOT_MAP_KEY]):
         raise ModelingError("runtime_feature_invalid:expert_slot_map")
     return logical, slots
 
 
-def validate_runtime_features(runtime: Any) -> None:
+class _RuntimeParallel(Protocol):
+    @property
+    def redundant_experts_per_rank(self) -> int: ...
+
+
+class _RuntimeFeaturesTarget(Protocol):
+    @property
+    def parallel(self) -> _RuntimeParallel: ...
+
+    @property
+    def collective_startup_mode(self) -> str: ...
+
+    @property
+    def matrix_compute_policy(self) -> str: ...
+
+    @property
+    def prefix_cache_mode(self) -> str: ...
+
+    @property
+    def prefix_read_mode(self) -> str: ...
+
+    @property
+    def homogeneous_graph_reuse(self) -> str: ...
+
+    @property
+    def recover_ssm(self) -> bool: ...
+
+    @property
+    def enable_torch_compile(self) -> bool: ...
+
+    @property
+    def enable_npugraph_ex(self) -> bool: ...
+
+    @property
+    def routing(self) -> Mapping[str, JsonValue]: ...
+
+
+def validate_runtime_features(runtime: _RuntimeFeaturesTarget) -> None:
     """Validate an already constructed ``Software`` instance."""
-    parallel = runtime.parallel
-    for name in LOCAL_TP_AXIS_NAMES:
-        _feature_int(getattr(parallel, name, LOCAL_PARALLEL_DEFAULTS[name]), name, minimum=1)
-    _feature_int(getattr(parallel, REDUNDANT_EXPERTS_KEY, 0), REDUNDANT_EXPERTS_KEY)
-    for name, allowed in _MODES.items():
-        _feature_mode(getattr(runtime, name), name, allowed)
-    _feature_bool(getattr(runtime, "recover_ssm", False), "recover_ssm")
-    for flag in COMPILATION_BOOL_NAMES:
-        _feature_bool(getattr(runtime, flag, False), flag)
-    routing = getattr(runtime, "routing", {}) or {}
-    if REDUNDANT_EXPERTS_KEY in routing:
-        raise ModelingError(
-            f"runtime_feature_conflict:{REDUNDANT_EXPERTS_KEY}")
+    _feature_int(runtime.parallel.redundant_experts_per_rank, REDUNDANT_EXPERTS_KEY)
+    for name, value in (
+        ("collective_startup_mode", runtime.collective_startup_mode),
+        ("matrix_compute_policy", runtime.matrix_compute_policy),
+        ("prefix_cache_mode", runtime.prefix_cache_mode),
+        ("prefix_read_mode", runtime.prefix_read_mode),
+        ("homogeneous_graph_reuse", runtime.homogeneous_graph_reuse),
+    ):
+        _feature_mode(value, name, _MODES[name])
+    _feature_bool(runtime.recover_ssm, "recover_ssm")
+    _feature_bool(runtime.enable_torch_compile, "enable_torch_compile")
+    _feature_bool(runtime.enable_npugraph_ex, "enable_npugraph_ex")
+    if REDUNDANT_EXPERTS_KEY in (runtime.routing or {}):
+        raise ModelingError(f"runtime_feature_conflict:{REDUNDANT_EXPERTS_KEY}")
 
 
-def canonical_prefix_cache_key(mode: str, key: str | None) -> str:
+def canonical_prefix_cache_key(mode: str, key: str) -> str:
     """Resolve the effective physical prefix identity for one case."""
     if mode == "shared" and not (key or "").strip():
         return DEFAULT_PREFIX_CACHE_KEY
     return (key or "").strip()
 
 
-def normalize_prefix_cache_key(value: Any) -> str:
+def normalize_prefix_cache_key(value: JsonValue) -> str:
     """Prefix identities are plain strings; whitespace is not significant."""
-    if value is None:
+    if value is JsonNull.NULL:
         return EMPTY_PREFIX_CACHE_KEY
     if not isinstance(value, str):
         raise ModelingError(f"runtime_feature_invalid:prefix_cache_key:{value!r}")

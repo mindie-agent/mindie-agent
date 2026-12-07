@@ -14,5 +14,6 @@
 [Side-Effect Policy] No I/O.
 """
 from .loading import load_model, normalize_model
+from .obligation_deriver import derive_source_ledger
 
-__all__ = ["load_model", "normalize_model"]
+__all__ = ["derive_source_ledger", "load_model", "normalize_model"]

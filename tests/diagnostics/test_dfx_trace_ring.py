@@ -29,8 +29,10 @@ import os
 import sqlite3
 import sys
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from ipaddress import IPv4Address
 from pathlib import Path
 
 import pytest
@@ -56,11 +58,11 @@ RING_PATH = REPO_ROOT / "mindie_agent" / "diagnostics" / "ring.py"
 
 
 @pytest.fixture(autouse=True)
-def _restore_ring_globals(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent _DEFAULT_DIAGNOSTICS_ROOT / sink leakage across test modules."""
+def _restore_ring_globals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Isolate the diagnostics root and clean up installed sinks."""
     from mindie_agent.diagnostics import ring
 
-    monkeypatch.setattr(ring, "_DEFAULT_DIAGNOSTICS_ROOT", None)
+    monkeypatch.setenv("MINDIE_DIAGNOSTICS_ROOT", str(tmp_path / "diag"))
     yield
     ring.uninstall_observability_sink()
     ring.close_all_recorders()
@@ -227,7 +229,7 @@ def test_ring_unified_trace_ring_rotation_redaction_and_lock_wait_hook(tmp_path:
 
     diag_root = tmp_path / "diag"
     ring.close_all_recorders()
-    ring.configure(diagnostics_root=diag_root)
+    ring.configure()
     try:
         assert hasattr(ring, "record_trace_event"), "ring.py must export record_trace_event()"
         lock_file = tmp_path / "probe.lock"
@@ -239,7 +241,7 @@ def test_ring_unified_trace_ring_rotation_redaction_and_lock_wait_hook(tmp_path:
             slow_threshold_ms=5000.0,
         ) as collector:
             record_phase_ms("solver_ms", 142.5)
-            with FileLock(lock_file) as lock:
+            with FileLock(lock_file):
                 pass
             record_degraded(
                 "sim_accel_fallback",
@@ -273,7 +275,7 @@ def test_ring_unified_trace_ring_rotation_redaction_and_lock_wait_hook(tmp_path:
         assert evt["command_or_tool"] == "sim.report"
         assert evt["surface"] == "bridge"
         assert evt["phase_timings_ms"]["solver_ms"] == pytest.approx(142.5, abs=0.1)
-        assert evt["lock_key"] == redact_local(str(lock.lock_path))[0].redacted_text
+        assert evt["lock_key"] == "[REDACTED:DIAGNOSTIC]"
         assert evt["lock_wait_ms"] >= 0
 
         # 2. Rotation strictly bounds trace-0..3.jsonl (4 slots, no trace-4.jsonl)
@@ -317,14 +319,14 @@ def test_ring_unified_trace_ring_rotation_redaction_and_lock_wait_hook(tmp_path:
 @pytest.mark.tier1
 def test_observability_sink_captures_coord_kb_slow_spans_and_warn_once_ma_p0_01(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """MA-P0-01: _observability_sink captures coord.*/kb.*/slow spans & ring emits _warn_once on failure."""
     from mindie_agent.diagnostics import ring
 
     diag_root = tmp_path / "diag"
     ring.close_all_recorders()
-    ring.configure(diagnostics_root=diag_root)
+    ring.configure()
     try:
         # 1. Fast succeeded span writes ZERO fault ring files
         with start_span("fast_ok"):
@@ -372,8 +374,7 @@ def test_observability_sink_captures_coord_kb_slow_spans_and_warn_once_ma_p0_01(
         # 6. Primary slot write failure triggers _warn_once (exactly 1 stderr line across repeated fails)
         broken_dir = diag_root / "logs" / "broken_comp" / "slot-0.jsonl"
         broken_dir.mkdir(parents=True, exist_ok=True)
-        captured_err = io.StringIO()
-        monkeypatch.setattr(sys, "stderr", captured_err)
+        capsys.readouterr()
 
         from mindie_agent.core.outcome import MindieCoreError
 
@@ -383,9 +384,7 @@ def test_observability_sink_captures_coord_kb_slow_spans_and_warn_once_ma_p0_01(
             assert failure.value.error_code == "DIAG_INCIDENT_RECORDING_FAILED"
         assert broken_dir.is_dir() and not any(broken_dir.iterdir())
 
-        warn_lines = [
-            ln for ln in captured_err.getvalue().splitlines() if "mindie-agent diag:" in ln
-        ]
+        warn_lines = [ln for ln in capsys.readouterr().err.splitlines() if "mindie-agent diag:" in ln]
         assert len(warn_lines) == 1, (
             f"Expected exactly 1 _warn_once line on primary ring write failure, got {warn_lines!r}"
         )
@@ -646,3 +645,64 @@ def test_trace_waterfall_rejects_invalid_recorded_phase_duration(tmp_path, durat
     slow = query_slow_traces(diagnostics_root=tmp_path, since_minutes=None, threshold_ms=0)
     assert slow["matched_count"] == 0
     assert slow["skipped_corrupt_lines"] == 1 and slow["coverage_complete"] is False
+
+
+@pytest.mark.tier0
+def test_encode_bounded_incident_redacts_evidence_exception_chain_and_stack_frames(tmp_path):
+    from mindie_agent.diagnostics.api import (
+        DiagnosticIncident,
+        ExceptionEvidence,
+        FaultClassification,
+        StackFrameEvidence,
+    )
+    from mindie_agent.diagnostics.ring import get_recorder
+
+    secret_token = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
+    private_ip = str(IPv4Address(bytes((10, 22, 33, 44))))
+    secret_ssh = f"ssh opsuser@{private_ip}:2222 {secret_token}"
+    ev = ExceptionEvidence(
+        component="remote",
+        stack_frames=(
+            StackFrameEvidence(
+                module=f"mod:{secret_ssh}",
+                function=f"fn:{secret_token}",
+                line=42,
+                init=False,
+            ),
+        ),
+        stack_fingerprint="fp-1",
+        stack_truncated=False,
+        stack_incomplete=False,
+        exception_chain=(f"RuntimeError: {secret_ssh}",),
+        errno=None,
+        exit_code=1,
+        reason_code="SSH_FAIL",
+        substage=f"dial {secret_ssh}",
+        contract_name=None,
+        soc_generation=None,
+    )
+    incident = DiagnosticIncident(
+        schema="mindie-diag-event/1",
+        incident_id="c" * 32,
+        component="remote",
+        operation="run",
+        status="error",
+        timestamp_utc=datetime.now(UTC).isoformat(),
+        classification=FaultClassification(
+            category="network", reason_code="SSH_FAIL", reportable=True,
+        ),
+        evidence=ev,
+        attributes=(("note", secret_ssh),),
+    )
+    assert get_recorder("remote", diagnostics_root=tmp_path).write_incident(
+        incident, write_reportable=False,
+    ) is True
+    slot0 = (tmp_path / "logs" / "remote" / "slot-0.jsonl").read_text(encoding="utf-8")
+    assert secret_token not in slot0
+    assert private_ip not in slot0
+    assert "opsuser" not in slot0
+    rec = json.loads(slot0.strip())
+    assert "[REDACTED" in rec["evidence"]["exception_chain"][0]
+    assert "[REDACTED" in rec["evidence"]["stack_frames"][0]["module"]
+    assert "[REDACTED" in rec["evidence"]["stack_frames"][0]["function"]
+    assert "[REDACTED" in rec["evidence"]["substage"]

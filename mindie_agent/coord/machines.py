@@ -48,9 +48,14 @@ from mindie_agent.core.api import (
     atomic_write_text,
     resolve_config_home,
 )
+from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.platform import resolve_machines_path as default_machines_path
 from mindie_agent.remote.api import RemoteError, TargetSpec
-from mindie_agent.remote.target import parse_explicit_endpoint, target_from_machine_entry
+from mindie_agent.remote.target import (
+    parse_explicit_endpoint,
+    target_from_machine_entry,
+    validate_proxy_jump,
+)
 
 __all__ = (
     "LegacyEndpointsInfo",
@@ -430,6 +435,16 @@ def machine_from_dict(alias: str, data: Mapping[str, Any]) -> MachineRecord:
         str(raw_topo).strip() if isinstance(raw_topo, str) and raw_topo.strip() else None
     )
 
+    raw_jump = data.get("proxy_jump")
+    if raw_jump is not None:
+        try:
+            validate_proxy_jump(raw_jump)
+        except RemoteError as exc:
+            raise MachinesRegistryError(
+                "MACHINES_SCHEMA_INVALID", f"Machine {valid_alias!r} has invalid proxy_jump.",
+                "Supply one SSH jump argument in proxy_jump.",
+            ) from exc
+
     extras = tuple(
         (str(k), v)
         for k, v in data.items()
@@ -530,7 +545,7 @@ def _read_raw_document(machines_path: Path) -> dict[str, Any]:
     if not machines_path.exists():
         return {"schema_version": MACHINES_SCHEMA_VERSION, "machines": {}}
     try:
-        raw_text = machines_path.read_text(encoding="utf-8")
+        raw_text = machines_path.read_text(encoding="utf-8-sig")
     except TimeoutError:
         raise
     except OSError as exc:
@@ -715,7 +730,7 @@ def remove_machine(
     path: Path | None = None,
     config_home: Path | None = None,
 ) -> bool:
-    """Atomically remove an alias from ~/.mindie/machines.json; returns True if removed."""
+    """Atomically remove an alias and clear its default binding."""
     target_alias = _validate_alias(alias)
     machines_path = path if path is not None else default_machines_path(config_home=config_home)
     lock_path = _lock_path_for(machines_path)
@@ -731,6 +746,8 @@ def remove_machine(
             "schema_version": MACHINES_SCHEMA_VERSION,
             "machines": machines_map,
         }
+        if new_doc.get("default_alias") == target_alias:
+            new_doc["default_alias"] = None
         _write_raw_document(machines_path, new_doc)
         return True
 
@@ -756,7 +773,8 @@ def _parse_adhoc_machine(token: str) -> MachineRecord | None:
         return None
     try:
         target = parse_explicit_endpoint(token, default_user="root")
-    except RemoteError:
+    except RemoteError as exc:
+        record_degraded("adhoc_endpoint_invalid", type(exc).__name__)
         return None
     if target.container_name is not None or target.cwd is not None:
         return None
@@ -974,7 +992,8 @@ def _convert_v01_endpoint_entry(
 
     try:
         machine_from_dict(cleaned_alias, converted)
-    except MachinesRegistryError:
+    except MachinesRegistryError as exc:
+        record_degraded("legacy_machine_invalid", type(exc).__name__)
         return None
     return converted
 
@@ -994,7 +1013,7 @@ def inspect_legacy_endpoints(
     if not path.is_file():
         return None
     try:
-        raw_text = path.read_text(encoding="utf-8")
+        raw_text = path.read_text(encoding="utf-8-sig")
     except TimeoutError:
         raise
     except OSError as exc:
@@ -1076,7 +1095,7 @@ def migrate_legacy_endpoints(
             exit_code=ExitCode.USAGE_ERROR,
         )
     try:
-        raw_text = source.read_text(encoding="utf-8")
+        raw_text = source.read_text(encoding="utf-8-sig")
     except TimeoutError:
         raise
     except OSError as exc:
@@ -1196,6 +1215,7 @@ def machine_to_target_spec(
         "ssh_port": record.ssh_port,
         "ssh_user": record.ssh_user,
         "auth_ref": record.auth_ref,
+        "proxy_jump": dict(record.extra_fields).get("proxy_jump"),
         "identity_file": record.identity_file if identity_file is None else identity_file,
         "machine_type": record.machine_type if record.machine_type != "unknown" else None,
     }

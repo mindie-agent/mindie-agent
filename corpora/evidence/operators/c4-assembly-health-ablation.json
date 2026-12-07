@@ -39,6 +39,10 @@
   "pruned_combination_verified": false,
   "pruning_verifications": [],
   "reasons": [],
+  "redaction_provenance": {
+    "prior_projection_sha256": "ff93164d7d07dcbcaa7eb767ff8f53e4164636a372b396dcbc1f32db1b8e4afe",
+    "removed_fields": ["runs[].conditions.hostname"]
+  },
   "runs": [
     {
       "active_factors": [],
@@ -47,7 +51,7 @@
         "base_commit": "f02da291ec0bdbe31af248deffa69f7a97e8f259",
         "factor_id": "native_residual_free_fastpath",
         "gold_patch_sha256": "f01efd3a242a3b183e1431d9df6aefb700ba067314c41ad7891c8c249babf2ec",
-        "hostname": "b2bb20466bf7",
+        "hostname": "[REDACTED:HOSTNAME]",
         "machine": "aarch64",
         "measure_sha256": "bc77c926270222f5ab051e1d94abb070df6d39bb66ace05963a83f3f29cd4efe",
         "non_factors": [
@@ -158,7 +162,7 @@
         "base_commit": "f02da291ec0bdbe31af248deffa69f7a97e8f259",
         "factor_id": "native_residual_free_fastpath",
         "gold_patch_sha256": "f01efd3a242a3b183e1431d9df6aefb700ba067314c41ad7891c8c249babf2ec",
-        "hostname": "b2bb20466bf7",
+        "hostname": "[REDACTED:HOSTNAME]",
         "machine": "aarch64",
         "measure_sha256": "bc77c926270222f5ab051e1d94abb070df6d39bb66ace05963a83f3f29cd4efe",
         "non_factors": [
@@ -267,7 +271,7 @@
         "base_commit": "f02da291ec0bdbe31af248deffa69f7a97e8f259",
         "factor_id": "native_residual_free_fastpath",
         "gold_patch_sha256": "f01efd3a242a3b183e1431d9df6aefb700ba067314c41ad7891c8c249babf2ec",
-        "hostname": "b2bb20466bf7",
+        "hostname": "[REDACTED:HOSTNAME]",
         "machine": "aarch64",
         "measure_sha256": "bc77c926270222f5ab051e1d94abb070df6d39bb66ace05963a83f3f29cd4efe",
         "non_factors": [
@@ -378,7 +382,7 @@
         "base_commit": "f02da291ec0bdbe31af248deffa69f7a97e8f259",
         "factor_id": "native_residual_free_fastpath",
         "gold_patch_sha256": "f01efd3a242a3b183e1431d9df6aefb700ba067314c41ad7891c8c249babf2ec",
-        "hostname": "b2bb20466bf7",
+        "hostname": "[REDACTED:HOSTNAME]",
         "machine": "aarch64",
         "measure_sha256": "bc77c926270222f5ab051e1d94abb070df6d39bb66ace05963a83f3f29cd4efe",
         "non_factors": [

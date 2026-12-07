@@ -1,0 +1,237 @@
+{
+  "schema_version": "sim.workload_dist/2",
+  "profile_id": "code_agent",
+  "arrival_scv": 1.0,
+  "buckets": [
+    {
+      "bucket_id": "short_session",
+      "weight": 0.5,
+      "session_turns": [
+        {
+          "turn_index": 0,
+          "isl_new_tokens": 8192,
+          "osl_tokens": 384
+        },
+        {
+          "turn_index": 1,
+          "isl_new_tokens": 1152,
+          "osl_tokens": 384,
+          "inter_turn_gap_ms": 350,
+          "event_kind": "tool_return"
+        },
+        {
+          "turn_index": 2,
+          "isl_new_tokens": 1280,
+          "osl_tokens": 384,
+          "inter_turn_gap_ms": 350,
+          "event_kind": "request"
+        },
+        {
+          "turn_index": 3,
+          "isl_new_tokens": 1024,
+          "osl_tokens": 192,
+          "inter_turn_gap_ms": 350,
+          "event_kind": "tool_return"
+        }
+      ],
+      "history_policy": "append",
+      "prefix_working_set": {
+        "tree_levels": [
+          {
+            "level_id": "system_tools",
+            "token_length": 1536,
+            "cardinality_m": 1,
+            "zipf_s": 0.0,
+            "reuse_scope": "global"
+          },
+          {
+            "level_id": "repo",
+            "token_length": 4096,
+            "cardinality_m": 32,
+            "zipf_s": 1.1,
+            "reuse_scope": "tenant"
+          }
+        ]
+      }
+    },
+    {
+      "bucket_id": "repo_session",
+      "weight": 0.35,
+      "session_turns": [
+        {
+          "turn_index": 0,
+          "isl_new_tokens": 16384,
+          "osl_tokens": 768
+        },
+        {
+          "turn_index": 1,
+          "isl_new_tokens": 2304,
+          "osl_tokens": 768,
+          "inter_turn_gap_ms": 1000,
+          "event_kind": "tool_return"
+        },
+        {
+          "turn_index": 2,
+          "isl_new_tokens": 2432,
+          "osl_tokens": 768,
+          "inter_turn_gap_ms": 1000,
+          "event_kind": "request"
+        },
+        {
+          "turn_index": 3,
+          "isl_new_tokens": 2176,
+          "osl_tokens": 384,
+          "inter_turn_gap_ms": 1000,
+          "event_kind": "tool_return"
+        },
+        {
+          "turn_index": 4,
+          "isl_new_tokens": 2304,
+          "osl_tokens": 768,
+          "inter_turn_gap_ms": 1000,
+          "event_kind": "request"
+        },
+        {
+          "turn_index": 5,
+          "isl_new_tokens": 2432,
+          "osl_tokens": 768,
+          "inter_turn_gap_ms": 1000,
+          "event_kind": "tool_return"
+        },
+        {
+          "turn_index": 6,
+          "isl_new_tokens": 2176,
+          "osl_tokens": 384,
+          "inter_turn_gap_ms": 1000,
+          "event_kind": "request"
+        }
+      ],
+      "history_policy": "append",
+      "prefix_working_set": {
+        "tree_levels": [
+          {
+            "level_id": "system_tools",
+            "token_length": 1536,
+            "cardinality_m": 1,
+            "zipf_s": 0.0,
+            "reuse_scope": "global"
+          },
+          {
+            "level_id": "repo",
+            "token_length": 4096,
+            "cardinality_m": 32,
+            "zipf_s": 1.1,
+            "reuse_scope": "tenant"
+          }
+        ]
+      }
+    },
+    {
+      "bucket_id": "long_session",
+      "weight": 0.15,
+      "session_turns": [
+        {
+          "turn_index": 0,
+          "isl_new_tokens": 32768,
+          "osl_tokens": 1024
+        },
+        {
+          "turn_index": 1,
+          "isl_new_tokens": 4224,
+          "osl_tokens": 1024,
+          "inter_turn_gap_ms": 1750,
+          "event_kind": "tool_return"
+        },
+        {
+          "turn_index": 2,
+          "isl_new_tokens": 4352,
+          "osl_tokens": 1024,
+          "inter_turn_gap_ms": 1750,
+          "event_kind": "request"
+        },
+        {
+          "turn_index": 3,
+          "isl_new_tokens": 4096,
+          "osl_tokens": 512,
+          "inter_turn_gap_ms": 1750,
+          "event_kind": "tool_return"
+        },
+        {
+          "turn_index": 4,
+          "isl_new_tokens": 4224,
+          "osl_tokens": 1024,
+          "inter_turn_gap_ms": 1750,
+          "event_kind": "request"
+        },
+        {
+          "turn_index": 5,
+          "isl_new_tokens": 4352,
+          "osl_tokens": 1024,
+          "inter_turn_gap_ms": 1750,
+          "event_kind": "tool_return"
+        },
+        {
+          "turn_index": 6,
+          "isl_new_tokens": 4096,
+          "osl_tokens": 512,
+          "inter_turn_gap_ms": 1750,
+          "event_kind": "request"
+        },
+        {
+          "turn_index": 7,
+          "isl_new_tokens": 4224,
+          "osl_tokens": 1024,
+          "inter_turn_gap_ms": 1750,
+          "event_kind": "tool_return"
+        },
+        {
+          "turn_index": 8,
+          "isl_new_tokens": 4352,
+          "osl_tokens": 1024,
+          "inter_turn_gap_ms": 1750,
+          "event_kind": "request"
+        },
+        {
+          "turn_index": 9,
+          "isl_new_tokens": 4096,
+          "osl_tokens": 512,
+          "inter_turn_gap_ms": 1750,
+          "event_kind": "tool_return"
+        },
+        {
+          "turn_index": 10,
+          "isl_new_tokens": 4224,
+          "osl_tokens": 1024,
+          "inter_turn_gap_ms": 1750,
+          "event_kind": "request"
+        },
+        {
+          "turn_index": 11,
+          "isl_new_tokens": 4352,
+          "osl_tokens": 1024,
+          "inter_turn_gap_ms": 1750,
+          "event_kind": "tool_return"
+        }
+      ],
+      "history_policy": "append",
+      "prefix_working_set": {
+        "tree_levels": [
+          {
+            "level_id": "system_tools",
+            "token_length": 1536,
+            "cardinality_m": 1,
+            "zipf_s": 0.0,
+            "reuse_scope": "global"
+          },
+          {
+            "level_id": "repo",
+            "token_length": 4096,
+            "cardinality_m": 32,
+            "zipf_s": 1.1,
+            "reuse_scope": "tenant"
+          }
+        ]
+      }
+    }
+  ]
+}

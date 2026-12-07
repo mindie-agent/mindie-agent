@@ -23,6 +23,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from mindie_agent.profiler.sources import _dfx_trace
+
 from .events import ClockDomain, Event
 from .sources_csv import CsvSource, probe_csv
 from .sources_db import load_mapping
@@ -36,7 +38,8 @@ def shapes(text: str) -> tuple[tuple[int, ...], ...] | None:
     try:
         return tuple(tuple(int(value) for value in shape.split(",")) if shape else ()
                      for shape in text.split(";"))
-    except ValueError:
+    except ValueError as exc:
+        _dfx_trace.record_degraded("normalized_tensor_shapes_invalid", str(exc))
         return None
 
 

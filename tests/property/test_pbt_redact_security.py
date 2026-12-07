@@ -158,10 +158,10 @@ def _gen_all_secret_families_case(rng: random.Random) -> dict[str, Any]:
     cluster_host = f"npu-node-{rng.randint(1, 99):02d}"
     internal_dom = f"srv{rng.randint(1, 99)}" + ".corp" + ".internal"
     container = f"ascend-infer-{_rand_str(rng, _HEX, 8)}"
-    ssh_hostname = f"compute-{_rand_str(rng, _HEX, 8)}.example.net"
-    ssh_identity = f"/var/keys/{_rand_str(rng, _HEX, 8)}_ed25519"
+    ssh_hostname = f"compute-{_rand_str(rng, _HEX, 8)}.internal"
+    ssh_identity = f"/var/keys/{_rand_str(rng, _HEX, 8)}.internal/id_ed25519"
     ssh_proxy = f"ssh -W %h:%p jump{rng.randint(100, 999)}.internal"
-    registry = f"registry.mla.internal:5000/team/{_rand_str(rng, _HEX, 8)}"
+    registry = f"registry.{_rand_str(rng, _HEX, 8)}.internal:5000/team/simulator"
     git_ssh = f"git@scm.example.net:team/{_rand_str(rng, _HEX, 8)}.git"
     dev_sn = f"SN{_rand_str(rng, _UPPER_ALNUM, 14)}"
     phone = f"138{rng.randint(10000000, 99999999)}"
@@ -207,10 +207,10 @@ def _gen_all_secret_families_case(rng: random.Random) -> dict[str, Any]:
         "r4_remote_alias": (f"alias={remote_alias}", remote_alias),
         "r4_dts_ticket": (f"ticket={dts_id}", dts_id),
         "r4_employee_id_ctx": (f"author: {emp_id} 工号：{emp_id}", emp_id),
-        "r4_macos_user_path": ("/Users/alice9/a.py", "alice9"),
-        "r4_linux_home_path": ("/home/bob9/b.py", "bob9"),
-        "r4_win_user_path": (r"C:\Users\carol9\c.py", "carol9"),
-        "r4_win_user_path_fwd": ("C:/Users/dora9/d.py", "dora9"),
+        "r4_macos_user_path": ("/Users/nobody/a.py", "nobody"),
+        "r4_linux_home_path": ("/home/ubuntu/b.py", "ubuntu"),
+        "r4_win_user_path": (r"C:\Users\tester\c.py", "tester"),
+        "r4_win_user_path_fwd": ("C:/Users/testuser/d.py", "testuser"),
         "r4_hccl_rank_ip": ("pod_ip = 8.12.34.56", "8.12.34.56"),
         "r4_rfc1918_10": (f"addr={priv_ip}", priv_ip),
         "r4_rfc1918_172": (f"addr={priv_172}", priv_172),

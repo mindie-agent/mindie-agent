@@ -20,7 +20,7 @@ provenance:
   source_locator: vllm-project/vllm-ascend@175ef4d49c2072f9233619636f0309f4f88b4e2c:vllm_ascend/spec_decode/eagle_proposer.py
   source_type: architecture_and_runtime_guide
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L2
 title: EAGLE / EAGLE3, Medusa, SuffixDecoding, and NPU Ngram speculative proposer
@@ -45,19 +45,19 @@ triggers:
 
 ## Scope and preconditions
 
-Use this SOP when configuring or debugging `eagle` / `eagle3` (`vllm_ascend/spec_decode/eagle_proposer.py`, `models/llama_eagle3.py`), `medusa` (`medusa_proposer.py`), `suffix` (`suffix_proposer.py`), or `ngram` (`ngram_proposer.py`, `ngram_proposer_npu.py`) speculative decoding on `vllm-ascend`.
+Use this SOP when configuring or debugging `eagle` / `eagle3` (`vllm_ascend/worker/v2/spec_decode/eagle/speculator.py`, `target_dependent_ar/aclgraph.py`, `models/llama_eagle3.py`), NPU n-gram (`method=ngram_gpu` via upstream `NgramGPUSpeculator`), or historical MRv1 `175ef4d49` proposers (`eagle_proposer.py`, `medusa_proposer.py`, `suffix_proposer.py`, `ngram_proposer_npu.py`) on `vllm-ascend`.
 
 ## Procedure
 
-1. **Configure EAGLE / EAGLE3 (`AscendEagleProposer`, `vllm_ascend/models/llama_eagle3.py`):**
+1. **Configure EAGLE / EAGLE3 (`vllm_ascend/worker/v2/spec_decode/eagle/speculator.py`, `models/llama_eagle3.py`):**
    - `EAGLE3` concatenates hidden states from multiple target layers (configured via `eagle3_aux_hidden_state_layers` and patched for Pipeline Parallelism by `patch_eagle3_pp_aux.py`) and projects them through `fc` before the draft decoder layer.
    - When the target model uses QuaRot / Hadamard rotation (`rotation_path` in `llama_eagle3.py`), `get_rotation_matrix` rotates the draft `fc` weights at load time so target rotated hidden states align with the unrotated Eagle3 draft head.
-   - When `ACLGraph` (`FULL_DECODE_ONLY` or `PIECEWISE`) is enabled on the Eagle proposer (`worker/v2/spec_decode/eagle/aclgraph.py` or V1 `eagle_proposer.py`), capture the draft loop at batch buckets matching the target runner's request count.
-2. **Use model-free proposers (`SuffixDecoding` and `NgramProposerNPU`) for repetitive/agentic workloads:**
-   - **SuffixDecoding (`suffix_proposer.py`, `docs/source/tutorials/features/suffix_speculative_decoding.md`):** Maintains a suffix tree over prompt and historical completions (`suffix_decoding_max_tree_depth`, `suffix_decoding_max_spec_factor`)—ideal for code editing, RAG, and multi-turn agent loops without extra HBM draft weights.
-   - **NPU N-gram (`ngram_proposer_npu.py`):** Offloads prompt n-gram pattern matching (`prompt_lookup_num_tokens`, `max_matching_ngram_size`, `min_matching_ngram_size`) onto Ascend NPU vector cores to avoid host CPU string/array scans on long prompts.
-3. **Verify device-side rejection sampling (`vllm_ascend/sample/rejection_sampler.py`):**
-   - `AscendRejectionSampler` (warmed up via `rejection_sampler_triton_warmup.py`) verifies $K$ draft tokens in a single target forward step (`1 + K` tokens per request) and writes `bonus_token_ids` and `num_accepted_tokens` directly on NPU.
+   - When `ACLGraph` (`FULL_DECODE_ONLY` or `PIECEWISE`) is enabled on the Eagle speculator (`worker/v2/spec_decode/target_dependent_ar/aclgraph.py`, or historical V1 `eagle_proposer.py`), capture the draft loop at batch buckets matching the target runner's request count.
+2. **Use model-free speculators (`ngram_gpu` and historical `SuffixDecoding`) for repetitive/agentic workloads:**
+   - **NPU N-gram (`method=ngram_gpu` via `NgramGPUSpeculator`; historical `ngram_proposer_npu.py`):** Offloads prompt n-gram pattern matching (`prompt_lookup_num_tokens`, `max_matching_ngram_size`, `min_matching_ngram_size`) onto Ascend NPU vector cores to avoid host CPU string/array scans on long prompts.
+   - **SuffixDecoding (pinned revision `175ef4d49`: `suffix_proposer.py`):** Maintains a suffix tree over prompt and historical completions (`suffix_decoding_max_tree_depth`, `suffix_decoding_max_spec_factor`)—ideal for code editing, RAG, and multi-turn agent loops without extra HBM draft weights.
+3. **Verify device-side rejection sampling (`worker/v2/spec_decode/rejection_sampler_utils.py` via `patch/worker/patch_triton.py`):**
+   - Device-side rejection sampling verifies $K$ draft tokens in a single target forward step (`1 + K` tokens per request) and writes `bonus_token_ids` and `num_accepted_tokens` directly on NPU (historical V1 revisions used `vllm_ascend/sample/rejection_sampler.py::AscendRejectionSampler`).
 
 ## Verification
 

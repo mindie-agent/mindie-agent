@@ -165,7 +165,7 @@ def _seed_sample_campaigns(state_dir: Path) -> dict[str, str]:
 
 @pytest.mark.tier0
 def test_workflow_surface_schema_budget_and_default_surface_zero_overhead() -> None:
-    """`--surface workflow` emits 1 tool <=450 B (exact 435 B); `--surface all` stays +0 B unchanged."""
+    """The opt-in workflow schema includes sim within the existing 450 B budget."""
     assert "workflow" in VALID_SURFACES
     assert parse_surface("workflow") == "workflow"
     ns = mcp_main.build_parser().parse_args(["serve", "--host", "codex", "--surface", "workflow"])
@@ -180,6 +180,7 @@ def test_workflow_surface_schema_budget_and_default_surface_zero_overhead() -> N
         wf_compact = json.dumps({"tools": list(wf_tools)}, separators=(",", ":")).encode("utf-8")
         assert len(wf_compact) <= 450, f"workflow surface exceeded 450 B: {len(wf_compact)}"
         assert "reconcile" in wf_tools[0]["inputSchema"]["properties"]["action"]["enum"]
+        assert "sim" in wf_tools[0]["inputSchema"]["properties"]["workflow"]["enum"]
         assert wf_tools[0]["inputSchema"]["additionalProperties"] is False
 
         wf_meta = build_tool_metadata(fam, dial, surface="workflow", expose_admin=False)

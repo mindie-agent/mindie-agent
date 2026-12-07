@@ -83,26 +83,26 @@ _KEY_TOKENS = {key: int(count) for key, count in
 _VALUE_TOKENS = {value: int(count) for value, count in
                  (pair.rsplit(":", 1) for pair in _VALUE_TABLE.split())}
 
-_ISSUE_CODES = frozenset("""
-argument_kind_mismatch artifact_digest_mismatch artifact_directory_conflict
-artifact_identity_truncated artifact_integrity_mismatch artifact_not_found
-artifact_not_retrievable artifact_paths_not_representable
-artifact_persistence_failed artifact_write_failed colliding_output_paths
-descriptor_column_mismatch descriptor_incomplete descriptor_invalid
-descriptor_not_a_mapping dtype_not_declared dtype_unknown
-effective_tokens_exceeds_bucket effective_tokens_invalid
-expert_ids_invalid expert_ids_negative invalid_array_length
-invalid_array_order invalid_array_range invalid_attribute_range
-invalid_attribute_type invalid_attribute_value invalid_occurrence_issue
-invalid_request invalid_artifact_id layout_not_declared
-missing_descriptor_field output_dir_conflicts_with_registered_artifact
-padding_validation_failed protected_artifact_target
-required_positional_absent required_slot_null required_slot_omitted
-routed_rows_exceed_bucket selector_mismatch span_deficit surplus_slots
-tensor_list_item_invalid tensor_list_lengths_invalid
-unexpected_input_slots unexpected_output_slots unknown_operator_semantics
-unspecified
-""".split())
+_ISSUE_CODES = frozenset({
+    "argument_kind_mismatch", "artifact_digest_mismatch", "artifact_directory_conflict",
+    "artifact_identity_truncated", "artifact_integrity_mismatch", "artifact_not_found",
+    "artifact_not_retrievable", "artifact_paths_not_representable",
+    "artifact_persistence_failed", "artifact_write_failed", "colliding_output_paths",
+    "descriptor_column_mismatch", "descriptor_incomplete", "descriptor_invalid",
+    "descriptor_not_a_mapping", "dtype_not_declared", "dtype_unknown",
+    "effective_tokens_exceeds_bucket", "effective_tokens_invalid",
+    "expert_ids_invalid", "expert_ids_negative", "invalid_array_length",
+    "invalid_array_order", "invalid_array_range", "invalid_attribute_range",
+    "invalid_attribute_type", "invalid_attribute_value", "invalid_occurrence_issue",
+    "invalid_request", "invalid_artifact_id", "layout_not_declared",
+    "missing_descriptor_field", "output_dir_conflicts_with_registered_artifact",
+    "padding_validation_failed", "protected_artifact_target",
+    "required_positional_absent", "required_slot_null", "required_slot_omitted",
+    "routed_rows_exceed_bucket", "selector_mismatch", "span_deficit", "surplus_slots",
+    "tensor_list_item_invalid", "tensor_list_lengths_invalid",
+    "unexpected_input_slots", "unexpected_output_slots", "unknown_operator_semantics",
+    "unspecified",
+})
 
 _CORE_STRING_KEYS = frozenset({
     "schema", "status", "error", "artifact_id", "repro_sha256",
@@ -208,7 +208,7 @@ KNOWN_TOKEN_COUNTS: dict[str, int] = {
     "rotary_position_embedding": 4, "silu_and_mul": 4,
     "sparse_flash_mla": 5, "swiglu": 3, "top_p_sample": 3,
     "vocab_parallel_embedding": 4, "validation_error": 2,
-    "formula_error": 2, "unsupported_operator": 2, "invalid_request": 2,
+    "formula_error": 2, "unsupported_operator": 2,
     "unmodeled_op": 4, "path_hidden": 2,
     # Stable diagnostic codes and bounded-envelope field names.  Each value is
     # the measured maximum over cl100k_base and o200k_base for that fixed
@@ -216,9 +216,7 @@ KNOWN_TOKEN_COUNTS: dict[str, int] = {
     "gemm_k_mismatch": 5, "gemm_output_shape": 4, "invalid_world_size": 3,
     "kv_head_mismatch": 4, "missing_tensor_slot": 3,
     "unclassified_kernel": 3, "unknown_attention_layout": 3,
-    "unsupported_mixed_dtype": 4, "error_codes": 2, "root_cause_codes": 4,
-    "sample_rows_returned": 4, "total_code_count": 3, "codes_truncated": 3,
-    "worst_ratio": 3, "modeled_rows": 3, "sample_rows": 2, "rows_omitted": 4,
+    "unsupported_mixed_dtype": 4, "error_codes": 2,
     "non_floating_dtype": 4, "norm_gamma_shape": 3, "norm_output_shape": 3,
     "quant_scale_shape": 3, "invalid_topk": 3, "activation_output_shape": 3,
     "activation_second_operand": 3, "chunk_output_shape": 3,

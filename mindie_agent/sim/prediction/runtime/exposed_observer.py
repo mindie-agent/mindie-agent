@@ -37,10 +37,17 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import Any, Mapping, Sequence
+from collections.abc import Hashable, Iterable, Mapping, Sequence
+from types import MappingProxyType
+from typing import TYPE_CHECKING
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.schema.common import ModelingError
 
+if TYPE_CHECKING:
+    from mindie_agent.sim.schema.report import OperatorExportRow
+
+from .contracts import EngineObserver
 from .exposed_clocks import (
     ROLE_COMMUNICATION,
     ROLE_CONTROL,
@@ -48,6 +55,7 @@ from .exposed_clocks import (
     ROLE_CUBE,
     ROLE_MEMORY,
     ROLE_VECTOR,
+    ExposedBreakdown,
     ExposedClocks,
     StageDescriptor,
     advance_clocks,
@@ -74,13 +82,13 @@ NS_PER_US = 1000.0
 _COLLECTIVE_TASK_IDX_RE = re.compile(r"^c:(\d+):")
 
 
-class ServiceGrantObserver:
+class ServiceGrantObserver(EngineObserver):
     """Lightweight read-only ``WaveRecorder`` observer capturing per-op Engine grants."""
 
     __slots__ = ("current_node_idx", "task_to_node", "admit_ms_by_node", "_grant_acc", "_slot_gen")
 
     def __init__(self) -> None:
-        self.current_node_idx: int | None = None
+        self.current_node_idx: Slot[int] = EMPTY_SLOT
         self.task_to_node: dict[int, int] = {}
         self.admit_ms_by_node: dict[int, float] = {}
         self._grant_acc: dict[tuple[float, float, str, int, int], float] = {}
@@ -109,19 +117,19 @@ class ServiceGrantObserver:
             s_ns = max(0, int(round(t0_ms * float(NS_PER_MS))) - step_start_ns)
             e_ns = max(s_ns, int(round(t1_ms * float(NS_PER_MS))) - step_start_ns)
             if e_ns > s_ns:
-                out.append(ObservedServiceGrant(node_ids[idx], rname, s_ns, e_ns, float(deliv), owner=owner))
+                out.append(ObservedServiceGrant(node_ids[idx], rname, s_ns, e_ns, float(deliv), owner=Slot.of(owner)))
         return tuple(out)
 
     def register_pipe(self, _name: str) -> int:
         return 0
 
     def on_submit(
-        self, task_id: int, name: str = "", *_args: Any,
-        parent_task_id: int | None = None, **_kwargs: Any,
+        self, task_id: int, name: str = "", *,
+        parent_task_id: Hashable = (), **_fields: Hashable,
     ) -> None:
-        idx = self.task_to_node.get(int(parent_task_id)) if parent_task_id is not None else None
+        idx = self.task_to_node.get(parent_task_id) if isinstance(parent_task_id, int) else None
         if idx is None:
-            idx = self.current_node_idx
+            idx = (self.current_node_idx.value if self.current_node_idx.present else None)
         if idx is None and name:
             match = _COLLECTIVE_TASK_IDX_RE.match(str(name))
             if match is not None:
@@ -129,7 +137,7 @@ class ServiceGrantObserver:
         if idx is not None:
             self.task_to_node[int(task_id)] = idx
 
-    def on_admit(self, task_id: int, now_ms: float, *_args: Any, **_kwargs: Any) -> None:
+    def on_admit(self, task_id: int, now_ms: float, **_fields: Hashable) -> None:
         idx = self.task_to_node.get(int(task_id))
         if idx is not None:
             prev = self.admit_ms_by_node.get(idx)
@@ -138,7 +146,7 @@ class ServiceGrantObserver:
 
     def on_service(
         self, task_id: int, physical_row: str, owner: int,
-        t0_ms: float, t1_ms: float, delivered: float, **_kwargs: Any,
+        t0_ms: float, t1_ms: float, delivered: float,
     ) -> None:
         if delivered <= 0.0 or t1_ms <= t0_ms:
             return
@@ -156,12 +164,15 @@ class ServiceGrantObserver:
     def release_slot_generation(self, pool: str, unit: int, name: str) -> tuple[int, int]:
         return 0, self._slot_gen.get((str(pool), int(unit), str(name)), 0)
 
-    def on_allocation(self, *_args: Any, **_kwargs: Any) -> None:
-        return None
+    def on_allocation(
+        self, pool: str, unit: int, slot_id: int, generation: int, size_bytes: int,
+        now_ms: float, action: str, **_fields: Hashable,
+    ) -> None:
+        pass
 
     def extract_cycle_pattern(
         self, start_ms: float, end_ms: float,
-    ) -> tuple[tuple[tuple[str, int, int, float, float, float], ...], tuple[Any, ...]]:
+    ) -> tuple[tuple[tuple[str, int, int, float, float, float], ...], tuple[()]]:
         """Extract service grants clipped to ``[start_ms, end_ms]`` relative to ``start_ms``."""
         s0 = float(start_ms)
         s1 = float(end_ms)
@@ -194,7 +205,7 @@ class ServiceGrantObserver:
         template_id: str = "",
         state_digest: str = "",
         service_pattern: Sequence[tuple[str, int, int, float, float, float]] = (),
-        handoff_pattern: Sequence[Any] = (),
+        handoff_pattern: Sequence[tuple[str, float, float]] = (),
     ) -> None:
         """Project conserved per-owner service across ``repeats`` cycles preserving phase overlap."""
         del template_id, state_digest, handoff_pattern
@@ -270,8 +281,11 @@ class ObservedServiceGrant:
     start_ns: int
     end_ns: int
     delivered: float
-    owner: int | None = None
+    owner: Slot[int] = EMPTY_SLOT
 
+
+_ResourceOwner = tuple[str, Slot[int]]
+_ClampedGrant = tuple[int, int, str, _ResourceOwner, Fraction]
 
 @dataclass(frozen=True)
 class StreamExposureResult:
@@ -291,13 +305,16 @@ def _is_stream0(interval: ObservedInterval) -> bool:
 
 def _trace_stream0_witness_set(
     intervals: Sequence[ObservedInterval],
-    causal_preds: Mapping[str, Sequence[str]] | None,
+    causal_preds: Mapping[str, Sequence[str]],
 ) -> frozenset[str]:
     active = [iv for iv in intervals if iv.end_ns > iv.start_ns]
     if not active:
         return frozenset()
     by_id = {iv.occurrence_id: iv for iv in active}
-    cur = max(active, key=lambda iv: (iv.end_ns, int(_is_stream0(iv)), -iv.ordinal))
+    def terminal_rank(iv: ObservedInterval) -> tuple[int, int, int]:
+        return iv.end_ns, int(_is_stream0(iv)), -iv.ordinal
+
+    cur = max(active, key=terminal_rank)
     witness: set[str] = set()
     preds_map = causal_preds or {}
     while cur.occurrence_id not in witness:
@@ -308,7 +325,7 @@ def _trace_stream0_witness_set(
         ]
         if not candidates:
             break
-        cur = max(candidates, key=lambda iv: (iv.end_ns, int(_is_stream0(iv)), -iv.ordinal))
+        cur = max(candidates, key=terminal_rank)
     return frozenset(witness)
 
 
@@ -320,16 +337,13 @@ def _pick_stream0_witness(
     pool = main_active if main_active else list(active)
     in_witness = [iv for iv in pool if iv.occurrence_id in witness_set]
     candidates = in_witness if in_witness else pool
-    return min(
-        candidates,
-        key=lambda iv: (
-            0 if _is_stream0(iv) else (1 if int(iv.stream_index) == COMM_STREAM_INDEX else 2),
-            -iv.end_ns,
-            -(iv.end_ns - iv.start_ns),
-            iv.ordinal,
-            iv.occurrence_id,
-        ),
-    )
+    def overlap_rank(iv: ObservedInterval) -> tuple[int, int, int, int, str]:
+        return (
+            0 if _is_stream0(iv) else (1 if iv.stream_index == COMM_STREAM_INDEX else 2),
+            -iv.end_ns, -(iv.end_ns - iv.start_ns), iv.ordinal, iv.occurrence_id,
+        )
+
+    return min(candidates, key=overlap_rank)
 
 
 def _allocate_integer_shares(dt: int, weights: Mapping[str, float]) -> dict[str, int]:
@@ -341,9 +355,9 @@ def _allocate_integer_shares(dt: int, weights: Mapping[str, float]) -> dict[str,
     floors = {oid: int(share) for oid, share in exact}
     remainder = dt - sum(floors.values())
     if remainder > 0:
-        order = sorted(exact, key=lambda item: (-(item[1] - int(item[1])), item[0]))
+        order = sorted((-(share - int(share)), oid) for oid, share in exact)
         for idx in range(remainder):
-            oid = order[idx % len(order)][0]
+            oid = order[idx % len(order)][1]
             floors[oid] += 1
     return floors
 
@@ -359,7 +373,7 @@ def _attribute_live_slice(
     """Attribute one concurrent slice ``dt`` ns across active intervals and grants."""
     witness = _pick_stream0_witness(live, witness_set)
     live_ids = {iv.occurrence_id for iv in live}
-    grants_by_res: dict[tuple[str, int | None], dict[str, float]] = defaultdict(lambda: defaultdict(float))
+    grants_by_res: dict[_ResourceOwner, dict[str, float]] = defaultdict(lambda: defaultdict(float))
     for gr in live_grants:
         if gr.occurrence_id in live_ids:
             span = float(gr.end_ns - gr.start_ns)
@@ -414,11 +428,11 @@ def _allocate_exact_fraction_shares(
         remainders.append((scaled - fl, oid))
     leftover = total_ns - used
     if leftover > 0:
-        remainders.sort(key=lambda item: (-item[0], item[1]))
+        remainders = sorted((-fraction, oid) for fraction, oid in remainders)
         for idx in range(min(leftover, len(remainders))):
             floors[remainders[idx][1]] += 1
     elif leftover < 0:
-        remainders.sort(key=lambda item: (item[0], item[1]))
+        remainders.sort()
         for _, oid in remainders:
             if leftover >= 0:
                 break
@@ -431,9 +445,9 @@ def _allocate_exact_fraction_shares(
 def _attribute_live_slice_indexed(
     dt: int,
     live_ivs: Mapping[int, ObservedInterval],
-    live_oid_counts: Counter,
-    live_grants_by_res: Mapping[tuple[str, int | None], Mapping[int, tuple[str, Fraction]]],
-    live_res_by_oid: Mapping[str, Counter],
+    live_oid_counts: Counter[str],
+    live_grants_by_res: Mapping[_ResourceOwner, Mapping[int, tuple[str, Fraction]]],
+    live_res_by_oid: Mapping[str, Counter[_ResourceOwner]],
     witness_set: frozenset[str],
     exposed_int: dict[str, int],
     contested_exact: dict[str, Fraction],
@@ -482,7 +496,7 @@ def attribute_stream0_intervals(
     start_ns: int,
     terminal_ns: int,
     grants: Sequence[ObservedServiceGrant] = (),
-    causal_preds: Mapping[str, Sequence[str]] | None = None,
+    causal_preds: Mapping[str, Sequence[str]] = MappingProxyType({}),
 ) -> StreamExposureResult:
     """[Cohesive-Pipeline] Assign every half-open ``[t0, t1)`` slice once via O((N+G) log(N+G)) sweep-line.
 
@@ -510,16 +524,16 @@ def attribute_stream0_intervals(
         )
         for iv in intervals
     ]
-    active_ivs = sorted(
-        (iv for iv in clamped if iv.end_ns > iv.start_ns),
-        key=lambda iv: (iv.start_ns, iv.end_ns, iv.ordinal, iv.occurrence_id),
-    )
+    def interval_order(iv: ObservedInterval) -> tuple[int, int, int, str]:
+        return iv.start_ns, iv.end_ns, iv.ordinal, iv.occurrence_id
+
+    active_ivs = sorted((iv for iv in clamped if iv.end_ns > iv.start_ns), key=interval_order)
     witness_set = _trace_stream0_witness_set(active_ivs, causal_preds)
     cuts_set: set[int] = {start_i, term_i}
     for iv in active_ivs:
         cuts_set.add(iv.start_ns)
         cuts_set.add(iv.end_ns)
-    clamped_grants: list[tuple[int, int, str, tuple[str, int | None], Fraction]] = []
+    clamped_grants: list[_ClampedGrant] = []
     for gr in grants:
         orig_lo = int(gr.start_ns)
         orig_hi = int(gr.end_ns)
@@ -533,9 +547,11 @@ def attribute_stream0_intervals(
             clamped_grants.append((lo, hi, gr.occurrence_id, (gr.resource, gr.owner), rate))
             cuts_set.add(lo)
             cuts_set.add(hi)
-    clamped_grants.sort(
-        key=lambda item: (item[0], item[1], item[2], item[3][0], -1 if item[3][1] is None else item[3][1])
-    )
+    def grant_order(item: _ClampedGrant) -> tuple[int, int, str, str, bool, int]:
+        lo, hi, occurrence, (row, owner), _ = item
+        return lo, hi, occurrence, row, owner.present, owner.value_or(0)
+
+    clamped_grants.sort(key=grant_order)
 
     cuts = sorted(cuts_set)
     idle_wait_ns = 0
@@ -545,9 +561,9 @@ def attribute_stream0_intervals(
     iv_heap: list[tuple[int, int]] = []
     gr_heap: list[tuple[int, int]] = []
     live_ivs: dict[int, ObservedInterval] = {}
-    live_oid_counts: Counter = Counter()
-    live_grants_by_res: dict[tuple[str, int | None], dict[int, tuple[str, Fraction]]] = defaultdict(dict)
-    live_res_by_oid: dict[str, Counter] = defaultdict(Counter)
+    live_oid_counts: Counter[str] = Counter()
+    live_grants_by_res: dict[_ResourceOwner, dict[int, tuple[str, Fraction]]] = defaultdict(dict)
+    live_res_by_oid: dict[str, Counter[_ResourceOwner]] = defaultdict(Counter)
 
     for lo, hi in zip(cuts, cuts[1:]):
         dt = hi - lo
@@ -611,10 +627,10 @@ def attribute_stream0_intervals(
         if dur - exposed[iv.occurrence_id] <= 0 or not ov:
             masked_by[iv.occurrence_id] = ""
             continue
-        ordered = sorted(ov.items(), key=lambda item: (-item[1], item[0]))
-        top_lbl, top_ov = ordered[0]
-        if len(ordered) > 1 and ordered[1][1] > top_ov * SECONDARY_MASKER_SHARE:
-            masked_by[iv.occurrence_id] = f"{top_lbl} + {ordered[1][0]}"[:MAX_MASKED_LABEL_LEN]
+        ordered = sorted((-weight, label) for label, weight in ov.items())
+        top_ov, top_lbl = ordered[0]
+        if len(ordered) > 1 and -ordered[1][0] > -top_ov * SECONDARY_MASKER_SHARE:
+            masked_by[iv.occurrence_id] = f"{top_lbl} + {ordered[1][1]}"[:MAX_MASKED_LABEL_LEN]
         else:
             masked_by[iv.occurrence_id] = top_lbl[:MAX_MASKED_LABEL_LEN]
 
@@ -630,24 +646,24 @@ def attribute_stream0_intervals(
     )
 
 
-def _short_exposed_label(node: Any) -> str:
-    fam = str(getattr(node, "family", "") or "").lower()
-    rec = str(getattr(node, "recipe", "") or "").lower()
+def _short_exposed_label(node: OperatorExportRow) -> str:
+    fam = node.family.lower()
+    rec = node.recipe.lower()
     if fam in {"grouped_moe", "mc2", "fused_moe_mc2", "moe"} or "megamoe" in rec or "dispatch_ffn_combine" in rec:
         return "MoE Routed GMM / MegaMoE"
     if fam in {"allgather", "all_gather"}:
         return "Collective AllGather"
     if fam in {"indexer", "index_pool"}:
         return "Sparse Indexer"
-    role = str(getattr(node, "logical_role", "") or getattr(node, "ascend_kernel", "") or getattr(node, "op_id", ""))
+    role = node.logical_role or node.ascend_kernel or node.op_id
     return role[:MAX_MASKED_LABEL_LEN]
 
 
 def attribute_engine_exposure(
-    nodes: Sequence[Any],
+    nodes: Sequence[OperatorExportRow],
     intervals_us: Sequence[tuple[float, float]],
-    observer: ServiceGrantObserver | None,
-    causal_preds: Mapping[int, tuple[int, ...]] | None,
+    observer: Slot[ServiceGrantObserver],
+    causal_preds: Mapping[int, tuple[int, ...]],
     step_span_us: float,
     *,
     step_start_ns: int = 0,
@@ -665,20 +681,19 @@ def attribute_engine_exposure(
         s_us, e_us = intervals_us[idx]
         s_ns = max(0, min(term_ns, int(round(float(s_us) * NS_PER_US))))
         e_ns = max(s_ns, min(term_ns, int(round(float(e_us) * NS_PER_US))))
-        occ = getattr(node, "occurrence", None)
         obs_intervals.append(ObservedInterval(
             occurrence_id=node_ids[idx],
-            stream=str(getattr(node, "stream", "main") or "main"),
-            stream_index=int(getattr(node, "stream_index", 0) or 0),
+            stream=node.stream or "main",
+            stream_index=node.stream_index,
             start_ns=s_ns,
             end_ns=e_ns,
-            ordinal=int(getattr(node, "ordinal", idx) or idx),
+            ordinal=node.ordinal or idx,
             label=_short_exposed_label(node),
-            replica=int(getattr(occ, "replica", 0) or 0),
+            replica=node.occurrence.replica,
         ))
     obs_grants = (
-        observer.to_observed_grants(node_ids, step_start_ns=step_start_ns)
-        if observer is not None else ()
+        observer.value.to_observed_grants(node_ids, step_start_ns=step_start_ns)
+        if observer.present else ()
     )
     preds_str = (
         {
@@ -686,7 +701,7 @@ def attribute_engine_exposure(
             for k, v in causal_preds.items()
             if 0 <= k < n
         }
-        if causal_preds else None
+        if causal_preds else {}
     )
     res = attribute_stream0_intervals(
         obs_intervals, start_ns=0, terminal_ns=term_ns,
@@ -701,54 +716,21 @@ def attribute_engine_exposure(
 class _Scope:
     start_ms: float
     inputs: tuple[ExposedClocks, ...] = ()
-    events: dict[Any, ExposedClocks] = field(default_factory=dict)
-    event_time: dict[Any, float] = field(default_factory=dict)
-    metadata: dict[Any, dict[str, Any]] = field(default_factory=dict)
-    releases: dict[Any, tuple[ExposedClocks, ...]] = field(default_factory=dict)
-    refcounts: Counter = field(default_factory=Counter)
-    evicted: set[Any] = field(default_factory=set)
+    events: dict[Hashable, ExposedClocks] = field(default_factory=dict)
+    event_time: dict[Hashable, float] = field(default_factory=dict)
+    releases: dict[Hashable, tuple[ExposedClocks, ...]] = field(default_factory=dict)
+    refcounts: Counter[Hashable] = field(default_factory=Counter)
+    evicted: set[Hashable] = field(default_factory=set)
     evicted_overflow: bool = False
     service: ExposedClocks = field(default_factory=lambda: ExposedClocks(0.0, 0.0, 0.0, 0.0))
     control_ms: float = 0.0
     opaque_control_ms: float = 0.0
-    terminals: list[Any] = field(default_factory=list)
-    periodic_delta: ExposedClocks | None = None
+    terminals: list[Hashable] = field(default_factory=list)
     periodic_repeats: int = 0
 
 
-def _clock_for_declaration(declaration: Any) -> tuple[ExposedClocks, float, float]:
-    if isinstance(declaration, StageDescriptor):
-        control, opaque = declaration.control_ms, declaration.opaque_control_ms
-    elif isinstance(declaration, Mapping):
-        serial_after = tuple(declaration.get("serial_after", ()) or ())
-        del serial_after
-        role = str(declaration.get("role", ROLE_CONTROL))
-        cube = float(declaration.get("cube_ms", 0.0) or 0.0)
-        vector = float(declaration.get("vector_ms", 0.0) or 0.0)
-        memory = float(declaration.get("memory_ms", 0.0) or 0.0)
-        communication = float(declaration.get("communication_ms", 0.0) or 0.0)
-        control = float(declaration.get("control_ms", 0.0) or 0.0)
-        opaque = float(declaration.get("opaque_control_ms", 0.0) or 0.0)
-        if role == ROLE_COUPLED:
-            clocks = roofline_clocks(cube_ms=cube, vector_ms=vector,
-                                     memory_ms=memory,
-                                     communication_ms=communication)
-        elif role == ROLE_CUBE:
-            clocks = cube_clocks(cube)
-        elif role == ROLE_VECTOR:
-            clocks = vector_clocks(vector)
-        elif role == ROLE_MEMORY:
-            clocks = memory_clocks(memory)
-        elif role == ROLE_COMMUNICATION:
-            clocks = communication_clocks(communication)
-        else:
-            clocks = vector_clocks(vector)
-        clocks, control, opaque = bind_interval(
-            interval=IntervalClocks(clocks), control_ms=control,
-            opaque_control_ms=opaque)
-        return clocks, control, opaque
-    else:
-        raise ModelingError("exposed_observer_declaration_unsupported")
+def _clock_for_declaration(declaration: StageDescriptor) -> tuple[ExposedClocks, float, float]:
+    control, opaque = declaration.control_ms, declaration.opaque_control_ms
     role = declaration.role
     if role == ROLE_COUPLED:
         clocks = roofline_clocks(
@@ -771,17 +753,18 @@ def _clock_for_declaration(declaration: Any) -> tuple[ExposedClocks, float, floa
     return clocks, control, opaque
 
 
-def _edge_keys(after: Any) -> tuple[Any, ...]:
+_Edges = Hashable | Iterable[Hashable]
+_ScopeInputs = Mapping[Hashable, ExposedClocks] | Sequence[ExposedClocks] | ExposedClocks
+
+
+def _edge_keys(after: _Edges) -> tuple[Hashable, ...]:
     if after is None:
         return ()
     if isinstance(after, (str, bytes)):
         return (after,)
-    if isinstance(after, Mapping):
-        return tuple(after.keys())
-    try:
+    if isinstance(after, Iterable):
         return tuple(after)
-    except TypeError:
-        return (after,)
+    return (after,)
 
 
 class ExposedObserver:
@@ -791,26 +774,26 @@ class ExposedObserver:
         self,
         *,
         max_events: int = MAX_EVENTS,
-        observed_replicas: Sequence[int] | None = None,
+        observed_replicas: Slot[Sequence[int]] = EMPTY_SLOT,
     ) -> None:
         self.max_events = max(1, int(max_events))
-        self.observed_replicas: frozenset[int] | None = (
-            frozenset(int(r) for r in observed_replicas)
-            if observed_replicas is not None else None
+        self.observed_replicas = (
+            Slot.of(frozenset(int(r) for r in observed_replicas.value))
+            if observed_replicas.present else EMPTY_SLOT
         )
-        self._scopes: dict[Any, _Scope] = {}
-        self._active: Any = None
+        self._scopes: dict[Hashable, _Scope] = {}
+        self._active: Slot[Hashable] = EMPTY_SLOT
         self._intervals: list[ObservedInterval] = []
         self._grants: list[ObservedServiceGrant] = []
-        self._peer_ready_ms: dict[Any, float] = {}
-        self._peer_counts: Counter = Counter()
+        self._peer_ready_ms: dict[Hashable, float] = {}
+        self._peer_counts: Counter[Hashable] = Counter()
         self.filtered_occurrences: int = 0
 
     def should_retain_replica(self, replica: int) -> bool:
         """True if full per-occurrence records are retained for ``replica``."""
-        return self.observed_replicas is None or int(replica) in self.observed_replicas
+        return not self.observed_replicas.present or int(replica) in self.observed_replicas.value
 
-    def record_peer_readiness(self, join_key: Any, replica: int, ready_ms: float) -> None:
+    def record_peer_readiness(self, join_key: Hashable, replica: int, ready_ms: float) -> None:
         """Retain only lightweight collective peer readiness for non-observed replicas."""
         del replica
         prev = self._peer_ready_ms.get(join_key)
@@ -819,10 +802,11 @@ class ExposedObserver:
             self._peer_ready_ms[join_key] = val
         self._peer_counts[join_key] += 1
 
-    def collective_peer_ready_ms(self, join_key: Any) -> float | None:
-        return self._peer_ready_ms.get(join_key)
+    def collective_peer_ready_ms(self, join_key: Hashable) -> Slot[float]:
+        value = self._peer_ready_ms.get(join_key)
+        return EMPTY_SLOT if value is None else Slot.of(value)
 
-    def collective_peer_count(self, join_key: Any) -> int:
+    def collective_peer_count(self, join_key: Hashable) -> int:
         return int(self._peer_counts.get(join_key, 0))
 
     def record_interval(self, interval: ObservedInterval) -> bool:
@@ -844,7 +828,7 @@ class ExposedObserver:
         *,
         start_ns: int,
         terminal_ns: int,
-        causal_preds: Mapping[str, Sequence[str]] | None = None,
+        causal_preds: Mapping[str, Sequence[str]] = MappingProxyType({}),
     ) -> StreamExposureResult:
         """Compute exact conserved Stream 0 exposed attribution over recorded intervals."""
         return attribute_stream0_intervals(
@@ -855,9 +839,9 @@ class ExposedObserver:
             causal_preds=causal_preds,
         )
 
-    def begin_scope(self, scope_id: Any, start_ms: float, inputs: Any = ()) -> None:
+    def begin_scope(self, scope_id: Hashable, start_ms: float, inputs: _ScopeInputs = ()) -> None:
         clocks: tuple[ExposedClocks, ...] = ()
-        seeded: dict[Any, ExposedClocks] = {}
+        seeded: dict[Hashable, ExposedClocks] = {}
         if isinstance(inputs, Mapping):
             seeded = {key: value for key, value in inputs.items()
                       if isinstance(value, ExposedClocks)}
@@ -868,26 +852,26 @@ class ExposedObserver:
         elif isinstance(inputs, ExposedClocks):
             clocks = (inputs,)
         self._scopes[scope_id] = _Scope(float(start_ms), clocks, events=seeded)
-        self._active = scope_id
+        self._active = Slot.of(scope_id)
         if len(self._scopes) > MAX_SCOPES:
             oldest = next(iter(self._scopes))
             if oldest != scope_id:
                 self._scopes.pop(oldest, None)
 
-    def _scope(self, scope_id: Any | None = None) -> _Scope:
-        key = self._active if scope_id is None else scope_id
-        if key not in self._scopes:
-            raise ModelingError(f"exposed_observer_scope_unknown:{key}")
-        return self._scopes[key]
+    def _scope(self, scope_id: Slot[Hashable] = EMPTY_SLOT) -> _Scope:
+        key = scope_id if scope_id.present else self._active
+        if not key.present or key.value not in self._scopes:
+            raise ModelingError(f"exposed_observer_scope_unknown:{(key.value if key.present else None)}")
+        return self._scopes[key.value]
 
-    def _check_not_evicted(self, scope: _Scope, keys: tuple[Any, ...]) -> None:
+    def _check_not_evicted(self, scope: _Scope, keys: tuple[Hashable, ...]) -> None:
         for key in keys:
             if key in scope.events:
                 continue
             if key in scope.evicted or scope.evicted_overflow:
                 raise ModelingError(f"exposed_observer_evicted_predecessor:{key}")
 
-    def _evict_if_needed(self, scope: _Scope, *, protect: Any) -> None:
+    def _evict_if_needed(self, scope: _Scope, *, protect: Hashable) -> None:
         if len(scope.events) <= self.max_events:
             return
         for require_resolved in (True, False):
@@ -905,14 +889,13 @@ class ExposedObserver:
                     return
                 scope.events.pop(old_key, None)
                 scope.event_time.pop(old_key, None)
-                scope.metadata.pop(old_key, None)
                 if len(scope.evicted) < MAX_EVENTS:
                     scope.evicted.add(old_key)
                 else:
                     scope.evicted_overflow = True
 
-    def on_submit(self, event: Any, *, after: Any = (), release: Any = (),
-                 declaration: Any = None) -> None:
+    def on_submit(self, event: Hashable, *, after: _Edges = (), release: _Edges = (),
+                 declaration: StageDescriptor) -> None:
         scope = self._scope()
         after_keys = _edge_keys(after)
         self._check_not_evicted(scope, after_keys)
@@ -934,7 +917,7 @@ class ExposedObserver:
 
     def on_service_interval(
         self, *, start_ms: float, end_ms: float, services: Mapping[str, float],
-        offered_capacities: Mapping[str, float], blockers: Any = (),
+        offered_capacities: Mapping[str, float], blockers: Iterable[str] = (),
     ) -> IntervalClocks:
         if end_ms < start_ms:
             raise ModelingError("exposed_observer_interval_regressed")
@@ -956,7 +939,7 @@ class ExposedObserver:
             scope.service.cube_ms + clocks.cube_ms)
         return interval
 
-    def on_resolve(self, event: Any, *, after: Any = (), moment_ms: float) -> ExposedClocks:
+    def on_resolve(self, event: Hashable, *, after: _Edges = (), moment_ms: float) -> ExposedClocks:
         scope = self._scope()
         after_keys = _edge_keys(after)
         self._check_not_evicted(scope, (event, *after_keys))
@@ -974,33 +957,21 @@ class ExposedObserver:
         self._evict_if_needed(scope, protect=event)
         return clocks
 
-    def release(self, event: Any) -> None:
+    def release(self, event: Hashable) -> None:
         scope = self._scope()
         self._check_not_evicted(scope, (event,))
         clock = scope.events.get(event)
         if clock is not None:
             scope.releases[event] = (clock,)
 
-    def on_periodic_skip(self, *, correspondence: Any, repeat: int,
-                         clock_delta: Any) -> None:
+    def on_periodic_skip(self, *, correspondence: Mapping[Hashable, Hashable] | Iterable[tuple[Hashable, Hashable]],
+                         repeat: int, clock_delta: ExposedClocks) -> None:
         if isinstance(repeat, bool) or not isinstance(repeat, int) or repeat < 1:
             raise ModelingError("exposed_observer_repeat_invalid")
         scope = self._scope()
-        if isinstance(clock_delta, ExposedClocks):
-            delta = clock_delta
-        elif isinstance(clock_delta, Mapping):
-            delta = ExposedClocks(
-                float(clock_delta.get("all_ms", 0.0)),
-                float(clock_delta.get("without_communication_ms", 0.0)),
-                float(clock_delta.get("compute_ms", 0.0)),
-                float(clock_delta.get("cube_ms", 0.0)))
-        else:
-            delta = ExposedClocks(float(clock_delta), float(clock_delta),
-                                  float(clock_delta), float(clock_delta))
         scaled = ExposedClocks(
-            delta.all_ms * repeat, delta.without_communication_ms * repeat,
-            delta.compute_ms * repeat, delta.cube_ms * repeat)
-        scope.periodic_delta = scaled
+            clock_delta.all_ms * repeat, clock_delta.without_communication_ms * repeat,
+            clock_delta.compute_ms * repeat, clock_delta.cube_ms * repeat)
         scope.periodic_repeats = repeat
         pairs = correspondence.items() if isinstance(correspondence, Mapping) else correspondence
         for source, target in pairs:
@@ -1014,8 +985,8 @@ class ExposedObserver:
                     clock.compute_ms + scaled.compute_ms,
                     clock.cube_ms + scaled.cube_ms)
 
-    def finish_scope(self, scope_id: Any, terminal: Any) -> dict[str, Any]:
-        scope = self._scope(scope_id)
+    def finish_scope(self, scope_id: Hashable, terminal: _Edges) -> ExposedBreakdown | JsonObject:
+        scope = self._scope(Slot.of(scope_id))
         terminals = _edge_keys(terminal)
         self._check_not_evicted(scope, terminals)
         terminal_clocks = [scope.events[key] for key in terminals
@@ -1036,20 +1007,20 @@ class ExposedObserver:
             scope.periodic_repeats)
         return result
 
-    def scope_events(self, scope_id: Any) -> dict[Any, ExposedClocks]:
-        return dict(self._scope(scope_id).events)
+    def scope_events(self, scope_id: Hashable) -> dict[Hashable, ExposedClocks]:
+        return dict(self._scope(Slot.of(scope_id)).events)
 
     def program_scope(
-        self, scope_id: Any, start_ms: float, descriptors: Sequence[Any],
-        *, inputs: Any = (),
-    ) -> Any:
+        self, scope_id: Hashable, start_ms: float, descriptors: Sequence[StageDescriptor],
+        *, inputs: _ScopeInputs = (),
+    ) -> Slot[str]:
         """Drive a serial program's declared descriptors for a compact scope."""
         self.begin_scope(scope_id, start_ms, inputs)
-        previous: tuple[Any, ...] = ()
-        terminal: Any = None
+        previous: tuple[Hashable, ...] = ()
+        terminal: Slot[str] = EMPTY_SLOT
         for index, descriptor in enumerate(descriptors):
             event = f"{scope_id}:stage{index}"
             self.on_submit(event, after=previous, declaration=descriptor)
             previous = (event,)
-            terminal = event
+            terminal = Slot.of(event)
         return terminal

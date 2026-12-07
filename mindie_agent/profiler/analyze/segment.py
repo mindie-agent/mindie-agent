@@ -47,8 +47,18 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from mindie_agent.core.io import read_text_utf8
+from mindie_agent.contracts.capture_evidence import CaptureEvidence
+from mindie_agent.core.io import read_text_utf8_sig
 from mindie_agent.profiler.sources import _dfx_trace
+from mindie_agent.profiler.sources.capture_bundle import (
+    auxiliary_input,
+    bind_rank_file,
+    capture_root,
+    is_kernel_csv,
+    kernel_csv_candidates,
+    numbered_csv_rank,
+    read_capture_evidence,
+)
 from mindie_agent.profiler.sources.events import (
     ClockDomain,
     Event,
@@ -106,6 +116,9 @@ class RankSource:
     csv_candidates: tuple[str, ...] = ()
     trace_candidates: tuple[str, ...] = ()
     trace_path: str | None = None
+    physical_device: int | None = None
+    local_rank: int | None = None
+    replica: int | None = None
 
     @property
     def path(self) -> str | None:
@@ -254,16 +267,7 @@ def find_db_candidates(rank_dir: Path | str) -> list[Path]:
 def find_csv_discovery_candidates(rank_dir: Path | str) -> list[Path]:
     """Return every CSV candidate (all layouts) for inventory/discovery."""
     base_dir = Path(rank_dir)
-    found = [
-        candidate
-        for candidate in (
-            base_dir / "kernel_details.csv",
-            base_dir / _OUTPUT_DIR / "kernel_details.csv",
-            base_dir / "kernel_details.csv.gz",
-            base_dir / _OUTPUT_DIR / "kernel_details.csv.gz",
-        )
-        if candidate.is_file()
-    ]
+    found = [*kernel_csv_candidates(base_dir), *kernel_csv_candidates(base_dir / _OUTPUT_DIR)]
     mindstudio = find_mindstudio_csv_candidates(base_dir)
     found.extend(mindstudio["op_summary"])
     found.extend(mindstudio["task_time"])
@@ -278,16 +282,10 @@ def find_csv_candidates(rank_dir: Path | str) -> list[Path]:
     layouts exist the caller must disambiguate explicitly.
     """
     base_dir = Path(rank_dir)
-    classic = [
-        candidate
-        for candidate in (
-            base_dir / "kernel_details.csv",
-            base_dir / _OUTPUT_DIR / "kernel_details.csv",
-            base_dir / "kernel_details.csv.gz",
-            base_dir / _OUTPUT_DIR / "kernel_details.csv.gz",
-        )
-        if candidate.is_file()
-    ]
+    classic = [path for directory in (base_dir, base_dir / _OUTPUT_DIR)
+               for path in kernel_csv_candidates(directory) if numbered_csv_rank(path) is None]
+    standard = [path for path in classic if path.name in {"kernel_details.csv", "kernel_details.csv.gz"}]
+    classic = standard or classic
     mindstudio = find_mindstudio_csv_candidates(base_dir)
     selected = mindstudio["op_summary"] or mindstudio["task_time"]
     return sorted(set(classic + selected), key=str)
@@ -340,14 +338,26 @@ def _source_for_dir(
     boundary = stop_at if stop_at is not None else _bundle_root_for_leaf(rank_dir)
     rank_id = infer_rank_id(rank_dir, ordinal, stop_at=boundary)
     rank_index = infer_rank_index(rank_dir, stop_at=boundary)
-    db_path, db_notes, db_candidates = _find_db(rank_dir, allow_analysis=(source == "db"))
-    csv_candidates = find_csv_candidates(rank_dir)
-    csv_path = csv_candidates[0] if len(csv_candidates) == 1 else None
-    trace_candidates = find_trace_candidates(rank_dir)
-    notes = db_notes
-    if len(csv_candidates) > 1:
-        notes = notes + (f"{len(csv_candidates)} CSV candidates; pass one explicitly",)
     if explicit_file is not None:
+        if problem := auxiliary_input(explicit_file):
+            raise ProfilerUsageError(f"{explicit_file.name}: {problem}")
+        numbered = numbered_csv_rank(explicit_file)
+        if numbered is not None:
+            label = _rank_label(rank_dir, stop_at=boundary)
+            if (label is not None and (_CANONICAL_RANK_DIR_RE.fullmatch(label[0].name) or _is_bundle_wrapper_dir(label[0].name))
+                    and rank_index != numbered):
+                raise ProfilerUsageError(f"{explicit_file.name}: file and directory rank disagree")
+            rank_id, rank_index = f"rank_{numbered}", numbered
+    trace_candidates = find_trace_candidates(rank_dir)
+    if explicit_file is None:
+        db_path, db_notes, db_candidates = _find_db(rank_dir, allow_analysis=(source == "db"))
+        csv_candidates = find_csv_candidates(rank_dir)
+        csv_path = csv_candidates[0] if len(csv_candidates) == 1 else None
+        notes = db_notes
+        if len(csv_candidates) > 1:
+            notes += (f"{len(csv_candidates)} CSV candidates; pass one explicitly",)
+    else:
+        db_notes = notes = ()
         filename = explicit_file.name.lower()
         if filename.endswith((".db", ".sqlite")):
             db_path, csv_path = explicit_file, None
@@ -461,7 +471,8 @@ def _chrome_device(row):
     )
 
 
-def iter_chrome_rows(path, *, timeout_s: float, max_rows: int):
+def iter_chrome_rows(path, *, timeout_s: float, max_rows: int,
+                     trace_metadata: dict[str, Any] | None = None):
     """Read indexed trace rows, counting every raw array entry."""
     path = Path(path)
     deadline = time.perf_counter() + max(0.1, timeout_s)
@@ -483,6 +494,13 @@ def iter_chrome_rows(path, *, timeout_s: float, max_rows: int):
                                 raise stream._error("duplicate traceEvents array")
                             found = True
                             yield from _indexed_trace_array(stream, path, max_rows, deadline)
+                        elif key == "profilingType":
+                            if stream.value() == "op":
+                                raise ProfilerSchemaError(
+                                    f"{path.name}: pipe timeline; supply an exported native device trace"
+                                )
+                        elif trace_metadata is not None and key in {"simulated", "clock_domain", "qualification"}:
+                            trace_metadata[key] = stream.value()
                         else:
                             stream.skip_value(deadline=deadline)
                         if stream.peek() != ",":
@@ -604,6 +622,9 @@ def _disambiguate_rank_sources(items: list[RankSource], root_path: Path) -> list
     if len(counts) == len(items):
         return items
 
+    scope_counts = Counter(
+        (_replica_scope(item, root_path), item.rank_id) for item in items
+    )
     scoped = sorted(
         ((_replica_scope(item, root_path), item) for item in items),
         key=lambda pair: (pair[0], pair[1].rank_index is None, pair[1].rank_index, pair[1].rank_dir),
@@ -613,14 +634,49 @@ def _disambiguate_rank_sources(items: list[RankSource], root_path: Path) -> list
         rank_id = item.rank_id
         if counts[rank_id] > 1:
             # Encode separators and punctuation so nested scopes work in a single filename.
-            rank_id = f"{quote(scope, safe='', errors='surrogatepass')}{_RANK_SCOPE_SEPARATOR}{rank_id}"
+            encoded_scope = quote(scope, safe='', errors='surrogatepass')
+            if scope_counts[scope, rank_id] > 1 and item.physical_device is not None:
+                encoded_scope = f"{encoded_scope}~device_{item.physical_device}"
+            rank_id = f"{encoded_scope}{_RANK_SCOPE_SEPARATOR}{rank_id}"
         if rank_id in resolved:
             raise ProfilerUsageError(
                 f"duplicate rank id {item.rank_id!r} in scope {scope!r}: "
                 f"{resolved[rank_id].rank_dir} and {item.rank_dir}; pass an explicit source"
             )
         resolved[rank_id] = replace(item, rank_id=rank_id, rank_index=index)
-    return list(resolved.values())
+    ordered = list(resolved.values())
+    if all(item.physical_device is not None for item in ordered):
+        devices = {item.physical_device for item in ordered}
+        if len(devices) == len(ordered):
+            return [replace(item, rank_index=item.physical_device)
+                    for item in sorted(ordered, key=lambda item: item.physical_device)]
+    return ordered
+
+
+def _bind_sources(items: list[RankSource], root: Path) -> list[RankSource]:
+    declarations: dict[Path, CaptureEvidence] = {}
+    bound = []
+    for item in items:
+        physical_device, declaration = None, None
+        if item.csv_path is not None and item.kind == "csv":
+            path = Path(item.csv_path)
+            owner = capture_root(path)
+            if owner not in declarations:
+                declarations[owner] = read_capture_evidence(owner)
+            physical_device, declaration = bind_rank_file(path, declarations[owner])
+        explicit_replica = re.match(r"dp(\d+)_pp\d+_tp(\d+)_", item.rank_id)
+        local_rank = item.rank_index
+        replica = None
+        if declaration is not None:
+            replica = declaration.replica
+            if declaration.local_rank is not None:
+                local_rank = declaration.local_rank
+        if explicit_replica is not None and replica is None:
+            replica = int(explicit_replica[1])
+        if explicit_replica is not None and (declaration is None or declaration.local_rank is None):
+            local_rank = int(explicit_replica[2])
+        bound.append(replace(item, physical_device=physical_device, local_rank=local_rank, replica=replica))
+    return _disambiguate_rank_sources(bound, root)
 
 
 def discover_rank_sources(
@@ -645,7 +701,7 @@ def discover_rank_sources(
         item = _source_for_dir(rank_dir, ordinal=0, source=source, explicit_file=root_path)
         if item is None:
             raise ProfilerUsageError(f"no usable {source} source at {root_path}")
-        return [item]
+        return _bind_sources([item], rank_dir.resolve())
     root_path = root_path.resolve()
     if root_path.name in {_OUTPUT_DIR, MINDSTUDIO_OUTPUT_DIR}:
         root_path = root_path.parent
@@ -665,12 +721,13 @@ def discover_rank_sources(
         item = _source_for_dir(root_path, ordinal=0, source=source)
         if item is None:
             raise ProfilerUsageError(f"no usable {source} source under {root_path}")
-        return [item]
+        return _bind_sources([item], root_path)
 
     if source == "trace" and find_trace_candidates(root_path):
         item = _source_for_dir(root_path, ordinal=0, source=source)
         if item is not None:
             return [item]
+    numbered_paths: list[Path] = []
     worker_paths: list[Path] = []
     discovered: list[Path] = []
     seen: set[Path] = set()
@@ -684,12 +741,15 @@ def discover_rank_sources(
         current_path = Path(current)
         if source in {"auto", "trace"}:
             worker_paths.extend(current_path / name for name in filenames if WORKER_SUMMARY.fullmatch(name))
+        if source in {"auto", "csv"}:
+            numbered_paths.extend(current_path / name for name in filenames
+                                  if numbered_csv_rank(Path(name)) is not None)
         has_trace = any(
             name.startswith("trace_view") and name.endswith(".json") for name in filenames
         )
         has_parsed_trace |= has_trace
         has_db = any(is_capture_db_name(name) or (include_analysis and is_analysis_db_name(name)) for name in filenames)
-        has_csv = any(name in filenames for name in ("kernel_details.csv", "kernel_details.csv.gz"))
+        has_csv = any(is_kernel_csv(name) and numbered_csv_rank(Path(name)) is None for name in filenames)
         has_mindstudio = MINDSTUDIO_OUTPUT_DIR in dirnames or any(
             (name.startswith("op_summary_") or name.startswith("task_time_")) and name.endswith(".csv")
             for name in filenames
@@ -724,7 +784,7 @@ def discover_rank_sources(
             )
             has_parsed_trace |= output_has_trace
             if (
-                any(name in output_names for name in ("kernel_details.csv", "kernel_details.csv.gz"))
+                any(is_kernel_csv(name) and numbered_csv_rank(Path(name)) is None for name in output_names)
                 or any(is_capture_db_name(name) or is_analysis_db_name(name) for name in output_names)
                 or (source == "trace" and output_has_trace)
             ):
@@ -742,6 +802,11 @@ def discover_rank_sources(
         )
         is not None
     ]
+    items.extend(
+        _source_for_dir(path.parent, ordinal=0, source=source,
+                        explicit_file=path, stop_at=root_path)
+        for path in sorted(numbered_paths)
+    )
     if not items and worker_paths and source in {"auto", "trace"}:
         items = [_json_source(path, "", None) for path in sorted(worker_paths)]
     if not items:
@@ -750,7 +815,7 @@ def discover_rank_sources(
             f"no kernel_details.csv, mindstudio op_summary/task_time CSV, or "
             f"{_DB_GLOB}/msprof_*.db, trace, or worker summary found under {root_path} for source={source}"
         )
-    return _disambiguate_rank_sources(items, root_path)
+    return _bind_sources(items, root_path)
 
 
 def resolve_ranks(sources: Sequence[RankSource], selected: Iterable[str] | None) -> list[RankSource]:
@@ -785,6 +850,20 @@ def resolve_ranks(sources: Sequence[RankSource], selected: Iterable[str] | None)
         )
     unique: dict[str, RankSource] = {item.rank_id: item for item in resolved}
     return list(unique.values())
+
+
+@dataclass(frozen=True, slots=True)
+class CaptureBundle:
+    evidence: CaptureEvidence
+    ranks: tuple[RankSource, ...]
+
+
+def resolve_capture(
+    root: str | Path, *, source: str = "auto", ranks: Iterable[str] | None = None,
+) -> CaptureBundle:
+    """Bind capture declarations and validate the selected profiler ranks."""
+    sources = resolve_ranks(discover_rank_sources(root, source=source), ranks)
+    return CaptureBundle(read_capture_evidence(root), tuple(sources))
 
 
 def _to_ns(value: object, unit: str) -> int:
@@ -848,7 +927,7 @@ def load_steps_file(path: str | Path, *, unit: str = "us") -> list[Window]:
     source = Path(path)
     try:
         doc: Any = json.loads(
-            read_text_utf8(source), parse_float=Decimal)
+            read_text_utf8_sig(source), parse_float=Decimal)
     except FileNotFoundError as exc:
         raise ProfilerUsageError(f"steps file not found: {source}") from exc
     except json.JSONDecodeError as exc:

@@ -10,12 +10,9 @@
 
 """Regression coverage for the RB-1 profiler readers."""
 
-import sys
 from contextlib import closing
-from types import SimpleNamespace
 
 import pytest
-
 from mindie_agent.core.sqlite import open_database
 from mindie_agent.profiler.sources import _dfx_trace
 from mindie_agent.profiler.sources.events import ProfilerQueryError, ProfilerSchemaError, Window
@@ -26,55 +23,51 @@ from mindie_agent.profiler.sources.sources_trace_stream import iter_trace_events
 
 
 @pytest.mark.parametrize("root", ["{}", '{{"traceEvents":{}}}'])
-def test_trace_reports_corruption_after_yielding_a_prefix(tmp_path, monkeypatch, root):
-    def unexpected_reader(*args, **kwargs):
-        pytest.fail("Trace reader consulted ambient ijson")
-
-    monkeypatch.setitem(sys.modules, "ijson", SimpleNamespace(items=unexpected_reader))
-    integrity = []
-    monkeypatch.setattr(_dfx_trace, "record_integrity", lambda **values: integrity.append(values))
+def test_trace_reports_corruption_after_yielding_a_prefix(tmp_path, root):
+    _dfx_trace.reset()
     path = tmp_path / "trace.json"
     path.write_text(root.format('[{"name":"prefix"},]'), encoding="utf-8")
     events = iter_trace_events(path, chunk_bytes=4096)
     assert next(events) == {"name": "prefix"}
     with pytest.raises(ProfilerSchemaError, match="invalid JSON trace"):
         next(events)
-    assert integrity == [{"skipped_corrupt_lines": 1}]
+    assert _dfx_trace.get_state()["profiler_integrity"]["skipped_corrupt_lines"] == 1
 
 
 @pytest.mark.parametrize("root", ["{}", '{{"traceEvents":{}}}'])
-def test_trace_counts_non_objects_and_handles_split_exponents(tmp_path, monkeypatch, root):
-    integrity = []
-    monkeypatch.setattr(_dfx_trace, "record_integrity", lambda **values: integrity.append(values))
-    monkeypatch.setattr(_dfx_trace, "record_degraded", lambda *args: None)
+def test_trace_counts_non_objects_and_handles_split_exponents(tmp_path, root):
+    _dfx_trace.reset()
     path = tmp_path / "trace.json"
     prefix = root.split("{}")[0].replace("{{", "{") + "["
     padding = " " * (4096 - len(prefix) - len("1e"))
     path.write_text(root.format(f'[{padding}1e-4,null,{{"name":"object"}}]'), encoding="utf-8")
     assert list(iter_trace_events(path, chunk_bytes=4096)) == [{"name": "object"}]
-    assert [record["dropped_reasons"] for record in integrity] == [
-        ["non_object_trace_event:Decimal"],
-        ["non_object_trace_event:NoneType"],
+    state = _dfx_trace.get_state()
+    integrity = state["profiler_integrity"]
+    assert integrity["dropped_reasons"] == [
+        "non_object_trace_event:Decimal",
+        "non_object_trace_event:NoneType",
     ]
-    assert sum(record["dropped_records"] for record in integrity) == 2
+    assert integrity["dropped_records"] == 2
+    assert state["degraded"] is True
 
 
 @pytest.mark.parametrize("root", ["{}", '{{"traceEvents":{}}}'])
 @pytest.mark.parametrize("item", ['{"x":"éé"}', '"ééééé"'])
-def test_trace_enforces_utf8_byte_bound_even_with_buffered_items(tmp_path, monkeypatch, root, item):
+def test_trace_enforces_utf8_byte_bound_even_with_buffered_items(tmp_path, root, item):
     path = tmp_path / "trace.json"
     path.write_text(root.format(f"[{item}]"), encoding="utf-8")
-    integrity = []
-    monkeypatch.setattr(_dfx_trace, "record_integrity", lambda **values: integrity.append(values))
-    monkeypatch.setattr(_dfx_trace, "record_degraded", lambda *args: None)
+    _dfx_trace.reset()
     size = len(item.encode("utf-8"))
     assert list(iter_trace_events(path, max_value_bytes=size)) == (
         [{"x": "éé"}] if item.startswith("{") else []
     )
-    integrity.clear()
+    _dfx_trace.reset()
     with pytest.raises(ProfilerQueryError, match="byte bound"):
         list(iter_trace_events(path, max_value_bytes=size - 1))
-    assert integrity == [{"dropped_records": 1, "dropped_reasons": ["trace_value_too_large"]}]
+    integrity = _dfx_trace.get_state()["profiler_integrity"]
+    assert integrity["dropped_records"] == 1
+    assert integrity["dropped_reasons"] == ["trace_value_too_large"]
 
 
 @pytest.mark.parametrize(
@@ -87,10 +80,10 @@ def test_trace_enforces_utf8_byte_bound_even_with_buffered_items(tmp_path, monke
         ('{"traceEvents":{}}', "traceEvents must be an array"),
     ],
 )
-def test_trace_rejects_invalid_documents(tmp_path, monkeypatch, document, error):
+def test_trace_rejects_invalid_documents(tmp_path, document, error):
     path = tmp_path / "trace.json"
     path.write_text(document, encoding="utf-8")
-    monkeypatch.setattr(_dfx_trace, "record_integrity", lambda **values: None)
+    _dfx_trace.reset()
     with pytest.raises(ProfilerSchemaError, match=error):
         list(iter_trace_events(path))
 

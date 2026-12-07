@@ -115,7 +115,7 @@ def compare_native_files(
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog='python -m mindie_agent.profiler.compare.compare_acceptance',
+        prog="mindie profiler bench acceptance",
         description="Matched two-run C7/C2 acceptance or native ABI comparison; "
                     "consumes exported evidence only.",
         allow_abbrev=False,

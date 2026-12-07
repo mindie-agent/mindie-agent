@@ -31,12 +31,26 @@
 """
 from __future__ import annotations
 
+from collections.abc import Container, Sequence
+from typing import Literal, cast
+
 from .fusion import (
     SUBGRAPH_TYPES,
     subgraph_contract,
     subgraph_contract_scope,
 )
-from .vocabulary import DTYPES, native_tensor_contract, native_tensor_diagnostic
+from .vocabulary import (
+    DTYPES,
+    ContractDiagnostic,
+    ContractProjection,
+    ObservedContract,
+    TensorCapture,
+    TensorSlot,
+    TensorSlots,
+    _slot_dtype_layout,
+    native_tensor_contract,
+    native_tensor_diagnostic,
+)
 
 FIA_COMPACT_INPUT_COUNT = 7
 FIA_PAGED_INPUT_COUNTS = frozenset({7, 31})
@@ -87,7 +101,6 @@ MLA_PROLOG_OUTPUT_ARITIES = frozenset({7})
 # seven-input MLA ABI uses input 4 and retains query/key rotary tensors.
 _ARITIES = {
     "FusedInferAttentionScore": ({6, 7, 31}, {2}),
-    "ReshapeAndCacheNdKernel": ({5}, {2}),
     "ScatterPaKvCache": ({5, 8}, {2}),
     "KvRmsNormRopeCache": ({12}, {4}),
     "PagedCacheLoadNdKernel": ({7}, {2}),
@@ -113,7 +126,7 @@ _ARITIES.update({kind: ({MQSMLA_NATIVE_INPUT_COUNT}, {2}) for kind in ACLNN_MQSM
 ATTENTION_CACHE_TYPES = frozenset(_ARITIES) | {"PaMlaAttention"}
 
 
-def _dense_fia(inputs, outputs):
+def _dense_fia(inputs: TensorSlots, outputs: TensorSlots) -> ObservedContract | None:
     # Full FIA input14 is the block table; the compact six-slot export has
     # Q/K/V, mask, q lengths and kv lengths. The seventh compact slot is paged.
     dense = len(inputs) == 6 or (
@@ -130,7 +143,7 @@ def _dense_fia(inputs, outputs):
     return ("attention_active_qkv", "FusedInferAttentionScore", inputs[:3], outputs[:1])
 
 
-def _paged_fia(inputs, outputs):
+def _paged_fia(inputs: Sequence[TensorSlot], outputs: TensorSlots) -> ObservedContract | None:
     # attention_v1._get_fia_params views (pages, block, KVheads, dim) as
     # (pages, block, packed_width). Preserve the packed width without dividing
     # it by the query width: GQA's KV-head count is a separate caller argument.
@@ -151,7 +164,7 @@ def _paged_fia(inputs, outputs):
             query, tails, output, table[0][0])
 
 
-def _paged_mla_fia(inputs, outputs):
+def _paged_mla_fia(inputs: Sequence[TensorSlot], outputs: TensorSlots) -> ObservedContract | None:
     # mla_v1's BNSD_NBSD path preserves native axes rather than flattening them
     # into the GQA TND contract. Slot 6 is a rotary cache, never a block table.
     if len(inputs) not in FIA_PAGED_INPUT_COUNTS:
@@ -180,7 +193,7 @@ def _paged_mla_fia(inputs, outputs):
             (query, rope), tails, output, table[0][0])
 
 
-def fia_block_table_slot(row):
+def fia_block_table_slot(row: TensorCapture) -> int | None:
     """Identify table geometry without demanding unrelated auxiliary metadata.
 
     This selector does not export a tensor contract. Each required active slot
@@ -192,13 +205,15 @@ def fia_block_table_slot(row):
     arity = len(row.input_shapes)
     if arity not in FIA_PAGED_INPUT_COUNTS:
         return None
-    def slot(direction, index):
-        shapes = getattr(row, direction + "_shapes")
-        dtypes = getattr(row, direction + "_dtypes")
-        formats = getattr(row, direction + "_formats")
+
+    def slot(direction: Literal["input", "output"], index: int) -> TensorSlot | None:
+        shapes = row.input_shapes if direction == "input" else row.output_shapes
+        dtypes = row.input_dtypes if direction == "input" else row.output_dtypes
+        formats = row.input_formats if direction == "input" else row.output_formats
         if not shapes or any(index >= len(values) for values in (shapes, dtypes, formats)):
             return None
         return (shapes[index], DTYPES.get(dtypes[index], dtypes[index]), formats[index])
+
     output = slot("output", 0)
     if output is None:
         return None
@@ -208,29 +223,18 @@ def fia_block_table_slot(row):
                 (PAGED_FIA_FULL_TABLE_SLOT, MLA_FULL_REQUIRED_SLOTS, _paged_mla_fia),
                 (PAGED_FIA_FULL_TABLE_SLOT, PAGED_FIA_FULL_REQUIRED_SLOTS, _paged_fia))
     for table_index, required, validate in variants:
-        inputs = [None] * arity
+        inputs: list[TensorSlot | None] = [None] * arity
         for index in required:
             inputs[index] = slot("input", index)
-        if all(inputs[index] is not None for index in required) and validate(inputs, (output,)):
+        # Each validator reads only the slots in its matching required set.
+        if all(inputs[index] is not None for index in required) and validate(
+            cast(Sequence[TensorSlot], inputs), (output,)
+        ):
             return table_index
     return None
 
 
-def _reshape_cache(inputs, outputs):
-    key, value, key_cache, value_cache, slots = inputs
-    if (len(key[0]) != 3 or len(value[0]) != 3 or key[0] != value[0]
-            or len(key_cache[0]) != 4 or len(value_cache[0]) != 4
-            or key_cache[0][2:] != key[0][1:] or value_cache[0][2:] != value[0][1:]
-            or slots[0] != (key[0][0],) or slots[1] not in {"int32", "int64"}
-            or any(slot[2] != "ND" for slot in (*inputs, *outputs))
-            or outputs != (key_cache, value_cache)
-            or len({slot[1] for slot in (key, value, key_cache, value_cache)}) != 1):
-        return None
-    return ("kv_cache_store_active", "ReshapeAndCacheNdKernel", inputs[:2],
-            slots, tuple(slot[1:] for slot in (key_cache, value_cache)))
-
-
-def _scatter_cache(inputs, outputs):
+def _scatter_cache(inputs: TensorSlots, outputs: TensorSlots) -> ObservedContract | None:
     # CANN's operator graph orders key, keyCacheRef, slotMapping, value,
     # valueCacheRef, unlike the public PyTorch wrapper's argument order.
     key, key_cache, slots, value, value_cache = inputs[:5]
@@ -246,13 +250,13 @@ def _scatter_cache(inputs, outputs):
             ((key[0][0], key[1]), (value[0][0], value[1])), slots[0])
 
 
-def _nd_tensor(slot, rank, dtypes):
+def _nd_tensor(slot: TensorSlot, rank: int, dtypes: Container[str | None]) -> bool:
     shape, dtype, layout = slot
     return (len(shape) == rank and all(value > 0 for value in shape)
             and dtype in dtypes and layout == "ND")
 
 
-def _sparse_attention(kind, inputs, outputs):
+def _sparse_attention(kind: str, inputs: TensorSlots, outputs: TensorSlots) -> ObservedContract | None:
     floating = {"bf16", "fp16"}
     query, output = inputs[0], outputs[0]
     if (not _nd_tensor(query, SPARSE_ATTENTION_QUERY_RANK, floating) or output != query):
@@ -285,17 +289,18 @@ def _sparse_attention(kind, inputs, outputs):
     if compressed == empty:
         if inputs[6] != empty:
             return None
-        compressed_head = empty
+        compressed_head: TensorSlot = empty
     else:
         if (not _nd_tensor(compressed, SPARSE_ATTENTION_CACHE_RANK, floating)
                 or not _nd_tensor(inputs[6], 2, {"int32"})
-                or (compressed[0][2:], compressed[1:]) != (original[0][2:], original[1:])):
+                or (compressed[0][2:], _slot_dtype_layout(compressed))
+                != (original[0][2:], _slot_dtype_layout(original))):
             return None
         compressed_head = (compressed[0][2:], compressed[1], compressed[2])
     return ("sparse_attention_active", kind, (query,), (original_head, compressed_head), output)
 
 
-def _mqsmla_attention(kind, inputs, outputs):
+def _mqsmla_attention(kind: str, inputs: TensorSlots, outputs: TensorSlots) -> ObservedContract | None:
     query, output = inputs[0], outputs[0]
     empty = ((), None, None)
     if (not _nd_tensor(query, MQSMLA_QUERY_RANK, {"bf16"})
@@ -320,23 +325,23 @@ def _mqsmla_attention(kind, inputs, outputs):
         compressed_width = MQSMLA_COMPRESSED_ROW_BYTES
     if original[0][-2] != 1 or not _nd_tensor(table, 2, {"int32"}):
         return None
-    compressed_head = empty
+    compressed_head: TensorSlot = empty
     if (compressed != empty or compressed_table != empty
             or (kind in DSL_MQSMLA_KINDS and len(inputs) >= MQSMLA_COMPRESSED_INPUT_COUNT)):
         if (not _nd_tensor(compressed, MQSMLA_CACHE_RANK, {original[1]})
                 or compressed[0][-2:] != (1, compressed_width)
                 or not _nd_tensor(compressed_table, 2, {"int32"})):
             return None
-        compressed_head = (compressed[0][2:], *compressed[1:])
+        compressed_head = (compressed[0][2:], *_slot_dtype_layout(compressed))
     return ("sparse_attention_active", canonical_kind, (query,),
-            ((original[0][2:], *original[1:]), compressed_head), output)
+            ((original[0][2:], *_slot_dtype_layout(original)), compressed_head), output)
 
 
-def _attention_projection(row):
+def _attention_projection(row: TensorCapture) -> ContractProjection:
     native = native_tensor_contract(row)
     if native is None:
         return None, native_tensor_diagnostic(row)
-    inputs, outputs = native[2:]
+    _, _, inputs, outputs = native
     arity = _ARITIES.get(row.kind)
     if arity is None or len(inputs) not in arity[0] or len(outputs) not in arity[1]:
         return None, {"category": "contract_support_gap", "reason": "unsupported_native_tensor_slots",
@@ -354,8 +359,6 @@ def _attention_projection(row):
     if row.kind == "FusedInferAttentionScore":
         return (_dense_fia(inputs, outputs) or _paged_fia(inputs, outputs)
                 or _paged_mla_fia(inputs, outputs) or native), None
-    if row.kind == "ReshapeAndCacheNdKernel":
-        return _reshape_cache(inputs, outputs) or native, None
     if row.kind == "ScatterPaKvCache":
         return _scatter_cache(inputs, outputs) or native, None
     if row.kind in {"SparseFlashAttention", "SparseAttnSharedkv"}:
@@ -363,11 +366,11 @@ def _attention_projection(row):
     return native, None
 
 
-def observed_attention_contract(row):
+def observed_attention_contract(row: TensorCapture) -> ObservedContract | None:
     return _attention_projection(row)[0]
 
 
-def attention_contract_scope(row):
+def attention_contract_scope(row: TensorCapture) -> dict[str, object] | None:
     if row.kind in SUBGRAPH_TYPES:
         return subgraph_contract_scope(row)
     contract = observed_attention_contract(row)
@@ -417,14 +420,6 @@ def attention_contract_scope(row):
             "storage_boundary": "BNSD_query_NBSD_output_and_paged_rope_cache",
             "validated_capture_abi": "compact7:lengths3/table4/rope5_6; full31:lengths6/table14/rope24_25",
         }
-    if contract[0] == "kv_cache_store_active":
-        return {
-            **common, "kind": "active_cache_store_tensor_descriptors",
-            "compared": ["key_shape_dtype_format", "value_shape_dtype_format",
-                         "slot_mapping_shape_dtype_format", "cache_dtype_format"],
-            "not_compared": ["cache_capacity", "slot_mapping_values", "cache_block_size",
-                             "cache_mode", "compression_scalar_arguments"],
-        }
     if contract[0] == "kv_cache_store_active_elements":
         return {
             **common, "kind": "active_cache_store_elements",
@@ -457,7 +452,7 @@ def attention_contract_scope(row):
     }
 
 
-def attention_contract_diagnostic(row):
+def attention_contract_diagnostic(row: TensorCapture) -> ContractDiagnostic:
     _, issue = _attention_projection(row)
     if issue is not None:
         return issue

@@ -20,6 +20,7 @@ import os
 import stat
 import struct
 import sys
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -129,14 +130,19 @@ def _run_python_isolated_no_site(
     run_env.update({"TMPDIR": str(cwd), "TMP": str(cwd), "TEMP": str(cwd)})
     if env_overrides:
         run_env.update(env_overrides)
-    proc = run_owned(ProcessSpec(
-        (sys.executable, "-I", "-B", "-S", "-c", script),
-        Deadline.from_timeout(20.0),
-        cwd=cwd,
-        env_unset=tuple(os.environ),
-        env_overrides=tuple(run_env.items()),
-        stdin_bytes=json.dumps(payload).encode("utf-8") if payload is not None else None,
-    ))
+    # Keep the payload outside the working directory so fixture artifact checks
+    # still see only the files created by the payload itself.
+    with tempfile.TemporaryDirectory(dir=cwd.parent) as script_dir:
+        script_path = Path(script_dir) / "remote_payload.py"
+        script_path.write_text(script, encoding="utf-8", newline="\n")
+        proc = run_owned(ProcessSpec(
+            (sys.executable, "-I", "-B", "-S", str(script_path)),
+            Deadline.from_timeout(20.0),
+            cwd=cwd,
+            env_unset=tuple(os.environ),
+            env_overrides=tuple(run_env.items()),
+            stdin_bytes=json.dumps(payload).encode("utf-8") if payload is not None else None,
+        ))
     assert proc.exit_code == 0, (
         f"python3 -I -S failed (rc={proc.exit_code}): {proc.stderr.decode('utf-8', errors='replace')}"
     )
@@ -255,12 +261,16 @@ def test_remote_env_payload_executes_under_python_is_with_host_probe_and_rt18_fi
     (shm_dir / "hccl_old").write_bytes(b"stale")
     old_ts = time.time() - 3600
     os.utime(shm_dir / "hccl_old", (old_ts, old_ts))
+    cann_home = tmp_path / "toolkit"
+    cann_home.mkdir()
+    (cann_home / "version.cfg").write_text("Version=8.2.0\n", encoding="utf-8")
 
     proc, data = _run_python_isolated_no_site(
         build_remote_env_script(),
         {"check_shm": True, "shm_dir": str(shm_dir), "stale_after_sec": 900},
         cwd=tmp_path,
         env_overrides={
+            "ASCEND_TOOLKIT_HOME": str(cann_home),
             "ASCEND_LAUNCH_BLOCKING": "1",
             "HCCL_SOCKET_IFNAME": "eth0",
             "VLLM_API_KEY": "sk-must-not-leak-vllm",
@@ -287,6 +297,14 @@ def test_remote_env_payload_executes_under_python_is_with_host_probe_and_rt18_fi
     assert isinstance(probe, dict), "Remote env script must include 1-RTT host_probe dict"
     for field in ("is_container", "cann_env_sourced", "davinci_devices", "ulimit_nofile_soft"):
         assert field in probe, f"host_probe missing field {field!r}"
+    assert data["schema"] == "mindie-remote-env-probe/2"
+    assert probe["cann_home"] == str(cann_home)
+    assert probe["cann_env_sourced"] is True
+    assert probe["cann_version_files"][0] == "Version=8.2.0"
+    if sys.platform == "win32":
+        assert probe["ulimit_nofile_soft"] is None
+    else:
+        assert type(probe["ulimit_nofile_soft"]) is int
 
 
 @pytest.mark.tier1
@@ -350,7 +368,7 @@ def test_remote_checkpoint_payload_executes_under_python_is_with_dtype_parity(
     )
     _write_safetensors(
         model_dir / "model.safetensors",
-        {"model.layers.0.self_attn.q_proj.weight": ("BF16", [16, 16], b"\x00" * (16 * 16 * 2))},
+        {"model.layers.0.self_attn.q_proj.weight": ("BF16", [72, 16], b"\x00" * (72 * 16 * 2))},
     )
 
     _, data = _run_python_isolated_no_site(

@@ -28,40 +28,54 @@
 """
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Literal
 
-from mindie_agent.sim.catalog.companion_drafts import COMPANION_DRAFTS, DFlashScorer
-from mindie_agent.sim.catalog.draft import declare_native_auxiliary_plans
+from mindie_agent.sim.catalog.companion_drafts import COMPANION_DRAFTS, CompanionDraft
+from mindie_agent.sim.catalog.draft import declare_native_auxiliary_plans, declared_draft_for_method
 from mindie_agent.sim.catalog.draft_spec import (
     MTP_SPECULATIVE_METHOD_ALIASES,
-    NGRAM_CPU_PROVENANCE,
-    NO_DRAFT_PROVENANCE,
-    REAL_CHECKPOINT_PROVENANCE,
     SUPPORTED_SPECULATIVE_METHODS,
+    SpeculativeArchetype,
+    SpeculativeDraftProvenance,
     SpeculativeExecutionContract,
-    canonical_speculative_method,
+    draft_compatible_with_spec_method,
     is_mtp_speculative_method,
     is_supported_speculative_method,
 )
 from mindie_agent.sim.catalog.kimi import kimi_dspark_for_checkpoint
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import (
+    encode_json,
+    is_wire_null,
+    parse_json,
+    project_json,
+    wire_integer,
+)
 from mindie_agent.sim.schema.model import ModelSpec
-from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec
+from mindie_agent.sim.schema.model_types import (
+    AuxiliarySpec,
+    DFlashScorer,
+    DraftSpec,
+    LayerSequence,
+)
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.stack import (
     CaptureBucketRule,
     CaptureFallback,
     CaptureMode,
+    ManifestBinding,
     PostAcceptCommitSpec,
     StackTrack,
 )
+from mindie_agent.sim.schema.workload import normalize_speculative_method
 
 from .profiles import (
     A2_A3_INT_ONLY_FAMILIES,
+    _model_label,
     normalize_canonical_model,
     normalize_hw_family,
 )
@@ -96,6 +110,7 @@ DEFAULT_DSPARK_K = 5
 DSPARK_MIN_K = 3
 DSPARK_LONG_K = 7
 EAGLE3_DEFAULT_K = 3
+EAGLE3_MAX_K = 8
 EAGLE_DEFAULT_K = 2
 NGRAM_DEFAULT_K = 5
 DFLASH_DEFAULT_K = 7
@@ -134,7 +149,8 @@ _CUDAGRAPH_MODE_MAP: dict[str, CaptureMode] = {
     "EAGER": "none",
     "PIECEWISE": "piecewise",
     "FULL": "full",
-    "FULL_DECODE_ONLY": "full_decode_only",
+    "FULL_DECODE_ONLY": "decode_only_graph_capture",
+    "DECODE_ONLY_GRAPH_CAPTURE": "decode_only_graph_capture",
     "FULL_AND_PIECEWISE": "full_and_piecewise",
 }
 
@@ -152,7 +168,7 @@ class SpeculativeCompanion:
     max_speculative_tokens: int
     draft_tp_policy: str = "auto"
     draft_kv_dtype_on_fp8_target: str = ""
-    enforce_eager_draft: bool | None = None
+    enforce_eager_draft: Slot[bool] = EMPTY_SLOT
     requires_no_prefix_caching: bool = False
     prompt_lookup_max: int = 0
     draft_sample_method: str = ""
@@ -171,7 +187,7 @@ class SpeculativeCompanion:
                 return repo
         return self.draft_model
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "canonical_model": self.canonical_model,
             "method": self.method,
@@ -182,11 +198,11 @@ class SpeculativeCompanion:
             "max_speculative_tokens": self.max_speculative_tokens,
             "draft_tp_policy": self.draft_tp_policy,
             "draft_kv_dtype_on_fp8_target": self.draft_kv_dtype_on_fp8_target,
-            "enforce_eager_draft": self.enforce_eager_draft,
+            "enforce_eager_draft": self.enforce_eager_draft.value if self.enforce_eager_draft.present else JsonNull.NULL,
             "requires_no_prefix_caching": self.requires_no_prefix_caching,
             "prompt_lookup_max": self.prompt_lookup_max,
             "draft_sample_method": self.draft_sample_method,
-            "hw_draft_overrides": dict(self.hw_draft_overrides),
+            "hw_draft_overrides": {key: value for key, value in self.hw_draft_overrides},
             "pd_matching_spec_tokens": self.pd_matching_spec_tokens,
             "is_primary": self.is_primary,
             "doc_source": self.doc_source,
@@ -204,14 +220,14 @@ class ResolvedSpeculativeCompanion:
     method: str
     draft_model: str
     num_speculative_tokens: int
-    draft_tensor_parallel_size: int | None
+    draft_tensor_parallel_size: Slot[int]
     draft_kv_cache_dtype: str
-    speculative_config: dict[str, Any]
+    speculative_config: JsonObject
     alternatives: tuple[SpeculativeCompanion, ...]
     warnings: tuple[str, ...] = ()
-    block_scorer: DFlashScorer | None = None
+    block_scorer: Slot[DFlashScorer] = EMPTY_SLOT
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "canonical_model": self.canonical_model,
             "hw_family": self.hw_family,
@@ -219,10 +235,10 @@ class ResolvedSpeculativeCompanion:
             "draft_model": self.draft_model,
             "is_builtin": self.companion.is_builtin,
             "num_speculative_tokens": self.num_speculative_tokens,
-            "draft_tensor_parallel_size": self.draft_tensor_parallel_size,
+            "draft_tensor_parallel_size": self.draft_tensor_parallel_size.value if self.draft_tensor_parallel_size.present else JsonNull.NULL,
             "draft_kv_cache_dtype": self.draft_kv_cache_dtype,
             "speculative_config": dict(self.speculative_config),
-            "block_scorer": asdict(self.block_scorer) if self.block_scorer else None,
+            "block_scorer": self.block_scorer.value.wire_fields(project_json) if self.block_scorer.present else JsonNull.NULL,
             "alternatives": [alt.to_dict() for alt in self.alternatives],
             "warnings": list(self.warnings),
             "doc_source": self.companion.doc_source,
@@ -241,7 +257,7 @@ class RecoverSsmPolicy:
     batched_kernel_launches: int
     reason: str
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "enabled": self.enabled,
             "kind": self.kind,
@@ -263,15 +279,15 @@ class VaServingRules:
     is_hybrid_recurrent: bool
     is_multimodal: bool
     speculative_enabled: bool
-    resolved_speculative: ResolvedSpeculativeCompanion | None
-    speculative_config: dict[str, Any]
-    prefill_speculative_config: dict[str, Any]
-    decode_speculative_config: dict[str, Any]
-    compilation_config: dict[str, Any]
-    additional_config: dict[str, Any]
+    resolved_speculative: Slot[ResolvedSpeculativeCompanion]
+    speculative_config: JsonObject
+    prefill_speculative_config: JsonObject
+    decode_speculative_config: JsonObject
+    compilation_config: JsonObject
+    stack_extra_config: JsonObject
     safetensors_load_strategy: str
     enable_ep_weight_filter: bool
-    mm_processor_cache_gb: int | None
+    mm_processor_cache_gb: Slot[int]
     cli_flags: tuple[str, ...]
     cli_command_snippet: str
     collective_guidance: str
@@ -279,7 +295,7 @@ class VaServingRules:
     rules_applied: tuple[str, ...]
     warnings: tuple[str, ...]
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "canonical_model": self.canonical_model,
             "hw_family": self.hw_family,
@@ -288,16 +304,16 @@ class VaServingRules:
             "is_multimodal": self.is_multimodal,
             "speculative_enabled": self.speculative_enabled,
             "resolved_speculative": (
-                self.resolved_speculative.to_dict() if self.resolved_speculative else None
+                self.resolved_speculative.value.to_dict() if self.resolved_speculative.present else JsonNull.NULL
             ),
             "speculative_config": dict(self.speculative_config),
             "prefill_speculative_config": dict(self.prefill_speculative_config),
             "decode_speculative_config": dict(self.decode_speculative_config),
             "compilation_config": dict(self.compilation_config),
-            "additional_config": dict(self.additional_config),
+            "additional_config": dict(self.stack_extra_config),
             "safetensors_load_strategy": self.safetensors_load_strategy,
             "enable_ep_weight_filter": self.enable_ep_weight_filter,
-            "mm_processor_cache_gb": self.mm_processor_cache_gb,
+            "mm_processor_cache_gb": self.mm_processor_cache_gb.value if self.mm_processor_cache_gb.present else JsonNull.NULL,
             "cli_flags": list(self.cli_flags),
             "cli_command_snippet": self.cli_command_snippet,
             "collective_guidance": self.collective_guidance,
@@ -311,7 +327,7 @@ def _c(
     model: str, method: str, draft_model: str, k: int, *,
     is_builtin: bool = False, k_min: int = 1, k_max: int = MAX_SPECULATIVE_TOKENS,
     draft_tp_policy: str = "auto", draft_kv_on_fp8: str = "",
-    enforce_eager: bool | None = None, no_prefix_cache: bool = False,
+    enforce_eager: Slot[bool] = EMPTY_SLOT, no_prefix_cache: bool = False,
     prompt_lookup_max: int = 0, sample_method: str = "",
     hw_overrides: tuple[tuple[str, str], ...] = (),
     pd_match: bool = False, primary: bool = True, draft_arch: str = "",
@@ -320,7 +336,7 @@ def _c(
     return SpeculativeCompanion(
         canonical_model=model, method=method, draft_model=draft_model,
         is_builtin=is_builtin, num_speculative_tokens=k,
-        min_speculative_tokens=k_min, max_speculative_tokens=k_max,
+        min_speculative_tokens=k_min, max_speculative_tokens=EAGLE3_MAX_K if method == "eagle3" else k_max,
         draft_tp_policy=draft_tp_policy, draft_kv_dtype_on_fp8_target=draft_kv_on_fp8,
         enforce_eager_draft=enforce_eager, requires_no_prefix_caching=no_prefix_cache,
         prompt_lookup_max=prompt_lookup_max, draft_sample_method=sample_method,
@@ -331,6 +347,23 @@ def _c(
 
 
 _DOC_SD = "user_guide/feature_guide/speculative_decoding.md"
+_QWEN3_8B_EAGLE3 = "RedHatAI/Qwen3-8B-speculator.eagle3"
+_QWEN35_27B_DFLASH = "z-lab/Qwen3.5-27B-DFlash"
+_QWEN3_STANDALONE_DRAFT = "Qwen/Qwen3-0.6B"
+_DFLASH2_ARCH = "DFlash2DraftModel"
+
+# Published Hugging Face config.json geometry. EAGLE3's LM head uses draft_vocab_size.
+_COMPANION_DRAFT_GEOMETRY = {
+    **COMPANION_DRAFTS,
+    _QWEN3_8B_EAGLE3.casefold(): CompanionDraft(
+        "eagle3", 1, 4096, 12288, 32, 8, 128, 32000, 40960,
+    ),
+    _QWEN35_27B_DFLASH.casefold(): CompanionDraft(
+        "dflash", 6, 5120, 17408, 32, 8, 128, 248320, 262144,
+        (1, 10, 18, 27, 35, 44, 52, 61), 4096, 16, False,
+    ),
+}
+
 _BASE_SPECULATIVE_COMPANIONS: dict[str, tuple[SpeculativeCompanion, ...]] = {
     "kimi-k3.1": (
         _c("kimi-k3.1", "dspark", "Eco-Tech/Kimi-K3-DSpark-MLA-NPU", DEFAULT_DSPARK_K,
@@ -390,12 +423,12 @@ _BASE_SPECULATIVE_COMPANIONS: dict[str, tuple[SpeculativeCompanion, ...]] = {
            doc="tutorials/models/MiniMax-M3.md"),
     ),
     "qwen3-8b": (
-        _c("qwen3-8b", "eagle3", "yuhuili/EAGLE3-Qwen3-8B", EAGLE3_DEFAULT_K,
+        _c("qwen3-8b", "eagle3", _QWEN3_8B_EAGLE3, EAGLE3_DEFAULT_K,
            k_min=1, k_max=DEFAULT_DSPARK_K, draft_tp_policy="match_target", doc="tutorials/models/Qwen3-Dense.md"),
         _c("qwen3-8b", "dflash", "z-lab/Qwen3-8B-DFlash-b16", DFLASH_DEFAULT_K,
            k_min=1, k_max=DFLASH_MAX_K, no_prefix_cache=True, primary=False, doc=_DOC_SD),
         _c("qwen3-8b", "dspark", "deepseek-ai/dspark_qwen3_8b_block7", DSPARK_LONG_K,
-           k_min=1, k_max=DSPARK_LONG_K, enforce_eager=True, no_prefix_cache=True,
+           k_min=1, k_max=DSPARK_LONG_K, enforce_eager=Slot.of(True), no_prefix_cache=True,
            pd_match=True, primary=False, doc=_DOC_SD),
     ),
     "qwen3-14b": (
@@ -415,6 +448,8 @@ _BASE_SPECULATIVE_COMPANIONS: dict[str, tuple[SpeculativeCompanion, ...]] = {
     "qwen3-30b-a3b": (
         _c("qwen3-30b-a3b", "eagle3", "AngelSlim/Qwen3-a3B_eagle3", EAGLE3_DEFAULT_K,
            k_min=1, k_max=DEFAULT_DSPARK_K, draft_tp_policy="match_target", doc="tutorials/models/Qwen3-30B-A3B.md"),
+        _c("qwen3-30b-a3b", "draft_model", _QWEN3_STANDALONE_DRAFT, DEFAULT_MTP_K,
+           draft_tp_policy="one", enforce_eager=Slot.of(True), primary=False, doc=_DOC_SD),
         _c("qwen3-30b-a3b", "ngram", "", NGRAM_DEFAULT_K, is_builtin=True,
            k_min=1, k_max=DFLASH_DEFAULT_K, prompt_lookup_max=DEFAULT_PROMPT_LOOKUP_MAX,
            primary=False, doc=_DOC_SD),
@@ -431,7 +466,7 @@ _BASE_SPECULATIVE_COMPANIONS: dict[str, tuple[SpeculativeCompanion, ...]] = {
            primary=False, draft_arch="DFlash2DraftModel", doc=_DOC_SD,
            notes="DFlash2 candidate-lattice parallel drafter"),
         _c("qwen3.8-27b", "dflash", "niannianxu/Qwen3.8-27B-LiLiCorr-block8-epoch0", DFLASH_DEFAULT_K,
-           k_min=1, k_max=DFLASH_DEFAULT_K, enforce_eager=True, no_prefix_cache=True,
+           k_min=1, k_max=DFLASH_DEFAULT_K, enforce_eager=Slot.of(True), no_prefix_cache=True,
            pd_match=True, primary=False, draft_arch="LiLiCorrDraftModel", doc=_DOC_SD,
            notes="LiLiCorr correlator draft; requires enforce_eager=true on Ascend"),
     ),
@@ -492,6 +527,11 @@ def _build_speculative_companions() -> dict[str, tuple[SpeculativeCompanion, ...
                k_min=1, k_max=DEFAULT_DSPARK_K, pd_match=True,
                doc="tutorials/models/Qwen3.8-Flash-Next.md"),
         )
+    reg["qwen3.5-27b"] += (
+        _c("qwen3.5-27b", "dflash", _QWEN35_27B_DFLASH, DFLASH_DEFAULT_K,
+           k_max=DFLASH_MAX_K, no_prefix_cache=True, pd_match=True, primary=False,
+           draft_arch="DFlashDraftModel", doc=_DOC_SD),
+    )
     for model_key in ("deepseek-v4-flash-0731", "deepseek-v4-pro-0813", "deepseek-v4.1-flash", "deepseek-v4-10t"):
         reg[model_key] = (
             _c(model_key, "dspark", "", DEFAULT_DSPARK_K, is_builtin=True,
@@ -511,7 +551,7 @@ def _build_speculative_companions() -> dict[str, tuple[SpeculativeCompanion, ...
     for model_key in ("glm-5.3", "glm-5.2", "glm-5.1", "glm-5"):
         reg[model_key] = (
             _c(model_key, "deepseek_mtp", "", DEFAULT_MTP_K, is_builtin=True,
-               k_min=DEFAULT_MTP_K, k_max=GLM5_MTP_MAX_K, enforce_eager=True,
+               k_min=DEFAULT_MTP_K, k_max=GLM5_MTP_MAX_K, enforce_eager=Slot.of(True),
                doc="tutorials/models/GLM5.2.md"),
             _c(model_key, "dspark", "", DEFAULT_DSPARK_K, is_builtin=False,
                k_min=DSPARK_MIN_K, k_max=DSPARK_LONG_K, draft_kv_on_fp8="bfloat16",
@@ -558,36 +598,31 @@ def _resolve_spec_model_key(model_id: str) -> str:
     return norm
 
 
-def _load_catalog_model_structurally(model_or_id: ModelSpec | str) -> ModelSpec | None:
+def _load_catalog_model_structurally(model_or_id: ModelSpec | str) -> Slot[ModelSpec]:
     """Resolve a catalog model name into its structural ModelSpec without name heuristics."""
     if isinstance(model_or_id, ModelSpec):
-        return model_or_id
-    raw = str(model_or_id or "").strip()
+        return Slot.of(model_or_id)
+    raw = model_or_id.strip()
     if not raw:
-        return None
-    from mindie_agent.sim.catalog.loading import load_model
+        return EMPTY_SLOT
+    from mindie_agent.sim.catalog.loading import ModelCatalogMiss, load_model
 
-    for candidate in dict.fromkeys((raw, _resolve_spec_model_key(raw), normalize_canonical_model(raw))):
+    for candidate in dict.fromkeys((raw, _resolve_spec_model_key(raw), normalize_canonical_model(raw)), True):
         if not candidate:
             continue
         try:
-            return load_model(candidate)
-        except TimeoutError:
-            raise
-        except (KeyError, FileNotFoundError):
+            return Slot.of(load_model(candidate))
+        except ModelCatalogMiss:
             continue
-        except ModelingError as exc:
-            if str(exc).startswith("model_catalog_unknown:"):
-                continue
-            raise
-    return None
+    return EMPTY_SLOT
 
 
 def is_hybrid_recurrent_model(model_or_id: ModelSpec | str) -> bool:
     """Return True structurally when the model declares KDA/GDN/Mamba recurrent layers."""
-    model = _load_catalog_model_structurally(model_or_id)
-    if model is None:
+    entry = _load_catalog_model_structurally(model_or_id)
+    if not entry.present:
         return False
+    model = entry.value
     return any(
         str(plan.attention).lower() in ALL_RECURRENT_ATTN_FAMILIES
         or int(plan.recurrent_state_elements) > 0
@@ -597,11 +632,14 @@ def is_hybrid_recurrent_model(model_or_id: ModelSpec | str) -> bool:
 
 def is_multimodal_model(model_or_id: ModelSpec | str) -> bool:
     """Return True structurally when the model carries a multimodal/vision tower."""
-    model = _load_catalog_model_structurally(model_or_id)
-    if model is None:
+    entry = _load_catalog_model_structurally(model_or_id)
+    if not entry.present:
         return False
-    facts = dict(getattr(model, "catalog_facts", ()) or ())
-    return model.vision is not None or bool(facts.get("vision_present"))
+    model = entry.value
+    return model.vision.present or any(
+        key == "vision_present" and bool(value) and not is_wire_null(value)
+        for key, value in model.catalog_facts
+    )
 
 
 def draft_invocation_count_for_method(method: str, proposal_count: int) -> int:
@@ -617,6 +655,28 @@ def draft_invocation_count_for_method(method: str, proposal_count: int) -> int:
     return k
 
 
+@dataclass(frozen=True, slots=True)
+class MtpLMHeadAllGather:
+    """AllGather calls made by the target scoring and serial MTP draft heads."""
+
+    target_passes: int
+    draft_passes: int
+
+    @property
+    def total_passes(self) -> int:
+        return self.target_passes + self.draft_passes
+
+
+def mtp_lm_head_allgather(
+    method: str, proposal_count: int, *, tp: int, vocab_tp: int = 1,
+) -> Slot[MtpLMHeadAllGather]:
+    """Count an independent target head even when MTP shares its weights."""
+    if proposal_count <= 0 or not is_mtp_speculative_method(method):
+        return EMPTY_SLOT
+    sharded = tp > 1 or vocab_tp > 1
+    return Slot.of(MtpLMHeadAllGather(int(sharded), proposal_count if sharded else 0))
+
+
 def validate_fia_speculative_tokens(num_speculative_tokens: int) -> int:
     """Delegate strict Ascend FIA K <= 15 check to canonical L1 draft_spec validator."""
     from mindie_agent.sim.catalog.draft_spec import validate_fia_speculative_tokens as _validate
@@ -626,14 +686,14 @@ def validate_fia_speculative_tokens(num_speculative_tokens: int) -> int:
 def validate_dcp_for_speculative(
     *,
     spec_method: str,
-    draft_spec: DraftSpec | None,
+    draft_spec: Slot[DraftSpec],
     parallel: ParallelSpec,
     num_speculative_tokens: int,
-    draft_tp: int | None = None,
-    spec_draft_tp: int | None = None,
+    draft_tp: Slot[int] = EMPTY_SLOT,
+    spec_draft_tp: Slot[int] = EMPTY_SLOT,
     dynamic_spec_widths: bool = False,
     use_v2_model_runner: bool = True,
-    optimization_mode: str = "simulation",
+    optimization_mode: Literal["simulation", "modeling"] = "simulation",
     allow_synthetic_gqa: bool = False,
 ) -> None:
     """Enforce verbatim VA/platform.py:2253-2321,2143 DCP/PCP validation order."""
@@ -642,35 +702,43 @@ def validate_dcp_for_speculative(
         raise ModelingError(f"unsupported_speculative_method_on_ascend_v2:{norm}")
     if norm != "none" and not is_supported_speculative_method(norm):
         raise ModelingError(f"unsupported_speculative_method:{norm}")
-    canonical_method = canonical_speculative_method(norm)
-    archetype = (
-        "none" if canonical_method == "none"
-        else "ngram" if canonical_method in ZERO_NEURAL_DRAFT_METHODS
-        else "dspark" if canonical_method in NONCAUSAL_BLOCK_DRAFT_METHODS
-        else canonical_method
+    normalized = normalize_speculative_method(norm)
+    canonical_method: SpeculativeArchetype | Literal["ngram_gpu", "dflash", "dflash2"] = (
+        normalized.value if normalized.present else "none"
     )
-    provenance = (
-        NO_DRAFT_PROVENANCE if archetype == "none"
-        else NGRAM_CPU_PROVENANCE if archetype == "ngram"
-        else (
-            draft_spec.draft_provenance
-            if draft_spec is not None and draft_spec.is_synthetic
-            else REAL_CHECKPOINT_PROVENANCE
-        )
-    )
+    archetype: SpeculativeArchetype
+    match canonical_method:
+        case "ngram" | "ngram_gpu":
+            archetype = "ngram"
+        case "dspark" | "dflash" | "dflash2":
+            archetype = "dspark"
+        case _:
+            archetype = canonical_method
+    provenance: SpeculativeDraftProvenance
+    if archetype == "none":
+        provenance = "none"
+    elif archetype == "ngram":
+        provenance = "ngram_cpu_match"
+    elif draft_spec.present and draft_spec.value.is_synthetic:
+        declared = draft_spec.value.draft_provenance
+        if declared != "synthetic_eagle3_gqa":
+            raise ModelingError(f"speculative_contract_draft_provenance_invalid:{declared}")
+        provenance = "synthetic_eagle3_gqa"
+    else:
+        provenance = "real_checkpoint"
     eff_k = validate_fia_speculative_tokens(num_speculative_tokens)
     contract = SpeculativeExecutionContract(
-        archetype=archetype,  # type: ignore[arg-type]
-        spec_method=canonical_method,  # type: ignore[arg-type]
+        archetype=archetype,
+        spec_method=canonical_method,
         num_speculative_tokens=eff_k,
         requires_draft_spec=archetype not in {"none", "ngram"},
-        draft_tp=int(draft_tp or spec_draft_tp or parallel.tp or 1),
+        draft_tp=int(draft_tp.value_or(0) or spec_draft_tp.value_or(0) or parallel.tp or 1),
         draft_dcp=1,
         neural_draft_forwards=draft_invocation_count_for_method(canonical_method, eff_k),
         requires_draft_prepare=archetype not in {"none", "ngram"},
-        optimization_mode=optimization_mode,  # type: ignore[arg-type]
+        optimization_mode=optimization_mode,
         allow_synthetic_gqa=bool(allow_synthetic_gqa),
-        draft_provenance=provenance,  # type: ignore[arg-type]
+        draft_provenance=provenance,
     )
     contract.validate_dcp_spec_gate(
         draft_spec,
@@ -688,26 +756,28 @@ def _require_int_spec_k(value: int) -> int:
     return int(value)
 
 
-def clamp_fia_speculative_tokens(num_speculative_tokens: int) -> tuple[int, str | None]:
+def clamp_fia_speculative_tokens(num_speculative_tokens: int) -> tuple[int, Slot[str]]:
     """Clamp speculative token count to Ascend FIA ``(K + 1) <= 16`` ceiling."""
     requested = _require_int_spec_k(num_speculative_tokens)
     if requested < 0:
-        return 0, f"fia_spec_tokens_negative_clamped:{requested}->0"
+        return 0, Slot.of(f"fia_spec_tokens_negative_clamped:{requested}->0")
     if requested + 1 > ASCEND_FIA_MAX_DECODE_TOKENS:
         return (
             MAX_SPECULATIVE_TOKENS,
-            f"fia_16_token_limit_clamped:{requested}->{MAX_SPECULATIVE_TOKENS}:"
-            "npu_fused_infer_attention_score requires (num_speculative_tokens + 1) <= 16",
+            Slot.of(
+                f"fia_16_token_limit_clamped:{requested}->{MAX_SPECULATIVE_TOKENS}:"
+                "npu_fused_infer_attention_score requires (num_speculative_tokens + 1) <= 16"
+            ),
         )
-    return requested, None
+    return requested, EMPTY_SLOT
 
 
-def normalize_capture_mode(raw_mode: str | None, *, enforce_eager: bool = False) -> CaptureMode:
+def normalize_capture_mode(raw_mode: str, *, enforce_eager: bool = False) -> CaptureMode:
     """Map vLLM-Ascend cudagraph mode string to canonical L0 ``CaptureMode`` without loss."""
     if enforce_eager:
         return "none"
-    if raw_mode is None or not str(raw_mode).strip():
-        return "full_decode_only"
+    if not raw_mode.strip():
+        return "decode_only_graph_capture"
     text = str(raw_mode).strip().upper()
     if text not in _CUDAGRAPH_MODE_MAP:
         raise ModelingError(f"unsupported_cudagraph_mode:{raw_mode!r}")
@@ -715,7 +785,7 @@ def normalize_capture_mode(raw_mode: str | None, *, enforce_eager: bool = False)
 
 
 def compute_aclgraph_capture_sizes(
-    batch_sizes: Sequence[int] | None = None,
+    batch_sizes: Slot[Sequence[int]] = EMPTY_SLOT,
     *,
     num_speculative_tokens: int = 0,
     max_num_seqs: int = DEFAULT_MAX_NUM_SEQS,
@@ -732,8 +802,8 @@ def compute_aclgraph_capture_sizes(
     limit = max(1, int(max_num_seqs))
     mode_upper = str(cudagraph_mode or "FULL_DECODE_ONLY").strip().upper()
     scale_by_stride = mode_upper in FULL_GRAPH_CUDAGRAPH_MODES and k > 0
-    if batch_sizes is not None:
-        raw_bs = sorted({max(1, int(b)) for b in batch_sizes if int(b) > 0})
+    if batch_sizes.present:
+        raw_bs = sorted({max(1, int(b)) for b in batch_sizes.value if int(b) > 0})
         if scale_by_stride:
             return tuple(sorted({b * stride for b in raw_bs}))
         return tuple(raw_bs)
@@ -760,7 +830,7 @@ def validate_aclgraph_capture_sizes(
     num_speculative_tokens: int = 0,
     cudagraph_mode: str = "FULL_DECODE_ONLY",
     use_v2_model_runner: bool = True,
-    max_cudagraph_capture_size: int | None = None,
+    max_cudagraph_capture_size: Slot[int] = EMPTY_SLOT,
 ) -> tuple[str, ...]:
     """Validate ACLGraph capture sizes under MRV2 rounding or strict ``n * (K + 1)``."""
     k = validate_fia_speculative_tokens(_require_int_spec_k(num_speculative_tokens))
@@ -772,7 +842,7 @@ def validate_aclgraph_capture_sizes(
         return ()
     stride = k + 1
     if use_v2_model_runner and mode_upper in MRV2_SEPARATE_ROUTINE_MODES:
-        max_cap = int(max_cudagraph_capture_size) if max_cudagraph_capture_size is not None else max(raw)
+        max_cap = int(max_cudagraph_capture_size.value) if max_cudagraph_capture_size.present else max(raw)
         captured = [_round_up_to_stride(sz, stride) for sz in raw if _round_up_to_stride(sz, stride) <= max_cap]
         if captured:
             return ()
@@ -792,9 +862,9 @@ def build_capture_bucket_rule(
     cudagraph_mode: str = "FULL_DECODE_ONLY",
     num_speculative_tokens: int = 0,
     max_num_seqs: int = DEFAULT_MAX_NUM_SEQS,
-    max_num_batched_tokens: int | None = None,
-    batch_sizes: Sequence[int] | None = None,
-    explicit_capture_sizes: Sequence[int] | None = None,
+    max_num_batched_tokens: Slot[int] = EMPTY_SLOT,
+    batch_sizes: Slot[Sequence[int]] = EMPTY_SLOT,
+    explicit_capture_sizes: Slot[Sequence[int]] = EMPTY_SLOT,
     enforce_eager: bool = False,
     enforce_eager_draft: bool = False,
     allow_mixed: bool = False,
@@ -811,7 +881,7 @@ def build_capture_bucket_rule(
             mode="none",
             units="verify_slots" if eff_k > 0 else "tokens",
             verify_stride=stride,
-            max_slots=max(1, int(max_num_seqs)) * stride,
+            max_slots=Slot.of(max(1, int(max_num_seqs)) * stride),
             allow_mixed=allow_mixed,
             allow_ragged=allow_ragged,
             fallback_mode="eager",
@@ -820,12 +890,12 @@ def build_capture_bucket_rule(
 
     full_keys: tuple[int, ...] = ()
     piecewise_keys: tuple[int, ...] = ()
-    if explicit_capture_sizes is not None:
-        explicit_sorted = tuple(sorted({max(1, int(s)) for s in explicit_capture_sizes if int(s) > 0}))
+    if explicit_capture_sizes.present:
+        explicit_sorted = tuple(sorted({max(1, int(s)) for s in explicit_capture_sizes.value if int(s) > 0}))
         if mode == "piecewise":
             piecewise_keys = explicit_sorted
-        elif mode in {"full", "full_decode_only", "full_and_piecewise"}:
-            if eff_k > 0 and use_v2_model_runner and mode in {"full_decode_only", "full_and_piecewise"} and explicit_sorted:
+        elif mode in {"full", "decode_only_graph_capture", "full_and_piecewise"}:
+            if eff_k > 0 and use_v2_model_runner and mode in {"decode_only_graph_capture", "full_and_piecewise"} and explicit_sorted:
                 max_cap = max(explicit_sorted)
                 rounded = tuple(sorted({
                     _round_up_to_stride(sz, stride)
@@ -838,7 +908,7 @@ def build_capture_bucket_rule(
             if mode == "full_and_piecewise":
                 piecewise_keys = explicit_sorted
     else:
-        if mode in {"full", "full_decode_only", "full_and_piecewise"}:
+        if mode in {"full", "decode_only_graph_capture", "full_and_piecewise"}:
             full_keys = compute_aclgraph_capture_sizes(
                 batch_sizes,
                 num_speculative_tokens=eff_k,
@@ -847,8 +917,8 @@ def build_capture_bucket_rule(
             )
         if mode in {"piecewise", "full_and_piecewise"}:
             max_decode_slots = max(full_keys) if full_keys else max(1, int(max_num_seqs)) * stride
-            if max_num_batched_tokens is not None:
-                pw_cap = max(1, int(max_num_batched_tokens))
+            if max_num_batched_tokens.present:
+                pw_cap = max(1, int(max_num_batched_tokens.value))
             else:
                 pw_cap = max(max_decode_slots, DEFAULT_PIECEWISE_TOKEN_TIERS[-1])
             pw_vals = [t for t in DEFAULT_PIECEWISE_TOKEN_TIERS if t <= pw_cap]
@@ -873,7 +943,7 @@ def build_capture_bucket_rule(
         full_keys=full_keys,
         piecewise_keys=piecewise_keys,
         verify_stride=stride,
-        max_slots=max_slots,
+        max_slots=Slot.of(max_slots) if max_slots is not None else Slot(),
         allow_mixed=allow_mixed,
         allow_ragged=allow_ragged,
         fallback_mode=fallback,
@@ -903,14 +973,10 @@ def _infer_recover_ssm_policy_kind(
     other_rec_owners: tuple[int, ...],
     spec_method: str,
 ) -> str:
-    facts = dict(getattr(model, "catalog_facts", ()) or ())
-    meta = dict(getattr(model, "metadata", ()) or ())
-    declared = str(
-        getattr(model, "recover_ssm_policy_kind", "")
-        or meta.get("recover_ssm_policy_kind", "")
-        or facts.get("recover_ssm_policy_kind", "")
-        or ""
-    ).strip().lower()
+    declared = (
+        _model_label(model.metadata, "recover_ssm_policy_kind")
+        or _model_label(model.catalog_facts, "recover_ssm_policy_kind")
+    ).lower()
     if declared in {"kda_opt_in", "kda_dspark_mrv2", "gdn_v2", "none"}:
         if declared in {"kda_opt_in", "kda_dspark_mrv2"} and not kda_owners:
             raise ModelingError(f"recover_ssm_policy_kind_mismatch_with_layers:{declared}:no_kda_owners")
@@ -918,14 +984,14 @@ def _infer_recover_ssm_policy_kind(
             raise ModelingError(f"recover_ssm_policy_kind_mismatch_with_layers:{declared}:no_gdn_owners")
         return declared
     if kda_owners:
-        aux = model.auxiliary
-        attached = (aux.dspark or aux.mtp) if aux is not None else None
+        aux = model.auxiliary.value if model.auxiliary.present else None
+        attached = ((aux.dspark.value if aux.dspark.present else None) or (aux.mtp.value if aux.mtp.present else None)) if aux is not None else None
         has_dspark = bool(
             attached is not None
             and (
                 attached.kind in {"dspark", "mtp_dspark", "dflash"}
-                or bool(getattr(attached, "noncausal_query_block", False))
-                or str(getattr(attached, "execution_mode", "") or "") == "block_dspark"
+                or attached.noncausal_query_block
+                or attached.execution_mode == "block_dspark"
             )
         )
         return "kda_dspark_mrv2" if has_dspark else "kda_opt_in"
@@ -940,12 +1006,10 @@ def _expected_mamba_cache_mode(enable_prefix_caching: bool) -> str:
     return "align" if enable_prefix_caching else "none"
 
 
-def _has_active_binding(active_bindings: Sequence[Any], mechanism_id: str) -> bool:
-    for item in active_bindings:
-        mid = str(getattr(item, "mechanism_id", item) or "").strip()
-        if mid == mechanism_id:
-            return True
-    return False
+@dataclass(frozen=True, slots=True)
+class RecoverSsmKvTransfer:
+    connector: str
+    role: str
 
 
 def _validate_kda_opt_in_recover_ssm(
@@ -953,20 +1017,18 @@ def _validate_kda_opt_in_recover_ssm(
     parallel: ParallelSpec,
     enable_prefix_caching: bool,
     mamba_cache_mode: str,
-    kv_transfer_config: Mapping[str, Any] | None,
+    kv_transfer_config: Slot[RecoverSsmKvTransfer],
 ) -> str:
     expected = _expected_mamba_cache_mode(enable_prefix_caching)
     if mamba_cache_mode != expected:
         return f"mamba_cache_mode_mismatch:{mamba_cache_mode}!=expected_{expected}"
     if int(parallel.pp) != 1:
         return f"kda_opt_in_requires_pp1:pp={parallel.pp}"
-    eff_dcp = int(getattr(parallel, "dcp", 0) or getattr(parallel, "cp", 1) or 1)
+    eff_dcp = parallel.dcp
     if eff_dcp != 1:
         return f"kda_opt_in_requires_dcp1:dcp={eff_dcp}"
-    if int(parallel.pcp) > 1:
-        kv_role = str((kv_transfer_config or {}).get("kv_role", "") or "").strip()
-        if kv_transfer_config is None or kv_role != "kv_producer":
-            return f"kda_opt_in_pcp_requires_kv_producer:pcp={parallel.pcp}"
+    if parallel.pcp > 1 and (not kv_transfer_config.present or kv_transfer_config.value.role.strip() != "kv_producer"):
+        return f"kda_opt_in_pcp_requires_kv_producer:pcp={parallel.pcp}"
     return ""
 
 
@@ -975,7 +1037,7 @@ def _validate_kda_dspark_recover_ssm(
     method: str,
     enable_prefix_caching: bool,
     mamba_cache_mode: str,
-    kv_transfer_config: Mapping[str, Any] | None,
+    kv_transfer_config: Slot[RecoverSsmKvTransfer],
     model_runner_v2: bool,
     adaptive_verification: bool,
     conv_state_dim_first: bool,
@@ -989,8 +1051,8 @@ def _validate_kda_dspark_recover_ssm(
     expected = _expected_mamba_cache_mode(enable_prefix_caching)
     if mamba_cache_mode != expected:
         return f"mamba_cache_mode_mismatch:{mamba_cache_mode}!=expected_{expected}", "shipping", KIMI_RECOVERSSM_SOURCE_REF
-    if kv_transfer_config is not None:
-        conn = str(kv_transfer_config.get("kv_connector", "") or "").strip()
+    if kv_transfer_config.present:
+        conn = kv_transfer_config.value.connector.strip()
         if conn not in KDA_DSPARK_ALLOWED_PD_CONNECTORS:
             return f"kda_dspark_unsupported_kv_connector:{conn}", "shipping", KIMI_RECOVERSSM_SOURCE_REF
         if conv_state_dim_first:
@@ -1004,15 +1066,15 @@ def _validate_gdn_recover_ssm(
     parallel: ParallelSpec,
     enable_prefix_caching: bool,
     mamba_cache_mode: str,
-    active_bindings: Sequence[Any],
+    active_bindings: Sequence[ManifestBinding],
 ) -> tuple[str, str, str]:
-    binding_ok = track in {"proposed", "target"} or _has_active_binding(active_bindings, "recoverssm_gdn")
+    binding_ok = track in {"proposed", "target"} or any(binding.mechanism_id == "recoverssm_gdn" for binding in active_bindings)
     if not binding_ok:
         return "gdn_recoverssm_runtime_wiring_requires_pr_22045", "shipping", "vllm-project/vllm-ascend#22045"
     expected = _expected_mamba_cache_mode(enable_prefix_caching)
     if mamba_cache_mode != expected:
         return f"mamba_cache_mode_mismatch:{mamba_cache_mode}!=expected_{expected}", "proposed_pr", "vllm-project/vllm-ascend#22045"
-    eff_dcp = int(getattr(parallel, "dcp", 0) or getattr(parallel, "cp", 1) or 1)
+    eff_dcp = parallel.dcp
     if int(parallel.pp) != 1 or eff_dcp != 1 or int(parallel.pcp) != 1:
         return f"gdn_recoverssm_requires_pp1_dcp1_pcp1:pp={parallel.pp}:dcp={eff_dcp}:pcp={parallel.pcp}", "proposed_pr", "vllm-project/vllm-ascend#22045"
     return "", "proposed_pr", "vllm-project/vllm-ascend#22045"
@@ -1021,20 +1083,20 @@ def _validate_gdn_recover_ssm(
 def validate_recover_ssm_eligibility(
     model: ModelSpec,
     *,
-    recover_ssm_arg: bool | None,
+    recover_ssm_arg: Slot[bool],
     track: StackTrack,
     parallel: ParallelSpec,
     spec_method: str,
     proposal_count: int,
     enable_prefix_caching: bool = False,
-    mamba_cache_mode: str | None = None,
-    kv_transfer_config: Mapping[str, Any] | None = None,
+    mamba_cache_mode: Slot[str] = EMPTY_SLOT,
+    kv_transfer_config: Slot[RecoverSsmKvTransfer] = EMPTY_SLOT,
     model_runner_v2: bool = True,
     adaptive_verification: bool = False,
     conv_state_dim_first: bool = False,
     stochastic_rounding: bool = False,
     raw_eager: bool = False,
-    active_bindings: Sequence[Any] = (),
+    active_bindings: Sequence[ManifestBinding] = (),
 ) -> RecoverSsmEligibility:
     """Validate RecoverSSM eligibility per family with zero model-name heuristics."""
     k = max(0, int(proposal_count))
@@ -1051,12 +1113,12 @@ def validate_recover_ssm_eligibility(
         model, kda_owners=kda_owners, gdn_owners=gdn_owners,
         other_rec_owners=other_rec, spec_method=method,
     )
-    explicit = recover_ssm_arg is True
-    if recover_ssm_arg is False:
+    explicit = recover_ssm_arg.present and recover_ssm_arg.value
+    if recover_ssm_arg.present and not recover_ssm_arg.value:
         return RecoverSsmEligibility(False, False, policy_kind, kda_owners, gdn_owners)
     eff_cache_mode = (
         _expected_mamba_cache_mode(enable_prefix_caching)
-        if mamba_cache_mode is None else str(mamba_cache_mode).strip().lower()
+        if not mamba_cache_mode.present else mamba_cache_mode.value.strip().lower()
     )
     if explicit:
         if raw_eager or track == "eager":
@@ -1137,9 +1199,9 @@ def resolve_recover_ssm_policy(
     proposal_count: int,
     opt_in_replayssm: bool = False,
     enable_prefix_caching: bool = False,
-    mamba_cache_mode: str | None = None,
-    kv_transfer_config: Mapping[str, Any] | None = None,
-    active_bindings: Sequence[Any] = (),
+    mamba_cache_mode: Slot[str] = EMPTY_SLOT,
+    kv_transfer_config: Slot[RecoverSsmKvTransfer] = EMPTY_SLOT,
+    active_bindings: Sequence[ManifestBinding] = (),
     raw_eager: bool = False,
     stochastic_rounding: bool = False,
 ) -> RecoverSsmPolicy:
@@ -1160,7 +1222,7 @@ def resolve_recover_ssm_policy(
             owner_count=0, batched_kernel_launches=0,
             reason="no_speculative_recurrent_state_recovery_required",
         )
-    recover_arg: bool | None = True if opt_in_replayssm else None
+    recover_arg = Slot.of(True) if opt_in_replayssm else EMPTY_SLOT
     elig = validate_recover_ssm_eligibility(
         model, recover_ssm_arg=recover_arg, track=track, parallel=parallel,
         spec_method=method, proposal_count=proposal_count,
@@ -1239,21 +1301,21 @@ def build_post_accept_commits(
     )
 
 
-def _model_has_builtin_draft(model_id: str, family: str) -> bool:
+def _model_has_builtin_draft(model: ModelSpec | str, family: str) -> bool:
     """Return True strictly when the target model structurally carries a real built-in draft."""
-    spec = _load_catalog_model_structurally(model_id)
-    if spec is None:
+    entry = _load_catalog_model_structurally(model)
+    if not entry.present:
         return False
-    aux = spec.auxiliary
+    spec = entry.value
+    aux = spec.auxiliary.value if spec.auxiliary.present else None
     if aux is not None and aux.standalone_draft:
         return False
-    native_mtp = aux is not None and aux.mtp is not None and not aux.mtp.is_synthetic
     if family == "dspark":
-        return bool(aux and aux.dspark and not aux.dspark.is_synthetic) or (
-            native_mtp and aux.mtp.kind in {"dspark", "mtp_dspark", "dflash"}
-        )
+        return declared_draft_for_method(spec, "dspark") is not None
     if family == "mtp":
-        return native_mtp or int(dict(spec.catalog_facts).get("num_nextn_predict_layers") or 0) > 0
+        return declared_draft_for_method(spec, "mtp") is not None or (
+            (aux is None or not aux.mtp.present) and wire_integer(_model_label(spec.catalog_facts, "num_nextn_predict_layers") or "0", "num_nextn_predict_layers") > 0
+        )
     return False
 
 
@@ -1278,16 +1340,16 @@ def _read_local_draft_architectures(explicit_draft: str) -> tuple[str, ...]:
         return ()
     try:
         if cfg_path.stat().st_size > _DRAFT_CONFIG_MAX_BYTES:
-            return ()
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            raise ModelingError(f"draft_config_size_exceeds_metadata_limit:{cfg_path}")
+        data = parse_json(cfg_path.read_text(encoding="utf-8"))
     except TimeoutError:
         raise
-    except (OSError, ValueError):
-        return ()
-    if not isinstance(data, Mapping):
-        return ()
+    except (OSError, ValueError, UnicodeError) as exc:
+        raise ModelingError(f"draft_config_unreadable:{cfg_path}:{type(exc).__name__}") from exc
+    if not isinstance(data, dict):
+        raise ModelingError(f"draft_config_requires_object:{cfg_path}")
     raw_archs = data.get("architectures")
-    if isinstance(raw_archs, Sequence) and not isinstance(raw_archs, (str, bytes)):
+    if isinstance(raw_archs, list):
         return tuple(str(a).strip() for a in raw_archs if str(a).strip())
     return ()
 
@@ -1297,21 +1359,21 @@ def _match_companion_by_draft(
     explicit_draft: str,
     hw: str,
     draft_archs: Sequence[str] = (),
-) -> SpeculativeCompanion | None:
+) -> Slot[SpeculativeCompanion]:
     arch_set = {str(a).strip() for a in draft_archs if str(a).strip()}
     if arch_set:
         for cand in candidates:
             if cand.draft_architecture and cand.draft_architecture in arch_set:
-                return cand
+                return Slot.of(cand)
     draft_low = explicit_draft.strip().lower()
     if not draft_low:
-        return None
+        return EMPTY_SLOT
     for cand in candidates:
         for repo in (cand.draft_model, cand.draft_model_for_hw(hw)):
             repo_low = repo.strip().lower()
             if repo_low and repo_low == draft_low:
-                return cand
-    return None
+                return Slot.of(cand)
+    return EMPTY_SLOT
 
 
 def _select_speculative_companion(
@@ -1320,18 +1382,26 @@ def _select_speculative_companion(
     hw: str,
     companions: tuple[SpeculativeCompanion, ...],
     *,
-    method: str | None,
-    num_speculative_tokens: int | None,
+    model: ModelSpec | str,
+    method: Slot[str],
+    num_speculative_tokens: Slot[int],
     explicit_draft: str,
     draft_archs: Sequence[str],
 ) -> tuple[SpeculativeCompanion, bool]:
-    if method:
-        req_m = str(method).strip().lower()
+    if method.present and method.value:
+        req_m = method.value.strip().lower()
+        requested_dflash2 = req_m == "dflash2"
+        if requested_dflash2:
+            req_m = "dflash"
         if req_m in ASCEND_V2_REJECTED_SPECULATIVE_METHODS:
             raise ModelingError(f"unsupported_speculative_method_on_ascend_v2:{req_m}")
         if not is_supported_speculative_method(req_m):
             raise ModelingError(f"unsupported_speculative_method:{req_m}")
-        method_matches = [c for c in companions if c.method == req_m]
+        method_matches = [
+            c for c in companions
+            if c.method == req_m
+            and (not requested_dflash2 or c.draft_architecture == _DFLASH2_ARCH)
+        ]
         if req_m in ZERO_NEURAL_DRAFT_METHODS:
             matched_zero = next((c for c in companions if c.method in ZERO_NEURAL_DRAFT_METHODS), None)
             default_k = matched_zero.num_speculative_tokens if matched_zero is not None else NGRAM_DEFAULT_K
@@ -1339,7 +1409,7 @@ def _select_speculative_companion(
             return (
                 _c(
                     key or str(model_id), req_m, "",
-                    num_speculative_tokens if num_speculative_tokens is not None else default_k,
+                    num_speculative_tokens.value_or(default_k),
                     is_builtin=True, k_min=1, k_max=MAX_SPECULATIVE_TOKENS,
                     prompt_lookup_max=lookup_max, doc=_DOC_SD,
                 ),
@@ -1348,10 +1418,12 @@ def _select_speculative_companion(
         draft_hit = (
             _match_companion_by_draft(method_matches, explicit_draft, hw, draft_archs)
             if ((explicit_draft or draft_archs) and method_matches)
-            else None
+            else EMPTY_SLOT
         )
-        if draft_hit is not None:
-            return draft_hit, True
+        if draft_hit.present:
+            return draft_hit.value, True
+        if requested_dflash2 and (not method_matches or explicit_draft or draft_archs):
+            raise ModelingError("draft_structure_required_for_speculative_method:dflash2")
         if explicit_draft:
             is_lilicorr = _LILICORR_ARCH in draft_archs
             base_match = method_matches[0] if method_matches else None
@@ -1367,14 +1439,14 @@ def _select_speculative_companion(
             return (
                 _c(
                     key or str(model_id), req_m, explicit_draft,
-                    num_speculative_tokens if num_speculative_tokens is not None else default_k,
+                    num_speculative_tokens.value_or(default_k),
                     is_builtin=False, k_min=1,
                     k_max=DFLASH_DEFAULT_K if is_lilicorr else MAX_SPECULATIVE_TOKENS,
                     draft_tp_policy=tp_policy,
                     draft_kv_on_fp8=(base_match.draft_kv_dtype_on_fp8_target if base_match is not None else ""),
-                    enforce_eager=True if is_lilicorr else None,
+                    enforce_eager=Slot.of(True) if is_lilicorr else EMPTY_SLOT,
                     no_prefix_cache=(req_m in NONCAUSAL_BLOCK_DRAFT_METHODS),
-                    pd_match=is_hybrid_recurrent_model(key) or req_m in NONCAUSAL_BLOCK_DRAFT_METHODS,
+                    pd_match=is_hybrid_recurrent_model(model) or req_m in NONCAUSAL_BLOCK_DRAFT_METHODS,
                     draft_arch=_LILICORR_ARCH if is_lilicorr else (draft_archs[0] if draft_archs else ""),
                 ),
                 is_lilicorr,
@@ -1384,44 +1456,50 @@ def _select_speculative_companion(
             if not matched.is_builtin and not matched.draft_model_for_hw(hw):
                 raise ModelingError(f"draft_structure_required_for_speculative_method:{req_m}")
             return matched, True
-        if is_mtp_speculative_method(req_m) and _model_has_builtin_draft(key or str(model_id), "mtp"):
+        if req_m in {"eagle", "eagle3"} and isinstance(model, ModelSpec):
+            declared = declared_draft_for_method(model, req_m)
+            if declared.present:
+                checkpoint = _model_label(declared.value.source, "checkpoint_repo")
+                if checkpoint:
+                    return _c(key or model_id, req_m, checkpoint, EAGLE3_DEFAULT_K,
+                              draft_tp_policy="match_target"), True
+        if is_mtp_speculative_method(req_m) and _model_has_builtin_draft(model, "mtp"):
             return (
                 _c(
                     key or str(model_id), req_m, "",
-                    num_speculative_tokens if num_speculative_tokens is not None else DEFAULT_MTP_K,
-                    is_builtin=True, pd_match=is_hybrid_recurrent_model(key),
+                    num_speculative_tokens.value_or(DEFAULT_MTP_K),
+                    is_builtin=True, pd_match=is_hybrid_recurrent_model(model),
                 ),
                 False,
             )
-        if req_m in NONCAUSAL_BLOCK_DRAFT_METHODS and _model_has_builtin_draft(key or str(model_id), "dspark"):
+        if req_m in NONCAUSAL_BLOCK_DRAFT_METHODS and _model_has_builtin_draft(model, "dspark"):
             return (
                 _c(
                     key or str(model_id), req_m, "",
-                    num_speculative_tokens if num_speculative_tokens is not None else DEFAULT_DSPARK_K,
+                    num_speculative_tokens.value_or(DEFAULT_DSPARK_K),
                     is_builtin=True, pd_match=True,
                 ),
                 False,
             )
         raise ModelingError(f"draft_structure_required_for_speculative_method:{req_m}")
     if companions:
-        draft_hit = _match_companion_by_draft(companions, explicit_draft, hw, draft_archs) if (explicit_draft or draft_archs) else None
-        selected = draft_hit if draft_hit is not None else companions[0]
-        return selected, (not explicit_draft) or (draft_hit is not None)
-    if _model_has_builtin_draft(key or str(model_id), "dspark"):
+        draft_hit = _match_companion_by_draft(companions, explicit_draft, hw, draft_archs) if (explicit_draft or draft_archs) else EMPTY_SLOT
+        return draft_hit.value_or(companions[0]), not explicit_draft or draft_hit.present
+    if _model_has_builtin_draft(model, "dspark"):
         return (
             _c(
                 key or str(model_id), "dspark", "",
-                num_speculative_tokens if num_speculative_tokens is not None else DEFAULT_DSPARK_K,
+                num_speculative_tokens.value_or(DEFAULT_DSPARK_K),
                 is_builtin=True, pd_match=True,
             ),
             False,
         )
-    if _model_has_builtin_draft(key or str(model_id), "mtp"):
+    if _model_has_builtin_draft(model, "mtp"):
         return (
             _c(
                 key or str(model_id), "mtp", "",
-                num_speculative_tokens if num_speculative_tokens is not None else DEFAULT_MTP_K,
-                is_builtin=True, pd_match=is_hybrid_recurrent_model(key),
+                num_speculative_tokens.value_or(DEFAULT_MTP_K),
+                is_builtin=True, pd_match=is_hybrid_recurrent_model(model),
             ),
             False,
         )
@@ -1435,17 +1513,19 @@ def _build_speculative_config(
     tp: int,
     eff_k: int,
     target_kv_dtype: str,
-    draft_model: str | None,
+    draft_model: Slot[str],
     dspark_c8_mla: bool = False,
-) -> tuple[str, int | None, str, dict[str, Any]]:
-    resolved_draft = str(draft_model) if draft_model else selected.draft_model_for_hw(hw)
+) -> tuple[str, Slot[int], str, JsonObject]:
+    resolved_draft = draft_model.value_or('') or selected.draft_model_for_hw(hw)
     if selected.draft_tp_policy == "one":
-        draft_tp: int | None = 1
+        draft_tp: Slot[int] = Slot.of(1)
     elif selected.draft_tp_policy == "match_target" or selected.method in {"eagle", "eagle3"}:
-        draft_tp = tp
+        draft_tp = Slot.of(tp)
     else:
-        draft_tp = None
-    kv_lower = str(target_kv_dtype or "bf16").strip().lower()
+        draft_tp = EMPTY_SLOT
+    kv_lower = target_kv_dtype.strip().lower() if target_kv_dtype else ""
+    if not kv_lower:
+        raise ModelingError("speculative_target_kv_dtype_required")
     if dspark_c8_mla and selected.method == "dspark" and hw in {"a3", "a5"}:
         draft_kv = "fp8_e4m3" if hw == "a5" else "int8"
     else:
@@ -1457,20 +1537,20 @@ def _build_speculative_config(
             )
         )
         draft_kv = selected.draft_kv_dtype_on_fp8_target if needs_bf16_draft_kv else ""
-    spec_cfg: dict[str, Any] = {
+    spec_cfg: JsonObject = {
         "method": selected.method,
         "num_speculative_tokens": eff_k,
     }
     if resolved_draft:
         spec_cfg["model"] = resolved_draft
-    if draft_tp is not None:
-        spec_cfg["draft_tensor_parallel_size"] = draft_tp
+    if draft_tp.present:
+        spec_cfg["draft_tensor_parallel_size"] = draft_tp.value
     if draft_kv:
         spec_cfg["kv_cache_dtype"] = draft_kv
     if selected.draft_sample_method:
         spec_cfg["draft_sample_method"] = selected.draft_sample_method
-    if selected.enforce_eager_draft is not None:
-        spec_cfg["enforce_eager"] = selected.enforce_eager_draft
+    if selected.enforce_eager_draft.present:
+        spec_cfg["enforce_eager"] = selected.enforce_eager_draft.value
     if selected.prompt_lookup_max > 0:
         spec_cfg["prompt_lookup_max"] = selected.prompt_lookup_max
     return resolved_draft, draft_tp, draft_kv, spec_cfg
@@ -1482,31 +1562,33 @@ def resolve_speculative_companion(
     target_tp: int = 1,
     target_kv_dtype: str = "bf16",
     hw_family: str = "a5",
-    method: str | None = None,
-    num_speculative_tokens: int | None = None,
-    draft_model: str | None = None,
-    draft_architecture: str | None = None,
+    method: Slot[str] = EMPTY_SLOT,
+    num_speculative_tokens: Slot[int] = EMPTY_SLOT,
+    draft_model: Slot[str] = EMPTY_SLOT,
+    draft_architecture: Slot[str] = EMPTY_SLOT,
     dspark_c8_mla: bool = False,
+    model_spec: Slot[ModelSpec] = EMPTY_SLOT,
 ) -> ResolvedSpeculativeCompanion:
     """Resolve the primary or method-selected speculative companion with Ascend rules applied."""
     key = _resolve_spec_model_key(model_id)
     hw = normalize_hw_family(hw_family)
     tp = max(1, int(target_tp))
+    model: ModelSpec | str = model_spec.value if model_spec.present else key or model_id
     companions = list_speculative_companions(key)
     warnings: list[str] = []
-    explicit_draft = str(draft_model or "").strip()
+    explicit_draft = draft_model.value_or("").strip()
     draft_archs: list[str] = list(_read_local_draft_architectures(explicit_draft))
-    if draft_architecture and str(draft_architecture).strip():
-        draft_archs.insert(0, str(draft_architecture).strip())
+    if draft_architecture.present and draft_architecture.value.strip():
+        draft_archs.insert(0, draft_architecture.value.strip())
     selected, matched_companion_exact = _select_speculative_companion(
         key, model_id, hw, companions,
-        method=method, num_speculative_tokens=num_speculative_tokens,
+        model=model, method=method, num_speculative_tokens=num_speculative_tokens,
         explicit_draft=explicit_draft, draft_archs=draft_archs,
     )
-    if num_speculative_tokens is not None:
-        eff_k = validate_fia_speculative_tokens(_require_int_spec_k(num_speculative_tokens))
+    if num_speculative_tokens.present:
+        eff_k = validate_fia_speculative_tokens(_require_int_spec_k(num_speculative_tokens.value))
         if (
-            matched_companion_exact
+            (matched_companion_exact or selected.method == "eagle3")
             and selected.method not in ZERO_NEURAL_DRAFT_METHODS
             and eff_k > selected.max_speculative_tokens
         ):
@@ -1516,54 +1598,135 @@ def resolve_speculative_companion(
             )
     else:
         eff_k, clamp_warn = clamp_fia_speculative_tokens(_require_int_spec_k(selected.num_speculative_tokens))
-        if clamp_warn:
-            warnings.append(clamp_warn)
+        if clamp_warn.present:
+            warnings.append(clamp_warn.value)
     resolved_draft, draft_tp, draft_kv, spec_cfg = _build_speculative_config(
         selected, hw=hw, tp=tp, eff_k=eff_k,
         target_kv_dtype=target_kv_dtype, draft_model=draft_model,
         dspark_c8_mla=dspark_c8_mla,
     )
-    if hw == "a2" and is_hybrid_recurrent_model(key) and (eff_k + 1) >= A2_GDN_STRIDED_RECURRENT_MIN_VERIFY_TOKENS:
+    if hw == "a2" and is_hybrid_recurrent_model(model) and (eff_k + 1) >= A2_GDN_STRIDED_RECURRENT_MIN_VERIFY_TOKENS:
         warnings.append(
             f"a2_gdn_strided_recurrent_workaround:verify_tokens={eff_k + 1}:"
             "A2 BF16 GDN >= 9 verify tokens uses strided Triton recurrent update"
         )
     alts = tuple(c for c in companions if c != selected)
-    draft_geometry = COMPANION_DRAFTS.get(resolved_draft.casefold())
+    draft_geometry = _COMPANION_DRAFT_GEOMETRY.get(resolved_draft.casefold())
     return ResolvedSpeculativeCompanion(
         canonical_model=key, hw_family=hw, companion=selected,
         method=selected.method, draft_model=resolved_draft,
         num_speculative_tokens=eff_k, draft_tensor_parallel_size=draft_tp,
         draft_kv_cache_dtype=draft_kv, speculative_config=spec_cfg,
         alternatives=alts, warnings=tuple(warnings),
-        block_scorer=draft_geometry.scorer if draft_geometry else None,
+        block_scorer=draft_geometry.scorer if draft_geometry is not None else EMPTY_SLOT,
     )
 
 
 def attach_speculative_companion(
     model: ModelSpec, resolved: ResolvedSpeculativeCompanion,
 ) -> ModelSpec:
-    """Attach the selected external checkpoint without replacing a native MTP branch."""
+    """Attach the selected external checkpoint in its serial or block draft slot."""
     if resolved.companion.is_builtin or not resolved.draft_model:
-        return model
-    geometry = COMPANION_DRAFTS.get(resolved.draft_model.casefold())
+        return declare_native_auxiliary_plans(model)
+    geometry = _COMPANION_DRAFT_GEOMETRY.get(resolved.draft_model.casefold())
+    draft_slot: Slot[DraftSpec] = EMPTY_SLOT
     if geometry is not None:
         draft = geometry.bind(model, resolved.draft_model)
+        if resolved.draft_model.casefold() == _QWEN35_27B_DFLASH.casefold():
+            # The checkpoint declares full attention for its final decoder layer.
+            plans = draft.layer_plans
+            draft = replace(draft, layer_plans=LayerSequence((*plans[:-1], replace(plans[-1], window=0))))
+        draft_slot = Slot.of(draft)
+    elif resolved.method == "draft_model" and resolved.draft_model.casefold() == _QWEN3_STANDALONE_DRAFT.casefold():
+        from mindie_agent.sim.model_catalog import qwen3_standalone_draft
+
+        draft_slot = Slot.of(qwen3_standalone_draft())
     else:
         companion = _match_companion_by_draft(
             (resolved.companion, *resolved.alternatives), resolved.draft_model, resolved.hw_family,
         )
-        if companion is None or not companion.draft_uses_mla:
-            return model
-        draft = kimi_dspark_for_checkpoint(model, resolved.draft_model)
-    if draft is None:
+        if companion.present and companion.value.draft_uses_mla:
+            draft_slot = kimi_dspark_for_checkpoint(model, resolved.draft_model)
+        if not draft_slot.present:
+            declared = declared_draft_for_method(model, resolved.method)
+            if declared.present and _model_label(declared.value.source, "checkpoint_repo") == resolved.draft_model:
+                draft_slot = declared
+    if not draft_slot.present:
         return model
-    aux = model.auxiliary or AuxiliarySpec()
+    draft = draft_slot.value
+    if not draft_compatible_with_spec_method(draft, resolved.method):
+        raise ModelingError(f"draft_structure_incompatible_with_speculative_method:{resolved.method}")
+    aux = (model.auxiliary.value if model.auxiliary.present else None) or AuxiliarySpec()
     if resolved.method in NONCAUSAL_BLOCK_DRAFT_METHODS:
-        aux = replace(aux, dspark=draft)
+        aux = replace(aux, dspark=Slot.of(draft))
     else:
-        aux = replace(aux, mtp=draft)
-    return declare_native_auxiliary_plans(replace(model, auxiliary=aux))
+        aux = replace(aux, mtp=Slot.of(draft))
+    return declare_native_auxiliary_plans(replace(model, auxiliary=Slot.of(aux)))
+
+
+_UNNAMED_COMPANION_TARGETS = {
+    "eagle3": ("qwen3-8b", "qwen3-30b-a3b", "qwen3-32b"),
+    "dflash": ("qwen3.5-27b",),
+    "dflash2": ("qwen3.8-27b",),
+    "draft_model": ("qwen3-30b-a3b",),
+}
+
+
+def _companion_target_geometry(model: ModelSpec) -> tuple[str | int, ...]:
+    raw_layers = _model_label(model.catalog_facts, "source_body_layers")
+    layers = wire_integer(raw_layers, "source_body_layers") if raw_layers else model.body_layers or model.layers
+    return (
+        model.attention, layers, model.hidden_size, model.intermediate_size, model.vocab_size,
+        model.num_heads, model.num_kv_heads, model.head_dim, model.num_experts,
+    )
+
+
+def _default_companion_target(model: ModelSpec, method: str) -> str:
+    key = _resolve_spec_model_key(model.name)
+    if key in SPECULATIVE_COMPANIONS:
+        return key
+    candidates = _UNNAMED_COMPANION_TARGETS.get(method, ())
+    if not candidates:
+        return key
+    from mindie_agent.sim.catalog.loading import has_builtin_model, load_model
+
+    if has_builtin_model(key):
+        return key
+    geometry = _companion_target_geometry(model)
+    # Qwen3.5 and Qwen3.8 27B share a target geometry. For an anonymous config,
+    # the requested method determines the block checkpoint.
+    return next(
+        (candidate for candidate in candidates if _companion_target_geometry(load_model(candidate)) == geometry),
+        key,
+    )
+
+
+def attach_default_speculative_companion(
+    model: ModelSpec, method: str, *, hw_family: str, tp: int, proposals: int,
+) -> ModelSpec:
+    """Attach a registered default when the target has no compatible draft."""
+    aux = model.auxiliary.value if model.auxiliary.present else None
+    runtime_method = "dflash" if method == "dflash2" else method
+    if aux is not None:
+        if aux.standalone_draft:
+            return model
+        existing = aux.dspark if method == "dflash2" else declared_draft_for_method(model, runtime_method)
+        if existing.present:
+            if method != "dflash2":
+                return model
+            scorer = existing.value.block_scorer
+            if scorer.present and scorer.value.variant == "dflash2":
+                return model
+        if runtime_method in {"eagle", "eagle3", "draft_model"} and aux.mtp.present and aux.mtp.value.kind != "mtp":
+            return model
+    target = _default_companion_target(model, method)
+    if method != "dflash2" and not any(c.method == method for c in list_speculative_companions(target)):
+        return model
+    resolved = resolve_speculative_companion(
+        target, method=Slot.of(method), hw_family=hw_family, target_tp=tp,
+        target_kv_dtype=model.quant.value.kv_dtype, num_speculative_tokens=Slot.of(proposals), model_spec=Slot.of(model),
+    )
+    return attach_speculative_companion(model, resolved)
 
 
 def _collective_and_isa_guidance(hw_family: str, *, tp: int, ep: int, pp: int) -> tuple[str, str]:
@@ -1606,7 +1769,7 @@ def _collective_and_isa_guidance(hw_family: str, *, tp: int, ep: int, pp: int) -
 
 def build_pd_spec_configs(
     resolved: ResolvedSpeculativeCompanion, *, is_hybrid: bool,
-) -> tuple[dict[str, Any], dict[str, Any], str]:
+) -> tuple[JsonObject, JsonObject, str]:
     """Build Prefill and Decode speculative configs enforcing matching-K for hybrid/DSpark."""
     base_d = dict(resolved.speculative_config)
     base_p = dict(resolved.speculative_config)
@@ -1630,31 +1793,32 @@ def build_pd_spec_configs(
 def _resolve_va_weight_nz_mode(
     hw: str,
     *,
-    weight_nz_mode: int | None,
-    enable_weight_nz_layout: bool | None,
+    weight_nz_mode: Slot[int],
+    enable_weight_nz_layout: Slot[bool],
     warnings: list[str],
-) -> int | None:
-    if weight_nz_mode is not None:
-        if isinstance(weight_nz_mode, bool) or not isinstance(weight_nz_mode, int) or weight_nz_mode not in VALID_WEIGHT_NZ_MODES:
+) -> Slot[int]:
+    if weight_nz_mode.present:
+        value = weight_nz_mode.value
+        if isinstance(value, bool) or value not in VALID_WEIGHT_NZ_MODES:
             raise ModelingError(f"weight_nz_mode_invalid:{weight_nz_mode!r}")
-        return int(weight_nz_mode)
-    if enable_weight_nz_layout is not None:
-        requested = WEIGHT_NZ_MODE_QUANT if enable_weight_nz_layout else WEIGHT_NZ_MODE_DISABLED
+        return Slot.of(value)
+    if enable_weight_nz_layout.present:
+        requested = WEIGHT_NZ_MODE_QUANT if enable_weight_nz_layout.value else WEIGHT_NZ_MODE_DISABLED
         if hw in A2_A3_INT_ONLY_FAMILIES:
-            return requested
+            return Slot.of(requested)
         if requested != WEIGHT_NZ_MODE_DISABLED:
             warnings.append(f"weight_nz_mode_not_applicable_on_{hw}")
-        return None
-    return WEIGHT_NZ_MODE_QUANT if hw in A2_A3_INT_ONLY_FAMILIES else None
+        return EMPTY_SLOT
+    return Slot.of(WEIGHT_NZ_MODE_QUANT) if hw in A2_A3_INT_ONLY_FAMILIES else EMPTY_SLOT
 
 
 def _validate_va_replayssm(
-    loaded_model: ModelSpec | None,
-    resolved: ResolvedSpeculativeCompanion | None,
+    loaded_model: Slot[ModelSpec],
+    resolved: Slot[ResolvedSpeculativeCompanion],
     *,
     enable_speculative: bool,
     eff_k: int,
-    spec_method: str | None,
+    spec_method: Slot[str],
     dp: int,
     tp: int,
     pp: int,
@@ -1666,26 +1830,26 @@ def _validate_va_replayssm(
 ) -> None:
     if not enable_speculative or eff_k <= 0:
         raise ModelingError("replayssm_requires_speculative_decoding")
-    if loaded_model is None:
+    if not loaded_model.present:
         if pp != 1:
             raise ModelingError(f"replayssm_requires_pp_1:got_pp={pp}")
         return
-    eff_spec_method = resolved.method if resolved is not None else str(spec_method or "")
-    no_prefix = bool(resolved is not None and resolved.companion.requires_no_prefix_caching)
-    kv_xfer_for_check: dict[str, str] | None = None
+    eff_spec_method = resolved.value.method if resolved.present else spec_method.value_or("")
+    no_prefix = resolved.present and resolved.value.companion.requires_no_prefix_caching
+    kv_xfer_for_check: Slot[RecoverSsmKvTransfer] = EMPTY_SLOT
     if pd_disaggregated:
         role_low = str(pd_role or "decode").strip().lower().removeprefix("pd_")
-        kv_xfer_for_check = {
-            "kv_connector": "MooncakeConnectorV2",
-            "kv_role": "kv_producer" if role_low == "prefill" else "kv_consumer",
-        }
+        kv_xfer_for_check = Slot.of(RecoverSsmKvTransfer(
+            connector="MooncakeConnectorV2",
+            role="kv_producer" if role_low == "prefill" else "kv_consumer",
+        ))
     validate_recover_ssm_eligibility(
-        loaded_model,
-        recover_ssm_arg=True,
+        loaded_model.value,
+        recover_ssm_arg=Slot.of(True),
         track="shipping",
         parallel=ParallelSpec(
             dp=max(1, int(dp)), tp=max(1, int(tp)), pp=max(1, int(pp)),
-            ep=max(1, int(ep)), cp=max(1, int(dcp)), pcp=max(1, int(pcp)),
+            ep=max(1, int(ep)), cp=Slot.of(max(1, int(dcp))), pcp=max(1, int(pcp)),
         ),
         spec_method=eff_spec_method,
         proposal_count=eff_k,
@@ -1699,35 +1863,35 @@ def _build_va_cli_flags(
     load_strat: str,
     ep: int,
     ep_filter: bool,
-    mm_cache: int | None,
+    mm_cache: Slot[int],
     eff_kv: str,
-    resolved: ResolvedSpeculativeCompanion | None,
+    resolved: Slot[ResolvedSpeculativeCompanion],
     enable_replayssm: bool,
-    comp_cfg: Mapping[str, Any],
-    spec_cfg: Mapping[str, Any],
-    add_cfg: Mapping[str, Any],
+    comp_cfg: Mapping[str, JsonValue],
+    spec_cfg: Mapping[str, JsonValue],
+    add_cfg: Mapping[str, JsonValue],
     rules: list[str],
 ) -> tuple[str, ...]:
     flags: list[str] = [f"--safetensors-load-strategy {load_strat}"]
     if ep_filter:
         flags.append("--enable-ep-weight-filter")
         rules.append(f"enable_ep_weight_filter:ep={ep}")
-    if mm_cache is not None:
-        flags.append(f"--mm-processor-cache-gb {mm_cache}")
+    if mm_cache.present:
+        flags.append(f"--mm-processor-cache-gb {mm_cache.value}")
         rules.append("mm_processor_cache_gb_0_text_only")
     if eff_kv in {"int8", "fp8", "fp8_e4m3", "mxfp8"}:
         cli_kv = "fp8" if eff_kv == "fp8_e4m3" else eff_kv
         flags.append(f"--kv-cache-dtype {cli_kv}")
-    if resolved is not None and resolved.companion.requires_no_prefix_caching:
+    if resolved.present and resolved.value.companion.requires_no_prefix_caching:
         flags.append("--no-enable-prefix-caching")
         rules.append("no_enable_prefix_caching_for_block_drafter")
     if enable_replayssm:
         flags.append("--use-replayssm")
-    flags.append(f"--compilation-config '{json.dumps(comp_cfg, separators=(',', ':'))}'")
+    flags.append(f"--compilation-config '{encode_json(project_json(comp_cfg), compact=True, ensure_ascii=True)}'")
     if spec_cfg:
-        flags.append(f"--speculative-config '{json.dumps(spec_cfg, separators=(',', ':'))}'")
+        flags.append(f"--speculative-config '{encode_json(project_json(spec_cfg), compact=True, ensure_ascii=True)}'")
     if add_cfg:
-        flags.append(f"--additional-config '{json.dumps(add_cfg, separators=(',', ':'))}'")
+        flags.append(f"--additional-config '{encode_json(project_json(add_cfg), compact=True, ensure_ascii=True)}'")
     return tuple(flags)
 
 
@@ -1743,61 +1907,65 @@ def build_va_serving_rules(
     pcp: int = 1,
     target_kv_dtype: str = "bf16",
     enable_speculative: bool = True,
-    spec_method: str | None = None,
-    num_speculative_tokens: int | None = None,
-    draft_model: str | None = None,
+    spec_method: Slot[str] = EMPTY_SLOT,
+    num_speculative_tokens: Slot[int] = EMPTY_SLOT,
+    draft_model: Slot[str] = EMPTY_SLOT,
     cudagraph_mode: str = "FULL_DECODE_ONLY",
-    batch_sizes: Sequence[int] | None = None,
+    batch_sizes: Slot[Sequence[int]] = EMPTY_SLOT,
     max_num_seqs: int = DEFAULT_MAX_NUM_SEQS,
     pd_disaggregated: bool = False,
     pd_role: str = "colocated",
     text_only_serving: bool = True,
-    is_hybrid_recurrent: bool | None = None,
-    is_multimodal: bool | None = None,
-    safetensors_load_strategy: str | None = None,
-    weight_nz_mode: int | None = None,
-    enable_weight_nz_layout: bool | None = None,
+    is_hybrid_recurrent: Slot[bool] = EMPTY_SLOT,
+    is_multimodal: Slot[bool] = EMPTY_SLOT,
+    safetensors_load_strategy: Slot[str] = EMPTY_SLOT,
+    weight_nz_mode: Slot[int] = EMPTY_SLOT,
+    enable_weight_nz_layout: Slot[bool] = EMPTY_SLOT,
     enable_cpu_binding: bool = True,
     enable_replayssm: bool = False,
+    model_spec: Slot[ModelSpec] = EMPTY_SLOT,
 ) -> VaServingRules:
     """Validate and emit official vLLM-Ascend speculative, ACLGraph, and loading rules."""
     key = _resolve_spec_model_key(model_id)
     hw = normalize_hw_family(hw_family)
-    loaded_model = _load_catalog_model_structurally(key)
-    hybrid = is_hybrid_recurrent_model(loaded_model or key) if is_hybrid_recurrent is None else bool(is_hybrid_recurrent)
-    multimodal = is_multimodal_model(loaded_model or key) if is_multimodal is None else bool(is_multimodal)
+    loaded_model = model_spec if model_spec.present else _load_catalog_model_structurally(key)
+    hybrid = is_hybrid_recurrent.value if is_hybrid_recurrent.present else is_hybrid_recurrent_model(loaded_model.value if loaded_model.present else key)
+    multimodal = is_multimodal.value if is_multimodal.present else is_multimodal_model(loaded_model.value if loaded_model.present else key)
     warnings: list[str] = []
     rules: list[str] = []
-    kv_lower = str(target_kv_dtype or "bf16").strip().lower()
+    kv_lower = target_kv_dtype.strip().lower() if target_kv_dtype else ""
+    if not kv_lower:
+        raise ModelingError("speculative_target_kv_dtype_required")
     if hw in A2_A3_INT_ONLY_FAMILIES and kv_lower in {"fp8", "fp8_e4m3", "mxfp8"}:
         raise ModelingError(f"kv_cache_dtype_unsupported_on_hardware:{hw}:{target_kv_dtype}")
-    eff_kv = "int8" if kv_lower == "c8" else (kv_lower or "bf16")
-    resolved: ResolvedSpeculativeCompanion | None = None
-    spec_cfg: dict[str, Any] = {}
-    p_spec_cfg: dict[str, Any] = {}
-    d_spec_cfg: dict[str, Any] = {}
+    eff_kv = "int8" if kv_lower == "c8" else kv_lower
+    resolved: Slot[ResolvedSpeculativeCompanion] = EMPTY_SLOT
+    spec_cfg: JsonObject = {}
+    p_spec_cfg: JsonObject = {}
+    d_spec_cfg: JsonObject = {}
     eff_k = 0
     if enable_speculative:
-        resolved = resolve_speculative_companion(
+        companion = resolve_speculative_companion(
             key, target_tp=tp, target_kv_dtype=eff_kv, hw_family=hw,
             method=spec_method, num_speculative_tokens=num_speculative_tokens,
-            draft_model=draft_model,
+            draft_model=draft_model, model_spec=loaded_model,
         )
-        warnings.extend(resolved.warnings)
-        eff_k = resolved.num_speculative_tokens
+        resolved = Slot.of(companion)
+        warnings.extend(companion.warnings)
+        eff_k = companion.num_speculative_tokens
         rules.append(f"fia_16_token_ceiling_checked:K={eff_k}")
-        if resolved.draft_tensor_parallel_size is not None:
-            rules.append(f"draft_tp_rule:{resolved.method}:draft_tp={resolved.draft_tensor_parallel_size}")
+        if companion.draft_tensor_parallel_size.present:
+            rules.append(f"draft_tp_rule:{companion.method}:draft_tp={companion.draft_tensor_parallel_size.value}")
         if pd_disaggregated:
-            p_spec_cfg, d_spec_cfg, pd_rule = build_pd_spec_configs(resolved, is_hybrid=hybrid)
+            p_spec_cfg, d_spec_cfg, pd_rule = build_pd_spec_configs(companion, is_hybrid=hybrid)
             rules.append(pd_rule)
             role_low = str(pd_role or "decode").strip().lower().removeprefix("pd_")
             if role_low not in {"prefill", "decode"}:
                 raise ModelingError(f"unsupported_pd_role:{pd_role!r}")
             spec_cfg = dict(p_spec_cfg if role_low == "prefill" else d_spec_cfg)
-            eff_k = int(spec_cfg.get("num_speculative_tokens", eff_k))
+            eff_k = wire_integer(spec_cfg.get("num_speculative_tokens", eff_k), "num_speculative_tokens")
         else:
-            spec_cfg = dict(resolved.speculative_config)
+            spec_cfg = dict(companion.speculative_config)
     if enable_replayssm:
         _validate_va_replayssm(
             loaded_model, resolved, enable_speculative=enable_speculative, eff_k=eff_k,
@@ -1809,31 +1977,31 @@ def build_va_serving_rules(
         batch_sizes, num_speculative_tokens=eff_k,
         max_num_seqs=max_num_seqs, cudagraph_mode=cudagraph_mode,
     )
-    comp_cfg: dict[str, Any] = {
-        "cudagraph_mode": str(cudagraph_mode or "FULL_DECODE_ONLY").upper(),
+    mode = (cudagraph_mode or "FULL_DECODE_ONLY").upper()
+    comp_cfg: JsonObject = {
+        "cudagraph_mode": mode,
         "cudagraph_capture_sizes": list(capture_sizes),
     }
-    if eff_k > 0 and comp_cfg["cudagraph_mode"] in FULL_GRAPH_CUDAGRAPH_MODES:
+    if eff_k > 0 and mode in FULL_GRAPH_CUDAGRAPH_MODES:
         rules.append(f"aclgraph_capture_multiples_of_{eff_k + 1}")
     resolved_nz_mode = _resolve_va_weight_nz_mode(
         hw, weight_nz_mode=weight_nz_mode,
         enable_weight_nz_layout=enable_weight_nz_layout, warnings=warnings,
     )
-    add_cfg: dict[str, Any] = {}
+    add_cfg: JsonObject = {}
     if enable_cpu_binding:
         add_cfg["enable_cpu_binding"] = True
         rules.append("enable_cpu_binding")
-    if resolved_nz_mode is not None:
-        add_cfg["weight_nz_mode"] = resolved_nz_mode
-        if resolved_nz_mode != WEIGHT_NZ_MODE_DISABLED:
-            rules.append(f"weight_nz_mode={resolved_nz_mode}")
-    if safetensors_load_strategy:
-        load_strat = str(safetensors_load_strategy).strip().lower()
-    else:
-        facts = dict(getattr(loaded_model, "catalog_facts", ()) or ()) if loaded_model is not None else {}
-        load_strat = str(facts.get("safetensors_load_strategy") or "prefetch").strip().lower()
+    if resolved_nz_mode.present:
+        add_cfg["weight_nz_mode"] = resolved_nz_mode.value
+        if resolved_nz_mode.value != WEIGHT_NZ_MODE_DISABLED:
+            rules.append(f"weight_nz_mode={resolved_nz_mode.value}")
+    load_strat = safetensors_load_strategy.value_or("")
+    if not load_strat and loaded_model.present:
+        load_strat = _model_label(loaded_model.value.catalog_facts, "safetensors_load_strategy")
+    load_strat = (load_strat or "prefetch").strip().lower()
     ep_filter = int(ep) >= EP_WEIGHT_FILTER_MIN_EP
-    mm_cache = 0 if (multimodal and text_only_serving) else None
+    mm_cache = Slot.of(0) if multimodal and text_only_serving else EMPTY_SLOT
     flags = _build_va_cli_flags(
         load_strat=load_strat, ep=ep, ep_filter=ep_filter, mm_cache=mm_cache,
         eff_kv=eff_kv, resolved=resolved, enable_replayssm=enable_replayssm,
@@ -1846,12 +2014,34 @@ def build_va_serving_rules(
         speculative_enabled=bool(spec_cfg), resolved_speculative=resolved,
         speculative_config=spec_cfg, prefill_speculative_config=p_spec_cfg,
         decode_speculative_config=d_spec_cfg, compilation_config=comp_cfg,
-        additional_config=add_cfg, safetensors_load_strategy=load_strat,
+        stack_extra_config=add_cfg, safetensors_load_strategy=load_strat,
         enable_ep_weight_filter=ep_filter, mm_processor_cache_gb=mm_cache,
         cli_flags=flags, cli_command_snippet=" \\\n  ".join(flags),
         collective_guidance=coll_guidance, hw_isa_guidance=isa_guidance,
-        rules_applied=tuple(rules), warnings=tuple(dict.fromkeys(warnings)),
+        rules_applied=tuple(rules), warnings=tuple(dict.fromkeys(warnings, True)),
     )
+
+
+def serving_rules_summary(
+    model_name: str, *, hw_family: str, tp: int, dp: int, ep: int, pp: int,
+    target_kv_dtype: str, proposals: int, max_num_seqs: int,
+) -> JsonObject:
+    rules = build_va_serving_rules(
+        model_name, hw_family=hw_family, tp=tp, dp=dp, ep=ep, pp=pp,
+        target_kv_dtype=target_kv_dtype, enable_speculative=proposals > 0,
+        num_speculative_tokens=Slot.of(proposals) if proposals > 0 else EMPTY_SLOT,
+        max_num_seqs=max_num_seqs,
+    )
+    draft = rules.resolved_speculative
+    return {
+        "effective_kv_cache_dtype": rules.effective_kv_cache_dtype,
+        "speculative_enabled": rules.speculative_enabled,
+        "speculative_method": draft.value.method if draft.present else "",
+        "draft_model": draft.value.draft_model if draft.present else "",
+        "draft_tp": (draft.value.draft_tensor_parallel_size.value if draft.value.draft_tensor_parallel_size.present else JsonNull.NULL) if draft.present else JsonNull.NULL,
+        "capture_sizes": rules.compilation_config["cudagraph_capture_sizes"],
+        "hw_isa_guidance": rules.hw_isa_guidance,
+    }
 
 
 __all__ = [
@@ -1883,6 +2073,8 @@ __all__ = [
     "clamp_fia_speculative_tokens",
     "compute_aclgraph_capture_sizes",
     "draft_invocation_count_for_method",
+    "MtpLMHeadAllGather",
+    "mtp_lm_head_allgather",
     "is_hybrid_recurrent_model",
     "is_multimodal_model",
     "list_speculative_companions",

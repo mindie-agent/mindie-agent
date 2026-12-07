@@ -8,20 +8,4 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Lazy compatibility exports for the whole-network prediction API."""
-
-__all__ = ["predict", "graph_costs", "PrimitiveKey", "PrimitiveStore", "PrimitiveTiming"]
-
-
-def __getattr__(name: str):
-    match name:
-        case "predict":
-            from .api import predict
-            return predict
-        case "graph_costs":
-            from .graph_analysis import graph_costs
-            return graph_costs
-        case "PrimitiveKey" | "PrimitiveStore" | "PrimitiveTiming":
-            from .program.primitives import PrimitiveKey, PrimitiveStore, PrimitiveTiming
-            return {"PrimitiveKey": PrimitiveKey, "PrimitiveStore": PrimitiveStore, "PrimitiveTiming": PrimitiveTiming}[name]
-    raise AttributeError(name)
+"""Whole-network prediction components."""

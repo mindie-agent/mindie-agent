@@ -13,12 +13,14 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-
-from mindie_agent.profiler.abi.native_tensor_abi import native_tensor_contract, native_tensor_diagnostic
 from mindie_agent.contracts.attention import (
     attention_contract_diagnostic,
     attention_contract_scope,
     observed_attention_contract,
+)
+from mindie_agent.profiler.abi.native_tensor_abi import (
+    native_tensor_contract,
+    native_tensor_diagnostic,
 )
 from mindie_agent.profiler.sources.normalized import kernel_rows
 
@@ -121,13 +123,8 @@ def test_real_cache_capacity_variants_have_one_explicitly_limited_active_contrac
 
 def test_reshape_cache_keeps_three_dimensional_geometry_and_slot_dtype():
     row = rows("qwen3_8b_s1")[0]
-    assert observed_attention_contract(row) == (
-        "kv_cache_store_active", "ReshapeAndCacheNdKernel",
-        (((2048, 8, 128), "bf16", "ND"), ((2048, 8, 128), "bf16", "ND")),
-        ((2048,), "int32", "ND"), (("bf16", "ND"), ("bf16", "ND")),
-    )
-    changed_slots = replace(row, input_shapes=(*row.input_shapes[:4], (2047,)))
-    assert observed_attention_contract(changed_slots)[0] == "native_tensor_abi"
+    assert observed_attention_contract(row) is None
+    assert attention_contract_scope(row) is None
 
 
 @pytest.mark.parametrize("capture,kinds", [

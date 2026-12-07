@@ -30,6 +30,15 @@
  * [Side-Effect Policy] Writes only the context and the caller-provided output
  *   buffers; no pointer is retained past the call that supplied it.
  */
+/* GCC enforces this through -ffp-contract=off and warns on the ISO pragma. */
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunknown-pragmas"
+#endif
+#pragma STDC FP_CONTRACT OFF
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #include "_engine_accel_core.h"
 
 MSIM_EXPORT int32_t msim_ctx_reset(void *ctx);
@@ -123,7 +132,7 @@ static bool heap_push(msim_ctx *c, int which, int32_t idx)
 {
     int32_t *n, *cap, **slot = heap_ptr(c, which, &n, &cap);
     int32_t i;
-    if (!msim_grow((void **)slot, cap, *n + 1, sizeof(int32_t))) return false;
+    if (!msim_grow(slot, cap, *n + 1, sizeof(int32_t))) return false;
     i = (*n)++;
     (*slot)[i] = idx;
     while (i > 0) {
@@ -200,6 +209,8 @@ static int32_t build_order(msim_ctx *c, int32_t r, int32_t *n_out)
             if (n >= MSIM_MAX_L) return MSIM_E_ARITH;
             order[n++] = li;
         }
+    } else {
+        return MSIM_E_STATE;
     }
     if (n <= 16) {
         for (i = 1; i < n; i++) {
@@ -243,3 +254,20 @@ static int32_t build_order(msim_ctx *c, int32_t r, int32_t *n_out)
 #include "_engine_accel_terms.h"
 #include "_engine_accel_coupled.h"
 #include "_engine_accel_abi.h"
+
+#include "_engine_accel_matrix.h"
+
+#ifndef msim_abi_version
+/* Periodic waves, matrix mapping, and the coupled solver. */
+MSIM_EXPORT uint32_t msim_accel_capabilities(void) { return 7u; }
+
+MSIM_EXPORT int32_t msim_aux_abi_probe(uint64_t *out, size_t n)
+{
+    if (!out || n < 7) return MSIM_E_RANGE;
+    out[0] = sizeof(msim_task); out[1] = offsetof(msim_task, cohort);
+    out[2] = sizeof(msim_link); out[3] = offsetof(msim_link, rem);
+    out[4] = sizeof(msim_wave_plan); out[5] = offsetof(msim_wave_plan, wave_wsig);
+    out[6] = sizeof(msim_matrix_candidate);
+    return 0;
+}
+#endif /* production symbols */

@@ -24,7 +24,14 @@
 """
 from __future__ import annotations
 
+from collections.abc import Hashable, Iterable, Sequence
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import TYPE_CHECKING, TypeGuard, TypeVar
 
+from mindie_agent.sim.ir.total_values import Slot
+
+from ..engine import Allocation
 from .pipeline import (
     PIPELINE_COHORT_WINDOW,
     PipelinePhase,
@@ -32,11 +39,28 @@ from .pipeline import (
     PipelineTemplate,
     PipelineTemplateProgram,
 )
-from .stages import KernelProgram, Stage
-from ..engine import Allocation
+from .stages import KernelProgram, Program, Stage
+
+_Signature = tuple[Hashable, ...]
+_SignatureMemo = dict[tuple[int, bool], tuple[Program, _Signature | None]]
+_Footprint = dict[tuple[str, str], set[int] | None]
+_ProgramT = TypeVar("_ProgramT", bound=Program)
 
 
-def _units_mergeable(rows):
+def _homogeneous_programs(
+    programs: Sequence[Program], kind: type[_ProgramT],
+) -> TypeGuard[Sequence[_ProgramT]]:
+    return all(isinstance(program, kind) for program in programs)
+
+
+@dataclass(frozen=True, slots=True)
+class _SignatureDetail:
+    """Compare arbitrary metadata and phase keys exactly without hashing their values."""
+
+    value: tuple[Hashable, ...] = field(hash=False)
+
+
+def _units_mergeable(rows: Sequence[tuple[int, ...]]) -> bool:
     """True when per-program unit tuples are identical or pairwise disjoint."""
     if len({tuple(units) for units in rows}) == 1:
         return True
@@ -48,23 +72,25 @@ def _units_mergeable(rows):
     return True
 
 
-def _allocation_signature(items):
+def _allocation_signature(items: Sequence[Allocation]) -> tuple[tuple[str, str, float, int], ...]:
     return tuple(sorted((item.name, item.pool, item.size, len(item.units)) for item in items))
 
 
-def _stage_signature(stage, *, widen_pipelines: bool = False, _memo: dict | None = None):
+def _stage_signature(
+    stage: Stage, *, widen_pipelines: bool = False, _memo: _SignatureMemo | None = None,
+) -> _Signature | None:
     program = (
-        None if stage.program is None
-        else _program_signature(stage.program, widen_pipelines=widen_pipelines, _memo=_memo)
+        None if not stage.program.present
+        else _program_signature(stage.program.value, widen_pipelines=widen_pipelines, _memo=_memo)
     )
-    if stage.program is not None and program is None:
+    if stage.program.present and program is None:
         return None
     return (
         stage.name, stage.after, stage.previous, stage.previous_lags,
         stage.latency, stage.coupled, stage.priority, stage.cohort_size,
         stage.keep_empty, stage.cohort_widened, stage.latency_from_first_service,
         stage.deliveries,
-        tuple(sorted(stage.metadata.items())),
+        _SignatureDetail(tuple(sorted(stage.metadata.values_by_key.items()))) if stage.metadata else (),
         tuple(sorted(stage.work_units.items())),
         tuple(sorted(stage.work.items())),
         tuple(sorted(stage.caps.items())),
@@ -72,11 +98,13 @@ def _stage_signature(stage, *, widen_pipelines: bool = False, _memo: dict | None
         _allocation_signature(stage.acquire),
         _allocation_signature(stage.free),
         program,
-        None if stage.fragment is None else stage.fragment.name,
+        None if not stage.fragment.present else stage.fragment.value.name,
     )
 
 
-def _template_signature(program, *, _memo: dict | None = None):
+def _template_signature(
+    program: PipelineTemplateProgram, *, _memo: _SignatureMemo | None = None,
+) -> _Signature | None:
     template = program.template
     if (
         template.setup or template.drain or template.bindings
@@ -91,11 +119,13 @@ def _template_signature(program, *, _memo: dict | None = None):
         signature = _stage_signature(phase.stages[0], _memo=_memo)
         if signature is None:
             return None
-        phases.append((phase.kind, phase.count, phase.key, signature))
+        phases.append((phase.kind, phase.count, _SignatureDetail(phase.key), signature))
     return ("template", template.slots, tuple(phases))
 
 
-def _pipeline_signature(program, *, widen_pipelines: bool = False, _memo: dict | None = None):
+def _pipeline_signature(
+    program: PipelineProgram, *, widen_pipelines: bool = False, _memo: _SignatureMemo | None = None,
+) -> _Signature | None:
     """Structural identity of one bounded non-homogeneous tile window."""
     if program.homogeneous or program.setup_ms or program.minimum_ms:
         return None
@@ -113,14 +143,16 @@ def _pipeline_signature(program, *, widen_pipelines: bool = False, _memo: dict |
     return ("pipeline", program.count, program.slots, tuple(tiles))
 
 
-def _program_signature(program, *, widen_pipelines: bool = False, _memo: dict | None = None):
+def _program_signature(
+    program: Program, *, widen_pipelines: bool = False, _memo: _SignatureMemo | None = None,
+) -> _Signature | None:
     """Unit-agnostic structural identity for cohort coalescing, or ``None``."""
     memo = {} if _memo is None else _memo
     key = (id(program), widen_pipelines)
     cached = memo.get(key)
     if cached is not None:
         return cached[1]
-    sig = None
+    sig: _Signature | None = None
     if isinstance(program, KernelProgram):
         stages = []
         valid = True
@@ -140,14 +172,15 @@ def _program_signature(program, *, widen_pipelines: bool = False, _memo: dict | 
     return sig
 
 
-def _merge_allocations(groups):
+def _merge_allocations(groups: Sequence[Sequence[Allocation]]) -> tuple[Allocation, ...] | None:
     """Combine equal-named allocations; ``None`` when identities do not match."""
-    order, merged = [], {}
+    order: list[str] = []
+    merged: dict[str, tuple[str, float, list[int], set[int]]] = {}
     for items in groups:
         for item in items:
             row = merged.get(item.name)
             if row is None:
-                merged[item.name] = [item.pool, item.size, list(item.units), set(item.units)]
+                merged[item.name] = (item.pool, item.size, list(item.units), set(item.units))
                 order.append(item.name)
                 continue
             if row[0] != item.pool or row[1] != item.size:
@@ -163,17 +196,17 @@ def _merge_allocations(groups):
 
 
 def _merge_stages(
-    stages,
+    stages: Sequence[Stage],
     *,
     scale_coupled_cohort: bool = True,
     widen_pipelines: bool = False,
     allow_disjoint_placement: bool = True,
-):
+) -> Stage | None:
     """Combine N structurally identical stages into one cohort stage."""
     if len(stages) < 2:
         return stages[0] if stages else None
     first = stages[0]
-    if any(stage.fragment is not None for stage in stages):
+    if any(stage.fragment.present for stage in stages):
         return None
     if len({
         (
@@ -181,13 +214,13 @@ def _merge_stages(
             stage.keep_empty, stage.after, stage.previous, stage.previous_lags,
             stage.latency_from_first_service,
             tuple(sorted(stage.work_units.items())),
-            tuple(sorted(stage.metadata.items())),
+            _SignatureDetail(tuple(sorted(stage.metadata.values_by_key.items()))) if stage.metadata else (),
         )
         for stage in stages
     }) != 1:
         return None
-    if any(stage.program is not None for stage in stages):
-        if any(stage.program is None for stage in stages):
+    if any(stage.program.present for stage in stages):
+        if any(not stage.program.present for stage in stages):
             return None
         if any(
             stage.work or stage.caps or stage.acquire or stage.free
@@ -196,7 +229,7 @@ def _merge_stages(
         ):
             return None
         merged = merge_programs(
-            [stage.program for stage in stages],
+            [stage.program.value for stage in stages],
             scale_coupled_cohort=scale_coupled_cohort,
             widen_pipelines=widen_pipelines,
         )
@@ -206,7 +239,7 @@ def _merge_stages(
             first.name, after=first.after, previous=first.previous,
             previous_lags=first.previous_lags,
             coupled=first.coupled, work_units=first.work_units,
-            priority=first.priority, program=merged, keep_empty=first.keep_empty,
+            priority=first.priority, program=Slot.of(merged), keep_empty=first.keep_empty,
             metadata=first.metadata,
         )
     if any(set(stage.placement) != set(first.placement) for stage in stages):
@@ -260,7 +293,7 @@ def _merge_stages(
             return None
         units: list[int] = []
         expanded_m: list[tuple[int, ...]] = []
-        for stage, row in zip(stages, rows):
+        for stage, row in zip(stages, rows, strict=True):
             units.extend(row)
             prev_m = stage.cohort_members.get(key)
             if prev_m:
@@ -297,7 +330,9 @@ def _merge_stages(
     )
 
 
-def _merge_pipelines(programs, *, scale_coupled_cohort: bool = True, widen_pipelines: bool = False):
+def _merge_pipelines(
+    programs: Sequence[PipelineProgram], *, scale_coupled_cohort: bool = True, widen_pipelines: bool = False,
+) -> PipelineProgram | None:
     """Merge symmetric owners of one bounded, opaque tile pipeline."""
     first = programs[0]
     if len({
@@ -330,13 +365,18 @@ def _merge_pipelines(programs, *, scale_coupled_cohort: bool = True, widen_pipel
                 return None
             stages.append(merged)
         tiles.append(tuple(stages))
+    def tile(index: int, tiles: tuple[tuple[Stage, ...], ...] = tuple(tiles)) -> tuple[Stage, ...]:
+        return tiles[index]
+
     return PipelineProgram(
-        first.count, first.slots, lambda index, tiles=tuple(tiles): tiles[index],
+        first.count, first.slots, tile,
         first.minimum_ms, first.setup_ms, producer_bindings=first.producer_bindings,
     )
 
 
-def _merge_kernels(programs, *, scale_coupled_cohort: bool = True, widen_pipelines: bool = False):
+def _merge_kernels(
+    programs: Sequence[KernelProgram], *, scale_coupled_cohort: bool = True, widen_pipelines: bool = False,
+) -> KernelProgram | None:
     first = programs[0]
     if len({p.minimum_ms for p in programs}) != 1 or len({len(p.stages) for p in programs}) != 1:
         return None
@@ -358,10 +398,10 @@ def _merge_kernels(programs, *, scale_coupled_cohort: bool = True, widen_pipelin
 
 
 def _merge_wrapper_stages(
-    stages, *, scale_coupled_cohort: bool = True, allow_disjoint_placement: bool = True,
-):
+    stages: Sequence[Stage], *, scale_coupled_cohort: bool = True, allow_disjoint_placement: bool = True,
+) -> Stage | None:
     """Merge single-static wrapper stages that own one nested program."""
-    if any(stage.program is None for stage in stages):
+    if any(not stage.program.present for stage in stages):
         return _merge_stages(
             stages,
             scale_coupled_cohort=scale_coupled_cohort,
@@ -376,26 +416,28 @@ def _merge_wrapper_stages(
     if len({
         (
             s.name, s.after, s.previous, s.previous_lags, s.coupled,
-            s.priority, s.keep_empty, tuple(sorted(s.metadata.items())),
+            s.priority, s.keep_empty, tuple(sorted(s.metadata.values_by_key.items())),
         )
         for s in stages
     }) != 1:
         return None
     merged = merge_programs(
-        [stage.program for stage in stages], scale_coupled_cohort=scale_coupled_cohort,
+        [stage.program.value for stage in stages], scale_coupled_cohort=scale_coupled_cohort,
     )
     if merged is None:
         return None
     first = stages[0]
     return Stage(
         first.name, after=first.after, previous=first.previous,
-        previous_lags=first.previous_lags, program=merged,
+        previous_lags=first.previous_lags, program=Slot.of(merged),
         coupled=first.coupled, work_units=first.work_units, priority=first.priority,
         keep_empty=first.keep_empty, metadata=first.metadata,
     )
 
 
-def _merge_templates(programs, *, scale_coupled_cohort: bool = True):
+def _merge_templates(
+    programs: Sequence[PipelineTemplateProgram], *, scale_coupled_cohort: bool = True,
+) -> PipelineTemplateProgram | None:
     first = programs[0].template
     if any(
         p.template.setup or p.template.drain or p.template.bindings
@@ -446,7 +488,7 @@ def _merge_templates(programs, *, scale_coupled_cohort: bool = True):
     ))
 
 
-def _collect_stage_footprint(stage, out: dict[tuple[str, str], set[int] | None]) -> bool:
+def _collect_stage_footprint(stage: Stage, out: _Footprint) -> bool:
     for res, amt in stage.work.items():
         if not amt:
             continue
@@ -454,17 +496,23 @@ def _collect_stage_footprint(stage, out: dict[tuple[str, str], set[int] | None])
         if res not in stage.placement:
             out[key] = None
         elif out.get(key, set()) is not None:
-            out.setdefault(key, set()).update(stage.placement[res])
+            units = out.setdefault(key, set())
+            if TYPE_CHECKING:
+                assert units is not None
+            units.update(stage.placement[res])
     for alloc in (*stage.acquire, *stage.free):
         key = ("pool", alloc.pool)
         if out.get(key, set()) is not None:
-            out.setdefault(key, set()).update(alloc.units or (0,))
-    if stage.program is not None:
-        return _collect_program_footprint(stage.program, out)
+            units = out.setdefault(key, set())
+            if TYPE_CHECKING:
+                assert units is not None
+            units.update(alloc.units or (0,))
+    if stage.program.present:
+        return _collect_program_footprint(stage.program.value, out)
     return True
 
 
-def _collect_program_footprint(program, out: dict[tuple[str, str], set[int] | None]) -> bool:
+def _collect_program_footprint(program: Program, out: _Footprint) -> bool:
     if isinstance(program, KernelProgram):
         return all(_collect_stage_footprint(stage, out) for stage in program.stages)
     if isinstance(program, PipelineTemplateProgram):
@@ -487,14 +535,14 @@ def _collect_program_footprint(program, out: dict[tuple[str, str], set[int] | No
     return False
 
 
-def _program_footprint(program) -> dict[tuple[str, str], set[int] | None] | None:
-    out: dict[tuple[str, str], set[int] | None] = {}
+def _program_footprint(program: Program) -> _Footprint | None:
+    out: _Footprint = {}
     return out if _collect_program_footprint(program, out) else None
 
 
 def _footprints_conflict(
-    left: dict[tuple[str, str], set[int] | None] | None,
-    right: dict[tuple[str, str], set[int] | None] | None,
+    left: _Footprint | None,
+    right: _Footprint | None,
 ) -> bool:
     if left is None or right is None:
         return True
@@ -505,12 +553,13 @@ def _footprints_conflict(
     return False
 
 
-_MISSING_FOOTPRINT = object()
+class _FootprintState(Enum):
+    MISSING = 0
 
 
 def _merge_footprint_into(
-    acc: dict[tuple[str, str], set[int] | None],
-    fp: dict[tuple[str, str], set[int] | None] | None,
+    acc: _Footprint,
+    fp: _Footprint | None,
 ) -> bool:
     """Fold ``fp`` into ``acc`` in place; return False iff ``fp`` is opaque (``None``)."""
     if fp is None:
@@ -520,43 +569,33 @@ def _merge_footprint_into(
             acc[res] = None
         elif res not in acc:
             acc[res] = set(units)
-        elif acc[res] is not None:
-            acc[res].update(units)
+        elif (existing := acc[res]) is not None:
+            existing.update(units)
     return True
 
 
-def _last_signature_positions(sigs: list) -> dict | None:
-    """Map each hashable non-None signature to its last index, or None if unhashable."""
-    last: dict = {}
-    try:
-        for idx, sig in enumerate(sigs):
-            if sig is not None:
-                last[sig] = idx
-    except TypeError:
-        return None
-    return last
-
-
-def coalesce_programs(programs, *, widen_pipelines: bool = False, _sig_memo: dict | None = None):
+def coalesce_programs(
+    programs: Iterable[Program], *, widen_pipelines: bool = False, _sig_memo: _SignatureMemo | None = None,
+) -> tuple[Program, ...]:
     """Combine symmetric owners into cohort programs; keep the exact fallback."""
-    programs = tuple(programs)
-    n = len(programs)
+    cohort = tuple(programs)
+    n = len(cohort)
     if n < 2:
-        return programs
+        return cohort
     sig_memo = {} if _sig_memo is None else _sig_memo
-    sigs = [_program_signature(p, widen_pipelines=widen_pipelines, _memo=sig_memo) for p in programs]
-    sig_last = _last_signature_positions(sigs)
-    footprints: list | None = None
+    sigs = [_program_signature(p, widen_pipelines=widen_pipelines, _memo=sig_memo) for p in cohort]
+    sig_last = {sig: idx for idx, sig in enumerate(sigs) if sig is not None}
+    footprints: list[_Footprint | _FootprintState | None] | None = None
     consumed = [False] * n
     result = []
 
-    def _footprint_at(idx: int):
+    def _footprint_at(idx: int) -> _Footprint | None:
         nonlocal footprints
         if footprints is None:
-            footprints = [_MISSING_FOOTPRINT] * n
+            footprints = [_FootprintState.MISSING] * n
         fp = footprints[idx]
-        if fp is _MISSING_FOOTPRINT:
-            fp = _program_footprint(programs[idx])
+        if fp is _FootprintState.MISSING:
+            fp = _program_footprint(cohort[idx])
             footprints[idx] = fp
         return fp
 
@@ -564,16 +603,16 @@ def coalesce_programs(programs, *, widen_pipelines: bool = False, _sig_memo: dic
         if consumed[i]:
             continue
         sig_i = sigs[i]
-        if sig_i is None or (sig_last is not None and sig_last[sig_i] <= i):
+        if sig_i is None or sig_last[sig_i] <= i:
             consumed[i] = True
-            result.append(programs[i])
+            result.append(cohort[i])
             continue
         indices = [i]
         pending_intervening: list[int] = []
-        intervening_fp: dict[tuple[str, str], set[int] | None] = {}
+        intervening_fp: _Footprint = {}
         intervening_has_any = False
         intervening_opaque = False
-        stop = sig_last[sig_i] + 1 if sig_last is not None else n
+        stop = sig_last[sig_i] + 1
         for j in range(i + 1, stop):
             if consumed[j]:
                 continue
@@ -595,7 +634,7 @@ def coalesce_programs(programs, *, widen_pipelines: bool = False, _sig_memo: dic
             indices.append(j)
         if len(indices) > 1:
             merged = merge_programs(
-                [programs[idx] for idx in indices], widen_pipelines=widen_pipelines,
+                [cohort[idx] for idx in indices], widen_pipelines=widen_pipelines,
             )
             if merged is not None:
                 for idx in indices:
@@ -603,22 +642,30 @@ def coalesce_programs(programs, *, widen_pipelines: bool = False, _sig_memo: dic
                 result.append(merged)
                 continue
         consumed[i] = True
-        result.append(programs[i])
+        result.append(cohort[i])
     return tuple(result)
 
 
-def merge_programs(programs, *, scale_coupled_cohort: bool = True, widen_pipelines: bool = False):
+def merge_programs(
+    programs: Sequence[Program], *, scale_coupled_cohort: bool = True, widen_pipelines: bool = False,
+) -> Program | None:
     """Merge one cohort of structurally identical programs, or ``None``."""
     if not programs:
         return None
     first = programs[0]
     if isinstance(first, KernelProgram):
+        if TYPE_CHECKING:
+            assert _homogeneous_programs(programs, KernelProgram)
         return _merge_kernels(
             programs, scale_coupled_cohort=scale_coupled_cohort, widen_pipelines=widen_pipelines
         )
     if isinstance(first, PipelineTemplateProgram):
+        if TYPE_CHECKING:
+            assert _homogeneous_programs(programs, PipelineTemplateProgram)
         return _merge_templates(programs, scale_coupled_cohort=scale_coupled_cohort)
     if widen_pipelines and isinstance(first, PipelineProgram):
+        if TYPE_CHECKING:
+            assert _homogeneous_programs(programs, PipelineProgram)
         return _merge_pipelines(
             programs, scale_coupled_cohort=scale_coupled_cohort, widen_pipelines=True
         )

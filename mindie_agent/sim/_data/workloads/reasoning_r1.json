@@ -1,0 +1,43 @@
+{
+  "schema_version": "sim.workload_dist/2",
+  "profile_id": "reasoning_r1",
+  "arrival_scv": 1.0,
+  "buckets": [
+    {
+      "bucket_id": "short",
+      "weight": 0.4,
+      "session_turns": [
+        {
+          "turn_index": 0,
+          "isl_new_tokens": 768,
+          "osl_tokens": 2048
+        }
+      ],
+      "history_policy": "append"
+    },
+    {
+      "bucket_id": "typical",
+      "weight": 0.45,
+      "session_turns": [
+        {
+          "turn_index": 0,
+          "isl_new_tokens": 2560,
+          "osl_tokens": 8192
+        }
+      ],
+      "history_policy": "append"
+    },
+    {
+      "bucket_id": "long",
+      "weight": 0.15,
+      "session_turns": [
+        {
+          "turn_index": 0,
+          "isl_new_tokens": 8192,
+          "osl_tokens": 24576
+        }
+      ],
+      "history_policy": "append"
+    }
+  ]
+}

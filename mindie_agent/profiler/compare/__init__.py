@@ -8,4 +8,38 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Two-run C7/C2 profile comparison, diff tables, and matched acceptance verification."""
+"""Profile comparison, matched acceptance verification, and calibration scorecards."""
+
+from .scorecard_3d import (
+    L1ScorecardSummary,
+    L2SubgraphSample,
+    L2SubgraphSummary,
+    L3ModeComparisonRow,
+    L3ModePairSummary,
+    ScorecardSample,
+    format_scorecard_table,
+    map_pred_bound_to_pmu_bucket,
+    score_l1_truth,
+    score_reconciliation_reports,
+    score_rescore_payload,
+    score_samples,
+    summarize_l2_subgraphs,
+    summarize_l3_mode_pairs,
+)
+
+__all__ = [
+    "L1ScorecardSummary",
+    "L2SubgraphSample",
+    "L2SubgraphSummary",
+    "L3ModeComparisonRow",
+    "L3ModePairSummary",
+    "ScorecardSample",
+    "format_scorecard_table",
+    "map_pred_bound_to_pmu_bucket",
+    "score_l1_truth",
+    "score_reconciliation_reports",
+    "score_rescore_payload",
+    "score_samples",
+    "summarize_l2_subgraphs",
+    "summarize_l3_mode_pairs",
+]

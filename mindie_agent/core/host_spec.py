@@ -22,11 +22,12 @@ from __future__ import annotations
 import os
 import platform as stdlib_platform
 import socket
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from mindie_agent.core.ascend_env import match_davinci_device
+from mindie_agent.core.ascend_env import match_davinci_device, normalize_a3_dual_die_phy_ids
 from mindie_agent.core.platform import (
     PlatformKind,
     PlatformProbeError,
@@ -92,11 +93,18 @@ def _normalized_arch() -> str:
     return raw or "unknown"
 
 
-def _detect_is_container(plat: PlatformKind) -> bool:
+def _detect_is_container(
+    plat: PlatformKind,
+    *,
+    container_markers: Sequence[Path] | None = None,
+    proc_cgroup_path: Path | None = None,
+) -> bool:
     if plat not in (PlatformKind.LINUX, PlatformKind.WSL2):
         return False
+    markers = _CONTAINER_MARKERS if container_markers is None else container_markers
+    cg_path = _PROC_CGROUP_PATH if proc_cgroup_path is None else proc_cgroup_path
     marker_error: OSError | None = None
-    for marker in _CONTAINER_MARKERS:
+    for marker in markers:
         try:
             marker.stat()
         except TimeoutError:
@@ -108,7 +116,7 @@ def _detect_is_container(plat: PlatformKind) -> bool:
         else:
             return True
     try:
-        cgroup = _PROC_CGROUP_PATH.read_text(encoding="utf-8").lower()
+        cgroup = cg_path.read_text(encoding="utf-8").lower()
         records = cgroup.splitlines()
         if not records:
             raise ValueError("Empty cgroup record")
@@ -131,12 +139,19 @@ def _detect_is_container(plat: PlatformKind) -> bool:
     return False
 
 
-def _detect_local_npu(plat: PlatformKind) -> tuple[NpuArch, tuple[int, ...]]:
+def _detect_local_npu(
+    plat: PlatformKind,
+    *,
+    dev_dir: Path | None = None,
+    pci_devices_dir: Path | None = None,
+) -> tuple[NpuArch, tuple[int, ...]]:
     if plat is not PlatformKind.LINUX:
         return ("none", ())
+    eff_dev_dir = _DEV_DIR if dev_dir is None else dev_dir
+    eff_pci_dir = _PCI_DEVICES_DIR if pci_devices_dir is None else pci_devices_dir
     phy_ids: list[int] = []
     try:
-        with os.scandir(_DEV_DIR) as devices:
+        with os.scandir(eff_dev_dir) as devices:
             for entry in devices:
                 if (phy_id := match_davinci_device(entry.name)) is not None:
                     phy_ids.append(phy_id)
@@ -144,7 +159,7 @@ def _detect_local_npu(plat: PlatformKind) -> tuple[NpuArch, tuple[int, ...]]:
         raise
     except OSError as exc:
         raise PlatformProbeError(
-            "NPU_DEVICE_PROBE_UNAVAILABLE", f"Cannot enumerate {_DEV_DIR}: {exc}",
+            "NPU_DEVICE_PROBE_UNAVAILABLE", f"Cannot enumerate {eff_dev_dir}: {exc}",
         ) from exc
     if not phy_ids:
         return ("none", ())
@@ -152,9 +167,9 @@ def _detect_local_npu(plat: PlatformKind) -> tuple[NpuArch, tuple[int, ...]]:
     detected_arch: NpuArch = "none"
     pci_err: str | None = None
     try:
-        for dev_dir in _PCI_DEVICES_DIR.iterdir():
-            vendor_file = dev_dir / "vendor"
-            device_file = dev_dir / "device"
+        for dev_entry in eff_pci_dir.iterdir():
+            vendor_file = dev_entry / "vendor"
+            device_file = dev_entry / "device"
             try:
                 vendor = vendor_file.read_text(encoding="ascii", errors="ignore").strip().lower()
                 if vendor != _HUAWEI_PCI_VENDOR:
@@ -162,7 +177,8 @@ def _detect_local_npu(plat: PlatformKind) -> tuple[NpuArch, tuple[int, ...]]:
                 device_id = device_file.read_text(encoding="ascii", errors="ignore").strip().lower()
             except TimeoutError:
                 raise
-            except OSError:
+            except OSError as exc:
+                _notify_degraded("pci_device_read_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
                 continue
             if device_id in _ASCEND_PCI_DEVICE_MAP:
                 detected_arch = _ASCEND_PCI_DEVICE_MAP[device_id]
@@ -176,23 +192,43 @@ def _detect_local_npu(plat: PlatformKind) -> tuple[NpuArch, tuple[int, ...]]:
         detail = (
             f"sysfs PCI scan failed ({pci_err}); davinci devices present={sorted_ids}"
             if pci_err is not None
-            else f"no recognized Ascend PCI ID found in {_PCI_DEVICES_DIR}; davinci devices={sorted_ids}"
+            else f"no recognized Ascend PCI ID found in {eff_pci_dir}; davinci devices={sorted_ids}"
         )
         _notify_degraded("npu_arch_undetected", detail)
         return ("unknown", sorted_ids)
     return (detected_arch, sorted_ids)
 
 
-
-from mindie_agent.core.ascend_env import normalize_a3_dual_die_phy_ids as normalize_a3_dual_die_phy_ids
-
-def detect_host_spec() -> HostSpec:
+def detect_host_spec(
+    *,
+    platform_override: PlatformKind | None = None,
+    wsl_interop_path: Path | None = None,
+    proc_version_path: Path | None = None,
+    meminfo_path: Path | None = None,
+    cgroup_path: Path | None = None,
+    cgroup_root: Path | None = None,
+    container_markers: Sequence[Path] | None = None,
+    proc_cgroup_path: Path | None = None,
+    dev_dir: Path | None = None,
+    pci_devices_dir: Path | None = None,
+    hostname_fn: Callable[[], str] | None = None,
+) -> HostSpec:
     """Collect a local HostSpec snapshot without spawning subprocesses."""
-    plat = current_platform()
-    total_bytes, avail_bytes = _read_memory_bytes(plat)
+    plat = (
+        current_platform(interop_path=wsl_interop_path, proc_version_path=proc_version_path)
+        if platform_override is None
+        else platform_override
+    )
+    total_bytes, avail_bytes = _read_memory_bytes(
+        plat,
+        meminfo_path=meminfo_path,
+        cgroup_path=cgroup_path,
+        cgroup_root=cgroup_root,
+    )
     cpu_count = os.cpu_count() or 1
+    eff_hostname = socket.gethostname if hostname_fn is None else hostname_fn
     try:
-        hostname = socket.gethostname()
+        hostname = eff_hostname()
         if not hostname.strip():
             raise ValueError("empty hostname")
     except TimeoutError:
@@ -201,14 +237,18 @@ def detect_host_spec() -> HostSpec:
         raise PlatformProbeError(
             "HOST_IDENTITY_UNAVAILABLE", f"Cannot determine the local hostname: {exc}",
         ) from exc
-    npu_arch, phy_ids = _detect_local_npu(plat)
+    npu_arch, phy_ids = _detect_local_npu(plat, dev_dir=dev_dir, pci_devices_dir=pci_devices_dir)
     return HostSpec(
         os_name=plat,
         arch=_normalized_arch(),
         cpu_count=max(1, cpu_count),
         mem_total_bytes=total_bytes,
         mem_available_bytes=avail_bytes,
-        is_container=_detect_is_container(plat),
+        is_container=_detect_is_container(
+            plat,
+            container_markers=container_markers,
+            proc_cgroup_path=proc_cgroup_path,
+        ),
         is_wsl2=plat is PlatformKind.WSL2,
         hostname=hostname,
         npu_arch=npu_arch,

@@ -15,10 +15,14 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import sqlite3
+import ssl
 import sys
 import threading
 import time
+from contextlib import suppress
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -485,8 +489,9 @@ def test_rc2_mac_mcp_framing_001_oversized_content_length_on_ndjson_session() ->
     """RC2-MAC-MCP-FRAMING-001: Oversized Content-Length on NDJSON session emits newline-delimited -32700."""
     stream_in = (
         _jsonl({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
-        + b"Content-Length: 34603008\r\n\r\n"
-        + _jsonl({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}})
+        + b"Content-Length: 33554433\r\n\r\n"
+        + b" " * 33_554_433
+        + _jsonl({"jsonrpc": "2.0", "id": 21, "method": "ping", "params": {}})
     )
     out = io.BytesIO()
     srv = create_server(
@@ -502,7 +507,7 @@ def test_rc2_mac_mcp_framing_001_oversized_content_length_on_ndjson_session() ->
     assert len(lines) == 3
     assert lines[0]["id"] == 1
     assert lines[1]["error"]["code"] == -32700
-    assert lines[2]["id"] == 2
+    assert lines[2] == {"jsonrpc": "2.0", "id": 21, "result": {}}
 
 
 @pytest.mark.tier0
@@ -552,3 +557,199 @@ def test_shim_fallback_from_env_emits_onetime_notice(tmp_path: Path, monkeypatch
     notices = [reply["result"]["_notice"] for reply in (first, second) if "_notice" in reply["result"]]
     [notice] = notices
     assert "deadbeef" in notice
+
+
+@pytest.mark.tier1
+def test_bug38_mcp_serve_exits_immediately_on_eof_with_stalling_channel_url(tmp_path: Path) -> None:
+    """BUG-38: mindie mcp serve exits cleanly (<2s, rc=0) on stdin EOF even when release-channel stalls."""
+    import socket
+
+    from mindie_agent.core.api import SpawnSpec, spawn_owned
+
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(5)
+    port = listener.getsockname()[1]
+    accepted = threading.Event()
+    conns: list[socket.socket] = []
+    stop_srv = threading.Event()
+
+    def _stall_accept() -> None:
+        listener.settimeout(0.2)
+        while not stop_srv.is_set():
+            try:
+                conn, _ = listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            conns.append(conn)
+            accepted.set()
+
+    srv_thread = threading.Thread(target=_stall_accept, daemon=True)
+    srv_thread.start()
+
+    data_home = tmp_path / "data"
+    cfg_home = tmp_path / "cfg"
+    cache_home = tmp_path / "cache"
+    diag_root = tmp_path / "diag"
+    env_overrides = (
+        ("PYTHONPATH", str(REPO_ROOT)),
+        ("HOME", str(tmp_path)),
+        ("MINDIE_DATA_HOME", str(data_home)),
+        ("MINDIE_CONFIG_HOME", str(cfg_home)),
+        ("MINDIE_CACHE_HOME", str(cache_home)),
+        ("MINDIE_DIAGNOSTICS_ROOT", str(diag_root)),
+        ("MINDIE_CHANNEL_URL", f"https://127.0.0.1:{port}/release-channel.json"),
+        ("NO_PROXY", "127.0.0.1"),
+        ("no_proxy", "127.0.0.1"),
+    )
+    env_unset = (
+        "MINDIE_DISABLE_UPDATE_CHECK",
+        "MINDIE_OFFLINE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    )
+    payload = (
+        _jsonl({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        + _jsonl({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "mindie_workflow", "arguments": {"action": "list"}},
+        })
+    )
+    try:
+        with spawn_owned(
+            SpawnSpec(
+                argv=(sys.executable, "-B", "-X", "utf8", "-m", "mindie_agent", "mcp", "serve", "--host", "dsh", "--surface", "workflow"),
+                cwd=REPO_ROOT,
+                env_overrides=env_overrides,
+                env_unset=env_unset,
+            )
+        ) as proc:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(payload)
+            proc.stdin.flush()
+            # Wait until background mcp-maint actually connects and stalls on TLS handshake.
+            assert accepted.wait(timeout=5.0), "Background update check did not connect to stalling channel URL"
+            t_eof = time.monotonic()
+            proc.stdin.close()
+            rc = proc.wait(timeout=4.0)
+            eof_exit_s = time.monotonic() - t_eof
+            raw_out = proc.stdout.read()
+    finally:
+        stop_srv.set()
+        for conn in conns:
+            with suppress(OSError):
+                conn.close()
+        listener.close()
+        srv_thread.join(timeout=1.0)
+
+    assert rc == 0, f"Expected rc=0 on clean stdin EOF, got rc={rc}"
+    assert eof_exit_s < 2.0, f"BUG-38 regression: mindie mcp serve hung {eof_exit_s:.2f}s on stdin EOF"
+    frames = [json.loads(line) for line in raw_out.splitlines() if line.strip()]
+    by_id = {frame["id"]: frame for frame in frames}
+    assert set(by_id) == {1, 2}
+    assert by_id[2]["result"]["isError"] is False
+
+
+@pytest.mark.tier1
+def test_bug38_release_channel_check_enforces_short_deadline_and_records_backoff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-38: _check_release_channel passes a short bounded deadline and persists timeout backoff."""
+    from mindie_agent.core.observability import register_trace_sink
+    from mindie_agent.install import channel as channel_mod
+    from mindie_agent.mcp import server as server_mod
+
+    budget_s = server_mod._MAINT_UPDATE_CHECK_TIMEOUT_S
+    assert budget_s <= 10.0
+    assert channel_mod.DEFAULT_CHANNEL_FETCH_TIMEOUT_S <= 10.0
+
+    requested_paths: list[str] = []
+    release = threading.Event()
+
+    class StallingChannelHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            requested_paths.append(self.path)
+            release.wait(timeout=15.0)
+
+    openssl = shutil.which("openssl")
+    if openssl is None and os.name == "nt":
+        git_bin = shutil.which("git")
+        if git_bin:
+            cand = Path(git_bin).resolve().parent.parent / "usr" / "bin" / "openssl.exe"
+            if cand.is_file():
+                openssl = str(cand)
+    assert openssl is not None
+    cert_config = tmp_path / "openssl.cnf"
+    cert_config.write_text(
+        "[req]\nprompt = no\ndistinguished_name = dn\nx509_extensions = tls\n"
+        "[dn]\nCN = 127.0.0.1\n[tls]\n"
+        "subjectAltName = IP:127.0.0.1\n"
+        "basicConstraints = critical,CA:TRUE\n"
+        "keyUsage = critical,digitalSignature,keyEncipherment,keyCertSign\n"
+        "subjectKeyIdentifier = hash\n"
+        "extendedKeyUsage = serverAuth\n",
+        encoding="utf-8", newline="\n",
+    )
+    cert, key = tmp_path / "channel.pem", tmp_path / "channel.key"
+    generated = run_owned(ProcessSpec(
+        (openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+         "-config", str(cert_config), "-out", str(cert), "-keyout", str(key)),
+        Deadline.from_timeout(10),
+    ))
+    assert generated.exit_code == 0, generated.stderr
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    tls.load_cert_chain(cert, key)
+
+    data_home = tmp_path / "data"
+    cache_home = tmp_path / "cache"
+    monkeypatch.setenv("MINDIE_CA_BUNDLE", str(cert))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.delenv("MINDIE_OFFLINE", raising=False)
+    monkeypatch.delenv("MINDIE_DISABLE_UPDATE_CHECK", raising=False)
+    for proxy_var in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(proxy_var, raising=False)
+
+    srv = create_server(
+        in_stream=io.BytesIO(),
+        out_stream=io.BytesIO(),
+        data_home=data_home,
+        cache_home=cache_home,
+        enable_update_check=False,
+    )
+    snapshots = []
+    with HTTPServer(("127.0.0.1", 0), StallingChannelHandler) as httpd:
+        httpd.socket = tls.wrap_socket(httpd.socket, server_side=True)
+        monkeypatch.setenv("MINDIE_CHANNEL_URL", f"https://127.0.0.1:{httpd.server_port}/release-channel.json")
+        worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+        worker.start()
+        register_trace_sink(snapshots.append)
+        try:
+            t0 = time.monotonic()
+            srv._run_update_check(data_home, cache_home)
+            elapsed_s = time.monotonic() - t0
+        finally:
+            register_trace_sink(None)
+            release.set()
+            httpd.shutdown()
+            worker.join(timeout=2.0)
+            assert not worker.is_alive()
+
+    assert requested_paths == ["/release-channel.json"]
+    assert elapsed_s < budget_s + 2.0, f"Update check exceeded {budget_s}s deadline ({elapsed_s:.2f}s)"
+    [trace] = [snap for snap in snapshots if snap.command_or_tool == "mcp.update_check"]
+    assert trace.outcome.value == "failed"
+    assert "timeout:" in (trace.original_error or "")
+    saved = json.loads((cache_home / "update-state.json").read_text(encoding="utf-8"))
+    assert saved["consecutive_failures"] == 1
+    assert saved["next_retry_after_epoch"] == saved["last_check_epoch"] + 3600.0
+    assert "timeout:" in saved["last_error"]

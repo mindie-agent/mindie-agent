@@ -12,7 +12,7 @@
 
 from __future__ import annotations
 
-import importlib.util
+import importlib
 import subprocess
 import sys
 import zipfile
@@ -25,16 +25,14 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VERIFY_SCRIPT = REPO_ROOT / "scripts" / "verify_host_surface.py"
 BUILD_RELEASE_SCRIPT = REPO_ROOT / "scripts" / "release" / "build_release.py"
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 
-def _load_script_module(name: str, path: Path) -> ModuleType:
+def _load_script_module(_name: str, path: Path) -> ModuleType:
     assert path.is_file(), f"Missing script: {path}"
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[name] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    rel = path.relative_to(REPO_ROOT).with_suffix("")
+    return importlib.import_module(".".join(rel.parts))
 
 
 def _make_stored_zip_wheel(path: Path, payload_bytes: int) -> Path:

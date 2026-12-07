@@ -32,8 +32,9 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Mapping
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from types import MappingProxyType
 
 from mindie_agent.sim.schema.common import ModelingError
 
@@ -48,6 +49,7 @@ from .exposed_clocks import (
 )
 
 ZERO = 0.0
+_NO_USED_CAPACITY: Mapping[str, float] = MappingProxyType({})
 CUBE_RESOURCES = frozenset({"cube", "matrix", "pipe_m"})
 CUBE_PREFIXES = ("cube_", "matrix_", "pipe_m_")
 MEMORY_RESOURCES = frozenset({
@@ -81,7 +83,7 @@ class IntervalClocks:
 
     clocks: ExposedClocks
     blockers: tuple[str, ...] = ()
-    offered: Mapping[str, float] | None = None
+    offered: Mapping[str, float] = field(default_factory=dict)
 
     @property
     def blocked(self) -> bool:
@@ -117,10 +119,9 @@ def service_role(name: str) -> str:
 
 
 def residual_capacity(
-    declared: Mapping[str, float], used: Mapping[str, float] | None = None,
+    declared: Mapping[str, float], used: Mapping[str, float] = _NO_USED_CAPACITY,
 ) -> dict[str, float]:
     """Capacity left after other tasks served on the same physical units."""
-    used = dict(used or {})
     result = {}
     for name, capacity in dict(declared).items():
         value = float(capacity) - float(used.get(name, ZERO))
@@ -131,7 +132,7 @@ def residual_capacity(
 def interval_clocks(
     *, delivered_work: Mapping[str, float],
     offered_capacities: Mapping[str, float],
-    blockers: Any = (),
+    blockers: Iterable[str] = (),
 ) -> IntervalClocks:
     """Reduce one service interval onto the four Roofline service classes."""
     blockers = tuple(sorted({str(item) for item in (blockers or ())}))

@@ -15,8 +15,9 @@ import random
 
 from mindie_agent.profiler.analyze.accounting import account_window, union_length
 from mindie_agent.profiler.bench.observations import observation_row_v2
+from mindie_agent.profiler.reconcile.ingest import read_kernel_details
 from mindie_agent.profiler.sources.events import Event, Window
-from mindie_agent.sim.reconciliation.ingest import normalize_observation_row_us, read_kernel_details
+from mindie_agent.sim.reconciliation.campaign_integrity import normalize_observation_row_us
 from scripts.ci.check_sim_hub_dag import audit
 from tests.property_guards.conftest import ROOT, property_examples
 

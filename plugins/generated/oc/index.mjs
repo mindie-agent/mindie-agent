@@ -101,7 +101,7 @@ export function buildV2McpServerConfig(env = process.env, platform = process.pla
     type: "local",
     command: [cfg.command, ...cfg.args],
     enabled: true,
-    timeout: cfg.timeout,
+    timeout: { startup: cfg.timeout, catalog: cfg.timeout, execution: cfg.timeout },
     environment: cfg.env,
   };
 }

@@ -23,13 +23,23 @@ At most 10000 nodes and 100000 edges; finite traversal and sorting; no locks or 
 Pure in-memory records; no capture, replay or filesystem operations.
 """
 
-from collections import defaultdict, deque
+import csv
+import gzip
+from collections import Counter, defaultdict, deque
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Mapping
+from itertools import pairwise
+from pathlib import Path
 
+from mindie_agent.core.ascend_communication import collective_kind, vendor_operation
+
+from ..sources.events import Event, ProfilerUsageError, Window
+from ..sources.profiler_configs import DEFAULT_ACLGRAPH_LAUNCH_CONFIG
+from ..sources.sources_csv import CsvSource, probe_csv
+from ..sources.sources_db import DbSource, probe_db
+from .accounting import merge_intervals, union_length
 from .aclgraph_schema import ACLGraphModelError, StreamInterval, _num
-from .accounting import union_length
-from mindie_agent.profiler.sources.profiler_configs import DEFAULT_ACLGRAPH_LAUNCH_CONFIG
+from .segment import RankSource, chrome_event, iter_chrome_rows
 
 EVENT_US = DEFAULT_ACLGRAPH_LAUNCH_CONFIG.event_sync_us
 
@@ -281,9 +291,7 @@ def reconstruct_dag(region):
         check_root = root is not None and x.stream_id != root
         # ABI: ACLGraph capture records tasks for replay; cross-stream dependencies and capture boundaries must survive partitioning or fusion.
         if check_root and (not (x.waits_on_capture_root or node.id in entered)
-                           or not (x.joined_at_exit or node.id in joined)):
-            hazards.append(node.id)
-        elif x.aliases_buffer and not x.events_ordered:
+                           or not (x.joined_at_exit or node.id in joined)) or x.aliases_buffer and not x.events_ordered:
             hazards.append(node.id)
     return DAGResult(nodes, tuple(order), tuple(sorted(edges)), starts, finishes,
                      critical, wall, busy, saved, pct, wall-critical,
@@ -307,3 +315,131 @@ def peak_resources(dag):
             current[j] += changes[time][j]
             peak[j] = max(peak[j], current[j])
     return tuple(peak)
+
+
+@dataclass(frozen=True, slots=True)
+class GraphOccurrence:
+    model_id: str
+    row_count: int
+    start_ns: int
+    end_ns: int
+
+    @property
+    def span_us(self) -> float:
+        return (self.end_ns - self.start_ns) / 1_000
+
+
+@dataclass(frozen=True, slots=True)
+class GraphCapture:
+    rows: int
+    wall_ns: int | None
+    multistream_overlap_ns: int | None
+    stream_count: int
+    occurrences: tuple[GraphOccurrence, ...]
+    incomplete_occurrences: int
+
+
+def _graph_rows(
+    source: RankSource, *, max_rows: int, timeout_s: float,
+) -> Iterator[tuple[str | None, Event]]:
+    if source.kind == "csv" and source.csv_path:
+        path = Path(source.csv_path)
+        csv_source = CsvSource(probe_csv(path), rank_id=source.rank_id, rank_index=source.rank_index)
+        opener = gzip.open if path.suffix.lower() == ".gz" else Path.open
+        with opener(path, "rt", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.reader(handle)
+            header = next(reader, [])
+            column = next((i for i, name in enumerate(header) if name.strip().casefold() in
+                           {"model id", "graph id", "graph_id", "model_id"}), None)
+            raw_index = -1
+            model_id = None
+            for event in csv_source.iter_events(max_rows=max_rows, timeout_s=timeout_s, strict=True):
+                if column is not None:
+                    while raw_index < event.locator["row_index"]:
+                        row = next(reader)
+                        raw_index += 1
+                    value = row[column].strip()
+                    model_id = value if value.isdecimal() and int(value) != 2**32 - 1 else None
+                yield model_id, event
+    elif source.kind == "trace" and source.trace_path:
+        for index, row in iter_chrome_rows(source.trace_path, timeout_s=timeout_s, max_rows=max_rows):
+            event = chrome_event(source, index, row)
+            if event is not None:
+                yield None, event
+    elif source.kind == "db" and source.db_path:
+        db = DbSource(probe_db(source.db_path, timeout_s=timeout_s))
+        bounds = db.capture_range_ns(timeout_s=timeout_s)
+        if bounds is not None:
+            events, _ = db.iter_window(Window(*bounds), max_rows=max_rows, timeout_s=timeout_s)
+            for event in events:
+                yield None, event
+    else:
+        raise ProfilerUsageError("ACLGraph diagnosis requires device intervals")
+
+
+def _graph_occurrences(
+    model_id: str, events: Sequence[Event],
+) -> tuple[list[GraphOccurrence], int]:
+    def identity(event: Event) -> tuple[str, str, str]:
+        name = collective_kind(event.name) if vendor_operation(event.name) else event.name
+        return event.stream_id, event.task_id, name
+
+    ordered = sorted(events, key=lambda event: event.start_ns)
+    anchor = identity(ordered[0])
+    if not anchor[0].isdecimal() or not anchor[1].isdecimal():
+        return [], 1
+    boundaries = [i for i, event in enumerate(ordered) if identity(event) == anchor] + [len(ordered)]
+    signature = Counter(map(identity, ordered[boundaries[0]:boundaries[1]]))
+    occurrences = []
+    incomplete = 0
+    for first, end in pairwise(boundaries):
+        rows = ordered[first:end]
+        if Counter(map(identity, rows)) != signature:
+            incomplete += 1
+            continue
+        occurrences.append(GraphOccurrence(
+            model_id, len(rows), rows[0].start_ns, max(event.end_ns for event in rows),
+        ))
+    return occurrences, incomplete
+
+
+def _stream_overlap(streams: Mapping[str, list[tuple[int, int]]]) -> int | None:
+    if not streams:
+        return None
+    differences: dict[int, int] = defaultdict(int)
+    for intervals in streams.values():
+        for start, end in merge_intervals(intervals):
+            differences[start] += 1
+            differences[end] -= 1
+    active, previous, overlap = 0, 0, 0
+    for timestamp, delta in sorted(differences.items()):
+        if active >= 2:
+            overlap += timestamp - previous
+        active += delta
+        previous = timestamp
+    return overlap
+
+
+def scan_rank_graph(source: RankSource, *, max_rows: int, timeout_s: float) -> GraphCapture:
+    """Measure device overlap and identify repeated graph entries by exported task identity."""
+    streams: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    graph_rows: dict[str, list[Event]] = defaultdict(list)
+    count = 0
+    first = last = None
+    for model_id, event in _graph_rows(source, max_rows=max_rows, timeout_s=timeout_s):
+        count += 1
+        first = event.start_ns if first is None else min(first, event.start_ns)
+        last = event.end_ns if last is None else max(last, event.end_ns)
+        if event.stream_id.isdecimal():
+            streams[event.stream_id].append((event.start_ns, event.end_ns))
+        if model_id is not None:
+            graph_rows[model_id].append(event)
+    occurrences, incomplete = [], 0
+    for model_id, rows in graph_rows.items():
+        items, skipped = _graph_occurrences(model_id, rows)
+        occurrences.extend(items)
+        incomplete += skipped
+    return GraphCapture(
+        count, last - first if first is not None else None, _stream_overlap(streams), len(streams),
+        tuple(sorted(occurrences, key=lambda row: row.start_ns)), incomplete,
+    )

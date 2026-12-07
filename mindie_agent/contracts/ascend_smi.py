@@ -10,6 +10,8 @@
 
 """Lexical codecs for Ascend npu-smi tables and key/value reports."""
 
+from __future__ import annotations
+
 import math
 import re
 from collections import Counter
@@ -23,8 +25,14 @@ from .errors import CodecError
 _BUS_ID_RE = re.compile(r"^[0-9A-Fa-f]{4}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-9A-Fa-f]$")
 _USAGE_PAIR_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
 _METRIC_TOKEN_RE = re.compile(r"[^\s/]+\s*/\s*[^\s/]+|\S+")
+_METRIC_HDR_RE = re.compile(r"(?<=\))\s+|\s{2,}")
 _FLOAT_RE = re.compile(r"^\d+(?:\.\d+)?$")
 _INT_RE = re.compile(r"^\d+$")
+
+
+def _split_metric_header(c: str) -> list[str]:
+    s = c.strip().lower()
+    return [t for t in _METRIC_HDR_RE.split(s) if t] if s else []
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +68,7 @@ class SmiProcessObservation:
     pid: int
     process_name: str
     memory_mb: int
+    container_pid: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,7 +115,7 @@ def _try_parse_card_row1(cells: list[str], *, split_cols: bool) -> _CardHeader |
     col0_tokens = cells[0].split()
     if len(col0_tokens) < 2 or not _INT_RE.match(col0_tokens[0]):
         return None
-    # Distinguish Row1 (NPU + Name + Health) from Row2 (Chip + Phy-ID + Bus-Id)
+    # Distinguish Row1 from Row2
     if _BUS_ID_RE.match(cells[1].strip()):
         return None
     if _INT_RE.match(col0_tokens[1]):
@@ -133,17 +142,19 @@ def _device_metrics(
     if len(cells) != len(header):
         raise CodecError(path, "smi_metric_columns_unmapped")
     metrics = {}
-    for columns, cell in zip(header, cells, strict=True):
-        values = _METRIC_TOKEN_RE.findall(cell)
+    for col_idx, columns in enumerate(header):
+        cell = cells[col_idx]
+        values: list[str] = _METRIC_TOKEN_RE.findall(cell)
         if not values and len(columns) == 1:
             values = [""]
-        elif (columns and columns[0].startswith("aicore") and len(values) == len(columns) - 1
+        elif (columns and columns[0].startswith(("aicore", "npu util"))
+              and len(values) == len(columns) - 1
               and values and _USAGE_PAIR_RE.fullmatch(values[0])):
-            # Some classic tables omit AICore entirely, leaving only the declared memory pairs.
             values.insert(0, "")
         if len(columns) != len(values):
             raise CodecError(path, "smi_metric_columns_unmapped")
-        for name, value in zip(columns, values, strict=True):
+        for val_idx, name in enumerate(columns):
+            value = values[val_idx]
             if name in metrics:
                 raise CodecError(path, "smi_duplicate_metric_column")
             metrics[name] = value
@@ -180,7 +191,7 @@ def _try_parse_device_row2(
         return None
 
     metrics = _device_metrics(metric_cells, metric_header, npu_id=card.npu_id, chip_id=chip_id)
-    aicore = _parse_optional_int(metrics.get("aicore(%)", ""))
+    aicore = _parse_optional_int(metrics.get("aicore(%)", metrics.get("npu util(%)", "")))
     counter = "memory-usage(mb)" if detect_chip_family(card.soc_name) == "310P" else "hbm-usage(mb)"
     hbm_used, hbm_total = None, None
     error: Literal["counter_not_declared", "counter_unavailable"] | None = "counter_not_declared"
@@ -230,14 +241,16 @@ def _try_parse_process_row(
     if pid is None:
         return None
     mem_tok = cells[mem_idx].split()
+    container_pid = _parse_optional_int(cells[4]) if len(cells) >= 5 else None
     return SmiProcessObservation(
         npu_id, chip_id, phy_id, pid, cells[name_idx].strip() or "unknown",
         (_parse_optional_int(mem_tok[0]) if mem_tok else 0) or 0,
+        container_pid,
     )
 
 
 def parse_npu_smi_info(text: str) -> SmiInfo:
-    """Decode classic, explicit Phy-ID, split-card and single-column device tables."""
+    """Decode npu-smi info device and process tables."""
     state = "scan_header"
     split_cols = False
     single_col_a5 = False
@@ -267,12 +280,12 @@ def parse_npu_smi_info(text: str) -> SmiInfo:
             if state == "scan_header":
                 if split_cols:
                     if len(cells) >= 3 and cells[:2] == ["", ""] and cells[2].lower() in ("", "bus-id"):
-                        metric_header = [cell.lower().split() for cell in cells[3:]]
+                        metric_header = [_split_metric_header(cell) for cell in cells[3:]]
                 elif [cell.lower().strip() for cell in cells[:3]] == ["npu id", "name", "health"]:
                     split_cols = True
-                elif "bus-id" in lower and ("aicore" in lower or "hbm-usage" in lower or "memory-usage" in lower):
+                elif "bus-id" in lower and ("aicore" in lower or "npu util" in lower or "hbm-usage" in lower or "memory-usage" in lower):
                     single_col_a5 = bool(cells and "bus-id" in cells[0].lower())
-                    metric_header = [cell.lower().split() for cell in cells[1 if single_col_a5 else 2:]]
+                    metric_header = [_split_metric_header(cell) for cell in cells[1 if single_col_a5 else 2:]]
                 continue
 
             if state == "parse_devices":
@@ -395,7 +408,7 @@ def _chip_fields(text: str) -> list[tuple[int | None, list[tuple[str, str]]]]:
 
 
 def parse_npu_smi_usages(text: str) -> tuple[SmiUsageObservation, ...]:
-    """Return observed counters, including a separate unscoped section if present."""
+    """Decode npu-smi -t usages counters."""
     keys = (
         "hbm capacity",
         "hbm used",
@@ -423,7 +436,7 @@ def parse_npu_smi_usages(text: str) -> tuple[SmiUsageObservation, ...]:
 def parse_hbm_usages_output(
     text: str, *, chip_family: ChipFamily = "unknown"
 ) -> dict[int, tuple[int, int] | None]:
-    """Project per-chip measurements. A null value marks incomplete counters for that chip."""
+    """Project per-chip memory pairs (None for incomplete counters)."""
     observations = parse_npu_smi_usages(text)
     scoped = any(row.chip_id is not None for row in observations)
     result: dict[int, tuple[int, int] | None] = {}
@@ -447,7 +460,7 @@ def parse_hbm_usages_output(
 
 
 def parse_npu_smi_topology(text: str) -> tuple[SmiTopologyRow, ...]:
-    """Decode observed matrix rows and preserve link column order."""
+    """Decode npu-smi topo matrix rows."""
     rows = []
     for line in text.splitlines():
         cells = line.strip().strip("|").replace("|", " ").split()
@@ -455,26 +468,41 @@ def parse_npu_smi_topology(text: str) -> tuple[SmiTopologyRow, ...]:
             continue
         links = tuple(cell.upper() for cell in cells[1:])
         if links[0] in _TOPOLOGY_LINKS:
+            label: str = match.group(1)
+            identifier: str = match.group(2)
             rows.append(
                 SmiTopologyRow(
-                    "NPU" if match[1].upper() == "NPU" else "Phy-ID", int(match[2]), links
+                    "NPU" if label.upper() == "NPU" else "Phy-ID", int(identifier), links
                 )
             )
     return tuple(rows)
 
 
 def parse_npu_smi_mapping(text: str) -> tuple[SmiMappingObservation, ...]:
-    """Decode the NPU ID, Chip ID and Chip Phy-ID columns of `info -m`."""
+    """Decode npu-smi info -m mapping rows across A2/A3/310P and A5 (with Slot ID)."""
+    chip_col = 1
+    phy_col = 3
     rows = []
     for line in text.splitlines():
+        norm = " ".join(line.strip().strip("|").replace("|", " ").lower().split())
+        if norm.startswith("npu id "):
+            has_slot = " slot id " in f" {norm} "
+            has_logic = " chip logic id " in f" {norm} "
+            if has_slot and not has_logic:
+                chip_col, phy_col = 2, 3
+            elif has_slot and has_logic:
+                chip_col, phy_col = 2, 4
+            else:
+                chip_col, phy_col = 1, 3
+            continue
         cols = line.strip().strip("|").replace("|", " ").split()
-        if len(cols) >= 4 and all(_INT_RE.fullmatch(cols[i]) for i in (0, 1, 3)):
-            rows.append(SmiMappingObservation(int(cols[0]), int(cols[1]), int(cols[3])))
+        if len(cols) > phy_col and all(_INT_RE.fullmatch(cols[i]) for i in (0, chip_col, phy_col)):
+            rows.append(SmiMappingObservation(int(cols[0]), int(cols[chip_col]), int(cols[phy_col])))
     return tuple(rows)
 
 
 def parse_npu_smi_common(text: str) -> tuple[SmiCommonObservation, ...]:
-    """Decode chip-scoped telemetry and keep current and configured clocks distinct."""
+    """Decode npu-smi -t common telemetry."""
     observations = []
     for chip_id, fields in _chip_fields(text):
         metrics: dict[str, float] = {}

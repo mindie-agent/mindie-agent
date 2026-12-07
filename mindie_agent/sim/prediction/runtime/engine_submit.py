@@ -19,37 +19,124 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping as _AbcMapping
-from dataclasses import replace
 import heapq
-from typing import Callable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import replace
+from typing import TYPE_CHECKING, Protocol, TypedDict, Unpack, runtime_checkable
+
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.schema.device_input import MemoryAccessSpec
 
 from . import frontier
 from ._engine_hbm_bus import (
     _hbm_bus_split_start_hook,
     _hbm_split_child_names,
+    _HbmTaskRuntime,
+    _refresh_prepared_for_hbm_bus,
     _task_needs_hbm_bus_split,
 )
-from .contracts import OccurrenceKey
-from .engine_prepare import _refresh_prepared_for_hbm_bus
+from .accel_runtime import NativeRuntime
+from .contracts import OccurrenceKey, _SubmitObservation
 from .engine_types import (
-    Event, ExecutionError, _EMPTY_FROZENSET, _EMPTY_METADATA, _Task,
+    _EMPTY_METADATA,
+    Event,
+    EventCallback,
+    ExecutionError,
+    TaskSubmissionFields,
     _chain_callbacks,
-)
-from .memory_physics import (
-    AddressRun, AddressRunPlan, AdmissionMemoryView, CACHE_POLICY_DISABLE,
-    CACHE_POLICY_LAST_USE, DEFAULT_SECTOR_BYTES, DirectionalAccessRecord,
-    PeriodicSectorRun, SectorCoverage, _align_up,
-    _measure_byte_intervals, _merge_byte_intervals, _run_is_sector_contiguous,
-    _subtract_byte_intervals, bind_memory_access, burst_turnaround_efficiency,
+    _MemoryBindings,
+    _MemoryContext,
+    _MemoryTracker,
+    _PreparedOptions,
+    _PreparedTask,
+    _SubmissionOptions,
+    _Task,
 )
 from .l2_residency import (
-    _ResidentL2Entry, _access_plan, _cov_bytes, _cov_overlap,
-    _coverage_runs, _residency_runs,
+    AdmissionMemoryView,
+    _access_plan,
+    _cov_bytes,
+    _cov_overlap,
+    _coverage_runs,
+    _residency_runs,
+    _ResidentL2Entry,
+    bind_memory_access,
 )
+from .memory_physics import (
+    CACHE_POLICY_DISABLE,
+    CACHE_POLICY_LAST_USE,
+    AddressRun,
+    BoundAccess,
+    BurstTurnRule,
+    ByteLedger,
+    DirectionalAccessRecord,
+    HbmBusSpec,
+    MemoryAccessPattern,
+    PeriodicSectorRun,
+    SectorCoverage,
+    _align_up,
+    _measure_byte_intervals,
+    _merge_byte_intervals,
+    _run_is_sector_contiguous,
+    _subtract_byte_intervals,
+    burst_turnaround_efficiency,
+)
+from .stage import ProgramRuntime, Stage
+from .state import RuntimeState, _AccessIdentity, _AccessState, _OccurrenceMetrics
+
+if TYPE_CHECKING:
+    from .accel_bridge import NativeBackend
 
 
-def _coalesce_deliveries(deliveries) -> tuple[tuple[str, float], ...]:
+class _WritebackObserver(Protocol):
+    def __call__(self, payload: int, service: float, /) -> None: ...
+
+
+class _DeliveryObserver(Protocol):
+    def __call__(self, ledger: ByteLedger, resident: SectorCoverage, extra: int, /) -> None: ...
+
+
+class _CompletionHook(Protocol):
+    def __call__(self) -> None: ...
+
+
+class _RttOptions(TypedDict, total=False):
+    cold_read_rtt_ms: float
+    embedded_rtt_ms: float
+    blocking: bool
+
+
+class _WritebackOptions(TypedDict, total=False):
+    on_writeback_service: _WritebackObserver
+
+
+class _CustomAccessOptions(_WritebackOptions, total=False):
+    on_delivery: _DeliveryObserver
+
+
+class _BoundAccessOptions(_CustomAccessOptions, _RttOptions, total=False):
+    release: float
+    memory_state: AdmissionMemoryView | _AccessState
+    pattern: MemoryAccessPattern | Callable[[], MemoryAccessPattern]
+
+
+class _AccessStartOptions(TypedDict, total=False):
+    on_start: EventCallback
+
+
+class _AccessCompletionOptions(TypedDict, total=False):
+    on_complete: EventCallback
+
+
+class _FlowOptions(TypedDict, total=False):
+    release: float
+    callback: EventCallback
+
+
+_WritebackEntry = tuple[int, str, int, SectorCoverage, int]
+
+
+def _coalesce_deliveries(deliveries: Iterable[tuple[str, float]]) -> tuple[tuple[str, float], ...]:
     """Sum duplicate delivery counter declarations while preserving first-seen order."""
     if not deliveries:
         return ()
@@ -62,56 +149,94 @@ def _coalesce_deliveries(deliveries) -> tuple[tuple[str, float], ...]:
     return tuple(totals.items())
 
 
-def _backing_identity(pattern) -> tuple[int, str, int]:
+def _backing_identity(pattern: MemoryAccessPattern) -> tuple[int, str, int]:
     """Return canonical ``(die, backing_allocation, tensor_version)`` for coherence."""
-    key = pattern.reuse_key
-    if key is not None:
+    if pattern.reuse_key.present:
+        key = pattern.reuse_key.value
         return key.die, key.backing_allocation, key.tensor_version
     return pattern.die, pattern.tensor_id, pattern.version
 
 
 def resolve_admission_cold_read_rtt_ms(
-    pattern,
-    ledger,
-    bus=None,
-    *,
-    cold_read_rtt_ms: float | None = None,
-    embedded_rtt_ms: float | None = None,
-    blocking: bool | None = None,
+    pattern: MemoryAccessPattern, ledger: ByteLedger, bus: Slot[HbmBusSpec] = EMPTY_SLOT,
+    **options: Unpack[_RttOptions],
 ) -> float:
-    """Return exposed blocking first-line cold HBM read-miss RTT (ms) at admission.
-
-    Evaluates strictly to ``0.0`` on writes, writebacks, warm L2 hits, non-blocking
-    reads, or when service primitives already embed the full first-line RTT.
-    """
-    if pattern is None or ledger is None or pattern.direction != "read":
+    """Return exposed blocking first-line cold HBM read-miss RTT at admission."""
+    if pattern.direction != "read":
         return 0.0
-    is_blocking = getattr(pattern, "blocking", True) if blocking is None else bool(blocking)
-    if not is_blocking:
+    blocking = options.get("blocking")
+    if not (pattern.blocking if blocking is None else blocking):
         return 0.0
     if ledger.dram_miss_copy_bytes <= 0 or ledger.dram_sector_bytes <= 0:
         return 0.0
+    cold_override = options.get("cold_read_rtt_ms")
     raw_rtt = (
-        float(cold_read_rtt_ms)
-        if cold_read_rtt_ms is not None
-        else float(getattr(bus, "cold_read_rtt_ms", 0.0) or 0.0)
+        cold_override if cold_override is not None
+        else bus.value.cold_read_rtt_ms if bus.present else 0.0
     )
     if raw_rtt <= 0.0:
         return 0.0
-    pat_embed = float(getattr(pattern, "embedded_rtt_ms", 0.0) or 0.0)
-    bus_embed = float(getattr(bus, "embedded_read_rtt_ms", 0.0) or 0.0)
-    embed = float(embedded_rtt_ms) if embedded_rtt_ms is not None else max(pat_embed, bus_embed)
+    bus_embed = bus.value.embedded_read_rtt_ms if bus.present else 0.0
+    embedded = options.get("embedded_rtt_ms")
+    embed = max(pattern.embedded_rtt_ms, bus_embed) if embedded is None else embedded
     return max(0.0, raw_rtt - max(0.0, embed))
 
 
-class _EngineSubmitMixin:
+@runtime_checkable
+class _SubmissionRuntime(NativeRuntime, _HbmTaskRuntime, ProgramRuntime, Protocol):
+    _accel: Slot[NativeBackend]
+    _memory_context: Slot[_MemoryContext]
+
+    def _can_allocate(self, task: _Task) -> bool: ...
+    def _intern_pool_set(self, pools: Iterable[str]) -> frozenset[str]: ...
+    def _native_deliver(self, sequence: int) -> None: ...
+    def _start_ready(self, key: int) -> None: ...
+
+
+class _EngineSubmitMixin(RuntimeState):
+    now: float
+    uid: str
+    _sequence: int
+    _max_release: float
+    _tasks: dict[int, _Task]
+    _promises: dict[int, Event]
+    _start_waiters: dict[int, list[Event]]
+    _completable: list[int]
+    _ready_heap: list[tuple[int, int]]
+    _ready_seen: set[int]
+    _releases: list[tuple[float, int]]
+    _native_seqs: set[int]
+    _partial_placed_live: dict[str, int]
+    _delivery_live: int
+    _hbm_acct_live: int
+    _fifo_live: int
+    _inline_blocked: int
+    _hbm_bus_aliases: dict[str, HbmBusSpec]
+    _hbm_bus_epoch: int
+    memory_pools: set[str]
+    _memory_pools_frozen: frozenset[str]
+    _memory_ledgers: dict[int, _MemoryTracker]
+    peak_tasks: int
+    occurrence_metrics: dict[str, _OccurrenceMetrics]
+    _inflight_writebacks: dict[_AccessIdentity, dict[Event, SectorCoverage]]
+    _inflight_l2_fills: dict[_AccessIdentity, dict[Event, tuple[SectorCoverage, SectorCoverage]]]
+
     def _submit_prepared(
-        self, prepared, name, *, after=(), release=None, owner="", metadata=None,
-        on_complete=None, on_start=None, memory=None, memory_pools=None,
-        memory_bindings=None, acquire_override=None, free_override=None,
-        native_hook: bool = False, deliveries=(), inline_control: bool = False,
+        self, prepared: _PreparedTask, name: str, **options: Unpack[_PreparedOptions],
     ) -> Event:
-        """[Cohesive-Pipeline] Submit one pre-validated prepared task onto the Engine fast path."""
+        """Submit a pre-validated task while binding its live dependencies."""
+        if TYPE_CHECKING:
+            assert isinstance(self, _SubmissionRuntime)
+        after = options.get("after", ())
+        release = options.get("release")
+        owner = options.get("owner", "")
+        on_complete = options.get("on_complete")
+        on_start = options.get("on_start")
+        acquire_override = options.get("acquire_override")
+        free_override = options.get("free_override")
+        native_hook = options.get("native_hook", False)
+        deliveries = options.get("deliveries", ())
+        inline_control = options.get("inline_control", False)
         # Dependencies and allocations remain live invocation state. Only static
         # work, supply and placement validation can be shared by repeated tiles.
         if self._hbm_bus_aliases and prepared.hbm_bus_epoch != self._hbm_bus_epoch:
@@ -121,32 +246,21 @@ class _EngineSubmitMixin:
         pending_one = None
         pending = None
         if after:
-            pending_one, pending, release = self._pending_predecessors(name, after, release, tasks)
+            single, group, ready_at = self._pending_predecessors(
+                name, after, Slot.of(release) if release is not None else EMPTY_SLOT, tasks,
+            )
+            pending_one = (single.value if single.present else None)
+            pending = group or None
+            release = (ready_at.value if ready_at.present else None)
         if release is None or release < now:
             release = now
         elif release > self._max_release:
             self._max_release = release
-        fast_ctx = self._memory_context_fast
-        if (not metadata and memory is None and memory_pools is None
-                and memory_bindings is None):
-            the_metadata = _EMPTY_METADATA
-            if fast_ctx is not None:
-                ledger, pools, bindings, memory_replica, memory_stage = fast_ctx
-            elif not self.memory_pools:
-                ledger = self.memory
-                pools = _EMPTY_FROZENSET
-                bindings = None
-                memory_replica = memory_stage = 0
-            else:
-                ledger = self.memory
-                if ledger is not None:
-                    self._memory_ledgers[id(ledger)] = ledger
-                pools = self._memory_pools_frozen
-                bindings = None
-                memory_replica = memory_stage = 0
-        else:
-            the_metadata, ledger, pools, bindings, memory_replica, memory_stage = (
-                self._resolve_task_memory(metadata, memory, memory_pools, memory_bindings))
+        the_metadata, bound_memory, pools, bound_bindings, memory_replica, memory_stage = (
+            self._resolve_task_memory(options)
+        )
+        ledger = bound_memory.value if bound_memory.present else None
+        bindings = bound_bindings.value if bound_bindings.present else None
         acq = prepared.acquire if acquire_override is None else acquire_override
         fr = prepared.free if free_override is None else free_override
         alloc_demands = prepared.allocation_demands
@@ -164,7 +278,7 @@ class _EngineSubmitMixin:
         waiting_count = (1 if pending_one is not None
                          else (0 if pending is None else len(pending)))
         deliv_tuple = _coalesce_deliveries(deliveries) if deliveries else ()
-        wave_rec = self._wave_recorder
+        wave_rec = self._wave_recorder.value if self._wave_recorder.present else None
         task = _Task(
             event, prepared.demand.copy() if prepared.demand else {},
             prepared.demand,
@@ -172,47 +286,48 @@ class _EngineSubmitMixin:
             prepared.latency, prepared.caps,
             acq, fr,
             owner, the_metadata, prepared.placement, alloc_demands,
-            prepared.priority, prepared.coupled, on_complete, on_start,
-            None, {}, False, task_ledger, memory_replica, memory_stage, pools,
-            bindings, (), prepared.cohort_size, prepared, None, native_hook,
+            prepared.priority, prepared.coupled,
+            Slot.of(on_complete) if on_complete is not None else EMPTY_SLOT,
+            Slot.of(on_start) if on_start is not None else EMPTY_SLOT,
+            {}, False, Slot.of(task_ledger) if task_ledger is not None else EMPTY_SLOT,
+            memory_replica, memory_stage, pools,
+            bound_bindings, (), prepared.cohort_size, Slot.of(prepared), EMPTY_SLOT, native_hook,
             prepared.cohort_widened, prepared.cohort_members,
-            deliv_tuple, {} if deliv_tuple else None, False,
-            release if waiting_count <= 1 else None,
+            deliv_tuple, Slot.of({}) if deliv_tuple else EMPTY_SLOT, False,
+            Slot.of(release) if waiting_count <= 1 else EMPTY_SLOT,
             pending_one.name if pending_one is not None else "",
             "publish" if pending_one is not None else "",
-            None, prepared.latency_from_first_service, None,
-            list(pending) if (wave_rec is not None and pending is not None) else None,
+            EMPTY_SLOT, prepared.latency_from_first_service, EMPTY_SLOT,
+            Slot.of(list(pending)) if wave_rec is not None and pending is not None else EMPTY_SLOT,
             prepared.hbm_accounting,
-            {} if prepared.hbm_accounting else None,
+            Slot.of({}) if prepared.hbm_accounting else EMPTY_SLOT,
         )
         needs_hbm_split = bool(
             prepared.hbm_accounting and not prepared.coupled
             and _task_needs_hbm_bus_split(task)
         )
-        if needs_hbm_split and task.start_callback is None:
-            task.start_callback = _hbm_bus_split_start_hook
+        if needs_hbm_split and not task.start_callback.present:
+            task.start_callback = Slot.of(_hbm_bus_split_start_hook)
         tasks[event.sequence] = task
         partial_res = prepared.partial_placed_resources
         if partial_res:
             live_partial = self._partial_placed_live
-            newly_partial: set[str] | None = None
+            newly_partial: set[str] = set()
             for rname in partial_res:
                 prev_cnt = live_partial.get(rname, 0)
                 live_partial[rname] = prev_cnt + 1
                 if prev_cnt == 0:
-                    if newly_partial is None:
-                        newly_partial = set()
                     newly_partial.add(rname)
-            if newly_partial is not None and self._accel is not None and self._native_seqs:
+            if newly_partial and self._accel.present and self._native_seqs:
                 for live_seq in self._native_seqs:
                     live_t = tasks.get(live_seq)
                     if (live_t is not None and live_t.coupled and live_t.placement
                             and len(live_t.remaining) > 1
                             and any(r in newly_partial and r not in live_t.placement
                                     for r in live_t.remaining)):
-                        self._accel._handback_mixed(self)
+                        self._accel.value._handback_mixed(self)
                         break
-        ledger_state = self.state_ledger
+        ledger_state = self.state_ledger.value if self.state_ledger.present else None
         if (ledger_state is not None and after
                 and (ledger_state._event_commits or ledger_state._causal_stack)):
             ledger_state._inherit_event_commits(event.sequence, after, at=now)
@@ -225,16 +340,20 @@ class _EngineSubmitMixin:
                 (pending_one.sequence,) if pending_one is not None
                 else (tuple(p.sequence for p in pending) if pending is not None else ())
             )
-            occ = the_metadata.get("occurrence") if the_metadata else None
-            op_occ = the_metadata.get("op_occ") if the_metadata else None
+            occurrence_details: _SubmitObservation = {
+                "aliases": (owner,) if owner else (),
+                "predecessors": preds,
+            }
+            if task.occurrence.present:
+                occurrence_details["occurrence"] = task.occurrence.value
+            if task.op_occurrence.present:
+                occurrence_details["op_occ"] = task.op_occurrence.value
             wave_rec.on_submit(
                 event.sequence, name,
-                aliases=(owner,) if owner else (),
-                predecessors=preds,
-                occurrence=occ,
-                op_occ=op_occ,
+                **occurrence_details,
             )
             if needs_hbm_split:
+                occurrence_details["parent_task_id"] = event.sequence
                 pre_children = []
                 for c_name in _hbm_split_child_names(name, task.remaining, task.hbm_accounting):
                     self._sequence += 1
@@ -242,11 +361,7 @@ class _EngineSubmitMixin:
                     pre_children.append(c_ev)
                     wave_rec.on_submit(
                         c_ev.sequence, c_name,
-                        aliases=(owner,) if owner else (),
-                        predecessors=preds,
-                        occurrence=occ,
-                        op_occ=op_occ,
-                        parent_task_id=event.sequence,
+                        **occurrence_details,
                     )
                 task.split_children = tuple(pre_children)
         if self.task_uses_fifo(task):
@@ -254,19 +369,18 @@ class _EngineSubmitMixin:
         if self.task_blocks_native(task):
             self._inline_blocked += 1
         if the_metadata:
-            occurrence = the_metadata.get("occurrence")
-            if occurrence.__class__ is OccurrenceKey:
+            occurrence = the_metadata.values_by_key.get("occurrence")
+            if isinstance(occurrence, OccurrenceKey):
                 record = self.occurrence_metrics.setdefault(
                     str(occurrence.launch),
-                    {"occurrence": occurrence, "submitted": 0, "completed": 0,
-                     "service": {}, "started": 0})
-                record["submitted"] += 1
+                    _OccurrenceMetrics(occurrence))
+                record.submitted += 1
         if pending_one is not None:
             pending_one._waiters.append(event.sequence)
         elif pending is not None:
             for predecessor in pending:
                 predecessor._waiters.append(event.sequence)
-        accel = self._accel
+        accel = self._accel.value if self._accel.present else None
         if (inline_control and accel is not None and accel.can_publish_control(self)
                 and not waiting_count and release <= now and not self._completable
                 and not (task.remaining or task.latency)
@@ -278,7 +392,7 @@ class _EngineSubmitMixin:
             self._complete(task)
             return event
         if (accel is not None
-                and not (self.state_ledger is not None and self.state_ledger._event_commits)
+                and not (self.state_ledger.present and self.state_ledger.value._event_commits)
                 and accel.eligible(self, task)
                 and not _task_needs_hbm_bus_split(task)
                 and len(self._native_seqs) == len(tasks) - 1):
@@ -292,7 +406,7 @@ class _EngineSubmitMixin:
                 return event
         elif accel is not None and (pending_one is not None or pending is not None):
             accel.note_external_predecessors(
-                self, (pending_one,) if pending_one is not None else pending)
+                self, (pending_one,) if pending_one is not None else pending or ())
         if pending_one is None and pending is None:
             if release <= now:
                 sequence = event.sequence
@@ -305,162 +419,82 @@ class _EngineSubmitMixin:
             self.peak_tasks = len(tasks)
         return event
 
-    def _pending_predecessors(self, name, after, release, tasks):
-        pending_one = None
-        pending = None
-        acls = after.__class__
-        if acls is Event:
-            moment = after.time
-            if moment is not None:
-                if release is None or moment > release:
-                    release = moment
-            else:
-                s0 = after.sequence
-                if s0 not in tasks and s0 not in self._promises:
-                    raise ExecutionError(f"dependency_not_submitted:{name}")
-                pending_one = after
-        elif (acls is tuple or acls is list) and len(after) == 1:
-            p0 = after[0]
-            moment = p0.time
-            if moment is not None:
-                if release is None or moment > release:
-                    release = moment
-            else:
-                s0 = p0.sequence
-                if s0 not in tasks and s0 not in self._promises:
-                    raise ExecutionError(f"dependency_not_submitted:{name}")
-                pending_one = p0
+    def _pending_predecessors(
+        self, name: str, after: Iterable[Event] | Event, release: Slot[float],
+        tasks: Mapping[int, _Task],
+    ) -> tuple[Slot[Event], tuple[Event, ...], Slot[float]]:
+        release_ms = (release.value if release.present else None)
+        if isinstance(after, Event):
+            dependencies: tuple[Event, ...] = (after,)
         else:
-            dependencies = after if acls is tuple else tuple(after)
+            dependencies = tuple(after)
             if len(dependencies) > 1:
-                dependencies = tuple(dict.fromkeys(dependencies))
-            for predecessor in dependencies:
-                moment = predecessor.time
-                if moment is not None:
-                    if release is None or moment > release:
-                        release = moment
-                else:
-                    sequence = predecessor.sequence
-                    if sequence not in tasks and sequence not in self._promises:
-                        raise ExecutionError(f"dependency_not_submitted:{name}")
-                    if pending_one is None and pending is None:
-                        pending_one = predecessor
-                    elif pending is None:
-                        pending = [pending_one, predecessor]
-                        pending_one = None
-                    else:
-                        pending.append(predecessor)
-        return pending_one, pending, release
+                dependencies = tuple(dict.fromkeys(dependencies, False))
+        pending: list[Event] = []
+        for predecessor in dependencies:
+            moment = predecessor.time
+            if moment is None:
+                sequence = predecessor.sequence
+                if sequence not in tasks and sequence not in self._promises:
+                    raise ExecutionError(f"dependency_not_submitted:{name}")
+                pending.append(predecessor)
+            elif release_ms is None or moment > release_ms:
+                release_ms = moment
+        release_slot = Slot.of(release_ms) if release_ms is not None else EMPTY_SLOT
+        if len(pending) == 1:
+            return Slot.of(pending[0]), (), release_slot
+        return EMPTY_SLOT, tuple(pending), release_slot
 
-    def _resolve_task_memory(self, metadata, memory, memory_pools, memory_bindings):
+    def _resolve_task_memory(
+        self, options: _SubmissionOptions,
+    ) -> tuple[TaskSubmissionFields, Slot[_MemoryTracker], frozenset[str], Slot[_MemoryBindings], int, int]:
+        if TYPE_CHECKING:
+            assert isinstance(self, _SubmissionRuntime)
         context = self._memory_context
-        the_metadata = dict(metadata) if metadata else {}
-        if (context is None and memory is None and memory_pools is None
-                and memory_bindings is None and not self.memory_pools
-                and not the_metadata):
-            ledger = self.memory
-            pools = _EMPTY_FROZENSET
-            bindings = None
-            memory_replica = memory_stage = 0
-        else:
-            if memory is None and context is not None:
-                memory = context.get("memory")
-            if memory_pools is None:
-                memory_pools = (context.get("pools") if context is not None
-                                else the_metadata.get("memory_pools"))
-            if memory_bindings is None and context is not None:
-                memory_bindings = context.get("bindings")
-            if memory_bindings is None:
-                declared_bindings = the_metadata.get("memory_bindings")
-                if declared_bindings.__class__ is dict or isinstance(
-                        declared_bindings, _AbcMapping):
-                    memory_bindings = declared_bindings
-            ledger = memory if memory is not None else self.memory
-            if ledger is not None:
-                self._memory_ledgers[id(ledger)] = ledger
-            if memory_pools is None:
-                pools = self._memory_pools_frozen
-            elif memory_pools.__class__ is frozenset:
-                pools = memory_pools
-            elif memory_pools:
-                pools = self._intern_pool_set(memory_pools)
-            else:
-                pools = _EMPTY_FROZENSET
-            if not memory_bindings:
-                bindings = None
-            elif (context is not None
-                  and memory_bindings is context.get("bindings")):
-                bindings = memory_bindings
-            else:
-                bindings = {str(key): dict(value)
-                            for key, value in memory_bindings.items()}
-            memory_replica = int(the_metadata.get(
-                "memory_replica", context.get("replica", 0) if context else 0))
-            memory_stage = int(the_metadata.get(
-                "memory_stage", context.get("stage", 0) if context else 0))
-        return the_metadata, ledger, pools, bindings, memory_replica, memory_stage
+        metadata = options["metadata"].snapshot() if "metadata" in options else _EMPTY_METADATA
+        memory = options.get("memory")
+        pools_source = options.get("memory_pools")
+        bindings = options.get("memory_bindings")
+        memory_replica = memory_stage = 0
+        pools = self._memory_pools_frozen
+        if context.present:
+            scope = context.value
+            if memory is None and scope.memory.present:
+                memory = scope.memory.value
+            pools = scope.pools
+            memory_replica, memory_stage = scope.replica, scope.stage
+            if bindings is None:
+                bindings = scope.bindings
+        ledger = Slot.of(memory) if memory is not None else self.memory
+        if ledger.present and (pools or metadata or memory is not None):
+            self._memory_ledgers[id(ledger.value)] = ledger.value
+        if pools_source is not None:
+            pools = pools_source if type(pools_source) is frozenset else self._intern_pool_set(pools_source)
+        replica, stage = metadata.memory_coordinates(memory_replica, memory_stage)
+        return metadata, ledger, pools, Slot.of(bindings) if bindings else EMPTY_SLOT, replica, stage
+
 
     def _submit_host_launch(
-        self, prepared, name: str, obs_name: str, after, owner: str = "",
+        self, prepared: _PreparedTask, name: str, obs_name: str,
+        after: Sequence[Event] | Event, owner: str = "",
     ) -> tuple[Event, Event]:
         """Submit a host launch task and its start_boundary observer in one step."""
+        if TYPE_CHECKING:
+            assert isinstance(self, _SubmissionRuntime)
         if self._hbm_bus_aliases and prepared.hbm_bus_epoch != self._hbm_bus_epoch:
             prepared = _refresh_prepared_for_hbm_bus(self, prepared, name)
         now = self.now
         tasks = self._tasks
-        pending_one = None
-        pending = None
-        release = None
-        if after.__class__ is Event:
-            moment = after.time
-            if moment is not None:
-                release = moment
-            else:
-                s0 = after.sequence
-                if s0 not in tasks and s0 not in self._promises:
-                    raise ExecutionError(f"dependency_not_submitted:{name}")
-                pending_one = after
-        elif after:
-            dependencies = after if after.__class__ is tuple else tuple(after)
-            if len(dependencies) == 2 and dependencies[0] is dependencies[1]:
-                dependencies = (dependencies[0],)
-            elif len(dependencies) > 2:
-                dependencies = tuple(dict.fromkeys(dependencies))
-            for predecessor in dependencies:
-                moment = predecessor.time
-                if moment is not None:
-                    if release is None or moment > release:
-                        release = moment
-                else:
-                    sequence = predecessor.sequence
-                    if sequence not in tasks and sequence not in self._promises:
-                        raise ExecutionError(f"dependency_not_submitted:{name}")
-                    if pending_one is None and pending is None:
-                        pending_one = predecessor
-                    elif pending is None:
-                        pending = [pending_one, predecessor]
-                        pending_one = None
-                    else:
-                        pending.append(predecessor)
+        single, group, ready_at = self._pending_predecessors(name, after, EMPTY_SLOT, tasks)
+        pending_one = (single.value if single.present else None)
+        pending = group or None
+        release = (ready_at.value if ready_at.present else None)
         if release is None or release < now:
             release = now
         elif release > self._max_release:
             self._max_release = release
-        fast_ctx = self._memory_context_fast
-        if fast_ctx is not None:
-            ledger, pools, bindings, memory_replica, memory_stage = fast_ctx
-        elif not self.memory_pools:
-            ledger = self.memory
-            pools = _EMPTY_FROZENSET
-            bindings = None
-            memory_replica = memory_stage = 0
-        else:
-            ledger = self.memory
-            if ledger is not None:
-                self._memory_ledgers[id(ledger)] = ledger
-            pools = self._memory_pools_frozen
-            bindings = None
-            memory_replica = memory_stage = 0
+        _, bound_memory, pools, bound_bindings, memory_replica, memory_stage = self._resolve_task_memory({})
+        bindings = bound_bindings.value if bound_bindings.present else None
         seq_launch = self._sequence + 1
         seq_obs = seq_launch + 1
         self._sequence = seq_obs
@@ -480,19 +514,19 @@ class _EngineSubmitMixin:
             prepared.acquire, prepared.free,
             owner, _EMPTY_METADATA, prepared.placement,
             prepared.allocation_demands,
-            prepared.priority, prepared.coupled, None, None,
-            None, {}, False,
-            ledger if host_accounting else None, memory_replica,
+            prepared.priority, prepared.coupled, EMPTY_SLOT, EMPTY_SLOT,
+            {}, False,
+            bound_memory if host_accounting else EMPTY_SLOT, memory_replica,
             memory_stage, pools,
-            bindings, (), prepared.cohort_size, prepared, obs, False,
+            bound_bindings, (), prepared.cohort_size, Slot.of(prepared), Slot.of(obs), False,
             prepared.cohort_widened, prepared.cohort_members,
             hbm_accounting=prepared.hbm_accounting,
-            hbm_credited={} if prepared.hbm_accounting else None,
+            hbm_credited=Slot.of({}) if prepared.hbm_accounting else EMPTY_SLOT,
         )
         tasks[seq_launch] = task
         if prepared.hbm_accounting:
             self._hbm_acct_live += 1
-        wave_rec = self._wave_recorder
+        wave_rec = self._wave_recorder.value if self._wave_recorder.present else None
         if wave_rec is not None:
             preds = (
                 (pending_one.sequence,) if pending_one is not None
@@ -513,9 +547,9 @@ class _EngineSubmitMixin:
             for predecessor in pending:
                 predecessor._waiters.append(seq_launch)
         if pending_one is not None or pending is not None:
-            if self._accel is not None:
-                self._accel.note_external_predecessors(
-                    self, (pending_one,) if pending_one is not None else pending)
+            if self._accel.present:
+                self._accel.value.note_external_predecessors(
+                    self, (pending_one,) if pending_one is not None else pending or ())
         elif release <= now:
             if seq_launch not in self._ready_seen:
                 self._ready_seen.add(seq_launch)
@@ -530,7 +564,7 @@ class _EngineSubmitMixin:
         """Create an already-completed causal boundary at ``self.now``."""
         self._sequence += 1
         now = self.now
-        return Event(self._sequence, name, time=now, started=now, runtime_uid=self.uid)
+        return Event(self._sequence, name, time=Slot.of(now), started=Slot.of(now), runtime_uid=self.uid)
 
     def future(self, name: str) -> Event:
         """A completion handle for a lazily generated finite program."""
@@ -546,6 +580,8 @@ class _EngineSubmitMixin:
         this event instead of reusing an unrelated completion. The boundary
         becomes done with ``after`` and owns no resource work or allocation.
         """
+        if TYPE_CHECKING:
+            assert isinstance(self, _SubmissionRuntime)
         return self.submit(name, after=tuple(after))
 
     def start_boundary(self, task: Event, name: str = "") -> Event:
@@ -560,8 +596,8 @@ class _EngineSubmitMixin:
         label = name or task.name + ":started"
         if task.started is not None:
             self._sequence += 1
-            event = Event(self._sequence, label, time=task.started,
-                          started=task.started, runtime_uid=self.uid)
+            event = Event(self._sequence, label, time=Slot.of(task.started),
+                          started=Slot.of(task.started), runtime_uid=self.uid)
             return event
         t_obj = self._tasks.get(task.sequence)
         if t_obj is None:
@@ -573,9 +609,11 @@ class _EngineSubmitMixin:
         return event
 
     def resolve(self, event: Event) -> None:
+        if TYPE_CHECKING:
+            assert isinstance(self, _SubmissionRuntime)
         del self._promises[event.sequence]
         event.time = self.now
-        ledger_state = self.state_ledger
+        ledger_state = self.state_ledger.value if self.state_ledger.present else None
         saved_waiters = (
             tuple(event._waiters)
             if (ledger_state is not None and event._waiters
@@ -586,7 +624,7 @@ class _EngineSubmitMixin:
         self._wake(event)
         callbacks = event._callbacks
         if callbacks:
-            event._callbacks = None
+            event._callbacks = ()
             for callback in callbacks:
                 callback(event)
         if (ledger_state is not None
@@ -596,7 +634,7 @@ class _EngineSubmitMixin:
             )
 
     def on_complete(
-        self, event: Event, callback: Callable[[Event], None], *,
+        self, event: Event, callback: EventCallback, *,
         native_hook: bool = False,
     ) -> None:
         """Observe one event's completion without adding a resolver task.
@@ -608,39 +646,39 @@ class _EngineSubmitMixin:
         boundary observer so the C11 kernel halts at that completion instant
         instead of handing back the whole frontier.
         """
+        if TYPE_CHECKING:
+            assert isinstance(self, _SubmissionRuntime)
         if event.time is not None:
             callback(event)
             return
         task = self._tasks.get(event.sequence)
         if task is not None:
             previous = task.callback
-            task.callback = (callback if previous is None
-                             else _chain_callbacks(previous, callback))
+            task.callback = Slot.of(_chain_callbacks(previous.value, callback) if previous.present else callback)
             if native_hook:
-                if previous is None:
+                if not previous.present:
                     task.native_hook = True
             else:
                 task.native_hook = False
-            if previous is None and self._accel is not None:
-                self._accel.on_callback_registered(
+            if not previous.present and self._accel.present:
+                self._accel.value.on_callback_registered(
                     self, event, native_hook=native_hook)
-            elif not native_hook and self._accel is not None:
-                self._accel.on_callback_registered(
+            elif not native_hook and self._accel.present:
+                self._accel.value.on_callback_registered(
                     self, event, native_hook=False)
             return
         if event.sequence in self._promises:
-            if event._callbacks is None:
-                event._callbacks = [callback]
-            else:
-                event._callbacks.append(callback)
+            event._callbacks += (callback,)
             return
         raise ExecutionError(f"callback_target_not_submitted:{event.name}")
 
-    def _bound_access_work_and_place(self, bound):
+    def _bound_access_work_and_place(
+        self, bound: BoundAccess,
+    ) -> tuple[dict[str, float], dict[str, tuple[int, ...]], tuple[tuple[str, float], ...]]:
         res_rates: dict[str, float] = {}
         if bound.pipe_row_id and bound.pipe_row_id in self.resources:
             res_p = self.resources[bound.pipe_row_id]
-            res_rates[bound.pipe_row_id] = res_p.rate / res_p.units
+            res_rates[bound.pipe_row_id] = res_p.rate * (len(bound.copy_units) or 1) / res_p.units
         if bound.l2_row_id and bound.l2_row_id in self.resources:
             res_rates[bound.l2_row_id] = self.resources[bound.l2_row_id].rate
         raw_work = bound.stage_work(resource_rates=res_rates)
@@ -653,62 +691,70 @@ class _EngineSubmitMixin:
         )
         return raw_work, place, delivs
 
-    def _submit_allocation_boundary(self, name, stage, after, *, owner=""):
+    def _submit_allocation_boundary(
+        self, name: str, stage: Stage, after: Sequence[Event], *, owner: str = "",
+    ) -> Event:
         """Keep zero-work template grants and releases at native completion boundaries."""
+        if TYPE_CHECKING:
+            assert isinstance(self, _SubmissionRuntime)
         done = self.future(name + ":visible")
         prepared = self.prepared_stage(stage, stage.acquire, stage.free)
 
-        def publish(ready):
+        annotations = TaskSubmissionFields.from_mapping(stage.metadata)
+
+        def publish(ready: Event) -> None:
             event = self._submit_prepared(prepared, name, after=(ready,), owner=owner,
-                                          metadata=dict(stage.metadata), inline_control=True)
-            self.on_complete(event, lambda _: self.resolve(done))
+                                          metadata=annotations, inline_control=True)
+            self.on_complete(event, resolve)
+
+        def resolve(_event: Event) -> None:
+            self.resolve(done)
 
         self.submit(name + ":allocation_ready", after=after, owner=owner,
                     on_complete=publish, native_hook=True)
         return done
 
     def submit_bound_access(
-        self,
-        name: str,
-        bound,
-        *,
-        after: Sequence[Event] = (),
-        release: float | None = None,
-        owner: str = "",
-        priority: int = 0,
-        memory_state=None,
-        pattern=None,
-        on_delivery=None,
-        on_writeback_service: Callable[[int, float], None] | None = None,
-        cold_read_rtt_ms: float | None = None,
-        embedded_rtt_ms: float | None = None,
-        blocking: bool | None = None,
+        self, name: str, bound: BoundAccess, *, after: Sequence[Event] = (),
+        owner: str = "", priority: int = 0, **options: Unpack[_BoundAccessOptions],
     ) -> Event:
-        """[Cohesive-Pipeline] Submit a coupled transfer and publish live residency after its delivery."""
+        """Submit a coupled transfer and publish live residency after delivery."""
+        if TYPE_CHECKING:
+            assert isinstance(self, _SubmissionRuntime)
+        release = options.get("release", self.now)
+        memory_state = options.get("memory_state")
+        pattern = options.get("pattern")
+        on_delivery = options.get("on_delivery")
+        on_writeback_service = options.get("on_writeback_service")
+        writeback_observer = Slot.of(on_writeback_service) if on_writeback_service is not None else EMPTY_SLOT
+        rtt_options: _RttOptions = {}
+        if "blocking" in options:
+            rtt_options["blocking"] = options["blocking"]
+        if "cold_read_rtt_ms" in options:
+            rtt_options["cold_read_rtt_ms"] = options["cold_read_rtt_ms"]
+        if "embedded_rtt_ms" in options:
+            rtt_options["embedded_rtt_ms"] = options["embedded_rtt_ms"]
         if memory_state is None or pattern is None:
             return self._submit_access_flow(name, bound, after=after, release=release,
                                             owner=owner, priority=priority)
 
-        if not isinstance(memory_state, AdmissionMemoryView) or bound.bind_config is None:
+        if not isinstance(memory_state, AdmissionMemoryView) or not bound.bind_config.present:
             return self._submit_custom_access(
-                name, bound, memory_state, pattern, after, release, owner, priority,
-                on_delivery=on_delivery,
-                on_writeback_service=on_writeback_service,
+                name, bound, memory_state, pattern, after, release, owner, priority, options,
             )
 
         done = self.future(name)
         aligned = bound.ledger.aligned_transfer_bytes
-        bus = bound.bind_config[0]
-        burst_rules = bound.bind_config[6]
+        bus = bound.bind_config.value[0]
+        burst_rules = bound.bind_config.value[6]
         admit_extra = 0
 
-        def admit(event, pat=None):
+        def admit(event: Event, resolved: Slot[MemoryAccessPattern] = EMPTY_SLOT) -> None:
             nonlocal admit_extra
-            if pat is None:
-                pat = pattern() if callable(pattern) else pattern
+            pat = resolved.value if resolved.present else pattern() if callable(pattern) else pattern
             pat_aligned = pat.runs.aligned_copy_bytes() if callable(pattern) else aligned
-            resident = memory_state.resident_coverage_for(pat, pat_aligned)
-            coverage, working_set = memory_state.access_geometry(pat, pat_aligned)
+            resident = memory_state.resident_coverage_for(pat, Slot.of(pat_aligned))
+            coverage, working_set = memory_state.access_geometry(pat, Slot.of(pat_aligned))
             wb_die, wb_alloc, wb_ver = _backing_identity(pat)
             if pat.direction == "read" and not coverage.empty:
                 pending_wbs = memory_state.pop_matching_writebacks(wb_die, wb_alloc, wb_ver, coverage)
@@ -723,30 +769,30 @@ class _EngineSubmitMixin:
                     self._launch_access_writebacks(
                         name + ":dirty_writeback", wb_entries, (event,),
                         memory_state, bus, owner, priority, burst_rules=burst_rules,
-                        on_writeback_service=on_writeback_service)
-                wbs = getattr(self, "_inflight_writebacks", None)
+                        writeback_observer=writeback_observer)
+                wbs = self._inflight_writebacks
                 wb_pending = wbs.get((memory_state, wb_die, wb_alloc, wb_ver)) if wbs else None
                 wb_waits = _overlapping_writebacks(wb_pending, coverage, resident) if wb_pending else ()
                 if wb_waits:
-                    def retry_wb(ready):
+                    def retry_wb(ready: Event) -> None:
                         resolved = pat
-                        if not callable(pattern) and pat.reuse_key is not None:
-                            reuse = memory_state.resolve_reuse_key(pat.reuse_key)
+                        if not callable(pattern) and pat.reuse_key.present:
+                            reuse = memory_state.resolve_reuse_key(pat.reuse_key.value)
                             if memory_state.is_resident(reuse):
-                                resolved = replace(pat, reuse_key=reuse)
-                        admit(ready, resolved)
+                                resolved = replace(pat, reuse_key=Slot.of(reuse))
+                        admit(ready, Slot.of(resolved))
 
                     self.submit(name + ":wait_writeback", {}, after=wb_waits, owner=owner, priority=priority,
                                 on_complete=retry_wb, native_hook=True)
                     return
 
-            key = pat.reuse_key
+            key = pat.reuse_key.value if pat.reuse_key.present else None
             identity = None
             cacheable = key is not None and pat_aligned > 0 and pat.cache_policy != CACHE_POLICY_DISABLE
-            if cacheable and key.die == pat.die and pat.direction == "read":
+            if key is not None and cacheable and key.die == pat.die and pat.direction == "read":
                 identity = memory_state, key.die, key.backing_allocation, key.tensor_version
-            fills = getattr(self, "_inflight_l2_fills", None)
-            pending = fills.get(identity) if fills else None
+            fills = self._inflight_l2_fills
+            pending = fills.get(identity) if identity is not None else None
             eff_l2 = memory_state._preview_effective_l2(key) if key is not None else 0
             can_fill = (
                 eff_l2 > 0
@@ -754,39 +800,37 @@ class _EngineSubmitMixin:
             ) if key is not None else False
             waits = _overlapping_fills(pending, coverage, resident) if pending and can_fill else ()
             if waits:
-                def retry(ready):
+                def retry(ready: Event) -> None:
                     # Primitive callers may name different reuse streams for
                     # the same allocation. Template lifetimes pin their key.
                     resolved = pat
-                    if not callable(pattern):
+                    if not callable(pattern) and key is not None:
                         reuse = memory_state.resolve_reuse_key(key)
                         if memory_state.is_resident(reuse):
-                            resolved = replace(pat, reuse_key=reuse)
-                    admit(ready, resolved)
+                            resolved = replace(pat, reuse_key=Slot.of(reuse))
+                    admit(ready, Slot.of(resolved))
 
                 self.submit(name + ":wait_fill", {}, after=waits, owner=owner, priority=priority,
                             on_complete=retry, native_hook=True)
                 return
 
             live = _rebind_access(bound, pat, memory_state, commit=False)
-            if cacheable:
+            if key is not None and cacheable:
                 # Other streams see the working-set pressure during the copy.
                 memory_state._activate_key(key)
             ledger = live.ledger
             if not ledger.l2_hit_bytes:
                 resident = SectorCoverage()
             fill = None
-            retains_fill = not (memory_state.arch_id is None and pat.cache_policy == CACHE_POLICY_LAST_USE)
-            if identity is not None and ledger.dram_sector_bytes and retains_fill:
+            retains_fill = not (not memory_state.arch_id.present and pat.cache_policy == CACHE_POLICY_LAST_USE)
+            if identity is not None and key is not None and ledger.dram_sector_bytes and retains_fill:
                 eff_post = memory_state._preview_effective_l2(key)
                 if eff_post > 0 and memory_state._hit_fraction(working_set, eff_post, die=key.die) > 0.0:
                     fill = self.future(name + ":l2_fill")
-                    if fills is None:
-                        fills = self._inflight_l2_fills = {}
                     fills.setdefault(identity, {})[fill] = coverage, resident
 
-            def publish(extra):
-                if fill is not None:
+            def publish(extra: int) -> None:
+                if fill is not None and identity is not None:
                     del fills[identity][fill]
                     if not fills[identity]:
                         del fills[identity]
@@ -795,7 +839,7 @@ class _EngineSubmitMixin:
                     on_delivery(ledger, resident, extra)
                 self.resolve(done)
 
-            def complete(transfer):
+            def complete(transfer: Event) -> None:
                 extra_self = _settle_access(memory_state, pat, ledger, resident, coverage)
                 drained = memory_state.drain_writebacks(bus.die)
                 entries = []
@@ -810,16 +854,13 @@ class _EngineSubmitMixin:
                     self._launch_access_writebacks(
                         name + ":dirty_writeback", entries, (transfer,),
                         memory_state, bus, owner, priority, burst_rules=burst_rules,
-                        on_done=lambda: publish(admit_extra + extra),
-                        on_writeback_service=on_writeback_service)
+                        on_done=Slot.of(lambda: publish(admit_extra + extra)),
+                        writeback_observer=writeback_observer)
                 else:
                     publish(admit_extra)
 
             exposed_rtt_ms = resolve_admission_cold_read_rtt_ms(
-                pat, ledger, bus,
-                cold_read_rtt_ms=cold_read_rtt_ms,
-                embedded_rtt_ms=embedded_rtt_ms,
-                blocking=blocking,
+                pat, ledger, Slot.of(bus), **rtt_options,
             )
             transfer_after = (event,)
             if exposed_rtt_ms > 0.0:
@@ -839,31 +880,32 @@ class _EngineSubmitMixin:
         return done
 
     def _launch_access_writebacks(
-        self, tag, entries, after_events, memory_state, bus, owner, priority,
-        *, burst_rules=(), on_done=None,
-        on_writeback_service: Callable[[int, float], None] | None = None,
-    ):
+        self, tag: str, entries: Sequence[_WritebackEntry], after_events: Sequence[Event],
+        memory_state: AdmissionMemoryView | _AccessState, bus: HbmBusSpec, owner: str, priority: int,
+        *, burst_rules: Sequence[BurstTurnRule] = (),
+        writeback_observer: Slot[_WritebackObserver] = EMPTY_SLOT,
+        on_done: Slot[_CompletionHook] = EMPTY_SLOT,
+    ) -> Event:
+        if TYPE_CHECKING:
+            assert isinstance(self, _SubmissionRuntime)
         total_payload = sum(amt for _, _, _, _, amt in entries)
         total_service = 0.0
         for die, _, _, cov, amt in entries:
-            spec = bus.memory_access or (
-                memory_state.memory_access_for(die)
-                if isinstance(memory_state, AdmissionMemoryView) else None
-            )
+            spec = bus.memory_access
+            if not spec.present and isinstance(memory_state, AdmissionMemoryView):
+                spec = memory_state.memory_access_for(die)
             total_service += _writeback_service_bytes(cov, amt, spec, burst_rules)
         wb_done = self.future(tag + ":done")
-        wbs = getattr(self, "_inflight_writebacks", None)
-        if wbs is None:
-            wbs = self._inflight_writebacks = {}
+        wbs = self._inflight_writebacks
         registered = []
         for die, alloc, version, cov, _ in entries:
             ident = memory_state, die, alloc, version
             bucket = wbs.setdefault(ident, {})
             bucket[wb_done] = bucket[wb_done].union(cov) if wb_done in bucket else cov
             registered.append(ident)
-        registered = tuple(dict.fromkeys(registered))
+        registered = list(dict.fromkeys(registered, False))
 
-        def finish(_ev):
+        def finish(_ev: Event) -> None:
             for ident in registered:
                 bucket = wbs.get(ident)
                 if bucket is not None:
@@ -873,11 +915,11 @@ class _EngineSubmitMixin:
             if isinstance(memory_state, AdmissionMemoryView):
                 for die, alloc, version, cov, amt in entries:
                     memory_state.record_writeback_coverage(die, alloc, version, cov, amt)
-            if on_writeback_service is not None:
-                on_writeback_service(total_payload, total_service)
+            if writeback_observer.present:
+                writeback_observer.value(total_payload, total_service)
             self.resolve(wb_done)
-            if on_done is not None:
-                on_done()
+            if on_done.present:
+                on_done.value()
 
         work = {term.row_id: term.ms_per_progress for term in bus.terms_for("write", total_service)
                 if term.ms_per_progress}
@@ -887,11 +929,16 @@ class _EngineSubmitMixin:
         return wb_done
 
     def _submit_custom_access(
-        self, name, bound, state, pattern, after, release, owner, priority, *,
-        on_delivery=None,
-        on_writeback_service: Callable[[int, float], None] | None = None,
-    ):
+        self, name: str, bound: BoundAccess, state: AdmissionMemoryView | _AccessState,
+        pattern: MemoryAccessPattern | Callable[[], MemoryAccessPattern], after: Sequence[Event],
+        release: float, owner: str, priority: int, options: _BoundAccessOptions,
+    ) -> Event:
         """Preview custom admission state at start and settle residency strictly at completion."""
+        if TYPE_CHECKING:
+            assert isinstance(self, _SubmissionRuntime)
+        on_delivery = options.get("on_delivery")
+        on_writeback_service = options.get("on_writeback_service")
+        writeback_observer = Slot.of(on_writeback_service) if on_writeback_service is not None else EMPTY_SLOT
         work, placement, deliveries = self._bound_access_work_and_place(bound)
         is_view = isinstance(state, AdmissionMemoryView)
         live_pat = None
@@ -900,17 +947,17 @@ class _EngineSubmitMixin:
         live_cov = SectorCoverage()
         done = self.future(name) if is_view else None
 
-        def admit(event):
+        def admit(event: Event) -> None:
             nonlocal live_pat, live_ledger, live_resident, live_cov
             pat = pattern() if callable(pattern) else pattern
             live_pat = pat
-            if is_view:
+            if isinstance(state, AdmissionMemoryView):
                 pat_aligned = pat.runs.aligned_copy_bytes() if callable(pattern) else bound.ledger.aligned_transfer_bytes
-                live_resident = state.resident_coverage_for(pat, pat_aligned)
-                live_cov, _ = state.access_geometry(pat, pat_aligned)
+                live_resident = state.resident_coverage_for(pat, Slot.of(pat_aligned))
+                live_cov, _ = state.access_geometry(pat, Slot.of(pat_aligned))
                 if not bound.ledger.l2_hit_bytes:
                     live_resident = SectorCoverage()
-            if bound.bind_config is None:
+            if not bound.bind_config.present:
                 return
             live = _rebind_access(bound, pat, state, commit=False)
             live_ledger = live.ledger
@@ -918,14 +965,14 @@ class _EngineSubmitMixin:
             task = self._tasks[event.sequence]
             had_fifo, had_deliveries = self.task_uses_fifo(task), bool(task.deliveries)
             task.demand, task.remaining, task.placement = live_work, dict(live_work), live_place
-            task.coupled, task.prepared = bool(live_work), None
-            task.deliveries, task.delivered_acc = live_deliveries, {} if live_deliveries else None
+            task.coupled, task.prepared = bool(live_work), EMPTY_SLOT
+            task.deliveries, task.delivered_acc = live_deliveries, Slot.of({}) if live_deliveries else EMPTY_SLOT
             self._fifo_live += self.task_uses_fifo(task) - had_fifo
             self._delivery_live += bool(live_deliveries) - had_deliveries
 
-        def settle(transfer):
+        def settle(transfer: Event) -> None:
             pat = live_pat if live_pat is not None else (pattern() if callable(pattern) else pattern)
-            if not is_view:
+            if not isinstance(state, AdmissionMemoryView):
                 state.admit_access(pat, live_ledger.aligned_transfer_bytes)
                 if on_delivery is not None:
                     on_delivery(live_ledger, SectorCoverage(), 0)
@@ -947,40 +994,54 @@ class _EngineSubmitMixin:
                 self._launch_access_writebacks(
                     name + ":dirty_writeback", entries, (transfer,),
                     state, bus, owner, priority,
-                    on_done=lambda: _finish_custom_view(extra),
-                    on_writeback_service=on_writeback_service,
+                    on_done=Slot.of(lambda: _finish_custom_view(extra)),
+                    writeback_observer=writeback_observer,
                 )
             else:
                 _finish_custom_view(0)
 
-        def _finish_custom_view(extra):
+        def _finish_custom_view(extra: int) -> None:
             if on_delivery is not None:
                 on_delivery(live_ledger, live_resident, extra)
+            if done is None:
+                raise ExecutionError("admission_memory_view_completion_required")
             self.resolve(done)
 
-        needs_start = is_view or bound.bind_config is not None or callable(pattern)
+        needs_start = is_view or bound.bind_config.present or callable(pattern)
+        hooks: _AccessStartOptions = {"on_start": admit} if needs_start else {}
         ev = self.submit(
             name, work=work, after=after, release=release, owner=owner, priority=priority,
-            placement=placement, coupled=bool(work),
-            on_start=admit if needs_start else None,
+            placement=placement, coupled=bool(work), caps=bound.caps,
             on_complete=settle,
             native_hook=not needs_start,
-            deliveries=deliveries,
+            deliveries=deliveries, **hooks,
         )
         if done is not None:
             return done
         return ev
 
-    def _submit_access_flow(self, name, bound, *, after, owner, priority, release=None, callback=None):
+    def _submit_access_flow(
+        self, name: str, bound: BoundAccess, *, after: Sequence[Event], owner: str,
+        priority: int, **options: Unpack[_FlowOptions],
+    ) -> Event:
+        if TYPE_CHECKING:
+            assert isinstance(self, _SubmissionRuntime)
+        release = options.get("release", self.now)
+        callback = options.get("callback")
         work, placement, deliveries = self._bound_access_work_and_place(bound)
+        hooks: _AccessCompletionOptions = {"on_complete": callback} if callback is not None else {}
         return self.submit(
             name, work=work, after=after, release=release, owner=owner, priority=priority,
-            placement=placement, coupled=bool(work), deliveries=deliveries,
-            on_complete=callback, native_hook=callback is not None,
+            placement=placement, coupled=bool(work), deliveries=deliveries, caps=bound.caps,
+            native_hook=callback is not None, **hooks,
         )
 
     def _wake(self, event: Event, *, native: bool = False) -> None:
-        frontier.wake_successors(self, event, native=native)
+        if TYPE_CHECKING:
+            assert isinstance(self, _SubmissionRuntime)
+        frontier.wake_successors(
+            self, event, native_sequences=self._native_seqs, deliver_native=self._native_deliver, native=native,
+        )
     def _push_ready(self, key: int) -> None:
         frontier.push_ready(self, key)
     def _push_completable(self, key: int) -> None:
@@ -989,18 +1050,32 @@ class _EngineSubmitMixin:
         frontier.queue_ready(self, task)
 
 
-def _rebind_access(bound, pattern, state, *, commit):
-    bus, hit, miss, l2, pipe_row, l2_row, rules, nominal = bound.bind_config
-    return bind_memory_access(
-        pattern, state, hbm_bus=bus, copy_hit_bytes_per_ms=hit, copy_miss_bytes_per_ms=miss,
+def _rebind_access(
+    bound: BoundAccess, pattern: MemoryAccessPattern, state: AdmissionMemoryView | _AccessState,
+    *, commit: bool,
+) -> BoundAccess:
+    if not bound.bind_config.present:
+        raise ExecutionError("admission_memory_bind_config_required")
+    config = bound.bind_config.value
+    bus: HbmBusSpec = config[0]
+    hit: float = config[1]
+    miss: float = config[2]
+    l2: float = config[3]
+    pipe_row: str = config[4]
+    l2_row: str = config[5]
+    rules: tuple[BurstTurnRule, ...] = config[6]
+    nominal: float = config[7]
+    rebound = bind_memory_access(
+        pattern, Slot.of(state) if isinstance(state, AdmissionMemoryView) else EMPTY_SLOT, hbm_bus=bus, copy_hit_bytes_per_ms=hit, copy_miss_bytes_per_ms=miss,
         l2_bytes_per_ms=l2, pipe_row_id=pipe_row, l2_row_id=l2_row, burst_rules=rules,
-        nominal_pipe_bytes_per_ms=nominal, commit=commit,
+        nominal_pipe_bytes_per_ms=Slot.of(nominal), commit=commit,
     )
+    return replace(rebound, copy_units=bound.copy_units, caps=bound.caps) if bound.copy_units or bound.caps else rebound
 
 
-def _writeback_service_bytes(cov: SectorCoverage, payload_amt: int, spec, burst_rules) -> float:
+def _writeback_service_bytes(cov: SectorCoverage, payload_amt: int, spec: Slot[MemoryAccessSpec], burst_rules: Sequence[BurstTurnRule]) -> float:
     """Compute representation-invariant burst-aligned HBM write service bytes."""
-    burst = int(getattr(spec, "hbm_burst_granule_bytes", 0) or 0)
+    burst = spec.value.hbm_burst_granule_bytes if spec.present else 0
     if cov.empty or (burst <= 0 and not burst_rules):
         return float(payload_amt)
     has_gaps = bool(cov.periodic) or len(cov.intervals) > 1
@@ -1019,7 +1094,7 @@ def _writeback_service_bytes(cov: SectorCoverage, payload_amt: int, spec, burst_
                 )
         burst_cov = SectorCoverage(
             intervals=_merge_byte_intervals(burst_ivs) if burst_ivs else (),
-            periodic=tuple(dict.fromkeys(burst_per)),
+            periodic=tuple(dict.fromkeys(burst_per, False)),
         )
         payload_svc = float(burst_cov.measure_bytes())
     elif cov.intervals:
@@ -1043,7 +1118,9 @@ def _writeback_service_bytes(cov: SectorCoverage, payload_amt: int, spec, burst_
     return max(float(payload_amt), payload_svc + scale_svc)
 
 
-def _overlapping_writebacks(pending, requested, resident):
+def _overlapping_writebacks(
+    pending: Mapping[Event, SectorCoverage], requested: SectorCoverage, resident: SectorCoverage,
+) -> tuple[Event, ...]:
     waits = []
     for done, wb_cov in pending.items():
         overlap = _cov_overlap(requested, wb_cov)
@@ -1058,7 +1135,9 @@ def _overlapping_writebacks(pending, requested, resident):
     return tuple(waits)
 
 
-def _overlapping_fills(pending, requested, resident):
+def _overlapping_fills(
+    pending: Mapping[Event, tuple[SectorCoverage, SectorCoverage]], requested: SectorCoverage, resident: SectorCoverage,
+) -> tuple[Event, ...]:
     waits = []
     for done, (filling, previously_resident) in pending.items():
         overlap = _cov_overlap(requested, filling)
@@ -1071,17 +1150,21 @@ def _overlapping_fills(pending, requested, resident):
     return tuple(waits)
 
 
-def _admit_cold_scale_intervals(state, pattern, scale_ivs, aligned) -> None:
+def _admit_cold_scale_intervals(
+    state: AdmissionMemoryView, pattern: MemoryAccessPattern,
+    scale_ivs: tuple[tuple[int, int], ...], aligned: int,
+) -> None:
     """Admit cold scale-only sectors when payload sectors were warm and evicted in flight."""
-    key = state._key(pattern, aligned)
-    if key is None:
+    reuse = state._key(pattern, aligned)
+    if not reuse.present:
         return
+    key = reuse.value
     state._activate_key(key)
     eff = state.effective_l2_bytes(key.die)
-    legacy_last = state.arch_id is None and pattern.cache_policy == CACHE_POLICY_LAST_USE
-    scale_cov = SectorCoverage(scale_intervals=scale_ivs, _canonical=True)
+    legacy_last = not state.arch_id.present and pattern.cache_policy == CACHE_POLICY_LAST_USE
+    scale_cov = SectorCoverage(scale_intervals=scale_ivs)
     scale_bytes = _measure_byte_intervals(scale_ivs)
-    sec = pattern.runs.sector_bytes or DEFAULT_SECTOR_BYTES
+    sec = pattern.runs._resolved_sector_bytes()
     state.record_directional_access(
         DirectionalAccessRecord(
             direction=pattern.direction,
@@ -1089,8 +1172,8 @@ def _admit_cold_scale_intervals(state, pattern, scale_ivs, aligned) -> None:
             allocation_id=key.backing_allocation,
             tensor_version=key.tensor_version,
             sector_bytes=sec,
-            sector_coverage=scale_cov,
-            missed_coverage=scale_cov,
+            sector_coverage=Slot.of(scale_cov),
+            missed_coverage=Slot.of(scale_cov),
             scale_intervals=scale_ivs,
             dram_miss_bytes=scale_bytes,
             dram_sector_bytes=scale_bytes,
@@ -1101,21 +1184,21 @@ def _admit_cold_scale_intervals(state, pattern, scale_ivs, aligned) -> None:
     )
     spec = state.memory_access_for(pattern.die)
     line = (
-        pattern.runs.l2_line_bytes or getattr(spec, "l2_line_bytes", None)
-        or pattern.runs.l2_sector_bytes or getattr(spec, "l2_sector_bytes", None)
+        pattern.runs.l2_line_bytes.value_or(0) or (spec.value.l2_line_bytes if spec.present else 0)
+        or pattern.runs.l2_sector_bytes.value_or(0) or (spec.value.l2_sector_bytes if spec.present else 0)
     )
     footprint = state._footprint(scale_cov, line)
-    ws = footprint if pattern.reuse_distance_bytes is None else max(pattern.reuse_distance_bytes, footprint)
+    ws = max(pattern.reuse_distance_bytes.value_or(footprint), footprint)
     if eff <= 0 or legacy_last or not state._hit_fraction(ws, eff, die=key.die):
         return
     existing = state._existing(pattern, key, eff, preview=False)
-    if existing is not None:
-        ov = _cov_overlap(scale_cov, existing.coverage_snapshot())
+    if existing.present:
+        ov = _cov_overlap(scale_cov, existing.value.coverage_snapshot())
         if state._merge_entry_inplace(
-            existing, pattern, scale_cov, ws, eff,
+            existing.value, pattern, scale_cov, ws, eff,
             True, False, SectorCoverage(), scale_bytes, ov,
         ):
-            state._evict_over_capacity(key.die, protect_key=key)
+            state._evict_over_capacity(key.die, protect_key=Slot.of(key))
             return
     previous = state._resident.get(key)
     if previous is not None and not previous.evicted:
@@ -1127,13 +1210,16 @@ def _admit_cold_scale_intervals(state, pattern, scale_ivs, aligned) -> None:
         cache_policy=pattern.cache_policy,
         resident_scale_intervals=scale_ivs,
     ))
-    state._evict_over_capacity(key.die, protect_key=key)
+    state._evict_over_capacity(key.die, protect_key=Slot.of(key))
 
 
-def _settle_access(state, pattern, ledger, resident, coverage):
+def _settle_access(
+    state: AdmissionMemoryView, pattern: MemoryAccessPattern, ledger: ByteLedger,
+    resident: SectorCoverage, coverage: SectorCoverage,
+) -> int:
     aligned = ledger.aligned_transfer_bytes
     if pattern.direction == "read" and not resident.empty:
-        current = state.resident_coverage_for(pattern, aligned)
+        current = state.resident_coverage_for(pattern, Slot.of(aligned))
         if current != resident and _cov_overlap(coverage, current.union(resident)) > _cov_overlap(coverage, current):
             # Previously warm sectors that were evicted in flight were never
             # fetched. Only the cold part (payload and/or scales) can return to L2.
@@ -1156,18 +1242,18 @@ def _settle_access(state, pattern, ledger, resident, coverage):
             if cold_scale_ivs:
                 lo0, hi0 = cold_scale_ivs[0]
                 cold_plan = replace(
-                    plan, runs=cold_payload, scale_bytes=hi0 - lo0, scale_base_byte=lo0,
+                    plan, runs=cold_payload, scale_bytes=hi0 - lo0, scale_base_byte=Slot.of(lo0),
                 )
             else:
-                cold_plan = replace(plan, runs=cold_payload, scale_bytes=0, scale_base_byte=None)
-            state.admit_access(replace(pattern, runs=cold_plan), aligned)
+                cold_plan = replace(plan, runs=cold_payload, scale_bytes=0, scale_base_byte=EMPTY_SLOT)
+            state.admit_access(replace(pattern, runs=cold_plan), Slot.of(aligned))
             if len(cold_scale_ivs) > 1:
                 _admit_cold_scale_intervals(state, pattern, cold_scale_ivs[1:], aligned)
             return 0
     if pattern.direction == "write" and ledger.dram_sector_bytes:
         # The original flow already published these bytes to HBM.
         pattern = replace(pattern, visibility=replace(pattern.visibility, live_out=True))
-    _, miss = state.admit_access(pattern, aligned)
+    _, miss = state.admit_access(pattern, Slot.of(aligned))
     if pattern.direction == "write" and ledger.l2_hit_bytes and miss:
         # Reservation or stream pressure can remove capacity during the write.
         return _cov_bytes(coverage)

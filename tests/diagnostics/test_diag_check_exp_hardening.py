@@ -16,7 +16,7 @@ import sys
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import Mock
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from mindie_agent.check import env_check
@@ -26,11 +26,12 @@ from mindie_agent.core.dfx_trace import DfxTraceEvent
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.diagnostics import reporter, ring
-from mindie_agent.diagnostics.api import IssueTransport
 from mindie_agent.diagnostics.bundle_doctor import build_bundle
 from mindie_agent.diagnostics.cli import run_diag_cli
 from mindie_agent.diagnostics.outbox import MAX_INCIDENT_IDS, PENDING_TTL_SECONDS, Outbox
 from mindie_agent.diagnostics.trace_query import query_trace
+
+from .test_diagnostics import serve_issue_api
 
 pytestmark = pytest.mark.tier1
 
@@ -42,9 +43,12 @@ def test_remote_checkpoint_requires_safetensors(tmp_path: Path, directory_exists
         model_dir.mkdir()
 
     def remote_runner(target: str, script: str, payload: dict[str, object]) -> dict[str, object]:
+        # The generated worker can exceed the Win32 command-line limit.
+        worker = tmp_path / "checkpoint_worker.py"
+        worker.write_text(script, encoding="utf-8")
         result = run_owned(
             ProcessSpec(
-                argv=(sys.executable, "-I", "-S", "-c", script),
+                argv=(sys.executable, "-I", "-S", str(worker)),
                 deadline=Deadline.from_timeout(10),
                 stdin_bytes=json.dumps({**payload, "model_dir": str(model_dir)}).encode(),
             )
@@ -54,6 +58,7 @@ def test_remote_checkpoint_requires_safetensors(tmp_path: Path, directory_exists
 
     report = check_checkpoint("npu:/models/model", remote_runner=remote_runner)
     assert report.executed_remotely
+    assert Path(report.model_dir) == model_dir
     assert not report.valid
     assert report.shard_count == 0
     assert [(issue.code, issue.severity) for issue in report.issues] == [("missing_shard", "error")]
@@ -64,30 +69,42 @@ def test_truncated_process_environment_blocks_local_and_remote(tmp_path: Path) -
     pid_dir.mkdir()
     (pid_dir / "environ").write_bytes(b"KEY=" + b"x" * env_check.MAX_PROC_ENVIRON_BYTES)
     local = env_check.check_env(pid=123, proc_root=tmp_path)
+
+    def run_collector(target: str, script: str, payload: dict[str, object]) -> dict[str, object]:
+        assert target == "npu"
+        # Run the remote collector against the same oversized proc fixture.
+        proc_pattern = "'/proc/{:d}/environ'.format(pid)"
+        assert proc_pattern in script
+        collector = tmp_path / "collect_env.py"
+        collector.write_text(
+            script.replace(proc_pattern, f"os.path.join({str(tmp_path)!r}, str(pid), 'environ')"),
+            encoding="utf-8",
+        )
+        result = run_owned(ProcessSpec(
+            argv=(sys.executable, "-I", "-S", str(collector)),
+            deadline=Deadline.from_timeout(10),
+            stdin_bytes=json.dumps(payload).encode(),
+        ))
+        assert result.exit_code == 0, result.stderr
+        observations = json.loads(result.stdout)
+        assert observations["env_truncated"] is True
+        return observations
+
     remote = env_check.check_env(
         target="npu",
         pid=123,
-        remote_runner=lambda *_: {
-            "schema": "mindie-remote-env-probe/1", "env": {}, "env_truncated": True,
-        },
+        shm_dir=tmp_path,
+        remote_runner=run_collector,
     )
+    assert remote.executed_remotely
     for report in (local, remote):
         assert not report.valid
         assert "env_scan_incomplete" in {issue.code for issue in report.conflicts}
 
 
-def _issue_transport() -> Mock:
-    transport = Mock(spec=IssueTransport, response_bytes_used=0, max_response_bytes=1024)
-    transport.search_issues.return_value = ((), False)
-    transport.list_recent_issues.return_value = ((), False)
-    transport.list_issue_comments.return_value = ((), False)
-    transport.create_issue.return_value = (12, "https://gitcode.com/example/repo/issues/12")
-    return transport
-
-
 @pytest.mark.parametrize("matched_issue", [False, True])
 def test_consent_change_during_reconciliation_releases_batch(
-    tmp_path: Path, matched_issue: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, matched_issue: bool,
 ) -> None:
     cfg = tmp_path / "cfg"
     diag = tmp_path / "diag"
@@ -101,31 +118,29 @@ def test_consent_change_during_reconciliation_releases_batch(
             diagnostics_root=diag,
         )
 
-    transport = _issue_transport()
-    if matched_issue:
-        transport.search_issues.side_effect = lambda marker, **_: (
-            ({"number": 12, "body": marker},),
-            False,
-        )
-
-    def change_consent(*args: object, **kwargs: object) -> tuple[tuple[()], bool]:
+    def change_consent(method: str, target: str) -> tuple[int, object]:
+        if method != "GET":
+            return 405, {"message": "unexpected issue write"}
+        query = parse_qs(urlsplit(target).query)
+        if "q" in query:
+            return 200, [{"number": 12, "body": query["q"][0]}] if matched_issue else []
         tier = ConsentTier.DIAG_ONLY if matched_issue else ConsentTier.LOCAL_ONLY
         write_consent(tier=tier, updated_by="test", config_home=cfg)
-        return (), False
+        return 200, []
 
-    if matched_issue:
-        transport.list_issue_comments.side_effect = change_consent
-    else:
-        transport.list_recent_issues.side_effect = change_consent
-
-    receipt = reporter.run_report_drain(
-        diagnostics_root=diag, config_home=cfg, transport=transport, enable_gitleaks=False
-    )
+    with serve_issue_api(monkeypatch, change_consent) as (transport, requests):
+        receipt = reporter.run_report_drain(
+            diagnostics_root=diag, config_home=cfg, transport=transport, enable_gitleaks=False
+        )
     assert receipt.status == "skipped_consent"
     assert receipt.attempted_count == 0
-    transport.search_issues.assert_called_once()
-    transport.create_issue.assert_not_called()
-    transport.create_comment.assert_not_called()
+    assert [method for method, _, _ in requests] == ["GET", "GET"]
+    search, follow_up = [urlsplit(target) for _, target, _ in requests]
+    assert "q" in parse_qs(search.query)
+    if matched_issue:
+        assert follow_up.path.endswith("/issues/12/comments")
+    else:
+        assert "since" in parse_qs(follow_up.query)
 
     with Outbox.open_writable(diag / "state" / "reporter.sqlite3") as outbox:
         claimed = outbox.claim_batch(
@@ -155,7 +170,9 @@ def test_github_transport_respects_offline_mode(
     assert not marker.exists()
 
 
-def test_expired_row_ignores_old_capture_outside_incident_id_window(tmp_path: Path) -> None:
+def test_expired_row_ignores_old_capture_outside_incident_id_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     cfg = tmp_path / "cfg"
     diag = tmp_path / "diag"
     write_consent(tier=ConsentTier.DIAG_ONLY, updated_by="test", config_home=cfg)
@@ -178,16 +195,15 @@ def test_expired_row_ignores_old_capture_outside_incident_id_window(tmp_path: Pa
         ),
         encoding="utf-8",
     )
-    transport = _issue_transport()
-    transport.begin_cycle.side_effect = reporter.TransportError("unavailable")
+    monkeypatch.delenv("GITCODE_TOKEN", raising=False)
     drain = {
         "diagnostics_root": diag,
         "config_home": cfg,
-        "transport": transport,
         "enable_gitleaks": False,
     }
     first = reporter.run_report_drain(**drain, now=captured_at)
     assert first.ingested_count == MAX_INCIDENT_IDS + 1
+    assert first.receipt_warning == "gitcode_unauthenticated"
     db = diag / "state" / "reporter.sqlite3"
     [row] = Outbox.read_entries_readonly(db)
     assert event["incident_id"] not in row.incident_ids
@@ -270,9 +286,9 @@ def test_unavailable_scanner_keeps_payload_and_prints_remediation(
     assert entry.state == "pending" and entry.attempts == 0
     payload = json.loads(entry.payload_json)
     assert payload["schema"] == "mindie.diag.event/2"
-    assert (payload["component"], payload["operation"], payload["incident_id"]) == (
-        "diagnostics", "scan_retry", incident,
-    )
+    assert (payload["component"], payload["operation"]) == ("diagnostics", "scan_retry")
+    assert "incident_id" not in payload
+    assert entry.incident_ids == (incident,)
     assert not marker.exists()
 
 
@@ -288,7 +304,7 @@ def test_bundle_requires_full_triage_payload(tmp_path: Path) -> None:
     input_path.write_text(json.dumps(envelope), encoding="utf-8")
     with pytest.raises(ValueError, match=r"spill\.path") as caught:
         build_bundle(logs_root=tmp_path / "logs", from_triage=input_path)
-    assert str(triage_path) in str(caught.value)
+    assert str(triage_path) not in str(caught.value)
 
     triage_path.write_text(json.dumps({**preview, "schema": "other/1"}), encoding="utf-8")
     with pytest.raises(ValueError, match="mindie-triage/2"):
@@ -346,20 +362,41 @@ def test_trace_children_are_bounded(
         assert 0 < len(ids) < count - 10
 
 
-def test_partial_ring_write_preserves_existing_and_next_records(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@pytest.mark.skipif(sys.platform == "win32", reason="Partial writes use the POSIX file-size limit")
+def test_partial_ring_write_preserves_existing_and_next_records(tmp_path: Path) -> None:
     first = _trace_event()
     next_event = replace(first, op_id="b" * 32)
     assert ring.record_trace_event(first, diagnostics_root=tmp_path)
 
-    def partial_write(fd: int, line: bytes) -> None:
-        ring.os.write(fd, line[:20])
-        raise OSError("partial write")
+    slot = tmp_path / "logs" / "trace" / "trace-0.jsonl"
+    original = slot.read_bytes()
+    script = """
+import resource
+import signal
+import sys
+from pathlib import Path
 
-    with monkeypatch.context() as patch:
-        patch.setattr(ring, "_write_all", partial_write)
-        assert not ring.record_trace_event(next_event, diagnostics_root=tmp_path)
+from mindie_agent.core.dfx_trace import DfxTraceEvent
+from mindie_agent.diagnostics import ring
+
+root = Path(sys.argv[1])
+limit = (root / "logs" / "trace" / "trace-0.jsonl").stat().st_size + 20
+_, hard_limit = resource.getrlimit(resource.RLIMIT_FSIZE)
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard_limit))
+event = DfxTraceEvent(
+    op_id=sys.argv[2], ts_utc="2026-01-01T00:00:00Z", surface="cli",
+    command_or_tool="check env", outcome="succeeded", total_ms=12, slow_threshold_ms=100,
+)
+assert not ring.record_trace_event(event, diagnostics_root=root)
+"""
+    failed = run_owned(ProcessSpec(
+        argv=(sys.executable, "-E", "-B", "-c", script, str(tmp_path), next_event.op_id),
+        deadline=Deadline.from_timeout(10),
+    ))
+    assert failed.exit_code == 0, failed.stderr
+    assert b"failed to append trace-0.jsonl slot" in failed.stderr
+    assert slot.read_bytes() == original
     assert ring.record_trace_event(next_event, diagnostics_root=tmp_path)
     assert query_trace(first.op_id, diagnostics_root=tmp_path)["found"]
     view = query_trace("last", diagnostics_root=tmp_path)

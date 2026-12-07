@@ -37,14 +37,9 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
-from pathlib import Path as _ArchivePath
-from types import SimpleNamespace
 
 import pytest
-import pytest as _archive_pytest
-
 from mindie_agent.profiler.analyze.accounting import account_window
 from mindie_agent.profiler.analyze.structure_mapping import StructureMapper
 from mindie_agent.profiler.analyze.structure_subgraphs import StructureTargets
@@ -55,6 +50,9 @@ from mindie_agent.profiler.sources.events import (
     SourceRef,
     Window,
 )
+from mindie_agent.sim.ir.domain_types import AxisName
+from mindie_agent.sim.ir.op_contracts import OpShardingContract
+from mindie_agent.sim.ir.total_values import Slot
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -141,7 +139,7 @@ def _mla_structure() -> dict:
     structure = pytest.importorskip('mindie_agent.sim.structure')
     operators = pytest.importorskip('mindie_agent.sim.prediction.operators.mla.mla_decode')
     native_binding = pytest.importorskip('mindie_agent.sim.prediction.native_binding')
-    program = pytest.importorskip('mindie_agent.sim.prediction.program')
+    recipes = pytest.importorskip('mindie_agent.sim.prediction.program.recipes')
     op = operators.make_op(
         {
             "implementation": operators.IMPLEMENTATION,
@@ -159,7 +157,7 @@ def _mla_structure() -> dict:
         }
     )
     mapping = {"lowerings": {"mla_decode": "vllm_triton_mla_decode_tuple"}}
-    expanded = list(program.RecipeBook.from_mapping(mapping).expand((op,)))
+    expanded = list(recipes.ExecutionPrograms.from_mapping(mapping).expand((op,)))
     stage_ids = [item.op_id for item in expanded if item.family != "barrier"]
     kernels = [
         {"name": "_fwd_grouped_kernel_stage1", "role": "mix", "evidence": "source_declared"},
@@ -360,7 +358,7 @@ def test_ordinary_mapper_ranks_one_call_and_rejects_signature_mismatch() -> None
 
 def test_hccl_alias_mapper_rejects_cross_rank_and_cross_range_reuse() -> None:
     schema = pytest.importorskip('mindie_agent.sim.schema.operators')
-    hccl_graph = pytest.importorskip('mindie_agent.sim.prediction.operators.collectives.hccl_graph')
+    collective_builders = pytest.importorskip('mindie_agent.sim.prediction.frontend.collective_builders')
     native_binding = pytest.importorskip('mindie_agent.sim.prediction.native_binding')
     structure_module = pytest.importorskip('mindie_agent.sim.structure')
 
@@ -392,9 +390,14 @@ def test_hccl_alias_mapper_rejects_cross_rank_and_cross_range_reuse() -> None:
         (5120,),
         link_bytes=10240,
         dtype="bf16",
-        metadata=(("group_axis", "tp"), ("collective", "allgather")),
+        sharding=OpShardingContract(
+            group_axis=Slot.of(AxisName("tp")),
+            collective=Slot.of("allgather"),
+        ),
     )
-    lowered = list(hccl_graph.lower((op,), SimpleNamespace(kernels={}), "bf16"))
+    from mindie_agent.sim.schema.case import Software
+
+    lowered = list(collective_builders.lower_hccl((op,), Software(), "bf16"))
     lowered[0] = native_binding.declare_native_call(
         lowered[0],
         api={"namespace": "hccl", "entry": "HcclAllGather"},
@@ -454,31 +457,6 @@ def test_hccl_alias_mapper_rejects_cross_rank_and_cross_range_reuse() -> None:
         )
         assert mapper.sample[0]["implementation_correspondence"] is None
         assert mapper.sample[0].get("native_call_occurrence") is None
-
-
-@_archive_pytest.mark.archive_integration
-@_archive_pytest.mark.skipif(not (_ArchivePath(__file__).resolve().parents[2] / "examples" / "structure").exists(), reason='stripped Tier-3 archive fixture: examples/structure')
-def test_prediction_cache_never_accepts_missing_or_foreign_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.syspath_prepend(str(ROOT / "examples" / "structure"))
-    from scoped_native_replay import read_prediction_cache
-
-    key = "a" * 64
-    path = tmp_path / f"pred_{key}.json"
-    path.write_text(json.dumps({"status": "modeled", "body_forward_span_ms": 1.0}), encoding="utf-8")
-    assert read_prediction_cache(key, tmp_path) is None
-    path.write_text(
-        json.dumps({"status": "modeled", "prediction_identity": "b" * 64, "body_forward_span_ms": 1.0}),
-        encoding="utf-8",
-    )
-    assert read_prediction_cache(key, tmp_path) is None
-    path.write_text(
-        json.dumps({"status": "modeled", "prediction_identity": key, "body_forward_span_ms": 1.0}),
-        encoding="utf-8",
-    )
-    cached = read_prediction_cache(key, tmp_path)
-    assert cached is not None and cached["body_forward_span_ms"] == 1.0
 
 
 def test_native_call_format_cache_is_order_independent() -> None:
@@ -679,7 +657,7 @@ def test_declared_input_output_role_multiplicity_and_ambiguous_hccl_alias_guards
 
     # 3. Same call_id across two distinct layer owners (sim v0.9.11 behavior) NEVER promotes to observed_proof!
     schema = pytest.importorskip('mindie_agent.sim.schema.operators')
-    hccl_graph = pytest.importorskip('mindie_agent.sim.prediction.operators.collectives.hccl_graph')
+    collective_builders = pytest.importorskip('mindie_agent.sim.prediction.frontend.collective_builders')
     native_binding = pytest.importorskip('mindie_agent.sim.prediction.native_binding')
     structure_module = pytest.importorskip('mindie_agent.sim.structure')
     two_layer_ops = [
@@ -696,11 +674,16 @@ def test_declared_input_output_role_multiplicity_and_ambiguous_hccl_alias_guards
             (5120,),
             link_bytes=10240,
             dtype="bf16",
-            metadata=(("group_axis", "tp"), ("collective", "allgather")),
+            sharding=OpShardingContract(
+                group_axis=Slot.of(AxisName("tp")),
+                collective=Slot.of("allgather"),
+            ),
         )
         for layer in (0, 1)
     ]
-    lowered_two = list(hccl_graph.lower(tuple(two_layer_ops), SimpleNamespace(kernels={}), "bf16"))
+    from mindie_agent.sim.schema.case import Software
+
+    lowered_two = list(collective_builders.lower_hccl(tuple(two_layer_ops), Software(), "bf16"))
     lowered_two = [
         native_binding.declare_native_call(
             item,

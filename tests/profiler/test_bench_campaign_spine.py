@@ -8,50 +8,36 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Pure-CPU unit tests for the TODO 2 incremental campaign Spine on mindie-profiler.
-
-[Role]
-  Verify bit-identical cross-repo contract parity against
-  ``tests/fixtures/bench_matrix/v2_contract_golden.json``, version-agnostic
-  environment fingerprinting, immutable per-run shard storage, incremental
-  delta execution, ``Never-Overwrite-Qualified``, heldout training-manifest
-  disjointness, verified cold-HBM eviction, traced ``busy_union`` vs
-  ``elapsed_span``, multi-node S1 collective topology refusal, guarded
-  ``abi_rejection`` execution, cross-version ``bench diff``, unified
-  ``BuilderSpec`` SSOT export, and zero ``mindie_sim`` runtime imports.
-
-[Invariants]
-  * Pure CPU (``DEV-ZERO-CTX``); zero live NPU or ``mindie_sim`` dependencies.
-  * Every test writes only under pytest ``tmp_path``.
-
-[Timeouts & Locks]
-  Deterministic in-memory and bounded local temp I/O (<2s total).
-
-[Side-Effect Policy]
-  Writes only under pytest ``tmp_path``.
-"""
+"""Sealed campaign contracts, store and fabric receipts, and live qualification."""
 
 from __future__ import annotations
 
 import ast
 import json
+import os
+import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.profiler.bench import (
     abi,
     abi_portable,
-    campaign_diff,
     campaign_runner,
     campaign_store,
     env_fingerprint,
     operators,
     timing,
 )
+from mindie_agent.profiler.bench.observations import observation_row_v2
 from mindie_agent.profiler.bench.subgraph_runtime import OperatorExecutor
 from mindie_agent.profiler.sources.events import ProfilerUsageError
-from tests.profiler.test_bench_operators import FakeBackend
+from tests.profiler.live_npu_bench_support import (
+    live_env_fingerprint,
+    live_operator_executor,
+    seal_raw_bench_plan,
+)
 
 GOLDEN_PATH = Path(__file__).resolve().parent / "fixtures" / "bench_matrix" / "v2_contract_golden.json"
 
@@ -60,80 +46,51 @@ def _load_golden() -> dict:
     return json.loads(GOLDEN_PATH.read_text(encoding="utf-8"))
 
 
-class _CampaignProtocol:
-    """Deterministic fake measurement protocol supporting pre_repeat and traced intervals."""
+def _protocol(context):
+    return timing.MeasurementProtocol(context["runtime"], warmups=0, trials=1, repeats=2)
 
-    def __init__(self, *, repeat_us: float = 42.0, timer_source: str = "torch.npu.Event(enable_timing=True)") -> None:
-        self.repeat_us = repeat_us
-        self.timer_source = timer_source
-        self.calls: list[str] = []
-        self.pre_repeat_calls = 0
 
-    def run(
-        self,
-        enqueue,
-        *,
-        case_id: str,
-        pre_repeat=None,
-        traced_intervals_us=None,
-        collective_rendezvous=None,
-        collective_rendezvous_kind=None,
-        **_kwargs,
-    ) -> dict:
-        self.calls.append(case_id)
-        if callable(pre_repeat):
-            pre_repeat()
-            self.pre_repeat_calls += 1
-        if callable(collective_rendezvous):
-            collective_rendezvous()
-        enqueue()
-        if traced_intervals_us:
-            busy_us = timing.compute_busy_union_us(traced_intervals_us)
-            samples = [busy_us, busy_us]
-            clock_op = timing.CLOCK_OPERATOR_BUSY_UNION
-        else:
-            samples = [self.repeat_us, self.repeat_us + 2.0]
-            clock_op = timing.CLOCK_OPERATOR_ELAPSED_SPAN
-        p50 = sum(samples) / len(samples)
-        rdzv_label = (
-            str(collective_rendezvous_kind or timing.COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE)
-            if callable(collective_rendezvous)
-            else None
-        )
-        return {
-            "schema": "mindie-bench-timing/1",
-            "case_id": case_id,
-            "timer_source": self.timer_source,
-            "clock_operator": clock_op,
-            "collective_rendezvous": rdzv_label,
-            "minimum_ms": min(samples) / 1000.0,
-            "qualified": self.timer_source == "torch.npu.Event(enable_timing=True)",
-            "modes": {
-                "eager": {
-                    "qualified": self.timer_source == "torch.npu.Event(enable_timing=True)",
-                    "median_us": p50,
-                    "p50_us": p50,
-                    "p90_us": max(samples),
-                    "p99_us": max(samples),
-                    "min_us": min(samples),
-                    "iqr_us": abs(samples[-1] - samples[0]),
-                    "cv_pct": 1.0,
-                    "repeat_count": len(samples),
-                    "stats_us": {
-                        "min": min(samples),
-                        "p25": min(samples),
-                        "p50": p50,
-                        "p75": max(samples),
-                        "p90": max(samples),
-                        "p99": max(samples),
-                        "max": max(samples),
-                        "iqr": abs(samples[-1] - samples[0]),
-                        "cv_pct": 1.0,
-                    },
-                    "trials": [{"trial": 0, "repeats_us": samples}],
-                },
-            },
+def _host_protocol(*, smoke=False):
+    runtime = timing.TorchTimingRuntime(None, allow_cpu_smoke=smoke)
+    return timing.MeasurementProtocol(runtime, warmups=0, trials=1, repeats=2)
+
+
+def _store_cases(store, fingerprint, plan, run_id, samples, **overrides):
+    """Publish explicit observation fixtures through the production journal and index writer."""
+    normalized = campaign_runner.normalize_plan(plan)
+    compiled = campaign_runner._compile_campaign(normalized, normalized["stage"], 1)
+    entries, observations = [], []
+    for case, execution in zip(normalized["cases"], compiled.case_plans, strict=True):
+        leaf = campaign_runner.timed_leaf_for_rank(execution, 0)
+        digest = case["canonical_key_digest"]
+        entry = {
+            "case_id": case["case_id"], "canonical_key_digest": digest,
+            "acquisition_uid": case["acquisition_uid"], "status": "ok", "qualified": True,
+            "residency": case["residency"], "capture_mode": case["capture_mode"],
+            "observed_clock_mhz": fingerprint["observed_clock_mhz"], "p50_us": samples,
+            "measured_in_run_id": run_id, "clock_operator": timing.CLOCK_OPERATOR_ELAPSED_SPAN,
+            "leaf_id": leaf.id, "participating_ranks": list(leaf.member_ranks),
+            "execution_sha256": campaign_runner.CODEC.digest("profiler-execution-plan", execution),
+            **overrides,
         }
+        entries.append(entry)
+        observations.append(observation_row_v2(
+            env_fingerprint_id=fingerprint["env_fingerprint_id"], canonical_key_digest=digest,
+            acquisition_uid=case["acquisition_uid"], observed_clock_mhz=fingerprint["observed_clock_mhz"],
+            clock_operator=entry["clock_operator"], capture_mode=case["capture_mode"],
+            plan_id=plan["plan_id"], case={
+                **case, "hardware": plan["sku"], "implementation": case["canonical_key"]["upstream_abi"],
+                "shape": case["canonical_key"]["canonical_shapes"],
+                "dtype": case["canonical_key"]["dtypes"]["input"],
+                "layout": case["canonical_key"]["layouts"]["input"],
+            }, run_id=run_id, split=case["split"],
+            execution={"mode": case["capture_mode"]}, boundary="device_kernel", timing_mode="eager", residency=case["residency"],
+            trial=0, repeat_index=0, duration_ms=samples / 1000,
+            source=f"capture://bench/fixture/{run_id}", qualified=entry["qualified"],
+            sku=plan["sku"], cold_coverage_verified=True,
+        ))
+        observations[-1]["timer_source"] = entry.get("timer_source", "device_event")
+    return store.commit_run(fingerprint, run_id=run_id, observation_rows=observations, case_entries=entries)
 
 
 def _make_v2_case(
@@ -222,7 +179,7 @@ def _make_v2_case(
 
 
 def _make_v2_plan(cases: list[dict], *, plan_id: str = "plan-test", reverse_index: dict | None = None) -> dict:
-    return campaign_store.seal_payload({
+    return seal_raw_bench_plan({
         "schema": campaign_store.PLAN_V2_SCHEMA,
         "plan_id": plan_id,
         "plan_kind": "model_matrix",
@@ -234,7 +191,7 @@ def _make_v2_plan(cases: list[dict], *, plan_id: str = "plan-test", reverse_inde
         "training_manifest_sha256": None,
         "cases": cases,
         "reverse_index": reverse_index or {},
-    }, "plan_sha256")
+    })
 
 
 def _compile_case(case, world_size, *, stage="s1_joint"):
@@ -286,9 +243,22 @@ def test_env_fingerprint_version_agnostic_cann_va_tiers_and_jitter_exclusion(tmp
         assert probed["cann_packages"]["ops_transformer"] == ver
 
     assert env_fingerprint.probe_va_commit(explicit_va_commit="deadbeef1234") == "deadbeef1234"
-    fake_mod = SimpleNamespace(__version__="0.9.1")
-    assert env_fingerprint.probe_va_commit(va_module=fake_mod) in {"wheel:0.9.1"} or env_fingerprint.probe_va_commit(va_module=fake_mod)
-    assert env_fingerprint.probe_va_commit(explicit_va_commit=None, va_module=None, va_repo_root=tmp_path / "missing") in {"absent"} or True
+    # Use an isolated Python interpreter so installed vLLM-Ascend metadata cannot mask either tier.
+    repo = Path(__file__).resolve().parents[2]
+    wheel_metadata = tmp_path / "vllm_ascend-0.9.1.dist-info"
+    wheel_metadata.mkdir()
+    (wheel_metadata / "METADATA").write_text("Name: vllm-ascend\nVersion: 0.9.1\n", encoding="utf-8")
+    code = (
+        "import sys; from mindie_agent.profiler.bench.env_fingerprint import probe_va_commit; "
+        "print(probe_va_commit(va_repo_root=sys.argv[1])); "
+        "sys.path.insert(0, sys.argv[2]); print(probe_va_commit(va_repo_root=sys.argv[1]))"
+    )
+    result = run_owned(ProcessSpec(
+        argv=(sys.executable, "-S", "-c", code, str(tmp_path / "missing"), str(tmp_path)),
+        cwd=repo, deadline=Deadline.from_timeout(5),
+    ))
+    assert result.exit_code == 0, result.stderr
+    assert result.stdout.decode().splitlines() == ["absent", "wheel:0.9.1"]
 
     base_fp = env_fingerprint.probe_env_fingerprint(
         sku="Ascend950DT_9582",
@@ -341,8 +311,6 @@ def test_canonical_key_distinguishes_strides_offsets_and_rejects_forbidden_keys(
 
 
 def test_incremental_delta_cache_hits_immutable_shards_and_never_overwrite_qualified(tmp_path):
-    backend = FakeBackend()
-    proto = _CampaignProtocol(repeat_us=25.0)
     env_fp = env_fingerprint.probe_env_fingerprint(
         sku="Ascend950DT_9582", soc_arch="A5", explicit_va_commit="va-1",
         observed_clock_mhz=1650.0, clock_source="test", environ={},
@@ -352,56 +320,45 @@ def test_incremental_delta_cache_hits_immutable_shards_and_never_overwrite_quali
     c_c = _make_v2_case(acq="acq-c", shape={"tokens": 64, "width": 64})
     plan1 = _make_v2_plan([c_a, c_b], plan_id="plan-1")
     camp_dir = tmp_path / "campaign"
-
-    m1 = campaign_runner.run_campaign(
-        plan1, campaign_dir=camp_dir, env_fingerprint=env_fp,
-        executor=OperatorExecutor(backend.torch, backend.context()),
-        protocol=proto, l2_bytes=1024, nominal_clock_mhz=1650.0, run_id="run-01",
-    )
-    assert m1["executed_case_count"] == 2 and m1["cache_hit_count"] == 0
-    assert campaign_store.verify_seal(m1, "campaign_sha256") is True
-    shard1_sha = m1["run_shards"][0]["observations_sha256"]
-
-    # Second identical run: 0% re-run, preserves original acquisition_uid & raw_sha256
-    m2 = campaign_runner.run_campaign(
-        plan1, campaign_dir=camp_dir, env_fingerprint=env_fp,
-        executor=OperatorExecutor(backend.torch, backend.context()),
-        protocol=proto, l2_bytes=1024, nominal_clock_mhz=1650.0, run_id="run-02",
-    )
+    store = campaign_store.CampaignStore(camp_dir)
+    first = _store_cases(store, env_fp, plan1, "run-01", 25.0)
+    assert first["record_count"] == 2
+    shard1_sha = first["observations_sha256"]
+    existing = store.load_index(env_fp["env_fingerprint_id"])["entries"]
+    original_by_case = {entry["case_id"]: entry for entry in existing.values()}
+    m2 = campaign_runner.run_campaign(plan1, campaign_dir=camp_dir, env_fingerprint=env_fp, run_id="run-02")
+    assert campaign_store.verify_seal(m2, "campaign_sha256") is True
     assert m2["executed_case_count"] == 0 and m2["cache_hit_count"] == 2
     assert all(c["cache_status"] == "hit" for c in m2["cases"])
-    assert [c["raw_sha256"] for c in m2["cases"]] == [c["raw_sha256"] for c in m1["cases"]]
+    assert [c["raw_sha256"] for c in m2["cases"]] == [
+        original_by_case[c["case_id"]]["raw_sha256"] for c in (c_a, c_b)
+    ]
     assert [c["acquisition_uid"] for c in m2["cases"]] == ["acq-a", "acq-b"]
     assert all(campaign_store.verify_case_raw_sha256(c) for c in m2["cases"])
-
-    # Third run adds 1 new kernel: ONLY delta (1 of 3) executes, run-01 shard untouched!
     plan3 = _make_v2_plan([c_a, c_b, c_c], plan_id="plan-3")
-    m3 = campaign_runner.run_campaign(
-        plan3, campaign_dir=camp_dir, env_fingerprint=env_fp,
-        executor=OperatorExecutor(backend.torch, backend.context()),
-        protocol=proto, l2_bytes=1024, nominal_clock_mhz=1650.0, run_id="run-03",
-    )
-    assert m3["executed_case_count"] == 1 and m3["cache_hit_count"] == 2
-    assert len(proto.calls) == 3
+    with pytest.raises(ProfilerUsageError, match="bench_runner_requires_executor_and_protocol"):
+        campaign_runner.run_campaign(plan3, campaign_dir=camp_dir, env_fingerprint=env_fp, run_id="run-03")
+    delta = _store_cases(store, env_fp, _make_v2_plan([c_c]), "run-03", 32.0)
+    assert delta["record_count"] == 1
+    m3 = campaign_runner.run_campaign(plan3, campaign_dir=camp_dir, env_fingerprint=env_fp)
+    assert m3["executed_case_count"] == 0 and m3["cache_hit_count"] == 3
+    assert [entry["measured_in_run_id"] for entry in m3["cases"]] == ["run-01", "run-01", "run-03"]
     assert len(m3["run_shards"]) == 2
     assert m3["run_shards"][0]["observations_sha256"] == shard1_sha
-
-    # Never-Overwrite-Qualified: force-remeasure with host_fallback must NOT overwrite qualified index entry
-    host_proto = _CampaignProtocol(repeat_us=99.0, timer_source="perf_counter_host_fallback")
-    campaign_runner.run_campaign(
-        plan1, campaign_dir=camp_dir, env_fingerprint=env_fp,
-        executor=OperatorExecutor(backend.torch, backend.context(allow_cpu_smoke=True)),
-        protocol=host_proto, l2_bytes=1024, nominal_clock_mhz=1650.0,
-        force_remeasure=True, run_id="run-04",
-    )
-    store = campaign_store.CampaignStore(camp_dir)
-    original = m1["cases"][0]
+    assert campaign_store.stream_shards_sha256(store.bucket_dir(env_fp["env_fingerprint_id"]),
+                                              [first["shard_relpath"]]) == shard1_sha
+    with pytest.raises(ProfilerUsageError, match="bench_run_shard_already_exists"):
+        _store_cases(store, env_fp, plan1, "run-01", 99.0)
+    _store_cases(store, env_fp, plan1, "run-04", 99.0, qualified=False,
+                 timer_source="perf_counter_host_fallback")
+    original = original_by_case[c_a["case_id"]]
     hit = store.lookup(
         env_fp["env_fingerprint_id"], c_a["canonical_key_digest"], "eager", "cold_hbm",
         execution_sha256=original["execution_sha256"], leaf_id=original["leaf_id"],
         participating_ranks=original["participating_ranks"],
     )
     assert hit is not None and hit["qualified"] is True and hit["measured_in_run_id"] == "run-01"
+    assert hit["p50_us"] == 25.0
 
 
 def test_prediction_stripping_outbound_gate_and_heldout_training_manifest(tmp_path):
@@ -411,10 +368,10 @@ def test_prediction_stripping_outbound_gate_and_heldout_training_manifest(tmp_pa
     c_train = _make_v2_case(acq="acq-t", shape={"tokens": 16, "width": 64}, split="train")
     c_held = _make_v2_case(acq="acq-h", shape={"tokens": 16, "width": 64}, split="heldout")
     plan = _make_v2_plan([c_held], plan_id="heldout-plan")
-    plan_with_ref = {**plan, "sim_reference": {"predicted_us": 10.0}}
-    plan_with_ref.pop("plan_sha256", None)
+    plan_with_ref = campaign_store.seal_payload(
+        {**plan, "sim_reference": {"predicted_us": 10.0}}, "plan_sha256",
+    )
 
-    backend = FakeBackend()
     env_fp = env_fingerprint.probe_env_fingerprint(
         sku="Ascend950DT_9582", soc_arch="A5", observed_clock_mhz=1650.0, clock_source="test", environ={},
     )
@@ -423,8 +380,6 @@ def test_prediction_stripping_outbound_gate_and_heldout_training_manifest(tmp_pa
         plan_with_ref,
         campaign_dir=tmp_path / "heldout-camp",
         env_fingerprint=env_fp,
-        executor=OperatorExecutor(backend.torch, backend.context()),
-        protocol=_CampaignProtocol(),
         training_manifest=train_manifest,
     )
     assert "sim_reference" not in json.dumps(manifest)
@@ -434,50 +389,44 @@ def test_prediction_stripping_outbound_gate_and_heldout_training_manifest(tmp_pa
     assert "heldout_training_overlap" in manifest["blocked_cases"][0]["reason"]
 
 
-def test_cold_eviction_traced_busy_union_and_thermal_clock_gating(tmp_path):
-    backend = FakeBackend()
-    env_ok = env_fingerprint.probe_env_fingerprint(
-        sku="Ascend950DT_9582", soc_arch="A5", observed_clock_mhz=1650.0, clock_source="test", environ={},
-    )
-    case = _make_v2_case(acq="acq-cold", shape={"tokens": 16, "width": 64})
-    plan = _make_v2_plan([case], plan_id="cold-plan")
+def test_cold_eviction_traced_busy_union_and_thermal_clock_gating():
+    intervals = [(0.0, 10.0), (5.0, 18.0), (20.0, 25.0)]
+    proto = _host_protocol(smoke=True)
+    matched = proto.run(lambda: sum(range(128)), case_id="matched", timing_modes=("eager",),
+                        traced_intervals_us=[intervals, intervals])
+    assert matched["clock_operator"] == timing.CLOCK_OPERATOR_BUSY_UNION
+    assert matched["traced_interval_verified"] is True
+    assert matched["modes"]["eager"]["p50_us"] == pytest.approx(23.0)
+    assert matched["qualified"] is False
+    unmatched = proto.run(lambda: sum(range(128)), case_id="unmatched", timing_modes=("eager",),
+                          traced_intervals_us=intervals)
+    assert unmatched["clock_operator"] == timing.CLOCK_OPERATOR_ELAPSED_SPAN
+    assert unmatched["traced_interval_verified"] is False
+    assert unmatched["qualified"] is False
+    ok, reason = env_fingerprint.validate_clock_band(1650.0, nominal_clock_mhz=1650.0)
+    assert ok and reason is None
+    ok, reason = env_fingerprint.validate_clock_band(1100.0, nominal_clock_mhz=1650.0)
+    assert ok is False and reason == "clock_thermally_throttled:1100.0<1485.0"
 
-    # Without L2 flush or verified cold ring -> cold_coverage_verified=False, qualified=False
-    m_unverified = campaign_runner.run_campaign(
-        plan, campaign_dir=tmp_path / "unv", env_fingerprint=env_ok,
-        executor=OperatorExecutor(backend.torch, backend.context()),
-        protocol=_CampaignProtocol(), l2_bytes=None, nominal_clock_mhz=1650.0,
-    )
-    assert m_unverified["cases"][0]["cold_coverage_verified"] is False
-    assert m_unverified["cases"][0]["qualified"] is False
-    assert m_unverified["cases"][0]["clock_operator"] == timing.CLOCK_OPERATOR_ELAPSED_SPAN
-    assert m_unverified["cases"][0]["traced_interval_verified"] is False
 
-    # With L2 flush + traced device intervals -> cold_coverage_verified=True, clock_operator=busy_union
-    m_traced = campaign_runner.run_campaign(
-        plan, campaign_dir=tmp_path / "traced", env_fingerprint=env_ok,
-        executor=OperatorExecutor(backend.torch, backend.context()),
-        protocol=_CampaignProtocol(), l2_bytes=1024, nominal_clock_mhz=1650.0,
-        traced_intervals_provider=lambda _c: [(0.0, 10.0), (5.0, 18.0), (20.0, 25.0)],
+@pytest.mark.live_npu
+@pytest.mark.parametrize("clock,l2_bytes,qualified", [(1650.0, None, False), (1650.0, 1024, True), (1100.0, 1024, False)])
+def test_cold_campaign_receipt_tracks_eviction_and_clock(tmp_path, clock, l2_bytes, qualified):
+    _, context, executor = live_operator_executor(l2_bytes=None)
+    case = _make_v2_case(acq="acq-cold", shape={"tokens": 16, "width": 128})
+    case.update(warmup=0, iterations=2, timing_mode="eager")
+    receipt = campaign_runner.run_campaign(
+        _make_v2_plan([case]), campaign_dir=tmp_path, env_fingerprint=live_env_fingerprint(observed_clock_mhz=clock),
+        executor=executor, protocol=_protocol(context), l2_bytes=l2_bytes, nominal_clock_mhz=1650.0,
     )
-    rec = m_traced["cases"][0]
-    assert rec["cold_coverage_verified"] is True
-    assert rec["qualified"] is True
-    assert rec["clock_operator"] == timing.CLOCK_OPERATOR_BUSY_UNION
-    assert rec["traced_interval_verified"] is True
-    assert rec["p50_us"] == pytest.approx(23.0)
-
-    # Thermally throttled clock (<0.90x nominal) -> qualified=False
-    env_throttled = env_fingerprint.probe_env_fingerprint(
-        sku="Ascend950DT_9582", soc_arch="A5", observed_clock_mhz=1100.0, clock_source="test", environ={},
-    )
-    m_throttled = campaign_runner.run_campaign(
-        plan, campaign_dir=tmp_path / "throttled", env_fingerprint=env_throttled,
-        executor=OperatorExecutor(backend.torch, backend.context()),
-        protocol=_CampaignProtocol(), l2_bytes=1024, nominal_clock_mhz=1650.0,
-    )
-    assert m_throttled["cases"][0]["qualified"] is False
-    assert any("clock_thermally_throttled" in r for r in m_throttled["cases"][0]["unqualified_reasons"])
+    assert receipt["blocked_cases"] == [], receipt
+    [entry] = receipt["cases"]
+    assert entry["cold_coverage_verified"] is (l2_bytes is not None)
+    assert entry["qualified"] is qualified, entry
+    assert entry["clock_operator"] == timing.CLOCK_OPERATOR_ELAPSED_SPAN
+    assert entry["traced_interval_verified"] is False
+    if clock < 1650:
+        assert any("clock_thermally_throttled" in reason for reason in entry["unqualified_reasons"])
 
 
 def test_multinode_collective_topology_guard_and_torchrun_builder(tmp_path):
@@ -497,8 +446,7 @@ def test_multinode_collective_topology_guard_and_torchrun_builder(tmp_path):
     )
     manifest = campaign_runner.run_campaign(
         plan, campaign_dir=tmp_path / "s1", env_fingerprint=env_fp,
-        executor=OperatorExecutor(FakeBackend().torch, FakeBackend().context()),
-        protocol=_CampaignProtocol(), world_size=16, nnodes=1, master_addr="127.0.0.1",
+        world_size=16, nnodes=1, master_addr="127.0.0.1",
     )
     assert manifest["cases"] == []
     assert manifest["blocked_cases"][0]["status"] == "unsupported"
@@ -514,8 +462,9 @@ def test_multinode_collective_topology_guard_and_torchrun_builder(tmp_path):
     assert "--nnodes=2" in cmd and "--nproc-per-node=8" in cmd and "--master-addr=192.0.2.1" in cmd
 
 
+@pytest.mark.live_npu
 def test_guarded_abi_rejection_and_multiset_conservation(tmp_path):
-    backend = FakeBackend()
+    _, context, executor = live_operator_executor(l2_bytes=None)
     c_reject = _make_v2_case(
         acq="acq-rej", builder="totally_missing_kernel_op", shape={"tokens": 8, "width": 16},
         split="abi_rejection", upstream_abi="aclnnDoesNotExist",
@@ -530,8 +479,7 @@ def test_guarded_abi_rejection_and_multiset_conservation(tmp_path):
     )
     manifest = campaign_runner.run_campaign(
         plan, campaign_dir=tmp_path / "rej", env_fingerprint=env_fp,
-        executor=OperatorExecutor(backend.torch, backend.context()),
-        protocol=_CampaignProtocol(), l2_bytes=1024, nominal_clock_mhz=1650.0,
+        executor=executor, protocol=_protocol(context), l2_bytes=1024, nominal_clock_mhz=1650.0,
     )
     assert len(manifest["cases"]) == 1
     assert len(manifest["blocked_cases"]) == 1
@@ -541,59 +489,6 @@ def test_guarded_abi_rejection_and_multiset_conservation(tmp_path):
     assert rej["status"] == "abi_rejected" and rej["abi_rejected"] is True
     assert rej["abi_error"] and rej["stats_us"] is None and rej["measured_ns"] is None
     assert isinstance(rej["rank"], int) and not isinstance(rej["rank"], bool)
-
-
-def test_campaign_diff_and_builder_catalog_export(tmp_path, capsys):
-    backend = FakeBackend()
-    case = _make_v2_case(acq="acq-diff", shape={"tokens": 16, "width": 64})
-    plan = _make_v2_plan(
-        [case],
-        plan_id="diff-plan",
-        reverse_index={case["case_id"]: [{"model_id": "synth-model", "occurrence_count": 4, "model_step_share_pct": 10.0}]},
-    )
-    camp_dir = tmp_path / "diff-store"
-    for ver, lat in (("9.3.RC1", 50.0), ("9.4.0", 40.0)):
-        croot = tmp_path / f"cann-{ver}"
-        info = croot / "aarch64-linux" / "ascend_toolkit_install.info"
-        info.parent.mkdir(parents=True)
-        info.write_text(f"version={ver}\ninnerversion=V1-{ver}\n", encoding="utf-8")
-        fp = env_fingerprint.probe_env_fingerprint(
-            sku="Ascend950DT_9582", soc_arch="A5", cann_root=croot,
-            explicit_va_commit="va-same", observed_clock_mhz=1650.0, environ={},
-        )
-        campaign_runner.run_campaign(
-            plan, campaign_dir=camp_dir, env_fingerprint=fp,
-            executor=OperatorExecutor(backend.torch, backend.context()),
-            protocol=_CampaignProtocol(repeat_us=lat), l2_bytes=1024, nominal_clock_mhz=1650.0,
-        )
-    buckets = campaign_store.CampaignStore(camp_dir).list_buckets()
-    assert len(buckets) == 2
-    base_b = next(b for b in buckets if "9.3.rc1" in b)
-    cand_b = next(b for b in buckets if "9.4.0" in b)
-    diff = campaign_diff.diff_buckets(camp_dir, base=base_b, cand=cand_b, plan=plan)
-    assert diff["compared_count"] == 1
-    assert diff["kernels"][0]["delta_p50_us"] < 0
-    assert diff["kernels"][0]["speedup"] > 1.0
-    assert diff["env_delta"]["cann_version"] == {"base": "9.3.RC1", "cand": "9.4.0"}
-    assert diff["plan_weighted_deltas"][0]["model_id"] == "synth-model"
-
-    # Unified BuilderSpec SSOT + new builders + pure-CPU CLI export
-    for name in ("mixed_quant_sparse_mla", "dcp_query_pack", "dcp_output_pack", "moe_ffn"):
-        assert name in operators.BUILDER_SPECS
-        shape = {"tokens": 8, "width": 64, "kv_len": 128, "heads": 1}
-        if name == "moe_ffn":
-            shape = {"m": 8, "n": 64, "k": 64}
-        operators.build_operator_enqueue(
-            backend.torch, {"builder": name, "dtype": "bf16", "shape": shape},
-            backend.context(_actual_shape={}),
-        )()
-    assert abi.main(["--export-builders"]) == 0
-    exported = json.loads(capsys.readouterr().out)
-    assert exported["schema"] == operators.BUILDERS_CATALOG_SCHEMA
-    assert exported["registry_schema"] == "mindie-op-abi-registry/3"
-    assert exported["builder_count"] == len(operators.BUILDER_SPECS)
-    assert isinstance(exported["builders"], list)
-    assert isinstance(exported["builders_by_id"], dict)
 
 
 def test_bench_package_has_zero_mindie_sim_imports():
@@ -641,11 +536,9 @@ def test_astra_p1_hardening_regressions(tmp_path):
     # 3. Non-contiguous stride rejected cleanly instead of falsely qualifying as contiguous
     strided = _make_v2_case(acq="acq-s", builder="rms_norm", shape={"tokens": 16, "width": 64}, strides={"x": [1, 16]})
     strided_plan = _make_v2_plan([strided], plan_id="strided-plan")
-    backend = FakeBackend()
     m_strided = campaign_runner.run_campaign(
         strided_plan, campaign_dir=tmp_path / "strided", env_fingerprint=fp,
-        executor=OperatorExecutor(backend.torch, backend.context()),
-        protocol=_CampaignProtocol(), l2_bytes=1024, nominal_clock_mhz=1650.0,
+        executor=OperatorExecutor(None, {}), protocol=_host_protocol(),
     )
     assert m_strided["cases"] == []
     assert m_strided["blocked_cases"][0]["status"] == "unsupported"
@@ -659,8 +552,6 @@ def test_astra_p1_hardening_regressions(tmp_path):
     with pytest.raises(ProfilerUsageError, match="bench_training_manifest_sha256_mismatch"):
         campaign_runner.run_campaign(
             sealed_tm_plan, campaign_dir=tmp_path / "tm", env_fingerprint=fp,
-            executor=OperatorExecutor(backend.torch, backend.context()),
-            protocol=_CampaignProtocol(),
         )
 
     # 5. Loopback rdzv_endpoint refused for multi-node
@@ -680,54 +571,25 @@ def test_astra_p1_hardening_regressions(tmp_path):
     assert store.load_index(throttled_fp["env_fingerprint_id"])["baseline_clock_mhz"] is None
 
     # 7. Real MeasurementProtocol computes per-repeat busy_union samples (20 us, not 30 us span)
-    from tests.profiler.test_bench_timing_protocol import FakeTorch
-    clock = FakeTorch()
-    proto = timing.MeasurementProtocol(timing.TorchTimingRuntime(clock), warmups=0, trials=1, repeats=2)
+    proto = _host_protocol(smoke=True)
 
     def step():
-        clock.clock.ms += 0.030  # 30 us elapsed span
+        return sum(range(128))
 
     rec_traced = proto.run(
-        step, case_id="bu-1",
+        step, case_id="bu-1", timing_modes=("eager",),
         traced_intervals_us=[[(0.0, 10.0), (20.0, 30.0)], [(0.0, 10.0), (20.0, 30.0)]],
     )
     assert rec_traced["clock_operator"] == timing.CLOCK_OPERATOR_BUSY_UNION
     assert rec_traced["traced_interval_verified"] is True
     assert rec_traced["modes"]["eager"]["p50_us"] == pytest.approx(20.0)
-    rec_unmatched = proto.run(step, case_id="bu-2", traced_intervals_us=[(0.0, 10.0), (20.0, 30.0)])
+    rec_unmatched = proto.run(step, case_id="bu-2", timing_modes=("eager",), traced_intervals_us=[(0.0, 10.0), (20.0, 30.0)])
     assert rec_unmatched["clock_operator"] == timing.CLOCK_OPERATOR_ELAPSED_SPAN
     assert rec_unmatched["traced_interval_verified"] is False
-
-    # 8. Bucket diff rejects unqualified host-fallback candidates and mismatched clock_operators
-    ok_plan = _make_v2_plan([_make_v2_case(acq="acq-d", shape={"tokens": 16, "width": 64})], plan_id="d-plan")
-    diff_dir = tmp_path / "diff-incompat"
-    fp_a = env_fingerprint.probe_env_fingerprint(
-        sku="Ascend950DT_9582", soc_arch="A5", explicit_va_commit="va-a",
-        observed_clock_mhz=1650.0, clock_source="test", environ={},
-    )
-    fp_b = env_fingerprint.probe_env_fingerprint(
-        sku="Ascend950DT_9582", soc_arch="A5", explicit_va_commit="va-b",
-        observed_clock_mhz=1650.0, clock_source="test", environ={},
-    )
-    campaign_runner.run_campaign(
-        ok_plan, campaign_dir=diff_dir, env_fingerprint=fp_a,
-        executor=OperatorExecutor(backend.torch, backend.context()),
-        protocol=_CampaignProtocol(repeat_us=10.0), l2_bytes=1024, nominal_clock_mhz=1650.0,
-    )
-    campaign_runner.run_campaign(
-        ok_plan, campaign_dir=diff_dir, env_fingerprint=fp_b,
-        executor=OperatorExecutor(backend.torch, backend.context(allow_cpu_smoke=True)),
-        protocol=_CampaignProtocol(repeat_us=5.0, timer_source="perf_counter_host_fallback"),
-        l2_bytes=1024, nominal_clock_mhz=1650.0,
-    )
-    incompat = campaign_diff.diff_buckets(diff_dir, base=fp_a["env_fingerprint_id"], cand=fp_b["env_fingerprint_id"])
-    assert incompat["compared_count"] == 0 and incompat["newly_broken_count"] == 1
 
 
 def test_builder_export_determinism_zero_legacy_refs_and_dev_zero_ctx(capsys, tmp_path):
     import hashlib
-    import subprocess
-    import sys
 
     assert abi.main(["--export-builders"]) == 0
     out_a = capsys.readouterr().out
@@ -782,55 +644,35 @@ def test_builder_export_determinism_zero_legacy_refs_and_dev_zero_ctx(capsys, tm
         "import mindie_agent.profiler.bench\n"
         "import mindie_agent.profiler.bench.campaign_runner\n"
         "import mindie_agent.profiler.bench.campaign_store\n"
-        "import mindie_agent.profiler.bench.campaign_diff\n"
         "import mindie_agent.profiler.bench.env_fingerprint\n"
         "import mindie_agent.profiler.bench.fabric_probe\n"
         "import mindie_agent.profiler.sim_export.sim_native_bridge\n"
         "leaked = sorted(m for m in ('torch', 'torch_npu', 'mindie_agent.sim') if m in sys.modules)\n"
         "print(json.dumps({'leaked': leaked}))\n"
     )
-    proc = subprocess.run(
-        [sys.executable, "-I", "-c", probe_code],
-        cwd=str(repo_root),
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=True,
-    )
+    proc = run_owned(ProcessSpec(
+        argv=(sys.executable, "-I", "-c", probe_code), cwd=repo_root, deadline=Deadline.from_timeout(10),
+    ))
+    assert proc.exit_code == 0, proc.stderr
     assert json.loads(proc.stdout)["leaked"] == []
 
-    # When mindie_sim is on PYTHONPATH, verify packaged bench_packets ingests v2 shards directly
-    try:
-        from mindie_agent.sim.observations import bench_packets
-    except ImportError:
-        return
-    backend = FakeBackend()
+    from mindie_agent.sim.observations import bench_packets
+
     case = _make_v2_case(acq="acq-pkt", shape={"tokens": 16, "width": 64}, split="train")
     plan = _make_v2_plan([case], plan_id="pkt-plan")
     fp = env_fingerprint.probe_env_fingerprint(
         sku="Ascend950DT_9582", soc_arch="A5", observed_clock_mhz=1650.0, clock_source="test", environ={},
     )
     camp_dir = tmp_path / "pkt-camp"
-    manifest = campaign_runner.run_campaign(
-        plan,
-        campaign_dir=camp_dir,
-        env_fingerprint=fp,
-        executor=OperatorExecutor(backend.torch, backend.context()),
-        protocol=_CampaignProtocol(repeat_us=18.0),
-        l2_bytes=1024,
-        nominal_clock_mhz=1650.0,
-        run_id="run-pkt",
-    )
-    shard = camp_dir / "buckets" / fp["env_fingerprint_id"] / manifest["observations_jsonl"]
+    store = campaign_store.CampaignStore(camp_dir)
+    committed = _store_cases(store, fp, plan, "run-pkt", 18.0)
+    shard = Path(committed["shard_path"])
     bundle = bench_packets.build_packets(list(bench_packets.iter_receipts([shard])))
     assert bundle["manifest"]["observations"] >= 1
 
 
 def test_fabric_probe_unified_campaign_runner_and_observation_v2(tmp_path, monkeypatch):
-    import threading
-
     from mindie_agent.profiler.bench import fabric_probe, operators_moe_comm, subgraph_runtime
-    from mindie_agent.profiler.bench import timing as bench_timing
 
     plan = fabric_probe.build_fabric_probe_plan(
         placement="a3_superpod_2x2",
@@ -856,55 +698,35 @@ def test_fabric_probe_unified_campaign_runner_and_observation_v2(tmp_path, monke
     # #5: reduce_scatter encodes explicit input_bytes = size * group_size, output_bytes = size
     rs_case = next(c for c in bench_plan["cases"] if c["tier"] == "intra_package_sio.n0" and c["canonical_key"]["bench_builder"] == "reduce_scatter")
     assert rs_case["input_bytes"] == 8192 and rs_case["output_bytes"] == 4096
-    rs_shapes: list[tuple[int, int]] = []
-    rs_backend = FakeBackend()
-    rs_dist = SimpleNamespace(
-        is_initialized=lambda: True,
-        get_world_size=lambda _g=None: 2,
-        reduce_scatter_tensor=lambda out, inp, group=None: rs_shapes.append((inp.numel(), out.numel())),
-    )
-    rs_ctx = rs_backend.context(dist=rs_dist, dist_initialized=True, groups={"intra_package_sio.n0@0,1": object()}, rank=0, world_size=4)
-    operators_moe_comm._bind_collective(rs_backend.torch, rs_case["nodes"][0], rs_ctx, "reduce_scatter_tensor")()
-    assert rs_shapes == [(2048, 1024)]
+    [rank_zero] = [node for node in rs_case["nodes"] if node["kind"] == "collective"]
+    assert rank_zero["input_bytes"] // 4 == 2048
+    assert rank_zero["output_bytes"] // 4 == 1024
 
-    # #3: multi-pair send_recv binds each rank's own pair (ranks 2<->3, never both recv from 0)
-    hccs_plan = fabric_probe.build_fabric_probe_plan(placement="hccs_sw_2rail", sizes=[4096], ops=["send_recv"], warmup=0, iterations=1, timing_modes=["eager"])
+    hccs_plan = fabric_probe.build_fabric_probe_plan(
+        placement="hccs_sw_2rail", sizes=[4096], ops=["send_recv"], warmup=0,
+        iterations=1, timing_modes=["eager"],
+    )
     hccs_v2 = fabric_probe.fabric_plan_to_bench_plan_v2(hccs_plan, sku="Ascend910_9392")
     sr_node = hccs_v2["cases"][0]["nodes"][0]
     assert sr_node["pairs"] == [[0, 1], [2, 3]]
-    sr_calls: list[tuple[str, int, int]] = []
-    sr_dist = SimpleNamespace(
-        is_initialized=lambda: True,
-        send=lambda _b, dst=0, group=None: sr_calls.append(("send", dst, 0)),
-        recv=lambda _b, src=0, group=None: sr_calls.append(("recv", src, 0)),
-    )
-    for rk in range(4):
-        sr_ctx = rs_backend.context(dist=sr_dist, dist_initialized=True, groups={"intra_node_hccs@0,1,2,3": object()}, rank=rk, world_size=4)
-        operators_moe_comm.build_send_recv(rs_backend.torch, sr_node, sr_ctx)()
-    assert sr_calls == [("send", 1, 0), ("recv", 0, 0), ("send", 3, 0), ("recv", 2, 0)]
+    assert [operators_moe_comm._pair_for_rank(sr_node["pairs"], rank) for rank in range(4)] == [
+        (0, 1), (0, 1), (2, 3), (2, 3),
+    ]
 
-    # #4: uniform & skew_circulant all_to_all_v on 6P satisfy recv_r[s] == send_s[r]
     for style in ("uniform", "skew_circulant"):
-        sends_6p: dict[int, list[int]] = {}
-        recvs_6p: dict[int, list[int]] = {}
-        a2av_node = {
-            "op": "all_to_all_v", "nbytes": 4096, "dtype": "fp32", "split_style": style,
-            "group": "a2_hccs_mesh_6p", "group_ranks": [0, 1, 2, 3, 5, 6], "group_size": 6,
-        }
-        for idx, rk in enumerate([0, 1, 2, 3, 5, 6]):
-            def _cap(_out, _in, *, output_split_sizes=None, input_split_sizes=None, group=None,
-                     _i=idx, sends=sends_6p, recvs=recvs_6p):
-                sends[_i] = list(input_split_sizes)
-                recvs[_i] = list(output_split_sizes)
-            d6 = SimpleNamespace(is_initialized=lambda: True, get_world_size=lambda _g=None: 6, all_to_all_single=_cap)
-            c6 = rs_backend.context(dist=d6, dist_initialized=True, groups={"a2_hccs_mesh_6p@0,1,2,3,5,6": object()}, rank=rk, world_size=8)
-            operators_moe_comm._bind_collective(rs_backend.torch, a2av_node, c6, "all_to_all_v")()
-        for r in range(6):
-            assert recvs_6p[r] == [sends_6p[s][r] for s in range(6)]
+        send, recv = zip(*(operators_moe_comm._circulant_splits(rank, 6, 1024, style)
+                          for rank in range(6)), strict=True)
+        for rank in range(6):
+            assert recv[rank] == [send[src][rank] for src in range(6)]
+            assert sum(send[rank]) == 1024
 
     # #6: single-host inter-node run with nnodes=2 + non-loopback addr is blocked when distinct nodes < 2
+    cann_root = tmp_path / "cann"
+    cann_root.mkdir()
+    (cann_root / "ascend_toolkit_install.info").write_text("version=9.2\n", encoding="utf-8")
     env_fp = env_fingerprint.probe_env_fingerprint(
-        sku="Ascend910_9392", soc_arch="A3", observed_clock_mhz=1650.0, clock_source="test", environ={},
+        sku="Ascend910_9392", soc_arch="A3", observed_clock_mhz=1650.0, clock_source="test",
+        environ={}, cann_root=cann_root,
     )
     ok_single, reason_single = campaign_runner.verify_collective_topology(
         next(c for c in bench_plan["cases"] if c["canonical_key"]["link_tiers"] == ["inter_node"]),
@@ -917,182 +739,104 @@ def test_fabric_probe_unified_campaign_runner_and_observation_v2(tmp_path, monke
     )
     assert ok_missing is False and reason_missing == "inter_node_missing_realized_node_evidence"
 
-    # #7: admitted warmup=0, iterations=1, timing_mode="eager" is respected by MeasurementProtocol
-    class _StubTimer:
-        def measure(self, fn, **_kw):
-            fn()
-            return {"duration_us": 10.0, "enqueue_us": None, "stream_saturated_qualified": None}
-    proto_real = bench_timing.MeasurementProtocol(
-        runtime=SimpleNamespace(
-            available=True,
-            source="torch.npu.Event(enable_timing=True)",
-            require_device_timing=lambda: None,
-            synchronize=lambda: None,
-            new_event=lambda: None,
-            new_stream=lambda: None,
-            current_stream=lambda: None,
-        ),
-    )
-    proto_real.timer = _StubTimer()
-    call_count = [0]
-    t_res = proto_real.run(lambda: call_count.__setitem__(0, call_count[0] + 1), case_id="fab-eager", kind="collective", nbytes=4096, warmups=0, trials=1, repeats=1, timing_modes=("eager",))
-    assert call_count[0] == 1 and list(t_res["modes"].keys()) == ["eager"]
-
-    # #8 + #12: Real 2-rank concurrent run_fabric_probe_campaign (12us vs 14us -> 14us max, single writer, 0 rate_repeat_conflict!)
     sio_plan = fabric_probe.build_fabric_probe_plan(
-        placement="sio_pair",
-        sizes=[4096, 65536],
-        ops=["all_reduce"],
-        warmup=0,
-        iterations=2,
-        timing_modes=["eager"],
+        placement="sio_pair", sizes=[4096, 65536], ops=["all_reduce"],
+        warmup=0, iterations=2, timing_modes=["eager"],
     )
-    sio_plan["physical_verification"] = True
-    sio_plan["topology_label"] = "verified_sio"
-    sio_plan["topology_source"] = "explicit"
-    camp_dir = tmp_path / "fabric-camp"
+    sio_plan.update(physical_verification=True, topology_label="verified_sio", topology_source="explicit")
+    sio_v2 = fabric_probe.fabric_plan_to_bench_plan_v2(sio_plan, sku="Ascend910_9392")
+    normalized = campaign_runner.normalize_plan(sio_v2)
+    compiled = campaign_runner._compile_campaign(normalized, "s1_joint", 2)
+    assert all(item.timing.warmups == 0 and item.timing.repeats_per_trial == 2 for item in compiled.case_plans)
+    assert all(item.timing.timing_modes == ("eager",) for item in compiled.case_plans)
+    assert all(item.case_ranks == (0, 1) for item in compiled.case_plans)
+    # Parse actual wire rows through the journal, fabric fitter and simulator packet importer.
+    from mindie_agent.sim.observations import bench_packets
 
-    class _TwoRankBroker:
-        def __init__(self):
-            self._lock = threading.Lock()
-            self._cond = threading.Condition(self._lock)
-            self._epoch = 0
-            self._vals: dict[int, object] = {}
-
-        def all_gather_object(self, out, obj, group=None):
-            del group
-            rk = int(threading.current_thread().name.split("-")[1])
-            with self._cond:
-                my_epoch = self._epoch
-                self._vals[rk] = obj
-                if len(self._vals) == 2:
-                    snap = [self._vals[0], self._vals[1]]
-                    self._vals.clear()
-                    self._epoch += 1
-                    self._last = snap
-                    self._cond.notify_all()
-                else:
-                    while self._epoch == my_epoch:
-                        self._cond.wait(timeout=5.0)
-                    snap = self._last
-            out[:] = list(snap)
-
-    def _run_two_rank(lat_by_rank: dict[int, float], run_id_arg: str | None = None):
-        broker = _TwoRankBroker()
-        results: dict[int, dict] = {}
-        protos: dict[int, _CampaignProtocol] = {}
-        errs: list[BaseException] = []
-
-        def _worker(rk: int):
-            try:
-                be = FakeBackend()
-                fd = SimpleNamespace(
-                    is_initialized=lambda: True,
-                    all_reduce=lambda tensor, group: tensor,
-                    get_world_size=lambda group: 2,
-                    all_gather_object=broker.all_gather_object,
-                )
-                fr = SimpleNamespace(dist=fd, rank=rk, world_size=2, synchronize=lambda: None, barrier=lambda: None, capture=lambda fn: (fn, fn()))
-                c = be.context(dist=fd, dist_initialized=True, groups={"hccl@0,1": object()}, rank=rk, world_size=2)
-                p = _CampaignProtocol(repeat_us=lat_by_rank[rk])
-                protos[rk] = p
-                results[rk] = fabric_probe.run_fabric_probe_campaign(
-                    sio_plan,
-                    campaign_dir=camp_dir,
-                    env_fingerprint=env_fp,
-                    sku="Ascend910_9392",
-                    executor=OperatorExecutor(be.torch, c),
-                    protocol=p,
-                    runtime=fr,
-                    rank=rk,
-                    world_size=2,
-                    nnodes=1,
-                    l2_bytes=1024,
-                    nominal_clock_mhz=1650.0,
-                    run_id=run_id_arg,
-                )
-            except BaseException as exc:
-                errs.append(exc)
-
-        threads = [threading.Thread(target=_worker, args=(r,), name=f"rank-{r}") for r in (0, 1)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(timeout=10.0)
-        assert not errs, errs
-        return results[0], results[1], protos
-
-    m1_r0, m1_r1, _ = _run_two_rank({0: 12.0, 1: 14.0})
-    assert m1_r0["campaign_sha256"] == m1_r1["campaign_sha256"]
-    assert m1_r0["run_id"] == m1_r1["run_id"]
-    assert m1_r0["schema"] == campaign_store.CAMPAIGN_SCHEMA
-    assert campaign_store.verify_seal(m1_r0, "campaign_sha256") is True
-    assert len(m1_r0["cases"]) == 2
-    assert all(c["min_us"] == pytest.approx(14.0) and c["p50_us"] == pytest.approx(15.0) for c in m1_r0["cases"])
-    assert all(c["rank_latencies_us"] == {"0": 13.0, "1": 15.0} for c in m1_r0["cases"])
-
-    bucket = camp_dir / "buckets" / env_fp["env_fingerprint_id"]
-    shard = bucket / m1_r0["observations_jsonl"]
-    shard_rows = [json.loads(line) for line in shard.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert shard_rows and all(r["schema"] == "mindie-bench-observation/2" for r in shard_rows)
-    assert {round(r["duration_ms"], 6) for r in shard_rows} == {0.014, 0.016}
-
-    # #12: packaged mindie_sim.observations.bench_packets ingests the v2 shard with 0 rate_repeat_conflict!
-    try:
-        from mindie_agent.sim.observations import bench_packets
-    except ImportError:
-        bench_packets = None
-    if bench_packets is not None:
-        pkt_bundle = bench_packets.build_packets(list(bench_packets.iter_receipts([shard])))
-        assert pkt_bundle["manifest"]["observations"] == len(shard_rows)
-        assert {round(s["duration_ms"], 6) for p in pkt_bundle["fit-rate"] for s in p["samples"]} == {0.014, 0.016}
-
-    # parse_fabric_probe_samples expands rank_latencies_us for BOTH JSONL shard and manifest -> calibrated fit!
-    parsed_jsonl = fabric_probe.parse_fabric_probe_samples(shard)
-    assert {r["rank"] for r in parsed_jsonl} == {0, 1}
-    assert {r["bytes"] for r in parsed_jsonl} == {4096, 65536}
-    manifest_path = bucket / "campaign_manifest.json"
-    parsed_manifest = fabric_probe.parse_fabric_probe_samples(manifest_path)
-    assert {r["rank"] for r in parsed_manifest} == {0, 1}
-    assert {r["bytes"] for r in parsed_manifest} == {4096, 65536}
-    assert len(parsed_manifest) == len(parsed_jsonl) == 8
-
-    # #10: unqualified v2 rows, failed case_outcome, and blocked manifest cases NEVER calibrate
-    unq_rows = [{**r, "qualified": False} for r in shard_rows]
-    fit_unq = fabric_probe.fit_calibrated_fabric_profile(sio_plan, unq_rows)
-    assert fit_unq["status"] != "calibrated"
+    store = campaign_store.CampaignStore(tmp_path / "fabric")
+    rows = []
+    for case in normalized["cases"]:
+        for repeat, values in enumerate(((12.0, 14.0), (14.0, 16.0))):
+            row = observation_row_v2(
+                env_fingerprint_id=env_fp["env_fingerprint_id"],
+                canonical_key_digest=case["canonical_key_digest"], acquisition_uid=case["acquisition_uid"],
+                observed_clock_mhz=1650.0, clock_operator="elapsed_span", capture_mode="eager",
+                plan_id=sio_v2["plan_id"], case={
+                    **case, "hardware": "Ascend910_9392", "implementation": "hcclAllReduce",
+                    "dtype": case["canonical_key"]["dtypes"]["input"], "layout": "ND",
+                }, run_id="fabric-r1", boundary="device_kernel",
+                timing_mode="eager", residency="warm_reuse", trial=0, repeat_index=repeat,
+                rank=0, duration_ms=max(values) / 1000, source="capture://bench/fabric-fixture",
+                validated=True, qualified=True, sku="Ascend910_9392", execution={"mode": "eager"},
+                work_bytes=case["nodes"][0]["nbytes"],
+            )
+            row.update(rank_latencies_us={str(rank): value for rank, value in enumerate(values)},
+                       timing_mode="eager", timer_source="device_event", group_size=2, group_ranks=[0, 1],
+                       bytes=case["nodes"][0]["nbytes"], op="all_reduce", tier=case["tier"],
+                       protocol=case["protocol"], cann_version=env_fp["cann_version"],
+                       device_completion_us=max(values))
+            rows.append(row)
+    commit = store.commit_run(env_fp, run_id="fabric-r1", observation_rows=rows, case_entries=[])
+    assert commit["record_count"] == len(rows) == 4
+    shard = Path(commit["shard_path"])
+    shard_rows = [json.loads(line) for line in shard.read_text(encoding="utf-8").splitlines()]
+    assert shard_rows == rows
+    assert all(row["schema"] == "mindie-bench-observation/2" for row in shard_rows)
+    assert {round(row["duration_ms"], 6) for row in shard_rows} == {0.014, 0.016}
+    packet = bench_packets.build_packets(list(bench_packets.iter_receipts([shard])))
+    assert packet["manifest"]["observations"] == len(rows)
+    assert {round(sample["duration_ms"], 6) for part in packet["fit-rate"] for sample in part["samples"]} == {0.014, 0.016}
+    parsed = fabric_probe.parse_fabric_probe_samples(shard)
+    assert {row["rank"] for row in parsed} == {0, 1}
+    assert {row["bytes"] for row in parsed} == {4096, 65536}
+    assert len(parsed) == 8
+    manifest = campaign_store.seal_payload({
+        "schema": campaign_store.CAMPAIGN_SCHEMA,
+        "run_shards": commit["run_shards"],
+        "cases": [
+            {"run_shard": commit["shard_relpath"], "event_ids": [row["sample_id"] for row in rows]},
+        ],
+    }, "campaign_sha256")
+    manifest_path = shard.parent.parent / "campaign_manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    assert campaign_store.verify_seal(manifest, "campaign_sha256") is True
+    assert fabric_probe.parse_fabric_probe_samples(manifest_path) == parsed
+    assert {row["rank"]: row["group_size"] for row in parsed} == {0: 2, 1: 2}
+    invalid_rows = [{**row, "qualified": False, "validated": False} for row in rows]
     failed_outcome = {
         "schema": "mindie-bench-observation/2", "record_type": "case_outcome",
-        "status": "failed", "reason": "injected_fail", "case_id": "x", "rank": 0,
+        "status": "failed", "reason": "device_error", "case_id": "x", "rank": 0,
     }
-    fit_failed = fabric_probe.fit_calibrated_fabric_profile(sio_plan, shard_rows + [failed_outcome])
-    assert fit_failed["status"] != "calibrated"
-    blocked_outcome = {**failed_outcome, "status": "unsupported", "reason": "blocked"}
-    fit_blocked = fabric_probe.fit_calibrated_fabric_profile(sio_plan, [*parsed_manifest, blocked_outcome])
-    assert fit_blocked["status"] != "calibrated"
+    assert fabric_probe.fit_calibrated_fabric_profile(sio_plan, invalid_rows)["status"] != "calibrated"
+    assert fabric_probe.fit_calibrated_fabric_profile(sio_plan, [failed_outcome])["status"] != "calibrated"
+    assert fabric_probe.fit_calibrated_fabric_profile(
+        sio_plan, [{**failed_outcome, "status": "unsupported"}],
+    )["status"] != "calibrated"
+    with pytest.raises(ProfilerUsageError, match="bench_run_shard_already_exists"):
+        store.commit_run(env_fp, run_id="fabric-r1", observation_rows=rows, case_entries=[])
+    assert store.load_index(env_fp["env_fingerprint_id"])["run_shards"] == commit["run_shards"]
 
-    # #8: Second 2-rank run hits CampaignStore cache cleanly on BOTH ranks (0% re-execution, 0 duplicate shard errors)
-    m2_r0, m2_r1, protos2 = _run_two_rank({0: 99.0, 1: 99.0})
-    assert m2_r0["cache_hit_count"] == 2 and m2_r0["executed_case_count"] == 0
-    assert m2_r0["campaign_sha256"] == m2_r1["campaign_sha256"]
-    assert protos2[0].calls == [] and protos2[1].calls == []
-
-    # #1 + #9 + #11: Emitted script embeds resolved SKU, warm_reuse, allowed_phy_ids forwarding, and --max-bytes enforcement
     sio_phy = {**sio_plan, "allowed_phy_ids": [4, 5]}
     emitted = fabric_probe.emit_fabric_probe_script(sio_phy, sku="Ascend910_9392")
     assert emitted["syntax_ok"] is True
     assert "mindie-bench-observation/2" in emitted["script"]
     assert '"residency": "warm_reuse"' in emitted["script"]
+    assert 'cli_argv.extend(["--allowed-phy-ids",' in emitted["script"]
     ns: dict = {"__name__": "fabric_script_campaign_test"}
     exec(compile(emitted["script"], "<fabric_script>", "exec"), ns)
     ident = ns["_sample_identity"]({"op": "all_reduce", "group_ranks": [0, 1], "protocol": "SIO"}, 4096, 0, "eager")
     assert ident["hardware"] == "Ascend910_9392" and ident["implementation"] == "hcclAllReduce"
-    forwarded_argv: list[str] = []
-    monkeypatch.setattr(campaign_runner, "main", lambda argv: (forwarded_argv.extend(argv), 0)[1])
-    assert ns["main"](["--campaign-dir", str(tmp_path / "script-camp"), "--dry-run"]) == 0
-    assert "--allowed-phy-ids" in forwarded_argv and forwarded_argv[forwarded_argv.index("--allowed-phy-ids") + 1] == "4,5"
-    with pytest.raises(SystemExit):
+    assert ns["PLAN"]["allowed_phy_ids"] == [4, 5]
+    assert campaign_store.verify_seal(ns["BENCH_PLAN_V2"], "plan_sha256")
+    dry_out = tmp_path / "fabric-dry.json"
+    assert ns["main"](["--campaign-dir", str(tmp_path / "script-camp"), "--dry-run",
+                       "--out", str(dry_out)]) == 0
+    dry = json.loads(dry_out.read_text(encoding="utf-8"))
+    assert dry["status"] == "dry_run"
+    assert dry["world_size"] == 2 and dry["case_count"] == len(normalized["cases"])
+    with pytest.raises(SystemExit) as exc:
         ns["main"](["--campaign-dir", str(tmp_path / "script-camp"), "--max-bytes", "4096", "--dry-run"])
+    assert exc.value.code == 2
 
     # #13: bench subgraph --campaign-dir enforces rank_mismatch and --execution-mode eager
     v1_plan = {
@@ -1109,12 +853,15 @@ def test_fabric_probe_unified_campaign_runner_and_observation_v2(tmp_path, monke
         }],
     }
     v1_path = tmp_path / "v1_sub.json"
-    v1_path.write_text(json.dumps(v1_plan), encoding="utf-8")
+    v1_path.write_text(json.dumps(campaign_store.seal_payload(v1_plan, "plan_sha256")),
+                       encoding="utf-8")
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setenv("WORLD_SIZE", "2")
     mismatch_out = tmp_path / "mismatch.json"
-    assert campaign_runner.main_subgraph(["--plan", str(v1_path), "--campaign-dir", str(tmp_path / "sc"), "--dry-run", "--out", str(mismatch_out)]) != 0
-    assert json.loads(mismatch_out.read_text(encoding="utf-8"))["status"] == "rank_mismatch"
+    with pytest.raises(ProfilerUsageError, match="bench_rank_world_or_node_mismatch"):
+        campaign_runner.main_subgraph(["--plan", str(v1_path), "--campaign-dir", str(tmp_path / "sc"),
+                                       "--dry-run", "--out", str(mismatch_out)])
+    assert not mismatch_out.exists()
     monkeypatch.setenv("RANK", "1")
     eager_out = tmp_path / "eager_sub.json"
     assert campaign_runner.main_subgraph(["--plan", str(v1_path), "--campaign-dir", str(tmp_path / "sc"), "--execution-mode", "eager", "--dry-run", "--out", str(eager_out)]) == 0
@@ -1122,8 +869,48 @@ def test_fabric_probe_unified_campaign_runner_and_observation_v2(tmp_path, monke
     assert [c["capture_mode"] for c in eager_payload["cases"]] == ["eager"]
 
 
-def test_probe_observed_clock_dual_die_a3_resolves_card_and_chip(monkeypatch) -> None:
-    calls: list[tuple[str, ...]] = []
+def test_two_rank_fabric_repeat_reduction_over_real_process_group(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    worker = """
+import json
+import sys
+
+import torch
+from mindie_agent.profiler.bench.campaign_runner import _reduce_collective_repeats
+from mindie_agent.profiler.bench.subgraph_runtime import ControlChannel, TorchJointRuntime
+
+rank, path = int(sys.argv[1]), sys.argv[2]
+store = torch.distributed.FileStore(path, 2)
+runtime = TorchJointRuntime(torch, rank=rank, world_size=2)
+runtime.control = ControlChannel(store, rank, 5.0)
+raw = [("eager", True, 0, index, 12.0 + 2 * (rank + index)) for index in (0, 1)]
+result = _reduce_collective_repeats(
+    raw, rank=rank, part_ranks=[0, 1], world_size=2, runtime=runtime, case_group=None,
+)
+print(json.dumps(result))
+"""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        processes = [pool.submit(run_owned, ProcessSpec(
+            argv=(sys.executable, "-c", worker, str(rank), str(tmp_path / "rendezvous")),
+            deadline=Deadline.from_timeout(12),
+        )) for rank in (0, 1)]
+        results = [future.result() for future in processes]
+    assert [result.exit_code for result in results] == [0, 0], [result.stderr for result in results]
+    reduced = [json.loads(result.stdout) for result in results]
+    assert reduced[0] == reduced[1]
+    rows, rank_medians, incomplete = reduced[0]
+    assert rows == [
+        ["eager", True, 0, 0, 14.0, {"0": 12.0, "1": 14.0}],
+        ["eager", True, 0, 1, 16.0, {"0": 14.0, "1": 16.0}],
+    ]
+    assert rank_medians == {"0": 13.0, "1": 15.0}
+    assert incomplete is False
+
+
+def test_probe_observed_clock_dual_die_a3_resolves_card_and_chip(tmp_path, monkeypatch) -> None:
     mapping_out = "\n".join(
         [
             "NPU ID  Chip ID  Chip Logic ID  Chip Phy-ID  Chip Name",
@@ -1147,22 +934,31 @@ def test_probe_observed_clock_dual_die_a3_resolves_card_and_chip(monkeypatch) ->
         ]
     )
 
-    def _fake_run(cmd, *, cwd=None):
-        del cwd
-        key = tuple(cmd)
-        calls.append(key)
-        if key == ("npu-smi", "info", "-m"):
-            return mapping_out
-        if key == ("npu-smi", "info", "-t", "common", "-i", "7"):
-            return common_card7
-        return None
-
-    monkeypatch.setattr(env_fingerprint, "_bounded_run", _fake_run)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    executable = bin_dir / "npu-smi"
+    common = tmp_path / "common.txt"
+    call_log = tmp_path / "argv.jsonl"
+    executable.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\nfrom pathlib import Path\n"
+        f"with Path({str(call_log)!r}).open('a') as log:\n"
+        "    print(json.dumps(['npu-smi', *sys.argv[1:]]), file=log)\n"
+        "if sys.argv[1:] == ['info', '-m']:\n"
+        f"    print({mapping_out!r})\n"
+        "elif sys.argv[1:] == ['info', '-t', 'common', '-i', '7']:\n"
+        f"    print(Path({str(common)!r}).read_text())\n"
+        "else:\n    sys.exit(2)\n",
+        encoding="utf-8",
+    )
+    executable.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
+    common.write_text(common_card7, encoding="utf-8")
     mhz, source = env_fingerprint.probe_observed_clock(physical_id=15, allow_npu_smi=True)
     assert (mhz, source) == (800.0, "npu-smi_cur_freq_mhz")
     ok, reason = env_fingerprint.validate_clock_band(mhz, nominal_clock_mhz=1650.0)
     assert not ok and reason is not None and "clock_thermally_throttled" in reason
-    assert calls == [
+    assert [tuple(json.loads(line)) for line in call_log.read_text().splitlines()] == [
         ("npu-smi", "info", "-m"),
         ("npu-smi", "info", "-t", "common", "-i", "7"),
     ]
@@ -1178,11 +974,7 @@ def test_probe_observed_clock_dual_die_a3_resolves_card_and_chip(monkeypatch) ->
             "Aicore Freq(MHZ) : 1650",
         ]
     )
-    monkeypatch.setattr(
-        env_fingerprint,
-        "_bounded_run",
-        lambda cmd, *, cwd=None: mapping_out if tuple(cmd) == ("npu-smi", "info", "-m") else common_missing_cur,
-    )
+    common.write_text(common_missing_cur, encoding="utf-8")
     assert env_fingerprint.probe_observed_clock(physical_id=15, allow_npu_smi=True) == (None, "unavailable")
     # Idle DVFS P-state (Usage Rate == 0%, curFreq 800, configured Freq 1650) reports configured 1650 MHz,
     # whereas loaded throttling (Usage Rate > 0%, curFreq 800) still reports 800 MHz and fails band check.
@@ -1200,18 +992,10 @@ def test_probe_observed_clock_dual_die_a3_resolves_card_and_chip(monkeypatch) ->
             "Aicore curFreq(MHZ) : 800",
         ]
     )
-    monkeypatch.setattr(
-        env_fingerprint,
-        "_bounded_run",
-        lambda cmd, *, cwd=None: mapping_out if tuple(cmd) == ("npu-smi", "info", "-m") else common_idle_dvfs,
-    )
+    common.write_text(common_idle_dvfs, encoding="utf-8")
     assert env_fingerprint.probe_observed_clock(physical_id=15, allow_npu_smi=True) == (1650.0, "configured_freq_fallback")
     common_loaded_throttled = common_idle_dvfs.replace("Chip ID : 1\nAicore Usage Rate(%) : 0", "Chip ID : 1\nAicore Usage Rate(%) : 85")
-    monkeypatch.setattr(
-        env_fingerprint,
-        "_bounded_run",
-        lambda cmd, *, cwd=None: mapping_out if tuple(cmd) == ("npu-smi", "info", "-m") else common_loaded_throttled,
-    )
+    common.write_text(common_loaded_throttled, encoding="utf-8")
     assert env_fingerprint.probe_observed_clock(physical_id=15, allow_npu_smi=True) == (800.0, "npu-smi_cur_freq_mhz")
     assert "allow_npu_smi=not bool(args.allow_cpu_smoke)" in Path(campaign_runner.__file__).read_text(encoding="utf-8")
 

@@ -28,7 +28,7 @@ temp files unconditionally on error.
 
 from __future__ import annotations
 
-import importlib
+import importlib.util
 import json
 import math
 import os
@@ -87,6 +87,8 @@ _EXPERT_CONFIG_KEYS: tuple[str, ...] = (
     "num_routed_experts",
     "num_local_experts",
     "n_routed_experts",
+    "num_experts",
+    "moe_num_experts",
 )
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[/\\]")
 
@@ -378,10 +380,9 @@ def build_remote_slim_moe_script() -> str:
 
 
 def _resolve_default_remote_runner() -> RemoteSlimRunner | None:
-    try:
-        remote_mod = importlib.import_module("mindie_agent.remote")
-    except ImportError:
+    if importlib.util.find_spec("mindie_agent.remote") is None:
         return None
+    remote_mod = importlib.import_module("mindie_agent.remote")
     runner = getattr(remote_mod, "run_remote_python_json", None)
     return runner if callable(runner) else None
 
@@ -438,7 +439,7 @@ def slim_moe_checkpoint(
     config_path = in_dir / "config.json"
     config: dict[str, Any] | None = None
     if config_path.is_file():
-        parsed_cfg = json.loads(config_path.read_text(encoding="utf-8"))
+        parsed_cfg = json.loads(config_path.read_text(encoding="utf-8-sig"))
         if not isinstance(parsed_cfg, dict):
             raise ValueError(f"Expected JSON object in {config_path}")
         config = parsed_cfg
@@ -446,7 +447,7 @@ def slim_moe_checkpoint(
     index_path = in_dir / "model.safetensors.index.json"
     index_obj: dict[str, Any] | None = None
     if index_path.is_file():
-        parsed_idx = json.loads(index_path.read_text(encoding="utf-8"))
+        parsed_idx = json.loads(index_path.read_text(encoding="utf-8-sig"))
         if not isinstance(parsed_idx, dict) or not isinstance(parsed_idx.get("weight_map"), dict):
             raise ValueError(f"Invalid model.safetensors.index.json in {in_dir}")
         index_obj = parsed_idx

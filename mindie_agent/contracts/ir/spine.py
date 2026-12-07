@@ -10,11 +10,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from enum import Enum
+from enum import Enum, StrEnum
+from typing import TypeVar
+
+_CanonicalValue = TypeVar("_CanonicalValue")
 
 
-class DType(str, Enum):
+class _SpineEnum(StrEnum):
+    # Keep the qualified string representation of the original string enums.
+    __str__ = Enum.__str__
+
+
+class DType(_SpineEnum):
     BF16 = "bf16"
     FP16 = "fp16"
     FP32 = "fp32"
@@ -34,19 +43,19 @@ class DType(str, Enum):
     E8M0 = "e8m0"
 
 
-class Phase(str, Enum):
+class Phase(_SpineEnum):
     PREFILL = "prefill"
     DECODE = "decode"
 
 
-class Mode(str, Enum):
+class Mode(_SpineEnum):
     COLOCATED = "colocated"
     PD = "pd_disaggregated"
     PREFILL = "pd_prefill"
     DECODE = "pd_decode"
 
 
-class Presence(str, Enum):
+class Presence(_SpineEnum):
     PRESENT = "present"
     ABSENT = "absent"
     UNDEFINED = "undefined"
@@ -54,13 +63,13 @@ class Presence(str, Enum):
     INVALID = "invalid"
 
 
-class Boundary(str, Enum):
+class Boundary(_SpineEnum):
     KERNEL = "device_kernel"
     COMPOSITE = "composite"
     SUBGRAPH = "subgraph"
 
 
-class Split(str, Enum):
+class Split(_SpineEnum):
     TRAIN = "train"
     HOLDOUT = "heldout"
 
@@ -96,6 +105,72 @@ class PrecisionSpec:
     quant_recipe: str
     precision_policy_id: str
 
+    def canonical_fields(self, encode: Callable[[object], _CanonicalValue]) -> dict[str, _CanonicalValue]:
+        return {
+            "accumulate_dtype": encode(self.accumulate_dtype),
+            "act_group_size": encode(self.act_group_size),
+            "act_scale_dtype": encode(self.act_scale_dtype),
+            "activation_dtype": encode(self.activation_dtype),
+            "compute_dtype": encode(self.compute_dtype),
+            "draft_dtype": encode(self.draft_dtype),
+            "kv_dtype": encode(self.kv_dtype),
+            "output_dtype": encode(self.output_dtype),
+            "precision_policy_id": encode(self.precision_policy_id),
+            "quant_recipe": encode(self.quant_recipe),
+            "weight_dtype": encode(self.weight_dtype),
+            "weight_group_size": encode(self.weight_group_size),
+            "weight_offset_dtype": encode(self.weight_offset_dtype),
+            "weight_scale_dtype": encode(self.weight_scale_dtype),
+        }
+
+
+class LinearShardingRole(StrEnum):
+    ATTENTION_INPUT = "attention_input"
+    ATTENTION_OUTPUT = "attention_output"
+    DENSE_MLP = "dense_mlp"
+    SHARED_EXPERT = "shared_expert"
+    LINEAR_ATTENTION = "linear_attention"
+    LOGITS = "logits"
+
+
+@dataclass(frozen=True, slots=True)
+class LinearShardingPlan:
+    """Node-local projection widths, keyed by semantic role within the rank mesh."""
+
+    placements: tuple[tuple[LinearShardingRole, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        widths: dict[LinearShardingRole, int] = {}
+        for name, width in self.placements:
+            try:
+                role = LinearShardingRole(name)
+            except ValueError as exc:
+                raise ValueError(f"linear_sharding_role:{name}") from exc
+            require(role not in widths, f"linear_sharding_duplicate_role:{role}")
+            require(type(width) is int and width > 0, f"linear_sharding_width:{role}:{width}")
+            widths[role] = width
+        placements = tuple(sorted((role, width) for role, width in widths.items() if width > 1))
+        object.__setattr__(self, "placements", placements)
+
+    def width(self, role: str) -> int:
+        return next((width for name, width in self.placements if name == role), 1)
+
+    def widths(self, *, include_logits: bool = True) -> tuple[int, ...]:
+        return tuple(sorted({width for role, width in self.placements if include_logits or role != "logits"}))
+
+    def with_width(self, role: str, width: int) -> LinearShardingPlan:
+        widths = dict(self.placements)
+        widths[LinearShardingRole(role)] = width
+        return LinearShardingPlan(tuple(widths.items()))
+
+    def to_dict(self) -> dict[str, int]:
+        return {role.value: width for role, width in self.placements}
+
+    def canonical_fields(self, encode: Callable[[object], _CanonicalValue]) -> dict[str, _CanonicalValue]:
+        return {
+            "placements": encode(self.placements),
+        }
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ParallelSpec:
@@ -108,9 +183,7 @@ class ParallelSpec:
     world_size: int
     expert_tp: int
     expert_dp: int
-    o_proj_tp: int
-    linear_proj_tp: int
-    lm_head_tp: int
+    linear_sharding: LinearShardingPlan = LinearShardingPlan()
     redundant_experts_per_rank: int
     sequence_parallel: bool
 
@@ -121,13 +194,26 @@ class ParallelSpec:
         require(self.tp % self.dcp == 0, "dcp_must_divide_tp")
         require(stage % self.ep == 0, "ep_must_divide_stage")
         require(
-            min(
-                self.expert_tp, self.expert_dp, self.o_proj_tp, self.linear_proj_tp, self.lm_head_tp
-            )
-            > 0
+            min(self.expert_tp, self.expert_dp) > 0
             and self.redundant_experts_per_rank >= 0,
             "parallel_overlay",
         )
+
+    def canonical_fields(self, encode: Callable[[object], _CanonicalValue]) -> dict[str, _CanonicalValue]:
+        return {
+            "dcp": encode(self.dcp),
+            "dp": encode(self.dp),
+            "ep": encode(self.ep),
+            "expert_dp": encode(self.expert_dp),
+            "expert_tp": encode(self.expert_tp),
+            "linear_sharding": encode(self.linear_sharding),
+            "pcp": encode(self.pcp),
+            "pp": encode(self.pp),
+            "redundant_experts_per_rank": encode(self.redundant_experts_per_rank),
+            "sequence_parallel": encode(self.sequence_parallel),
+            "tp": encode(self.tp),
+            "world_size": encode(self.world_size),
+        }
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -357,7 +443,7 @@ class RaggedGeometry:
         require(
             all(
                 q >= 0 and s >= 0 and kv >= q + s
-                for q, kv, s in zip(self.q_lens, self.kv_lens, self.start_positions, strict=False)
+                for q, kv, s in zip(self.q_lens, self.kv_lens, self.start_positions, strict=True)
             ),
             "ragged_geometry",
         )
@@ -772,6 +858,7 @@ class EvaluationReceipt:
 IR_TYPES = (
     ComputeRateEntry,
     PrecisionSpec,
+    LinearShardingPlan,
     ParallelSpec,
     RankCoord,
     RankPlacement,

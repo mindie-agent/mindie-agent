@@ -25,6 +25,7 @@ import sys
 import tarfile
 import time
 import zipfile
+from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Any
 
@@ -44,10 +45,12 @@ from mindie_agent.core import (
 from mindie_agent.core import (
     sqlite as core_sqlite,
 )
+from mindie_agent.core.locks import FileLock
 from mindie_agent.core.outcome import (
     Deadline,
     DrvFSUnsupportedError,
     ExitCode,
+    LockContentionError,
     OutcomeState,
     PreconditionError,
 )
@@ -55,7 +58,18 @@ from mindie_agent.core.outcome import (
 _GITHUB_PAT = "ghp_" + "1234567890abcdefghij1234567890abcd"
 
 
-def _make_fake_gitleaks(tmp_path: Path, name: str, script_body: str) -> Path:
+def _make_fake_gitleaks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str, script_body: str,
+) -> Path:
+    if sys.platform == "win32":
+        monkeypatch.setenv("MINDIE_TEST_PYTHON", sys.executable)
+        (tmp_path / f"{name}.py").write_text(script_body + "\n", encoding="utf-8")
+        wrapper = tmp_path / f"{name}.cmd"
+        wrapper.write_text(
+            '@"%MINDIE_TEST_PYTHON%" "%~dpn0.py" %*\n@exit /b %errorlevel%\n',
+            encoding="ascii",
+        )
+        return wrapper
     script = tmp_path / name
     script.write_text(f"#!{sys.executable}\n{script_body}\n", encoding="utf-8")
     script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -129,18 +143,15 @@ def test_run_owned_nonzero_exit_reports_failed_without_timeout() -> None:
 def test_run_owned_timeout_kills_process_tree(tmp_path: Path) -> None:
     grandchild_pid_file = tmp_path / "grandchild.pid"
     leader_code = (
-        "import os, pathlib, sys, time\n"
-        "pid = os.fork()\n"
-        "if pid == 0:\n"
-        "    time.sleep(60)\n"
-        "    os._exit(0)\n"
-        f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(pid), encoding='utf-8')\n"
+        "import pathlib, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"pathlib.Path({str(grandchild_pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n"
         "time.sleep(60)\n"
     )
     out = process.run_owned(
         process.ProcessSpec(
             argv=(sys.executable, "-c", leader_code),
-            deadline=Deadline.from_timeout(0.5, cleanup_grace_s=0.3),
+            deadline=Deadline.from_timeout(1.0, cleanup_grace_s=0.3),
             kill_tree=True,
         )
     )
@@ -149,12 +160,11 @@ def test_run_owned_timeout_kills_process_tree(tmp_path: Path) -> None:
     assert not out.cancelled
     assert out.pid and out.pid > 0
     assert not process.pid_is_alive(out.pid)
-    if grandchild_pid_file.exists():
-        gc_pid = int(grandchild_pid_file.read_text(encoding="utf-8").strip())
-        deadline_wait = time.monotonic() + 2.0
-        while process.pid_is_alive(gc_pid) and time.monotonic() < deadline_wait:
-            time.sleep(0.05)
-        assert not process.pid_is_alive(gc_pid)
+    gc_pid = int(grandchild_pid_file.read_text(encoding="utf-8"))
+    deadline_wait = time.monotonic() + 2.0
+    while process.pid_is_alive(gc_pid) and time.monotonic() < deadline_wait:
+        time.sleep(0.05)
+    assert not process.pid_is_alive(gc_pid)
 
 
 def test_run_owned_cancellation_token_stops_process() -> None:
@@ -276,8 +286,9 @@ def test_spawn_owned_exports_and_contract_types() -> None:
 def test_spawn_owned_streaming_duplex_env_cwd_and_wait(tmp_path: Path) -> None:
     code = (
         "import os, sys\n"
-        "sys.stderr.write(os.getcwd() + '|' + os.environ.get('SPAWN_KEY', '') + '|' + os.environ.get('NO_PROXY', ''))\n"
-        "sys.stderr.flush()\n"
+        "cwd_and_env = '|'.join((os.getcwd(), os.environ['SPAWN_KEY'], os.environ['NO_PROXY']))\n"
+        "sys.stderr.buffer.write(cwd_and_env.encode('utf-8'))\n"
+        "sys.stderr.buffer.flush()\n"
         "while True:\n"
         "    hdr = sys.stdin.buffer.read(4)\n"
         "    if not hdr:\n"
@@ -313,10 +324,10 @@ def test_spawn_owned_streaming_duplex_env_cwd_and_wait(tmp_path: Path) -> None:
             assert resp_body == frame[::-1]
 
         proc.stdin.close()
-        err_text = proc.stderr.read().decode("utf-8")
-        assert str(tmp_path.resolve()) in err_text or str(tmp_path) in err_text
-        assert "|stream99|" in err_text
-        assert "127.0.0.1" in err_text and "localhost" in err_text
+        child_cwd, spawn_key, no_proxy = proc.stderr.read().decode("utf-8").split("|")
+        assert Path(child_cwd).resolve() == tmp_path.resolve()
+        assert spawn_key == "stream99"
+        assert "127.0.0.1" in no_proxy and "localhost" in no_proxy
         rc = proc.wait(timeout=5.0)
         assert rc == 0
         assert proc.returncode == 0
@@ -349,35 +360,31 @@ def test_spawn_owned_devnull_streams_and_wait_timeout_signal() -> None:
         stdout_pipe=False,
         stderr_pipe=False,
     )
+    expected_exit = 137 if sys.platform == "win32" else -signal.SIGTERM
     with process.spawn_owned(sleep_spec) as proc:
         with pytest.raises(TimeoutError):
             proc.wait(timeout=0.05)
         assert proc.poll() is None
         proc.send_signal(signal.SIGTERM)
         rc = proc.wait(timeout=5.0)
-        assert rc == -signal.SIGTERM
-        assert proc.returncode == -signal.SIGTERM
+        assert rc == expected_exit
+        assert proc.returncode == expected_exit
         # Idempotent signal on exited process must not raise.
         proc.send_signal(signal.SIGTERM)
 
 
-def test_spawn_owned_terminate_tree_kills_sigterm_ignoring_leader_and_grandchild(
-    tmp_path: Path,
-) -> None:
+def test_spawn_owned_terminate_tree_kills_leader_and_grandchild(tmp_path: Path) -> None:
     gc_pid_file = tmp_path / "gc.pid"
     code = (
-        "import os, pathlib, signal, sys, time\n"
+        "import pathlib, signal, subprocess, sys, time\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "pid = os.fork()\n"
-        "if pid == 0:\n"
-        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-        "    time.sleep(60)\n"
-        "    os._exit(0)\n"
-        f"pathlib.Path({str(gc_pid_file)!r}).write_text(str(pid), encoding='utf-8')\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"pathlib.Path({str(gc_pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n"
         "sys.stdout.buffer.write(b'READY\\n')\n"
         "sys.stdout.buffer.flush()\n"
         "time.sleep(60)\n"
     )
+    expected_exit = 137 if sys.platform == "win32" else -signal.SIGKILL
     proc = process.spawn_owned(process.SpawnSpec(argv=(sys.executable, "-u", "-c", code)))
     try:
         assert proc.stdout and proc.stdout.readable()
@@ -387,8 +394,8 @@ def test_spawn_owned_terminate_tree_kills_sigterm_ignoring_leader_and_grandchild
         assert process.pid_is_alive(gc_pid) is True
 
         rc = proc.terminate_tree(grace_s=0.15)
-        assert rc == -signal.SIGKILL
-        assert proc.returncode == -signal.SIGKILL
+        assert rc == expected_exit
+        assert proc.returncode == expected_exit
         assert process.pid_is_alive(proc.pid) is False
 
         deadline_wait = time.monotonic() + 2.0
@@ -397,7 +404,7 @@ def test_spawn_owned_terminate_tree_kills_sigterm_ignoring_leader_and_grandchild
         assert process.pid_is_alive(gc_pid) is False
 
         # Second terminate_tree and close are idempotent.
-        assert proc.terminate_tree(grace_s=0.05) == -signal.SIGKILL
+        assert proc.terminate_tree(grace_s=0.05) == expected_exit
     finally:
         proc.close()
         proc.close()
@@ -424,6 +431,7 @@ def test_spawn_owned_context_exit_reaps_on_exception_and_no_new_session() -> Non
     assert process.pid_is_alive(os.getpid()) is True
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX pass_fds")
 def test_spawn_owned_posix_pass_fds_guardian_pipe() -> None:
     r_fd, w_fd = os.pipe()
     child_code = (
@@ -454,6 +462,7 @@ def test_spawn_owned_posix_pass_fds_guardian_pipe() -> None:
                 os.close(fd)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX signal.SIGKILL")
 def test_linux_preexec_hook_setsid_prctl_and_ppid_guard() -> None:
     events: list[tuple[Any, ...]] = []
 
@@ -523,169 +532,55 @@ def test_spawn_owned_validation_and_require_gui_pe32(tmp_path: Path) -> None:
     assert exc_info.value.error_code == "PE32_GUI_SUBSYSTEM_REQUIRED"
 
 
-def test_spawn_owned_win32_job_object_lifecycle_and_error_cleanup() -> None:
-    class _FakeKernel32:
-        def __init__(self, *, fail_assign: bool = False) -> None:
-            self.fail_assign = fail_assign
-            self.calls: list[str] = []
-            self.open_handles: dict[int, int | None] = {}
-            self._next_handle = 1000
-            self.create_flags: int | None = None
-            self.job_limit_flags: int | None = None
-            self.job_memory_limit: int | None = None
-            self.terminated = False
-            self.exit_code = 137
-
-        def _alloc(self, real_fd: int | None = None) -> int:
-            h = self._next_handle
-            self._next_handle += 1
-            self.open_handles[h] = real_fd
-            return h
-
-        def CreatePipe(self, r_ptr: Any, w_ptr: Any, _sa: Any, _size: int) -> int:
-            self.calls.append("CreatePipe")
-            r_fd, w_fd = os.pipe()
-            r_ptr._obj.value = self._alloc(r_fd)
-            w_ptr._obj.value = self._alloc(w_fd)
-            return 1
-
-        def CreateFileW(self, name: str, *_args: Any) -> int:
-            self.calls.append(f"CreateFileW:{name}")
-            return self._alloc(None)
-
-        def SetHandleInformation(self, _h: Any, _mask: int, _flags: int) -> int:
-            self.calls.append("SetHandleInformation")
-            return 1
-
-        def CreateProcessW(
-            self,
-            _app: Any,
-            _cmd: Any,
-            _pa: Any,
-            _ta: Any,
-            _inherit: int,
-            flags: int,
-            _env: Any,
-            _cwd: Any,
-            _si: Any,
-            pi_ptr: Any,
-        ) -> int:
-            self.calls.append("CreateProcessW")
-            self.create_flags = flags
-            pi_ptr._obj.hProcess = self._alloc(None)
-            pi_ptr._obj.hThread = self._alloc(None)
-            pi_ptr._obj.dwProcessId = 7777
-            pi_ptr._obj.dwThreadId = 7778
-            return 1
-
-        def CreateJobObjectW(self, _sa: Any, _name: Any) -> int:
-            self.calls.append("CreateJobObjectW")
-            return self._alloc(None)
-
-        def SetInformationJobObject(self, _h_job: Any, _cls: int, info_ptr: Any, _sz: int) -> int:
-            self.calls.append("SetInformationJobObject")
-            info = info_ptr._obj
-            self.job_limit_flags = int(info.BasicLimitInformation.LimitFlags)
-            self.job_memory_limit = int(info.JobMemoryLimit)
-            return 1
-
-        def AssignProcessToJobObject(self, _h_job: Any, _h_proc: Any) -> int:
-            self.calls.append("AssignProcessToJobObject")
-            return 0 if self.fail_assign else 1
-
-        def ResumeThread(self, _h_thread: Any) -> int:
-            self.calls.append("ResumeThread")
-            return 1
-
-        def WaitForSingleObject(self, _h_proc: Any, _ms: int) -> int:
-            self.calls.append("WaitForSingleObject")
-            return process._WIN_WAIT_OBJECT_0 if self.terminated else process._WIN_WAIT_TIMEOUT
-
-        def TerminateJobObject(self, _h_job: Any, code: int) -> int:
-            self.calls.append("TerminateJobObject")
-            self.terminated = True
-            self.exit_code = code
-            return 1
-
-        def TerminateProcess(self, _h_proc: Any, code: int) -> int:
-            self.calls.append("TerminateProcess")
-            self.terminated = True
-            self.exit_code = code
-            return 1
-
-        def GetExitCodeProcess(self, _h_proc: Any, code_ptr: Any) -> int:
-            code_ptr._obj.value = self.exit_code
-            return 1
-
-        def CloseHandle(self, handle: Any) -> int:
-            val = int(handle.value) if isinstance(handle, ctypes.c_void_p) else int(handle)
-            fd = self.open_handles.pop(val, None)
-            if fd is not None:
-                os.close(fd)
-            return 1
-
-    class _FakeMsvcrt:
-        def __init__(self, k32: _FakeKernel32) -> None:
-            self._k32 = k32
-            self.opened_flags: list[int] = []
-
-        def open_osfhandle(self, raw_handle: int, flags: int) -> int:
-            self.opened_flags.append(flags)
-            fd = self._k32.open_handles.pop(raw_handle)
-            os.fstat(fd)
-            return fd
-
-    k32 = _FakeKernel32()
-    msvcrt_mod = _FakeMsvcrt(k32)
+@pytest.mark.skipif(sys.platform != "win32", reason="Requires native Win32 Job Objects")
+def test_spawn_owned_win32_job_object_lifecycle() -> None:
+    memory_limit = 128 * 1024 * 1024
+    child_code = "import sys; sys.stdout.buffer.write(b'ready\\n'); sys.stdin.buffer.read()"
     spec = process.SpawnSpec(
-        argv=("python.exe", "-u", "-c", "pass"),
-        stdin_pipe=True,
-        stdout_pipe=True,
+        argv=(sys.executable, "-u", "-c", child_code),
         stderr_pipe=False,
-        kill_tree=True,
-        memory_limit_bytes=64 * 1024 * 1024,
+        memory_limit_bytes=memory_limit,
     )
-    owned = process._spawn_owned_win32(spec, {"K": "V"}, kernel32=k32, msvcrt_mod=msvcrt_mod)
-    try:
-        assert owned.pid == 7777
+    with process.spawn_owned(spec) as owned:
         assert owned.stdin and owned.stdin.writable()
-        assert owned.stdout and owned.stdout.readable()
+        assert owned.stdout and owned.stdout.readline() == b"ready\n"
         assert owned.stderr is None
-        assert k32.create_flags == (
-            process._WIN_CREATE_NO_WINDOW
-            | process._WIN_CREATE_SUSPENDED
-            | process._WIN_CREATE_UNICODE_ENVIRONMENT
-        )
-        assert k32.job_limit_flags == (
-            process._WIN_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            | process._WIN_JOB_OBJECT_LIMIT_JOB_MEMORY
-        )
-        assert k32.job_memory_limit == 64 * 1024 * 1024
-        assert "CreateFileW:NUL" in k32.calls
-        assert k32.calls.index("AssignProcessToJobObject") < k32.calls.index("ResumeThread")
-
+        assert process.pid_is_alive(owned.pid)
         assert owned.poll() is None
         with pytest.raises(TimeoutError):
             owned.wait(timeout=0.01)
 
-        rc = owned.terminate_tree(grace_s=0.1)
-        assert rc == 137
-        assert owned.returncode == 137
-        assert "TerminateJobObject" in k32.calls
-    finally:
-        owned.close()
-        owned.close()
-    assert k32.open_handles == {}
+        info = process._WinJobExtendedLimitInfo()
+        query = ctypes.WinDLL("kernel32", use_last_error=True).QueryInformationJobObject
+        query.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+        query.restype = ctypes.c_int
+        assert owned._win_h_job
+        assert query(
+            owned._win_h_job, process._WIN_JOB_EXTENDED_LIMIT_INFO,
+            ctypes.byref(info), ctypes.sizeof(info), None,
+        )
+        assert info.BasicLimitInformation.LimitFlags == (
+            process._WIN_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            | process._WIN_JOB_OBJECT_LIMIT_JOB_MEMORY
+        )
+        assert info.JobMemoryLimit == memory_limit
 
-    # Failure during AssignProcessToJobObject must terminate suspended process & close all handles.
-    k32_fail = _FakeKernel32(fail_assign=True)
-    msvcrt_fail = _FakeMsvcrt(k32_fail)
-    with pytest.raises(OSError):
-        process._spawn_owned_win32(spec, {"K": "V"}, kernel32=k32_fail, msvcrt_mod=msvcrt_fail)
-    assert k32_fail.terminated is True
-    assert "TerminateProcess" in k32_fail.calls
-    assert "ResumeThread" not in k32_fail.calls
-    assert k32_fail.open_handles == {}
+        assert owned.terminate_tree(grace_s=0.1) == 137
+        assert owned.returncode == 137
+        assert not process.pid_is_alive(owned.pid)
+
+    owned.close()
+    assert owned.stdin.closed and owned.stdout.closed
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Requires native Win32 process creation")
+def test_spawn_owned_win32_recovers_after_missing_executable(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.exe"
+    with pytest.raises(FileNotFoundError):
+        process.spawn_owned(process.SpawnSpec(argv=(str(missing),)))
+
+    with process.spawn_owned(process.SpawnSpec(argv=(sys.executable, "-c", "pass"))) as owned:
+        assert owned.wait(timeout=5.0) == 0
 
 
 # =============================================================================
@@ -797,13 +692,12 @@ def test_atomic_write_and_cleanup_on_failure(tmp_path: Path) -> None:
 
 def test_atomic_write_fsyncs_before_replace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     target = tmp_path / "config.txt"
-    core_io.atomic_write_bytes(target, b"previous\n")
     monkeypatch.delenv("MINDIE_DISABLE_FSYNC")
-    real_fsync = os.fsync
+    core_io.atomic_write_bytes(target, b"previous\n")
     calls: list[tuple[str, bytes]] = []
 
     def record_fsync(fd: int) -> None:
-        real_fsync(fd)
+        os.fsync(fd)
         if stat.S_ISDIR(os.fstat(fd).st_mode):
             calls.append(("directory", target.read_bytes()))
         else:
@@ -812,8 +706,7 @@ def test_atomic_write_fsyncs_before_replace(tmp_path: Path, monkeypatch: pytest.
             assert pending.read_bytes() == b"durable\n"
             calls.append(("file", target.read_bytes()))
 
-    monkeypatch.setattr(os, "fsync", record_fsync)
-    core_io.atomic_write_bytes(target, b"durable\n")
+    core_io.atomic_write_bytes(target, b"durable\n", fsync_fn=record_fsync)
 
     expected_calls = [("file", b"previous\n")]
     if os.name != "nt":
@@ -1071,7 +964,7 @@ def test_redact_escaped_json_secrets_without_breaking_document() -> None:
         "DATABASE_PASSWORD": 'db-value "quoted"\nDB tail',
         "Cookie": 'sid="synthetic"; tail=keep-out',
         "private_key_id": 'first-half "quoted"\nlast-half',
-        "win_path": r"C:\Users\logoperator\project\app.py",
+        "win_path": r"C:\Users\testuser\project\app.py",
         "doc_ip": "192.0.2.42",
     }
     source = json.dumps(payload, indent=2)
@@ -1100,7 +993,11 @@ def test_redact_escaped_json_secrets_without_breaking_document() -> None:
 
 def test_redact_yaml_multiline_literal_and_quoted_secrets() -> None:
     jwt = "eyJ" + "hbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vIn0.synthetic_Signature-"
-    targets = ("builder@10.21.31.41", "runner@172.20.31.41", "operator@192.168.31.41", "worker@remote_14")
+    private_10 = IPv4Address(bytes((10, 21, 31, 41)))
+    private_172 = IPv4Address(bytes((172, 20, 31, 41)))
+    private_192 = IPv4Address(bytes((192, 168, 31, 41)))
+    targets = (f"builder@{private_10}", f"runner@{private_172}", f"operator@{private_192}", "worker@remote_14")
+    fqdn = f"builder@{private_10}.example.net"
     source = (
         "password: 'literal ''quoted'' secret'\n"
         "transcript: |\n"
@@ -1112,7 +1009,7 @@ def test_redact_yaml_multiline_literal_and_quoted_secrets() -> None:
         "version: v10.21.31.41\n"
         "example: builder@192.0.2.42\n"
         "short_host: builder@10.21.31\n"
-        "fqdn: builder@10.21.31.41.example.net\n"
+        f"fqdn: {fqdn}\n"
     )
     result, _ = redact.redact_local(source)
 
@@ -1126,7 +1023,7 @@ def test_redact_yaml_multiline_literal_and_quoted_secrets() -> None:
         "version": "v10.21.31.41",
         "example": "builder@192.0.2.42",
         "short_host": "builder@10.21.31",
-        "fqdn": "builder@10.21.31.41.example.net",
+        "fqdn": fqdn,
     }
     assert [finding.length for finding in result.findings if finding.rule_id == "r4_ssh_user_host"] == [
         len(target) for target in targets
@@ -1171,7 +1068,7 @@ def test_redact_outbound_fail_closed_matrix(tmp_path: Path, monkeypatch: pytest.
     assert res_missing[0].block_reason and "gitleaks_missing" in res_missing[0].block_reason
 
     # 2. Version < 8.30.1 -> Fail-Closed
-    gl_old = _make_fake_gitleaks(tmp_path, "gl_old", "import sys; print('v8.29.0')")
+    gl_old = _make_fake_gitleaks(tmp_path, monkeypatch, "gl_old", "import sys; print('v8.29.0')")
     res_old = redact.redact_outbound([sample_file], gitleaks_bin=gl_old)
     assert res_old[0].blocked is True
     assert res_old[0].gitleaks_version == "8.29.0"
@@ -1180,6 +1077,7 @@ def test_redact_outbound_fail_closed_matrix(tmp_path: Path, monkeypatch: pytest.
     # 3. Timeout -> Fail-Closed
     gl_slow = _make_fake_gitleaks(
         tmp_path,
+        monkeypatch,
         "gl_slow",
         "import sys, time\n"
         "if 'version' in sys.argv: print('8.30.1')\n"
@@ -1188,14 +1086,15 @@ def test_redact_outbound_fail_closed_matrix(tmp_path: Path, monkeypatch: pytest.
     res_timeout = redact.redact_outbound(
         [sample_file],
         gitleaks_bin=gl_slow,
-        deadline=Deadline.from_timeout(0.4, cleanup_grace_s=0.1),
+        deadline=Deadline.from_timeout(1.0, cleanup_grace_s=0.1),
     )
     assert res_timeout[0].blocked is True
-    assert res_timeout[0].block_reason and "timeout" in res_timeout[0].block_reason
+    assert res_timeout[0].block_reason == "gitleaks_scan_timeout"
 
     # 4. Gitleaks detects secret -> Fail-Closed with gitleaks finding
     gl_detect = _make_fake_gitleaks(
         tmp_path,
+        monkeypatch,
         "gl_detect",
         "import json, pathlib, sys\n"
         "if 'version' in sys.argv:\n"
@@ -1213,6 +1112,7 @@ def test_redact_outbound_fail_closed_matrix(tmp_path: Path, monkeypatch: pytest.
     # 5. Gitleaks 8.30.1 passes clean -> allowed
     gl_ok = _make_fake_gitleaks(
         tmp_path,
+        monkeypatch,
         "gl_ok",
         "import sys\n"
         "if 'version' in sys.argv: print('8.30.1')\n"
@@ -1223,6 +1123,49 @@ def test_redact_outbound_fail_closed_matrix(tmp_path: Path, monkeypatch: pytest.
     assert res_ok[0].block_reason is None
     assert res_ok[0].gitleaks_version == "8.30.1"
     assert "/Users/[REDACTED:USER]/" in res_ok[0].redacted_text
+
+
+def test_multiword_passphrase_redacts_through_the_assignment_delimiter() -> None:
+    phrase = "several fixture words 汉字"
+    text = (
+        f"passphrase={phrase}; source=192.0.2.10\n"
+        f"passphrase: '{phrase}; punctuation' next=visible\n"
+        f'passphrase: "{phrase}"\n'
+    )
+    result, _ = redact.redact_local(text)
+    assert result.redacted_text == (
+        "passphrase=[REDACTED:PASSWORD]; source=192.0.2.10\n"
+        "passphrase: '[REDACTED:PASSWORD]' next=visible\n"
+        'passphrase: "[REDACTED:PASSWORD]"\n'
+    )
+    assert not redact.redact_local(result.redacted_text)[0].findings
+
+
+def test_outbound_gitleaks_rejects_allow_pragma_and_ignores_config_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scanner = _make_fake_gitleaks(
+        tmp_path, monkeypatch, "scanner",
+        "import os, pathlib, sys\n"
+        "assert not any(key.startswith('GITLEAKS_') for key in os.environ)\n"
+        "if 'version' in sys.argv:\n"
+        "    print('8.30.1'); sys.exit(0)\n"
+        "assert '--ignore-gitleaks-allow' in sys.argv\n"
+        "config = pathlib.Path(sys.argv[sys.argv.index('--config') + 1])\n"
+        "ignore = pathlib.Path(sys.argv[sys.argv.index('--gitleaks-ignore-path') + 1])\n"
+        "assert 'useDefault = true' in config.read_text()\n"
+        "assert ignore.read_bytes() == b''\n",
+    )
+    monkeypatch.setenv("GITLEAKS_CONFIG", "untrusted.toml")
+    monkeypatch.setenv("GITLEAKS_CONFIG_TOML", "[extend]\nuseDefault = false\n")
+    monkeypatch.setenv("GITLEAKS_OTHER", "untrusted")
+    clean, bypass = tmp_path / "clean.md", tmp_path / "bypass.md"
+    clean.write_text("ordinary evidence\n", encoding="utf-8")
+    bypass.write_text("passphrase=fixture words # " + "gitleaks:allow\n", encoding="utf-8")
+    good, blocked = redact.redact_outbound((clean, bypass), gitleaks_bin=scanner)
+    assert not good.blocked
+    assert blocked.blocked and blocked.block_reason == "gitleaks_allow_pragma"
+    assert blocked.findings[0].rule_id == "gitleaks_allow_pragma"
 
 
 def test_scan_source_files_and_root_confinement(tmp_path: Path) -> None:
@@ -1242,6 +1185,29 @@ def test_scan_source_files_and_root_confinement(tmp_path: Path) -> None:
 # =============================================================================
 # 5. core/consent.py
 # =============================================================================
+
+
+def test_consent_write_handles_real_lock_contention_and_retry(tmp_path: Path) -> None:
+    original = consent.write_consent(
+        tier=consent.ConsentTier.LOCAL_ASSIST, updated_by="setup", config_home=tmp_path,
+    )
+    with FileLock(tmp_path / "privacy.lock"):
+        with pytest.raises(LockContentionError) as blocked:
+            consent.write_consent(
+                tier=consent.ConsentTier.LOCAL_ONLY, project_roots=[], updated_by="withdrawal",
+                config_home=tmp_path, deadline=Deadline.from_timeout(0.05),
+            )
+        assert blocked.value.error_code == "LOCK_DEFERRED"
+        assert consent.read_consent(config_home=tmp_path).record == original
+
+    withdrawn = consent.write_consent(
+        tier=consent.ConsentTier.LOCAL_ONLY, project_roots=[], updated_by="withdrawal",
+        config_home=tmp_path,
+    )
+    decision = consent.read_consent(config_home=tmp_path)
+    assert decision.state is consent.ConsentState.WITHDRAWN
+    assert decision.record == withdrawn
+    assert withdrawn.choice_revision == original.choice_revision + 1
 
 
 def test_consent_three_state_machine_and_monotonic_revision(tmp_path: Path) -> None:

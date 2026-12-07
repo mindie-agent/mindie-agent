@@ -17,17 +17,23 @@
 """
 from __future__ import annotations
 
+import logging
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from itertools import product
 from math import prod
+from types import MappingProxyType
+from typing import TypeVar
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, LookupResult, Slot
+from mindie_agent.sim.prediction.runtime.l2_residency import AdmissionMemoryView
 from mindie_agent.sim.prediction.runtime.tile_solver import (
     DEFAULT_INST_BLOCK_DIM,
     LiveBufferSpec,
     TileCandidate,
     TileShape,
+    TileSolution,
 )
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError, dtype_bytes
 from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec
@@ -37,7 +43,10 @@ from mindie_agent.sim.schema.scenario import ResolvedLayerGeometry
 from .contracts import (
     DIRECT_MATRIX_ARCH_IDS,
     LEGACY_MATRIX_ARCH_IDS,
+    CatlassEpilogue,
     CatlassKernelSpec,
+    CatlassScheduler,
+    CatlassSwizzle,
     EvgVisitorNode,
     TemplateSourceRef,
     ceil_div,
@@ -45,6 +54,8 @@ from .contracts import (
     full_load_a_eligible,
 )
 from .tile_geometry import solve_template_tile
+
+_LOGGER = logging.getLogger(__name__)
 
 _NOMINAL_BUFFER_ALIGNMENT = 32
 SIMT_WARP_SIZE = 32
@@ -111,7 +122,7 @@ CATLASS_SOURCE_REFS = (
     TemplateSourceRef(CATLASS_REPOSITORY, CATLASS_REVISION, "include/catlass/gemm/kernel/grouped_mx_matmul_finalize_routing_tla.hpp",
         "14541031fe54e63ce441777442a70024b9b53dba357ca0d551966e4a99f69757", "GetWorkspaceSize", (150, 165)),
 )
-_CATLASS_SYMBOLS = {
+_CATLASS_SYMBOLS = MappingProxyType({
     "catlass.basic_pingpong": ("MmadAtlasA2Pingpong", "DispatchStagesGetter", "BasicMatmul"),
     "catlass.mutex_block_mmad": ("TOTAL_MUTEX_IDS", "ENABLE_L1_RESIDENT"),
     "catlass.streamk": ("StreamkGemmIdentityBlockSwizzle", "DynamicPaddingStreamkMatmul", "StreamkMatmulTla", "CrossCoreFlagWithReverse"),
@@ -123,7 +134,7 @@ _CATLASS_SYMBOLS = {
     "catlass.mx_matmul": ("L1_SCALE_FACTOR_K", "BlockMmadA8W4Mx", "ElementPrologueB"),
     "catlass.a5_simt": ("SIMT_WARP_SIZE", "thread_block_dim", "RunMatmulGatherScatterSimt", "GetWorkspaceSize"),
     "catlass.full_load_a_gather_scatter": ("MatmulGatherScatterFullLoadKernelBase",),
-}
+})
 CATLASS_TEMPLATE_IDS = tuple(_CATLASS_SYMBOLS)
 MAX_MUTEX_IDS = 28
 MX_SCALE_GROUP = 32
@@ -155,7 +166,7 @@ _NZ_FRACTAL_N = 16
 _MX_EVENT_LIMIT = 8
 _DEFAULT_STAGE_DEPTHS = (2, 2, 2, 2, 1)
 _MUTEX_STAGE_DEPTHS = (2, 2, 2, 2, 2)
-_DTYPE_ALIASES = {
+_DTYPE_ALIASES = MappingProxyType({
     "float32": "fp32",
     "float16": "fp16",
     "bfloat16": "bf16",
@@ -168,29 +179,29 @@ _DTYPE_ALIASES = {
     "mxfp8_e4m3": "mxfp8",
     "mx_fp4": "mxfp4",
     "mxfp4_e2m1": "mxfp4",
-}
+})
 _MX_FP8_DTYPES = frozenset({"mxfp8", "fp8_e4m3", "fp8_e5m2"})
 _MX_FP4_DTYPES = frozenset({"mxfp4", "fp4_e2m1"})
 _MX_MODES = frozenset({"mxfp8", "mxfp4", "a8w4_mx"})
-_ALLOWED_OUTPUT_BY_ACC = {
+_ALLOWED_OUTPUT_BY_ACC = MappingProxyType({
     "fp32": frozenset({"fp32", "fp16", "bf16"}),
     "int32": frozenset({"int32"}),
-}
-_LEGACY_OPERAND_ACC = {
+})
+_LEGACY_OPERAND_ACC = MappingProxyType({
     ("fp16", "fp16"): "fp32",
     ("bf16", "bf16"): "fp32",
     ("fp32", "fp32"): "fp32",
     ("int8", "int8"): "int32",
     ("int4", "int4"): "int32",
-}
-_DIRECT_ONLY_OPERAND_ACC = {
+})
+_DIRECT_ONLY_OPERAND_ACC = MappingProxyType({
     ("fp8_e4m3", "fp8_e4m3"): "fp32",
     ("fp8_e5m2", "fp8_e5m2"): "fp32",
     ("fp8_e4m3", "fp8_e5m2"): "fp32",
     ("fp8_e5m2", "fp8_e4m3"): "fp32",
     ("fp4_e2m1", "fp4_e2m1"): "fp32",
     ("hifloat8", "hifloat8"): "fp32",
-}
+})
 _NO_BIAS_TEMPLATES = frozenset({
     "catlass.multi_core_splitk",
     "catlass.grouped_mx_swiglu_mx_quant",
@@ -235,9 +246,9 @@ class CatlassProblem:
     b_id: str = "b"
     c_id: str = "c"
     has_bias: bool = False
-    mx_mode: str | None = None
-    indices: tuple[int, ...] | None = None
-    physical_m: int | None = None
+    mx_mode: Slot[str] = EMPTY_SLOT
+    indices: Slot[tuple[int, ...]] = EMPTY_SLOT
+    physical_m: Slot[int] = EMPTY_SLOT
     indices_id: str = "indices"
     b_base_byte: int = 0
     b_version: int = 0
@@ -253,30 +264,76 @@ class CatlassProblem:
             raise ModelingError("catlass_operand_offset_invalid")
         if type(self.b_version) is not int or self.b_version < 0:
             raise ModelingError("catlass_operand_version_invalid")
-        if self.physical_m is not None and (
-            type(self.physical_m) is not int or self.physical_m < (1 if self.groups else self.m)
+        if self.physical_m.present and (
+            type(self.physical_m.value) is not int or self.physical_m.value < (1 if self.groups else self.m)
         ):
             raise ModelingError("catlass_physical_row_count_invalid")
-        if self.indices is not None and (
-            len(self.indices) != self.m or any(type(i) is not int or i < 0 for i in self.indices)
-            or (self.physical_m is not None and max(self.indices) >= self.physical_m)
+        if self.indices.present and (
+            len(self.indices.value) != self.m or any(type(i) is not int or i < 0 for i in self.indices.value)
+            or (self.physical_m.present and max(self.indices.value) >= self.physical_m.value)
             or not self.indices_id or self.indices_id in {self.a_id, self.b_id, self.c_id}
         ):
             raise ModelingError("catlass_gather_scatter_indices_invalid")
 
     @property
     def output_rows(self) -> int:
-        return self.physical_m or max(self.m, max(self.indices or (), default=-1) + 1)
+        if self.physical_m.present:
+            return self.physical_m.value
+        return max(self.m, max(self.indices.value_or(()), default=-1) + 1)
 
 
-def matrix_problem(problem: CatlassProblem | Mapping) -> CatlassProblem:
-    return CatlassProblem(**problem) if isinstance(problem, Mapping) else problem
+_T = TypeVar("_T", int, str, bool)
+
+
+def _problem_scalar(value: JsonValue, expected: type[_T], field: str) -> _T:
+    if type(value) is expected and isinstance(value, expected):
+        return value
+    raise ModelingError(f"catlass_problem_field_invalid:{field}")
+
+
+def _problem_rows(value: JsonValue, field: str) -> tuple[int, ...]:
+    if not isinstance(value, list):
+        raise ModelingError(f"catlass_problem_field_invalid:{field}")
+    return tuple(_problem_scalar(item, int, field) for item in value)
+
+
+def matrix_problem(problem: Mapping[str, JsonValue]) -> CatlassProblem:
+    """Decode a CATLASS declaration from the replay input."""
+    allowed = {
+        "m", "n", "k", "dtype_a", "dtype_b", "dtype_c", "dtype_acc", "groups",
+        "a_id", "b_id", "c_id", "has_bias", "mx_mode", "indices", "physical_m",
+        "indices_id", "b_base_byte", "b_version",
+    }
+    if unknown := problem.keys() - allowed:
+        raise ModelingError(f"catlass_problem_fields_unknown:{','.join(sorted(unknown))}")
+    mx_mode = problem.get("mx_mode", JsonNull.NULL)
+    indices = problem.get("indices", JsonNull.NULL)
+    physical_m = problem.get("physical_m", JsonNull.NULL)
+    return CatlassProblem(
+        _problem_scalar(problem["m"], int, "m"), _problem_scalar(problem["n"], int, "n"),
+        _problem_scalar(problem["k"], int, "k"),
+        dtype_a=_problem_scalar(problem.get("dtype_a", "bf16"), str, "dtype_a"),
+        dtype_b=_problem_scalar(problem.get("dtype_b", "bf16"), str, "dtype_b"),
+        dtype_c=_problem_scalar(problem.get("dtype_c", "bf16"), str, "dtype_c"),
+        dtype_acc=_problem_scalar(problem.get("dtype_acc", "fp32"), str, "dtype_acc"),
+        groups=_problem_rows(problem["groups"], "groups") if "groups" in problem else (),
+        a_id=_problem_scalar(problem.get("a_id", "a"), str, "a_id"),
+        b_id=_problem_scalar(problem.get("b_id", "b"), str, "b_id"),
+        c_id=_problem_scalar(problem.get("c_id", "c"), str, "c_id"),
+        has_bias=_problem_scalar(problem.get("has_bias", False), bool, "has_bias"),
+        mx_mode=EMPTY_SLOT if mx_mode is JsonNull.NULL else Slot.of(_problem_scalar(mx_mode, str, "mx_mode")),
+        indices=EMPTY_SLOT if indices is JsonNull.NULL else Slot.of(_problem_rows(indices, "indices")),
+        physical_m=EMPTY_SLOT if physical_m is JsonNull.NULL else Slot.of(_problem_scalar(physical_m, int, "physical_m")),
+        indices_id=_problem_scalar(problem.get("indices_id", "indices"), str, "indices_id"),
+        b_base_byte=_problem_scalar(problem["b_base_byte"], int, "b_base_byte") if "b_base_byte" in problem else 0,
+        b_version=_problem_scalar(problem["b_version"], int, "b_version") if "b_version" in problem else 0,
+    )
 
 
 _GROUPED_MATRIX_FAMILIES = frozenset({
     "grouped_gemm", "grouped_matmul", "moe_grouped_gemm", "moe_ffn", "megamoe",
 })
-_ABI_MX_LINEAR_METHODS = {"mx_fp8": "mxfp8", "mx_fp4": "mxfp4"}
+_ABI_MX_LINEAR_METHODS = MappingProxyType({"mx_fp8": "mxfp8", "mx_fp4": "mxfp4"})
 _MX_SCALE_DTYPES = frozenset({"e8m0", "fp8_e8m0"})
 
 
@@ -284,13 +341,16 @@ def _resolve_op_catlass_precisions(
     op: OpSpec,
     *,
     is_direct_arch: bool,
-) -> tuple[str, str, str, str, str | None] | None:
+) -> LookupResult[tuple[str, str, str, str, Slot[str]]]:
     """Resolve ``(dtype_a, dtype_b, dtype_c, dtype_acc, mx_mode)`` strictly from typed ``OpSpec`` fields."""
-    p_abi = op.precision_abi
-    if p_abi is not None:
-        dtype_a = dtype_name(p_abi.input_dtype or op.dtype or "bf16")
-        dtype_b = dtype_name(p_abi.weight_dtype or p_abi.input_dtype or op.dtype or "bf16")
-        dtype_c = dtype_name(p_abi.output_dtype or op.dtype or "bf16")
+    if op.precision_abi.present:
+        p_abi = op.precision_abi.value
+        output_dtype = p_abi.output_dtype or op.dtype
+        if not output_dtype.strip():
+            raise ModelingError(f"catlass_output_dtype_required:{op.op_id}")
+        dtype_a = dtype_name(p_abi.input_dtype)
+        dtype_b = dtype_name(p_abi.weight_dtype or p_abi.input_dtype)
+        dtype_c = dtype_name(output_dtype)
         dtype_acc = dtype_name(p_abi.accum_dtype or ("int32" if dtype_a == "int8" else "fp32"))
         scale_dt = dtype_name(p_abi.weight_scale_dtype) if p_abi.weight_scale_dtype else ""
         is_mx_block = bool(p_abi.weight_block) and p_abi.weight_block[-1] == MX_SCALE_GROUP
@@ -301,43 +361,43 @@ def _resolve_op_catlass_precisions(
             or p_abi.activation_quant_mode == "dynamic_mx32"
             or (scale_dt in _MX_SCALE_DTYPES and is_mx_group)
         )
-        mx_mode: str | None = None
+        mx_mode: Slot[str] = EMPTY_SLOT
         if needs_mx:
             if dtype_a in _MX_FP8_DTYPES and dtype_b in _MX_FP8_DTYPES:
-                mx_mode = "mxfp8"
+                mx_mode = Slot.of("mxfp8")
             elif dtype_a in _MX_FP4_DTYPES and dtype_b in _MX_FP4_DTYPES:
-                mx_mode = "mxfp4"
+                mx_mode = Slot.of("mxfp4")
             elif dtype_a in (_MX_FP8_DTYPES | {"int8"}) and dtype_b in (_MX_FP4_DTYPES | {"int4"}):
-                mx_mode = "a8w4_mx"
+                mx_mode = Slot.of("a8w4_mx")
             else:
-                mx_mode = abi_mx
-        if p_abi.weight_scale_dtype and mx_mode is None:
-            return None
+                mx_mode = Slot.of(abi_mx) if abi_mx is not None else EMPTY_SLOT
+        if p_abi.weight_scale_dtype and not mx_mode.present:
+            return LookupResult.miss()
     else:
         if not op.dtype:
-            return None
+            return LookupResult.miss()
         dt = dtype_name(op.dtype)
-        mx_mode = dt if dt in _MX_MODES else None
-        dtype_a = "fp8_e4m3" if mx_mode == "mxfp8" else ("fp4_e2m1" if mx_mode == "mxfp4" else dt)
+        mx_mode = Slot.of(dt) if dt in _MX_MODES else EMPTY_SLOT
+        dtype_a = "fp8_e4m3" if mx_mode.value_or("") == "mxfp8" else ("fp4_e2m1" if mx_mode.value_or("") == "mxfp4" else dt)
         dtype_b = dtype_a
-        dtype_c = "bf16" if mx_mode else dt
+        dtype_c = "bf16" if mx_mode.present else dt
         dtype_acc = "int32" if dtype_a == "int8" else "fp32"
 
-    if mx_mode is not None:
+    if mx_mode.present:
         if not is_direct_arch:
-            return None
-        return dtype_a, dtype_b, dtype_c, dtype_acc, mx_mode
+            return LookupResult.miss()
+        return LookupResult.hit((dtype_a, dtype_b, dtype_c, dtype_acc, mx_mode))
 
     if dtype_a != dtype_b:
-        return None
+        return LookupResult.miss()
     allowed_acc = _LEGACY_OPERAND_ACC.get((dtype_a, dtype_b))
     if allowed_acc is None and is_direct_arch:
         allowed_acc = _DIRECT_ONLY_OPERAND_ACC.get((dtype_a, dtype_b))
     if allowed_acc is None:
-        return None
-    if dtype_c not in _ALLOWED_OUTPUT_BY_ACC.get(allowed_acc, ()):
-        return None
-    return dtype_a, dtype_b, dtype_c, allowed_acc, None
+        return LookupResult.miss()
+    if dtype_c not in _ALLOWED_OUTPUT_BY_ACC.get(allowed_acc, frozenset()):
+        return LookupResult.miss()
+    return LookupResult.hit((dtype_a, dtype_b, dtype_c, allowed_acc, EMPTY_SLOT))
 
 
 def build_catlass_problem_from_op(
@@ -345,27 +405,27 @@ def build_catlass_problem_from_op(
     *,
     layer_geometry: ResolvedLayerGeometry,
     arch_id: str,
-) -> CatlassProblem | None:
+) -> LookupResult[CatlassProblem]:
     """Build a single-source K2 ``CatlassProblem`` directly from ``OpSpec`` + ``ResolvedLayerGeometry``.
 
     Reads exact matrix dimensions from ``op.local_shape`` (with ``layer_geometry.hidden_size``
     fallback for 2D projections verified by FLOP conservation) and precision strictly from
-    ``op.precision_abi`` / ``op.dtype`` with zero ``op.metadata`` alias guessing.
+    ``op.precision_abi`` / ``op.dtype``.
     """
     if not isinstance(layer_geometry, ResolvedLayerGeometry):
         raise ModelingError("catlass_layer_geometry_required")
-    arch_norm = str(arch_id or "").strip()
+    arch_norm = arch_id.strip()
     is_direct_arch = arch_norm in DIRECT_MATRIX_ARCH_IDS
     is_legacy_arch = arch_norm in LEGACY_MATRIX_ARCH_IDS
     if not (is_direct_arch or is_legacy_arch):
-        return None
+        return LookupResult.miss()
     if op.source_boundary == "call" or op.link_bytes or op.vector_ops or op.family in _GROUPED_MATRIX_FAMILIES:
-        return None
+        return LookupResult.miss()
     if op.layer >= 0 and op.layer != layer_geometry.layer_index:
-        return None
+        return LookupResult.miss()
 
     shape = tuple(int(dim) for dim in op.local_shape)
-    actual_flops = sum(flops for _, flops in (op.matrix_flops or ((op.dtype, op.flops or 0.0),)))
+    actual_flops = sum(entry.flops for entry in op.matrix_flops_typed) if op.matrix_flops_typed else op.flops
     if len(shape) == _MATRIX_SHAPE_RANK and min(shape) > 0:
         m, n, k = shape
     elif (
@@ -376,16 +436,16 @@ def build_catlass_problem_from_op(
     ):
         m, n, k = shape[0], shape[1], layer_geometry.hidden_size
     else:
-        return None
+        return LookupResult.miss()
 
     if actual_flops != 2 * m * n * k:
-        return None
+        return LookupResult.miss()
 
     precisions = _resolve_op_catlass_precisions(op, is_direct_arch=is_direct_arch)
-    if precisions is None:
-        return None
-    dtype_a, dtype_b, dtype_c, dtype_acc, mx_mode = precisions
-    return CatlassProblem(
+    if not precisions.found:
+        return LookupResult.miss()
+    dtype_a, dtype_b, dtype_c, dtype_acc, mx_mode = precisions.value
+    return LookupResult.hit(CatlassProblem(
         m=m,
         n=n,
         k=k,
@@ -398,10 +458,13 @@ def build_catlass_problem_from_op(
         c_id=f"{op.op_id}:c",
         has_bias=False,
         mx_mode=mx_mode,
-    )
+    ))
 
 
-def should_elide_l1_reload(prev_addr, prev_coord, next_addr, next_coord, enable_l1_resident) -> bool:
+def should_elide_l1_reload(
+    prev_addr: str, prev_coord: tuple[int, ...], next_addr: str, next_coord: tuple[int, ...],
+    enable_l1_resident: bool,
+) -> bool:
     return bool(enable_l1_resident and prev_addr == next_addr and prev_coord == next_coord)
 
 
@@ -456,7 +519,7 @@ def streamk_partition(b_tot: int, g_k: int, c_aic: int) -> StreamKPartition:
     return StreamKPartition(b_sk, b_tot - b_sk, k_base, k_rem, tuple(intervals), tuple(counts))
 
 
-def grouped_start_cores(groups: Iterable[int], n: int, tm: int, tn: int, cores: int):
+def grouped_start_cores(groups: Iterable[int], n: int, tm: int, tn: int, cores: int) -> Iterator[tuple[int, int, int]]:
     if min(n, tm, tn, cores) < 1:
         raise ModelingError("catlass_grouped_geometry_invalid")
     start = 0
@@ -502,7 +565,7 @@ def resolve_catlass_cube_mode(spec: CatlassKernelSpec) -> str:
             raise ModelingError("catlass_mx_requires_ascend950")
         if acc != "fp32":
             raise ModelingError(f"catlass_operand_accumulator_unsupported:{a}:{b}:{acc}")
-        if spec.prologue_b == A8W4_PROLOGUE_B:
+        if spec.prologue_b.value_or("") == A8W4_PROLOGUE_B:
             if a not in _MX_FP8_DTYPES or b not in _MX_FP4_DTYPES:
                 raise ModelingError("catlass_a8w4_operand_representation_invalid")
             return "mxfp8"
@@ -511,7 +574,7 @@ def resolve_catlass_cube_mode(spec: CatlassKernelSpec) -> str:
         if a in _MX_FP4_DTYPES and b in _MX_FP4_DTYPES:
             return "mxfp4"
         raise ModelingError(f"catlass_mx_operand_pair_unsupported:{a}:{b}")
-    if spec.prologue_b == A8W4_PROLOGUE_B:
+    if spec.prologue_b.value_or("") == A8W4_PROLOGUE_B:
         raise ModelingError("catlass_a8w4_requires_mx_scale")
     expected_acc = _LEGACY_OPERAND_ACC.get((a, b))
     if expected_acc is None and modern:
@@ -532,11 +595,11 @@ def _validate_policy_contract(
         if spec.dispatch_policy != "MmadPingpongMutex":
             raise ModelingError("catlass_mutex_dispatch_policy_required")
     if name == "catlass.a5_simt":
-        if spec.simt_thread_block_dim is None or spec.dispatch_policy not in {
+        if not spec.simt_thread_block_dim.present or spec.dispatch_policy not in {
             "MatmulGatherScatterSimt", "tla_dsl", FINALIZE_ROUTING_POLICY,
         }:
             raise ModelingError("catlass_simt_dispatch_policy_required")
-    elif spec.simt_thread_block_dim is not None:
+    elif spec.simt_thread_block_dim.present:
         raise ModelingError("catlass_simt_thread_block_unexpected")
     expected_policy = {
         "catlass.basic_pingpong": pingpong,
@@ -547,7 +610,7 @@ def _validate_policy_contract(
         "catlass.evg": pingpong,
         "catlass.grouped_slice_m": pingpong,
         "catlass.grouped_mx_swiglu_mx_quant": "MmadMx",
-        "catlass.mx_matmul": "MmadA8W4Mx" if spec.prologue_b == A8W4_PROLOGUE_B else "MmadMx",
+        "catlass.mx_matmul": "MmadA8W4Mx" if spec.prologue_b.value_or("") == A8W4_PROLOGUE_B else "MmadMx",
         "catlass.full_load_a_gather_scatter": GATHER_SCATTER_FULL_LOAD_A,
     }.get(name)
     if expected_policy is not None and spec.dispatch_policy != expected_policy:
@@ -573,8 +636,8 @@ def _validate_policy_contract(
     )
     if bool(spec.mx_scale_group) != mx_required:
         raise ModelingError("catlass_scale_specialization_required")
-    if spec.prologue_a is not None or (
-        spec.prologue_b is not None and not (name == "catlass.mx_matmul" and spec.prologue_b == A8W4_PROLOGUE_B)
+    if spec.prologue_a.present or (
+        spec.prologue_b.present and not (name == "catlass.mx_matmul" and spec.prologue_b.value_or("") == A8W4_PROLOGUE_B)
     ):
         raise ModelingError("catlass_prologue_unsupported")
     if spec.epilogue_kind == "grouped_swiglu_mx_quant":
@@ -586,7 +649,7 @@ def _validate_policy_contract(
                 or dtype_name(spec.dtype_c) not in _MX_FP8_DTYPES):
             raise ModelingError("catlass_grouped_swiglu_requires_fp8_operands_and_output")
     elif spec.dispatch_policy == FINALIZE_ROUTING_POLICY:
-        if not p.groups or p.indices is None:
+        if not p.groups or not p.indices.present:
             raise ModelingError("catlass_finalize_routing_requires_grouped_indices")
         if (dtype_name(spec.dtype_a) not in _MX_FP8_DTYPES
                 or dtype_name(spec.dtype_b) not in _MX_FP8_DTYPES
@@ -594,7 +657,7 @@ def _validate_policy_contract(
             raise ModelingError("catlass_finalize_routing_requires_fp8_mx_and_fp32_output")
     elif spec.dispatch_policy not in GATHER_SCATTER_POLICIES:
         acc, out = dtype_name(spec.dtype_acc), dtype_name(spec.dtype_c)
-        if out not in _ALLOWED_OUTPUT_BY_ACC.get(acc, ()):
+        if out not in _ALLOWED_OUTPUT_BY_ACC.get(acc, frozenset()):
             raise ModelingError(f"catlass_output_dtype_unsupported:{acc}:{out}")
 
 
@@ -615,13 +678,13 @@ def _validate_a8w4_prologue(spec: CatlassKernelSpec, p: CatlassProblem, datapath
         if len(lanes) != _SUBBLOCK_COUNT:
             raise ModelingError(f"catlass_a8w4_requires_two_subblocks:{aic}")
         for lane in lanes:
-            datapath.route("ub", "l1", A8W4_EXPANDED_B_DTYPE, (lane, aic))
+            datapath.route("ub", "l1", A8W4_EXPANDED_B_DTYPE, Slot.of((lane, aic)))
 
 
 def _validate_mx_spec(spec: CatlassKernelSpec, p: CatlassProblem, datapath: DatapathCapabilitySpec) -> None:
     name = spec.template_id
-    a8w4 = spec.prologue_b == A8W4_PROLOGUE_B
-    if spec.mx_scale_group != MX_SCALE_GROUP or spec.scale_layout != MX_SCALE_LAYOUT or spec.l1_scale_factor_k < 1:
+    a8w4 = spec.prologue_b.value_or("") == A8W4_PROLOGUE_B
+    if spec.mx_scale_group != MX_SCALE_GROUP or spec.scale_layout.value_or("") != MX_SCALE_LAYOUT or spec.l1_scale_factor_k < 1:
         raise ModelingError("catlass_mx_scale_geometry_invalid")
     if spec.layout_c != "RowMajor":
         raise ModelingError(f"catlass_mx_layout_c_unsupported:{spec.layout_c}")
@@ -631,12 +694,12 @@ def _validate_mx_spec(spec: CatlassKernelSpec, p: CatlassProblem, datapath: Data
             or spec.stages[2] + spec.stages[3] + spec.has_bias > _MX_EVENT_LIMIT):
         raise ModelingError("catlass_mx_event_ids_exhausted")
     cube_mode = resolve_catlass_cube_mode(spec)
-    if p.mx_mode == "a8w4_mx" and not a8w4:
+    if p.mx_mode.value_or("") == "a8w4_mx" and not a8w4:
         raise ModelingError("catlass_a8w4_prologue_required")
-    if p.mx_mode in {"mxfp8", "mxfp4"} and (a8w4 or p.mx_mode != cube_mode):
+    if p.mx_mode.value_or("") in {"mxfp8", "mxfp4"} and (a8w4 or p.mx_mode.value != cube_mode):
         raise ModelingError("catlass_mx_mode_operand_mismatch")
     arch = datapath.compute_arch.declared
-    if arch is None or not arch.supports_native("matrix", cube_mode, "fp32"):
+    if not arch.present or not arch.value.supports_native("matrix", cube_mode, Slot.of("fp32")):
         raise unmodeled(name, f"catlass_native_mx_mode_unsupported:{cube_mode}")
     if a8w4:
         _validate_a8w4_prologue(spec, p, datapath)
@@ -662,19 +725,21 @@ def validate_catlass_spec(spec: CatlassKernelSpec, p: CatlassProblem, datapath: 
         raise ModelingError("catlass_ring_depths_invalid")
     if any(len(s) != _MATRIX_SHAPE_RANK or min(s) < 1 for s in (spec.l1_tile_shape, spec.l0_tile_shape)):
         raise ModelingError("catlass_tile_shape_invalid")
-    if spec.l1_tile_shape[:2] != spec.l0_tile_shape[:2] or spec.l0_tile_shape[-1] > spec.l1_tile_shape[-1]:
+    m, n, k = spec.l1_tile_shape
+    micro_m, micro_n, micro_k = spec.l0_tile_shape
+    if (m, n) != (micro_m, micro_n) or micro_k > k:
         raise ModelingError("catlass_l1_l0_tile_mismatch")
-    if spec.simt_thread_block_dim is not None:
+    if spec.simt_thread_block_dim.present:
         if not modern or datapath.simt_ub_carveout_bytes <= 0:
             raise unmodeled(name, "catlass_simt_capability_missing")
-        dims = spec.simt_thread_block_dim
+        dims = spec.simt_thread_block_dim.value
         limit = SIMT_CATLASS_MAX_THREADS if spec.dispatch_policy == "MatmulGatherScatterSimt" else SIMT_TLA_MAX_THREADS
         if len(dims) != _MATRIX_SHAPE_RANK or min(dims) < 1 or prod(dims) > limit or not spec.aiv_budget:
             raise ModelingError("catlass_simt_thread_block_invalid")
     _validate_policy_contract(spec, p, modern)
     indexed = spec.dispatch_policy in GATHER_SCATTER_POLICIES
     finalize_routing = spec.dispatch_policy == FINALIZE_ROUTING_POLICY
-    if (p.indices is not None or p.physical_m is not None) and not (indexed or finalize_routing):
+    if (p.indices.present or p.physical_m.present) and not (indexed or finalize_routing):
         raise ModelingError("catlass_indexed_operands_require_gather_scatter")
     if indexed:
         if p.has_bias or spec.has_bias or p.groups:
@@ -687,13 +752,9 @@ def validate_catlass_spec(spec: CatlassKernelSpec, p: CatlassProblem, datapath: 
         if (spec.layout_a, spec.layout_b, spec.layout_c) != ("RowMajor",) * _MATRIX_SHAPE_RANK:
             raise ModelingError("catlass_gather_scatter_requires_row_major")
     else:
-        for field_name in ("dtype_a", "dtype_b", "dtype_c", "dtype_acc"):
-            if dtype_name(getattr(spec, field_name)) != dtype_name(getattr(p, field_name)):
-                raise ModelingError(f"catlass_spec_problem_{field_name}_mismatch")
-        if bool(spec.has_bias) != bool(p.has_bias):
-            raise ModelingError("catlass_spec_problem_bias_mismatch")
+        validate_operand_precisions(spec, p)
     if spec.dispatch_policy == GATHER_SCATTER_FULL_LOAD_A and (
-        name != "catlass.full_load_a_gather_scatter" or spec.simt_thread_block_dim is not None
+        name != "catlass.full_load_a_gather_scatter" or spec.simt_thread_block_dim.present
         or not full_load_a_eligible(p, datapath) or spec.l1_tile_shape[-1] != p.k or not spec.aiv_budget
     ):
         raise ModelingError("catlass_full_load_a_geometry_invalid")
@@ -701,7 +762,10 @@ def validate_catlass_spec(spec: CatlassKernelSpec, p: CatlassProblem, datapath: 
         raise ModelingError("catlass_unit_flag_requires_single_l0c_stage")
     if spec.dispatch_policy == "MmadPingpongMutex" and sum(spec.stages) + 2 * spec.has_bias > MAX_MUTEX_IDS:
         raise ModelingError("catlass_mutex_ids_exhausted")
-    if name == "catlass.basic_pingpong" and (len(set(spec.stages[:-1])) != 1 or spec.stages[-1] != 1):
+    l1a_depth, l1b_depth, l0a_depth, l0b_depth, l0c_depth = spec.stages
+    if name == "catlass.basic_pingpong" and (
+        len({l1a_depth, l1b_depth, l0a_depth, l0b_depth}) != 1 or l0c_depth != 1
+    ):
         raise ModelingError("catlass_pingpong_requires_common_stage_count")
     if spec.swizzle_offset < 1 or spec.swizzle_direction not in {"Zn", "Nz"}:
         raise ModelingError("catlass_swizzle_geometry_invalid")
@@ -718,27 +782,44 @@ def validate_catlass_spec(spec: CatlassKernelSpec, p: CatlassProblem, datapath: 
         raise ModelingError("catlass_epilogue_requires_aiv")
     if spec.epilogue_kind in {"evg_ub", "grouped_swiglu_mx_quant"} and not datapath.has_l0c_to_ub:
         raise unmodeled(name, "catlass_direct_epilogue_requires_l0c_to_ub")
-    if p.mx_mode is not None:
-        if p.mx_mode not in _MX_MODES:
-            raise ModelingError(f"catlass_mx_mode_unknown:{p.mx_mode}")
+    if p.mx_mode.present:
+        if p.mx_mode.value not in _MX_MODES:
+            raise ModelingError(f"catlass_mx_mode_unknown:{p.mx_mode.value}")
         if not spec.mx_scale_group:
             raise ModelingError("catlass_scale_specialization_required")
     if spec.mx_scale_group:
         _validate_mx_spec(spec, p, datapath)
     else:
-        if spec.scale_layout is not None or spec.l1_scale_factor_k != 0:
+        if spec.scale_layout.present or spec.l1_scale_factor_k != 0:
             raise ModelingError("catlass_mx_scale_geometry_invalid")
         resolve_catlass_cube_mode(spec)
-        if spec.simt_thread_block_dim is None:
+        if not spec.simt_thread_block_dim.present:
             arch = datapath.compute_arch.declared
             a, b, acc = dtype_name(spec.dtype_a), dtype_name(spec.dtype_b), dtype_name(spec.dtype_acc)
-            if arch is not None and arch.has_native_modes() and not (
-                arch.supports_native("matrix", a, acc) and arch.supports_native("matrix", b, acc)
+            if arch.present and arch.value.has_native_modes() and not (
+                arch.value.supports_native("matrix", a, Slot.of(acc))
+                and arch.value.supports_native("matrix", b, Slot.of(acc))
             ):
                 raise unmodeled(name, f"catlass_native_matrix_mode_unsupported:{a}:{b}:{acc}")
 
 
-def _workspace_bytes(template_id, p, tile, aic, split, policy, epilogue):
+def validate_operand_precisions(spec: CatlassKernelSpec, p: CatlassProblem) -> None:
+    for field_name, declared, supplied in (
+        ("dtype_a", spec.dtype_a, p.dtype_a),
+        ("dtype_b", spec.dtype_b, p.dtype_b),
+        ("dtype_c", spec.dtype_c, p.dtype_c),
+        ("dtype_acc", spec.dtype_acc, p.dtype_acc),
+    ):
+        if dtype_name(declared) != dtype_name(supplied):
+            raise ModelingError(f"catlass_spec_problem_{field_name}_mismatch")
+    if bool(spec.has_bias) != bool(p.has_bias):
+        raise ModelingError("catlass_spec_problem_bias_mismatch")
+
+
+def _workspace_bytes(
+    template_id: str, p: CatlassProblem, tile: tuple[int, int, int], aic: int, split: int,
+    policy: str, epilogue: str,
+) -> int:
     m, n, _ = tile
     acc = packed_bytes(p.m * p.n, p.dtype_acc)
     if epilogue == "evg_gm":
@@ -754,18 +835,19 @@ def _workspace_bytes(template_id, p, tile, aic, split, policy, epilogue):
     return 0
 
 
-def _paired_aiv(spec, datapath, owner):
-    candidates = tuple(aiv for aiv in dict(datapath.aic_aiv_pairs).get(owner, ()) if aiv < spec.aiv_budget)
+def _paired_aiv(spec: CatlassKernelSpec, datapath: DatapathCapabilitySpec, owner: int) -> int:
+    pairs = dict(datapath.aic_aiv_pairs)
+    candidates = tuple(aiv for aiv in pairs.get(owner, ()) if aiv < spec.aiv_budget)
     if not candidates:
         raise ModelingError(f"catlass_epilogue_owner_unpaired:{owner}")
     return candidates[0]
 
 
-def _is_simt_matrix(spec):
-    return spec.simt_thread_block_dim is not None and spec.dispatch_policy != FINALIZE_ROUTING_POLICY
+def _is_simt_matrix(spec: CatlassKernelSpec) -> bool:
+    return spec.simt_thread_block_dim.present and spec.dispatch_policy != FINALIZE_ROUTING_POLICY
 
 
-def _scale(spec, elements, *, l1=False):
+def _scale(spec: CatlassKernelSpec, elements: int, *, l1: bool = False) -> int:
     if not spec.mx_scale_group:
         return 0
     if l1:
@@ -773,18 +855,18 @@ def _scale(spec, elements, *, l1=False):
     return ceil_div(elements, MX_SCALE_GROUP)
 
 
-def _compute_b(spec):
-    return A8W4_EXPANDED_B_DTYPE if spec.prologue_b == A8W4_PROLOGUE_B else dtype_name(spec.dtype_b)
+def _compute_b(spec: CatlassKernelSpec) -> str:
+    return A8W4_EXPANDED_B_DTYPE if spec.prologue_b.value_or("") == A8W4_PROLOGUE_B else dtype_name(spec.dtype_b)
 
 
-def _cube_dtype(spec):
+def _cube_dtype(spec: CatlassKernelSpec) -> str:
     return resolve_catlass_cube_mode(spec)
 
 
-def _visitor_buffers(spec, tm, tn):
+def _visitor_buffers(spec: CatlassKernelSpec, tm: int, tn: int) -> tuple[LiveBufferSpec, ...]:
     nodes = evg_order(spec.evg_tree)
     alias = {node.node_id: "accumulator" if node.kind == "acc_load" else node.node_id for node in nodes}
-    ends = defaultdict(int)
+    ends: defaultdict[str, int] = defaultdict(int)
     for index, node in enumerate(nodes, 1):
         for source in node.inputs:
             ends[alias[source]] = max(ends[alias[source]], index + 1)
@@ -817,7 +899,7 @@ def _axis_tile_counts(extent: int, tile: int) -> tuple[tuple[int, int], ...]:
     return tuple(out)
 
 
-def _total_issued_ops(spec, p, datapath) -> int:
+def _total_issued_ops(spec: CatlassKernelSpec, p: CatlassProblem, datapath: DatapathCapabilitySpec) -> int:
     """Compute exact total issued Cube FLOPs across full and tail microtiles."""
     if _is_simt_matrix(spec):
         return 0
@@ -850,8 +932,10 @@ def _total_issued_ops(spec, p, datapath) -> int:
     return total
 
 
-def solve_catlass_tile(spec, problem, datapath, *, memory_view=None, die=0):
-    p = matrix_problem(problem)
+def solve_catlass_tile(
+    spec: CatlassKernelSpec, p: CatlassProblem, datapath: DatapathCapabilitySpec, *,
+    memory_view: Slot[AdmissionMemoryView] = EMPTY_SLOT, die: int = 0,
+) -> TileSolution:
     validate_catlass_spec(spec, p, datapath)
     tm, tn, tk = spec.l1_tile_shape
     lm, ln, lk = spec.l0_tile_shape
@@ -876,7 +960,7 @@ def solve_catlass_tile(spec, problem, datapath, *, memory_view=None, die=0):
         buffers += (LiveBufferSpec("bias", "l1", packed_bytes(tn, bias_dtype), 0, 1, owner_kind="aic"),)
     if spec.evg_tree:
         buffers += _visitor_buffers(spec, tm, tn)
-    if spec.prologue_b == A8W4_PROLOGUE_B:
+    if spec.prologue_b.value_or("") == A8W4_PROLOGUE_B:
         buffers += (LiveBufferSpec(
             "packed_and_decompressed_b", "ub", A8W4_PROLOGUE_UB_SLOT_BYTES, 0, 1,
             owner_kind="aiv", slots=slots[1],
@@ -902,7 +986,7 @@ def solve_catlass_tile(spec, problem, datapath, *, memory_view=None, die=0):
         ub_bytes = ub_gmm + ub_idx + ub_logit + ub_logit * brcb_lanes
         buffers += (LiveBufferSpec("finalize_routing_ub", "ub", ub_bytes, 0, 1, owner_kind="aiv"),)
     if simt:
-        threads = prod(spec.simt_thread_block_dim)
+        threads = prod(spec.simt_thread_block_dim.value)
         pinned = spec.dispatch_policy == "MatmulGatherScatterSimt"
         ub_bytes = GATHER_SCATTER_SIMT_UB_BYTES if pinned else packed_bytes(threads, spec.dtype_acc)
         buffers += (LiveBufferSpec("simt_kernel_ub", "ub", ub_bytes, 0, 1, owner_kind="aiv"),)
@@ -911,9 +995,9 @@ def solve_catlass_tile(spec, problem, datapath, *, memory_view=None, die=0):
                                    0, 1, owner_kind="aiv"),)
         for core in range(min(spec.aic_budget, g_m * g_n)):
             lane = _paired_aiv(spec, datapath, core)
-            datapath.route("l0c", "ub", spec.dtype_acc, (core, lane), (tm, tn))
+            datapath.route("l0c", "ub", spec.dtype_acc, Slot.of((core, lane)), Slot.of((tm, tn)))
             if p.k <= GATHER_SCATTER_AIV_MAX_K:
-                datapath.route("ub", "l1", spec.dtype_a, (lane, core))
+                datapath.route("ub", "l1", spec.dtype_a, Slot.of((lane, core)))
     if spec.epilogue_kind == "finalize_routing":
         eff_g_n = len(finalize_routing_column_slices(p.n, tn, spec.aic_budget))
     elif spec.epilogue_kind == "grouped_swiglu_mx_quant":
@@ -924,7 +1008,7 @@ def solve_catlass_tile(spec, problem, datapath, *, memory_view=None, die=0):
         owners = min(spec.aic_budget, g_m * eff_g_n)
         for aic in range(owners):
             datapath.route("l0c", "ub", dtype_name(spec.dtype_acc),
-                           (aic, _paired_aiv(spec, datapath, aic)), (tm, tn))
+                           Slot.of((aic, _paired_aiv(spec, datapath, aic))), Slot.of((tm, tn)))
     work_items = (
         p.m * ceil_div(p.n, SIMT_WARP_SIZE)
         if spec.dispatch_policy == "MatmulGatherScatterSimt"
@@ -936,13 +1020,13 @@ def solve_catlass_tile(spec, problem, datapath, *, memory_view=None, die=0):
         work_items, ceil_div(work_items, owner_budget),
         buffers, logical_flops=2 * p.m * p.n * p.k,
         issued_flops=_total_issued_ops(spec, p, datapath),
-        uses_simt=spec.simt_thread_block_dim is not None,
+        uses_simt=spec.simt_thread_block_dim.present,
         native_mode=_cube_dtype(spec), owner_axis="aiv" if simt else "aic",
     )
     return solve_template_tile(datapath, spec.template_id, candidate, state=memory_view, die=die)
 
 
-def _issued_ops(m, n, k, spec, datapath):
+def _issued_ops(m: int, n: int, k: int, spec: CatlassKernelSpec, datapath: DatapathCapabilitySpec) -> int:
     if spec.mx_scale_group:
         k = ceil_div(k, MX_BASEK_FACTOR) * MX_BASEK_FACTOR
     native = next((wave for wave in datapath.subtile_wave if wave.native_mode == _cube_dtype(spec)), None)
@@ -954,44 +1038,45 @@ def _issued_ops(m, n, k, spec, datapath):
 
 
 def enumerate_catlass_specs(
-    problem: CatlassProblem | Mapping, datapath: DatapathCapabilitySpec, *,
+    p: CatlassProblem, datapath: DatapathCapabilitySpec, *,
     template_ids: Iterable[str] = CATLASS_TEMPLATE_IDS,
     l1_tiles: Iterable[tuple[int, int, int]] = DEFAULT_L1_TILES,
-    l0_tiles: Iterable[tuple[int, int, int]] | None = None,
-    stage_options: Iterable[tuple[int, int, int, int, int]] | None = None,
+    l0_tiles: Slot[Iterable[tuple[int, int, int]]] = EMPTY_SLOT,
+    stage_options: Slot[Iterable[tuple[int, int, int, int, int]]] = EMPTY_SLOT,
     swizzle_offsets: Iterable[int] = DEFAULT_SWIZZLE_OFFSETS,
     evg_tree: tuple[EvgVisitorNode, ...] = (),
     simt_variants: Iterable[str] = ("MatmulGatherScatterSimt", "tla_dsl", FINALIZE_ROUTING_POLICY),
     simt_thread_blocks: Iterable[tuple[int, int, int]] = (DEFAULT_SIMT_BLOCK,),
-    aic_budget: int | None = None, aiv_budget: int | None = None,
+    aic_budget: Slot[int] = EMPTY_SLOT, aiv_budget: Slot[int] = EMPTY_SLOT,
     enable_unit_flag: bool = False, enable_l1_resident: bool = False,
 ) -> tuple[CatlassKernelSpec, ...]:
     """Return every feasible specialization of the caller's finite search space."""
-    p = matrix_problem(problem)
-    aic = datapath.aic_count if aic_budget is None else aic_budget
-    aiv = datapath.aiv_count if aiv_budget is None else aiv_budget
+    aic = aic_budget.value_or(datapath.aic_count)
+    aiv = aiv_budget.value_or(datapath.aiv_count)
     if not (1 <= aic <= datapath.aic_count and 0 <= aiv <= datapath.aiv_count):
         raise ModelingError("catlass_core_budget_invalid")
-    stage_options = None if stage_options is None else tuple(stage_options)
+    stages_override = Slot.of(tuple(stage_options.value)) if stage_options.present else EMPTY_SLOT
     swizzle_offsets = tuple(swizzle_offsets)
     simt_variants, simt_thread_blocks = tuple(simt_variants), tuple(simt_thread_blocks)
-    l0_tiles = None if l0_tiles is None else tuple(l0_tiles)
+    micro_tiles_override = Slot.of(tuple(l0_tiles.value)) if l0_tiles.present else EMPTY_SLOT
     tiles = tuple(l1_tiles)
     if any(len(tile) != _MATRIX_SHAPE_RANK or min(tile) < 1 for tile in tiles):
         raise ModelingError("catlass_tile_shape_invalid")
     modern = datapath.arch_id in DIRECT_MATRIX_ARCH_IDS
     dt_a, dt_b = dtype_name(p.dtype_a), dtype_name(p.dtype_b)
-    is_mx_problem = bool(p.mx_mode) or dt_a in {"mxfp8", "mxfp4"} or dt_b in {"mxfp8", "mxfp4"}
-    is_a8w4_problem = p.mx_mode == "a8w4_mx" or (
-        p.mx_mode is None and is_mx_problem and dt_a in _MX_FP8_DTYPES and dt_b in _MX_FP4_DTYPES
+    is_mx_problem = bool(p.mx_mode.value_or("")) or dt_a in {"mxfp8", "mxfp4"} or dt_b in {"mxfp8", "mxfp4"}
+    is_a8w4_problem = p.mx_mode.value_or("") == "a8w4_mx" or (
+        not p.mx_mode.present and is_mx_problem and dt_a in _MX_FP8_DTYPES and dt_b in _MX_FP4_DTYPES
     )
-    output = {}
+    output: dict[CatlassKernelSpec, bool] = {}
+    default_swizzles: tuple[tuple[CatlassSwizzle, int], ...] = (("Zn", 1),)
     for name in template_ids:
         if name not in _CATLASS_SYMBOLS:
             raise ModelingError(f"catlass_template_unknown:{name}")
         if name == "catlass.evg" and not evg_tree:
             continue
-        swizzles = tuple(product(("Zn", "Nz"), swizzle_offsets)) if name == "catlass.swizzle" else (("Zn", 1),)
+        directions: tuple[CatlassSwizzle, ...] = ("Zn", "Nz")
+        swizzles = tuple(product(directions, swizzle_offsets)) if name == "catlass.swizzle" else default_swizzles
         simt = name == "catlass.a5_simt"
         policies = simt_variants if simt else ({
             "catlass.full_load_a_gather_scatter": GATHER_SCATTER_FULL_LOAD_A,
@@ -1009,39 +1094,45 @@ def enumerate_catlass_specs(
             mx = name in {"catlass.mx_matmul", "catlass.grouped_mx_swiglu_mx_quant"} or policy == FINALIZE_ROUTING_POLICY
             if bool(p.groups) != grouped or (mx != is_mx_problem):
                 continue
-            scheduler = name.removeprefix("catlass.") if name in {"catlass.streamk", "catlass.multi_core_splitk"} else (
-                "grouped_slice_m" if grouped else "dataparallel"
-            )
+            scheduler: CatlassScheduler
+            if name == "catlass.streamk":
+                scheduler = "streamk"
+            elif name == "catlass.multi_core_splitk":
+                scheduler = "multi_core_splitk"
+            else:
+                scheduler = "grouped_slice_m" if grouped else "dataparallel"
             a8w4 = name == "catlass.mx_matmul" and policy == "MmadA8W4Mx"
-            epilogues = {
+            epilogues_by_template: dict[str, tuple[CatlassEpilogue, ...]] = {
                 "catlass.evg": ("evg_gm", "evg_ub") if datapath.has_l0c_to_ub else ("evg_gm",),
                 "catlass.grouped_mx_swiglu_mx_quant": ("grouped_swiglu_mx_quant",),
-            }.get(name, ("finalize_routing",) if policy == FINALIZE_ROUTING_POLICY else ("none",))
+            }
+            epilogues = epilogues_by_template.get(name, ("finalize_routing",) if policy == FINALIZE_ROUTING_POLICY else ("none",))
             for l1, raw_stages, (direction, offset) in product(
-                tiles, (default_stages,) if stage_options is None else stage_options, swizzles,
+                tiles, stages_override.value_or((default_stages,)), swizzles,
             ):
                 tm, tn, tk = l1
                 if policy == GATHER_SCATTER_FULL_LOAD_A:
                     tk = p.k
                     l1 = (tm, tn, tk)
-                micro_tiles = l0_tiles if l0_tiles is not None else ((tm, tn, min(tk, DEFAULT_L0_PANEL_K)),)
+                micro_tiles = micro_tiles_override.value_or(((tm, tn, min(tk, DEFAULT_L0_PANEL_K)),))
                 splits = range(2, min(aic, ceil_div(p.k, tk)) + 1) if scheduler == "multi_core_splitk" else (1,)
                 stages = raw_stages
+                a_depth, b_depth, l0a_depth, l0b_depth, l0c_depth = raw_stages
                 if policy == GATHER_SCATTER_FULL_LOAD_A:
-                    stages = (1, *raw_stages[1:])
+                    stages = (1, b_depth, l0a_depth, l0b_depth, l0c_depth)
                 if name == "catlass.basic_pingpong":
-                    depth = min(raw_stages[:-1])
+                    depth = min(a_depth, b_depth, l0a_depth, l0b_depth)
                     stages = (depth, depth, depth, depth, 1)
                 for l0, split, epilogue, block in product(
-                    micro_tiles, splits, epilogues, simt_thread_blocks if simt else (None,),
+                    micro_tiles, splits, epilogues, tuple(Slot.of(block) for block in simt_thread_blocks) if simt else (EMPTY_SLOT,),
                 ):
                     refs = tuple(ref for ref in CATLASS_SOURCE_REFS if ref.symbol in (*_CATLASS_SYMBOLS[name], "Ascend950"))
                     spec = CatlassKernelSpec(
                         name, "Ascend950" if modern else "AtlasA2", policy,
                         p.dtype_a, p.dtype_b, p.dtype_c, p.dtype_acc,
                         "RowMajor", "ColumnMajor" if a8w4 else "RowMajor", "RowMajor",
-                        None, A8W4_PROLOGUE_B if a8w4 else None,
-                        MX_SCALE_GROUP if mx else 0, MX_SCALE_LAYOUT if mx else None,
+                        EMPTY_SLOT, Slot.of(A8W4_PROLOGUE_B) if a8w4 else EMPTY_SLOT,
+                        MX_SCALE_GROUP if mx else 0, Slot.of(MX_SCALE_LAYOUT) if mx else EMPTY_SLOT,
                         (A8W4_L1_SCALE_FACTOR_K if a8w4 else 1) if mx else 0,
                         l1, l0, stages, p.has_bias, enable_unit_flag, enable_l1_resident, scheduler,
                         split, offset, direction,
@@ -1052,7 +1143,8 @@ def enumerate_catlass_specs(
                     )
                     try:
                         solve_catlass_tile(spec, p, datapath)
-                    except ModelingError:
-                        continue
-                    output[spec] = None
+                    except ModelingError as exc:
+                        _LOGGER.debug("CATLASS candidate rejected %s: %s", spec, exc)
+                    else:
+                        output[spec] = True
     return tuple(output)

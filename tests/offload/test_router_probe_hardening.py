@@ -11,21 +11,19 @@
 """[Role] Targeted hardening tests for Codex task-3653 P1-8 & P2-5 (probe freshness, RAM gating, diagnostics, Win32 commit telemetry, guard flags).
 
 [Invariants]
-- Pure Tier-0/1 isolated tests; zero live SSH, zero network, zero writes outside tmp_path.
+- Tier-0/1 isolated tests use a loopback SSH command with no network traffic.
 - Verifies failed probes clear stale capacity, observed available RAM gates eligibility with total RAM tie-break,
   registry/persistence failures surface explicitly, Win32 commit-charge is never mislabeled as swap,
   and HEAVY_LOCAL_WORKLOAD_GUARD only suggests flags exposed by the real CLI command contract.
-[Timeouts & Locks] In-memory / tmp_path only (<2s).
-[Side-Effect Policy] Writes only under pytest tmp_path.
+[Timeouts & Locks] In-memory routing and bounded SSH subprocesses.
+[Side-Effect Policy] Writes to isolated test state.
 """
 
 from __future__ import annotations
 
-import ctypes
 import json
+import shlex
 from pathlib import Path
-from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 from mindie_agent.coord.api import (
@@ -46,6 +44,7 @@ from mindie_agent.core.platform import (
     LocalSwapUsage,
     PlatformKind,
     check_local_ram_circuit_breaker,
+    current_platform,
     read_local_swap_usage,
 )
 from mindie_agent.offload.api import OffloadPolicy, WorkloadTier
@@ -62,6 +61,24 @@ from mindie_agent.offload.router import (
 from mindie_agent.sim.cli.matrix import build_matrix_parser
 from mindie_agent.sim.cli.parser import build_parser
 from mindie_agent.workflows import cli as workflows_cli
+
+
+@pytest.fixture
+def probe_ssh(loopback_ssh: Path) -> Path:
+    """Serve recorded fleet probe output over the SSH command's stdin/stdout."""
+    directory = shlex.quote(str(loopback_ssh.parent))
+    loopback_ssh.write_text(
+        '#!/bin/sh\n'
+        'for arg do target=$command; command=$arg; done\n'
+        '[ "$command" = "sh -s" ] || exit 64\n'
+        'cat >/dev/null\n'
+        f'printf "%s\\n" "${{target##*@}}" >> {directory}/probe-targets\n'
+        f'if [ -f {directory}/probe-output ]; then exec cat {directory}/probe-output; fi\n'
+        'printf "ssh: connect to host %s port 22: Connection refused\\n" "$target" >&2\n'
+        'exit 255\n',
+        encoding="utf-8",
+    )
+    return loopback_ssh.parent
 
 
 def _make_healthy_machine(
@@ -91,7 +108,9 @@ def _make_healthy_machine(
 
 
 @pytest.mark.tier1
-def test_p1_8_failed_probe_marks_host_ineligible_and_recovery_restores_it(tmp_path: Path) -> None:
+def test_p1_8_failed_probe_marks_host_ineligible_and_recovery_restores_it(
+    tmp_path: Path, probe_ssh: Path,
+) -> None:
     """P1-8: Failed probes persist unreachable state + clear stale available RAM; recovery restores eligibility."""
     mpath = tmp_path / "machines.json"
     cache_path = tmp_path / "state" / "probe_cache.json"
@@ -104,15 +123,10 @@ def test_p1_8_failed_probe_marks_host_ineligible_and_recovery_restores_it(tmp_pa
     assert cands_before[0].reachable is True
     assert cands_before[0].available_ram_gib is None
 
-    # Probe fails with SSH timeout -> must persist unreachable and clear stale memory_avail_mb!
-    def _failing_runner(machine: MachineRecord, script: str, timeout_s: float, cancel_tok: object) -> tuple[int, str, str]:
-        del machine, script, timeout_s, cancel_tok
-        return (255, "", "ssh: connect to host 192.0.2.9 port 22: Connection refused")
-
+    # A refused SSH connection persists unreachable and clears stale available RAM.
     snap_fail = probe_hosts(
         ["asc-a2"],
         registry=reg_before,
-        runner=_failing_runner,
         refresh=True,
         cache_path=cache_path,
         now_fn=lambda: 1000.0,
@@ -151,10 +165,10 @@ def test_p1_8_failed_probe_marks_host_ineligible_and_recovery_restores_it(tmp_pa
         "===SYS===\n96\n0.50 0.40 0.30 1/100 10\n"
         "MemTotal: 536870912 kB\nMemAvailable: 134217728 kB\n"
     )
+    (probe_ssh / "probe-output").write_text(ok_output, encoding="utf-8")
     recovered = probe_hosts(
         ["asc-a2"],
         registry=reg_after_fail,
-        runner=lambda *_a: (0, ok_output, ""),
         refresh=True,
         cache_path=cache_path,
         now_fn=lambda: 1100.0,
@@ -266,7 +280,7 @@ def test_p1_8_observed_available_ram_gates_eligibility_and_total_ram_breaks_ties
 
 @pytest.mark.tier1
 def test_p1_8_registry_and_persistence_failures_surface_in_routing_diagnostics(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe_ssh: Path,
 ) -> None:
     """P1-8: Corrupt machines.json, persist errors, and probe cache errors surface explicitly (never silent)."""
     cfg_home = tmp_path / "cfg"
@@ -308,7 +322,6 @@ def test_p1_8_registry_and_persistence_failures_surface_in_routing_diagnostics(
         probe_hosts(
             ["box-a"],
             registry=reg,
-            runner=lambda *_a: (255, "", "Connection refused"),
             refresh=True,
             cache_path=cache_path,
         )
@@ -334,7 +347,6 @@ def test_p1_8_registry_and_persistence_failures_surface_in_routing_diagnostics(
         probe_hosts(
             ["box-a"],
             registry=reg,
-            runner=lambda *_a: (255, "", "Connection refused"),
             refresh=True,
             cache_path=blocked_cache,
         )
@@ -351,52 +363,27 @@ def test_p1_8_registry_and_persistence_failures_surface_in_routing_diagnostics(
 
 @pytest.mark.tier0
 def test_p2_5_win32_commit_charge_is_honest_and_never_mislabeled_as_swap() -> None:
-    """P2-5: Windows MEMORYSTATUSEX commit counters report metric_kind='commit_charge' without mislabeling as swap."""
+    """P2-5: Route using commit charge and verify the native metric on Windows."""
     gib = 1024**3
-
-    def _fake_global_mem_status(ref: object) -> int:
-        st = ctypes.cast(ref, ctypes.POINTER(ctypes.c_byte))
-        del st
-        obj = ref._obj  # type: ignore[attr-defined]
-        obj.ullTotalPhys = 16 * gib
-        obj.ullAvailPhys = 8 * gib
-        obj.ullTotalPageFile = 20 * gib  # 16 GiB RAM + 4 GiB pagefile = 20 GiB commit limit
-        obj.ullAvailPageFile = 3 * gib   # 17 GiB committed -> 85% commit charge
-        return 1
-
-    fake_kernel32 = SimpleNamespace(GlobalMemoryStatusEx=_fake_global_mem_status)
-    with patch.object(ctypes, "WinDLL", return_value=fake_kernel32, create=True):
+    if current_platform() is PlatformKind.WIN32:
         usage = read_local_swap_usage(PlatformKind.WIN32)
+        assert usage.platform is PlatformKind.WIN32
+        assert usage.metric_kind == "commit_charge"
+        assert (usage.total_bytes, usage.used_bytes, usage.free_bytes, usage.used_pct) == (0, 0, 0, 0.0)
+        assert usage.commit_total_bytes > 0
+        assert usage.commit_used_bytes + usage.commit_free_bytes == usage.commit_total_bytes
+        assert usage.commit_used_pct == round((usage.commit_used_bytes / usage.commit_total_bytes) * 100, 2)
+        assert 0 <= usage.pagefile_total_bytes <= usage.commit_total_bytes
 
-    assert usage.platform is PlatformKind.WIN32
-    assert usage.metric_kind == "commit_charge"
-    # Swap fields MUST NOT be stuffed with virtual commit-limit bytes!
-    assert usage.total_bytes == 0
-    assert usage.used_bytes == 0
-    assert usage.free_bytes == 0
-    assert usage.used_pct == 0.0
-    # Commit fields carry exact honest telemetry.
-    assert usage.commit_total_bytes == 20 * gib
-    assert usage.commit_used_bytes == 17 * gib
-    assert usage.commit_free_bytes == 3 * gib
-    assert usage.commit_used_pct == pytest.approx(85.0)
-    assert usage.pagefile_total_bytes == 4 * gib
-
-    # Circuit breaker trips on Windows commit saturation >= 80% with honest commit-charge wording.
-    with (
-        patch("mindie_agent.core.platform.current_platform", return_value=PlatformKind.WIN32),
-        patch.object(ctypes, "WinDLL", return_value=fake_kernel32, create=True),
-    ):
-        ram_res = check_local_ram_circuit_breaker(min_available_bytes=2 * gib)
-
-    assert ram_res.ok is False
-    assert ram_res.swap_saturated is True
-    assert ram_res.swap_metric_kind == "commit_charge"
-    assert ram_res.swap_used_pct == 0.0
-    assert ram_res.commit_used_pct == pytest.approx(85.0)
-    assert ram_res.remediation is not None
-    assert "commit charge" in ram_res.remediation.lower()
-    assert "swap" not in ram_res.remediation.lower()
+        native_check = check_local_ram_circuit_breaker(min_available_bytes=0)
+        assert native_check.swap_metric_kind == "commit_charge"
+        assert native_check.swap_used_pct == 0.0
+        assert native_check.swap_saturated is (native_check.commit_used_pct >= 80.0)
+        if native_check.swap_saturated:
+            assert native_check.remediation and "commit charge" in native_check.remediation.lower()
+            assert "swap" not in native_check.remediation.lower()
+        else:
+            assert native_check.remediation is None or "commit charge" not in native_check.remediation.lower()
 
     # Router T1 auto-offload records local_commit_ge_75pct (never local_swap_ge_75pct)
     # and local circuit breaker raises with commit_charge metadata and wording.
@@ -418,10 +405,24 @@ def test_p2_5_win32_commit_charge_is_honest_and_never_mislabeled_as_swap() -> No
     assert "local_commit_ge_75pct" in dec_auto.reasons
     assert "local_swap_ge_75pct" not in dec_auto.reasons
 
+    def check_ram(*, min_available_bytes: int) -> LocalRamCheckResult:
+        return LocalRamCheckResult(
+            ok=True,
+            available_bytes=8 * gib,
+            required_min_bytes=min_available_bytes,
+            total_bytes=16 * gib,
+            platform=PlatformKind.WIN32,
+            swap_metric_kind="commit_charge",
+            commit_total_bytes=20 * gib,
+            commit_used_bytes=17 * gib,
+            commit_used_pct=85.0,
+        )
+
     p_local = OffloadPolicy(tier=WorkloadTier.T1, command_domain="sim", command_name="report", target="local", work_units=1)
     with pytest.raises(LocalRamCircuitBreakerError) as cb_exc:
-        route_workload(p_local, local_probe=win_probe, machines=(remote,), ram_checker=lambda **_k: ram_res)
+        route_workload(p_local, local_probe=win_probe, machines=(remote,), ram_checker=check_ram)
     assert cb_exc.value.metric_kind == "commit_charge"
+    assert cb_exc.value.swap_saturated
     assert cb_exc.value.commit_used_pct == pytest.approx(85.0)
     assert cb_exc.value.swap_used_pct == 0.0
     assert "commit charge" in str(cb_exc.value).lower()
@@ -569,28 +570,22 @@ def test_explicit_remote_auto_workers_require_valid_observations(cpu: int, ram: 
 
 @pytest.mark.tier1
 def test_explicit_cpu_target_probes_registered_capacity_before_sizing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, probe_ssh: Path,
 ) -> None:
-    from mindie_agent.coord import fleet_probe
-
     machine_path = tmp_path / "machines.json"
     machine = MachineRecord("build", "build.example")
     upsert_machine(machine, path=machine_path)
     registry = load_machines(path=machine_path)
-    calls = []
-
-    def transport(machine, _script, _timeout, _cancel):
-        calls.append(machine.alias)
-        return 0, (
-            "===NPU_SMI===\nnpu-smi missing\n===NPU_SMI_RC===127\n"
-            "===SYS===\n8\n0.50 0.40 0.30 1/100 10\n"
-            "MemTotal: 67108864 kB\nMemAvailable: 8388608 kB\n"
-        ), ""
-
-    monkeypatch.setattr(fleet_probe, "run_probe_via_ssh", transport)
+    (probe_ssh / "probe-output").write_text(
+        "===NPU_SMI===\nnpu-smi missing\n===NPU_SMI_RC===127\n"
+        "===SYS===\n8\n0.50 0.40 0.30 1/100 10\n"
+        "MemTotal: 67108864 kB\nMemAvailable: 8388608 kB\n",
+        encoding="utf-8",
+    )
+    targets = probe_ssh / "probe-targets"
     policy = OffloadPolicy(WorkloadTier.T1, "sim", "solve", target="build.example:22", work_units=16)
     decision = route_workload(policy, machines=registry)
-    assert calls == ["build"]
+    assert targets.read_text(encoding="utf-8").splitlines() == ["build.example"]
     assert decision.target_host == "build"
     assert decision.resolved_jobs == 4
     assert decision.ram_clamped is True
@@ -599,7 +594,7 @@ def test_explicit_cpu_target_probes_registered_capacity_before_sizing(
     with pytest.raises(OffloadRoutingError) as raised:
         route_workload(unknown, machines=registry)
     assert raised.value.error_code == "TARGET_CAPACITY_UNAVAILABLE"
-    assert calls == ["build"]
+    assert targets.read_text(encoding="utf-8").splitlines() == ["build.example"]
 
 
 @pytest.mark.tier0

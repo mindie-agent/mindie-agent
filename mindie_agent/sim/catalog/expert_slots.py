@@ -33,10 +33,21 @@
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Mapping, Sequence
+from types import MappingProxyType
+from typing import TYPE_CHECKING
 
+from mindie_agent.sim.ir.total_values import JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import is_wire_null, wire_array, wire_integer
+from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+from mindie_agent.sim.schema.parallel import ParallelSpec
+
+if TYPE_CHECKING:
+    from .weight_terms import WeightTerm
+
+_EMPTY_ROUTING: Mapping[str, JsonValue] = MappingProxyType({})
 
 ZERO = 0
 ONE = 1
@@ -93,7 +104,7 @@ class ExpertSlotPlan:
         return ids[:base_count], ids[base_count:]
 
 
-def _base_layout(parallel: Any, experts: int, *, padded: bool = False) -> tuple[int, ...]:
+def _base_layout(parallel: ParallelSpec, experts: int, *, padded: bool = False) -> tuple[int, ...]:
     ep = max(ONE, int(parallel.ep))
     if experts <= ZERO:
         raise ModelingError("expert_slot_plan_requires_routed_experts")
@@ -119,33 +130,36 @@ def _base_ids(rank: int, base: int, experts: int, ep: int, *, padded: bool = Fal
 
 
 def expert_slot_plan(
-    model: Any, layer: Any, parallel: Any, *, placement: Any = None,
-    routing: Mapping[str, Any] | None = None,
+    layer: LayerPlan, parallel: ParallelSpec, *, routing: Mapping[str, JsonValue] = _EMPTY_ROUTING,
 ) -> ExpertSlotPlan:
     """Resolve base and extra physical slots for one routed MoE layer."""
-    del model, placement
-    experts = int(getattr(layer, "num_experts", ZERO) or ZERO)
+    experts = layer.num_experts
     ep = max(ONE, int(parallel.ep))
-    routing = dict(routing or {})
     policy = str(routing.get("expert_slot_policy", POLICY_BALANCED))
     if policy not in POLICIES:
         raise ModelingError(f"expert_slot_policy_unsupported:{policy}")
-    extra_total = int(getattr(parallel, "redundant_experts_per_rank", ZERO) or ZERO)
+    extra_total = parallel.redundant_experts_per_rank
     if extra_total < ZERO:
         raise ModelingError("redundant_experts_per_rank_invalid")
     padded_base = extra_total > ZERO
     base = _base_layout(parallel, experts, padded=padded_base)
     if policy == POLICY_EXPLICIT:
-        explicit = routing.get("expert_slot_map")
-        if not isinstance(explicit, Mapping):
+        raw = routing.get("expert_slot_map", JsonNull.NULL)
+        if not isinstance(raw, dict):
             raise ModelingError("explicit_expert_slot_policy_requires_map")
-        raw = explicit.get(int(layer.index), explicit.get(str(layer.index)))
-        if raw is None:
+        rows = raw.get(str(layer.index), JsonNull.NULL)
+        if is_wire_null(rows):
             raise ModelingError(f"explicit_expert_slot_map_missing_layer:{layer.index}")
-        if not isinstance(raw, (list, tuple)) or len(raw) != ep:
+        groups = wire_array(rows, "explicit_expert_slot_map_rank_count_mismatch")
+        if len(groups) != ep:
             raise ModelingError("explicit_expert_slot_map_rank_count_mismatch")
-        ids_by_rank = tuple(tuple(sorted(set(int(item) for item in group)))
-                            for group in raw)
+        ids_by_rank = tuple(
+            tuple(sorted({
+                wire_integer(expert, "explicit_expert_slot_map_expert_invalid")
+                for expert in wire_array(group, "explicit_expert_slot_map_group_invalid")
+            }))
+            for group in groups
+        )
         redundant = tuple(len(ids) - base[rank] for rank, ids in enumerate(ids_by_rank))
         if any(value != extra_total for value in redundant):
             raise ModelingError("explicit_expert_slot_map_redundant_count_mismatch")
@@ -164,8 +178,8 @@ def expert_slot_plan(
             tuple(base_ids_by_rank), tuple(redundant_ids_by_rank),
         )
     if not extra_total:
-        ids = tuple(tuple(_base_ids(rank, count, experts, ep)) for rank, count in enumerate(base))
-        return ExpertSlotPlan(experts, base, (0,) * ep, ids, policy, ids, ((),) * ep)
+        base_ids = tuple(tuple(_base_ids(rank, count, experts, ep)) for rank, count in enumerate(base))
+        return ExpertSlotPlan(experts, base, (0,) * ep, base_ids, policy, base_ids, ((),) * ep)
 
     # Checkpoint experts occupy the first E physical slots. Redundancy appends
     # the first logical experts in ascending order before slicing the EP ranks.
@@ -176,30 +190,30 @@ def expert_slot_plan(
         start, end = rank * slots_per_rank, (rank + 1) * slots_per_rank
         primary_ids.append(tuple(range(start, min(end, experts))))
         redundant_ids.append(tuple(slot % experts for slot in range(max(start, experts), end)))
-    ids = tuple(primary + copies for primary, copies in zip(primary_ids, redundant_ids, strict=True))
+    rank_ids = tuple(primary + copies for primary, copies in zip(primary_ids, redundant_ids, strict=True))
     return ExpertSlotPlan(
-        experts, tuple(map(len, primary_ids)), tuple(map(len, redundant_ids)), ids, policy,
+        experts, tuple(map(len, primary_ids)), tuple(map(len, redundant_ids)), rank_ids, policy,
         tuple(primary_ids), tuple(redundant_ids),
     )
 
 
 def routed_expert_weight_terms(
-    terms: Sequence[Any], slots: ExpertSlotPlan, *, ep_rank: int,
-) -> tuple[Any, ...]:
+    terms: Sequence[WeightTerm], slots: ExpertSlotPlan, *, ep_rank: int,
+) -> tuple[WeightTerm, ...]:
     """Attach resolved base counts, exact expert IDs and runtime-copy terms."""
     if ep_rank < ZERO or ep_rank >= slots.ranks:
         raise ModelingError(f"expert_slot_ep_rank_invalid:{ep_rank}")
     base_count = int(slots.base_slots_by_rank[ep_rank])
     extra = int(slots.redundant_slots_by_rank[ep_rank])
     base_ids, extra_ids = slots.split_expert_ids(ep_rank)
-    result: list[Any] = []
+    result: list[WeightTerm] = []
     for term in terms:
-        if str(getattr(term, "name", "")) in ROUTED_TERMS:
-            result.append(replace(term, resident_count=base_count, expert_ids=base_ids))
+        if term.name in ROUTED_TERMS:
+            result.append(replace(term, resident_count=Slot.of(base_count), expert_ids=base_ids))
             if extra > ZERO:
                 result.append(replace(
                     term, name=f"{term.name}_redundant",
-                    count=extra, resident_count=extra, expert_ids=extra_ids,
+                    count=extra, resident_count=Slot.of(extra), expert_ids=extra_ids,
                     source_owned=False, placement_role="", placement_scope="target"))
         else:
             result.append(term)
@@ -218,7 +232,7 @@ SUPPORTED_FUSED_MC2_LEVELS = frozenset({
 })
 
 
-def _normalize_arch_family(raw_arch: str | None) -> str:
+def _normalize_arch_family(raw_arch: str) -> str:
     low = str(raw_arch or "").strip().lower()
     if low in {"a5", "arch35", "dav_3510"}:
         return "a5"
@@ -229,20 +243,22 @@ def _normalize_arch_family(raw_arch: str | None) -> str:
     return ""
 
 
-def _model_is_latent_moe(model) -> bool:
+def _model_is_latent_moe(model: ModelSpec) -> bool:
     """Literal upstream ``routed_expert_hidden_size is not None`` + latent check."""
-    facts = dict(getattr(model, "catalog_facts", ()) or ())
-    if facts.get("routed_expert_hidden_size") is not None:
-        return True
+    for name, value in reversed(model.catalog_facts):
+        if name == "routed_expert_hidden_size":
+            if not is_wire_null(value):
+                return True
+            break
     return any(
-        int(getattr(p, "expert_latent_size", 0) or 0) > 0
-        for p in getattr(model, "layer_plans", ())
-        if getattr(p, "ffn", "") == "moe"
+        p.expert_latent_size > 0
+        for p in model.layer_plans
+        if p.ffn == "moe"
     )
 
 
 def _shared_expert_fusion_block_reason(
-    arch_norm: str, model, *, tp: int = 1, enable_shared_expert_dp: bool = False,
+    arch_norm: str, model: ModelSpec, *, tp: int = 1, enable_shared_expert_dp: bool = False,
 ) -> str:
     """Upstream ``ascend_config.py:1118-1145`` & ``shared_experts.py:216-253`` guards."""
     del tp, enable_shared_expert_dp
@@ -251,26 +267,26 @@ def _shared_expert_fusion_block_reason(
     if _model_is_latent_moe(model):
         return "latent_moe_routed_expert_hidden_size"
     moe_plans = [
-        p for p in getattr(model, "layer_plans", ())
-        if getattr(p, "ffn", "") == "moe"
+        p for p in model.layer_plans
+        if p.ffn == "moe"
     ]
-    if not any(int(getattr(p, "num_shared_experts", 0) or 0) > 0 for p in moe_plans):
+    if not any(p.num_shared_experts > 0 for p in moe_plans):
         return "no_shared_expert"
-    if any(bool(getattr(p, "shared_expert_gate", False)) for p in moe_plans):
+    if any(p.shared_expert_gate for p in moe_plans):
         return "shared_expert_gate_unsupported"
     if any(
-        float(getattr(p, "swiglu_shared_limit", 0.0) or 0.0)
-        not in {0.0, float(getattr(p, "swiglu_limit", 0.0) or 0.0)}
+        p.swiglu_shared_limit
+        not in {0.0, p.swiglu_limit}
         for p in moe_plans
     ):
         return "shared_activation_mismatch"
     from mindie_agent.sim.catalog.ops import effective_linear_method
     from mindie_agent.sim.catalog.quant import projection_quant
 
-    model_quant = getattr(model, "quant", None)
-    if model_quant is not None:
+    if model.quant.present:
+        model_quant = model.quant.value
         for p in moe_plans:
-            if not int(getattr(p, "num_shared_experts", 0) or 0):
+            if not p.num_shared_experts:
                 continue
             lq = projection_quant(model_quant, p)
             r_method = effective_linear_method(lq, "routed_expert")
@@ -284,20 +300,21 @@ def _shared_expert_fusion_block_reason(
 
 def resolve_moe_route_policy(
     *,
-    arch: str | None,
-    model,
-    requested_fused_mc2: int | None,
+    arch: str,
+    model: ModelSpec,
+    requested_fused_mc2: Slot[int],
     requested_mso: bool,
     tp: int = 1,
     enable_shared_expert_dp: bool = False,
     strict_level3: bool = False,
     mega_moe_requested: bool = False,
-) -> dict[str, object]:
+) -> JsonObject:
     """Resolve upstream-faithful ``enable_fused_mc2`` vs MSO mutex and level-3 legality."""
-    if requested_fused_mc2 is not None:
-        if isinstance(requested_fused_mc2, bool) or int(requested_fused_mc2) not in SUPPORTED_FUSED_MC2_LEVELS:
-            raise ModelingError(f"invalid_enable_fused_mc2:{requested_fused_mc2!r}")
-        raw_level: int | None = int(requested_fused_mc2)
+    if requested_fused_mc2.present:
+        requested_level = requested_fused_mc2.value
+        if isinstance(requested_level, bool) or requested_level not in SUPPORTED_FUSED_MC2_LEVELS:
+            raise ModelingError(f"invalid_enable_fused_mc2:{requested_level!r}")
+        raw_level = requested_level
     else:
         raw_level = None
 
@@ -344,8 +361,8 @@ def resolve_moe_route_policy(
                 shared_fusion = True
 
     return {
-        "requested_enable_fused_mc2": raw_level,
-        "effective_enable_fused_mc2": effective_level,
+        "requested_enable_fused_mc2": raw_level if raw_level is not None else JsonNull.NULL,
+        "effective_enable_fused_mc2": effective_level if effective_level is not None else JsonNull.NULL,
         "requested_multistream_overlap_shared_expert": bool(requested_mso),
         "effective_multistream_overlap_shared_expert": bool(effective_mso),
         "megamoe_shared_expert_fusion": bool(shared_fusion),

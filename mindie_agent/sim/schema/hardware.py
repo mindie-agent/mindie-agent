@@ -24,15 +24,15 @@
 from __future__ import annotations
 
 import hashlib
-import json
-import math
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Any
+from typing import TypeAlias
+
+from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 
 from .common import ModelingError, _positive_float
 from .compute_arch import ComputeArchSpec
@@ -41,14 +41,19 @@ from .device_input import (
     DispatchSyncSpec,
     MemoryAccessSpec,
     SubtileWaveSpec,
+    TransferChannels,
 )
 from .hardware_links import (
     _LINK_BANDWIDTH_KEYS,
     GBPS_TO_BYTES_PER_MS,
-    Link,
     _link_bandwidth,
 )
+from .hardware_links import (
+    Link as Link,
+)
 from .invocation import InvocationTiming
+from .json_codec import FrozenJsonMapping, FrozenJsonValue, freeze_json
+from .json_wire import JsonNull, JsonObject, JsonValue, encode_json, is_wire_null, project_json
 from .parallel import DieIndex, GlobalRank, ParallelSpec, RankCoord, ReplicaLocalRank
 from .physical_mechanisms import (
     PhysicalMechanismSpec,
@@ -78,44 +83,34 @@ _QUANTITY_SCOPES = {
 }
 
 
-def _channel_scope_map(
-    transfer_channels: Mapping[str, Any] | Sequence[tuple[str, Any]],
-) -> dict[str, str]:
-    entries = (
-        transfer_channels.items()
-        if isinstance(transfer_channels, Mapping)
-        else transfer_channels
-    )
-    scopes: dict[str, str] = {}
-    for channel_name, raw_items in entries:
-        record = dict(raw_items) if isinstance(raw_items, (Mapping, Sequence)) else {}
-        raw_scope = record.get("scope")
-        if raw_scope is not None:
-            scopes[str(channel_name)] = str(raw_scope).strip().lower()
-    return scopes
+ChannelRecords: TypeAlias = Mapping[str, JsonObject] | TransferChannels
 
 
-def _is_host_or_dma_link(
-    link: Link,
-    channel_scopes: Mapping[str, str] | None = None,
-) -> bool:
-    scope = str(link.scope or "").strip().lower()
-    if not scope and channel_scopes is not None:
-        scope = channel_scopes.get(str(link.channel), "")
+def transfer_channel_records(channels: ChannelRecords) -> dict[str, JsonObject]:
+    if isinstance(channels, Mapping):
+        return dict(channels)
+    return {name: dict(entries) for name, entries in channels}
+
+
+def _is_host_or_dma_link(link: Link, channel_scopes: Mapping[str, str]) -> bool:
+    scope = link.scope.value if link.scope.present else channel_scopes.get(link.channel, "")
     if scope in _HOST_DMA_SCOPES:
         return True
-    channel = str(link.channel or "").strip().lower()
-    return any(tag in channel for tag in _HOST_DMA_CHANNEL_TAGS)
+    return any(tag in link.channel.lower() for tag in _HOST_DMA_CHANNEL_TAGS)
 
 
 def _induced_links_for(
     links: Sequence[Link],
     selected_ranks: AbstractSet[GlobalRank],
     *,
-    transfer_channels: Mapping[str, Any] | Sequence[tuple[str, Any]] = (),
+    transfer_channels: TransferChannels = (),
 ) -> tuple[Link, ...]:
     selected = {int(rank) for rank in selected_ranks}
-    channel_scopes = _channel_scope_map(transfer_channels) if transfer_channels else {}
+    channel_scopes = {
+        name: scope.strip().lower()
+        for name, record in transfer_channel_records(transfer_channels).items()
+        if isinstance(scope := record.get("scope"), str)
+    }
     induced: list[Link] = []
     for link in links:
         kept = tuple(int(member) for member in link.members if int(member) in selected)
@@ -146,7 +141,7 @@ def _induced_links_for(
     return tuple(induced)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Device:
     rank: int
     memory_bytes: int
@@ -162,7 +157,7 @@ class Device:
     service_modes: tuple[tuple[str, tuple[str, float]], ...] = ()
     work_units: tuple[tuple[str, str], ...] = ()
     kernel_invocations: tuple[tuple[str, InvocationTiming], ...] = ()
-    store_queues: tuple[tuple[str, tuple[tuple[str, float], ...]], ...] = ()
+    store_queues: tuple[tuple[str, tuple[tuple[str, float | str], ...]], ...] = ()
     compute_arch: ComputeArchSpec = field(default_factory=ComputeArchSpec)
     linked_rate_overrides: tuple[str, ...] = ()
     instruction_mode_overrides: tuple[str, ...] = ()
@@ -175,19 +170,19 @@ class Device:
     root_complex_id: str = DEFAULT_ROOT_COMPLEX_ID
     simt_ub_carveout_bytes: int = 0
     subtile_wave: tuple[SubtileWaveSpec, ...] = ()
-    dispatch_sync: DispatchSyncSpec | None = None
+    dispatch_sync: Slot[DispatchSyncSpec] = EMPTY_SLOT
     hbm_rw_alpha: float = 0.0
-    hbm_read_bytes_per_s: float | None = None
-    hbm_write_bytes_per_s: float | None = None
-    memory_access: MemoryAccessSpec | None = None
-    observed_aicore_freq_mhz: float | None = None
+    hbm_read_bytes_per_s: Slot[float] = EMPTY_SLOT
+    hbm_write_bytes_per_s: Slot[float] = EMPTY_SLOT
+    memory_access: Slot[MemoryAccessSpec] = EMPTY_SLOT
+    observed_aicore_freq_mhz: Slot[float] = EMPTY_SLOT
 
     @property
     def capability(self) -> ComputeArchSpec:
         return self.compute_arch
 
     @property
-    def resource_signature(self) -> tuple[Any, ...]:
+    def resource_signature(self) -> tuple[Hashable, ...]:
         """Hashable physical identity without rank/node/package labels."""
         arch = self.compute_arch
         return (self.sku, self.arch_family, self.memory_bytes, self.compute_peaks,
@@ -199,10 +194,10 @@ class Device:
                       for name, timing in self.kernel_invocations),
                 self.store_queues,
                 arch.preset,
-                arch.clock_hz,
+                arch.clock_hz.entries,
                 tuple((item.name, item.unit, item.owner_axis, item.per_owner_rate,
-                       item.scale_with, item.resource, item.clock_hz,
-                       item.cycles_per_unit)
+                       item.scale_with.entries, item.resource.entries, item.clock_hz.entries,
+                       item.cycles_per_unit.entries)
                       for item in arch.instruction_services),
                 tuple((item.name, item.bits, item.roles, item.alignment_bytes)
                       for item in arch.representations),
@@ -236,20 +231,21 @@ class Device:
         return self.compute_units
 
     def peak(self, dtype: str) -> float:
-        return matrix_peak(dtype, self.compute_peaks, self.compute_peak_aliases, self.compute_arch)
+        return matrix_peak(dtype, self.compute_peaks, self.compute_peak_aliases, Slot.of(self.compute_arch))
 
     def units(self, resource: str) -> int:
         declared = dict(self.resource_units)
         if resource in declared:
             return declared[resource]
-        if resource == "l2" and (
-            "l2" in dict(self.buffer_units) or "l2" in dict(self.buffers)
-        ):
-            return dict(self.buffer_units).get("l2", 1)
+        if resource == "l2":
+            buffer_units = dict(self.buffer_units)
+            if "l2" in buffer_units or "l2" in dict(self.buffers):
+                return buffer_units.get("l2", 1)
         return self.compute_units
 
     def pool_units(self, pool: str) -> int:
-        return dict(self.buffer_units).get(pool, self.compute_units)
+        units = dict(self.buffer_units)
+        return units.get(pool, self.compute_units)
 
     def owner_count(self, resource: str) -> int:
         """Owners of ``resource`` on this device (never a package total)."""
@@ -285,17 +281,18 @@ class Device:
         except KeyError as exc:
             raise ModelingError(f"device_quantity_scope_unknown:{quantity}") from exc
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         derived_rates = {s.name for s in self.compute_arch.instruction_services
                          if s.has_linked_supply
                          and s.name not in self.linked_rate_overrides}
         derived_modes = {s.name for s in self.compute_arch.instruction_services
-                         if s.resource and s.name not in self.instruction_mode_overrides}
-        declared_pipes = {s.name: s.resource for s in self.compute_arch.instruction_services}
+                         if s.resource.present and s.resource.value and s.name not in self.instruction_mode_overrides}
+        declared_pipes = {s.name: s.resource.value for s in self.compute_arch.instruction_services
+                          if s.resource.present}
         derived_units = {s.name for s in self.compute_arch.instruction_services
                          if s.has_linked_supply
                          and s.name not in self.instruction_unit_overrides}
-        result = {"rank": self.rank, "memory_bytes": self.memory_bytes,
+        result: JsonObject = {"rank": self.rank, "memory_bytes": self.memory_bytes,
                   "compute_peaks": dict(self.compute_peaks),
                   "rates": {k: v for k, v in self.rates if k not in derived_rates},
                   "buffers": dict(self.buffers), "compute_units": self.compute_units,
@@ -325,58 +322,136 @@ class Device:
             result["simt_ub_carveout_bytes"] = self.simt_ub_carveout_bytes
         if self.subtile_wave:
             result["subtile_wave"] = [spec.to_dict() for spec in self.subtile_wave]
-        if self.dispatch_sync is not None:
-            result["dispatch_sync"] = self.dispatch_sync.to_dict()
+        if self.dispatch_sync.present:
+            result["dispatch_sync"] = self.dispatch_sync.value.to_dict()
         if self.hbm_rw_alpha:
             result["hbm_rw_alpha"] = self.hbm_rw_alpha
-        if self.hbm_read_bytes_per_s is not None:
-            result["hbm_read_bytes_per_s"] = self.hbm_read_bytes_per_s
-        if self.hbm_write_bytes_per_s is not None:
-            result["hbm_write_bytes_per_s"] = self.hbm_write_bytes_per_s
-        if self.memory_access is not None:
-            result["memory_access"] = self.memory_access.to_dict()
-        if self.observed_aicore_freq_mhz is not None:
-            result["observed_aicore_freq_mhz"] = self.observed_aicore_freq_mhz
+        if self.hbm_read_bytes_per_s.present:
+            result["hbm_read_bytes_per_s"] = self.hbm_read_bytes_per_s.value
+        if self.hbm_write_bytes_per_s.present:
+            result["hbm_write_bytes_per_s"] = self.hbm_write_bytes_per_s.value
+        if self.memory_access.present:
+            result["memory_access"] = self.memory_access.value.to_dict()
+        if self.observed_aicore_freq_mhz.present:
+            result["observed_aicore_freq_mhz"] = self.observed_aicore_freq_mhz.value
             # The serialized supplies already use this clock.
-            result["aicore_freq_mhz"] = self.observed_aicore_freq_mhz
+            result["aicore_freq_mhz"] = self.observed_aicore_freq_mhz.value
         return result
 
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "arch_family": encode(self.arch_family),
+            "buffer_units": encode(self.buffer_units),
+            "buffers": encode(self.buffers),
+            "compute_arch": encode(self.compute_arch),
+            "compute_peak_aliases": encode(self.compute_peak_aliases),
+            "compute_peaks": encode(self.compute_peaks),
+            "compute_units": encode(self.compute_units),
+            "dispatch_sync": encode(self.dispatch_sync),
+            "hbm_read_bytes_per_s": encode(self.hbm_read_bytes_per_s),
+            "hbm_rw_alpha": encode(self.hbm_rw_alpha),
+            "hbm_write_bytes_per_s": encode(self.hbm_write_bytes_per_s),
+            "instruction_mode_overrides": encode(self.instruction_mode_overrides),
+            "instruction_unit_overrides": encode(self.instruction_unit_overrides),
+            "kernel_invocations": encode(self.kernel_invocations),
+            "launch_us": encode(self.launch_us),
+            "linked_rate_overrides": encode(self.linked_rate_overrides),
+            "memory_access": encode(self.memory_access),
+            "memory_bytes": encode(self.memory_bytes),
+            "node": encode(self.node),
+            "observed_aicore_freq_mhz": encode(self.observed_aicore_freq_mhz),
+            "package": encode(self.package),
+            "physical_mechanisms": encode(self.physical_mechanisms),
+            "rank": encode(self.rank),
+            "rates": encode(self.rates),
+            "resource_units": encode(self.resource_units),
+            "root_complex_id": encode(self.root_complex_id),
+            "service_modes": encode(self.service_modes),
+            "simt_ub_carveout_bytes": encode(self.simt_ub_carveout_bytes),
+            "sku": encode(self.sku),
+            "store_queues": encode(self.store_queues),
+            "subtile_wave": encode(self.subtile_wave),
+            "work_units": encode(self.work_units),
+        }
 
-@dataclass(frozen=True)
-class PhysicalRankMap:
-    """Logical placement order and the node inventory indexed by physical rank."""
 
+def _device_placement_key(device: Device) -> tuple[int, int, int, str]:
+    # Device provenance can contain mappings. Placement labels are immutable
+    # and are sufficient for hashing while equality still compares the devices.
+    return device.rank, device.node, device.package, device.sku
+
+
+_EMPTY_SOURCE = FrozenJsonMapping()
+_FrozenOptions: TypeAlias = tuple[tuple[str, FrozenJsonValue], ...]
+_FrozenChannels: TypeAlias = tuple[tuple[str, _FrozenOptions], ...]
+
+
+def _freeze_options(entries: Sequence[tuple[str, JsonValue]]) -> _FrozenOptions:
+    return tuple((key, freeze_json(value)) for key, value in entries)
+
+
+def _thaw_options(entries: _FrozenOptions) -> tuple[tuple[str, JsonValue], ...]:
+    return tuple((key, project_json(value)) for key, value in entries)
+
+
+def _json_hash_key(value: FrozenJsonValue) -> Hashable:
+    if isinstance(value, FrozenJsonMapping):
+        return frozenset((key, _json_hash_key(item)) for key, item in value.items())
+    if isinstance(value, tuple):
+        return tuple(map(_json_hash_key, value))
+    return value
+
+
+def _freeze_channels(channels: TransferChannels) -> _FrozenChannels:
+    return tuple((key, _freeze_options(entries)) for key, entries in channels)
+
+
+def _channel_key(channels: _FrozenChannels) -> Hashable:
+    return tuple(
+        (name, tuple((key, _json_hash_key(value)) for key, value in entries))
+        for name, entries in channels
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _PhysicalRankMapFields:
     parallel: ParallelSpec
     logical_to_physical: tuple[int, ...]
     _inventory: Mapping[int, Device] = field(repr=False)
-    _links: tuple[Link, ...] = field(default=(), repr=False, compare=False)
-    _transfer_channels: tuple[tuple[str, tuple[tuple[str, object], ...]], ...] = field(
-        default=(), repr=False, compare=False,
-    )
-    _die_index_by_rank: Mapping[int, DieIndex] = field(
-        init=False, repr=False, compare=False,
-    )
-    _physical_to_logical: Mapping[int, int] = field(
-        init=False, repr=False, compare=False,
-    )
+    _die_index_by_rank: Mapping[int, DieIndex] = field(repr=False)
+    _physical_to_logical: Mapping[int, int] = field(repr=False)
+    _links: tuple[Link, ...] = field(default=(), repr=False)
+    _channels: _FrozenChannels = field(default=(), repr=False)
 
-    def __post_init__(self) -> None:
-        object.__setattr__(
-            self,
-            "_die_index_by_rank",
-            MappingProxyType({
-                int(rank): DieIndex(idx)
-                for idx, rank in enumerate(self._inventory)
-            }),
+
+@dataclass(frozen=True, slots=True, init=False)
+class PhysicalRankMap(_PhysicalRankMapFields):
+    """Logical placement order and the node inventory indexed by physical rank."""
+
+    def __init__(
+        self, parallel: ParallelSpec, logical_to_physical: tuple[int, ...],
+        _inventory: Mapping[int, Device], _die_index_by_rank: Mapping[int, DieIndex],
+        _physical_to_logical: Mapping[int, int], _links: tuple[Link, ...] = (),
+        _transfer_channels: TransferChannels = (), *, _channels: _FrozenChannels | None = None,
+    ) -> None:
+        _PhysicalRankMapFields.__init__(
+            self, parallel, logical_to_physical,
+            MappingProxyType(dict(_inventory)), MappingProxyType(dict(_die_index_by_rank)),
+            MappingProxyType(dict(_physical_to_logical)), _links,
+            _freeze_channels(_transfer_channels) if _channels is None else _channels,
         )
-        object.__setattr__(
-            self,
-            "_physical_to_logical",
-            MappingProxyType({
-                int(rank): idx
-                for idx, rank in enumerate(self.logical_to_physical)
-            }),
-        )
+
+    def __hash__(self) -> int:
+        return hash((
+            self.parallel, self.logical_to_physical,
+            frozenset((rank, _device_placement_key(device)) for rank, device in self._inventory.items()),
+            frozenset(self._die_index_by_rank.items()), frozenset(self._physical_to_logical.items()),
+            self._links, _channel_key(self._channels),
+        ))
+
+    @property
+    def _transfer_channels(self) -> TransferChannels:
+        return tuple((channel, _thaw_options(entries)) for channel, entries in self._channels)
 
     @property
     def active_ranks(self) -> frozenset[GlobalRank]:
@@ -387,7 +462,7 @@ class PhysicalRankMap:
         active = {int(rank) for rank in self.logical_to_physical}
         return frozenset(
             GlobalRank(int(rank))
-            for rank in self._inventory.keys()
+            for rank in self._inventory
             if int(rank) not in active
         )
 
@@ -416,8 +491,8 @@ class PhysicalRankMap:
         local = self.stage_ranks(replica, stage)
         if not 0 <= lane < len(local):
             raise ModelingError(f"placement_lane_unknown:{lane}")
-        if p.rank_table is not None:
-            for group in p.rank_table:
+        if p.rank_table.present:
+            for group in p.rank_table.value:
                 if local[lane] in group:
                     return tuple(GlobalRank(int(rank)) for rank in group)
             raise ModelingError(f"rank_table_rank_unassigned:{local[lane]}")
@@ -516,10 +591,10 @@ class PhysicalRankMap:
         self,
         selected_ranks: AbstractSet[GlobalRank],
         *,
-        links: Sequence[Link] | None = None,
+        links: Slot[Sequence[Link]] = EMPTY_SLOT,
     ) -> tuple[Link, ...]:
         """Project links onto ``selected_ranks``, rewriting surviving members and endpoints."""
-        source_links = self._links if links is None else links
+        source_links = links.value if links.present else self._links
         return _induced_links_for(
             source_links,
             selected_ranks,
@@ -528,26 +603,65 @@ class PhysicalRankMap:
 
 
 @dataclass(frozen=True)
-class Hardware:
+class _HardwareFields:
     name: str
     dies: tuple[Device, ...]
-    links: tuple[Link, ...] = ()
-    arch_family: str = "generic"
-    hardware_key: str = ""
-    ranks_per_node: int = 1
-    dies_per_package: int = 1
-    sku: str = ""
-    assumptions: tuple[tuple[str, str], ...] = ()
-    transfer_channels: tuple[tuple[str, tuple[tuple[str, object], ...]], ...] = field(
-        default=(), compare=False, repr=False
-    )
-    topology_options: tuple[tuple[str, object], ...] = field(
-        default=(), compare=False, repr=False
-    )
-    source: Mapping[str, object] = field(
-        default_factory=dict, compare=False, repr=False
-    )
-    collective_protocols: tuple[tuple[str, str], ...] = ()
+    links: tuple[Link, ...]
+    arch_family: str
+    hardware_key: str
+    ranks_per_node: int
+    dies_per_package: int
+    sku: str
+    assumptions: tuple[tuple[str, str], ...]
+    collective_protocols: tuple[tuple[str, str], ...]
+    _channels: _FrozenChannels = field(repr=False)
+    _options: _FrozenOptions = field(repr=False)
+    _source: FrozenJsonMapping = field(repr=False)
+
+
+@dataclass(frozen=True, init=False)
+class Hardware(_HardwareFields):
+    def __init__(
+        self, name: str, dies: tuple[Device, ...], links: tuple[Link, ...] = (),
+        arch_family: str = "generic", hardware_key: str = "", ranks_per_node: int = 1,
+        dies_per_package: int = 1, sku: str = "", assumptions: tuple[tuple[str, str], ...] = (),
+        transfer_channels: TransferChannels | None = None,
+        topology_options: tuple[tuple[str, JsonValue], ...] | None = None,
+        source: Mapping[str, JsonValue] | None = None,
+        collective_protocols: tuple[tuple[str, str], ...] = (),
+        *, _channels: _FrozenChannels = (), _options: _FrozenOptions = (),
+        _source: FrozenJsonMapping = _EMPTY_SOURCE,
+    ) -> None:
+        _HardwareFields.__init__(
+            self, name, dies, links, arch_family, hardware_key, ranks_per_node,
+            dies_per_package, sku, assumptions, collective_protocols,
+            _channels if transfer_channels is None else _freeze_channels(transfer_channels),
+            _options if topology_options is None else _freeze_options(topology_options),
+            _source if source is None else FrozenJsonMapping(tuple(
+                (key, freeze_json(value)) for key, value in source.items()
+            )),
+        )
+
+    @property
+    def transfer_channels(self) -> TransferChannels:
+        return tuple((channel, _thaw_options(entries)) for channel, entries in self._channels)
+
+    @property
+    def topology_options(self) -> tuple[tuple[str, JsonValue], ...]:
+        return _thaw_options(self._options)
+
+    @property
+    def source(self) -> Mapping[str, JsonValue]:
+        return MappingProxyType(dict(_thaw_options(tuple(self._source.items()))))
+
+    def __hash__(self) -> int:
+        return hash((
+            self.name, tuple(map(_device_placement_key, self.dies)), self.links, self.arch_family, self.hardware_key,
+            self.ranks_per_node, self.dies_per_package, self.sku, self.assumptions,
+            self.collective_protocols, _channel_key(self._channels),
+            tuple((key, _json_hash_key(value)) for key, value in self._options),
+            _json_hash_key(self._source),
+        ))
 
     @property
     def homogeneous(self) -> bool:
@@ -569,8 +683,8 @@ class Hardware:
         self._require_homogeneous("peak_flops_for")
         return min(device.peak(dtype) for device in self.dies)
 
-    def declared_peak_key(self, dtype: str) -> str | None:
-        return dtype if dtype in dict(self.compute_peaks) else None
+    def declared_peak_key(self, dtype: str) -> Slot[str]:
+        return Slot.of(dtype) if dtype in dict(self.compute_peaks) else EMPTY_SLOT
 
     def package_memory_bytes(self, package: int, *, node: int = 0) -> int:
         """Total HBM in the package with this node-local identity."""
@@ -592,41 +706,43 @@ class Hardware:
         """Declared per-root-complex / host-fabric directional bandwidth ceilings."""
         result: dict[str, float] = {}
         for channel, entries in self.transfer_channels:
-            value = dict(entries).get("node_peak_bw_gbps")
-            if value is not None:
+            record = dict(entries)
+            value = record.get("node_peak_bw_gbps", JsonNull.NULL)
+            if not is_wire_null(value):
                 result[str(channel)] = _positive_float(
                     value, f"transfer_channel_node_peak_invalid:{channel}")
         return result
 
-    def channel_node_peak_bw_gbps(self, channel: str) -> float | None:
+    def channel_node_peak_bw_gbps(self, channel: str) -> Slot[float]:
         """Return the declared root-complex directional ceiling (GB/s)."""
         key = _HOST_CHANNEL_ALIASES.get(str(channel), str(channel))
-        return self.node_peak_bw_gbps.get(key)
+        rates = self.node_peak_bw_gbps
+        return Slot.of(rates[key]) if key in rates else EMPTY_SLOT
 
-    def host_root_complex_ceiling_gbps(self, channel: str) -> float | None:
+    def host_root_complex_ceiling_gbps(self, channel: str) -> Slot[float]:
         """Root-complex directional ceiling (GB/s) for Engine contention rows."""
         return self.channel_node_peak_bw_gbps(channel)
 
-    def host_solo_bw_gbps(self, channel: str) -> float | None:
+    def host_solo_bw_gbps(self, channel: str) -> Slot[float]:
         """Per-die solo endpoint ceiling (GB/s) without idle-die division."""
         key = _HOST_CHANNEL_ALIASES.get(str(channel), str(channel))
-        entries = dict(self.transfer_channels).get(key)
-        if entries is None:
-            return None
-        record = dict(entries)
-        if "effective_uni_bw_gbps" in record and record["effective_uni_bw_gbps"] is None:
-            return None
+        channels = dict(self.transfer_channels)
+        if key not in channels:
+            return EMPTY_SLOT
+        record = dict(channels[key])
+        if "effective_uni_bw_gbps" in record and is_wire_null(record["effective_uni_bw_gbps"]):
+            return EMPTY_SLOT
         limits = [_positive_float(record[k], f"transfer_channel_bw_invalid:{channel}")
                   for k in ("solo_uni_bw_gbps", "solo_effective_uni_bw_gbps")
-                  if record.get(k) is not None]
-        if any(record.get(k) is not None for k in _LINK_BANDWIDTH_KEYS):
+                  if not is_wire_null(record.get(k, JsonNull.NULL))]
+        if any(not is_wire_null(record.get(k, JsonNull.NULL)) for k in _LINK_BANDWIDTH_KEYS):
             _, effective, _ = _link_bandwidth(record, channel)
             limits.append(effective / GBPS_TO_BYTES_PER_MS)
-        return min(limits, default=None)
+        return Slot.of(min(limits)) if limits else EMPTY_SLOT
 
     def effective_host_channel_bw_gbps(
-        self, channel: str, *, active_ranks_on_node: int | None = None,
-    ) -> float | None:
+        self, channel: str, *, active_ranks_on_node: Slot[int] = EMPTY_SLOT,
+    ) -> Slot[float]:
         """Per-rank host channel ceiling; never pre-divides by idle configured dies.
 
         When ``active_ranks_on_node`` is omitted, returns the solo endpoint
@@ -634,15 +750,13 @@ class Hardware:
         perform actual contention without double-derating solo transfers.
         """
         per_die = self.host_solo_bw_gbps(channel)
-        if per_die is None:
-            return None
+        if not per_die.present:
+            return EMPTY_SLOT
         node_peak = self.channel_node_peak_bw_gbps(channel)
-        if node_peak is None:
-            return float(per_die)
-        if active_ranks_on_node is None:
-            return min(float(per_die), float(node_peak))
-        active_ranks = max(1, int(active_ranks_on_node))
-        return min(float(per_die), float(node_peak) / float(active_ranks))
+        if not node_peak.present:
+            return per_die
+        active_ranks = max(1, active_ranks_on_node.value) if active_ranks_on_node.present else 1
+        return Slot.of(min(per_die.value, node_peak.value / active_ranks))
 
     def induced_links_for(self, selected_ranks: AbstractSet[GlobalRank]) -> tuple[Link, ...]:
         """Project hardware links onto ``selected_ranks``."""
@@ -664,18 +778,21 @@ class Hardware:
             parallel,
             active,
             MappingProxyType(inventory),
+            MappingProxyType({rank: DieIndex(index) for index, rank in enumerate(inventory)}),
+            MappingProxyType({rank: index for index, rank in enumerate(active)}),
             _links=self.links,
-            _transfer_channels=self.transfer_channels,
+            _channels=self._channels,
         )
-        if parallel.rank_table is not None:
-            positions = {rank: pos for group in parallel.rank_table for pos, rank in enumerate(group)}
+        if parallel.rank_table.present:
+            rank_table = parallel.rank_table.value
+            positions = {rank: pos for group in rank_table for pos, rank in enumerate(group)}
             unknown = positions.keys() - placement.active_ranks
             if unknown:
                 raise ModelingError(f"rank_table_member_outside_placement:{sorted(unknown)}")
             width = parallel.tp * parallel.pcp
             coordinates = {rank: divmod(index // width, parallel.pp)
                            for index, rank in enumerate(active)}
-            for group in parallel.rank_table:
+            for group in rank_table:
                 domains = {(replica // parallel.dp, stage)
                            for replica, stage in (coordinates[rank] for rank in group)}
                 if len(domains) != 1:
@@ -689,12 +806,13 @@ class Hardware:
 
     @property
     def physical_ranks_per_node(self) -> int:
-        raw_val = dict(self.topology_options).get("physical_ranks_per_node")
+        options = dict(self.topology_options)
+        raw_val = options.get("physical_ranks_per_node", JsonNull.NULL)
         if isinstance(raw_val, (int, float, str)) and not isinstance(raw_val, bool):
             return int(raw_val)
         return int(self.ranks_per_node)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {"name": self.name, "architecture": self.arch_family,
                 "hardware_key": self.hardware_key,
                 "sku": self.sku,
@@ -707,83 +825,69 @@ class Hardware:
                 **({"transfer_channels": {
                     name: dict(items) for name, items in self.transfer_channels}}
                    if self.transfer_channels else {}),
-                **({"source": deepcopy(dict(self.source))} if self.source else {}),
+                **({"source": dict(self.source)} if self.source else {}),
                 **({"collective_protocols": dict(self.collective_protocols)}
                    if self.collective_protocols else {})}
 
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "_channels": encode(self._channels),
+            "_options": encode(self._options),
+            "_source": encode(self._source),
+            "arch_family": encode(self.arch_family),
+            "assumptions": encode(self.assumptions),
+            "collective_protocols": encode(self.collective_protocols),
+            "dies": encode(self.dies),
+            "dies_per_package": encode(self.dies_per_package),
+            "hardware_key": encode(self.hardware_key),
+            "links": encode(self.links),
+            "name": encode(self.name),
+            "ranks_per_node": encode(self.ranks_per_node),
+            "sku": encode(self.sku),
+        }
 
-@dataclass(frozen=True)
+
+@dataclass(frozen=True, slots=True)
 class FrozenHardwareView:
-    """Immutable hardware representation for one evaluation.
+    """A pricing view over the declared devices, with precomputed cache signatures."""
 
-    ``_die_payloads`` holds one ``to_dict()`` result per declared device; the
-    tuple is built during setup and is the only materialization of the mutable
-    ``Device`` mapping in the evaluation.  ``dies`` exposes those same dict
-    objects read-only to pricing/topology code that needs a mapping.
-    """
-
-    identity: str
-    architecture: str
-    hardware_key: str
-    compute_peaks: Mapping[str, float] | None
-    dies: tuple[Mapping[str, Any], ...]
+    machine: Hardware
     die_signatures: tuple[str, ...]
-    signature: tuple
-    homogeneous: bool = True
-    per_placement_compute_peaks: Mapping[int, Mapping[str, float]] = field(default_factory=dict)
+    signature: tuple[str, str, str, tuple[str, ...], str]
 
     @classmethod
     def from_machine(cls, machine: Hardware) -> FrozenHardwareView:
-        payloads: list[Mapping[str, Any]] = []
-        signatures: list[str] = []
-        per_placement_peaks: dict[int, dict[str, float]] = {}
-        for die in machine.dies:
-            payload = die.to_dict()
-            payloads.append(payload)
-            signatures.append(_canonical(payload))
-            per_placement_peaks[int(die.rank)] = dict(die.compute_peaks)
-        identity = str(machine.hardware_key or machine.sku)
-        is_homogeneous = machine.homogeneous
-        if is_homogeneous and machine.dies:
-            peaks: Mapping[str, float] | None = dict(machine.compute_peaks)
-            peaks_sig = _canonical(peaks)
-        else:
-            peaks = None
-            peaks_sig = _canonical({
-                str(rank): rank_peaks
-                for rank, rank_peaks in sorted(per_placement_peaks.items())
-            })
+        signatures = tuple(_canonical(die.to_dict()) for die in machine.dies)
+        peaks = cls._peaks_payload(machine)
+        peak_table = peaks["compute_peaks"] if "compute_peaks" in peaks else peaks["per_placement_compute_peaks"]
         signature = (
-            identity, str(machine.arch_family), str(machine.sku),
-            tuple(signatures), peaks_sig,
+            machine.hardware_key or machine.sku, machine.arch_family, machine.sku,
+            signatures, _canonical(peak_table),
         )
-        return cls(identity=identity, architecture=str(machine.arch_family),
-                   hardware_key=str(machine.hardware_key or machine.sku),
-                   compute_peaks=peaks, dies=tuple(payloads),
-                   die_signatures=tuple(signatures), signature=signature,
-                   homogeneous=is_homogeneous,
-                   per_placement_compute_peaks=per_placement_peaks)
+        return cls(machine, signatures, signature)
 
-    def payload(self) -> dict[str, Any]:
-        """The mapping expected by ``primitive_key`` and topology construction."""
-        if self.compute_peaks is not None:
-            return {"identity": self.identity,
-                    "dies": list(self.dies),
-                    "compute_peaks": dict(self.compute_peaks)}
-        return {"identity": self.identity,
-                "dies": list(self.dies),
-                "per_placement_compute_peaks": {
-                    str(rank): dict(rank_peaks)
-                    for rank, rank_peaks in sorted(self.per_placement_compute_peaks.items())
-                }}
+    @staticmethod
+    def _peaks_payload(machine: Hardware) -> JsonObject:
+        if machine.homogeneous and machine.dies:
+            return {"compute_peaks": dict(machine.compute_peaks)}
+        return {"per_placement_compute_peaks": {
+            str(die.rank): dict(die.compute_peaks) for die in machine.dies
+        }}
+
+    def payload(self) -> JsonObject:
+        """Project the declared devices for the legacy pricing and topology inputs."""
+        return {
+            "identity": self.machine.hardware_key or self.machine.sku,
+            "dies": [die.to_dict() for die in self.machine.dies],
+            **self._peaks_payload(self.machine),
+        }
 
     def digest(self) -> str:
-        return _digest(self.signature)
+        identity, architecture, sku, signatures, peaks = self.signature
+        return hashlib.sha256(_canonical(
+            [identity, architecture, sku, list(signatures), peaks],
+        ).encode("utf-8")).hexdigest()
 
 
-def _canonical(value: Any) -> str:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
-
-
-def _digest(value: Any) -> str:
-    return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
+def _canonical(value: JsonValue) -> str:
+    return encode_json(value, ensure_ascii=True)

@@ -16,11 +16,22 @@
 [Timeouts & Locks] Finite progressive filling over active tasks and units.
 [Side-Effect Policy] Pure arithmetic with bounded value-only memoization; no I/O.
 """
+from __future__ import annotations
+
 import math
-from functools import lru_cache
+from collections.abc import Hashable, Iterable, Mapping
+from typing import Literal, TypeVar
+
+from mindie_agent.core.memo_scope import _bounded_lru_cache as _bounded_lru_cache
+
+_Key = TypeVar("_Key", bound=Hashable)
+_PARTITION_TEMPLATE_CACHE_SIZE = 512
+_OWNERSHIP_CACHE_MAXSIZE = 4096
 
 
-def read_role(roles, aiv=None, *, prefer_generic=False):
+def read_role(
+    roles: Iterable[str], aiv: int | None = None, *, prefer_generic: bool = False
+) -> Literal["mte2", "mte2_aic", "mte2_aiv"]:
     """Select an existing physical read pipe from the declared consumer owner."""
     if prefer_generic and "mte2" in roles:
         return "mte2"
@@ -30,8 +41,8 @@ def read_role(roles, aiv=None, *, prefer_generic=False):
     return ("mte2_aiv" if aiv is not None else "mte2_aic") if split else "mte2"
 
 
-@lru_cache(maxsize=4096)
-def unit_group(index, owners, units):
+@_bounded_lru_cache(maxsize=_OWNERSHIP_CACHE_MAXSIZE)
+def unit_group(index: int, owners: int, units: int) -> tuple[int, ...]:
     """Map an owner's fixed physical partition to another resource's units."""
     if units >= owners and units % owners == 0:
         width = units // owners
@@ -44,25 +55,28 @@ def unit_group(index, owners, units):
 _OWNERSHIP_CACHE_MAXSIZE = 1024
 
 
-@lru_cache(maxsize=_OWNERSHIP_CACHE_MAXSIZE)
-def _full_units(count):
+@_bounded_lru_cache(maxsize=_OWNERSHIP_CACHE_MAXSIZE)
+def _full_units(count: int) -> tuple[int, ...]:
     return tuple(range(count))
 
 
-_ZERO_MASK = 0; _ONE_BIT = 1
+_ZERO_MASK = 0
+_ONE_BIT = 1
 
 
-@lru_cache(maxsize=_OWNERSHIP_CACHE_MAXSIZE)
-def _unit_mask(units):
+@_bounded_lru_cache(maxsize=_OWNERSHIP_CACHE_MAXSIZE)
+def _unit_mask(units: tuple[int, ...]) -> int:
     mask = _ZERO_MASK
     for unit in units:
         mask |= _ONE_BIT << unit
     return mask
 
 
-def _partition_rates(rate, count, caps, placements):
+def _partition_rates(
+    rate: float, count: int, caps: Mapping[_Key, float], placements: Mapping[_Key, tuple[int, ...]]
+) -> dict[_Key, float] | None:
     """Disjoint owner partitions are independent equal-weight resource pools."""
-    groups = {}
+    groups: dict[tuple[int, ...], list[_Key]] = {}
     occupied = _ZERO_MASK
     full_u = None
     full_m = _ZERO_MASK
@@ -107,8 +121,10 @@ def _partition_rates(rate, count, caps, placements):
     return result
 
 
-@lru_cache(maxsize=512)
-def _partition_template(rate, count, signature):
+@_bounded_lru_cache(maxsize=_PARTITION_TEMPLATE_CACHE_SIZE)
+def _partition_template(
+    rate: float, count: int, signature: tuple[tuple[float, tuple[int, ...]], ...]
+) -> tuple[tuple[int, float], ...] | None:
     """Cache pure ordinal arithmetic, never task IDs, work or Engine state.
 
     Keep source order for equal caps and resource-unit tuples. Only disjoint
@@ -121,7 +137,9 @@ def _partition_template(rate, count, signature):
     return None if result is None else tuple(result.items())
 
 
-def _cached_partition_rates(rate, count, caps, placements):
+def _cached_partition_rates(
+    rate: float, count: int, caps: Mapping[_Key, float], placements: Mapping[_Key, tuple[int, ...]]
+) -> dict[_Key, float] | None:
     # Bound retained signature size as well as entry count. Large dynamic
     # cohorts still use exactly the same partition arithmetic without retention.
     if len(caps) > 256:
@@ -132,12 +150,15 @@ def _cached_partition_rates(rate, count, caps, placements):
     return None if result is None else {keys[index]: value for index, value in result}
 
 
-def unit_rates(rate, count, caps, placements):
+def unit_rates(
+    rate: float, count: int, caps: Mapping[_Key, float],
+    placements: Mapping[_Key, tuple[int, ...]],
+) -> dict[_Key, float]:
     """Max-min task rates subject to per-unit capacities and task supply caps."""
     partitioned = _partition_rates(rate, count, caps, placements)
     if partitioned is not None:
         return partitioned
-    weights = {}
+    weights: dict[int, dict[_Key, float]] = {}
     for key in caps:
         units = placements.get(key) or tuple(range(count))
         for unit in units:

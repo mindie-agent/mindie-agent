@@ -8,139 +8,149 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Single internal lowering, causal replay, and projection spine for ``mindie_sim``.
+"""Prepare canonical graph inputs and project sealed step structure.
 
-[Role] Unify stack resolution, graph rewrite, governed operator-family plan
-  dispatch, ``runtime.Engine`` replay, certified primal-dual 5-level ladder
-  optimization (zero ``0.80x`` heuristic scaling), canonical ``graph_id``
-  structure projection, SLA sizing, and topology/P-D sweeps behind one
-  ``PredictionSpine`` class.
-[Invariants] One fixed-step replay creates exactly one ``ExecutionBindings``
-  and one ``CostModel`` via ``EvaluationContext.create``. Governed families
-  execute directly through ``RecipeBook`` + ``FamilyDispatcher`` with zero
-  adapter shims. ``graph_id`` matches ``mindie_sim.structure.build_structure_graph``.
-[Timeouts & Locks] Bounded per-step virtual replay honoring optional
-  ``ReplayOptions.deadline_mono``; no locks or device contexts.
-[Side-Effect Policy] Pure in-memory evaluation; never mutates caller cases.
+[Role] Apply stack contracts, graph rewrites, and operator-family plans before
+  hub evaluation. Project structure from the prepared graph and graph ID.
+[Invariants] Preparation preserves operator occurrence identity and never
+  mutates the caller's case. Device replay is owned by the hub evaluator.
+[Timeouts & Locks] In-memory preparation with no live device contexts.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+import logging
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
-from functools import lru_cache
-from typing import Any
+from dataclasses import replace
+from functools import partial
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Protocol, TypeGuard, runtime_checkable
 
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.core.memo_scope import clear_operation_memos, memoized_operation
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
+from mindie_agent.sim.primitives.schema import PrimitiveTable
+from mindie_agent.sim.schema.case import Case, Software
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.json_codec import FrozenJsonValue
+from mindie_agent.sim.schema.json_wire import JsonObject as WireJsonObject
+from mindie_agent.sim.schema.json_wire import JsonValue as WireJsonValue
+from mindie_agent.sim.schema.json_wire import (
+    PlainJsonValue,
+    WireEncoder,
+    plain_json_value,
+    project_json,
+)
+from mindie_agent.sim.schema.operators import (
+    OpSpec,
+    operator_choice,
+)
+from mindie_agent.sim.schema.parallel import ReshardAction
 from mindie_agent.sim.schema.scenario import DualTrackBoundSummary, ScenarioContract
 from mindie_agent.sim.schema.stack import (
     RecipeLoweringBinding,
     RuntimeQuantPlan,
     StackLoweringPlan,
+    StackTrackSpec,
     compile_selector_lowering_policy,
 )
 from mindie_agent.sim.schema.step import (
-    _LAZY_STRUCTURE,
     EngineStepReceipt,
     FrozenJsonMapping,
     JsonObject,
-    JsonValue,
     LoweringRequest,
-    OperatorSequenceRow,
     OpOccurrence,
     OriginKind,
     ReplayOptions,
     ResolvedBase,
-    ServiceEvaluation,
-    SlaCandidate,
-    SlaEvaluation,
-    SlaRequest,
-    StepEvaluation,
-    StepRequest,
     StructureExport,
     StructureRequest,
     WaveBreakdown,
     WorkItem,
+    WorkUnit,
     _LazyStructureCell,
-    coerce_stream,
-    freeze_json,
     freeze_json_dedup,
-    resolve_arch_family_tag,
     validate_dual_track_bound_chains,
 )
 from mindie_agent.sim.schema.subgraphs import SemanticRegion
 
+from . import mechanism
 from .body_defaults import consume_target_declaration
-from .evaluation import ACTIVE_DEADLINE_MONO, EvaluationContext
-from .graph_analysis import graph_costs
+from .evaluation import Report, ReportValue
 from .mechanism import Geometry
-from .operators.contracts import (
-    OperatorPlanningContext,
-    ResolvedOperator,
-)
-from .operators.recipe_book import recipe_book_from_mapping
-from .operators.registry import (
-    FamilyDispatcher,
-    FamilyRegistry,
-    builtin_family_registry,
-)
-from .program import RecipeBook
-from .results import resolve_operator_kernel_binding
-from .rewrite import ReplayRecipeBook, RewritePipeline, RewrittenStep
-from .streams import MAIN_STREAM, StreamOwners, StreamPlan, bind_stream_owners
+from .ownership import _bounded_lru_cache
+from .rewrite import RewritePipeline, RewrittenStep
+from .streams import StreamOwners, StreamPlan, bind_stream_owners
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.schema.device_input import TransferChannels
+    from mindie_agent.sim.schema.hardware import Device
+    from mindie_agent.sim.schema.hardware_links import Link
+    from mindie_agent.sim.schema.step import StepRequest
+
+    from .frontend.ports import _TransportRecord, _TransportValue
 
 MS_PER_SECOND = 1000.0
 NS_PER_MS = 1_000_000.0
 DEFAULT_OPTIMIZE_TRIALS = 16
+_LOG = logging.getLogger(__name__)
 _DEFAULT_REPLAY = ReplayOptions()
-_PLAN_METADATA_OPTION_KEYS: Mapping[str, frozenset[str]] = {
+_ORIGIN_KINDS: tuple[OriginKind, ...] = ("caller", "stack_profile", "body_default")
+_PLAN_METADATA_OPTION_KEYS: Mapping[str, frozenset[str]] = MappingProxyType({
     "mla_prolog": frozenset({"preprocess_mode"}),
-}
+})
 
 
-@dataclass(frozen=True, slots=True)
 class PreparedStep:
-    """Lowered step carrying executable rank graphs, governed plans, and ``graph_id``."""
+    """Prepared lowering session with a lazily materialized structure digest."""
 
-    graph: RewrittenStep
-    case: Case
-    operators: tuple[ResolvedOperator, ...]
-    graph_id: str
-    structure_payload: JsonObject | None = None
-    scenario_contract: ScenarioContract | None = None
-    runtime_quant_plan: RuntimeQuantPlan | None = None
-    stack_lowering_plan: StackLoweringPlan | None = None
-    semantic_regions: tuple[SemanticRegion, ...] = ()
-    _structure_cell: _LazyStructureCell | None = field(
-        default=None, repr=False, compare=False, kw_only=True, metadata={"wire": False},
+    __slots__ = (
+        "graph", "case", "operators", "_graph_id", "_structure_payload", "scenario_contract",
+        "runtime_quant_plan", "stack_lowering_plan", "semantic_regions", "_structure_cell",
     )
 
-    def __post_init__(self) -> None:
-        if (
-            object.__getattribute__(self, "graph_id") is not _LAZY_STRUCTURE
-            and object.__getattribute__(self, "structure_payload") is not _LAZY_STRUCTURE
-            and object.__getattribute__(self, "_structure_cell") is not None
-        ):
-            object.__setattr__(self, "_structure_cell", None)
+    def __init__(
+        self, graph: RewrittenStep, case: Case, operators: tuple[OpSpec, ...], _graph_id: Slot[str],
+        _structure_payload: Slot[JsonObject] = EMPTY_SLOT,
+        scenario_contract: ScenarioContract | None = None,
+        runtime_quant_plan: RuntimeQuantPlan | None = None,
+        stack_lowering_plan: StackLoweringPlan | None = None,
+        semantic_regions: tuple[SemanticRegion, ...] = (),
+        *, _structure_cell: Slot[_LazyStructureCell] = EMPTY_SLOT,
+    ) -> None:
+        self.graph = graph
+        self.case = case
+        self.operators = operators
+        self._graph_id = _graph_id
+        self._structure_payload = _structure_payload
+        self.scenario_contract = scenario_contract
+        self.runtime_quant_plan = runtime_quant_plan
+        self.stack_lowering_plan = stack_lowering_plan
+        self.semantic_regions = semantic_regions
+        self._structure_cell = _structure_cell
 
-    def __getattribute__(self, name: str) -> object:
-        value = object.__getattribute__(self, name)
-        if value is _LAZY_STRUCTURE and name in ("graph_id", "structure_payload"):
-            cell = object.__getattribute__(self, "_structure_cell")
-            if cell is not None:
-                return cell.graph_id() if name == "graph_id" else cell.structure_payload()
-        return value
+    @property
+    def graph_id(self) -> str:
+        if self._graph_id.present:
+            return self._graph_id.value
+        return self._structure_cell.value.graph_id()
 
-    def __reduce__(self):
+    @property
+    def structure_payload(self) -> Slot[JsonObject]:
+        if self._structure_cell.present:
+            return self._structure_cell.value.structure_payload()
+        return self._structure_payload
+
+    def __reduce__(self) -> tuple[type[PreparedStep], tuple[
+        RewrittenStep, Case, tuple[OpSpec, ...], Slot[str], Slot[JsonObject],
+        ScenarioContract | None, RuntimeQuantPlan | None, StackLoweringPlan | None, tuple[SemanticRegion, ...],
+    ]]:
         return (
             PreparedStep,
             (
                 self.graph,
                 self.case,
                 self.operators,
-                self.graph_id,
+                Slot.of(self.graph_id),
                 self.structure_payload,
                 self.scenario_contract,
                 self.runtime_quant_plan,
@@ -148,6 +158,34 @@ class PreparedStep:
                 self.semantic_regions,
             ),
         )
+
+    def wire_fields(self, encode: WireEncoder) -> WireJsonObject:
+        return {
+            "graph": encode(self.graph),
+            "case": encode(self.case),
+            "operators": encode(self.operators),
+            "graph_id": encode(self.graph_id),
+            "structure_payload": encode(self.structure_payload),
+            "scenario_contract": encode(self.scenario_contract),
+            "runtime_quant_plan": encode(self.runtime_quant_plan),
+            "stack_lowering_plan": encode(self.stack_lowering_plan),
+            "semantic_regions": encode(self.semantic_regions),
+        }
+
+
+@runtime_checkable
+class _SemanticProgram(Protocol):
+    @property
+    def semantic_regions(self) -> Sequence[SemanticRegion]: ...
+
+
+@runtime_checkable
+class _ProgramGraphs(Protocol):
+    def program(self, replica: int, /) -> _SemanticProgram: ...
+
+
+def _has_program(graphs: Mapping[int, tuple[OpSpec, ...]] | None) -> TypeGuard[_ProgramGraphs]:
+    return isinstance(graphs, _ProgramGraphs)
 
 
 def _extract_prepared_semantic_regions(
@@ -164,9 +202,9 @@ def _extract_prepared_semantic_regions(
     if not first_rank.ops:
         return ()
     tg = rewritten.target_graphs
-    if tg is not None and callable(getattr(tg, "program", None)):
+    if _has_program(tg) and callable(tg.program):
         prog = tg.program(first_rank.replica)
-        regions = tuple(getattr(prog, "semantic_regions", ()) or ())
+        regions = tuple(prog.semantic_regions or ()) if isinstance(prog, _SemanticProgram) else ()
         if regions:
             exec_ids = {op.op_id for op in first_rank.ops}
             region_ids = {oid for reg in regions for oid in reg.op_ids}
@@ -194,38 +232,44 @@ def _extract_prepared_semantic_regions(
         parallel=effective_case.runtime.parallel,
         quant_plan=runtime_quant_plan,
         stack_id=eff_stack,
-        scope=eff_scope,  # type: ignore[arg-type]
+        scope=eff_scope,
     )
+
+
+@runtime_checkable
+class _DualTrackReport(Protocol):
+    @property
+    def dual_track_bounds(self) -> DualTrackBoundSummary | None: ...
 
 
 def propagate_receipt_dual_track_bounds(
     receipt: EngineStepReceipt,
     *,
     dual_track_bounds: DualTrackBoundSummary | None = None,
-    ladder_report: Any = None,
+    ladder_report: _DualTrackReport | None = None,
     t_obs_ns: int | None = None,
 ) -> EngineStepReceipt:
     """Attach L0 ``DualTrackBoundSummary`` cleanly onto an immutable ``EngineStepReceipt``."""
     if not isinstance(receipt, EngineStepReceipt):
         raise ModelingError(f"spine_engine_step_receipt_invalid:{type(receipt).__name__}")
-    candidate: Any = dual_track_bounds
-    if candidate is None and ladder_report is not None:
-        candidate = getattr(ladder_report, "dual_track_bounds", None)
-    if candidate is None:
-        candidate = receipt.dual_track_bounds
+    candidate = dual_track_bounds
+    if candidate is None and isinstance(ladder_report, _DualTrackReport):
+        candidate = ladder_report.dual_track_bounds
+    if candidate is None and receipt.dual_track_bounds.present:
+        candidate = receipt.dual_track_bounds.value
     if candidate is None:
         return receipt
     if not isinstance(candidate, DualTrackBoundSummary):
         raise ModelingError(f"spine_dual_track_bounds_invalid:{type(candidate).__name__}")
     eff = (
-        replace(candidate, t_obs_ns=int(t_obs_ns))
-        if (t_obs_ns is not None and candidate.t_obs_ns != int(t_obs_ns))
+        replace(candidate, t_obs_ns=Metric.present(int(t_obs_ns)))
+        if (t_obs_ns is not None and (candidate.t_obs_ns.value if candidate.t_obs_ns.status == "present" else None) != int(t_obs_ns))
         else candidate
     )
     validate_dual_track_bound_chains(eff)
-    if receipt.dual_track_bounds == eff:
+    if receipt.dual_track_bounds.present and receipt.dual_track_bounds.value == eff:
         return receipt
-    return replace(receipt, dual_track_bounds=eff)
+    return replace(receipt, dual_track_bounds=Slot.of(eff))
 
 
 def _reconcile_injected_contracts(
@@ -242,20 +286,20 @@ def _reconcile_injected_contracts(
     if not isinstance(stack_lowering_plan, StackLoweringPlan):
         raise ModelingError("spine_lower_stack_lowering_plan_required")
     if (
-        request.scenario_contract is not None
-        and request.scenario_contract.digest() != scenario_contract.digest()
+        request.scenario_contract.present
+        and request.scenario_contract.value.digest() != scenario_contract.digest()
     ):
         raise ModelingError("spine_lower_scenario_contract_conflict")
     if (
-        request.runtime_quant_plan is not None
-        and request.runtime_quant_plan.plan_digest != runtime_quant_plan.plan_digest
+        request.runtime_quant_plan.present
+        and request.runtime_quant_plan.value.plan_digest != runtime_quant_plan.plan_digest
     ):
         raise ModelingError("spine_lower_runtime_quant_plan_conflict")
     if runtime_quant_plan.plan_digest != scenario_contract.quant_plan.plan_digest:
         raise ModelingError("spine_lower_quant_plan_scenario_mismatch")
     if (
-        request.stack_lowering_plan is not None
-        and request.stack_lowering_plan.plan_digest != stack_lowering_plan.plan_digest
+        request.stack_lowering_plan.present
+        and request.stack_lowering_plan.value.plan_digest != stack_lowering_plan.plan_digest
     ):
         raise ModelingError("spine_lower_stack_lowering_plan_conflict")
     if stack_lowering_plan.plan_digest != scenario_contract.lowering_plan.plan_digest:
@@ -263,11 +307,11 @@ def _reconcile_injected_contracts(
     return scenario_contract, runtime_quant_plan, stack_lowering_plan
 
 
-_STACK_PASS_TO_TRANSFORM_PASSES: dict[str, tuple[str, ...]] = {
+_STACK_PASS_TO_TRANSFORM_PASSES: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "norm_quant_fusion": ("norm_quant", "residual_norm"),
     "mm_reduce_scatter_fusion": ("tp_mc2_overlap",),
     "add_rmsnorm_quant_fusion": ("norm_quant", "residual_norm"),
-}
+})
 
 
 def _map_executable_lowering_passes(
@@ -295,7 +339,7 @@ def _map_executable_lowering_passes(
     return tuple(out)
 
 
-def _lowering_origin(existing_origins: Any, selector: str) -> str | None:
+def _lowering_origin(existing_origins: ReportValue, selector: str) -> str | None:
     if not isinstance(existing_origins, Mapping):
         return None
     dotted = existing_origins.get(f"lowerings.{selector}")
@@ -307,6 +351,56 @@ def _lowering_origin(existing_origins: Any, selector: str) -> str | None:
         if isinstance(val, str):
             return val
     return None
+
+
+def _declaration_items(value: ReportValue) -> Sequence[ReportValue]:
+    if not value:
+        return ()
+    if isinstance(value, Mapping):
+        return tuple(value)
+    if isinstance(value, Sequence):
+        return value
+    raise TypeError(f"expected iterable declaration, got {type(value).__name__}")
+
+
+def _report_int(value: ReportValue | _TransportValue) -> int:
+    if isinstance(value, (int, float, str)):
+        return int(value)
+    raise TypeError(f"expected integer declaration, got {type(value).__name__}")
+
+
+def _report_float(value: ReportValue) -> float:
+    if isinstance(value, (int, float, str)):
+        return float(value)
+    raise TypeError(f"expected numeric declaration, got {type(value).__name__}")
+
+
+def _declaration_record(value: ReportValue) -> Report:
+    """Copy runtime bindings in their mapping or historical pair-sequence form."""
+    if not value:
+        return {}
+    if isinstance(value, Mapping):
+        return dict(value)
+    if isinstance(value, Sequence):
+        fields: Report = {}
+        for entry in value:
+            if not isinstance(entry, Sequence):
+                raise TypeError("runtime_binding_pair_required")
+            key, item = entry
+            if not isinstance(key, str):
+                raise TypeError("runtime_binding_key_required")
+            fields[key] = item
+        return fields
+    raise TypeError(f"runtime_binding_record_invalid:{type(value).__name__}")
+
+
+class _RuntimeUpdate(Protocol):
+    def __call__(
+        self, runtime: Software, /, *, kernels: Report, tensor_layouts: WireJsonObject,
+        lowering_passes: tuple[str, ...], graph_capture_mode: str, graph_capture_keys: tuple[int, ...],
+        piecewise_capture_keys: tuple[int, ...], graph_buckets: tuple[int, ...],
+        metadata: tuple[tuple[str, ReportValue | StackTrackSpec], ...],
+    ) -> Software: ...
 
 
 def _build_injected_base(
@@ -322,60 +416,65 @@ def _build_injected_base(
         AUTOMATIC_LOWERINGS_KEY,
         RECIPE_BINDING_ORIGINS_KEY,
     )
+    from mindie_agent.sim.prediction.frontend.software_bindings import (
+        binding_option_keys,
+        declared_selectors,
+    )
     from mindie_agent.sim.prediction.implementation_selection import (
         ALLOWED_BINDING_ORIGINS,
         is_automatic_lowering,
         record_binding_origin,
     )
-    from mindie_agent.sim.prediction.program.implementation_registry import IMPLEMENTATIONS
 
-    kernels = deepcopy(dict(case.runtime.kernels))
-    meta = deepcopy(dict(case.runtime.metadata))
+    kernels: Report = deepcopy(_declaration_record(case.runtime.kernels))
+    declarations: Report = deepcopy({key: value for key, value in case.runtime.metadata})
     layouts = deepcopy(dict(case.runtime.tensor_layouts))
-    lowerings = dict(kernels.get("lowerings") or {})
-    existing_origins = meta.get(RECIPE_BINDING_ORIGINS_KEY)
+    lowerings = _declaration_record(kernels.get("lowerings"))
+    existing_origins = declarations.get(RECIPE_BINDING_ORIGINS_KEY)
     selector_remap: dict[str, str] = {}
+    # The policy compiler preserves the frozen option values supplied by the stack.
+    compile_policy: Callable[[Sequence[tuple[RecipeLoweringBinding, Mapping[str, ReportValue]]]], ReportValue] = partial(compile_selector_lowering_policy)
 
     if request.tier == "unmerge":
         lowerings = {
             key: value for key, value in lowerings.items()
             if _lowering_origin(existing_origins, key) == "caller"
         }
-        exec_policy = dict(meta.get("execution_policy") or {})
+        exec_policy = _declaration_record(declarations.get("execution_policy"))
         exec_policy["automatic_optional_fusions"] = False
-        meta["execution_policy"] = exec_policy
+        declarations["execution_policy"] = exec_policy
     else:
         lowerings = {
             key: value for key, value in lowerings.items()
             if _lowering_origin(existing_origins, key) not in {"stack_profile", "body_default"}
-            and not is_automatic_lowering(meta, key)
+            and not is_automatic_lowering(declarations, key)
         }
-        grouped_bindings: dict[str, list[tuple[RecipeLoweringBinding, dict[str, Any]]]] = {}
+        grouped_bindings: dict[str, list[tuple[RecipeLoweringBinding, Mapping[str, ReportValue]]]] = {}
         for binding in stack_lowering_plan.recipe_bindings:
             opts_dict = dict(binding.options) if binding.options else {}
-            if binding.collective_policy and "shipping_collective_policy" not in meta:
-                meta["shipping_collective_policy"] = dict(binding.collective_policy)
-            impl = IMPLEMENTATIONS.get(binding.recipe_id)
-            if impl is None:
-                if binding.recipe_id == "vllm_ascend_mlapo_decode":
-                    add_cfg = dict(meta.get("additional_config") or {})
+            if binding.collective_policy and "shipping_collective_policy" not in declarations:
+                declarations["shipping_collective_policy"] = dict(binding.collective_policy)
+            selectors = declared_selectors(binding.recipe_id)
+            if not selectors:
+                if binding.recipe_id == "ascend_mlapo_decode":
+                    add_cfg = _declaration_record(declarations.get("stack_extra_config"))
                     add_cfg["enable_mlapo"] = True
-                    meta["additional_config"] = add_cfg
+                    declarations["stack_extra_config"] = add_cfg
                 elif binding.recipe_id == "cann_megamoe_fusion" and "enable_fused_mc2" in opts_dict:
-                    add_cfg = dict(meta.get("additional_config") or {})
-                    add_cfg["enable_fused_mc2"] = int(opts_dict["enable_fused_mc2"])
-                    meta["additional_config"] = add_cfg
+                    add_cfg = _declaration_record(declarations.get("stack_extra_config"))
+                    add_cfg["enable_fused_mc2"] = _report_int(opts_dict["enable_fused_mc2"])
+                    declarations["stack_extra_config"] = add_cfg
                 continue
-            if binding.selector in impl.blocks or binding.selector in impl.operators:
+            if binding.selector in selectors:
                 canon_selector = binding.selector
             else:
                 raise ModelingError(
                     f"spine_lowering_selector_mismatch:{binding.selector}:{binding.recipe_id}:"
-                    f"allowed={sorted((*impl.blocks, *impl.operators))}"
+                    f"allowed={sorted(selectors)}"
                 )
             selector_remap[binding.selector] = canon_selector
             plan_meta_keys = _PLAN_METADATA_OPTION_KEYS.get(canon_selector, frozenset())
-            allowed_opt_keys = frozenset(impl.options)
+            allowed_opt_keys = binding_option_keys(binding.recipe_id)
             unknown_opts = sorted(
                 k for k in opts_dict if k not in allowed_opt_keys and k not in plan_meta_keys
             )
@@ -386,30 +485,30 @@ def _build_injected_base(
             valid_opts = {k: v for k, v in opts_dict.items() if k in allowed_opt_keys}
             grouped_bindings.setdefault(canon_selector, []).append((binding, valid_opts))
         for canon_selector, entries in grouped_bindings.items():
-            lowerings.setdefault(canon_selector, compile_selector_lowering_policy(entries))
+            lowerings.setdefault(canon_selector, compile_policy(entries))
 
-    if stack_lowering_plan.collective_policy and "shipping_collective_policy" not in meta:
-        meta["shipping_collective_policy"] = dict(stack_lowering_plan.collective_policy)
+    if stack_lowering_plan.collective_policy and "shipping_collective_policy" not in declarations:
+        declarations["shipping_collective_policy"] = dict(stack_lowering_plan.collective_policy)
 
     bound_selectors = set(selector_remap.values())
-    meta.pop(AUTOMATIC_LOWERINGS_KEY, None)
-    if stack_lowering_plan.track_spec is not None:
-        meta["abi_track_spec"] = stack_lowering_plan.track_spec
-        meta.pop("abi_pr_track", None)
-        meta.pop("abi_manifest_bindings", None)
+    declarations.pop(AUTOMATIC_LOWERINGS_KEY, None)
+    if stack_lowering_plan.track_spec.present:
+        declarations.pop("abi_track_spec", None)
+        declarations.pop("abi_pr_track", None)
+        declarations.pop("abi_manifest_bindings", None)
     elif stack_lowering_plan.track:
-        meta["abi_pr_track"] = stack_lowering_plan.track
-        meta.pop("abi_track_spec", None)
-        meta.pop("abi_manifest_bindings", None)
+        declarations["abi_pr_track"] = stack_lowering_plan.track
+        declarations.pop("abi_track_spec", None)
+        declarations.pop("abi_manifest_bindings", None)
     if (
         "kda" not in bound_selectors
         and _lowering_origin(existing_origins, "kda") != "caller"
         and any(str(p.attention).lower() == "kda" for p in case.model.layer_plans)
     ):
-        analytical = list(meta.get("analytical_implementations") or ())
-        if "kda" not in analytical:
-            analytical.append("kda")
-        meta["analytical_implementations"] = tuple(analytical)
+        implementations = list(_declaration_items(declarations.get("analytical_implementations")))
+        if "kda" not in implementations:
+            implementations.append("kda")
+        declarations["analytical_implementations"] = tuple(implementations)
     if lowerings:
         kernels["lowerings"] = lowerings
     elif "lowerings" in kernels:
@@ -418,83 +517,96 @@ def _build_injected_base(
         layouts[f"{scope_key}.{role_key}" if scope_key else role_key] = layout_name
 
     origins: list[tuple[str, OriginKind]] = []
-    meta.setdefault(RECIPE_BINDING_ORIGINS_KEY, {})
+    declarations.setdefault(RECIPE_BINDING_ORIGINS_KEY, {})
     for key, origin in stack_lowering_plan.binding_origins:
         if origin not in ALLOWED_BINDING_ORIGINS:
             raise ModelingError(
                 f"spine_binding_origin_invalid:{key}:{origin!r}:allowed={sorted(ALLOWED_BINDING_ORIGINS)}"
             )
-        origins.append((key, origin))  # type: ignore[arg-type]
+        origins.append((key, operator_choice(origin, _ORIGIN_KINDS)))
         if "." in key:
             section, name = key.split(".", 1)
         else:
             section, name = "lowerings", selector_remap.get(key, key)
-        meta = record_binding_origin(meta, section, name, origin)
+        declarations = record_binding_origin(declarations, section, name, origin)
 
-    rt_updates: dict[str, Any] = {
-        "kernels": kernels,
-        "tensor_layouts": layouts,
-    }
+    runtime = case.runtime
+    runtime_passes = runtime.lowering_passes
+    if (stack_lowering_plan.track == "target"
+            and "mm_reduce_scatter_fusion" not in stack_lowering_plan.lowering_passes):
+        # The target declaration can advertise TP overlap before the phase admits its ABI.
+        declarations.pop("tp_mc2_overlap", None)
+        runtime_passes = tuple(name for name in runtime_passes if name != "tp_mc2_overlap")
     if request.tier == "unmerge":
-        rt_updates["lowering_passes"] = ()
+        runtime_passes = ()
     elif (stack_lowering_plan.lowering_passes
-          and dict(meta.get("execution_policy") or {}).get("automatic_optional_fusions", True)):
-        ss_meta = meta.get("single_spine")
+          and _declaration_record(declarations.get("execution_policy")).get("automatic_optional_fusions", True)):
+        ss_meta = declarations.get("single_spine")
         ci_meta = ss_meta.get("contract_inputs") if isinstance(ss_meta, Mapping) else None
         req_ci = ci_meta.get("requested_options") if isinstance(ci_meta, Mapping) else None
         excluded_opt = frozenset(
             str(x).strip()
-            for x in (
-                (req_ci.get("exclude_optimizations") if isinstance(req_ci, Mapping) else None)
-                or ()
-            )
+            for x in _declaration_items(req_ci.get("exclude_optimizations") if isinstance(req_ci, Mapping) else None)
             if str(x).strip()
         )
         exec_passes = _map_executable_lowering_passes(
-            tuple(case.runtime.lowering_passes),
+            tuple(runtime_passes),
             tuple(stack_lowering_plan.lowering_passes),
             excluded=excluded_opt,
         )
         if exec_passes:
-            rt_updates["lowering_passes"] = exec_passes
+            runtime_passes = exec_passes
     cap_rule = stack_lowering_plan.scheduling.capture_bucket_rule
-    if cap_rule is not None:
-        proj = cap_rule.project_runtime_capture()
-        rt_updates["graph_capture_mode"] = proj["graph_capture_mode"]
-        rt_updates["graph_capture_keys"] = proj["graph_capture_keys"]
-        rt_updates["piecewise_capture_keys"] = proj["piecewise_capture_keys"]
-        rt_updates["graph_buckets"] = proj["graph_buckets"]
-        meta["captured_execution_mode"] = proj["captured_execution_mode"]
-        if isinstance(meta.get("execution_policy"), Mapping):
-            exec_policy = dict(meta["execution_policy"])
-            exec_policy["graph_capture_mode"] = proj["graph_capture_mode"]
+    graph_capture_mode = runtime.graph_capture_mode
+    graph_capture_keys = runtime.graph_capture_keys
+    piecewise_capture_keys = runtime.piecewise_capture_keys
+    graph_buckets = runtime.graph_buckets
+    if cap_rule.present:
+        proj = cap_rule.value.project_runtime_capture()
+        graph_capture_mode = proj["graph_capture_mode"]
+        graph_capture_keys = proj["graph_capture_keys"]
+        piecewise_capture_keys = proj["piecewise_capture_keys"]
+        graph_buckets = proj["graph_buckets"]
+        declarations["captured_execution_mode"] = proj["captured_execution_mode"]
+        raw_policy = declarations.get("execution_policy")
+        if isinstance(raw_policy, Mapping):
+            exec_policy = dict(raw_policy)
+            exec_policy["graph_capture_mode"] = graph_capture_mode
             exec_policy["captured_execution_mode"] = proj["captured_execution_mode"]
-            meta["execution_policy"] = exec_policy
-    rt_updates["metadata"] = tuple(sorted(meta.items()))
-    working = replace(case, runtime=replace(case.runtime, **rt_updates))
+            declarations["execution_policy"] = exec_policy
+    runtime_fields: dict[str, ReportValue | StackTrackSpec] = {**declarations}
+    if stack_lowering_plan.track_spec.present:
+        runtime_fields["abi_track_spec"] = stack_lowering_plan.track_spec.value
+    update_runtime: _RuntimeUpdate = replace
+    working = replace(case, runtime=update_runtime(
+        runtime, kernels=kernels, tensor_layouts=layouts, lowering_passes=runtime_passes,
+        graph_capture_mode=graph_capture_mode, graph_capture_keys=graph_capture_keys,
+        piecewise_capture_keys=piecewise_capture_keys, graph_buckets=graph_buckets,
+        metadata=tuple(sorted(runtime_fields.items())),
+    ))
     eff_req = replace(
         request,
-        scenario_contract=scenario_contract,
-        runtime_quant_plan=runtime_quant_plan,
-        stack_lowering_plan=stack_lowering_plan,
+        scenario_contract=Slot.of(scenario_contract),
+        runtime_quant_plan=Slot.of(runtime_quant_plan),
+        stack_lowering_plan=Slot.of(stack_lowering_plan),
     )
     return ResolvedBase(
         case=working,
         request=eff_req,
-        stack=None,
+        stack=EMPTY_SLOT,
         recipe_origins=tuple(origins),
         sources=(),
-        scenario_contract=scenario_contract,
-        runtime_quant_plan=runtime_quant_plan,
-        stack_lowering_plan=stack_lowering_plan,
+        scenario_contract=Slot.of(scenario_contract),
+        runtime_quant_plan=Slot.of(runtime_quant_plan),
+        stack_lowering_plan=Slot.of(stack_lowering_plan),
     )
 
 
 def _step_seam_metadata(
     step: PreparedStep,
     scenario_contract: ScenarioContract | None,
-    bound_table: Any,
-) -> dict[str, Any]:
+    bound_table: PrimitiveTable | None,
+) -> Report:
     if (
         scenario_contract is not None
         and step.scenario_contract is not None
@@ -502,7 +614,7 @@ def _step_seam_metadata(
     ):
         raise ModelingError("spine_run_step_scenario_contract_conflict")
     active_scenario = scenario_contract or step.scenario_contract
-    pt_digest = str(getattr(bound_table, "envelope_sha256", "") or "")
+    pt_digest = str(bound_table.envelope_sha256 or "") if bound_table is not None else ""
     if (
         active_scenario is not None
         and active_scenario.primitive_table_digest
@@ -538,24 +650,56 @@ def _step_seam_metadata(
 
 def _work_items(op: OpSpec) -> tuple[WorkItem, ...]:
     items: list[WorkItem] = []
-    for dtype, flops in op.matrix_flops:
-        if flops:
-            items.append(WorkItem("cube", "flop", float(flops), str(dtype)))
+    if op.matrix_flops_typed:
+        items.extend(
+            WorkItem("cube", "flop", term.flops, Slot.of(term.dtype.value))
+            for term in op.matrix_flops_typed if term.flops
+        )
+    else:
+        for dtype, flops in op.matrix_flops:
+            if flops:
+                items.append(WorkItem("cube", "flop", float(flops), Slot.of(str(dtype))))
     if not items and op.flops:
-        items.append(WorkItem("cube", "flop", float(op.flops), op.dtype or None))
-    for role, unit, amount in (
+        items.append(WorkItem("cube", "flop", float(op.flops), Slot.of(op.dtype) if op.dtype else EMPTY_SLOT))
+    work: tuple[tuple[str, WorkUnit, float], ...] = (
         ("hbm", "bytes", op.hbm_bytes),
         ("mte2", "bytes", op.mte2_bytes),
         ("mte3", "bytes", op.mte3_bytes),
         ("vector", "op", op.vector_ops),
         ("link", "bytes", op.link_bytes),
-    ):
+    )
+    for role, unit, amount in work:
         if amount:
-            items.append(WorkItem(role, unit, float(amount), op.dtype or None))
-    meta = dict(op.metadata) if op.metadata else {}
-    for role, amount in sorted(dict(meta.get("resource_work", {})).items()):
-        if amount:
-            items.append(WorkItem(str(role), "bytes", float(amount), op.dtype or None))
+            items.append(WorkItem(role, unit, float(amount), Slot.of(op.dtype) if op.dtype else EMPTY_SLOT))
+    resource_work = op.execution.lowering.resource_work
+    if resource_work.present:
+        extra = resource_work.value
+        extra_bytes = (
+            ("fixpipe", extra.fixpipe_bytes),
+            ("hbm_read", extra.hbm_read_bytes),
+            ("hbm_write", extra.hbm_write_bytes),
+            ("l2", extra.l2_bytes),
+            ("mte1", extra.mte1_bytes),
+            ("mte2_aic", extra.mte2_aic_bytes),
+            ("mte2_aiv", extra.mte2_aiv_bytes),
+        )
+        dtype_slot = Slot.of(op.dtype) if op.dtype else EMPTY_SLOT
+        items.extend(WorkItem(role, "bytes", amount, dtype_slot) for role, amount in extra_bytes if amount)
+        for term in extra.extended:
+            extended_unit: WorkUnit
+            match term.unit:
+                case "flops":
+                    extended_unit = "flop"
+                case "ops":
+                    extended_unit = "op"
+                case "instructions":
+                    extended_unit = "instruction"
+                case "bytes":
+                    extended_unit = "bytes"
+                case _:
+                    continue
+            if term.amount:
+                items.append(WorkItem(term.pipe, extended_unit, term.amount, dtype_slot))
     return tuple(items)
 
 
@@ -563,25 +707,25 @@ def _parse_occurrence(node_id: str, fallback_replica: int, stage: int) -> OpOccu
     if node_id.startswith("r") and ":" in node_id:
         prefix, op_id = node_id.split(":", 1)
         if prefix[1:].isdigit():
-            return OpOccurrence(int(prefix[1:]), stage, None, op_id)
-    return OpOccurrence(fallback_replica, stage, None, node_id)
+            return OpOccurrence(int(prefix[1:]), stage, EMPTY_SLOT, op_id)
+    return OpOccurrence(fallback_replica, stage, EMPTY_SLOT, node_id)
 
 
-def _wave_breakdown_from_report(report: Mapping[str, Any]) -> WaveBreakdown | None:
+def _wave_breakdown_from_report(report: Mapping[str, ReportValue]) -> WaveBreakdown | None:
     raw = report.get("wave_breakdown")
     if not isinstance(raw, Mapping):
         return None
     return WaveBreakdown(
-        waves=int(raw["waves"]),
-        active_owners=int(raw["active_owners"]),
-        total_owners=int(raw["total_owners"]),
-        tail_owners=int(raw["tail_owners"]),
-        cube_ms=float(raw["cube_ms"]),
-        vector_ms=float(raw["vector_ms"]),
-        memory_ms=float(raw["memory_ms"]),
-        communication_ms=float(raw["communication_ms"]),
-        control_ms=float(raw["control_ms"]),
-        overlap_ratio=float(raw["overlap_ratio"]),
+        waves=_report_int(raw["waves"]),
+        active_owners=_report_int(raw["active_owners"]),
+        total_owners=_report_int(raw["total_owners"]),
+        tail_owners=_report_int(raw["tail_owners"]),
+        cube_ms=_report_float(raw["cube_ms"]),
+        vector_ms=_report_float(raw["vector_ms"]),
+        memory_ms=_report_float(raw["memory_ms"]),
+        communication_ms=_report_float(raw["communication_ms"]),
+        control_ms=_report_float(raw["control_ms"]),
+        overlap_ratio=_report_float(raw["overlap_ratio"]),
     )
 
 
@@ -599,15 +743,15 @@ def _occurrence_for_op(case: Case, replica: int, op: OpSpec) -> OpOccurrence:
     stage = int(op.stage)
     rank_idx = (int(replica) * parallel.pp + stage) * p_width
     physical_rank = int(dies[rank_idx].rank) if 0 <= rank_idx < len(dies) else None
-    return OpOccurrence(replica=int(replica), stage=stage, rank=physical_rank, op_id=str(op.op_id))
+    return OpOccurrence(replica=int(replica), stage=stage, rank=EMPTY_SLOT if physical_rank is None else Slot.of(physical_rank), op_id=str(op.op_id))
 
 
 def _parse_exec_transport_key(
-    raw_key: object,
-    val: Mapping[str, Any],
+    raw_key: Hashable,
+    val: Mapping[str, ReportValue],
 ) -> tuple[int, int, str]:
-    rep = int(val.get("replica", 0) or 0)
-    stage = int(val.get("stage", 0) or 0)
+    rep = _report_int(val.get("replica") or 0)
+    stage = _report_int(val.get("stage") or 0)
     oid = str(val.get("op_id") or "")
     if not oid and isinstance(raw_key, str) and raw_key.startswith("r") and ":" in raw_key:
         prefix, tail = raw_key.split(":", 1)
@@ -617,60 +761,7 @@ def _parse_exec_transport_key(
     return rep, stage, oid
 
 
-_NON_TRANSPORT_META_KEYS: frozenset[str] = frozenset({
-    "fused_origin_scopes",
-    "collective_id",
-    "reverse_of_collective",
-    "storage",
-    "binding_name",
-    "receive_allocation",
-    "structure_block",
-    "structure_role",
-    "structure_subgraphs",
-    "structure_subgraph_memberships",
-    "structure_subgraph_entries",
-    "structure_model_scope",
-    "graph_segment",
-    "layer_scope",
-    "producer_scope",
-})
-
-
-def _freeze_sig_value(value: Any) -> Any:
-    val_type = type(value)
-    if value is None or val_type in (bool, int, float, str):
-        return (val_type, value)
-    if val_type is tuple or val_type is list:
-        return ("T", tuple(_freeze_sig_value(item) for item in value))
-    if isinstance(value, Mapping):
-        return (
-            "M",
-            tuple(
-                sorted(
-                    ((str(k), _freeze_sig_value(v)) for k, v in value.items()),
-                    key=lambda kv: kv[0],
-                )
-            ),
-        )
-    if isinstance(value, (set, frozenset)):
-        return ("S", tuple(sorted((_freeze_sig_value(item) for item in value), key=repr)))
-    try:
-        hash(value)
-    except TypeError:
-        return None
-    return (val_type, value)
-
-
-def _transport_projection_signature(op: OpSpec) -> tuple[Any, ...] | None:
-    meta_pairs: list[tuple[str, Any]] = []
-    for key, val in op.metadata:
-        if key in _NON_TRANSPORT_META_KEYS:
-            continue
-        frozen = _freeze_sig_value(val)
-        if frozen is None and val is not None:
-            return None
-        meta_pairs.append((str(key), frozen))
-    meta_pairs.sort(key=lambda kv: kv[0])
+def _transport_projection_signature(op: OpSpec) -> tuple[Hashable, ...]:
     return (
         op.family,
         int(op.stage),
@@ -682,31 +773,41 @@ def _transport_projection_signature(op: OpSpec) -> tuple[Any, ...] | None:
         op.local_shape,
         op.padded_shape,
         op.launch_shape,
-        op.precision_abi,
-        tuple(meta_pairs),
+        op.precision_abi.value if op.precision_abi.present else None,
+        op.semantics,
+        replace(op.sharding, collective_id=EMPTY_SLOT, reverse_of_collective=EMPTY_SLOT),
+        op.execution.moe.megamoe_geometry,
+        op.execution.transport,
     )
 
 
 def _rebind_transport_receipt(
-    rep_receipt: Mapping[str, Any],
+    rep_receipt: Mapping[str, _TransportValue],
     *,
     op_id: str,
     replica: int,
     stage: int,
     communicator_id: str,
-) -> dict[str, Any]:
+) -> _TransportRecord:
     out = dict(rep_receipt)
     out["op_id"] = op_id
     out["replica"] = int(replica)
     out["stage"] = int(stage)
     eff_comm = communicator_id or op_id
     out["communicator_id"] = eff_comm
-    groups = out.get("groups") or ()
+    groups = out.get("groups")
     axis = str(out.get("group_axis") or "")
     coll = str(out.get("collective") or "")
     coset = str(out.get("coset_id") or "")
     if groups:
-        group_sig = ";".join(",".join(str(int(r)) for r in grp) for grp in groups)
+        if not isinstance(groups, (list, tuple)):
+            raise ModelingError("transport_groups_array_required")
+        ranks: list[str] = []
+        for group in groups:
+            if not isinstance(group, (list, tuple)):
+                raise ModelingError("transport_group_array_required")
+            ranks.append(",".join(str(_report_int(rank)) for rank in group))
+        group_sig = ";".join(ranks)
         out["invocation_id"] = (
             f"{op_id}|s{int(stage)}|{axis}|{coll}|{eff_comm}|{coset}|g:{group_sig}"
         )
@@ -717,53 +818,54 @@ def _rebind_transport_receipt(
     return out
 
 
+def _occurrence_order(
+    item: tuple[OpOccurrence, Mapping[str, ReportValue | _TransportValue]],
+) -> tuple[int, int, int, str]:
+    occurrence, _ = item
+    return occurrence.replica, occurrence.stage, occurrence.rank.value_or(-1), occurrence.op_id
+
+
+def _frozen_receipt(value: Mapping[str, ReportValue | _TransportValue]) -> TypeGuard[FrozenJsonMapping]:
+    return isinstance(value, FrozenJsonMapping)
+
+
 def pack_step_transport_obligations(
-    obs_by_occ: Mapping[OpOccurrence, Mapping[str, Any]],
-) -> Any:
+    obs_by_occ: Mapping[OpOccurrence, Mapping[str, ReportValue | _TransportValue]],
+) -> FrozenJsonMapping:
     """Freeze per-occurrence evaluated transport receipts into a JSON-safe step mapping."""
     if not obs_by_occ:
-        return FrozenJsonMapping(_deep_frozen=True)
+        return FrozenJsonMapping()
     rep_op_counts: dict[tuple[int, str], int] = {}
     for occ in obs_by_occ:
         ro = (int(occ.replica), str(occ.op_id))
         rep_op_counts[ro] = rep_op_counts.get(ro, 0) + 1
-    out: dict[str, Any] = {}
-    ordered = sorted(
-        obs_by_occ.items(),
-        key=lambda kv: (
-            int(kv[0].replica),
-            int(kv[0].stage),
-            int(kv[0].rank) if kv[0].rank is not None else -1,
-            str(kv[0].op_id),
-        ),
-    )
-    all_deep_frozen = True
+    out: dict[str, Mapping[str, ReportValue | _TransportValue]] = {}
+    ordered = sorted(obs_by_occ.items(), key=_occurrence_order)
     for occ, val in ordered:
-        rep, stg, rk, oid = int(occ.replica), int(occ.stage), occ.rank, str(occ.op_id)
+        rep, stg, oid = int(occ.replica), int(occ.stage), str(occ.op_id)
+        rk = occ.rank.value if occ.rank.present else None
         if rep_op_counts.get((rep, oid), 0) > 1:
             key = f"r{rep}:s{stg}:d{rk}:{oid}" if rk is not None else f"r{rep}:s{stg}:{oid}"
         else:
             key = f"r{rep}:{oid}"
         out[key] = val
-        if not (isinstance(val, FrozenJsonMapping) and val._deep_frozen):
-            all_deep_frozen = False
-    if all_deep_frozen:
-        return FrozenJsonMapping(out, _deep_frozen=True)
-    return freeze_json_dedup(out)
+    frozen_entries = [(key, value) for key, value in out.items() if _frozen_receipt(value)]
+    if len(frozen_entries) == len(out):
+        return FrozenJsonMapping(frozen_entries)
+    frozen = freeze_json_dedup(project_json(out))
+    if not isinstance(frozen, FrozenJsonMapping):
+        raise ModelingError("transport_obligation_mapping_required")
+    return frozen
 
 
 def _group_missing_transport_ops(
     missing: list[OpSpec],
 ) -> tuple[list[OpSpec], dict[str, list[OpSpec]]]:
     reps: list[OpSpec] = []
-    by_sig: dict[tuple[Any, ...], str] = {}
+    by_sig: dict[tuple[Hashable, ...], str] = {}
     groups: dict[str, list[OpSpec]] = {}
     for op in missing:
         sig = _transport_projection_signature(op)
-        if sig is None:
-            reps.append(op)
-            groups[op.op_id] = [op]
-            continue
         rep_id = by_sig.get(sig)
         if rep_id is None:
             by_sig[sig] = op.op_id
@@ -777,15 +879,19 @@ def _group_missing_transport_ops(
 def resolve_step_transport_obligations(
     case: Case,
     graphs: Mapping[int, tuple[OpSpec, ...]],
-    report: Mapping[str, Any],
-) -> tuple[dict[OpOccurrence, dict[str, Any]], dict[OpOccurrence, Any]]:
+    report: Mapping[str, ReportValue],
+) -> tuple[dict[OpOccurrence, _TransportRecord | Report], dict[OpOccurrence, ReshardAction]]:
     """Consume ``Execution.transport_obligations()`` one-way via canonical receipts keyed by ``OpOccurrence``."""
     from .collectives.band_plan import (
         EVALUATED_TRANSPORT_RECEIPT_SCHEMA,
         publish_evaluated_transport_receipt,
     )
     from .collectives.topology import Topology
-    from .frontend.ports import project_directed_transport_obligations, project_rank_reshard_actions
+    from .frontend.ports import (
+        _transport_record,
+        project_directed_transport_obligations,
+        project_rank_reshard_actions,
+    )
 
     parallel = case.runtime.parallel
     p_width = parallel.tp * parallel.pcp
@@ -794,11 +900,11 @@ def resolve_step_transport_obligations(
     occ_by_rep_op: dict[tuple[int, str], list[OpOccurrence]] = {}
     for replica, ops in graphs.items():
         for op in ops:
-            occ = _occurrence_for_op(case, int(replica), op)
-            occ_by_rep_stage_op[(occ.replica, occ.stage, occ.op_id)] = occ
-            occ_by_rep_op.setdefault((occ.replica, occ.op_id), []).append(occ)
+            occurrence = _occurrence_for_op(case, int(replica), op)
+            occ_by_rep_stage_op[(occurrence.replica, occurrence.stage, occurrence.op_id)] = occurrence
+            occ_by_rep_op.setdefault((occurrence.replica, occurrence.op_id), []).append(occurrence)
 
-    obs_by_occ: dict[OpOccurrence, dict[str, Any]] = {}
+    obs_by_occ: dict[OpOccurrence, _TransportRecord | Report] = {}
     exec_block = report.get("execution")
     raw_exec_obs = exec_block.get("transport_obligations") if isinstance(exec_block, Mapping) else None
     if isinstance(raw_exec_obs, Mapping):
@@ -810,21 +916,21 @@ def resolve_step_transport_obligations(
                 continue
             occ = occ_by_rep_stage_op.get((rep, stage, oid))
             if occ is None:
-                cands = occ_by_rep_op.get((rep, oid), ())
+                cands: Sequence[OpOccurrence] = occ_by_rep_op.get((rep, oid), [])
                 if len(cands) == 1:
                     occ = cands[0]
                 else:
                     rank_idx = (rep * parallel.pp + stage) * p_width
                     phys_rank = int(dies[rank_idx].rank) if 0 <= rank_idx < len(dies) else None
-                    occ = OpOccurrence(replica=rep, stage=stage, rank=phys_rank, op_id=oid)
+                    occ = OpOccurrence(replica=rep, stage=stage, rank=EMPTY_SLOT if phys_rank is None else Slot.of(phys_rank), op_id=oid)
             if val.get("schema") == EVALUATED_TRANSPORT_RECEIPT_SCHEMA:
                 obs_by_occ[occ] = dict(val)
             else:
-                obs_by_occ[occ] = publish_evaluated_transport_receipt(
+                obs_by_occ[occ] = _transport_record(publish_evaluated_transport_receipt(
                     val, op_id=occ.op_id, replica=occ.replica, stage=occ.stage,
-                )
+                ))
 
-    reshard_by_occ: dict[OpOccurrence, Any] = {}
+    reshard_by_occ: dict[OpOccurrence, ReshardAction] = {}
     topo: Topology | None = None
     for replica, ops in graphs.items():
         if not ops:
@@ -850,7 +956,7 @@ def resolve_step_transport_obligations(
             and (
                 float(op.link_bytes or 0.0) > 0.0
                 or op.family in _SPINE_COMM_FAMILIES
-                or any(k == "megamoe_geometry" and isinstance(v, Mapping) for k, v in op.metadata)
+                or op.execution.moe.megamoe_geometry.present
             )
         ]
         if not missing:
@@ -862,22 +968,22 @@ def resolve_step_transport_obligations(
             projected = project_directed_transport_obligations(
                 reps, topology=topo, replica=rep_int,
             )
-        except (ModelingError, ValueError):
-            continue
+        except ValueError as exc:
+            raise ModelingError(f"step_transport_projection_failed:r{rep_int}:{exc}") from exc
         for rep_op in reps:
             rec = projected.get(rep_op.op_id)
             if rec is None:
                 continue
-            rep_reshard = rec.get("reshard")
-            raw_receipt = rec.get("receipt")
-            rep_receipt: dict[str, Any] | None = None
-            if isinstance(raw_receipt, Mapping):
+            rep_reshard = rec["reshard"]
+            raw_receipt = rec["receipt"]
+            rep_receipt: _TransportRecord | None = None
+            if raw_receipt is not None:
                 rep_receipt = dict(raw_receipt)
-            elif rec.get("obligations") is not None:
+            elif rec["obligations"] is not None:
                 rep_occ = _occurrence_for_op(case, rep_int, rep_op)
-                rep_receipt = publish_evaluated_transport_receipt(
+                rep_receipt = _transport_record(publish_evaluated_transport_receipt(
                     rec, op_id=rep_occ.op_id, replica=rep_occ.replica, stage=rep_occ.stage,
-                )
+                ))
             for op in dup_groups[rep_op.op_id]:
                 occ = _occurrence_for_op(case, rep_int, op)
                 if rep_reshard is not None:
@@ -888,37 +994,66 @@ def resolve_step_transport_obligations(
                 if op is rep_op:
                     obs_by_occ[occ] = rep_receipt
                 elif rep_receipt.get("schema") == EVALUATED_TRANSPORT_RECEIPT_SCHEMA:
-                    dup_comm = str(
-                        next((v for k, v in op.metadata if k == "collective_id"), "") or ""
-                    )
+                    comm = op.sharding.collective_id
+                    dup_comm = comm.value.value if comm.present else ""
                     obs_by_occ[occ] = _rebind_transport_receipt(
                         rep_receipt,
                         op_id=occ.op_id,
                         replica=occ.replica,
-                        stage=int(rep_receipt.get("stage", occ.stage)),
+                        stage=_report_int(rep_receipt.get("stage", occ.stage)),
                         communicator_id=dup_comm,
                     )
                 else:
-                    obs_by_occ[occ] = publish_evaluated_transport_receipt(
+                    obs_by_occ[occ] = _transport_record(publish_evaluated_transport_receipt(
                         rec, op_id=occ.op_id, replica=occ.replica, stage=occ.stage,
-                    )
+                    ))
     return obs_by_occ, reshard_by_occ
 
 
+class _GeometryBuilder(Protocol):
+    def __call__(
+        self, devices: Sequence[Device], /, *, links: Sequence[Link], transfer_channels: TransferChannels,
+    ) -> Geometry: ...
+
+
+class _GeometryFactory(Protocol):
+    def from_devices(
+        self, devices: Sequence[Device], /, *, links: Sequence[Link], transfer_channels: TransferChannels,
+    ) -> Geometry: ...
+
+
+class _GeometryModule(Protocol):
+    @property
+    def Geometry(self) -> _GeometryFactory: ...
+
+
+# Keep tuples already present in a structure report intact at the frozen-wire boundary.
+_freeze_structure: Callable[[Report], FrozenJsonValue] = partial(freeze_json_dedup)
+
+
+def _structure_payload(report: Report) -> FrozenJsonMapping:
+    payload = _freeze_structure(report)
+    if not isinstance(payload, FrozenJsonMapping):
+        raise ModelingError("structure_payload_mapping_required")
+    return payload
+
+
+def _structure_source(source: JsonObject | None) -> Mapping[str, PlainJsonValue | WireJsonValue] | None:
+    if source is None:
+        return None
+    # Structure hashing projects the source separately. Preserve frozen source values.
+    copy_source: Callable[[JsonObject], Mapping[str, PlainJsonValue | WireJsonValue]] = partial(dict)
+    return copy_source(source)
+
+
 class PredictionSpine:
-    """Single internal orchestration spine for lowering, replay, and projection."""
+    """Prepare canonical graph inputs and their read-only structure projection."""
 
     def __init__(
         self,
         rewrite: RewritePipeline | None = None,
-        families: FamilyRegistry | None = None,
     ) -> None:
-        self.families = builtin_family_registry() if families is None else families
-        self.dispatcher = FamilyDispatcher(self.families)
-        self.rewrite = (
-            RewritePipeline(self.families.rewrite_rules())
-            if rewrite is None else rewrite
-        )
+        self.rewrite = RewritePipeline() if rewrite is None else rewrite
 
     def _stage_geometry(self, case: Case, replica: int, stage: int) -> Geometry:
         p = case.runtime.parallel
@@ -930,7 +1065,8 @@ class PredictionSpine:
                 f"stage_geometry_dies_out_of_range:replica={replica}:stage={stage}:"
                 f"start={start}:width={width}:available={len(case.machine.dies)}"
             )
-        return Geometry.from_devices(
+        geometry_module: _GeometryModule = mechanism
+        return geometry_module.Geometry.from_devices(
             dies,
             links=case.machine.links,
             transfer_channels=case.machine.transfer_channels,
@@ -952,71 +1088,12 @@ class PredictionSpine:
                 raise ModelingError(f"stream_plan_unmatched_rank:{plan.rank}")
             for stage in range(p.pp):
                 geom = self._stage_geometry(case, rep, stage)
-                owners_map = bind_stream_owners(plan, geom.datapath)  # type: ignore[arg-type]
+                if geom.datapath is None:
+                    raise ModelingError("stream_plan_datapath_required")
+                owners_map = bind_stream_owners(plan, geom.datapath)
                 for stream_id, owners in owners_map.items():
                     bound[(rep, stage, stream_id)] = owners
         return bound
-
-    def _admission_memory_view(self, case: Case) -> Any:
-        from .runtime.l2_residency import AdmissionMemoryView
-        die_l2 = {int(die.rank): int(dict(die.buffers).get("l2", 0)) for die in case.machine.dies}
-        if 0 not in die_l2 and case.machine.dies:
-            die_l2[0] = int(dict(case.machine.dies[0].buffers).get("l2", 0))
-        memory_access = {int(die.rank): die.memory_access for die in case.machine.dies}
-        if case.machine.dies:
-            memory_access.setdefault(0, case.machine.dies[0].memory_access)
-        return AdmissionMemoryView(die_l2, memory_access_by_die=memory_access)
-
-    def _resolve_governed_operators(
-        self,
-        case: Case,
-        rewritten: RewrittenStep,
-        book: RecipeBook,
-        stream_owners: Mapping[tuple[int, int, str], StreamOwners] = (),  # type: ignore[assignment]
-    ) -> tuple[ResolvedOperator, ...]:
-        geometries: dict[tuple[int, int], Geometry] = {}
-        resolved: list[ResolvedOperator] = []
-        p = case.runtime.parallel
-        width = p.tp * p.pcp
-        owners_lookup = dict(stream_owners) if stream_owners else {}
-        admission_view = self._admission_memory_view(case)
-        for rank_ops in rewritten.executable:
-            for op in rank_ops.ops:
-                spec = self.families.match(op)
-                if spec is None:
-                    continue
-                key = (rank_ops.replica, int(op.stage))
-                geom = geometries.get(key)
-                if geom is None:
-                    geom = self._stage_geometry(case, rank_ops.replica, int(op.stage))
-                    geometries[key] = geom
-                rank_idx = (rank_ops.replica * p.pp + int(op.stage)) * width
-                physical_rank = (
-                    int(case.machine.dies[rank_idx].rank)
-                    if rank_idx < len(case.machine.dies) else None
-                )
-                meta = dict(op.metadata) if op.metadata else {}
-                req_abi = meta.get("requested_abi")
-                owners = owners_lookup.get(
-                    (rank_ops.replica, int(op.stage), op.stream or MAIN_STREAM)
-                )
-                ctx = OperatorPlanningContext(
-                    occurrence=OpOccurrence(
-                        replica=rank_ops.replica,
-                        stage=int(op.stage),
-                        rank=physical_rank,
-                        op_id=op.op_id,
-                    ),
-                    geometry=geom,
-                    datapath=geom.datapath,  # type: ignore[arg-type]
-                    recipe_book=book,
-                    requested_abi=str(req_abi) if req_abi else None,
-                    stream_owners=owners,
-                    admission_memory_view=admission_view,
-                    **rewritten.sequence_context(rank_ops.replica, op),
-                )
-                resolved.append(self.dispatcher.resolve_plan(op, ctx))
-        return tuple(resolved)
 
     def _compute_structure_payload(
         self,
@@ -1035,8 +1112,9 @@ class PredictionSpine:
         )
 
         req = rewritten.base.request
+        requested_step: StepRequest | None = req.step.value if req.step.present else None
         if (
-            req.step is not None
+            requested_step is not None
             and rewritten.target_graphs is not None
             and not self.rewrite.rules
         ):
@@ -1044,18 +1122,19 @@ class PredictionSpine:
             graphs_in, options = structure_inputs_from_graphs(
                 rewritten.base.case,
                 rewritten.target_graphs,
-                phase=req.step.phase,
-                tokens=req.step.tokens,
-                context=req.step.context,
-                sequences=req.step.sequences,
-                scope=req.step.scope,
-                source=dict(source) if source is not None else None,
+                phase=requested_step.phase,
+                tokens=requested_step.tokens,
+                context=requested_step.context,
+                sequences=requested_step.sequences,
+                scope=requested_step.scope,
+                source=_structure_source(source),
                 expand_calls=expand_calls,
                 apply_body_defaults=req.apply_body_defaults,
                 replicas=list(replicas) if replicas is not None else None,
-                draft_prepare=req.step.draft_prepare,
+                draft_prepare=requested_step.draft_prepare,
                 physical_graphs=phys_map,
-                media_tokens_per_sequence=req.step.media_tokens_per_sequence,
+                media_tokens_per_sequence=(requested_step.media_tokens_per_sequence.value
+                                           if requested_step.media_tokens_per_sequence.present else None),
             )
             report = build_structure_graph(
                 graphs_in, native_evidence=native_evidence, **options
@@ -1063,50 +1142,51 @@ class PredictionSpine:
             gid = str(report["graph_id"])
             if not include_payload:
                 return gid, None
-            return gid, freeze_json_dedup(report)  # type: ignore[return-value]
+            return gid, _structure_payload(report)
 
         graphs = {entry.replica: entry.ops for entry in rewritten.executable}
         if replicas is not None:
             graphs = {r: graphs[r] for r in replicas if r in graphs}
         phases = {ops[0].phase for ops in graphs.values() if ops and ops[0].phase}
         active_phases = phases - {"idle"}
-        if req.step is not None:
-            inferred_phase = req.step.phase
+        inferred_phase: str
+        if requested_step is not None:
+            inferred_phase = requested_step.phase
         elif len(active_phases) == 1:
             inferred_phase = next(iter(active_phases))
         elif active_phases:
             inferred_phase = "mixed"
         else:
             inferred_phase = "idle" if "idle" in phases else "decode"
-        exec_meta: dict[str, Any] = {
+        execution: Report = {
             "phase": inferred_phase,
-            "scope": req.step.scope if req.step is not None else "declared",
+            "scope": requested_step.scope if requested_step is not None else "declared",
         }
-        draft_prepare = req.step.draft_prepare if req.step is not None else any(
+        draft_prepare = requested_step.draft_prepare if requested_step is not None else any(
             view.phase == "prefill" and not view.padding and view.draft_prepare
             for replica in graphs for view in rewritten.request_views.get(replica, ())
         )
         if draft_prepare:
-            exec_meta["draft_prepare"] = True
-        if req.step is not None and req.step.media_tokens_per_sequence is not None:
-            exec_meta["media_tokens_per_sequence"] = req.step.media_tokens_per_sequence
+            execution["draft_prepare"] = True
+        if requested_step is not None and requested_step.media_tokens_per_sequence.present:
+            execution["media_tokens_per_sequence"] = requested_step.media_tokens_per_sequence.value
         if rewritten.streams:
-            exec_meta["streams"] = {
+            execution["streams"] = {
                 str(plan.rank): list(plan.lane_ids()) for plan in rewritten.streams
             }
         report = build_structure_graph(
             graphs,
-            model=case.model.to_dict(),
-            execution=exec_meta,
+            model={key: plain_json_value(value) for key, value in case.model.to_dict().items()},
+            execution=execution,
             kernels=case.runtime.kernels,
             expand_calls=expand_calls,
             native_evidence=native_evidence,
-            source=dict(source) if source is not None else None,
+            source=_structure_source(source),
         )
         gid = str(report["graph_id"])
         if not include_payload:
             return gid, None
-        return gid, freeze_json_dedup(report)  # type: ignore[return-value]
+        return gid, _structure_payload(report)
 
     def prepare_base(
         self,
@@ -1133,6 +1213,7 @@ class PredictionSpine:
             stack_lowering_plan=eff_lowering,
         )
 
+    @memoized_operation
     def lower(
         self,
         case: Case,
@@ -1157,250 +1238,31 @@ class PredictionSpine:
             consume_target_declaration(base.case, rewritten.target_graphs)
             if rewritten.target_graphs is not None else base.case
         )
-        active_replicas = frozenset(entry.replica for entry in rewritten.executable)
-        bound_owners = self._bind_stream_plans(
-            effective_case, rewritten.streams, active_replicas
-        )
-        book = recipe_book_from_mapping(
-            effective_case.runtime.kernels, family_registry=self.families
-        )
-        resolved_ops = self._resolve_governed_operators(
-            effective_case, rewritten, book, bound_owners
-        )
-
-        def _build_structure(include_payload: bool) -> tuple[str, JsonObject | None]:
-            return self._compute_structure_payload(
+        def _build_structure(include_payload: bool) -> tuple[str, Slot[JsonObject]]:
+            graph_id, payload = self._compute_structure_payload(
                 effective_case, rewritten, include_payload=include_payload,
             )
+            return graph_id, EMPTY_SLOT if payload is None else Slot.of(payload)
 
         structure_cell = _LazyStructureCell(_build_structure)
+        scenario = base.scenario_contract.value if base.scenario_contract.present else None
+        quant_plan = base.runtime_quant_plan.value if base.runtime_quant_plan.present else None
         semantic_regions = _extract_prepared_semantic_regions(
             rewritten,
             effective_case=effective_case,
-            runtime_quant_plan=base.runtime_quant_plan,
-            stack_id=(
-                base.scenario_contract.stack_id
-                if base.scenario_contract is not None
-                else (base.runtime_quant_plan.stack_id if base.runtime_quant_plan is not None else "")
-            ),
+            runtime_quant_plan=quant_plan,
+            stack_id=scenario.stack_id if scenario is not None else quant_plan.stack_id if quant_plan is not None else "",
         )
         return PreparedStep(
             graph=rewritten,
             case=effective_case,
-            operators=resolved_ops,
-            graph_id=_LAZY_STRUCTURE,
-            structure_payload=_LAZY_STRUCTURE,
-            scenario_contract=base.scenario_contract,
-            runtime_quant_plan=base.runtime_quant_plan,
-            stack_lowering_plan=base.stack_lowering_plan,
+            operators=tuple(op for rank in rewritten.executable for op in rank.ops),
+            _graph_id=EMPTY_SLOT,
+            scenario_contract=scenario,
+            runtime_quant_plan=quant_plan,
+            stack_lowering_plan=base.stack_lowering_plan.value if base.stack_lowering_plan.present else None,
             semantic_regions=semantic_regions,
-            _structure_cell=structure_cell,
-        )
-
-    def run_step(
-        self,
-        step: PreparedStep,
-        replay: ReplayOptions = _DEFAULT_REPLAY,
-        /,
-        *,
-        primitives: Any = None,
-        primitive_table: Any = None,
-        scenario_contract: ScenarioContract | None = None,
-    ) -> StepEvaluation:
-        """[Cohesive-Pipeline] Execute ``step`` once on ``runtime.Engine`` using a single ``EvaluationContext``."""
-        case = step.case
-        book = recipe_book_from_mapping(
-            case.runtime.kernels, family_registry=self.families, book_cls=ReplayRecipeBook,
-        )
-        book.graph = step.graph
-        evaluation = EvaluationContext.create(
-            case, book, primitives, primitive_table=primitive_table
-        )
-        graphs: Mapping[int, tuple[OpSpec, ...]] = {
-            entry.replica: entry.ops for entry in step.graph.executable
-        }
-        req = step.graph.base.request
-        step_req = req.step or StepRequest(phase="decode")
-        external_inputs = {"analysis_input": 0.0} if any(
-            "analysis_input" in op.deps
-            for ops in graphs.values() for op in ops
-        ) else None
-
-        token = ACTIVE_DEADLINE_MONO.set(replay.deadline_mono)
-        try:
-            report = graph_costs(
-                case,
-                graphs,
-                recipes=book,
-                primitives=primitives,
-                external_inputs=external_inputs,
-                include_submission=replay.include_submission,
-                isolated=replay.isolated,
-                trace_limit=replay.event_limit,
-                evaluation=evaluation,
-                stream_plans=step.graph.streams or None,
-                request_views=step.graph.request_views,
-                padded_tokens=step_req.padded_tokens,
-                sequence_layout=step_req.layout,
-            )
-        finally:
-            ACTIVE_DEADLINE_MONO.reset(token)
-
-        op_index: dict[tuple[int, str], OpSpec] = {
-            (entry.replica, op.op_id): op
-            for entry in step.graph.executable
-            for op in entry.ops
-        }
-        prepared_ops_raw = getattr(evaluation, "prepared_ops", None) or report.get("prepared_ops") or {}
-        if isinstance(prepared_ops_raw, Mapping):
-            for key, val in prepared_ops_raw.items():
-                if isinstance(val, OpSpec) and isinstance(key, tuple) and len(key) == 2:
-                    op_index[(int(key[0]), str(key[1]))] = val
-        resolved_by_occ = {
-            (res.occurrence.replica, res.occurrence.op_id): res
-            for res in step.operators
-        }
-        arch_tag = resolve_arch_family_tag(case)
-        from .network.peaks import occurrence_transport_bound_ms
-
-        obs_by_occ, reshard_by_occ = resolve_step_transport_obligations(case, graphs, report)
-        obs_intern: dict[object, JsonValue] = {}
-        obs_id_memo: dict[int, tuple[object, JsonValue]] = {}
-        frozen_obs_by_occ: dict[OpOccurrence, JsonObject] = {}
-        ob_bound_by_occ: dict[OpOccurrence, float] = {}
-        for ob_occ, raw_ob in obs_by_occ.items():
-            ob_bound = occurrence_transport_bound_ms(raw_ob)
-            if ob_bound is not None:
-                ob_bound_by_occ[ob_occ] = ob_bound[0]
-            frozen_obs_by_occ[ob_occ] = freeze_json_dedup(
-                raw_ob, intern=obs_intern, id_memo=obs_id_memo,
-            )  # type: ignore[assignment]
-        del obs_by_occ, obs_intern, obs_id_memo
-        rows: list[OperatorSequenceRow] = []
-        p = case.runtime.parallel
-        width = p.tp * p.pcp
-        timeline = report.get("timeline") or report.get("operators") or ()
-        occ_by_node: dict[str, OpOccurrence] = {}
-        row_occs: list[OpOccurrence] = []
-        for row in timeline:
-            replica = int(row.get("replica", 0))
-            op_id = str(row.get("op_id", ""))
-            spec = op_index.get((replica, op_id))
-            stage = int(spec.stage) if spec is not None else int(row.get("stage", 0))
-            res = resolved_by_occ.get((replica, op_id))
-            rank_idx = (replica * p.pp + stage) * width
-            physical_rank = (
-                res.occurrence.rank
-                if res is not None
-                else (int(case.machine.dies[rank_idx].rank)
-                      if 0 <= rank_idx < len(case.machine.dies) else None)
-            )
-            occ = OpOccurrence(replica=replica, stage=stage, rank=physical_rank, op_id=op_id)
-            row_occs.append(occ)
-            if physical_rank is not None:
-                occ_by_node[f"r{replica}:s{stage}:d{physical_rank}:{op_id}"] = occ
-            occ_by_node[f"r{replica}:s{stage}:{op_id}"] = occ
-            occ_by_node[f"r{replica}:{op_id}"] = occ
-            if row.get("id"):
-                occ_by_node[str(row["id"])] = occ
-        for ordinal, (row, occ) in enumerate(zip(timeline, row_occs, strict=False)):
-            replica = occ.replica
-            op_id = occ.op_id
-            stage = occ.stage
-            spec = op_index.get((replica, op_id))
-            res = resolved_by_occ.get((replica, op_id))
-            preds = tuple(
-                occ_by_node.get(str(dep))
-                or _parse_occurrence(str(dep), replica, stage)
-                for dep in row.get("predecessors", ())
-            )
-            impl = (
-                res.implementation
-                if res is not None else str(row.get("program") or row.get("recipe") or "")
-            )
-            effective_spec = spec if spec is not None else (res.op if res is not None else None)
-            ready = row.get("ready_ms")
-            complete = row.get("complete_ms")
-            iso = row.get("isolated_ms")
-            stream_val = effective_spec.stream if effective_spec is not None else row.get("stream")
-            fam_val = str(row.get("family", "") or (effective_spec.family if effective_spec is not None else ""))
-            kb = resolve_operator_kernel_binding(
-                effective_spec, family=fam_val, implementation=impl, arch_family=arch_tag, resolved=res,
-            )
-            rows.append(OperatorSequenceRow(
-                occurrence=occ,
-                ordinal=ordinal,
-                family=fam_val,
-                implementation=impl,
-                predecessors=preds,
-                stream=coerce_stream(stream_val),
-                shape=tuple(int(x) for x in (effective_spec.local_shape if effective_spec is not None else ())),
-                dtype=str(effective_spec.dtype if effective_spec is not None else ""),
-                work=_work_items(effective_spec) if effective_spec is not None else (),
-                ready_ms=float(ready) if ready is not None else None,
-                start_ms=float(ready) if ready is not None else None,
-                end_ms=float(complete) if complete is not None else None,
-                isolated_ms=float(iso) if iso is not None else None,
-                kernel_binding=kb,
-                precision_abi=(effective_spec.precision_abi if effective_spec is not None else None),
-                recipe=str(effective_spec.recipe if effective_spec is not None else (row.get("recipe") or "")),
-                op_spec=effective_spec,
-                sources=(res.sources if res is not None else ()),
-                transport_obligations=frozen_obs_by_occ.get(occ),
-                reshard_action=reshard_by_occ.get(occ),
-                transport_bound_ms=ob_bound_by_occ.get(occ),
-            ))
-
-        pipelines = tuple(
-            res.descriptor for res in step.operators if res.descriptor is not None
-        )
-        accel = report.get("accel_status") or {}
-        wave = _wave_breakdown_from_report(report)
-        duration_ms = float(report["duration_ms"])
-        engine_backend = str(
-            report.get("engine_backend")
-            or accel.get("accel_backend")
-            or accel.get("backend")
-            or ""
-        )
-        native_steps = int(accel.get("native_steps", 0) or 0)
-        del report
-        bound_pt = (
-            False if primitive_table is False else evaluation.bindings.primitive_table
-        )
-        seam_meta = _step_seam_metadata(
-            step, scenario_contract, None if bound_pt is False else bound_pt
-        )
-        step_transport_obs = pack_step_transport_obligations(frozen_obs_by_occ)
-        raw_gid = object.__getattribute__(step, "graph_id")
-        cell = object.__getattribute__(step, "_structure_cell")
-        if raw_gid is _LAZY_STRUCTURE and cell is not None:
-            cached_gid = cell.cached_graph_id()
-            if cached_gid is not None:
-                eval_gid: Any = cached_gid
-                eval_lazy_cell: _LazyStructureCell | None = None
-            else:
-                eval_gid = _LAZY_STRUCTURE
-                eval_lazy_cell = cell
-        else:
-            eval_gid = step.graph_id
-            eval_lazy_cell = None
-        return StepEvaluation(
-            graph_id=eval_gid,
-            request=step_req,
-            tier=req.tier,
-            span_ms=duration_ms,
-            operators=tuple(rows),
-            pipelines=pipelines,
-            wave_breakdown=wave,
-            accel_backend=engine_backend,
-            native_steps=native_steps,
-            primitive_table=bound_pt,
-            streams=step.graph.streams,
-            effective_case=case,
-            transport_obligations=step_transport_obs,  # type: ignore[arg-type]
-            _lazy_graph_id=eval_lazy_cell,
-            **seam_meta,
+            _structure_cell=Slot.of(structure_cell),
         )
 
     def attach_dual_track_bounds(
@@ -1408,7 +1270,7 @@ class PredictionSpine:
         receipt: EngineStepReceipt,
         *,
         dual_track_bounds: DualTrackBoundSummary | None = None,
-        ladder_report: Any = None,
+        ladder_report: _DualTrackReport | None = None,
         t_obs_ns: int | None = None,
     ) -> EngineStepReceipt:
         """Propagate L0 ``DualTrackBoundSummary`` onto an ``EngineStepReceipt``."""
@@ -1419,78 +1281,7 @@ class PredictionSpine:
             t_obs_ns=t_obs_ns,
         )
 
-    def run_service(
-        self,
-        case: Case,
-        replay: ReplayOptions = _DEFAULT_REPLAY,
-        /,
-        *,
-        primitives: Any = None,
-        primitive_table: Any = None,
-    ) -> ServiceEvaluation:
-        """Evaluate a full serving workload on the shared simulation driver."""
-        from .api import predict
-
-        token = ACTIVE_DEADLINE_MONO.set(replay.deadline_mono)
-        try:
-            report = predict(
-                case,
-                primitives=primitives,
-                event_limit=replay.event_limit,
-                primitive_table=primitive_table,
-            )
-        finally:
-            ACTIVE_DEADLINE_MONO.reset(token)
-        metrics = report.get("metrics") or {}
-        completed = int(metrics.get("served_requests", 0) or 0)
-        emitted = int(metrics.get("output_tokens", 0) or 0)
-        span_ms = float(metrics.get("makespan_ms", 0.0) or 0.0)
-        return ServiceEvaluation(
-            summary=freeze_json(report),  # type: ignore[arg-type]
-            completed_requests=completed,
-            emitted_tokens=emitted,
-            span_ms=span_ms,
-        )
-
-    def solve_sla(self, case: Case, request: SlaRequest, /) -> SlaEvaluation:
-        """Solve SLA-constrained concurrency sizing through the canonical solver."""
-        from mindie_agent.sim.prediction.network.sla import solve_sla_sizing
-
-        report = solve_sla_sizing(
-            case,
-            sla_ms=request.latency_ms,
-            context=request.step.context,
-            tokens_per_seq=request.step.tokens,
-            max_sequences_per_dp=request.max_sequences_per_dp,
-            phase=request.step.phase,
-            scope=request.step.scope,
-            output_budget=request.output_budget,
-        )
-        candidates: list[SlaCandidate] = []
-        hw_label = str(case.machine.sku or case.machine.name)
-        for scenario in report.get("scenarios", ()):
-            label = str(scenario.get("scenario_id") or scenario.get("id") or hw_label)
-            seqs = int(scenario.get("b_feasible", 0) or 0)
-            raw_span = scenario.get("step_ms_feasible")
-            if raw_span is None:
-                raw_span = scenario.get("step_ms_at_b1", 0.0)
-            span = float(raw_span or 0.0)
-            tps = float(scenario.get("tps_feasible", 0.0) or 0.0)
-            fits = bool(scenario.get("capacity_feasible", False))
-            candidates.append(SlaCandidate(
-                hardware=label,
-                sequences_per_dp=seqs,
-                span_ms=span,
-                throughput_tokens_s=tps,
-                fits_memory=fits,
-            ))
-        feasible = [
-            c for c, scen in zip(candidates, report.get("scenarios", ()), strict=False)
-            if bool(scen.get("feasible", False)) and c.sequences_per_dp > 0
-        ]
-        best = max(feasible, key=lambda c: c.throughput_tokens_s) if feasible else None
-        return SlaEvaluation(best=best, candidates=tuple(candidates))
-
+    @memoized_operation
     def project_structure(
         self,
         step: PreparedStep,
@@ -1499,84 +1290,84 @@ class PredictionSpine:
     ) -> StructureExport:
         """Project a canonical ``StructureExport`` sealed by ``graph_id``."""
         if (
-            request.replicas is None
+            not request.replicas.present
             and request.expand_calls
             and not request.native_evidence
-            and request.source is None
-            and step.structure_payload is not None
+            and not request.source.present
+            and step.structure_payload.present
         ):
-            return StructureExport(graph_id=step.graph_id, payload=step.structure_payload)
+            return StructureExport(graph_id=step.graph_id, payload=step.structure_payload.value)
         graph_id, payload = self._compute_structure_payload(
             step.case,
             step.graph,
-            replicas=request.replicas,
+            replicas=request.replicas.value if request.replicas.present else None,
             expand_calls=request.expand_calls,
             native_evidence=request.native_evidence,
-            source=request.source,
+            source=request.source.value if request.source.present else None,
         )
         assert payload is not None
         return StructureExport(graph_id=graph_id, payload=payload)
 
 
-@lru_cache(maxsize=1)
+@_bounded_lru_cache(maxsize=1)
 def default_spine() -> PredictionSpine:
     """Return the shared default ``PredictionSpine`` instance."""
     return PredictionSpine()
 
 
-__all__ = [
+__all__ = (
     "PredictionSpine",
     "PreparedStep",
     "default_spine",
     "pack_step_transport_obligations",
     "propagate_receipt_dual_track_bounds",
     "resolve_step_transport_obligations",
-]
-
-
-_RECLAIM_LRU_PREFIXES = (
-    'mindie_agent.sim.prediction.operators.',
-    'mindie_agent.sim.prediction.ownership',
-    'mindie_agent.sim.prediction.sharding.',
-    'mindie_agent.sim.prediction.runtime.memory_physics',
-    'mindie_agent.sim.prediction.engine_periodic.',
 )
+
+
+@runtime_checkable
+class _CacheClearable(Protocol):
+    def cache_clear(self) -> None: ...
+
+
+def _clear_cache(cache: Hashable) -> None:
+    if isinstance(cache, _CacheClearable):
+        cache.cache_clear()
+
 
 def clear_evaluation_memos() -> None:
     import sys
 
-    from mindie_agent.sim.prediction.body_evaluation import _GRAPH_CACHE, _GRAPH_CACHE_LOCK
-    from mindie_agent.sim.prediction.execution.runner import Execution
-    from mindie_agent.sim.prediction.execution.streams import clear_stream_caches
-    from mindie_agent.sim.prediction.frontend.features import _NORMAL_SUMMARY_CACHE
-    from mindie_agent.sim.prediction.operators.matrix.matrix_mapping import _SELECT_CACHE
-    from mindie_agent.sim.prediction.program.invocation import _HW_INV_CACHE
-    from mindie_agent.sim.prediction.program.physical_key import (
-        _METADATA_MEMO,
-        _SIGNATURE_MEMO,
-        _normalize_reference_cached,
+    from mindie_agent.sim.prediction.engine_periodic.interner import (
+        reset_state_caches as clear_interner,
     )
-    from mindie_agent.sim.prediction.projections import _REPLICATED_MEMO
-    from mindie_agent.sim.prediction.runtime.engine_types import _UNITS_MASK_CACHE
-    from mindie_agent.sim.prediction.structure import _PARSE_MEMO
+    from mindie_agent.sim.prediction.program.physical_key import _normalize_reference_cached
     from mindie_agent.sim.templates.catlass_lower import _PURE_LOWER_CACHE
 
-    clear_stream_caches()
-    _normalize_reference_cached.cache_clear()
-    with _GRAPH_CACHE_LOCK:
-        _GRAPH_CACHE.clear()
-    for memo in (
-        Execution._isolated_scripts, _SELECT_CACHE, _PARSE_MEMO, _UNITS_MASK_CACHE,
-        _NORMAL_SUMMARY_CACHE, _METADATA_MEMO, _SIGNATURE_MEMO,
-        _PURE_LOWER_CACHE, _HW_INV_CACHE, _REPLICATED_MEMO,
-    ):
-        memo.clear()
-    for mod_name, mod in list(sys.modules.items()):
-        if mod is None or mod_name.endswith(".registry"):
-            continue
-        if not mod_name.startswith(_RECLAIM_LRU_PREFIXES):
-            continue
-        for obj in vars(mod).values():
-            clear_fn = getattr(obj, "cache_clear", None)
-            if callable(clear_fn):
-                clear_fn()
+    clear_operation_memos()
+    clear_interner()
+    _clear_cache(_normalize_reference_cached)
+    _PURE_LOWER_CACHE.clear()
+    # Release only caches belonging to modules already used by the evaluation.
+    prefix = "mindie_agent.sim.prediction."
+    if prefix + "ownership" in sys.modules:
+        from .ownership import _full_units, _partition_template, _unit_mask, unit_group
+
+        for cache in (unit_group, _full_units, _unit_mask, _partition_template):
+            cache.cache_clear()
+    if prefix + "operators.sharedkv.leaf" in sys.modules:
+        from .operators.sharedkv.leaf import query_partitions
+
+        clear_query_cache: _CacheClearable = query_partitions
+        clear_query_cache.cache_clear()
+    if prefix + "sharding.routing" in sys.modules:
+        from .sharding.routing import _explicit_ledger, ledger
+
+        if isinstance(ledger, _CacheClearable):
+            ledger.cache_clear()
+        _clear_cache(_explicit_ledger)
+    if prefix + "engine_periodic.frontier" in sys.modules:
+        from .engine_periodic.frontier import _freeze_pair_slots
+
+        frontier_cache: _CacheClearable = _freeze_pair_slots
+        frontier_cache.cache_clear()

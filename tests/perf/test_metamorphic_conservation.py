@@ -56,7 +56,7 @@ def test_sampler_catalog_and_topology_coverage() -> None:
     assert first == tuple(islice(candidates(SEED), size))
     assert len(set(first)) == size
     assert {c.model for c in first} == set(MODELS)
-    assert len(MODELS) == 43
+    assert len(MODELS) == 46
     assert {c.sku for c in first} == set(SKUS)
     assert {c.spec_label for c in first} == {"none", "3->2", "7->4"}
     assert {c.dp for c in first if c.is_dp_check} == {2, 4, 8}

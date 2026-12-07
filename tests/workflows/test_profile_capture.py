@@ -44,6 +44,7 @@ from mindie_agent.workflows.api import (
 from mindie_agent.workflows.kernel import CampaignKernel
 from mindie_agent.workflows.profile_capture import (
     PROFILE_CAPTURE_SPEC_SCHEMA,
+    STAGE_CAPTURE,
     STAGE_COLLECT,
     WORKFLOW_TYPE,
     build_profile_capture_campaign_spec,
@@ -264,14 +265,31 @@ def test_all_5_capture_modes_happy_path_and_zero_raw_pull_rollup(
     """Verify every one of the 5 capture modes executes S0..S4 cleanly and emits < 64 KiB anomaly rollup."""
     state_dir = tmp_path / "campaigns"
     out_dir = tmp_path / f"out_{mode}"
-    captured_modes: list[str] = []
 
     def _capture_runner(
         ctx: UnitContext,
         cell: dict[str, Any],
         command_plan: dict[str, Any],
     ) -> dict[str, Any]:
-        captured_modes.append(str(command_plan["mode"]))
+        assert command_plan["mode"] == mode
+        argv = command_plan["argv"]
+        if mode == "msprof":
+            assert argv[0] == "msprof"
+            assert "--application=python3 bench.py --batch 8" in argv
+            assert command_plan["export_argv"][:2] == ["msprof", "--export=on"]
+        elif mode == "framework_torch_npu":
+            assert argv == ["python3", "bench.py", "--batch", "8"]
+            assert command_plan["env"]["MINDIE_PROFILE_START_STEP"] == "2"
+            assert command_plan["env"]["MINDIE_PROFILE_END_STEP"] == "5"
+        elif mode == "online_http":
+            assert command_plan["transport"] == "http"
+            assert command_plan["endpoint"] == "http://127.0.0.1:18000"
+            assert argv[3:6] == ["capture", "http", "start"]
+            assert command_plan["stop_argv"][3:6] == ["capture", "http", "stop"]
+        else:
+            expected_gear = "fast" if mode == "cann9_mspti_fast" else "deep"
+            assert argv[3:6] == ["capture", "--gear", expected_gear]
+            assert argv[-5:] == ["--", "python3", "bench.py", "--batch", "8"]
         trace_dir = ctx.work_dir / "trace"
         trace_dir.mkdir(parents=True, exist_ok=True)
         atomic_write_text(
@@ -287,40 +305,13 @@ def test_all_5_capture_modes_happy_path_and_zero_raw_pull_rollup(
             "clock_drift_pct": 0.4,
         }
 
-    def _analyze_runner(
-        ctx: UnitContext,
-        evidence: dict[str, Any],
-        parsed_spec: dict[str, Any],
-    ) -> dict[str, Any]:
-        return {
-            "schema": "mindie-profile-analysis-rollup/1",
-            "ok": True,
-            "zero_raw_pull": True,
-            "location": "local",
-            "trace_dir": evidence["trace_dir"],
-            "decomposition": {
-                "step_ms": 25.0,
-                "compute_ms": 15.0,
-                "hccl_ms": 3.0,
-                "aicpu_ms": 1.0,
-                "bubble_ms": 6.0,
-                "bubble_pct": 24.0,
-                "hccl_pct": 12.0,
-                "aicpu_pct": 4.0,
-            },
-            "anomalies": [
-                {"code": "high_host_bubble", "severity": "high", "value_pct": 24.0},
-                {"code": "aicpu_fallback", "severity": "medium", "value_pct": 4.0},
-            ],
-            "top_kernels": [{"name": "MatmulV3", "total_ms": 9.5}],
-        }
-
     spec_dict: dict[str, Any] = {
         "mode": mode,
         "host": "local",
         "output_dir": str(out_dir),
         "shapes": [{"batch": 8, "seq": 1024}],
         "analyze": True,
+        "analysis": {"auto_step": False, "full_range": True},
         "thermal_guard": True,
         "lease_required": False,
     }
@@ -333,11 +324,9 @@ def test_all_5_capture_modes_happy_path_and_zero_raw_pull_rollup(
         spec_dict,
         options=WorkflowRunOptions(state_dir=state_dir, campaign_id=f"camp_{mode}"),
         capture_runner=_capture_runner,
-        analyze_runner=_analyze_runner,
     )
     assert summary.state is CampaignState.SUCCEEDED
     assert summary.exit_code is ExitCode.OK
-    assert captured_modes == [mode]
     assert len(json.dumps(summary.to_dict(), separators=(",", ":")).encode("utf-8")) < SUMMARY_MAX_BYTES
 
     rollup_arts = [a for a in summary.artifacts if a.kind == "anomaly_rollup"]
@@ -348,6 +337,11 @@ def test_all_5_capture_modes_happy_path_and_zero_raw_pull_rollup(
     rollup = json.loads(rollup_path.read_text(encoding="utf-8"))
     assert rollup["zero_raw_pull"] is True
     assert len(rollup["scaling_table"]) == 1
+    row = rollup["scaling_table"][0]
+    assert row["analysis_ok"] is True, row
+    assert row["top_kernel"] == "KvQuantSparseFlashAttention"
+    assert row["step_ms"] == pytest.approx(374.7802)
+    assert row["bubble_pct"] == pytest.approx(99.352)
     assert any(flag["code"] == "high_host_bubble" for flag in rollup["anomalies"])
 
 
@@ -1183,3 +1177,62 @@ def test_lease_release_typeerror_does_not_repeat_mutation(tmp_path: Path) -> Non
     assert release_calls == [{
         "lease_id": "test-lease", "host": "local", "fence_token": 17, "coordination_epoch": "test-epoch",
     }]
+
+
+@pytest.mark.tier1
+@pytest.mark.parametrize("renew_error", [TimeoutError, RuntimeError])
+def test_lease_heartbeat_failure_cancels_inflight_capture(
+    tmp_path: Path, renew_error: type[Exception],
+) -> None:
+    capture_started = threading.Event()
+    released = threading.Event()
+
+    class LeaseManager:
+        heartbeat_interval_s = 0.01
+
+        def acquire(self, **kwargs: Any) -> dict[str, Any]:
+            return {
+                "lease_id": "heartbeat-test",
+                "fence_token": 4,
+                "coordination_epoch": "test-epoch",
+                "allowed_phy_ids": (0,),
+            }
+
+        def renew(self, **kwargs: Any) -> None:
+            if capture_started.is_set():
+                raise renew_error("cannot renew lease")
+
+        def release(self, **kwargs: Any) -> None:
+            released.set()
+
+    def capture(ctx: UnitContext, *_args: Any) -> dict[str, Any]:
+        capture_started.set()
+        for _ in range(150):
+            ctx.raise_if_cancelled()
+            released.wait(0.02)
+        pytest.fail("capture did not observe heartbeat failure")
+
+    state_dir = tmp_path / "campaigns"
+    kernel = CampaignKernel(state_dir=state_dir)
+    summary = run_profile_capture(
+        {
+            "mode": "framework_torch_npu",
+            "host": "local",
+            "command": [sys.executable, "-c", "pass"],
+            "lease_required": True,
+            "output_dir": str(tmp_path / "capture"),
+            "shapes": [{"batch": 1, "seq": 128}],
+            "analyze": False,
+        },
+        options=WorkflowRunOptions(state_dir=state_dir, campaign_id="heartbeat_failure"),
+        kernel=kernel,
+        lease_manager=LeaseManager(),
+        capture_runner=capture,
+    )
+    assert capture_started.is_set()
+    assert released.is_set()
+    assert summary.state is CampaignState.FAILED
+    units = kernel.inspect("heartbeat_failure")["units"]
+    captures = [unit for unit in units if unit["stage_id"] == STAGE_CAPTURE]
+    assert captures
+    assert captures[0]["attempts"][-1]["error_code"] == "HOST_LEASE_HEARTBEAT_FAILED"

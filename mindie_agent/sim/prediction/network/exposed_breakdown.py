@@ -10,6 +10,8 @@
 
 """Compatibility exports for causal exposed-time clocks."""
 
+from mindie_agent.sim.schema.json_wire import PlainJsonValue, plain_json_object
+
 from ..runtime.exposed_clocks import (
     ATTRIBUTION_PERCENT_TOLERANCE as ATTRIBUTION_PERCENT_TOLERANCE,
 )
@@ -68,9 +70,14 @@ from ..runtime.exposed_clocks import (
     roofline_clocks as roofline_clocks,
 )
 from ..runtime.exposed_clocks import (
-    unavailable_breakdown as unavailable_breakdown,
+    unavailable_breakdown as _unavailable_breakdown,
 )
 from ..runtime.exposed_clocks import (
     vector_clocks as vector_clocks,
 )
 from .exposed_program import StageDescriptor as StageDescriptor
+
+
+def unavailable_breakdown(reason: str, *, boundary: str) -> dict[str, PlainJsonValue]:
+    """Emit the report's existing JSON nulls as Python None values."""
+    return plain_json_object(_unavailable_breakdown(reason, boundary=boundary))

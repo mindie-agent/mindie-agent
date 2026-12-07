@@ -9,14 +9,51 @@
 # See the Mulan PSL v2 for more details.
 
 """Hardware-agnostic logical model graph."""
+from __future__ import annotations
 
 from dataclasses import dataclass, field
-from enum import Enum
 from fractions import Fraction
-from typing import Literal
+from typing import Literal, TypeAlias
 
-from .bindings import ResolvedCheckpointQuant, cached_canonical_sha256
+from mindie_agent.sim.ir.bindings import CanonicalBytesEncoder, CanonicalValueEncoder
+from mindie_agent.sim.ir.total_values import JsonObject
+
+from .bindings import (
+    LayerQuantBinding,
+    LogicalSourceBinding,
+    ModelingError,
+    ResolvedCheckpointQuant,
+    ValidatedDomainId,
+    _cache_canonical_defaults,
+    canonical_sha256,
+)
+from .feature_plan import StepPhase
 from .leaf_linkage import SpeculativeMethod
+from .linear_sharding import EMPTY_LINEAR_SHARDING, LinearShardingPlan
+from .op_domain_contracts import EMPTY_LOGICAL_OP_ATTRIBUTES, LogicalOpAttributes
+from .op_semantics import OpAlgebraicSemantics
+from .total_values import EMPTY_SLOT, Slot
+
+_SHA256_HEX_LENGTH = 64
+CANONICAL_ATTENTION_KINDS = frozenset({"gqa", "mla", "kda", "gdn", "dcp", "linear_attention", "mqsmla"})
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MixedActivationLayerQuantBinding(LayerQuantBinding):
+    """A layer whose routed experts use a different activation format from QKV."""
+
+    routed_activation_dtype: str
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        fields = LayerQuantBinding.canonical_fields(self, encode)
+        fields["routed_activation_dtype"] = encode(self.routed_activation_dtype)
+        return fields
+
+
+def routed_activation_dtype(binding: LayerQuantBinding) -> str:
+    if isinstance(binding, MixedActivationLayerQuantBinding):
+        return binding.routed_activation_dtype
+    return binding.activation_dtype
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,38 +63,152 @@ class TensorSpec:
     dtype: str
     logical_bytes: int
 
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "dtype": encode(self.dtype),
+            "logical_bytes": encode(self.logical_bytes),
+            "name": encode(self.name),
+            "shape": encode(self.shape),
+        }
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (
+            wire(self.dtype), wire(self.logical_bytes), wire(self.name), wire(self.shape),
+        )
+
+
+ContextParallelPlan = Literal["none", "dcp", "pcp", "pcp_dcp", "dsa_cp"]
+_UNBOUND_LAYER_PARTITION: tuple[()] = ()
+
+
+def derive_expert_tp(tp: int, ep: int) -> int:
+    """Resolve implicit expert TP from the declared TP and EP widths."""
+    return tp // ep if ep <= tp and tp % ep == 0 else 1
+
 
 @dataclass(frozen=True, slots=True)
-class ParallelTopology:
+class _ParallelFields:
     tp: int
     dp: int
     ep: int
     pp: int
     sp: bool
-    pcp: int = 1
-    dcp: int = 1
-    rank_grid_order: tuple[str, ...] = ("tp", "pcp", "dp", "pp")
+    pcp: int
+    dcp: int
+    rank_grid_order: tuple[str, ...]
+    expert_tp: int
+    kvpp_group_size: int
+    external_dp: int
+    pp_layer_partition: tuple[int, ...]
+    expert_dp: int
+    rank_table: tuple[tuple[int, ...], ...]
+    cp_plan: ContextParallelPlan
+    pcp_lane_policy: str
+    redundant_experts_per_rank: int
+    linear_sharding: LinearShardingPlan
 
-    expert_tp: int | None = None
-    kvpp_group_size: int = 1
-    external_dp: int = 1
-    pp_layer_partition: tuple[int, ...] | None = None
 
-    def __post_init__(self) -> None:
-        if self.external_dp < 1:
-            raise ValueError("external_dp_must_be_positive")
-        partition = self.pp_layer_partition
-        if partition is not None and (len(partition) != self.pp or any(layers < 0 for layers in partition)):
+@dataclass(frozen=True, slots=True, init=False)
+class ParallelTopology(_ParallelFields):
+    """Resolved axis widths and placement for a logical execution plan."""
+
+    def __init__(
+        self,
+        tp: int,
+        dp: int,
+        ep: int,
+        pp: int,
+        sp: bool,
+        pcp: int = 1,
+        dcp: int = 1,
+        rank_grid_order: tuple[str, ...] = ("tp", "pcp", "dp", "pp"),
+        expert_tp: int | Literal["derive"] = "derive",
+        kvpp_group_size: int = 1,
+        external_dp: int = 1,
+        pp_layer_partition: tuple[int, ...] = _UNBOUND_LAYER_PARTITION,
+        *,
+        expert_dp: int | Literal["derive"] = "derive",
+        rank_table: tuple[tuple[int, ...], ...] = (),
+        cp_plan: ContextParallelPlan | Literal["derive"] = "derive",
+        pcp_lane_policy: str = "park_extra_lanes",
+        redundant_experts_per_rank: int = 0,
+        linear_sharding: LinearShardingPlan = EMPTY_LINEAR_SHARDING,
+    ) -> None:
+        if any(type(degree) is not int or degree < 1
+               for degree in (tp, dp, ep, pp, pcp, dcp, kvpp_group_size, external_dp)):
+            raise ValueError("parallel_degree_must_be_positive")
+        if expert_tp == "derive":
+            expert_tp = derive_expert_tp(tp, ep)
+        if type(expert_tp) is not int or expert_tp < 1 or tp % expert_tp:
+            raise ValueError("invalid_expert_tp")
+        if pp_layer_partition and (
+            len(pp_layer_partition) != pp or any(layers < 0 for layers in pp_layer_partition)
+        ):
             raise ValueError("pp_layer_partition_invalid")
+        if len(rank_grid_order) != 4 or set(rank_grid_order) != {"tp", "pcp", "dp", "pp"}:
+            raise ValueError("rank_grid_order_invalid")
+        flat_ranks = tuple(rank for group in rank_table for rank in group)
+        if rank_table and (
+            any(len(group) != ep for group in rank_table)
+            or len(set(flat_ranks)) != len(flat_ranks)
+            or any(type(rank) is not int or rank < 0 for rank in flat_ranks)
+            or len(flat_ranks) > tp * pcp * pp * dp * external_dp
+        ):
+            raise ValueError("rank_table_invalid")
+        if expert_dp == "derive":
+            if rank_table:
+                plane = len(flat_ranks)
+                if pp > 1 and plane % pp == 0 and plane // pp >= ep:
+                    plane //= pp
+            else:
+                plane = dp * tp
+                if pcp > 1 and ep * expert_tp > plane:
+                    plane *= pcp
+            expert_dp = plane // (ep * expert_tp)
+        if type(expert_dp) is not int or expert_dp < 1:
+            raise ValueError("invalid_expert_dp")
+        if cp_plan == "derive":
+            choices: dict[tuple[bool, bool], ContextParallelPlan] = {
+                (False, False): "none", (False, True): "dcp",
+                (True, False): "pcp", (True, True): "pcp_dcp",
+            }
+            cp_plan = choices[pcp > 1, dcp > 1]
+        _ParallelFields.__init__(
+            self, tp, dp, ep, pp, sp, pcp, dcp, rank_grid_order, expert_tp, kvpp_group_size,
+            external_dp, pp_layer_partition, expert_dp, rank_table, cp_plan, pcp_lane_policy,
+            redundant_experts_per_rank, linear_sharding,
+        )
 
     @property
     def effective_expert_tp(self) -> int:
-        return self.tp if self.expert_tp is None else self.expert_tp
+        return self.expert_tp
 
     @property
     def world_size(self) -> int:
         """Count ranks once. DCP, expert TP and KVPP partition existing ranks."""
         return self.tp * self.dp * self.pp * self.pcp * self.external_dp
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "cp_plan": encode(self.cp_plan),
+            "dcp": encode(self.dcp),
+            "dp": encode(self.dp),
+            "ep": encode(self.ep),
+            "expert_dp": encode(self.expert_dp),
+            "expert_tp": encode(self.expert_tp),
+            "external_dp": encode(self.external_dp),
+            "kvpp_group_size": encode(self.kvpp_group_size),
+            "linear_sharding": encode(self.linear_sharding),
+            "pcp": encode(self.pcp),
+            "pcp_lane_policy": encode(self.pcp_lane_policy),
+            "pp": encode(self.pp),
+            "pp_layer_partition": encode(self.pp_layer_partition),
+            "rank_grid_order": encode(self.rank_grid_order),
+            "rank_table": encode(self.rank_table),
+            "redundant_experts_per_rank": encode(self.redundant_experts_per_rank),
+            "sp": encode(self.sp),
+            "tp": encode(self.tp),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,12 +216,110 @@ class SpeculativeContract:
     method: SpeculativeMethod
     num_speculative_tokens: int
     accepted_tokens_expected: float | Fraction
-    draft_model_id: str | None = None
+    draft_model_id: str = ""
     mrv2_aligned_ssm_copy: bool = False
 
     @property
     def verify_width(self) -> int:
         return 1 + self.num_speculative_tokens
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "accepted_tokens_expected": encode(self.accepted_tokens_expected),
+            "draft_model_id": encode(self.draft_model_id),
+            "method": encode(self.method),
+            "mrv2_aligned_ssm_copy": encode(self.mrv2_aligned_ssm_copy),
+            "num_speculative_tokens": encode(self.num_speculative_tokens),
+        }
+
+
+LogicalRole = StepPhase | Literal["draft", "verify"]
+StateObligationPlane: TypeAlias = Literal[
+    "kv_k", "kv_v", "kv_latent", "dsa_index", "local_window_kv", "ssm", "conv", "offload_tier",
+]
+LogicalNodeKey: TypeAlias = tuple[int, str]
+# State effect fields are owner, native layer, plane, resident bytes, write bytes, and versions.
+LogicalStateEffect: TypeAlias = tuple[LogicalNodeKey, int, StateObligationPlane, int, int, int, int]
+# A publication names a source node and port, public exit and port, and the logical output view.
+LogicalPublishedOutput: TypeAlias = tuple[LogicalNodeKey, str, str, str, tuple[int, ...]]
+
+
+def call_exit_id(key: LogicalNodeKey, port: str = "") -> str:
+    owner = port if port in {"proposals", "draft_ready"} else key[1]
+    return f"replica{key[0]}.call.{owner}.exit"
+
+
+@dataclass(frozen=True, slots=True)
+class ElimWitness:
+    """Bind an eliminated transaction to available replacement residence and lifetime."""
+
+    transaction_id: str
+    replacement_residence_id: str
+    life_lo: int
+    life_hi: int
+    bytes: int
+    capacity_bytes: int
+    version: int = 0
+    producer: Slot[LogicalNodeKey] = EMPTY_SLOT
+    consumers: tuple[LogicalNodeKey, ...] = ()
+    coherence_domain: Slot[ValidatedDomainId] = EMPTY_SLOT
+
+    def __post_init__(self) -> None:
+        ValidatedDomainId(self.transaction_id)
+        ValidatedDomainId(self.replacement_residence_id)
+        if any(type(n) is not int or n < 0 for n in (
+            self.life_lo, self.life_hi, self.bytes, self.capacity_bytes, self.version,
+        )):
+            raise ModelingError("elim_witness_nonnegative_integer_required")
+        if self.life_lo > self.life_hi or self.bytes > self.capacity_bytes:
+            raise ModelingError("elim_witness_lifetime_or_capacity_invalid")
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "transaction_id": encode(self.transaction_id),
+            "replacement_residence_id": encode(self.replacement_residence_id),
+            "life_lo": encode(self.life_lo), "life_hi": encode(self.life_hi),
+            "bytes": encode(self.bytes), "capacity_bytes": encode(self.capacity_bytes),
+            "version": encode(self.version), "producer": encode(self.producer),
+            "consumers": encode(self.consumers), "coherence_domain": encode(self.coherence_domain),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SuperKernelRegionSpec:
+    """Ordered logical membership and effective compiler evidence for a SuperKernel."""
+
+    region_id: str
+    members: tuple[LogicalNodeKey, ...]
+    compiler_revision: str
+    abi_symbol: str
+    eliminations: tuple[ElimWitness, ...] = ()
+    dcci_after_kernel_end: Slot[tuple[str, ...]] = EMPTY_SLOT
+    compiler_receipt_sha256: Slot[str] = EMPTY_SLOT
+
+    def __post_init__(self) -> None:
+        ValidatedDomainId(self.region_id)
+        ValidatedDomainId(self.compiler_revision)
+        ValidatedDomainId(self.abi_symbol)
+        if not self.members or len(set(self.members)) != len(self.members):
+            raise ModelingError("superkernel_requires_distinct_members")
+        if len({witness.transaction_id for witness in self.eliminations}) != len(self.eliminations):
+            raise ModelingError("superkernel_duplicate_elimination")
+        if (self.dcci_after_kernel_end.present and not self.dcci_after_kernel_end.value
+                and not self.compiler_receipt_sha256.present):
+            raise ModelingError("superkernel_dcci_off_requires_compiler_receipt")
+        if self.compiler_receipt_sha256.present:
+            digest = self.compiler_receipt_sha256.value
+            if len(digest) != _SHA256_HEX_LENGTH or any(c not in "0123456789abcdef" for c in digest):
+                raise ModelingError("superkernel_invalid_compiler_receipt_sha256")
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "region_id": encode(self.region_id), "members": encode(self.members),
+            "compiler_revision": encode(self.compiler_revision), "abi_symbol": encode(self.abi_symbol),
+            "eliminations": encode(self.eliminations), "dcci_after_kernel_end": encode(self.dcci_after_kernel_end),
+            "compiler_receipt_sha256": encode(self.compiler_receipt_sha256),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,13 +327,57 @@ class LogicalOpNode:
     op_id: str
     semantic_kind: str
     layer_idx: int
-    role: Literal["prefill", "decode", "mixed", "draft", "verify", "denoise"]
+    role: LogicalRole
     logical_inputs: tuple[TensorSpec, ...]
     logical_outputs: tuple[TensorSpec, ...]
     data_deps: tuple[str, ...]
     control_deps: tuple[str, ...]
     quant_role: str
-    attrs: tuple[tuple[str, str | int | float | bool | Enum | None], ...] = ()
+    semantics: Slot[OpAlgebraicSemantics] = EMPTY_SLOT
+    input_producers: tuple[tuple[int, str, str], ...] = ()
+    native_layer_id: Slot[int] = EMPTY_SLOT
+    source_bindings: tuple[LogicalSourceBinding, ...] = ()
+    is_component_exit: bool = False
+    published_call_output_port: Slot[str] = EMPTY_SLOT
+    logical_attrs: LogicalOpAttributes = EMPTY_LOGICAL_OP_ATTRIBUTES
+
+    @property
+    def declares_component_exit(self) -> bool:
+        return self.is_component_exit
+
+    def publishes_call_output(self, port: str) -> bool:
+        return self.published_call_output_port.present and self.published_call_output_port.value == port
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "control_deps": encode(self.control_deps),
+            "data_deps": encode(self.data_deps),
+            "layer_idx": encode(self.layer_idx),
+            "input_producers": encode(self.input_producers),
+            "native_layer_id": encode(self.native_layer_id),
+            "logical_inputs": encode(self.logical_inputs),
+            "logical_outputs": encode(self.logical_outputs),
+            "op_id": encode(self.op_id),
+            "quant_role": encode(self.quant_role),
+            "role": encode(self.role),
+            "semantic_kind": encode(self.semantic_kind),
+            "semantics": encode(self.semantics),
+            "source_bindings": encode(self.source_bindings),
+            "is_component_exit": encode(self.is_component_exit),
+            "published_call_output_port": encode(self.published_call_output_port),
+            "logical_attrs": encode(self.logical_attrs),
+        }
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (
+            wire(self.control_deps), wire(self.data_deps), wire(self.layer_idx), wire(self.input_producers), wire(self.native_layer_id),
+            wire(self.logical_inputs), wire(self.logical_outputs), wire(self.op_id), wire(self.quant_role), wire(self.role),
+            wire(self.semantic_kind), wire(self.semantics), wire(self.source_bindings), wire(self.is_component_exit),
+            wire(self.published_call_output_port), wire(self.logical_attrs),
+        )
+
+
+_cache_canonical_defaults(EMPTY_LOGICAL_OP_ATTRIBUTES)
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,16 +385,74 @@ class LogicalModelGraph:
     model_id: str
     checkpoint_quant: ResolvedCheckpointQuant
     parallel: ParallelTopology
-    phase: Literal["prefill", "decode", "mixed", "denoise"]
+    phase: StepPhase
     role: Literal["colocated", "pd_prefill", "pd_decode"]
     batch_size: int
     prompt_tokens: int
     context_tokens: int
     speculative: SpeculativeContract
     nodes_by_rank: tuple[tuple[int, tuple[LogicalOpNode, ...]], ...]
+    lowering_binding_sha256: str = ""
+    state_effects: tuple[LogicalStateEffect, ...] = ()
+    published_outputs: tuple[LogicalPublishedOutput, ...] = ()
     schema_version: Literal["sim.logical_graph/1"] = field(init=False, default="sim.logical_graph/1")
-    _digest_cache: str = field(default="", init=False, repr=False, compare=False, hash=False)
+
+    @property
+    def boundary_roots(self) -> tuple[tuple[int, str], ...]:
+        roots = {*(effect[0] for effect in self.state_effects), *(exit[0] for exit in self.published_outputs)}
+        structural_parents = {}
+        for replica, nodes in self.nodes_by_rank:
+            for node in nodes:
+                key = replica, node.op_id
+                if node.declares_component_exit:
+                    roots.add(key)
+                if node.semantic_kind == "barrier":
+                    structural_parents[key] = tuple((replica, dep) for dep in (*node.data_deps, *node.control_deps))
+        # A published structural view has no launch. Commit its producers so
+        # replay can trace the same live slice after contracting the view.
+        pending = list(roots)
+        while pending:
+            for parent in structural_parents.get(pending.pop(), ()):
+                if parent not in roots:
+                    roots.add(parent)
+                    pending.append(parent)
+        return tuple(sorted(roots))
+
+    @property
+    def graph_payload_sha256(self) -> str:
+        return canonical_sha256(self)
 
     @property
     def logical_graph_sha256(self) -> str:
-        return cached_canonical_sha256(self)
+        return logical_boundary_sha256(self.graph_payload_sha256, self.boundary_roots)
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        fields = {
+            "batch_size": encode(self.batch_size),
+            "checkpoint_quant": encode(self.checkpoint_quant),
+            "context_tokens": encode(self.context_tokens),
+            "model_id": encode(self.model_id),
+            "nodes_by_rank": encode(self.nodes_by_rank),
+            "parallel": encode(self.parallel),
+            "phase": encode(self.phase),
+            "prompt_tokens": encode(self.prompt_tokens),
+            "role": encode(self.role),
+            "schema_version": encode(self.schema_version),
+            "speculative": encode(self.speculative),
+            "lowering_binding_sha256": encode(self.lowering_binding_sha256),
+            "state_effects": encode(self.state_effects),
+            "published_outputs": encode(self.published_outputs),
+        }
+        return fields
+
+    def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
+        return (
+            wire(self.batch_size), wire(self.checkpoint_quant), wire(self.context_tokens), wire(self.model_id), wire(self.nodes_by_rank),
+            wire(self.parallel), wire(self.phase), wire(self.prompt_tokens), wire(self.role), wire(self.schema_version),
+            wire(self.speculative), wire(self.lowering_binding_sha256), wire(self.state_effects), wire(self.published_outputs),
+        )
+
+
+def logical_boundary_sha256(payload_sha256: str, roots: tuple[tuple[int, str], ...]) -> str:
+    """Commit the graph payload and its root interface for independent replay."""
+    return canonical_sha256((payload_sha256, roots))

@@ -34,20 +34,34 @@
 """
 from __future__ import annotations
 
-from bisect import bisect_right
-from dataclasses import dataclass
 import re
-from typing import Any, Mapping, Sequence
-from .anomaly_discovery import KernelEvent
+from bisect import bisect_left
+from collections.abc import Mapping, Sequence
+from typing import Any
+
 from mindie_agent.profiler.sources.events import Event, Observation
-from mindie_agent.profiler.sources.profiler_configs import AdvisorConfig, DEFAULT_ADVISOR_CONFIG, DEFAULT_FUSION_RULE_CONFIG, FusionRuleConfig
+from mindie_agent.profiler.sources.profiler_configs import (
+    DEFAULT_ADVISOR_CONFIG,
+    DEFAULT_FUSION_RULE_CONFIG,
+    AdvisorConfig,
+    FusionRuleConfig,
+)
 
 from .advisor_rules_scanners import (
-    ADVISOR_SCHEMA, AICPU_FALLBACK_CATALOG, DOUBLE_DTYPES, DTYPE_ITEMSIZE_BYTES,
-    FUSION_PATTERN_RULES, FusionPatternRule, SYNC_HOST_PATTERNS, _AdvisorKernel,
-    _canon_op_token, _coerce_kernels, _event_to_kernel,
-    _is_hccl_schedule_aicpu_name, _ms,
+    ADVISOR_SCHEMA,
+    AICPU_FALLBACK_CATALOG,
+    DOUBLE_DTYPES,
+    DTYPE_ITEMSIZE_BYTES,
+    FUSION_PATTERN_RULES,
+    SYNC_HOST_PATTERNS,
+    FusionPatternRule,
+    _AdvisorKernel,
+    _canon_op_token,
+    _coerce_kernels,
+    _is_hccl_schedule_aicpu_name,
+    _ms,
 )
+from .anomaly_discovery import KernelEvent
 
 
 def _merge_intervals(spans: Sequence[tuple[int, int]]) -> tuple[list[int], list[int]]:
@@ -68,10 +82,8 @@ def _merge_intervals(spans: Sequence[tuple[int, int]]) -> tuple[list[int], list[
 
 def _overlaps_merged(merged: tuple[list[int], list[int]], start_ns: int, end_ns: int) -> bool:
     starts, ends = merged
-    if not starts:
-        return False
-    idx = bisect_right(starts, end_ns) - 1
-    return idx >= 0 and ends[idx] >= start_ns
+    idx = bisect_left(starts, end_ns) - 1
+    return idx >= 0 and ends[idx] > start_ns
 
 def _parse_tensor_shapes(shapes_str: str | None) -> list[list[int]]:
     if not shapes_str:
@@ -89,14 +101,19 @@ def _parse_dtypes(dtypes_str: str | None) -> list[str]:
         return []
     return [tok.strip().upper() for tok in re.split(r"[;,]", dtypes_str.strip().strip('"').strip("'")) if tok.strip()]
 
-def _estimate_tensor_bytes(shapes: list[list[int]], dtypes: list[str]) -> list[int]:
-    sizes: list[int] = []
+def _estimate_tensor_bytes(shapes: list[list[int]], dtypes: list[str]) -> list[int | None]:
+    sizes: list[int | None] = []
     for idx, dims in enumerate(shapes):
         numel = 1
         for dim in dims:
             numel *= dim
-        dtype = dtypes[idx] if idx < len(dtypes) else (dtypes[0] if dtypes else "FP16")
-        sizes.append(numel * DTYPE_ITEMSIZE_BYTES.get(dtype, 2))
+        dtype = None
+        if idx < len(dtypes):
+            dtype = dtypes[idx]
+        elif len(dtypes) == 1:
+            dtype = dtypes[0]
+        itemsize = DTYPE_ITEMSIZE_BYTES.get(dtype) if dtype is not None else None
+        sizes.append(numel * itemsize if itemsize is not None else None)
     return sizes
 
 def scan_aicpu_fallbacks(
@@ -116,8 +133,13 @@ def scan_aicpu_fallbacks(
     total_compute_ns = sum(k.duration_ns for k in kernels if not k.is_comm)
     raw_comm_by_scope: dict[tuple[str, int | None], list[tuple[int, int]]] = {}
     raw_comm_by_rank: dict[str, list[tuple[int, int]]] = {}
+    aicpu_kernels: list[_AdvisorKernel] = []
     for k in kernels:
-        if k.is_comm and not _is_hccl_schedule_aicpu_name(k.op_type, k.name):
+        # A collective envelope can have a scheduler-shaped name on the COMMUNICATION engine.
+        is_aicpu = k.is_aicpu and k.core.strip().upper() != "COMMUNICATION"
+        if is_aicpu:
+            aicpu_kernels.append(k)
+        if k.is_comm and not (is_aicpu and _is_hccl_schedule_aicpu_name(k.op_type, k.name)):
             span = (k.start_ns, k.end_ns)
             raw_comm_by_scope.setdefault((k.rank_id, k.step), []).append(span)
             raw_comm_by_rank.setdefault(k.rank_id, []).append(span)
@@ -132,7 +154,6 @@ def scan_aicpu_fallbacks(
             or _overlaps_merged(comm_by_scope.get((k.rank_id, None), ([], [])), k.start_ns, k.end_ns)
         )
 
-    aicpu_kernels = [k for k in kernels if k.is_aicpu]
     fallback_aicpu_kernels: list[_AdvisorKernel] = []
     hccl_schedule_kernels: list[_AdvisorKernel] = []
     grouped_hccl_schedule: dict[str, list[_AdvisorKernel]] = {}
@@ -141,12 +162,13 @@ def scan_aicpu_fallbacks(
 
     for k in aicpu_kernels:
         if _is_hccl_schedule_aicpu_name(k.op_type, k.name):
-            if _co_scheduled_with_comm(k):
+            explicit_schedule = any(name.strip().lower().startswith(("hcom_", "hccl_"))
+                                    for name in (k.name, k.op_type))
+            if explicit_schedule or _co_scheduled_with_comm(k):
                 hccl_schedule_kernels.append(k)
                 grouped_hccl_schedule.setdefault(k.op_type or k.name, []).append(k)
-                continue
-            fallback_aicpu_kernels.append(k)
-            grouped_aicpu.setdefault(("hccl_aicpu_schedule_kernel", k.op_type or k.name), []).append(k)
+            else:
+                grouped_aicpu.setdefault(("hccl_aicpu_schedule_kernel", k.op_type or k.name), []).append(k)
             continue
         fallback_aicpu_kernels.append(k)
         text = f"{k.op_type} {k.name}".lower()
@@ -171,8 +193,8 @@ def scan_aicpu_fallbacks(
     findings: list[dict[str, Any]] = []
     catalog_lookup = {code: (api, guide) for code, _, api, guide in AICPU_FALLBACK_CATALOG}
     catalog_lookup["hccl_aicpu_schedule_kernel"] = (
-        "HCCL_OP_EXPANSION_MODE=AIV (or CCU_SCHED on A5)",
-        "HCCL collective schedule kernel executed on AI_CPU without a co-scheduled COMMUNICATION envelope in the trace; verify HCCL_OP_EXPANSION_MODE or collective trace capture.",
+        "Check the HCCL trace capture",
+        "The trace has no overlapping communication event for this scheduler kernel. Verify collective trace capture.",
     )
     catalog_lookup["aicpu_double_dtype_fallback"] = (
         "tensor.to(torch.float32) / torch.bfloat16",
@@ -214,8 +236,10 @@ def scan_aicpu_fallbacks(
                         "total_duration_ms": _ms(dur_ns), "input_dtypes": dtypes_seen,
                         "dtype_issue": dtype_issue, "replacement_api": api, "guidance": guide,
                         "evidence_scopes": scopes})
-        severity = "low" if code == "hccl_aicpu_schedule_kernel" else ("high" if any(x.is_aicpu for x in group) else "medium")
-        findings.append({"finding_type": "advisor_aicpu_fallback",
+        scheduler_without_envelope = code == "hccl_aicpu_schedule_kernel"
+        severity = "low" if scheduler_without_envelope else "high"
+        finding_type = "advisor_hccl_schedule_without_envelope" if scheduler_without_envelope else "advisor_aicpu_fallback"
+        findings.append({"finding_type": finding_type,
                          "severity": severity, "confidence": "high",
                          "summary": f"{op_label} triggered {code} ({len(group)}x, {_ms(dur_ns):.3f} ms); replace via {api}.",
                          "impact_ms": _ms(dur_ns), "mutation_hint": guide, "evidence_ref": code, "evidence_scope": scopes[0]})
@@ -274,7 +298,9 @@ def scan_alignment_and_mte_contention(
     for k in kernels:
         shapes = _parse_tensor_shapes(k.input_shapes)
         dtypes = _parse_dtypes(k.input_dtypes)
-        tensor_bytes = [k.size_bytes] if k.size_bytes is not None else _estimate_tensor_bytes(shapes, dtypes)
+        tensor_bytes: list[int | None] = (
+            [k.size_bytes] if k.size_bytes is not None else _estimate_tensor_bytes(shapes, dtypes)
+        )
         canon = _canon_op_token(k.op_type, k.name)
         reasons: list[str] = []
         rule_codes: list[str] = []

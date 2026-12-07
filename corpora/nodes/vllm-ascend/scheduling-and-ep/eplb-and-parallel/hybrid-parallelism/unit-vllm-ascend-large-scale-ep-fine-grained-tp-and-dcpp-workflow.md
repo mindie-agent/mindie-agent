@@ -19,7 +19,7 @@ provenance:
   source_locator: vllm-project/vllm-ascend@175ef4d49c2072f9233619636f0309f4f88b4e2c:vllm_ascend/core/scheduler_profiling_chunk.py
   source_type: architecture_and_runtime_guide
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L3
 title: Large-scale EP distributed DP server, Fine-Grained TP (lmhead/oproj/embedding/mlp),
@@ -33,7 +33,7 @@ triggers:
   - multi-node Large-Scale EP fails HCCS or RoCE ping check across A2 or A3 nodes
   keywords:
   - large_scale_ep
-  - VLLM_ASCEND_EXTERNAL_DP_LB_ENABLED
+  - data-parallel-external-lb
   - finegrained_tp_config
   - oproj_tensor_parallel_size
   - lmhead_tensor_parallel_size
@@ -54,7 +54,7 @@ Use this workflow when designing or troubleshooting hybrid parallelism topologie
 
 1. **Verify all-card HCCS / RoCE connectivity (`docs/source/user_guide/feature_guide/large_scale_ep.md`):**
    - On Atlas A3 (`i in {0..15}`) or Atlas A2 (`i in {0..7}`), verify `hccn_tool -i $i -link -g` (`UP`), `-net_health -g` (`Success`), and cross-node ping (`-hccs_ping` on A3 SuperPoD or `-ping` on A2 RoCE).
-   - Export matching `HCCL_IF_IP`, `GLOO_SOCKET_IFNAME`, `TP_SOCKET_IFNAME`, `HCCL_SOCKET_IFNAME`, and `VLLM_ASCEND_EXTERNAL_DP_LB_ENABLED=1` when driving multi-node DP+EP instances via the distributed DP server.
+   - Export matching `HCCL_IF_IP`, `GLOO_SOCKET_IFNAME`, `TP_SOCKET_IFNAME`, `HCCL_SOCKET_IFNAME`, and launch multi-node DP+EP instances with vLLM's `--data-parallel-external-lb` plus per-instance `--data-parallel-rank` when using external DP load balancing (`ParallelConfig.data_parallel_external_lb`).
 
 ## Stage 2 — Apply Fine-Grained TP (`finegrained_tp_config`) on all-DP (`tp_size == 1`) Decode fleets
 

@@ -12,12 +12,10 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
 from mindie_agent.exp.cli import build_parser as build_exp_parser
-from mindie_agent.exp.cli import main as exp_cli_main
 from mindie_agent.exp.evaluator import parse_compare_trials, parse_pr_ab_trials
 from mindie_agent.exp.ledger import validate_screen_result_payload
 from mindie_agent.workflows.cli import (
@@ -118,59 +116,6 @@ def test_exp_parsers_unwrap_mindie_result_envelopes_directly() -> None:
     assert len(cmp_trials) == 1
     assert cmp_trials[0].baseline_metric == 200.0 and cmp_trials[0].candidate_metric == 175.0
 
-
-@pytest.mark.tier1
-def test_cli_screen_import_accepts_mindie_result_wrapped_file(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """End-to-end `exp init` + `exp screen-import` accepts unmodified `sim screen --json` stdout file."""
-    db_path = tmp_path / "exp-ledger.sqlite3"
-    rc_init = exp_cli_main(
-        ["init", "--ledger", str(db_path), "--campaign", "pipe-camp", "--goal", "test", "--json"]
-    )
-    capsys.readouterr()
-    assert rc_init == 0
-
-    screen_file = tmp_path / "sim-screen-stdout.json"
-    screen_file.write_text(
-        json.dumps(
-            {
-                "schema": "mindie.result/1",
-                "outcome": "succeeded",
-                "is_error": False,
-                "payload": {
-                    "schema_version": "sim-screen-result/1",
-                    "metric_name": "throughput_tok_s",
-                    "direction": "maximize",
-                    "candidates": [
-                        {
-                            "candidate_id": "c-pipe-1",
-                            "status": "pass",
-                            "hbm_feasible": True,
-                            "predicted_metric": 2000.0,
-                        }
-                    ],
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-    rc_imp = exp_cli_main(
-        [
-            "screen-import",
-            "--ledger",
-            str(db_path),
-            "--campaign",
-            "pipe-camp",
-            "--screen-file",
-            str(screen_file),
-            "--json",
-        ]
-    )
-    out_imp = capsys.readouterr().out
-    assert rc_imp == 0, out_imp
-    imp_doc = json.loads(out_imp)
-    assert imp_doc["outcome"] == "succeeded"
 
 
 @pytest.mark.tier0

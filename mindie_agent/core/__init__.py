@@ -17,10 +17,12 @@ minimal and prevent eager loading of heavier submodules.
 
 from __future__ import annotations
 
+from types import ModuleType
+
 __all__: tuple[str, ...] = ()
 
 
-def __getattr__(name: str):
+def __getattr__(name: str) -> ModuleType:
     if name == "ascend_env":
         import mindie_agent.core.ascend_env as ascend_env
 

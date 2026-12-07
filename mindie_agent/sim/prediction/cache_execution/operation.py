@@ -19,13 +19,23 @@
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
+from mindie_agent.sim.prediction.runtime.stage import ProgramRuntime
 from mindie_agent.sim.schema.common import ModelingError
 
-from ..cache_path import CacheState, CacheTransfer, cache_work_stages
+from ..cache_path import (
+    CacheAccessReservation,
+    CacheStage,
+    CacheState,
+    CacheTransfer,
+    TransactionSummary,
+    cache_work_stages,
+)
 from ..engine import Allocation, Engine, Event
-from .requests import CacheAccessBinding, CacheAccessRequest
+from .requests import CacheAccessBinding, CacheAccessRequest, _StagingExport
 
 
 @dataclass
@@ -40,7 +50,7 @@ class CacheAccessOperation:
     write_resource: str | None = None
     vector_resource: str = "vector"
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         self.started_event: Event | None = None
         self.complete: Event | None = None
         self.ready_event: Event | None = None
@@ -53,7 +63,7 @@ class CacheAccessOperation:
         # True only after a success/failure terminal has closed this operation.
         self.closed = False
 
-    def _summary(self):
+    def _summary(self) -> TransactionSummary:
         return self.request.geometry.summary(
             self.state.geometry.line_bytes, write=self.request.write,
             transfer_bytes=self.state.geometry.transfer_bytes)
@@ -73,7 +83,7 @@ class CacheAccessOperation:
         staging_bytes = self.staging_bytes()
         if staging_bytes and not self.pool:
             raise ModelingError("cache_access_operation_requires_staging_pool")
-        if staging_bytes and self.pool not in engine.pools:
+        if staging_bytes and self.pool is not None and self.pool not in engine.pools:
             raise ModelingError(f"cache_access_operation_pool_missing:{self.pool}")
         summary = self._summary()
         write_resource = self.write_resource or self.onchip_resource
@@ -92,11 +102,10 @@ class CacheAccessOperation:
                 if resource and resource not in engine.resources:
                     raise ModelingError(
                         f"cache_access_operation_resource_missing:{resource}")
-        elif self.request.source_bytes:
-            if self.onchip_resource not in engine.resources:
-                raise ModelingError(
-                    "cache_access_operation_onchip_resource_missing:"
-                    + self.onchip_resource)
+        elif self.request.source_bytes and self.onchip_resource not in engine.resources:
+            raise ModelingError(
+                "cache_access_operation_onchip_resource_missing:"
+                + self.onchip_resource)
         if self.request.convert_ops and self.vector_resource not in engine.resources:
             raise ModelingError(
                 f"cache_access_operation_vector_resource_missing:{self.vector_resource}")
@@ -110,9 +119,11 @@ class CacheAccessOperation:
                 "cache_access_operation_hbm_resource_not_bytes:"
                 + self.hbm_resource)
 
-    def start(self, engine: Engine, name: str, ready: Event, *,
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *,
               source: Event | None = None, source_required: bool = False,
               owner: str = "", occurrence: str = "") -> Event:
+        if TYPE_CHECKING:
+            assert isinstance(engine, Engine)
         if source_required and source is None:
             raise ModelingError("cache_access_operation_source_missing")
         if self.request.source_port and source is None:
@@ -122,8 +133,8 @@ class CacheAccessOperation:
         self.validate(engine)
         staging_bytes = self.staging_bytes()
         write_resource = self.write_resource or self.onchip_resource
-        staging = ()
-        if staging_bytes:
+        staging: tuple[Allocation, ...] = ()
+        if staging_bytes and self.pool is not None:
             self.staging_allocation = Allocation(
                 name + ":staging", self.pool, staging_bytes)
             staging = (self.staging_allocation,)
@@ -140,18 +151,15 @@ class CacheAccessOperation:
 
         work_started = False
 
-        def mark_started():
+        def mark_started() -> None:
             nonlocal work_started
             work_started = True
 
-        def submitted_events():
-            return tuple(dict.fromkeys(
-                [self.stage_events.get("ready", _ready_task)]
-                + [event for label, event in self.stage_events.items()
-                   if label != "ready"]))
+        def submitted_events() -> tuple[Event, ...]:
+            return tuple({event: None for event in (_ready_task, *self.stage_events.values())})
 
-        def begin(_):
-            reservation = None
+        def begin(_: Event) -> None:
+            reservation: CacheAccessReservation | None = None
             try:
                 reservation = self.state.prepare_access(
                     self.request.identity, self.request.geometry,
@@ -177,31 +185,39 @@ class CacheAccessOperation:
                                       owner=owner)
                     self.closed = True
                 else:
+                    failed_reservation = reservation
+
+                    def close_failed(_: Event) -> None:
+                        self._close_failed(failed_reservation)
+
                     try:
                         engine.submit(
                             name + ":failure_close",
                             after=submitted_events(), free=staging,
-                            on_complete=lambda _event: self._close_failed(reservation),
+                            on_complete=close_failed,
                             owner=owner)
                     except Exception as cleanup:
-                        reservation.journal.failure += (
+                        reservation.active_journal.failure += (
                             ";cleanup_unsubmitted:"
                             f"{type(cleanup).__name__}:{cleanup}")
                         raise ModelingError(
                             "cache_access_failure_cleanup_unsubmitted") from cleanup
                 raise
 
+        def record_start(event: Event) -> None:
+            complete.started = event.started
+
         ready_after = (ready,) if source is None else (ready, source)
         _ready_task = engine.submit(
             name + ":ready", latency=self.request.policy.ready_ms,
             after=ready_after, acquire=staging, on_complete=begin,
-            on_start=lambda event: setattr(complete, "started", event.started),
+            on_start=record_start,
             owner=owner)
         self.ready_event = _ready_task
         self.started_event = _ready_task
         return complete
 
-    def _close_failed(self, reservation):
+    def _close_failed(self, reservation: CacheAccessReservation) -> None:
         try:
             if reservation.published:
                 if not reservation.finished:
@@ -209,16 +225,17 @@ class CacheAccessOperation:
             elif not reservation.finished:
                 reservation.cancel()
         except Exception as cleanup:
-            reservation.journal.failure += (
+            reservation.active_journal.failure += (
                 f";cleanup_failed:{type(cleanup).__name__}:{cleanup}")
             raise
         finally:
             self.closed = True
 
     def _submit_resolved(
-        self, engine, name, ready_task, complete, reservation, staging,
-        write_resource, line, owner, mark_started,
-    ):
+        self, engine: Engine, name: str, ready_task: Event, complete: Event,
+        reservation: CacheAccessReservation, staging: tuple[Allocation, ...],
+        write_resource: str, line: int, owner: str, mark_started: Callable[[], None],
+    ) -> None:
         result = reservation.result
         events = self.stage_events
         events["ready"] = ready_task
@@ -245,7 +262,7 @@ class CacheAccessOperation:
             if (item.resource == self.hbm_resource
                     and (self.request.outstanding
                          or self.request.response_ms)
-                    and engine.resources[item.resource].unit != "bytes"):
+                    and engine.resources[self.hbm_resource].unit != "bytes"):
                 raise ModelingError(
                     "cache_access_operation_hbm_resource_not_bytes:"
                     + self.hbm_resource)
@@ -256,7 +273,7 @@ class CacheAccessOperation:
                     "cache_access_operation_stage_predecessor_missing:"
                     + ",".join(missing))
 
-        def submit_hbm(item, after):
+        def submit_hbm(item: CacheStage, after: tuple[Event, ...]) -> Event:
             amount = item.amount
             if not amount:
                 return after[0]
@@ -274,42 +291,46 @@ class CacheAccessOperation:
             return engine.submit(label, {self.hbm_resource: float(amount)},
                                  after=after, owner=owner)
 
-        def publish_event(_event):
+        def publish_event(_event: Event) -> None:
             reservation.publish()
+
+        def mark_drained(_: Event) -> None:
+            reservation.mark_drained()
 
         for item in items:
             after = tuple(events[label] for label in item.after)
             label = name + ":" + item.label
             if item.terminal:
-                def finish(_event):
+                def finish(_event: Event) -> None:
                     if not reservation.published:
                         reservation.publish()
                     reservation.finish()
                     self.completed_version = self.state.version
                     self.closed = True
-                    if not reservation.journal.failure:
+                    if not reservation.active_journal.failure:
                         engine.resolve(complete)
                 event = engine.submit(
                     label, after=after, free=staging,
                     on_complete=finish, owner=owner)
             elif item.publish:
-                work = ({item.resource: item.amount}
-                        if item.resource else None)
-                event = engine.submit(
-                    label, work, after=after,
-                    on_complete=publish_event, owner=owner)
+                if item.resource:
+                    event = engine.submit(
+                        label, {item.resource: item.amount}, after=after,
+                        on_complete=publish_event, owner=owner)
+                else:
+                    event = engine.submit(label, after=after, on_complete=publish_event, owner=owner)
             elif item.label == "drain":
                 drained = submit_hbm(item, after)
                 event = engine.submit(
                     label + ":terminal", after=(drained,),
-                    on_complete=lambda _event: reservation.mark_drained(),
+                    on_complete=mark_drained,
                     owner=owner)
             elif item.resource == self.hbm_resource:
                 event = submit_hbm(item, after)
+            elif item.resource is not None:
+                event = engine.submit(label, {item.resource: item.amount}, after=after, owner=owner)
             else:
-                event = engine.submit(
-                    label, {item.resource: item.amount}, after=after,
-                    owner=owner)
+                raise ModelingError(f"cache_access_operation_stage_resource_missing:{item.label}")
             self.stage_events[item.label] = event
             reservation.note_issue(item.label, item.resource, item.amount)
             mark_started()
@@ -317,9 +338,9 @@ class CacheAccessOperation:
 
     def binding(self, occurrence: str | None = None, *, request_id: str = "",
                 stage: int = 0, layer: int = 0, rank: int | None = None,
-                scope: str = "target", storage: str | None = None, source=None,
-                reader=None, grant=None, decision=None,
-                last_use=None) -> CacheAccessBinding:
+                scope: str = "target", storage: str | None = None, source: Event | None = None,
+                reader: Event | str | None = None, grant: Allocation | str | None = None,
+                decision: str | None = None, last_use: Event | str | None = None) -> CacheAccessBinding:
         if self.complete is None:
             raise ModelingError("cache_access_operation_not_started")
         if occurrence is not None and occurrence not in {
@@ -345,7 +366,7 @@ class CacheAccessOperation:
                 raise ModelingError(
                     f"cache_access_storage_binding_mismatch:{storage}")
             actual_storage = storage
-        staging = None
+        staging: _StagingExport | None = None
         if self.staging_allocation is not None:
             staging = {
                 "name": self.staging_allocation.name,

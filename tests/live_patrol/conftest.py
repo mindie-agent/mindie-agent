@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import contextlib
 import importlib
-import importlib.util
 import os
 import sys
 from collections.abc import Iterator
@@ -37,7 +36,6 @@ from types import ModuleType
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_RUNNER_PATH = _REPO_ROOT / "scripts" / "patrol" / "run_live_patrol.py"
 _ORIG_ENV: dict[str, str] = dict(os.environ)
 _ORIG_HOME: Path = Path.home()
 
@@ -65,19 +63,8 @@ def load_patrol_module(name: str) -> ModuleType:
 
 
 def load_patrol_runner() -> ModuleType:
-    """Load `scripts/patrol/run_live_patrol.py` without requiring a scripts package __init__."""
-    mod_name = "mindie_live_patrol_runner"
-    existing = sys.modules.get(mod_name)
-    if existing is not None:
-        return existing
-    _ensure_repo_root_on_sys_path()
-    spec = importlib.util.spec_from_file_location(mod_name, _RUNNER_PATH)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Unable to load patrol runner from {_RUNNER_PATH}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = module
-    spec.loader.exec_module(module)
-    return module
+    """Import `scripts.patrol.run_live_patrol` cleanly via standard package import."""
+    return load_patrol_module("run_live_patrol")
 
 
 def resolve_patrol_groups(raw_groups: str | None) -> tuple[str, ...]:

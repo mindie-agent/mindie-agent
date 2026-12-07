@@ -28,11 +28,13 @@ import ast
 import io
 import json
 import os
+import shlex
 import shutil
 import stat
 import sys
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +99,8 @@ from mindie_agent.coord import (
     validate_user_env,
 )
 from mindie_agent.coord.container_provision import ContainerProvisionError, _extract_json_sentinel
+from mindie_agent.coord.lease_manager import RemoteManagedJobBridge
+from mindie_agent.coord.machines import machine_to_target_spec
 from mindie_agent.core.api import (
     CancellationToken,
     Deadline,
@@ -105,15 +109,9 @@ from mindie_agent.core.api import (
     ProcessSpec,
     run_owned,
 )
-from mindie_agent.remote.api import (
-    JobLifecycleState,
-    LeaseAttachment,
-    RemoteJobState,
-    SubreaperExitHook,
-    SubreaperStartSpec,
-    TargetSpec,
-)
+from mindie_agent.core.sqlite import SqlitePolicy, open_database
 from mindie_agent.remote.auth import INSTALL_PUBLIC_KEY_SH
+from mindie_agent.remote.ssh_pool import get_rpc_pool
 
 # ---------------------------------------------------------------------------
 # Helpers & Fixtures
@@ -144,6 +142,111 @@ def _isolate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("MINDIE_PYTHON", raising=False)
     monkeypatch.delenv("VIRTUAL_ENV", raising=False)
     monkeypatch.delenv("CONDA_PREFIX", raising=False)
+
+
+@pytest.fixture
+def loopback_ssh(
+    tmp_path: Path, isolated_env: Path, monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Path]:
+    if os.name != "posix":
+        pytest.skip("POSIX SSH command fixture")
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ssh = bin_dir / "ssh"
+    ssh.write_text('#!/bin/sh\nfor arg do command=$arg; done\nexec /bin/sh -c "$command"\n', encoding="utf-8")
+    ssh.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
+    monkeypatch.setenv("SUBREAPER_JOBS_DIR", str(isolated_env / "jobs"))
+    write_queue_probe_commands(ssh, "")
+    try:
+        yield ssh
+    finally:
+        get_rpc_pool().close_all()
+
+
+def write_queue_probe_commands(ssh: Path, npu_smi_text: str) -> None:
+    npu_smi = ssh.with_name("npu-smi")
+    npu_smi.write_text(
+        f"#!/bin/sh\n[ \"$#\" -eq 1 ] && [ \"$1\" = info ] || exit 97\n"
+        f"printf '%s' {shlex.quote(npu_smi_text)}\n",
+        encoding="utf-8",
+    )
+    npu_smi.chmod(0o755)
+    ss = ssh.with_name("ss")
+    ss.write_text('#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = -ltnH ]\n', encoding="utf-8")
+    ss.chmod(0o755)
+
+
+def install_ssh_fault_relay(ssh: Path) -> Path:
+    """Forward RPCs to the real worker with faults selected by a file next to SSH."""
+    relay = ssh.with_name("rpc-relay.py")
+    relay.write_text(
+        """import os
+import signal
+import struct
+import sys
+from pathlib import Path
+
+from mindie_agent.core.api import SpawnSpec, spawn_owned
+from mindie_agent.remote.api import RpcStreamType
+from mindie_agent.remote.ssh_pool import (
+    decode_frame_from_stream, decode_frame_payload, encode_frame, encode_json_frame,
+)
+
+fault_path = Path(__file__).with_name("ssh-fault")
+input_stream = sys.stdin.buffer
+output_stream = sys.stdout.buffer
+
+def send(wire):
+    output_stream.write(wire)
+    output_stream.flush()
+
+with spawn_owned(SpawnSpec(argv=("/bin/sh", "-c", sys.argv[2]), stderr_pipe=False)) as worker:
+    # The worker bootstrap reads its compressed source before emitting the ready frame.
+    prefix = input_stream.read(4)
+    (size,) = struct.unpack("!I", prefix)
+    worker.stdin.write(prefix + input_stream.read(size))
+    worker.stdin.flush()
+    send(encode_frame(decode_frame_from_stream(worker.stdout)))
+    while True:
+        try:
+            frame = decode_frame_from_stream(input_stream)
+        except EOFError:
+            break
+        request, _ = decode_frame_payload(frame)
+        op = request.get("op")
+        fault = fault_path.read_text().strip() if fault_path.exists() else ""
+        if op == "subreaper.wait_event" and fault.startswith("interrupt"):
+            fault_path.with_name("interrupted-job").write_text(request["params"]["job_id"])
+            os.kill(int(sys.argv[1]), signal.SIGINT)
+            continue
+        if op == "subreaper.stop" and fault == "interrupt-disconnect":
+            sys.exit(255)
+        if op == "subreaper.stop" and fault == "interrupt-invalid-receipt":
+            response = {"ok": True, "result": True}
+        elif op == "subreaper.go" and fault == "reject-go":
+            response = {
+                "ok": False, "error_code": "dispatch_not_sent",
+                "error_message": "SSH relay rejected go before delivery",
+                "submission_state": "not_sent",
+            }
+        else:
+            worker.stdin.write(encode_frame(frame))
+            worker.stdin.flush()
+            if frame.stream_type is RpcStreamType.RPC_REQ:
+                send(encode_frame(decode_frame_from_stream(worker.stdout)))
+            continue
+        send(encode_json_frame(RpcStreamType.RPC_RESP, frame.req_id, response))
+""",
+        encoding="utf-8",
+    )
+    argv = shlex.join((sys.executable, str(relay), str(os.getpid())))
+    ssh.write_text(
+        f'#!/bin/sh\nfor arg do command=$arg; done\n'
+        f'PYTHONPATH={shlex.quote(str(REPO_ROOT))} exec {argv} "$command"\n',
+        encoding="utf-8",
+    )
+    return ssh.with_name("ssh-fault")
 
 
 def _make_device(
@@ -500,13 +603,16 @@ class _MultiHostLocalTransport:
         if action == "release" and machine.alias in self.fail_release_aliases:
             raise TimeoutError(f"simulated rollback disconnect on {machine.alias}")
 
-        return self._for_alias(machine.alias).invoke(
+        result = self._for_alias(machine.alias).invoke(
             machine,
             payload=payload,
             host_state_dir=host_dir,
             request=per_host_req,
             timeout_s=timeout_s,
         )
+        if "host_state_dir" in result:
+            result["host_state_dir"] = host_state_dir
+        return result
 
 
 def _a2_free_4_hooks() -> dict[str, Any]:
@@ -719,30 +825,9 @@ def test_compile_lease_cgroup_v2_budget_and_env_clamp() -> None:
     assert tiny is None
 
 
-class _FakeSubreaperBridge:
-    def __init__(self, *, fail_go: bool = False) -> None:
-        self.fail_go = fail_go
-        self.prepared: list[tuple[TargetSpec, SubreaperStartSpec]] = []
-        self.gone: list[tuple[str, dict[str, str], LeaseAttachment, tuple[SubreaperExitHook, ...]]] = []
-
-    def prepare(self, target: TargetSpec, spec: SubreaperStartSpec) -> RemoteJobState:
-        self.prepared.append((target, spec))
-        return RemoteJobState(spec.job_id, target.host, JobLifecycleState.PREPARED)
-
-    def go(
-        self,
-        target: TargetSpec,
-        job_id: str,
-        env_inject: Mapping[str, str],
-        lease_attachment: LeaseAttachment,
-        exit_hooks: tuple[SubreaperExitHook, ...],
-    ) -> None:
-        if self.fail_go:
-            raise RuntimeError("simulated subreaper_go failure")
-        self.gone.append((job_id, dict(env_inject), lease_attachment, exit_hooks))
-
-
-def test_compile_lease_slot_acquire_release_and_subreaper_dispatch(tmp_path: Path) -> None:
+def test_compile_lease_slot_acquire_release_and_subreaper_dispatch(
+    tmp_path: Path, loopback_ssh: Path,
+) -> None:
     machine = MachineRecord(alias="build-0", ssh_host="192.0.2.101", ssh_port=22, machine_type="A3")
     state_dir = tmp_path / "hq_compile"
     transport = LocalHostQueueTransport(
@@ -762,7 +847,12 @@ def test_compile_lease_slot_acquire_release_and_subreaper_dispatch(tmp_path: Pat
     # Acquire 2 slots, clamp user_max_jobs=16 -> 8.
     spec = CompileLeaseSpec(
         host_alias="build-0",
-        command=("ninja", "-C", "build"),
+        command=(
+            "/bin/sh",
+            "-c",
+            'printf "%s\\n" "$MAX_JOBS" "$MINDIE_BUILD_JOBS" "$CMAKE_BUILD_PARALLEL_LEVEL"',
+        ),
+        cwd=str(tmp_path),
         slots=2,
         owner="alice",
         user_max_jobs=16,
@@ -795,19 +885,32 @@ def test_compile_lease_slot_acquire_release_and_subreaper_dispatch(tmp_path: Pat
         quiet=True,
     )
 
-    # Full 4-step dispatch_compile_lease via SubreaperBridge + rollback when subreaper.go fails.
-    bridge = _FakeSubreaperBridge()
+    fault_path = install_ssh_fault_relay(loopback_ssh)
+    bridge = RemoteManagedJobBridge()
+    target = machine_to_target_spec(machine, cwd=str(tmp_path))
     dispatched = dispatch_compile_lease(spec, subreaper=bridge, client=client, machine=machine)
-    assert dispatched.job_id == bridge.prepared[0][1].job_id == bridge.gone[0][0]
     assert dispatched.clamped_jobs == 8
-    _, injected_env, attachment, hooks = bridge.gone[0]
-    assert injected_env["MAX_JOBS"] == "8" and injected_env["MINDIE_BUILD_JOBS"] == "8"
-    assert attachment.lease_id == dispatched.receipt.lease_id and hooks[0].quiet is True
-    release_compile_lease(dispatched.receipt, client=client, machine=machine, quiet=True)
+    assert dispatched.lease_attachment.lease_id == dispatched.receipt.lease_id
+    observed = bridge.wait_with_receipt(target, dispatched.job_id, timeout_s=10)
+    assert (observed.job_id, observed.state, observed.exit_code) == (dispatched.job_id, "completed", 0)
+    assert observed.stdout.splitlines() == ["8", "8", "8"]
+    assert observed.exit_hooks_receipt is not None
+    (hook,) = observed.exit_hooks_receipt["hooks"]
+    assert (hook["kind"], hook["status"], hook["effective_quiet"]) == ("hostqueue_release", "ok", True)
+    db = open_database(state_dir / "queue.sqlite3", policy=SqlitePolicy(create=False, readonly=True))
+    with closing(db):
+        event, = db.execute(
+            "SELECT detail_json FROM events WHERE lease_id = ? AND action = 'released'",
+            (dispatched.receipt.lease_id,),
+        ).fetchone()
+    assert json.loads(event)["quiet"] is hook["effective_quiet"]
 
-    with pytest.raises(RuntimeError, match="simulated subreaper_go failure"):
-        dispatch_compile_lease(spec, subreaper=_FakeSubreaperBridge(fail_go=True), client=client, machine=machine)
-    assert [item for item in client.status(machine)["leases"] if item["state"] == "active"] == []
+    fault_path.write_text("reject-go", encoding="utf-8")
+    with pytest.raises(HostQueueError, match="SSH relay rejected go before delivery") as rejected:
+        dispatch_compile_lease(spec, subreaper=bridge, client=client, machine=machine)
+    assert rejected.value.error_code == "dispatch_not_sent"
+    leases = client.status(machine)["leases"]
+    assert len(leases) == 4 and {lease["state"] for lease in leases} == {"released"}
 
 
 # ---------------------------------------------------------------------------
@@ -901,6 +1004,18 @@ def test_image_resolver_bans_latest_auto_untagged_and_enforces_chip_cann_compati
 # ---------------------------------------------------------------------------
 # 5. Python Selector Tests (<10ms, Zero-NPU, Zero torch import)
 # ---------------------------------------------------------------------------
+def test_python_selector_distinguishes_symlinked_venv_from_base(tmp_path: Path) -> None:
+    base = _make_fake_python_env(tmp_path, "base", dists={"pip": "24.0"})
+    venv = _make_fake_python_env(tmp_path, "venv", dists={"torch-npu": "2.5.1"})
+    (venv.parent.parent / "pyvenv.cfg").write_text(f"home = {base.parent}\n", encoding="utf-8")
+    venv.unlink()
+    venv.symlink_to(base)
+
+    selection = select_python(env={}, candidate_paths=(base, venv))
+    assert selection.selected_python == str(venv)
+    assert {candidate.path for candidate in selection.candidates} == {str(base), str(venv)}
+
+
 def test_python_selector_deterministic_under_10ms_zero_torch_import(tmp_path: Path) -> None:
     py_plain = _make_fake_python_env(tmp_path, "sys-py310", py_ver="3.10", dists={"pip": "24.0"})
     py_torch = _make_fake_python_env(
@@ -1036,7 +1151,7 @@ def test_container_scripts_execute_with_fake_docker(tmp_path: Path) -> None:
         container_name="mindie-alice",
     )
     assert len(prov_script.encode("utf-8")) < PROVISION_SCRIPT_MAX_BYTES
-    reuse_script = build_fast_reuse_probe_script("mindie-alice")
+    reuse_script = build_fast_reuse_probe_script("mindie-alice", require_provision_ready=True)
     assert len(reuse_script.encode("utf-8")) < 1024
 
     for shell in ("sh", "bash"):
@@ -1077,12 +1192,37 @@ docker() {
     case "$1 $2" in
         'info --format') printf '25.0.1\\n' ;;
         'images --format') printf '%s|<none>|fixture-id|2026-01-01\\n' "$TEST_IMAGE" ;;
-        'run --name') printf '%s\\n' "$TEST_CID" ;;
+        'run --name')
+            [ ! -s running ] || return 97
+            printf '%s\\n' "$TEST_CID" > running
+            printf '%s\\n' "$TEST_CID"
+            ;;
+        'rm -f')
+            [ "$3" = "$TEST_CID" ] && [ -s running ] || return 97
+            [ "$TEST_DENY_REMOVE" = 0 ] || return 43
+            : > running
+            ;;
+        'inspect --format')
+            if [ ! -s running ]; then
+                printf 'No such container\n'
+                return 1
+            fi
+            printf '%s|true|%s|true|docker_exec|A3|alice\n' "$TEST_CID" "$TEST_IMAGE"
+            ;;
         'exec -i')
+            if [ "$3" = "$TEST_CID" ]; then
+                [ "$4" = sh ] && [ "$5" = -c ] && [ "$6" = 'cat > /etc/mindie-container-ready' ] || return 97
+                cat > ready
+                return
+            fi
             [ "$3" = mindie-alice ] || return 97
             case "$4" in
                 sh)
                     [ "$5" = -c ] && [ "$6" = "$TEST_PROFILE_COMMAND" ] || return 97
+                    if [ "$TEST_DENY_PROFILE" = 1 ]; then
+                        printf 'profile denied\\n' >&2
+                        return 42
+                    fi
                     cat > profile
                     ;;
                 python3)
@@ -1100,12 +1240,18 @@ docker() {
             [ "$3" = "$MINDIE_PYTHON" ] && [ "$4" = -I ] && [ "$5" = -c ] || return 97
             printf '1\\n'
             ;;
+        "exec $TEST_CID")
+            [ "$3" = cat ] && [ "$4" = /etc/mindie-container-ready ] || return 97
+            cat ready
+            ;;
         *) return 97 ;;
     esac
 }
 """
 
-    def execute(script: str) -> str:
+    def execute(
+        script: str, *, deny_profile: bool = False, deny_remove: bool = False, expected_rc: int = 0,
+    ) -> str:
         output = run_owned(ProcessSpec(
             argv=("/bin/sh", "-s"),
             cwd=tmp_path,
@@ -1117,11 +1263,13 @@ docker() {
                 ("TEST_CACHE", str(tmp_path / "cache with spaces")),
                 ("TEST_CID", _FAKE_CID_64),
                 ("TEST_IMAGE", spec.image),
+                ("TEST_DENY_PROFILE", "1" if deny_profile else "0"),
+                ("TEST_DENY_REMOVE", "1" if deny_remove else "0"),
                 ("TEST_PROFILE_COMMAND", f"cat > {ASCEND_ENV_PROFILE_PATH} && chmod 0644 {ASCEND_ENV_PROFILE_PATH}"),
             ),
             deadline=Deadline.from_timeout(10, cleanup_grace_s=0),
         ))
-        assert output.exit_code == 0, (output.stdout.decode(), output.stderr.decode())
+        assert output.exit_code == expected_rc, (output.stdout.decode(), output.stderr.decode())
         return output.stdout.decode()
 
     preflight_result = parse_host_preflight_output(execute(preflight))
@@ -1130,6 +1278,34 @@ docker() {
     docker_log = tmp_path / "docker.argv"
     assert docker_log.read_text(encoding="utf-8").splitlines()[::3] == ["info", "images"]
     assert not (tmp_path / "commands").exists()
+    docker_log.unlink()
+
+    for _ in range(2):
+        assert execute(prov_script, deny_profile=True, expected_rc=42) == ""
+        assert (tmp_path / "running").read_bytes() == b""
+    failed_argv = docker_log.read_text(encoding="utf-8").splitlines()
+    assert failed_argv.count("run") == failed_argv.count("exec") == failed_argv.count("rm") == 2
+    assert failed_argv[-3:] == ["rm", "-f", _FAKE_CID_64]
+    docker_log.unlink()
+
+    assert execute(prov_script, deny_profile=True, deny_remove=True, expected_rc=43) == ""
+    assert (tmp_path / "running").read_text(encoding="utf-8") == f"{_FAKE_CID_64}\n"
+    machines = tmp_path / "machines.json"
+    upsert_machine(MachineRecord(alias="a3-0", ssh_host="198.51.100.102", machine_type="A3"), path=machines)
+
+    def retry_runner(
+        machine: MachineRecord, script: str, timeout_s: float, cancel_token: CancellationToken,
+    ) -> tuple[int, str, str]:
+        return 0, execute(script, deny_profile=True), ""
+
+    with pytest.raises(ContainerProvisionError, match="readiness probe failed"):
+        provision_container(
+            ContainerProvisionSpec(host_alias="a3-0", image=spec.image, owner="alice", name="mindie-alice"),
+            runner=retry_runner, machines_path=machines,
+        )
+    assert load_machines(path=machines).machines["a3-0"].container is None
+    assert not (tmp_path / "ready").exists()
+    execute(f'docker rm -f "{_FAKE_CID_64}"\n')
     docker_log.unlink()
 
     receipt = _extract_json_sentinel(execute(prov_script))
@@ -1144,7 +1320,10 @@ docker() {
     assert argv[argv.index(spec.image):][:4] == [spec.image, "tail", "-f", "/dev/null"]
     assert f"{spec.ccache_host_dir}:{receipt['ccache_dir']}" in argv
     assert f"/var/tmp/mindie-compile-cache/alice:{receipt['compile_cache_root']}" in argv
-    assert argv.count("exec") == 4
+    assert argv.count("exec") == 5
+    assert (tmp_path / "running").read_text(encoding="utf-8") == f"{_FAKE_CID_64}\n"
+    assert (tmp_path / "ready").read_text(encoding="utf-8") == f"{_FAKE_CID_64}\n"
+    assert "EXEC_RC=0" in execute(reuse_script)
 
 
 def test_container_1rtt_fast_reuse_and_fail_closed_matrix(tmp_path: Path) -> None:
@@ -1412,7 +1591,7 @@ def _run_cli(argv: list[str], deps: CoordCliDeps) -> tuple[int, str, str]:
     return (rc, out.getvalue(), err.getvalue())
 
 
-def test_cli_host_probe_container_lease_and_all_exit_codes(tmp_path: Path) -> None:
+def test_cli_host_probe_container_lease_and_all_exit_codes(tmp_path: Path, loopback_ssh: Path) -> None:
     cfg = tmp_path / "cli_cfg"
     data = tmp_path / "cli_data"
     mpath = cfg / "machines.json"
@@ -1559,13 +1738,21 @@ def test_cli_host_probe_container_lease_and_all_exit_codes(tmp_path: Path) -> No
     # Release compile slot so subsequent -- <cmd...> subreaper dispatch succeeds cleanly.
     c_doc = json.loads(out)["receipt"]
     hq_client.release("a2-0", lease_id=c_doc["lease_id"], coordination_epoch=c_doc["coordination_epoch"], fence_token=c_doc["fence_token"], quiet=True)
-    bridge = _FakeSubreaperBridge()
     rc, out, _ = _run_cli(
-        ["lease", "compile", "a2-0", "--slots", "1", "--max-jobs", "4", "--json", "--", "ninja", "-C", "build", "--verbose"],
-        CoordCliDeps(config_home=cfg, data_home=data, machines_path=mpath, host_queue_client=hq_client, subreaper_bridge=bridge),
+        ["lease", "compile", "a2-1", "--slots", "1", "--max-jobs", "4", "--json", "--",
+         sys.executable, "-c", "import os, sys; print(os.environ['MAX_JOBS'], sys.argv[1])", "--verbose"],
+        lease_deps,
     )
-    assert rc == 0 and json.loads(out)["job_id"] == bridge.prepared[0][1].job_id == bridge.gone[0][0]
-    assert bridge.prepared[0][1].command.endswith("--verbose")
+    assert rc == 0, out
+    compiled_doc = json.loads(out)
+    job_id = compiled_doc["job_id"]
+    machine = reg.get("a2-1")
+    assert machine is not None
+    target = machine_to_target_spec(machine, cwd="/tmp")
+    observed = RemoteManagedJobBridge().wait_with_receipt(target, job_id, timeout_s=10)
+    assert (observed.job_id, observed.exit_code, observed.stdout) == (job_id, 0, "2 --verbose\n")
+    (compiled,) = hq_client.status(machine, lease_id=compiled_doc["receipt"]["lease_id"])["leases"]
+    assert compiled["state"] == "released"
 
     # Exit code 10 (precondition denied)
     class _StickyClient(HostQueueClient):

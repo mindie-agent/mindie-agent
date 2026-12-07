@@ -25,6 +25,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from _support import axes
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim import Case
 from mindie_agent.sim.catalog.draft_geometry import native_draft_layer_plans
 from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec
@@ -85,7 +86,7 @@ def linear_work(plan, model, runtime, machine):
     op = OpSpec("work", "vector", "body", 0, 0, tuple(v.request_id for v in plan.requests),
                 shape, shape, shape, shape, flops=tokens * 1e6,
                 vector_ops=tokens * 1e6, dtype="bf16")
-    return IterationWork((op,), plan, 1, tokens, tokens, None, "body", "test_linear")
+    return IterationWork((op,), plan, 1, tokens, tokens, Slot(), "body", "test_linear")
 
 
 def compressed_case() -> Case:
@@ -108,7 +109,7 @@ def draft_case() -> Case:
                       num_heads=4, num_kv_heads=2, head_dim=8, q_width=32, kv_width=16,
                       vocab_size=128, target_shared_embedding=True, target_shared_lm_head=True)
     draft = replace(draft, layer_plans=native_draft_layer_plans(parsed.model, draft))
-    return replace(parsed, model=replace(parsed.model, auxiliary=AuxiliarySpec(mtp=draft)),
+    return replace(parsed, model=replace(parsed.model, auxiliary=Slot.of(AuxiliarySpec(mtp=Slot.of(draft)))),
                    runtime=replace(parsed.runtime, metadata=(
                        ("draft_mode", "mtp"), ("draft_proposal_tokens", 2),
                        ("draft_accept_tokens", 1))))

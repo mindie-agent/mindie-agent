@@ -17,16 +17,33 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from mindie_agent.core.outcome import Deadline, OutcomeState
+from mindie_agent.contracts.ir.capability import CapabilityGap
+from mindie_agent.contracts.sim_screen import SimScreenEntry as SimScreenEntry
+from mindie_agent.contracts.sim_screen import SimScreenResult as SimScreenResult
+from mindie_agent.core.outcome import Deadline, OutcomeState, PreconditionError
 
 DeploymentMode = Literal["colocated", "pd_disaggregated", "pd_prefill", "pd_decode"]
-ScreenStatus = Literal["pass", "screened_out", "pending"]
+
+DEFAULT_SERVING_STACK = "vllm-ascend"
+SUPPORTED_SERVING_STACKS = (DEFAULT_SERVING_STACK, "mindie-llm", "sglang", "ideal-target")
 
 
 @dataclass(frozen=True, slots=True)
 class CatalogModelConfig:
     key: str
     path: Path
+
+
+@dataclass(frozen=True, slots=True)
+class NormalizedLaunchInput:
+    sha256: str
+    utf8: bytes = field(repr=False)
+
+
+class StackAdapterUnshippedError(PreconditionError):
+    def __init__(self, gap: CapabilityGap) -> None:
+        super().__init__(gap.code, gap.reason, gap.remediation)
+        self.capability_gap = gap
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,40 +87,6 @@ class IntegrationOutcome:
     stderr_tail: str | None = None
     error_code: str | None = None
     error_message: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class SimScreenEntry:
-    """Single candidate screening verdict; infra/sim errors MUST stay `pending`."""
-
-    candidate_id: str
-    status: ScreenStatus
-    hbm_feasible: bool | None
-    predicted_metric: float | None  # Primary metric (tok/s or step_ms); None if pending/infeasible
-    baseline_metric: float | None = None
-    predicted_ratio: float | None = None
-    hbm_used_gib: float | None = None
-    hbm_budget_gib: float | None = None
-    reject_reason: str | None = None  # Non-None only when status == "screened_out"
-    infra_error_reason: str | None = None  # Non-None only when status == "pending"
-
-    def __post_init__(self) -> None:
-        if self.status == "screened_out" and self.infra_error_reason is not None:
-            raise ValueError("infra error MUST NEVER be marked screened_out; must stay pending")
-        if self.status == "pending" and not self.infra_error_reason:
-            raise ValueError("pending screen entry must explain infra_error_reason")
-
-
-@dataclass(frozen=True, slots=True)
-class SimScreenResult:
-    """Versioned batch screening output (`sim-screen-result/1`) consumed by `mindie-agent exp`."""
-
-    schema_version: Literal["sim-screen-result/1"] = "sim-screen-result/1"
-    metric_name: str = "throughput_tok_s"
-    direction: Literal["maximize", "minimize"] = "maximize"
-    baseline_metric: float | None = None
-    execution_backend: str = "c11"
-    candidates: tuple[SimScreenEntry, ...] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True, slots=True)

@@ -31,8 +31,10 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.catalog.draft_spec import optional_draft_spec
-from mindie_agent.sim.schema.model import LayerPlan
+from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+from mindie_agent.sim.schema.model_types import DraftSpec, LayerSequence
 
 FIRST = 0
 LAST = -1
@@ -40,15 +42,15 @@ ZERO = 0
 ONE = 1
 
 
-def _reference_attention_plan(model, draft, index: int) -> LayerPlan | None:
+def _reference_attention_plan(model: ModelSpec, draft: DraftSpec, index: int) -> Slot[LayerPlan]:
     from .cache_traits import independent_draft
     if independent_draft(draft):
-        return None
-    if model.auxiliary is not None and model.auxiliary.standalone_draft:
-        return None
+        return EMPTY_SLOT
+    if model.auxiliary.present and model.auxiliary.value.standalone_draft:
+        return EMPTY_SLOT
     matching = [p for p in model.layer_plans if p.attention == draft.attention_kind]
     if not matching:
-        return None
+        return EMPTY_SLOT
     ref = None
     if index < len(draft.target_layer_ids):
         target_id = int(draft.target_layer_ids[index])
@@ -92,30 +94,14 @@ def _reference_attention_plan(model, draft, index: int) -> LayerPlan | None:
                     if ref.compressor_kind == "none" else ref.compressor_state_rows
                 ),
             )
-    return ref
+    return Slot.of(ref)
 
 
-def _draft_common_kwargs(draft, index: int, *, mhc: int, mhc_lr: int, mhc_iters: int,
-                         hc_final_collapse: str, kv_elems: int, qk_norm: bool, q_gate: bool,
-                         mla_use_nope: bool, packed_input: bool,
-                         index_share: bool) -> dict:
-    return {
-        "index": index, "attention": draft.attention_kind,
-        "ffn": "moe" if draft.num_experts else "dense",
-        "moe_intermediate_size": draft.expert_intermediate_size, "scope": "draft",
-        "noncausal_attention": draft.noncausal_query_block,
-        "mla_variant": draft.mla_variant, "mla_use_nope": mla_use_nope,
-        "packed_input_projection": packed_input,
-        "index_share_for_mtp_iteration": index_share,
-        "kv_cache_elements": kv_elems, "qk_norm": qk_norm, "q_output_gate": q_gate,
-        "hyper_connections": bool(mhc), "hc_mult": mhc,
-        "hc_lowrank": mhc_lr, "hc_sinkhorn_iters": mhc_iters,
-        "hc_final_collapse": hc_final_collapse,
-    }
-
-
-def _draft_layer_plan(model, draft, index: int, plan_fields: dict) -> LayerPlan:
-    ref = _reference_attention_plan(model, draft, index)
+def _draft_layer_plan(
+    model: ModelSpec, draft: DraftSpec, index: int, router: Slot[LayerPlan],
+) -> LayerPlan:
+    ref_slot = _reference_attention_plan(model, draft, index)
+    ref = ref_slot.value if ref_slot.present else None
     explicit_ratio = (
         int(draft.draft_compress_ratios[index])
         if index < len(draft.draft_compress_ratios) else None
@@ -136,8 +122,8 @@ def _draft_layer_plan(model, draft, index: int, plan_fields: dict) -> LayerPlan:
     mhc_lr = int(draft.mhc_lowrank or (ref.hc_lowrank if ref and ref.hyper_connections else ZERO))
     mhc_iters = int(draft.mhc_sinkhorn_iters or (ref.hc_sinkhorn_iters if ref and ref.hyper_connections else ZERO))
     hc_collapse = str(
-        getattr(draft, "mhc_final_collapse", "")
-        or (getattr(ref, "hc_final_collapse", "learned") if ref and ref.hyper_connections else "learned")
+        draft.mhc_final_collapse
+        or (ref.hc_final_collapse if ref and ref.hyper_connections else "learned")
     )
     kv_elems = int(
         draft.kv_cache_elements
@@ -157,20 +143,29 @@ def _draft_layer_plan(model, draft, index: int, plan_fields: dict) -> LayerPlan:
         else bool(draft.attention_kind == "mla" and int(draft.q_lora_rank or ZERO) > ZERO)
     )
     mla_use_nope = bool(ref.mla_use_nope) if ref else False
-    if ref is not None and int(plan_fields.get("qk_rope_head_dim", ZERO) or ZERO) <= ZERO and int(ref.qk_rope_head_dim or ZERO) > ZERO:
-        plan_fields = dict(plan_fields)
-        plan_fields["qk_rope_head_dim"] = int(ref.qk_rope_head_dim)
-        plan_fields["qk_nope_head_dim"] = int(ref.qk_nope_head_dim)
-    # A body layer may declare the selection sharing; the draft spec keeps its
-    # own explicit override so an external draft can opt out.
-    index_share = bool(
-        getattr(draft, "index_share_for_mtp_iteration", False)
-        or (getattr(ref, "index_share_for_mtp_iteration", False) if ref else False))
-    common = _draft_common_kwargs(
-        draft, index, mhc=mhc, mhc_lr=mhc_lr, mhc_iters=mhc_iters,
-        hc_final_collapse=hc_collapse, kv_elems=kv_elems, qk_norm=qk_norm, q_gate=q_gate,
-        mla_use_nope=mla_use_nope, packed_input=packed_input, index_share=index_share,
+    rope_dim = draft.qk_rope_head_dim
+    nope_dim = draft.qk_nope_head_dim
+    if ref is not None and rope_dim <= ZERO and ref.qk_rope_head_dim > ZERO:
+        rope_dim, nope_dim = ref.qk_rope_head_dim, ref.qk_nope_head_dim
+    # A body layer may declare selection sharing, and the draft can request it.
+    index_share = draft.index_share_for_mtp_iteration or bool(ref and ref.index_share_for_mtp_iteration)
+    base = LayerPlan(
+        index=index, attention=draft.attention_kind, ffn="moe" if draft.num_experts else "dense",
+        moe_intermediate_size=draft.expert_intermediate_size, scope="draft",
+        noncausal_attention=draft.noncausal_query_block, mla_variant=draft.mla_variant,
+        mla_use_nope=mla_use_nope, packed_input_projection=packed_input,
+        index_share_for_mtp_iteration=index_share, kv_cache_elements=kv_elems,
+        qk_norm=qk_norm, q_output_gate=q_gate, hyper_connections=bool(mhc),
+        hc_mult=mhc, hc_lowrank=mhc_lr, hc_sinkhorn_iters=mhc_iters, hc_final_collapse=hc_collapse,
+        num_heads=draft.num_heads, num_kv_heads=draft.num_kv_heads, head_dim=draft.head_dim,
+        q_lora_rank=draft.q_lora_rank, kv_lora_rank=draft.kv_lora_rank,
+        qk_nope_head_dim=nope_dim, qk_rope_head_dim=rope_dim, v_head_dim=draft.v_head_dim,
+        o_lora_rank=draft.o_lora_rank, o_groups=draft.o_groups, num_experts=draft.num_experts,
+        top_k=draft.top_k, num_shared_experts=draft.num_shared_experts,
+        intermediate_size=draft.intermediate_size,
     )
+    if router.present:
+        base = _with_target_router(base, draft, router.value)
 
     swa_only = (
         explicit_ratio == ZERO
@@ -186,31 +181,26 @@ def _draft_layer_plan(model, draft, index: int, plan_fields: dict) -> LayerPlan:
     if swa_only:
         window = int(draft.sliding_window or (ref.window if ref else ZERO))
         cache_kind = ref.cache_kind if (ref and ref.cache_kind in {"dense", "window_compressed"}) else "window_compressed"
-        return LayerPlan(
-            **common, architecture="swa", mla_output_gate=mla_gate,
+        return replace(
+            base, architecture="swa", mla_output_gate=mla_gate,
             cache_kind=cache_kind, window=window, kv_owner_layer_id=LAST, owns_long_kv=False,
             compress_ratio=ZERO, compressor_kind="none", compressor_width=ONE, compressor_state_rows=ZERO,
             indexer=False, indexer_type="none", owns_index_k=False, index_k_owner_layer_id=LAST,
             owns_topk=False, topk_owner_layer_id=LAST, index_query_per_layer=False,
-            **plan_fields,
         )
 
     if ref is None:
-        standalone_win = int(draft.sliding_window or getattr(draft, "window", ZERO) or ZERO)
-        standalone_comp = int(
-            explicit_ratio if explicit_ratio is not None
-            else (getattr(draft, "compress_ratio", ZERO) or ZERO)
-        )
+        standalone_win = draft.sliding_window
+        standalone_comp = explicit_ratio if explicit_ratio is not None else ZERO
         standalone_arch = (
             "swa" if standalone_win > ZERO and standalone_comp == ZERO else "full"
         )
         standalone_ck = "window_compressed" if standalone_comp > ZERO else "dense"
-        return LayerPlan(
-            **common, architecture=standalone_arch,
+        return replace(
+            base, architecture=standalone_arch,
             cache_kind=standalone_ck, window=standalone_win,
             compress_ratio=standalone_comp,
             kv_owner_layer_id=index, owns_long_kv=True,
-            **plan_fields,
         )
 
     has_indexer = bool((ref.indexer or ref.owns_topk) and ref.index_topk > ZERO)
@@ -223,8 +213,8 @@ def _draft_layer_plan(model, draft, index: int, plan_fields: dict) -> LayerPlan:
         ref.owns_long_kv or ref.compress_ratio > ZERO or ref.kv_owner_layer_id >= ZERO
     )
     window = int(draft.sliding_window or ref.window)
-    return LayerPlan(
-        **common, architecture=ref.architecture, mla_output_gate=mla_gate,
+    return replace(
+        base, architecture=ref.architecture, mla_output_gate=mla_gate,
         cache_kind=ref.cache_kind, window=window,
         kv_owner_layer_id=index if owns_long else LAST, owns_long_kv=owns_long,
         compress_ratio=ref.compress_ratio, compressor_kind=ref.compressor_kind,
@@ -249,59 +239,35 @@ def _draft_layer_plan(model, draft, index: int, plan_fields: dict) -> LayerPlan:
         candidate_block_size=ref.candidate_block_size if has_indexer else ZERO,
         candidate_topk_blocks=ref.candidate_topk_blocks if has_indexer else ZERO,
         candidate_source_layer_id=LAST,
-        **plan_fields,
     )
 
 
-#: Draft geometry fields a native auxiliary declaration carries per block.
-_DRAFT_PLAN_FIELDS = (
-    "num_heads", "num_kv_heads", "head_dim", "q_lora_rank", "kv_lora_rank",
-    "qk_nope_head_dim", "qk_rope_head_dim", "v_head_dim", "o_lora_rank",
-    "o_groups", "num_experts", "top_k", "num_shared_experts", "intermediate_size",
-)
+def _with_target_router(plan: LayerPlan, draft: DraftSpec, donor: LayerPlan) -> LayerPlan:
+    """Apply the target MoE router and FFN activation declarations to the draft."""
+    return replace(
+        plan, router_mode=donor.router_mode, router_dtype=donor.router_dtype,
+        router_output_dtype=donor.router_output_dtype, router_norm_topk=donor.router_norm_topk,
+        router_groups=donor.router_groups, router_group_topk=donor.router_group_topk,
+        router_noaux_tc=donor.router_noaux_tc,
+        router_precast_weight_copy=donor.router_precast_weight_copy,
+        routed_scaling_factor=donor.routed_scaling_factor,
+        ffn_activation=donor.ffn_activation, swiglu_limit=donor.swiglu_limit,
+        swiglu_shared_limit=donor.swiglu_shared_limit, swiglu_alpha=donor.swiglu_alpha,
+        swiglu_beta=donor.swiglu_beta, router_input_size=draft.hidden_size or donor.router_input_size,
+    )
 
 
-_INHERITED_ROUTER_FIELDS = (
-    "router_mode", "router_dtype", "router_output_dtype", "router_norm_topk",
-    "router_groups", "router_group_topk", "router_noaux_tc",
-    "router_precast_weight_copy", "routed_scaling_factor",
-    "ffn_activation", "swiglu_limit", "swiglu_shared_limit",
-    "swiglu_alpha", "swiglu_beta",
-)
+def native_draft_layer_plans(model: ModelSpec, draft: DraftSpec) -> LayerSequence:
+    """Resolve declared auxiliary blocks once, at model load."""
+    router: Slot[LayerPlan] = EMPTY_SLOT
+    if draft.num_experts > ZERO:
+        router = next((Slot.of(plan) for plan in model.layer_plans if plan.ffn == "moe"), EMPTY_SLOT)
+    return LayerSequence.from_layers(
+        _draft_layer_plan(model, draft, index, router) for index in range(draft.layers)
+    )
 
 
-def _inherited_router_fields(model, draft) -> dict:
-    """Draft MoE layers execute the target body's declared router.
-
-    A draft block is not a second router architecture: it reuses the body's
-    routing mode, correction bias and FFN activation scalars.  The correction
-    bias parameter is counted per draft MoE layer by ``draft_weights``.
-    """
-    if int(getattr(draft, "num_experts", ZERO) or ZERO) <= ZERO:
-        return {}
-    donor = next((plan for plan in model.layer_plans if plan.ffn == "moe"), None)
-    if donor is None:
-        return {}
-    fields = {name: getattr(donor, name) for name in _INHERITED_ROUTER_FIELDS}
-    fields["router_input_size"] = int(getattr(draft, "hidden_size", ZERO)
-                                      or donor.router_input_size)
-    return fields
-
-
-def native_draft_layer_plans(model, draft) -> tuple:
-    """Native explicit auxiliary plans for one declared draft spec.
-
-    Adapters call this once at model-load time so the declared ``layer_plans``
-    are the single geometry authority; execution and capacity never re-derive a
-    donor at use time.
-    """
-    plan_fields = {key: getattr(draft, key) for key in _DRAFT_PLAN_FIELDS}
-    plan_fields.update(_inherited_router_fields(model, draft))
-    return tuple(_draft_layer_plan(model, draft, index, plan_fields)
-                 for index in range(int(draft.layers)))
-
-
-def draft_layer_plans(model, kind="mtp"):
+def draft_layer_plans(model: ModelSpec, kind: str = "mtp") -> tuple[LayerPlan, ...]:
     """Declared native auxiliary plans; no implicit donor synthesis."""
     from mindie_agent.sim.schema.common import ModelingError
     draft = optional_draft_spec(model, kind)

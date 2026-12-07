@@ -10,26 +10,41 @@
 
 """Typed Sim SDK over composition, evaluation, optimization and projections.
 
-Caller mappings are snapshotted. A stand-alone curated checkpoint defaults to
-an A5 target, while an explicit target always reaches the canonical composer.
+Caller mappings are snapshotted and hardware is selected explicitly.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
+from functools import partial, update_wrapper
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, TypedDict, TypeGuard, Unpack
 
 from mindie_agent.sim.compose import compose_case as _compose_case_dict
-from mindie_agent.sim.compose.runtime import resolve_step_contracts as _resolve_step_contracts
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.optimization.dual_bound import certify_global_pre_lowering_bound
 from mindie_agent.sim.optimization.ladder import DEFAULT_LADDER_TRIALS
 from mindie_agent.sim.prediction.program.primitives import PrimitiveStore
-from mindie_agent.sim.prediction.spine import default_spine
 from mindie_agent.sim.prediction.structure import parse_case
+from mindie_agent.sim.primitives.schema import PrimitiveTable
+from mindie_agent.sim.reconciliation import (
+    project_expected_step_plan,
+    project_observed_capture_pair,
+    project_observed_step_bundle,
+    reconcile_four_layer,
+)
 from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.defaults import MODE_MODELING
+from mindie_agent.sim.schema.json_codec import FrozenJsonMapping
+from mindie_agent.sim.schema.json_wire import (
+    JsonTree,
+    PlainJsonValue,
+    normalize_json_object,
+    plain_json_object,
+    project_json,
+    wire_mapping,
+)
 from mindie_agent.sim.schema.physical_mechanisms import StreamPlan
 from mindie_agent.sim.schema.scenario import (
     BoundScope,
@@ -37,16 +52,17 @@ from mindie_agent.sim.schema.scenario import (
     EngineeringAttributionRecord,
     PhysicalFeasibilityVerdict,
     ResolvedLayerGeometry,
-    missing_scenario_error,
     resolve_layer_geometry,
 )
 from mindie_agent.sim.schema.step import (
+    NS_PER_MS,
     CaseInput,
+    EngineStepReceipt,
     HardwareInput,
-    LoweringRequest,
     ModelInput,
     ReplayOptions,
     ServiceEvaluation,
+    SlaCandidate,
     SlaEvaluation,
     SlaRequest,
     StepEvaluation,
@@ -58,12 +74,193 @@ from mindie_agent.sim.schema.step import (
     TopologyPoint,
     TopologySweepResult,
     aligned_table_for,
+    freeze_json,
 )
+
+from .api_support import (
+    _context,
+    _invoke,
+    _provider,
+    _service_case,
+    compile_origin_step,
+    evaluate_origin_step,
+    project_origin_step,
+    project_origin_structure,
+)
+from .contracts import ExtensionContext, Provider
+from .errors import ExtensionError
+from .values import DeclarationValue
 
 _DEFAULT_REPLAY = ReplayOptions()
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.schema.report import ExportBundle, OriginReceipt
+    from mindie_agent.contracts.ir.spine import LinearShardingPlan
+    from mindie_agent.core.outcome import Deadline
+    from mindie_agent.sim.export.action_plan import ComparisonPlan
+    from mindie_agent.sim.export.matrix_writer import MatrixExportProjection, MatrixExportReceipt
+    from mindie_agent.sim.hardware_derivation import EfficiencyCurve
+    from mindie_agent.sim.ir import FirstTokenCommitBoundary
+    from mindie_agent.sim.ir.workload_distribution import WorkloadDistributionSpec
+    from mindie_agent.sim.optimization.ladder import FiveLevelReport
+    from mindie_agent.sim.public.reporting import _SolveOptions
+    from mindie_agent.sim.rewrite.schema import RewritePlan
+    from mindie_agent.sim.schema.bench_matrix import (
+        BenchJson,
+        BenchPlanV2,
+        CampaignManifest,
+        MatrixSpec,
+        OperatorMatrixManifest,
+    )
+    from mindie_agent.sim.schema.report import (
+        ComparisonRequest,
+        ExportBundle,
+        OriginReceipt,
+        TraceExportSummary,
+        TraceProjection,
+        XlsxExportSummary,
+        XlsxProjection,
+    )
+    from mindie_agent.sim.sweep.pd import _DeploymentBindingResolver
+
+
+_PrimitiveInput: TypeAlias = PrimitiveTable | Literal[False] | None
+_ComposeOption: TypeAlias = "DeclarationValue | Path | LinearShardingPlan | EfficiencyCurve | Mapping[str, DeclarationValue | EfficiencyCurve]"
+_ComposeRecord: TypeAlias = "Mapping[str, _WireValue]"
+_WireValue: TypeAlias = JsonTree
+_DeploymentResult: TypeAlias = dict[str, _WireValue]
+_CampaignInput: TypeAlias = "CampaignManifest | Mapping[str, BenchJson] | str | Path"
+
+
+class _Compose(Protocol):
+    def __call__(
+        self, *, model: str | Mapping[str, _WireValue], hardware: HardwareInput, **options: _ComposeOption,
+    ) -> _ComposeRecord: ...
+
+
+class _OptimalOptions(TypedDict, total=False):
+    num_devices: int | None
+    prompt_tokens: int | None
+    output_tokens: int | None
+    ttft_sla_ms: float | None
+    tpot_sla_ms: float | None
+    deployment: str | None
+    deployment_mode: str | None
+    pd_transfer_mode: str | None
+    kv_transfer_bw_gbps: float | None
+    kv_transfer_bytes_per_s: float | None
+    pool_dram_ratio: float | None
+    pool_ssd_ratio: float
+    pool_prefix_hit_ratio: float
+    ddr_bw_gbps: float | None
+    ssd_bw_gbps: float | None
+    pinned_parallel: Mapping[str, int] | None
+    pinned_prefill_parallel: Mapping[str, int] | None
+    pinned_decode_parallel: Mapping[str, int] | None
+    mtp_proposal_tokens: int | None
+    mtp_acceptance_length: float | None
+    max_sequences_per_dp: int | None
+    quant: str | Mapping[str, _WireValue] | None
+    layers: int | None
+    ranks_per_node: int | None
+    topology_preset: str | None
+    va_recommended: bool | None
+    raw_eager: bool
+    feature_track: str
+    runtime_stack: str | Mapping[str, _WireValue] | None
+    optimizations: Sequence[str]
+    exclude_optimizations: Sequence[str]
+    engram_cpu_offload: bool | None
+    multistream_overlap_shared_expert: bool | None
+    enable_shared_expert_dp: bool | None
+    sp: bool | None
+    graph_capture_mode: str | None
+    kv_cache_dtype: str | None
+    indexer_kv_dtype: str | None
+    allow_unconstrained_ttft: bool
+    apply_target_envelope: bool
+    rewrite_plan: RewritePlan | Mapping[str, PlainJsonValue] | str | Path | None
+    allow_unbound_formula: bool
+    compose_overrides: Mapping[str, _ComposeOption] | None
+    granted_workers: int | None
+    budget_s: float | None
+    deadline_monotonic: Deadline | float | None
+    quiet: bool
+    max_concurrency: int | None
+    first_token_boundary: FirstTokenCommitBoundary
+    itl_sla_ms: float | None
+    arrival_rps: float | None
+    binding_resolver: _DeploymentBindingResolver | None
+    workload_distribution: WorkloadDistributionSpec | None
+
+
+class _OriginOptions(TypedDict, total=False):
+    request: StepRequest | None
+    step_eval: StepEvaluation | None
+    engine_step_receipt: EngineStepReceipt | None
+    replay: ReplayOptions
+    observations_path: str | Path | None
+    weight_quant: str | None
+    cache_dtype: str | None
+    engram_host_offload: bool | None
+    include_vision_tower: bool | None
+    apply_preset_to_ignored: bool
+    apply_target_envelope: bool | None
+    target_synthesis: bool
+    comparison_baseline: StepEvaluation | None
+    target_max_trials: int
+    rewrite_plan: RewritePlan | Mapping[str, PlainJsonValue] | str | Path | None
+    allow_unbound_formula: bool
+    top_k_radar: int
+    primitive_table: _PrimitiveInput
+    streams: tuple[StreamPlan, ...]
+    handoff_tpot_ms: float | None
+    deployment_total_dies: int | None
+    pd_pool_summary: Mapping[str, PlainJsonValue] | None
+    serve_script_supplied: bool
+    five_level_report: FiveLevelReport | None
+    dual_track_bounds: DualTrackBoundSummary | None
+    include_dual_track_bounds: bool
+    t_obs_ns: int | None
+
+
+class _BenchOptions(TypedDict, total=False):
+    layers: int | None
+    feature_track: str
+
+
+class _MatrixOptions(_BenchOptions, total=False):
+    campaign: _CampaignInput | None
+    include_abi_rejection: bool
+    usable_host_ddr_bytes: int | None
+
+
+class _BenchPlanOptions(_BenchOptions, total=False):
+    sku: str | None
+    include_fabric: bool
+
+
+class _MatrixExportOptions(_BenchOptions, total=False):
+    campaign: _CampaignInput | None
+    plan_only: bool
+    compat_v1: bool
+    emit_bench_plan_dir: str | Path | None
+    include_fabric: bool
+    tar_gz: bool
+
+
+class _TraceOptions(TypedDict, total=False):
+    include_pipe_lanes: bool
+    include_counters: bool
+    include_overlap: bool
+
+
+class _ComparisonOptions(TypedDict, total=False):
+    after_bundle: ExportBundle | OriginReceipt | None
+    comparison_request: ComparisonRequest | None
+    agent_brief_path: str | Path | None
+    script_audit: Mapping[str, PlainJsonValue] | None
+    comparison_plan: ComparisonPlan | None
+
 
 
 def _to_case(case: CaseInput) -> Case:
@@ -72,39 +269,47 @@ def _to_case(case: CaseInput) -> Case:
     return parse_case(deepcopy(dict(case)))
 
 
-def _composition_hardware(model: ModelInput, hardware: HardwareInput | None) -> HardwareInput:
-    if hardware is not None:
-        return deepcopy(dict(hardware)) if isinstance(hardware, Mapping) else hardware
-    if isinstance(model, str) and "/" in model:
-        from mindie_agent.sim.catalog.checkpoint_reader import lookup_curated_checkpoint
+def _composition_model(model: ModelInput) -> str | Mapping[str, _WireValue]:
+    if isinstance(model, Path):
+        return str(model)
+    return deepcopy(dict(model)) if isinstance(model, Mapping) else model
 
-        if lookup_curated_checkpoint(model) is not None:
-            return "a5"
-    return "a3"
+
+def _composition_hardware(hardware: HardwareInput | None) -> HardwareInput:
+    if hardware is None:
+        raise ModelingError("compose_case_hardware_required")
+    return deepcopy(dict(hardware)) if isinstance(hardware, Mapping) else hardware
 
 
 def compose_case(
     model: ModelInput,
     hardware: HardwareInput | None = None,
     *,
-    options: Mapping[str, object] | None = None,
+    options: Mapping[str, _ComposeOption] | None = None,
 ) -> Case:
     """Synthesize and parse a complete immutable ``Case``."""
-    model_arg: Any = str(model) if isinstance(model, Path) else (
-        deepcopy(dict(model)) if isinstance(model, Mapping) else model
-    )
-    hw_arg = _composition_hardware(model_arg, hardware)
+    model_arg = _composition_model(model)
+    hw_arg = _composition_hardware(hardware)
     kwargs = (
         {key: deepcopy(val) for key, val in options.items()}
         if options is not None else {}
     )
+    # Composition options are open-ended here. The composer owns keyword binding
+    # and validation, including the diagnostic for unknown names.
+    compose: _Compose = update_wrapper(partial(_compose_case_dict), _compose_case_dict)
     try:
-        raw = _compose_case_dict(model=model_arg, hardware=hw_arg, **kwargs)
+        raw = compose(model=model_arg, hardware=hw_arg, **kwargs)
     except TypeError as exc:
         if "unexpected keyword argument" in str(exc):
             raise ModelingError(f"compose_case_unknown_options:{exc}") from exc
         raise
     return parse_case(raw)
+
+
+def _require_step_report(value: CaseInput | StepEvaluation, request: StepRequest) -> StepEvaluation:
+    if not isinstance(value, StepEvaluation) or value.request != request:
+        raise ExtensionError("extension_step_result_requires_matching_step_evaluation")
+    return value
 
 
 def evaluate_step(
@@ -114,19 +319,39 @@ def evaluate_step(
     *,
     replay: ReplayOptions = _DEFAULT_REPLAY,
     primitives: PrimitiveStore | None = None,
-    primitive_table: Any = None,
+    primitive_table: _PrimitiveInput = None,
     streams: tuple[StreamPlan, ...] = (),
+    extensions: ExtensionContext | None = None,
+    provider: str | None = None,
 ) -> StepEvaluation:
     """Lower and evaluate one fixed step on ``runtime.Engine``."""
-    spine = default_spine()
+    context: ExtensionContext | None = _context(extensions)
+    selected: Provider | None = _provider("step", provider, context)
+    if selected is not None:
+        supplied = _invoke(selected.factory, context, case=_to_case(case), request=request,
+                           replay=replay, primitives=primitives, primitive_table=primitive_table,
+                           streams=streams)
+        if selected.purpose == "report":
+            if not isinstance(supplied, StepEvaluation):
+                raise ExtensionError("extension_step_report_invalid")
+            return _require_step_report(supplied, request)
+        case = supplied if isinstance(supplied, Case) else normalize_json_object(supplied)
+    if streams:
+        raise ModelingError("canonical_step_stream_override_unavailable")
+    if replay.include_submission:
+        raise ModelingError("canonical_step_submission_override_unavailable")
+    if replay.event_limit:
+        raise ModelingError("canonical_step_event_capture_unavailable")
     parsed = _to_case(case)
-    sc, qp, lp = _resolve_step_contracts(parsed, request)
-    prepared = spine.lower(
-        parsed, LoweringRequest(step=request),
-        scenario_contract=sc, runtime_quant_plan=qp, stack_lowering_plan=lp, streams=streams,
+    spine, environment, _, plan = compile_origin_step(
+        parsed, request, primitives=primitives, primitive_table=primitive_table,
     )
-    return spine.run_step(
-        prepared, replay, primitives=primitives, primitive_table=primitive_table, scenario_contract=sc,
+    receipt = evaluate_origin_step(spine, plan, request, replay)
+    return project_origin_step(
+        parsed, request, environment, plan, receipt,
+        rewritten=plan,
+        primitive_table=spine.primitive_table.value if spine.primitive_table.present else None,
+        scenario_digest=plan.resolved_deployment_sha256,
     )
 
 
@@ -137,20 +362,20 @@ def evaluate_three_tiers(
     *,
     replay: ReplayOptions = _DEFAULT_REPLAY,
     primitives: PrimitiveStore | None = None,
-    primitive_table: Any = None,
+    primitive_table: PrimitiveTable | None = None,
 ) -> ThreeTierEvaluation:
-    """Evaluate ``unmerge``, ``mainline``, and constructive ``should_achieve`` on ``runtime.Engine``."""
+    """Project ``unmerge``, ``mainline``, and ``should_achieve`` from the five-level ladder."""
     report = optimize_ladder(
         case, request, replay=replay, primitives=primitives, primitive_table=primitive_table,
     )
     unmerge, mainline, should = report.unmerge_eval, report.mainline_eval, report.dsl_eval
     return ThreeTierEvaluation(
         unmerge=unmerge, mainline=mainline, should_achieve=should,
-        certified_lower_bound_ms=report.ladder.l_star_lean_ns / 1_000_000,
-        aligned_table=aligned_table_for(mainline, tier_spans=(
+        certified_lower_bound_ms=report.ladder.l_star_lean_ns / NS_PER_MS,
+        aligned_table=EMPTY_SLOT if (raw_aligned_table := aligned_table_for(mainline, tier_spans=(
             ("unmerge", unmerge.span_ms), ("mainline", mainline.span_ms),
             ("should_achieve", should.span_ms),
-        )),
+        ))) is None else Slot.of(raw_aligned_table),
     )
 
 
@@ -161,12 +386,12 @@ def optimize_ladder(
     *,
     replay: ReplayOptions = _DEFAULT_REPLAY,
     primitives: PrimitiveStore | None = None,
-    primitive_table: Any = None,
+    primitive_table: PrimitiveTable | None = None,
     stack_id: str | None = None,
     max_trials: int = DEFAULT_LADDER_TRIALS,
     allow_unbound_formula: bool = False,
-) -> Any:
-    """Solve the certified 5-level primal-dual performance ladder for one step."""
+) -> FiveLevelReport:
+    """Solve the five-level ladder over canonical evaluated physical plans."""
     from mindie_agent.sim.optimization.ladder import solve_five_level_ladder
 
     return solve_five_level_ladder(
@@ -176,72 +401,131 @@ def optimize_ladder(
     )
 
 
+def _replay_service(
+    case: CaseInput,
+    replay: ReplayOptions,
+    /,
+    *,
+    primitives: PrimitiveStore | None = None,
+    primitive_table: PrimitiveTable | Literal[False] | None = None,
+) -> JsonObject:
+    from mindie_agent.sim.prediction.api import run_service_replay
+
+    if replay.isolated:
+        raise ModelingError("service_replay_requires_shared_execution")
+    report = run_service_replay(_service_case(case), replay, primitives=primitives, primitive_table=primitive_table)
+    return wire_mapping(project_json(report), "service_report_object_required")
+
+
 def evaluate_service(
     case: CaseInput,
     /,
     *,
     replay: ReplayOptions = _DEFAULT_REPLAY,
     primitives: PrimitiveStore | None = None,
-    primitive_table: Any = None,
+    primitive_table: PrimitiveTable | Literal[False] | None = None,
 ) -> ServiceEvaluation:
-    """Evaluate a complete serving workload through ``PredictionSpine``."""
-    parsed = _to_case(case)
-    if dict(parsed.runtime.metadata).get("scenario_declared") is False:
-        raise missing_scenario_error(("prompt_tokens", "output_tokens"))
-    return default_spine().run_service(
-        parsed, replay, primitives=primitives, primitive_table=primitive_table
+    """Evaluate a complete serving workload on shared simulation resources."""
+    summary = freeze_json(_replay_service(case, replay, primitives=primitives, primitive_table=primitive_table))
+    if not isinstance(summary, FrozenJsonMapping):
+        raise ModelingError("service_report_object_required")
+    metrics = summary["metrics"]
+    if not isinstance(metrics, FrozenJsonMapping):
+        raise ModelingError("service_report_metrics_required")
+    completed, emitted, span = metrics["served_requests"], metrics["output_tokens"], metrics["makespan_ms"]
+    if not (isinstance(completed, int) and isinstance(emitted, int) and isinstance(span, (int, float))):
+        raise ModelingError("service_report_numeric_metrics_required")
+    return ServiceEvaluation(
+        summary=summary,
+        completed_requests=completed,
+        emitted_tokens=emitted,
+        span_ms=float(span),
     )
 
 
+def _sla_number(value: _WireValue) -> str | int | float:
+    if isinstance(value, (str, int, float)):
+        return value
+    raise TypeError("sla_report_value_must_be_numeric")
+
+
+def _sla_throughput(candidate: SlaCandidate) -> float:
+    return candidate.throughput_tokens_s
+
+
 def solve_sla(case: CaseInput, request: SlaRequest, /) -> SlaEvaluation:
-    """Solve SLA-constrained concurrency sizing."""
-    return default_spine().solve_sla(_to_case(case), request)
+    """Solve SLA-constrained concurrency sizing from evaluated receipts."""
+    from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+
+    parsed = _to_case(case)
+    report = CanonicalOriginSpine.solve_sla_sizing(
+        parsed, sla_ms=request.latency_ms, context=request.step.context, tokens_per_seq=request.step.tokens,
+        max_sequences_per_dp=request.max_sequences_per_dp, phase=request.step.phase,
+        scope=request.step.scope, output_budget=request.output_budget,
+    )
+    candidates: list[SlaCandidate] = []
+    hw_label = str(parsed.machine.sku or parsed.machine.name)
+    for scenario in report.get("scenarios", ()):
+        label = str(scenario.get("scenario_id") or scenario.get("id") or hw_label)
+        seqs = int(_sla_number(scenario.get("b_feasible") or 0))
+        raw_span = scenario.get("step_ms_feasible")
+        if raw_span is None:
+            raw_span = scenario.get("step_ms_at_b1", 0.0)
+        span = float(_sla_number(raw_span or 0.0))
+        tps = float(_sla_number(scenario.get("tps_feasible") or 0.0))
+        fits = bool(scenario.get("capacity_feasible", False))
+        candidates.append(SlaCandidate(
+            hardware=label,
+            sequences_per_dp=seqs,
+            span_ms=span,
+            throughput_tokens_s=tps,
+            fits_memory=fits,
+        ))
+    feasible = [
+        c for c, scen in zip(candidates, report.get("scenarios", ()), strict=True)
+        if bool(scen.get("feasible", False)) and c.sequences_per_dp > 0
+    ]
+    best = max(feasible, key=_sla_throughput) if feasible else None
+    return SlaEvaluation(best=EMPTY_SLOT if best is None else Slot.of(best), candidates=tuple(candidates))
 
 
 def solve_optimal_deployment(
     model: ModelInput,
     hardware: HardwareInput = "a3",
-    **kwargs: Any,
-) -> dict[str, Any]:
+    **kwargs: Unpack[_OptimalOptions],
+) -> _DeploymentResult:
     """Jointly optimize PD Disaggregated vs Colocated + MTP under Domain 1/2/3."""
     from mindie_agent.sim.sweep.pd import solve_optimal_deployment as _solve_optimal
 
-    model_arg: Any = str(model) if isinstance(model, Path) else (
-        deepcopy(dict(model)) if isinstance(model, Mapping) else model
-    )
-    hw_arg: Any = (
-        deepcopy(dict(hardware)) if isinstance(hardware, Mapping) else hardware
-    )
-    return _solve_optimal(model_arg, hw_arg, **kwargs)
+    model_arg = _composition_model(model)
+    hw_arg = deepcopy(dict(hardware)) if isinstance(hardware, Mapping) else hardware
+    result: _DeploymentResult = _solve_optimal(model_arg, hw_arg, **kwargs)
+    return result
 
 
 def solve_deployment(
     model: ModelInput,
     hardware: HardwareInput = "a3",
-    **kwargs: Any,
-) -> dict[str, Any]:
+    **kwargs: Unpack[_SolveOptions],
+) -> _DeploymentResult:
     """One-shot agent entrypoint: capacity ledger, PD/colocated optimum, 4-track waterfall, roofline."""
-    from mindie_agent.sim.public.reporting import solve_deployment as _solve_deployment
+    from .reporting import solve_deployment as _solve_deployment
 
-    model_arg: Any = str(model) if isinstance(model, Path) else (
-        deepcopy(dict(model)) if isinstance(model, Mapping) else model
-    )
-    hw_arg: Any = (
-        deepcopy(dict(hardware)) if isinstance(hardware, Mapping) else hardware
-    )
+    model_arg = _composition_model(model)
+    hw_arg = deepcopy(dict(hardware)) if isinstance(hardware, Mapping) else hardware
     return _solve_deployment(model_arg, hw_arg, **kwargs)
 
 
 def model_target_ceiling(
     model: ModelInput,
     hardware: HardwareInput = "a5",
-    **kwargs: Any,
-) -> dict[str, Any]:
+    **kwargs: Unpack[_SolveOptions],
+) -> _DeploymentResult:
     """First-class Modeling Mode entrypoint solving Before vs After Iso-SLA ceiling."""
-    result = solve_deployment(model, hardware, **{**kwargs, "mode": MODE_MODELING})
-    result["analysis_mode"] = MODE_MODELING
-    result["allow_unbound_formula"] = True
-    return result
+    kwargs["mode"] = MODE_MODELING
+    kwargs["target_track"] = "target"
+    kwargs["allow_unbound_formula"] = True
+    return solve_deployment(model, hardware, **kwargs)
 
 
 def sweep_topology(
@@ -253,7 +537,8 @@ def sweep_topology(
 ) -> TopologySweepResult:
     """Sweep parallel topologies or P/D disaggregation ratios."""
     parsed = _to_case(case)
-    if request.mode == "auto":
+    mode: str = request.mode
+    if mode == "auto":
         from mindie_agent.sim.sweep.pd import solve_optimal_deployment as _solve_optimal
 
         total_dies = (
@@ -262,15 +547,17 @@ def sweep_topology(
         )
         prompt = int(request.sla.step.context or request.sla.step.tokens)
         output = int(request.sla.output_budget)
-        ttft = parsed.slo.ttft_ms
+        ttft_field = parsed.slo.ttft_ms
+        ttft = ttft_field.value if ttft_field.present else None
         tpot = float(request.sla.latency_ms)
-        case_role = str(dict(parsed.runtime.metadata).get("deployment_role") or "").strip().lower()
+        role_field = next((value for key, value in reversed(parsed.runtime.metadata) if key == "deployment_role"), "")
+        case_role = str(role_field or "").strip().lower()
         explicit_dep = (
             "pd_disaggregated" if decode_case is not None
             else (case_role if case_role in {"colocated", "pd_disaggregated", "pd_prefill", "pd_decode"} else "colocated")
         )
-        solved = _solve_optimal(
-            parsed.model.to_dict(),
+        solved: _DeploymentResult = _solve_optimal(
+            plain_json_object(parsed.model.to_dict()),
             parsed.machine.to_dict(),
             num_devices=total_dies,
             prompt_tokens=prompt,
@@ -281,19 +568,19 @@ def sweep_topology(
             allow_unconstrained_ttft=(ttft is None),
         )
         frontier: list[TopologyPoint] = []
-        for row in solved.get("pareto_frontier", ()):
-            par = row.get("prefill_parallel") or row.get("parallel") or {}
-            d_par = row.get("decode_parallel") or {}
+        for row in _sweep_records(solved.get("pareto_frontier", ())):
+            par = _sweep_parallel(row.get("prefill_parallel") or row.get("parallel"))
+            d_par = _sweep_parallel(row.get("decode_parallel"))
             frontier.append(TopologyPoint(
-                device_count=int(row.get("used_dies", total_dies)),
-                parallel=tuple((str(k), int(v)) for k, v in sorted(par.items()) if isinstance(v, int)),
-                decode_parallel=tuple((str(k), int(v)) for k, v in sorted(d_par.items()) if isinstance(v, int)),
-                span_ms=float(row.get("effective_tpot_ms", 0.0) or 0.0),
-                throughput_tokens_s=float(row.get("sustainable_tps", 0.0) or 0.0),
+                device_count=int(_sla_number(row.get("used_dies", total_dies))),
+                parallel=par,
+                decode_parallel=Slot.of(d_par),
+                span_ms=_sweep_measurement(row.get("effective_tpot_ms")),
+                throughput_tokens_s=_sweep_measurement(row.get("sustainable_tps")),
                 fits_memory=bool(row.get("feasible", False)),
             ))
         return TopologySweepResult(
-            evaluated_count=len(solved.get("candidates", ())),
+            evaluated_count=_sweep_count(solved.get("candidates", ())),
             frontier=tuple(frontier),
         )
     parsed_decode = _to_case(decode_case) if decode_case is not None else None
@@ -303,24 +590,68 @@ def sweep_topology(
     from mindie_agent.sim.sweep import sweep_topologies_iter
     from mindie_agent.sim.sweep.engine import compute_pareto_frontier
 
-    rows = list(sweep_topologies_iter(
+    source_rows: Iterable[_DeploymentResult] = sweep_topologies_iter(
         parsed, num_devices_grid=request.device_counts or None,
         sla_ms=request.sla.latency_ms, context=request.sla.step.context,
         tokens_per_seq=request.sla.step.tokens, output_budget=request.sla.output_budget,
         max_sequences_per_dp=request.sla.max_sequences_per_dp,
         phase=request.sla.step.phase, scope=request.sla.step.scope,
-    ))
-    frontier = compute_pareto_frontier(rows)
+    )
+    rows = list(source_rows)
+    frontier_rows: list[_DeploymentResult] = compute_pareto_frontier(rows)
     return TopologySweepResult(evaluated_count=len(rows), frontier=tuple(
         TopologyPoint(
-            device_count=row["num_devices"],
-            parallel=tuple(sorted((key, int(value)) for key, value in row["parallel"].items())),
-            decode_parallel=None,
-            span_ms=float(row.get("step_ms_feasible") or row.get("step_ms_at_b1") or 0),
-            throughput_tokens_s=float(row.get("tps_feasible") or 0), fits_memory=True,
+            device_count=_sweep_device_count(row["num_devices"]),
+            parallel=_sweep_parallel(row["parallel"], coerce=True),
+            decode_parallel=EMPTY_SLOT,
+            span_ms=_sweep_measurement(row.get("step_ms_feasible") or row.get("step_ms_at_b1")),
+            throughput_tokens_s=_sweep_measurement(row.get("tps_feasible")), fits_memory=True,
         )
-        for row in frontier
+        for row in frontier_rows
     ))
+
+
+def _is_sweep_record(value: _WireValue) -> TypeGuard[Mapping[str, _WireValue]]:
+    return isinstance(value, Mapping)
+
+
+def _sweep_count(value: _WireValue) -> int:
+    if isinstance(value, (Sequence, Mapping)):
+        return len(value)
+    raise TypeError("sweep_report_candidates_must_be_sized")
+
+
+def _sweep_records(value: _WireValue) -> Iterable[Mapping[str, _WireValue]]:
+    if not isinstance(value, Sequence):
+        raise TypeError("sweep_report_rows_must_be_a_sequence")
+    for row in value:
+        if not _is_sweep_record(row):
+            raise TypeError("sweep_report_row_must_be_a_mapping")
+        yield row
+
+
+def _sweep_parallel(value: _WireValue, *, coerce: bool = False) -> tuple[tuple[str, int], ...]:
+    if value is None:
+        return ()
+    if not _is_sweep_record(value):
+        raise TypeError("sweep_parallel_must_be_a_mapping")
+    return tuple((str(key), int(_sla_number(item))) for key, item in sorted(value.items())
+                 if coerce or isinstance(item, int))
+
+
+def _sweep_device_count(value: _WireValue) -> int:
+    if not isinstance(value, int):
+        raise TypeError("sweep_device_count_must_be_an_integer")
+    return value
+
+
+def _sweep_measurement(value: _WireValue) -> float:
+    # The public topology projection has numeric fields even for infeasible rows.
+    return float(_sla_number(value)) if value else 0.0
+
+
+def _topology_key(point: TopologyPoint) -> tuple[int, float, float]:
+    return point.device_count, -point.throughput_tokens_s, point.span_ms
 
 
 def _sweep_pd(case: Case, request: SweepRequest, *, decode_case: Case | None) -> TopologySweepResult:
@@ -328,28 +659,28 @@ def _sweep_pd(case: Case, request: SweepRequest, *, decode_case: Case | None) ->
 
     budgets = request.device_counts or (max(len(case.machine.dies), 16),)
     evaluated = 0
-    ranked = []
+    ranked: list[TopologyPoint] = []
     for budget in budgets:
-        report = sweep_pd_disaggregation_ratios(
+        report: _DeploymentResult = sweep_pd_disaggregation_ratios(
             case, decode_case or case, total_dies=budget,
             prompt_tokens=max(1, request.sla.step.context or request.sla.step.tokens),
             output_tokens=max(1, request.sla.output_budget), tpot_sla_ms=request.sla.latency_ms,
             max_sequences_per_dp=request.sla.max_sequences_per_dp,
         )
-        evaluated += len(report["candidates"])
+        evaluated += _sweep_count(report["candidates"])
         ranked.extend(
             TopologyPoint(
-                device_count=int(row.get("used_dies") or budget),
-                parallel=(("prefill_dies", int(row["prefill_dies"])),),
-                decode_parallel=(("decode_dies", int(row["decode_dies"])),),
-                span_ms=float(row.get("effective_tpot_ms") or row.get("decode_step_ms") or 0),
-                throughput_tokens_s=float(row.get("sustainable_tps") or 0), fits_memory=True,
+                device_count=int(_sla_number(row.get("used_dies") or budget)),
+                parallel=(("prefill_dies", int(_sla_number(row["prefill_dies"]))),),
+                decode_parallel=Slot.of((("decode_dies", int(_sla_number(row["decode_dies"]))),)),
+                span_ms=_sweep_measurement(row.get("effective_tpot_ms") or row.get("decode_step_ms")),
+                throughput_tokens_s=_sweep_measurement(row.get("sustainable_tps")), fits_memory=True,
             )
-            for row in report["pareto_frontier"] if row.get("feasible", True)
+            for row in _sweep_records(report["pareto_frontier"]) if row.get("feasible", False)
         )
     frontier = []
     best_tps = -1.0
-    for point in sorted(ranked, key=lambda row: (row.device_count, -row.throughput_tokens_s, row.span_ms)):
+    for point in sorted(ranked, key=_topology_key):
         if point.throughput_tokens_s > best_tps:
             frontier.append(point)
             best_tps = point.throughput_tokens_s
@@ -361,18 +692,18 @@ def export_structure(
     request: StructureRequest,
     /,
 ) -> StructureExport:
-    """Export canonical hashed structure sealed by ``graph_id`` without timing replay."""
-    spine = default_spine()
-    parsed = _to_case(case)
-    sc, qp, lp = _resolve_step_contracts(parsed, request.step)
-    prepared = spine.lower(
-        parsed, LoweringRequest(step=request.step),
-        scenario_contract=sc, runtime_quant_plan=qp, stack_lowering_plan=lp,
-    )
-    return spine.project_structure(prepared, request)
+    """Export the typed mindie-sim.canonical-structure/1 view of a compiled step.
+
+    ``public.structure.export_structure`` renders the same compilation as the
+    mindie-model-structure/1 wire dictionary for profiler consumers.
+    """
+    from .structure import _compile_structure_step
+
+    logical, plan = _compile_structure_step(_to_case(case), request.step)
+    return project_origin_structure(logical, plan, request)
 
 
-def evaluate_origin(case: CaseInput, /, **kwargs: Any) -> OriginReceipt:
+def evaluate_origin(case: CaseInput, /, **kwargs: Unpack[_OriginOptions]) -> OriginReceipt:
     """Evaluate and finalize the reporting receipt for one step."""
     from mindie_agent.sim.public.origin import prepare_origin_reports
     from mindie_agent.sim.public.reporting import evaluate_origin as _evaluate_origin
@@ -380,37 +711,48 @@ def evaluate_origin(case: CaseInput, /, **kwargs: Any) -> OriginReceipt:
     return prepare_origin_reports(_evaluate_origin(case, **kwargs))
 
 
-def build_export_bundle(case: CaseInput | OriginReceipt, /, **kwargs: Any) -> ExportBundle:
+def build_export_bundle(case: CaseInput | OriginReceipt | ExportBundle, /, **kwargs: Unpack[_OriginOptions]) -> ExportBundle:
     """Evaluate via ``PredictionSpine`` and project a pure read-only ``ExportBundle``."""
     from mindie_agent.sim.public.reporting import build_export_bundle as _build_bundle
     return _build_bundle(case, **kwargs)
 
 
-def build_operator_matrix(spec: Any, /, **kwargs: Any) -> Any:
+def build_operator_matrix(spec: MatrixSpec, /, **kwargs: Unpack[_MatrixOptions]) -> OperatorMatrixManifest:
     """Evaluate a multi-model operator matrix via the unified single spine."""
     from mindie_agent.sim.public.reporting import build_operator_matrix as _build_matrix
     return _build_matrix(spec, **kwargs)
 
 
-def export_operator_matrix(spec_or_manifest: Any, out_dir: str | Path, /, **kwargs: Any) -> Any:
+def export_operator_matrix(
+    spec_or_manifest: MatrixSpec | OperatorMatrixManifest | MatrixExportProjection, out_dir: str | Path,
+    /, **kwargs: Unpack[_MatrixExportOptions],
+) -> MatrixExportReceipt:
     """Export the outward pure-English multi-file operator matrix package."""
     from mindie_agent.sim.public.reporting import export_operator_matrix as _export_matrix
     return _export_matrix(spec_or_manifest, out_dir, **kwargs)
 
 
-def build_bench_plan(spec_or_manifest: Any, /, **kwargs: Any) -> Any:
+def build_bench_plan(
+    spec_or_manifest: MatrixSpec | OperatorMatrixManifest, /, **kwargs: Unpack[_BenchPlanOptions],
+) -> BenchPlanV2:
     """Compile a deduplicated, SHA-256-sealed ``mindie-bench-plan/2`` plan."""
     from mindie_agent.sim.public.reporting import build_bench_plan as _build_plan
     return _build_plan(spec_or_manifest, **kwargs)
 
 
-def export_msprof_trace(source: Any, output_path: str | Path, /, **kwargs: Any) -> Any:
+def export_msprof_trace(
+    source: ExportBundle | OriginReceipt | TraceProjection, output_path: str | Path, /,
+    **kwargs: Unpack[_TraceOptions],
+) -> TraceExportSummary:
     """Evaluate (if given a Case) and stream a 1:1 ``msprof`` ``trace_view.json``."""
     from mindie_agent.sim.public.reporting import export_msprof_trace as _export_trace
     return _export_trace(source, output_path, **kwargs)
 
 
-def export_comparison_xlsx(before_bundle: Any, output_path: str | Path, /, **kwargs: Any) -> Any:
+def export_comparison_xlsx(
+    before_bundle: ExportBundle | OriginReceipt | XlsxProjection, output_path: str | Path, /,
+    **kwargs: Unpack[_ComparisonOptions],
+) -> XlsxExportSummary:
     """Evaluate (if given Case input(s)) and render a 4-sheet comparison ``.xlsx`` workbook."""
     from mindie_agent.sim.public.reporting import export_comparison_xlsx as _export_xlsx
     return _export_xlsx(before_bundle, output_path, **kwargs)
@@ -422,12 +764,6 @@ def export_html_report(source: OriginReceipt | ExportBundle, output_path: str | 
     from mindie_agent.sim.schema.report import OriginReceipt
 
     return _export_html(source.bundle if isinstance(source, OriginReceipt) else source, output_path)
-
-
-def reconcile_campaign(campaign: Any, /, **kwargs: Any) -> dict[str, Any]:
-    """Fail-closed reconciliation of a ``mindie-bench-campaign/1`` manifest."""
-    from mindie_agent.sim.observations.campaign_reconcile import reconcile_campaign as _reconcile
-    return _reconcile(campaign, **kwargs)
 
 
 __all__ = [
@@ -452,7 +788,10 @@ __all__ = [
     "export_structure",
     "model_target_ceiling",
     "optimize_ladder",
-    "reconcile_campaign",
+    "project_expected_step_plan",
+    "project_observed_capture_pair",
+    "project_observed_step_bundle",
+    "reconcile_four_layer",
     "resolve_layer_geometry",
     "solve_deployment",
     "solve_optimal_deployment",

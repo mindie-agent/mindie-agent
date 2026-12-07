@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import json
 import random
+import re
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +44,11 @@ _VLLM_ENV_SECRET = "vllm_secret_key_" + "99887766"
 _HOST_IP = "192.0.2.40"
 _PROXY_IP = "198.51.100.9"
 _PEER_IP = "203.0.113.100"
+_WIN_NATIVE = r"C:\Users\alice\private-win-native\plog.log"
+_WIN_ESCAPED = r"D:\\Users\\bob\\private-win-escaped\\checkpoint.bin"
+_WIN_FORWARD = "E:/uSeRs/tester/triage forward/private-win-forward/libascendcl.so"
+_WIN_MIXED = r"F:/Users\testuser\triage mixed/private-win-mixed\rack-08\opp"
+_WIN_PROFILE = re.compile(r"(?i)\b[a-z]:[\\/]+users[\\/]+")
 
 SEEDED_SECRETS: tuple[str, ...] = (
     _VLLM_ENV_SECRET,
@@ -55,6 +62,13 @@ SEEDED_SECRETS: tuple[str, ...] = (
 )
 
 
+def _assert_no_windows_paths(blob: str) -> None:
+    assert _WIN_PROFILE.search(blob) is None
+    assert "triage forward" not in blob
+    assert "triage mixed" not in blob
+    assert "private-win-" not in blob
+
+
 @pytest.mark.tier1
 def test_h1_triage_redacts_secrets_proxy_and_rackids_in_report_stdout_and_spill(
     tmp_path: Path,
@@ -62,11 +76,13 @@ def test_h1_triage_redacts_secrets_proxy_and_rackids_in_report_stdout_and_spill(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """RC3A-CTX06-DBG-TRIAGE-REDACT-001: Triage redacts credentials and rack IDs before JSON and spill writes."""
-    data_home = _isolate_mindie_env(monkeypatch, tmp_path)
+    # Give the local spill pointer a profile component on either platform.
+    profile_path = tmp_path if tmp_path.drive else tmp_path / "Users" / "spill-reader"
+    data_home = _isolate_mindie_env(monkeypatch, profile_path)
 
     # 1. Build a log file with >=25 fault events and context lines carrying every seeded secret so
     # the serialized JSON payload exceeds 16 KiB and triggers $MINDIE_DATA_HOME/spills/*.json!
-    log_file = tmp_path / "plog_rack06_rank0.log"
+    log_file = tmp_path / "plog-4242_rack06_rank0.log"
     lines: list[str] = []
     for idx in range(28):
         lines.append(
@@ -75,11 +91,11 @@ def test_h1_triage_redacts_secrets_proxy_and_rackids_in_report_stdout_and_spill(
         )
         lines.append(
             f"2026-11-29 10:00:{idx:02d}.002 [INFO] proxy=http://corpuser:{_PROXY_PASSWORD}@{_PROXY_IP}:8080 "
-            f"VLLM_API_KEY={_VLLM_API_KEY} HUGGING_FACE_HUB_TOKEN={_CUSTOM_HF_TOKEN}"
+            f"VLLM_API_KEY={_VLLM_API_KEY} HUGGING_FACE_HUB_TOKEN={_CUSTOM_HF_TOKEN} checkpoint={_WIN_ESCAPED}"
         )
         lines.append(
             f"2026-11-29 10:00:{idx:02d}.003 [ERROR] [rank_id: {idx % 8}] RTS 507015 AICORE_ERROR MTE2 "
-            f"on rack-08 / rack_12 peer={_PEER_IP} path={_HOME_PATH}/rack06/model_{idx}.bin "
+            f"on rack-08 / rack_12 peer={_PEER_IP} path={_HOME_PATH}/rack06/model_{idx}.bin config={_WIN_NATIVE} "
             + ("diag_pad_" * 14)
         )
         lines.append(
@@ -97,46 +113,34 @@ def test_h1_triage_redacts_secrets_proxy_and_rackids_in_report_stdout_and_spill(
             [
                 f"ASCEND_PROCESS_LOG_PATH={_HOME_PATH}/rack06/{_HOST_IP}/logs".encode(),
                 b"HCCL_SOCKET_IFNAME=eth0",
-                f"ASCEND_CUSTOM_OPP_PATH={_HOME_PATH}/rack-08/opp".encode(),
+                f"ASCEND_CUSTOM_OPP_PATH={_WIN_MIXED}".encode(),
             ]
         )
     )
     (pid_dir / "maps").write_text(
-        f"7f000000-7f001000 r-xp 00000000 00:00 0 {_HOME_PATH}/rack06/libascendcl.so\n",
+        f"7f000000-7f001000 r-xp 00000000 00:00 0 {_WIN_FORWARD}\n"
+        f"7f001000-7f002000 r-xp 00000000 00:00 0 {_HOME_PATH}/rack06/libascendcl.so\n",
         encoding="utf-8",
     )
 
     proc_audit = audit_proc_pid(4242, proc_root=proc_root)
-    audit_blob = json.dumps(
-        {
-            "env": proc_audit.ascend_env,
-            "warn": proc_audit.env_drift_warnings,
-            "libs": proc_audit.loaded_ascend_libs,
-        }
-    )
+    audit_blob = json.dumps(asdict(proc_audit))
     for secret in ("rack06", "rack-08", _HOME_PATH):
         assert secret not in audit_blob, f"ProcAuditSummary leaked {secret!r}: {audit_blob}"
+    _assert_no_windows_paths(audit_blob)
+    assert dict(proc_audit.ascend_env)["ASCEND_CUSTOM_OPP_PATH"] == "[REDACTED:PATH]"
+    assert "[REDACTED:PATH]" in proc_audit.loaded_ascend_libs
 
     # 3. Direct triage_ascend_plog report redaction (local + remote decode)
     rep = triage_ascend_plog(files=[log_file], pid=4242, proc_root=proc_root)
     assert rep.status == "diagnosed"
     assert rep.top_events
-    rep_blob = json.dumps(
-        {
-            "events": [
-                {
-                    "source_file": e.source_file,
-                    "summary": e.summary,
-                    "excerpt": e.context_excerpt,
-                }
-                for e in rep.top_events
-            ],
-            "cascading": rep.cascading_timeout_lines,
-            "actions": rep.next_actions,
-        }
-    )
+    rep_blob = json.dumps(asdict(rep))
     for secret in (*SEEDED_SECRETS, _HOME_PATH):
         assert secret not in rep_blob, f"TriageReport leaked {secret!r}"
+    _assert_no_windows_paths(rep_blob)
+    assert "config=[REDACTED:PATH]" in rep.top_events[0].summary
+    assert any("checkpoint=[REDACTED:PATH]" in line for line in rep.top_events[0].context_excerpt)
 
     def _fake_remote_runner(target: str, script: str, payload: dict[str, Any]) -> dict[str, Any]:
         del target, script, payload
@@ -163,48 +167,51 @@ def test_h1_triage_redacts_secrets_proxy_and_rackids_in_report_stdout_and_spill(
                     "severity": "critical",
                     "error_code": "507015",
                     "aicore_subunit": "MTE2",
-                    "source_file": f"{_HOME_PATH}/rack06/plog.log",
+                    "source_file": _WIN_FORWARD,
                     "line_number": 10,
-                    "summary": f"VLLM_API_KEY={_VLLM_ENV_SECRET} peer={_HOST_IP} on rack-08",
+                    "summary": f"VLLM_API_KEY={_VLLM_ENV_SECRET} peer={_HOST_IP} path={_WIN_NATIVE} on rack-08",
                     "context_excerpt": [
                         f"HUGGING_FACE_HUB_TOKEN={_HF_TOKEN}",
                         f"proxy=http://corpuser:{_PROXY_PASSWORD}@{_PROXY_IP}:8080",
+                        f"checkpoint={_WIN_ESCAPED}",
+                        f"workdir={_HOME_PATH}/rack06",
                     ],
                 }
             ],
-            "cascading_timeout_lines": [f"EL0004 timeout waiting for rack_12 {_PEER_IP}"],
-            "next_actions": [f"Check node rack06 at {_HOST_IP}"],
+            "cascading_timeout_lines": [f"EL0004 timeout waiting for rack_12 {_PEER_IP} path={_WIN_MIXED}"],
+            "next_actions": [f"Check node rack06 at {_HOST_IP} and inspect {_WIN_FORWARD}"],
         }
 
     remote_rep = triage_ascend_plog(target_spec="rack06:/var/log/ascend", remote_runner=_fake_remote_runner)
-    remote_blob = json.dumps(
-        {
-            "events": [
-                {"source_file": e.source_file, "summary": e.summary, "excerpt": e.context_excerpt}
-                for e in remote_rep.top_events
-            ],
-            "cascading": remote_rep.cascading_timeout_lines,
-            "actions": remote_rep.next_actions,
-        }
-    )
+    remote_blob = json.dumps(asdict(remote_rep))
     assert _PEER_IP in remote_blob
     for secret in (_VLLM_ENV_SECRET, _HF_TOKEN, f"corpuser:{_PROXY_PASSWORD}", "rack06", "rack-08", "rack_12", _HOME_PATH):
         assert secret not in remote_blob, f"Remote TriageReport leaked {secret!r}"
+    _assert_no_windows_paths(remote_blob)
+    assert remote_rep.top_events[0].source_file == "[REDACTED:PATH]"
+    assert remote_rep.next_actions[0].endswith("inspect [REDACTED:PATH]")
 
-    # 4. CLI cmd_triage --json triggers spill (>16 KiB) and BOTH stdout AND spill file MUST have 0 leaks!
+    # 4. Check the redacted CLI envelope and the complete spilled report.
     rc = cmd_triage(["--file", str(log_file), "--json"])
     captured = capsys.readouterr()
     assert rc == 0
     assert captured.err == ""
-    stdout_text = captured.out
-    env = json.loads(stdout_text)
+    env = json.loads(captured.out)
     assert env["spill"] is not None, "Expected >16 KiB triage payload to trigger spill write"
-    spill_path = Path(env["spill"]["path"])
+    spill_pointer = env["spill"].pop("path")
+    assert env.pop("full_output_path") == spill_pointer
+    spill_path = Path(spill_pointer)
     assert spill_path.is_file()
     assert spill_path.parent == data_home / "spills"
     spill_text = spill_path.read_text(encoding="utf-8")
 
-    for label, blob in (("stdout", stdout_text), ("spill", spill_text)):
+    # The preview repeats the local pointer in its omission notice.
+    notice = f"full output saved to {spill_pointer} (ephemeral)] ...\n"
+    assert notice in env["preview"]
+    env["preview"] = env["preview"].replace(notice, "full output saved to <local spill> (ephemeral)] ...\n", 1)
+    assert json.loads(spill_text)["schema"] == "mindie-triage/2"
+    for label, blob in (("stdout", json.dumps(env)), ("spill", spill_text)):
+        _assert_no_windows_paths(blob)
         for secret in (*SEEDED_SECRETS, _HOME_PATH):
             assert secret not in blob, f"CLI triage {label} leaked {secret!r}"
         res, _ = redact_local(blob)

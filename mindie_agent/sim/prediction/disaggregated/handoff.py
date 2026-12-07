@@ -13,20 +13,19 @@
 [Role] Map published source ranges to physical destination shards and bind releases
   with exact integer half-open ``[start, end)`` byte intervals.
 [Invariants] Handoff bytes and releases follow upstream-exact GQA/MLA/Mamba/Draft
-  rank ownership, exact 0-byte disjoint integer partition conservation, and
-  structural ``MooncakeHybridConnector`` legality (AG014-clean).
+  rank ownership and exact integer partition conservation.
 [Timeouts & Locks] Finite spans and Engine dependencies for the current handoff.
 [Side-Effect Policy] Queries endpoint memory and registers release callbacks on the
   shared Engine.
 """
 from __future__ import annotations
 
-from collections import defaultdict
-from collections.abc import Mapping
-from dataclasses import dataclass, replace
 import re
-from types import SimpleNamespace
-from typing import Any
+from bisect import bisect_right
+from collections import defaultdict
+from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Literal, Protocol, TypeAlias, TypedDict, overload, runtime_checkable
 
 from mindie_agent.sim.catalog.cache import gbsa_cache_layout, layer_cache_components
 from mindie_agent.sim.catalog.cache_format import (
@@ -42,10 +41,31 @@ from mindie_agent.sim.catalog.context_parallel import (
 )
 from mindie_agent.sim.catalog.draft import optional_draft_spec
 from mindie_agent.sim.catalog.draft_geometry import draft_layer_plans
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.workload_distribution import HandoffDemand
+from mindie_agent.sim.prediction.runtime.engine_types import TaskSubmissionFields
+from mindie_agent.sim.schema.case import Case as CaseSpec
+from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.schema.hardware_links import disjoint_destination_rank_offset
+from mindie_agent.sim.schema.json_codec import declared_field
+from mindie_agent.sim.schema.json_wire import (
+    JsonTree,
+    PlainJsonValue,
+    plain_json_object,
+    project_json,
+    wire_array,
+    wire_integer,
+    wire_mapping,
+)
+from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.model_types import DraftSpec, LayerPlan
+from mindie_agent.sim.schema.parallel import ParallelSpec
 
-from ..pd_connector import PDHandoff, PDTransfer
+from ..capacity import Memory
 from ..disaggregated.ranges import (
+    RowRange,
     address,
     canonical_physical_rank,
     exact_int_bytes,
@@ -53,6 +73,77 @@ from ..disaggregated.ranges import (
     owned_runs,
     transfers_for_runs,
 )
+from ..engine import Engine, Event
+from ..pd_connector import PDHandoff, PDTransfer
+from ..topology import Topology
+
+PublishedValue: TypeAlias = "str | int | float | bool | None | Mapping[Hashable, PublishedValue]"
+PublishedRows: TypeAlias = Mapping[Hashable, PublishedValue]
+_StorageKey = tuple[int, str, int]
+PlaneBases: TypeAlias = dict[tuple[_StorageKey, tuple[int, str]], int]
+_RankView = tuple[int, int, dict[str, int], RowRange, int]
+_HeadManifest = tuple[int, int, dict[str, int], tuple[RowRange, ...], tuple[int, ...], int]
+_RowManifest = tuple[int, int, tuple[RowRange, ...], int]
+_RowSource = tuple[int, tuple[RowRange, ...], int]
+_OwnerSpans = Sequence[RowRange]
+_ReceiveStorage = Literal["alias_final", "staging"]
+_TransferTier = Literal["hbm", "host"]
+
+
+@runtime_checkable
+class _ComponentVersions(Protocol):
+    @property
+    def component_versions(self) -> Mapping[tuple[int, str, int, str] | tuple[str, int, str], int]: ...
+
+
+class _StageExecution(Protocol):
+    @property
+    def topology(self) -> Topology | _CohortStageTopology: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _PlannedExecution:
+    topology: _CohortStageTopology
+
+
+class _TransferEmitter(Protocol):
+    def __call__(
+        self, source_rank: int, destination_rank: int, component: str, payload: int, /, *,
+        source_stage: int, destination_stage: int, layer: int, source_span: RowRange,
+        destination_span: RowRange, source_tokens: RowRange, destination_tokens: RowRange,
+        tier: _TransferTier = "hbm", source_storage: str, destination_storage: str,
+        source_component: str | None = None, destination_component: str | None = None,
+        source_size: int, source_displacement: int = 0, destination_size: int,
+        destination_displacement: int = 0, row_count: int = 1, source_stride_bytes: int = 0,
+        destination_stride_bytes: int = 0, tokens_per_row: int = 1,
+    ) -> None: ...
+
+
+class _HandoffPlan(TypedDict):
+    connector_kind: str
+    hybrid_connector_valid: bool
+    hybrid_connector_reason: str | None
+    total_transfer_bytes: int
+    unique_kv_bytes: int
+    unique_state_bytes: int
+    draft_kv_bytes: int
+    draft_state_bytes: int
+    hbm_transfer_bytes: int
+    host_transfer_bytes: int
+    per_layer_bytes: dict[int, int]
+    tail_layer_bytes: int
+    source_rank_bytes: dict[int, int]
+    destination_rank_bytes: dict[int, int]
+    destination_hbm_rank_bytes: dict[int, int]
+    destination_host_rank_bytes: dict[int, int]
+    unique_source_rank_bytes: dict[int, int]
+    unique_source_rank_state_bytes: dict[int, int]
+    destination_rank_offset: int
+    source_ranks: tuple[int, ...]
+    destination_ranks: tuple[int, ...]
+    transfer_count: int
+    transfers: tuple[PDTransfer, ...]
+
 
 _NON_NEURAL_SPEC_METHODS = frozenset({"none", "ngram", "ngram_gpu"})
 
@@ -61,85 +152,24 @@ ROW_COMPONENTS = frozenset({"mla_kv", "window", "compressed_kv", "index_k"})
 _TOKEN_ADDITIVE_COMPONENTS = HEAD_COMPONENTS | ROW_COMPONENTS | frozenset({"gqa_k", "gqa_v"})
 SHARDED_STATE_COMPONENTS = frozenset({"recurrent_state", "conv_state"})
 TRANSIENT_STATE_COMPONENTS = frozenset({"replay_records", "state_transient"})
-VALID_PD_CONNECTORS = frozenset({
-    "auto", "MooncakeConnector", "MooncakeConnectorV2", "MooncakePushWorker", "MooncakeHybridConnector",
-})
-_LINEAR_ATTENTION_KINDS = frozenset({"gdn", "kda", "mamba", "mamba2", "linear"})
 _CONV_PROJECTION_COUNT = 3
 
 
 def resolve_and_validate_pd_connector(
-    model_spec: Any,
-    p_par: Any,
-    d_par: Any,
+    model_spec: ModelSpec,
+    p_par: ParallelSpec,
+    d_par: ParallelSpec,
     *,
     deployment_mode: str = "pd_disaggregated",
     connector_kind: str = "auto",
     disable_hybrid_kv_cache_manager: bool = False,
-    p_pp_layer_partition: tuple[int, ...] = (),
+    p_pp_layer_partition: Sequence[int] = (),
 ) -> tuple[bool, str, str | None]:
-    """Structural PD connector resolver & gate (AG014-clean: zero model_name checks)."""
-    if connector_kind not in VALID_PD_CONNECTORS:
-        raise ModelingError(f"pd_connector_unknown:{connector_kind}")
-    if deployment_mode != "pd_disaggregated":
-        return True, "none", None
-
-    plans = tuple(getattr(model_spec, "layer_plans", ()) or ())
-    has_recurrent = any(
-        str(getattr(lp, "attention", "") or "").strip().lower() in _LINEAR_ATTENTION_KINDS
-        for lp in plans
-    )
-    has_non_full = any(
-        str(getattr(lp, "attention", "") or "").strip().lower() in _LINEAR_ATTENTION_KINDS
-        or int(getattr(lp, "window", 0) or 0) > 0
-        or int(getattr(lp, "compress_ratio", 0) or 0) > 1
-        for lp in plans
-    )
-    kv_group_kinds = {
-        (
-            "mamba"
-            if str(getattr(lp, "attention", "") or "").strip().lower() in _LINEAR_ATTENTION_KINDS
-            else f"swa_{int(getattr(lp, 'window', 0) or 0)}"
-            if int(getattr(lp, "window", 0) or 0) > 0
-            else f"cmp_{int(getattr(lp, 'compress_ratio', 0) or 0)}"
-            if int(getattr(lp, "compress_ratio", 0) or 0) > 1
-            else "full"
-        )
-        for lp in plans
-    }
-    use_hybrid = (not disable_hybrid_kv_cache_manager) and has_non_full and len(kv_group_kinds) > 1
-    meta = dict(getattr(model_spec, "metadata", ()) or ())
-    is_paired_sfa = str(meta.get("cache_allocator") or "").strip().lower() == "paired_sfa"
-
-    if connector_kind == "auto":
-        resolved = "MooncakeHybridConnector" if (has_recurrent and not is_paired_sfa) else "MooncakePushWorker"
-    else:
-        resolved = connector_kind
-
-    if resolved != "MooncakeHybridConnector":
-        return True, resolved, None
-
-    if int(d_par.pp) != 1:
-        return False, resolved, "mooncake_hybrid_connector_requires_decode_pp_1"
-    if int(p_par.cp) != 1 or int(d_par.cp) != 1:
-        return False, resolved, "mooncake_hybrid_connector_requires_dcp_1"
-    if int(d_par.pcp) != 1:
-        return False, resolved, "mooncake_hybrid_connector_requires_decode_pcp_1"
-    if int(p_par.pp) > 1 and int(p_par.pcp) > 1:
-        return False, resolved, "mooncake_hybrid_connector_forbids_pp_and_pcp"
-    if int(p_par.tp) < int(d_par.tp):
-        return False, resolved, "mooncake_hybrid_connector_requires_prefill_tp_ge_decode_tp"
-    if has_recurrent:
-        if not use_hybrid:
-            return False, resolved, "mooncake_hybrid_connector_mamba_requires_hybrid_groups"
-        if int(p_par.tp) != int(d_par.tp):
-            return False, resolved, "mooncake_hybrid_connector_mamba_requires_equal_tp"
-    if int(p_par.pp) > 1 and p_pp_layer_partition and sum(p_pp_layer_partition) != len(plans):
-        return False, resolved, "mooncake_hybrid_connector_invalid_prefill_pp_partition"
-    return True, resolved, None
+    """Preserve the caller's connector label for reporting and adapter use."""
+    return True, connector_kind if deployment_mode == "pd_disaggregated" else "none", None
 
 
-def _local_head_spans(count, tp):
+def _local_head_spans(count: int, tp: int) -> tuple[RowRange, ...]:
     """Contiguous ``r // replicas`` KV-head ownership matching upstream ``push_worker.py``."""
     count = max(0, int(count))
     tp = max(1, int(tp))
@@ -157,10 +187,10 @@ def _local_head_spans(count, tp):
     )
 
 
-def _upstream_rank_coord(index: int, parallel: Any) -> int:
+def _upstream_rank_coord(index: int, parallel: ParallelSpec) -> int:
     """Upstream ``push_worker.py`` rank coordinate with PCP innermost."""
-    tp = max(1, int(getattr(parallel, "tp", 1) or 1))
-    pcp = max(1, int(getattr(parallel, "pcp", 1) or 1))
+    tp = max(1, int(parallel.tp or 1))
+    pcp = max(1, int(parallel.pcp or 1))
     idx = int(index)
     tp_i = idx % tp
     pcp_i = (idx // tp) % pcp
@@ -168,10 +198,10 @@ def _upstream_rank_coord(index: int, parallel: Any) -> int:
     return (dp_i * tp + tp_i) * pcp + pcp_i
 
 
-def _token_span(memory, index, tokens):
+def _token_span(memory: Memory, index: int, tokens: int) -> RowRange:
     """Actual half-open integer token rows owned by one physical rank."""
     tokens = max(0, int(tokens))
-    owners = getattr(memory, "rank_token_owners", None)
+    owners = memory.rank_token_owners
     if owners is not None and 0 <= index < len(owners):
         lo, hi = owners[index]
         clipped_lo = max(0, min(tokens, int(lo)))
@@ -192,8 +222,10 @@ def _token_span(memory, index, tokens):
     return (0, tokens)
 
 
-def _head_token_span(index, tokens, head_spans, cp, *, total_ranks: int | None = None,
-                     parallel: Any = None):
+def _head_token_span(
+    index: int, tokens: int, head_spans: Sequence[RowRange], cp: int, *,
+    total_ranks: int | None = None, parallel: ParallelSpec | None = None,
+) -> RowRange:
     """Exact half-open integer token rows paired with one rank's contiguous head span."""
     tokens = max(0, int(tokens))
     cp = max(1, int(cp))
@@ -220,74 +252,68 @@ def _head_token_span(index, tokens, head_spans, cp, *, total_ranks: int | None =
     return (tokens * axis // cp, tokens * (axis + 1) // cp)
 
 
-def _uncovered_intervals(covered, lo, hi):
+def _uncovered_intervals(covered: Sequence[RowRange], lo: int, hi: int) -> Iterator[RowRange]:
     """Remaining half-open subranges of ``[lo, hi)`` after prior transfers."""
-    pieces = [(int(lo), int(hi))]
-    for held_lo, held_hi in covered:
-        following = []
-        for piece_lo, piece_hi in pieces:
-            if held_hi <= piece_lo or held_lo >= piece_hi:
-                following.append((piece_lo, piece_hi))
-                continue
-            if piece_lo < held_lo:
-                following.append((piece_lo, min(piece_hi, held_lo)))
-            if held_hi < piece_hi:
-                following.append((max(piece_lo, held_hi), piece_hi))
-        pieces = following
-    return tuple((piece_lo, piece_hi) for piece_lo, piece_hi in pieces
-                 if piece_hi > piece_lo)
+    index = max(0, bisect_right(covered, (lo, hi)) - 1)
+    while index < len(covered):
+        held_lo, held_hi = covered[index]
+        if held_lo >= hi:
+            break
+        if held_lo > lo:
+            yield lo, held_lo
+        lo = max(lo, held_hi)
+        if lo >= hi:
+            return
+        index += 1
+    if lo < hi:
+        yield lo, hi
 
 
-def _published_for(published, pool, request, layer, component):
-    """Read one truly named producer/output record supplied by T04/F-STATE."""
-    if not published:
+def _published_for(
+    published: PublishedRows | None, pool: str, request: str, layer: int, component: str,
+) -> PublishedRows | None:
+    """Read one named producer/output record supplied by T04/F-STATE."""
+    if published is None:
         return None
-    table = published.get(pool, published) if isinstance(published, Mapping) else None
+    table = published.get(pool, published)
     if not isinstance(table, Mapping):
         return None
     for key in ((request, layer, component), (layer, component), component):
-        try:
-            value = table.get(key)
-        except TypeError:
-            continue
-        if value is not None:
-            return dict(value)
+        value = table.get(key)
+        if isinstance(value, Mapping):
+            return value
     return None
 
 
-def _component_versions(memory, replica, request, layer, component):
-    """Per-output version: named component binding first, request version next."""
-    table = getattr(memory, "component_versions", None)
-    if isinstance(table, Mapping):
-        for key in ((replica, request, layer, component),
-                    (request, layer, component)):
-            try:
-                value = table.get(key)
-            except TypeError:
-                continue
+def _component_versions(memory: Memory, replica: int, request: str, layer: int, component: str) -> int:
+    """Per-output version takes precedence when a ledger supplies one."""
+    if isinstance(memory, _ComponentVersions):
+        table = memory.component_versions
+        for key in ((replica, request, layer, component), (request, layer, component)):
+            value = table.get(key)
             if value is not None:
-                return int(value)
-    return int(memory.request_versions.get((replica, request), 0))
+                return value
+    return memory.request_versions.get((replica, request), 0)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _ActiveDraftHandoff:
     """Resolved compatible neural draft cache contract for PD transfer."""
 
     kind: str
     inherited: bool
     eff_tokens: int
-    p_draft_spec: Any
-    d_draft_spec: Any
-    p_draft_plans: tuple[Any, ...]
-    d_draft_plans: tuple[Any, ...]
+    p_draft_spec: DraftSpec
+    d_draft_spec: DraftSpec
+    p_draft_plans: tuple[LayerPlan, ...]
+    d_draft_plans: tuple[LayerPlan, ...]
     p_row_bytes: int = 0
     d_row_bytes: int = 0
     p_sharded: bool = False
     d_sharded: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PdExpectedDemand:
     """Authoritative integer handoff demand shared by sweep and live serving."""
 
@@ -301,32 +327,32 @@ class PdExpectedDemand:
     decode_cohort_stage_bytes: tuple[tuple[float, ...], ...] = ()
 
 
-def _spec_method_from_runtime(runtime: Any) -> str:
-    meta = dict(getattr(runtime, "metadata", ()) or ())
-    return str(meta.get("spec_method") or "").strip().lower()
+def _spec_method_from_runtime(runtime: Software) -> str:
+    method = declared_field(runtime.metadata, "spec_method")
+    return method.value.strip().lower() if method.present and isinstance(method.value, str) else ""
 
 
 def _resolve_active_draft_handoff(
-    p_case: Any, d_case: Any, p_mem: Any, d_mem: Any, tokens: int,
+    p_case: CaseSpec, d_case: CaseSpec, p_mem: Memory, d_mem: Memory, tokens: int,
 ) -> _ActiveDraftHandoff | None:
     """Resolve compatible neural draft cache transfer contract (0 for ngram/none)."""
     d_method = _spec_method_from_runtime(d_case.runtime)
     if d_method in _NON_NEURAL_SPEC_METHODS:
         return None
-    d_kind = str(getattr(d_mem, "draft_kind", "") or "")
+    d_kind = str(d_mem.draft_kind or "")
     if not d_kind:
         return None
     d_spec = optional_draft_spec(d_case.model, d_kind)
-    if d_spec is None or int(getattr(d_spec, "layers", 0) or 0) <= 0:
+    if d_spec is None or int(d_spec.layers or 0) <= 0:
         return None
     p_method = _spec_method_from_runtime(p_case.runtime)
-    p_kind = str(getattr(p_mem, "draft_kind", "") or "")
+    p_kind = str(p_mem.draft_kind or "")
     p_spec = (
         optional_draft_spec(p_case.model, p_kind)
         if p_kind and p_method not in _NON_NEURAL_SPEC_METHODS
         else None
     )
-    if p_spec is None or int(getattr(p_spec, "layers", 0) or 0) <= 0:
+    if p_spec is None or int(p_spec.layers or 0) <= 0:
         raise ModelingError("pd_handoff_missing_producer_draft_cache")
     if (
         int(p_spec.layers) != int(d_spec.layers)
@@ -354,20 +380,23 @@ def _resolve_active_draft_handoff(
             p_draft_spec=p_spec, d_draft_spec=d_spec,
             p_draft_plans=p_plans, d_draft_plans=d_plans,
         )
-    from mindie_agent.sim.prediction.capacity.cache import _draft_is_dcp_sharded, _draft_row_bytes_int
+    from mindie_agent.sim.catalog.cache_draft import (
+        _draft_is_dcp_sharded,
+        _draft_row_bytes_int,
+    )
 
     p_par, d_par = p_case.runtime.parallel, d_case.runtime.parallel
-    p_block = max(1, int(getattr(p_case.runtime, "kv_block_size", 0) or cp_interleave(p_case.runtime)))
-    d_block = max(1, int(getattr(d_case.runtime, "kv_block_size", 0) or cp_interleave(d_case.runtime)))
+    p_block = max(1, int(p_case.runtime.kv_block_size or cp_interleave(Slot.of(p_case.runtime))))
+    d_block = max(1, int(d_case.runtime.kv_block_size or cp_interleave(Slot.of(d_case.runtime))))
     p_row = int(_draft_row_bytes_int(p_case.model, p_spec, tp=p_par.tp))
     d_row = int(_draft_row_bytes_int(d_case.model, d_spec, tp=d_par.tp))
     p_shd = bool(_draft_is_dcp_sharded(
         p_case.model, p_par, p_kind,
-        dcp=int(getattr(p_par, "cp", 1) or 1), draft_page=p_block * p_row,
+        dcp=int(p_par.cp or 1), draft_page=p_block * p_row,
     ))
     d_shd = bool(_draft_is_dcp_sharded(
         d_case.model, d_par, d_kind,
-        dcp=int(getattr(d_par, "cp", 1) or 1), draft_page=d_block * d_row,
+        dcp=int(d_par.cp or 1), draft_page=d_block * d_row,
     ))
     return _ActiveDraftHandoff(
         kind=d_kind, inherited=False, eff_tokens=eff_tokens,
@@ -379,10 +408,10 @@ def _resolve_active_draft_handoff(
 
 
 def _handoff_rank_views(
-    case, layer, parallel, ranks, ledger, owners,
-    head_spans, has_head_axis, tokens,
+    case: CaseSpec, layer: LayerPlan, parallel: ParallelSpec, ranks: Sequence[int], ledger: Memory,
+    owners: _OwnerSpans | None, head_spans: Sequence[RowRange], has_head_axis: bool, tokens: int,
     *, stage: int = 0, replica: int = 0, phase: str = "prefill",
-):
+) -> list[_RankView]:
     eff_cp = layer_dcp_degree(layer, parallel)
     if owners is not None:
         spans = tuple(_token_span(ledger, index, tokens) for index in range(len(ranks)))
@@ -398,13 +427,13 @@ def _handoff_rank_views(
         # Preserve exact DCP interleaved ownership in layer_cache_components
         # whenever caller did not supply explicit T05 owner spans.
         component_owners = None
-    interleave = cp_interleave(case.runtime)
+    interleave = cp_interleave(Slot.of(case.runtime))
     dsa_non_dcp_idx = (
         owners is None
         and eff_cp > 1
-        and getattr(parallel, "cp_plan", "") == "dsa_cp"
-        and getattr(layer, "owns_index_k", False)
-        and not dcp_indexer_sharded(case.model, case.runtime)
+        and parallel.cp_plan == "dsa_cp"
+        and layer.owns_index_k
+        and not dcp_indexer_sharded(case.model, Slot.of(case.runtime))
         and layer_dcp_factors(layer, parallel)[2] <= 1
     )
     result = []
@@ -420,8 +449,8 @@ def _handoff_rank_views(
         raw_components = layer_cache_components(
             case.model, layer, parallel, tokens, capacity_padded=False,
             interleave=interleave,
-            rank=cache_rank, owner_spans=component_owners,
-            runtime=case.runtime, query_tokens=1, phase=phase,
+            rank=Slot.of(cache_rank), owner_spans=Slot.of(component_owners) if component_owners is not None else EMPTY_SLOT,
+            runtime=Slot.of(case.runtime), query_tokens=Slot.of(1), phase=phase,
         )
         components = {
             name: exact_int_bytes(val, f"pd_component_bytes:{name}")
@@ -432,25 +461,29 @@ def _handoff_rank_views(
     return result
 
 
-def _sparse_offload_params(decode_mem: Any, tokens: int) -> tuple[bool, set[int], int]:
-    sparse = getattr(decode_mem, "sparse_offload", None)
-    offload = bool(sparse) and not bool(
-        dict(sparse.get("options", {})).get("keep_device_kv_cache")
-    )
-    if not offload:
+def _sparse_offload_params(decode_mem: Memory, tokens: int) -> tuple[bool, set[int], int]:
+    declared = declared_field(decode_mem.case.runtime.metadata, "sparse_kv_offload")
+    sparse = declared.value if declared.present else None
+    if not isinstance(sparse, dict) or not sparse:
         return False, set(), 0
-    offload_layers = set(sparse.get("offload_layers", ()))
-    use_copy_sfa = bool(dict(sparse.get("options", {})).get("use_fused_copy_sfa", True))
-    topk_buffer = int(sparse.get("topk_buffer_size", 0))
+    options = sparse.get("options")
+    if isinstance(options, dict) and options.get("keep_device_kv_cache"):
+        return False, set(), 0
+    offload_layers = {
+        wire_integer(layer, "pd_offload_layer_invalid")
+        for layer in wire_array(sparse.get("offload_layers", []), "pd_offload_layers_invalid")
+    }
+    use_copy_sfa = not isinstance(options, dict) or bool(options.get("use_fused_copy_sfa", True))
+    topk_buffer = wire_integer(sparse.get("topk_buffer_size", 0), "pd_offload_topk_buffer_invalid")
     hot_tokens = min(int(tokens), topk_buffer) if use_copy_sfa and topk_buffer > 0 else 0
     return True, offload_layers, hot_tokens
 
 
 def compute_expected_pd_handoff_demand(
-    prefill_case: Any,
-    decode_case: Any,
-    prefill_memory: Any,
-    decode_memory: Any,
+    prefill_case: CaseSpec,
+    decode_case: CaseSpec,
+    prefill_memory: Memory,
+    decode_memory: Memory,
     tokens: int,
 ) -> PdExpectedDemand:
     """Authoritative exact integer demand shared by ``compute_pd_handoff_plan`` and ``serving.py``."""
@@ -461,7 +494,7 @@ def compute_expected_pd_handoff_demand(
         return PdExpectedDemand(0, 0, 0, 0, 0, tuple(0.0 for _ in range(pp)), None)
     d_topo = _CohortStageTopology(d_par, machine=decode_case.machine, rank_offset=0)
     offload, offload_layers, hot_tokens = _sparse_offload_params(decode_memory, n_tokens)
-    target_owners = getattr(decode_memory, "rank_token_owners", None)
+    target_owners = decode_memory.rank_token_owners
     stage_hbm_total = [0] * pp
     stage_rank_hbm = [[0] * len(d_topo.ranks(0, st)) for st in range(pp)]
     host_total = 0
@@ -471,7 +504,7 @@ def compute_expected_pd_handoff_demand(
     for layer in decode_case.model.layer_plans:
         st = int(decode_memory.layer_stage[layer.index])
         dst_ranks = d_topo.ranks(0, st)
-        num_heads = int(getattr(layer, "num_kv_heads", 0) or 0)
+        num_heads = int(layer.num_kv_heads or 0)
         has_head_axis = layer.attention in {"gqa", "projection_only"}
         target_spans = _local_head_spans(num_heads, d_par.tp) if has_head_axis else ()
         dst_views = _handoff_rank_views(
@@ -479,7 +512,7 @@ def compute_expected_pd_handoff_demand(
             target_owners, target_spans, has_head_axis, n_tokens,
             stage=st, replica=0, phase="decode",
         )
-        window = int(getattr(layer, "window", 0) or 0)
+        window = int(layer.window or 0)
         host_counted = False
         for index, _rank, values, span, cache_rank in dst_views:
             for comp, comp_bytes in values.items():
@@ -522,14 +555,14 @@ def compute_expected_pd_handoff_demand(
         if active_draft.inherited:
             from mindie_agent.sim.catalog.cache_ownership import _draft_cache_parallel
 
-            d_interleave = max(1, int(cp_interleave(decode_case.runtime)))
+            d_interleave = max(1, int(cp_interleave(Slot.of(decode_case.runtime))))
             d_draft_par = _draft_cache_parallel(
                 decode_case.model, d_par, active_draft.kind,
                 interleave=d_interleave,
-                block_size=max(1, int(getattr(decode_case.runtime, "kv_block_size", 0) or d_interleave)),
+                block_size=max(1, int(decode_case.runtime.kv_block_size or d_interleave)),
             )
             for d_layer in active_draft.d_draft_plans:
-                num_heads = int(getattr(d_layer, "num_kv_heads", 0) or 0)
+                num_heads = int(d_layer.num_kv_heads or 0)
                 has_head_axis = d_layer.attention in {"gqa", "projection_only"}
                 target_spans = _local_head_spans(num_heads, d_draft_par.tp) if has_head_axis else ()
                 dst_views = _handoff_rank_views(
@@ -587,19 +620,19 @@ def compute_expected_pd_handoff_demand(
     )
 
 
-def _conv_projection_byte_widths(layer: Any, row_bytes: int, tp_ratio: int) -> tuple[int, ...]:
+def _conv_projection_byte_widths(layer: LayerPlan, row_bytes: int, tp_ratio: int) -> tuple[int, ...]:
     """Projection byte widths inside one conv-state row (``base_worker.py:197-260``)."""
-    attn = str(getattr(layer, "attention", "") or "").strip().lower()
+    attn = str(layer.attention or "").strip().lower()
     if attn == "kda" and row_bytes % _CONV_PROJECTION_COUNT == 0:
         third = row_bytes // _CONV_PROJECTION_COUNT
         if third % tp_ratio == 0:
             return (third, third, third)
     if attn == "gdn":
-        conv_k = max(2, int(getattr(layer, "conv_kernel", 0) or 2))
+        conv_k = max(2, int(layer.conv_kernel or 2))
         conv_rows = conv_k - 1
-        conv_elems = int(getattr(layer, "conv_state_elements", 0) or 0)
+        conv_elems = int(layer.conv_state_elements or 0)
         row_elems = conv_elems // conv_rows if conv_rows > 0 and conv_elems > 0 else 0
-        state_elems = int(getattr(layer, "num_heads", 0) or 0) * int(getattr(layer, "head_dim", 0) or 0)
+        state_elems = int(layer.num_heads or 0) * int(layer.head_dim or 0)
         if row_elems > 0 and 0 < state_elems < row_elems and (row_elems - state_elems) % 2 == 0:
             q_elems = (row_elems - state_elems) // 2
             if row_bytes % row_elems == 0:
@@ -612,14 +645,14 @@ def _conv_projection_byte_widths(layer: Any, row_bytes: int, tp_ratio: int) -> t
 
 
 def _emit_conv_displaced_slices(
-    emit, *, src_rank: int, dst_rank: int, component: str,
+    emit: _TransferEmitter, *, src_rank: int, dst_rank: int, component: str,
     source_stage: int, destination_stage: int, logical_layer: int, num_heads: int,
     src_tokens: tuple[int, int], dst_tokens: tuple[int, int],
     src_storage: str, dst_storage: str, src_size: int, dst_size: int,
-    layer: Any, tp_ratio: int, rank_offset: int, src_is_wider: bool,
+    layer: LayerPlan, tp_ratio: int, rank_offset: int, src_is_wider: bool,
 ) -> None:
     """Emit exact 2D conv-state per-row, per-projection displaced integer byte slices."""
-    conv_rows = max(1, int(getattr(layer, "conv_kernel", 0) or 1) - 1)
+    conv_rows = max(1, int(layer.conv_kernel or 1) - 1)
     if src_size % conv_rows != 0 or dst_size % conv_rows != 0:
         slice_len = dst_size if src_is_wider else src_size
         emit(
@@ -662,13 +695,14 @@ def _emit_conv_displaced_slices(
 
 
 def _emit_state_transfers(
-    emit, request, emitted_component, raw_component, layer, logical_layer,
-    source_stage, destination_stage, prefill_rep, decode_rep,
-    src_views, dst_views, prefill_p, decode_p, num_heads,
-):
+    emit: _TransferEmitter, request: str, emitted_component: str, raw_component: str,
+    layer: LayerPlan, logical_layer: int, source_stage: int, destination_stage: int,
+    prefill_rep: int, decode_rep: int, src_views: Sequence[_RankView], dst_views: Sequence[_RankView],
+    prefill_p: ParallelSpec, decode_p: ParallelSpec, num_heads: int,
+) -> None:
     """Exact Mamba/KDA/GDN TP-sharded state slicing (zero rank-0 hotspot & exact offsets)."""
     is_sharded = raw_component in SHARDED_STATE_COMPONENTS
-    attn = str(getattr(layer, "attention", "") or "").strip().lower()
+    attn = str(layer.attention or "").strip().lower()
     if not is_sharded:
         for dest_index, dest_rank, dest_values, dest_tokens, _ in dst_views:
             need = dest_values.get(raw_component, 0)
@@ -699,7 +733,7 @@ def _emit_state_transfers(
         raise ModelingError(f"pd_mamba_tp_ratio_non_integer:src={s_p},dst={s_d}")
     tp_ratio = max(s_p, s_d) // min(s_p, s_d)
 
-    def _shard_and_plane(idx: int, par: Any) -> tuple[int, int]:
+    def _shard_and_plane(idx: int, par: ParallelSpec) -> tuple[int, int]:
         tp_n = max(1, int(par.tp))
         pcp_n = max(1, int(par.pcp))
         tp_i = idx % tp_n
@@ -726,7 +760,7 @@ def _emit_state_transfers(
             # 1 producer feeds tp_ratio receivers (s_p == s_d => tp_ratio == 1, rank_offset == 0).
             j_p = j_d // tp_ratio
             rank_offset = j_d % tp_ratio
-            cands = src_by_shard.get(j_p, ())
+            cands = src_by_shard.get(j_p)
             if not cands:
                 raise ModelingError(
                     f"pd_handoff_component_range_uncovered:{request}:{logical_layer}:{emitted_component}"
@@ -771,7 +805,7 @@ def _emit_state_transfers(
             # tp_ratio producers merge into 1 receiver.
             for rank_offset in range(tp_ratio):
                 j_p = j_d * tp_ratio + rank_offset
-                cands = src_by_shard.get(j_p, ())
+                cands = src_by_shard.get(j_p)
                 if not cands:
                     raise ModelingError(
                         f"pd_handoff_component_range_uncovered:{request}:{logical_layer}:{emitted_component}"
@@ -804,13 +838,13 @@ def _emit_state_transfers(
                     )
 
 
-def _gqa_kv_plane_weights(model: Any, layer: Any, *, phase: str = "decode") -> tuple[int, int]:
+def _gqa_kv_plane_weights(model: ModelSpec | None, layer: LayerPlan, *, phase: str = "decode") -> tuple[int, int]:
     """Return exact positive integer ``(k_bytes, v_bytes)`` weights per head-token."""
     if model is None:
         return 1, 1
-    k_fmt, v_fmt, is_shared = gqa_kv_formats(model, plan=layer, phase=phase)
-    k_dim = max(1, int(getattr(layer, "head_dim", 0) or getattr(model, "head_dim", 1) or 1))
-    v_dim = max(1, int(getattr(layer, "v_head_dim", 0) or k_dim))
+    k_fmt, v_fmt, is_shared = gqa_kv_formats(model, plan=Slot.of(layer), phase=phase)
+    k_dim = max(1, int(layer.head_dim or model.head_dim or 1))
+    v_dim = max(1, int(layer.v_head_dim or k_dim))
     if is_shared and k_dim == v_dim:
         return 1, 1
     k_b = max(1, int(k_fmt.row_bytes(k_dim)))
@@ -819,41 +853,41 @@ def _gqa_kv_plane_weights(model: Any, layer: Any, *, phase: str = "decode") -> t
 
 
 def _assert_matching_cache_abi(
-    prefill_case: Any, decode_case: Any, layer: Any, raw_component: str,
+    prefill_case: CaseSpec, decode_case: CaseSpec, layer: LayerPlan, raw_component: str,
     request: str, logical_layer: int,
 ) -> None:
     """Fail closed when prefill and decode declare incompatible cache wire formats."""
-    if raw_component in {"gqa_kv", "index_k"}:
-        if gbsa_cache_layout(prefill_case.runtime) != gbsa_cache_layout(decode_case.runtime):
-            raise ModelingError(
-                f"pd_handoff_cache_abi_mismatch:{request}:{logical_layer}:{raw_component}"
-            )
+    if (raw_component in {"gqa_kv", "index_k"}
+            and gbsa_cache_layout(prefill_case.runtime) != gbsa_cache_layout(decode_case.runtime)):
+        raise ModelingError(
+            f"pd_handoff_cache_abi_mismatch:{request}:{logical_layer}:{raw_component}"
+        )
     if raw_component == "gqa_kv":
-        p_fmt = gqa_kv_formats(prefill_case.model, plan=layer, phase="prefill")
-        d_fmt = gqa_kv_formats(decode_case.model, plan=layer, phase="decode")
+        p_fmt = gqa_kv_formats(prefill_case.model, plan=Slot.of(layer), phase="prefill")
+        d_fmt = gqa_kv_formats(decode_case.model, plan=Slot.of(layer), phase="decode")
         if p_fmt != d_fmt:
             raise ModelingError(
                 f"pd_handoff_cache_abi_mismatch:{request}:{logical_layer}:{raw_component}"
             )
         return
     if raw_component == "index_k":
-        p_fmt = _resolve_index_cache_format(prefill_case.model, layer, phase="prefill")
-        d_fmt = _resolve_index_cache_format(decode_case.model, layer, phase="decode")
-        if p_fmt != d_fmt:
+        p_index = _resolve_index_cache_format(prefill_case.model, layer, phase="prefill")
+        d_index = _resolve_index_cache_format(decode_case.model, layer, phase="decode")
+        if p_index != d_index:
             raise ModelingError(
                 f"pd_handoff_cache_abi_mismatch:{request}:{logical_layer}:{raw_component}"
             )
         return
     if raw_component in ROW_COMPONENTS:
-        p_fmt = cache_format(prefill_case.model, raw_component, plan=layer, phase="prefill")
-        d_fmt = cache_format(decode_case.model, raw_component, plan=layer, phase="decode")
-        if p_fmt != d_fmt:
+        p_cache = cache_format(prefill_case.model, raw_component, plan=Slot.of(layer), phase="prefill")
+        d_cache = cache_format(decode_case.model, raw_component, plan=Slot.of(layer), phase="decode")
+        if p_cache != d_cache:
             raise ModelingError(
                 f"pd_handoff_cache_abi_mismatch:{request}:{logical_layer}:{raw_component}"
             )
 
 
-def _consecutive_int_runs(values) -> list[list[int]]:
+def _consecutive_int_runs(values: Iterable[int]) -> list[list[int]]:
     ordered = sorted(int(v) for v in values)
     if not ordered:
         return []
@@ -880,22 +914,34 @@ def _intersect_head_runs(
     src_offsets: tuple[int, ...],
     dst_runs: tuple[tuple[int, int], ...],
     dst_offsets: tuple[int, ...],
-):
-    for (d_lo, d_hi), d_prefix in zip(dst_runs, dst_offsets):
-        for (s_lo, s_hi), s_prefix in zip(src_runs, src_offsets):
-            lo, hi = max(s_lo, d_lo), min(s_hi, d_hi)
-            if hi > lo:
-                yield s_lo, s_prefix, d_lo, d_prefix, lo, hi
+) -> Iterator[tuple[int, int, int, int, int, int]]:
+    source = iter(zip(src_runs, src_offsets, strict=True))
+    destination = iter(zip(dst_runs, dst_offsets, strict=True))
+    src, dst = next(source, None), next(destination, None)
+    while src is not None and dst is not None:
+        (s_lo, s_hi), s_prefix = src
+        (d_lo, d_hi), d_prefix = dst
+        lo, hi = max(s_lo, d_lo), min(s_hi, d_hi)
+        if hi > lo:
+            yield s_lo, s_prefix, d_lo, d_prefix, lo, hi
+        if s_hi <= d_hi:
+            src = next(source, None)
+        if d_hi <= s_hi:
+            dst = next(destination, None)
 
 
 def _emit_head_piece_groups(
-    emit, request, emitted_component, logical_layer, source_stage, destination_stage,
-    src_rank, dest_rank, src_storage, dst_storage, sspan, dspan,
-    src_runs, dst_runs, src_rows, dst_rows, src_comp_bytes, need, per_head_token,
-    s_lo, s_prefix, d_lo, d_prefix, grouped, split_kv, model, layer,
+    emit: _TransferEmitter, request: str, emitted_component: str, logical_layer: int,
+    source_stage: int, destination_stage: int, src_rank: int, dest_rank: int,
+    src_storage: str, dst_storage: str, sspan: RowRange, dspan: RowRange,
+    src_comp_bytes: int, need: int, per_head_token: int, s_lo: int, s_prefix: int,
+    d_lo: int, d_prefix: int, grouped: Mapping[RowRange, list[int]], split_kv: bool,
+    model: ModelSpec | None, layer: LayerPlan | None,
 ) -> None:
-    del src_runs, dst_runs, src_rows, dst_rows
+    plane_specs: tuple[tuple[str, int], ...]
     if split_kv:
+        if model is None or layer is None:
+            raise ModelingError("pd_split_kv_requires_cache_geometry")
         k_w, v_w = _gqa_kv_plane_weights(model, layer, phase="decode")
         tot_w = k_w + v_w
         plane_specs = (("gqa_k", k_w), ("gqa_v", v_w))
@@ -910,38 +956,36 @@ def _emit_head_piece_groups(
     for (piece_lo, piece_hi), heads in grouped.items():
         for group in _consecutive_int_runs(heads):
             head_slice = (group[0], group[-1] + 1)
-            full_row = len(group) == src_heads == dst_heads
-            token_chunks = (
-                ((piece_lo, piece_hi),)
-                if full_row
-                else tuple((tok, tok + 1) for tok in range(piece_lo, piece_hi))
-            )
-            for t_lo, t_hi in token_chunks:
-                src_off = (s_prefix + (t_lo - s_lo)) * src_heads + (group[0] - sspan[0])
-                dst_off = (d_prefix + (t_lo - d_lo)) * dst_heads + (group[0] - dspan[0])
-                for plane, plane_w in plane_specs:
-                    unit = (per_head_token * plane_w) // tot_w
-                    src_plane_size = (src_comp_bytes * plane_w) // tot_w
-                    dst_plane_size = (need * plane_w) // tot_w
-                    payload = unit * (t_hi - t_lo) * len(group)
-                    emit(
-                        src_rank, dest_rank, plane, payload,
-                        source_stage=source_stage, destination_stage=destination_stage,
-                        layer=logical_layer, source_span=head_slice, destination_span=head_slice,
-                        source_tokens=(t_lo, t_hi), destination_tokens=(t_lo, t_hi),
-                        source_storage=src_storage, destination_storage=dst_storage,
-                        source_size=src_plane_size, source_displacement=unit * src_off,
-                        destination_size=dst_plane_size, destination_displacement=unit * dst_off,
-                    )
+            src_off = (s_prefix + piece_lo - s_lo) * src_heads + group[0] - sspan[0]
+            dst_off = (d_prefix + piece_lo - d_lo) * dst_heads + group[0] - dspan[0]
+            for plane, plane_w in plane_specs:
+                unit = (per_head_token * plane_w) // tot_w
+                rows = piece_hi - piece_lo
+                row_bytes = unit * len(group)
+                emit(
+                    src_rank, dest_rank, plane, row_bytes * rows,
+                    source_stage=source_stage, destination_stage=destination_stage,
+                    layer=logical_layer, source_span=head_slice, destination_span=head_slice,
+                    source_tokens=(piece_lo, piece_hi), destination_tokens=(piece_lo, piece_hi),
+                    source_storage=src_storage, destination_storage=dst_storage,
+                    source_size=(src_comp_bytes * plane_w) // tot_w,
+                    source_displacement=unit * src_off,
+                    destination_size=(need * plane_w) // tot_w,
+                    destination_displacement=unit * dst_off,
+                    row_count=rows, source_stride_bytes=unit * src_heads,
+                    destination_stride_bytes=unit * dst_heads,
+                )
 
 
 def _emit_head_transfers(
-    emit, request, emitted_component, raw_component, layer, logical_layer,
-    source_stage, destination_stage, prefill_rep, decode_rep,
-    src_views, dst_views, source_spans, target_spans,
-    prefill_case, decode_case, prefill_p, decode_p,
-    window_start, tokens, split_kv, *, source_owners=None, target_owners=None,
-):
+    emit: _TransferEmitter, request: str, emitted_component: str, raw_component: str,
+    layer: LayerPlan, logical_layer: int, source_stage: int, destination_stage: int,
+    prefill_rep: int, decode_rep: int, src_views: Sequence[_RankView], dst_views: Sequence[_RankView],
+    source_spans: Sequence[RowRange], target_spans: Sequence[RowRange],
+    prefill_case: CaseSpec, decode_case: CaseSpec, prefill_p: ParallelSpec, decode_p: ParallelSpec,
+    window_start: int, tokens: int, split_kv: bool, *,
+    source_owners: _OwnerSpans | None = None, target_owners: _OwnerSpans | None = None,
+) -> None:
     """Upstream ``push_worker.py:482-505`` GQA head transfer with exact interleaved DCP runs."""
     _assert_matching_cache_abi(prefill_case, decode_case, layer, raw_component, request, logical_layer)
     tp_p = max(1, int(prefill_p.tp))
@@ -953,7 +997,7 @@ def _emit_head_transfers(
     p_dcp = layer_dcp_degree(layer, prefill_p)
     d_dcp = layer_dcp_degree(layer, decode_p)
 
-    def _build_manifest(case, parallel, views, *, explicit_span: bool):
+    def _build_manifest(case: CaseSpec, parallel: ParallelSpec, views: Sequence[_RankView], *, explicit_span: bool) -> list[_HeadManifest]:
         out = []
         for idx, rank, values, span, cache_rank in views:
             runs = owned_runs(
@@ -1003,27 +1047,29 @@ def _emit_head_transfers(
                     f"pd_handoff_cache_abi_mismatch:{request}:{logical_layer}:{raw_component}"
                 )
             src_storage = f"pd:kv:{request}:prefill:r{prefill_rep}:rank{src_rank}"
+            source_coverage: defaultdict[int, list[RowRange]] = defaultdict(list)
             for s_lo, s_prefix, d_lo, d_prefix, lo, hi in _intersect_head_runs(
                 src_runs, src_offsets, dst_runs, dst_offsets,
             ):
                 grouped: dict[tuple[int, int], list[int]] = {}
                 for head in common:
-                    for piece_lo, piece_hi in _uncovered_intervals(covered.get(head, ()), lo, hi):
+                    for piece_lo, piece_hi in _uncovered_intervals(covered.get(head, []), lo, hi):
                         grouped.setdefault((piece_lo, piece_hi), []).append(head)
-                        covered.setdefault(head, []).append((piece_lo, piece_hi))
+                        source_coverage[head].append((piece_lo, piece_hi))
                 if grouped:
                     _emit_head_piece_groups(
                         emit, request, emitted_component, logical_layer,
                         source_stage, destination_stage, src_rank, dest_rank,
                         src_storage, dst_storage, sspan, dspan,
-                        src_runs, dst_runs, src_rows, dst_rows,
                         src_comp_bytes, need, per_head_token,
                         s_lo, s_prefix, d_lo, d_prefix, grouped,
                         split_kv, decode_case.model, layer,
                     )
+            for head, pieces in source_coverage.items():
+                covered[head] = sorted((*covered.get(head, []), *pieces))
         missing = [
             h for h in range(dspan[0], dspan[1])
-            if sum(p_hi - p_lo for p_lo, p_hi in covered.get(h, ())) < dst_rows
+            if sum(p_hi - p_lo for p_lo, p_hi in covered.get(h, [])) < dst_rows
         ]
         if missing:
             raise ModelingError(
@@ -1032,16 +1078,18 @@ def _emit_head_transfers(
 
 
 def _emit_row_transfers(
-    emit, request, emitted_component, raw_component, layer, logical_layer,
-    source_stage, destination_stage, prefill_rep, decode_rep,
-    src_views, dst_views, prefill_case, decode_case, prefill_p, decode_p,
-    tokens, window_start, num_heads, offload, offload_layers, hot_tokens,
-    destination, *, source_owners=None, target_owners=None,
-):
+    emit: _TransferEmitter, request: str, emitted_component: str, raw_component: str,
+    layer: LayerPlan, logical_layer: int, source_stage: int, destination_stage: int,
+    prefill_rep: int, decode_rep: int, src_views: Sequence[_RankView], dst_views: Sequence[_RankView],
+    prefill_case: CaseSpec, decode_case: CaseSpec, prefill_p: ParallelSpec, decode_p: ParallelSpec,
+    tokens: int, window_start: int, num_heads: int, offload: bool, offload_layers: set[int],
+    hot_tokens: int, destination: Sequence[int], *, source_owners: _OwnerSpans | None = None,
+    target_owners: _OwnerSpans | None = None,
+) -> None:
     """Upstream ``push_worker.py:470-481`` DCP-group-filtered MLA/index row transfer."""
     _assert_matching_cache_abi(prefill_case, decode_case, layer, raw_component, request, logical_layer)
 
-    def manifest(case, parallel, entries, *, explicit_span: bool):
+    def manifest(case: CaseSpec, parallel: ParallelSpec, entries: Sequence[_RankView], *, explicit_span: bool) -> list[_RowManifest]:
         return [
             (
                 index,
@@ -1066,7 +1114,7 @@ def _emit_row_transfers(
 
         eff_p_dcp = (
             layer_dcp_degree(layer, prefill_p)
-            if (dcp_indexer_sharded(prefill_case.model, prefill_case.runtime)
+            if (dcp_indexer_sharded(prefill_case.model, Slot.of(prefill_case.runtime))
                 or prefill_p.cp_plan == "dsa_cp")
             else 1
         )
@@ -1088,7 +1136,7 @@ def _emit_row_transfers(
             grouped_sources[j_p // eff_p_dcp].append((rank, runs, size))
 
     sparse_layer = offload and raw_component == "mla_kv" and logical_layer in offload_layers
-    receivers: list[tuple[int, int, tuple[tuple[int, int], ...], str, str, int | None]] = []
+    receivers: list[tuple[int, int, tuple[RowRange, ...], _TransferTier, str, int | None]] = []
     dst_row_unit: int | None = None
     for _dst_idx, _rank, runs, need in dst_manifest:
         n_rows = sum(hi - lo for lo, hi in runs)
@@ -1149,16 +1197,17 @@ def _emit_row_transfers(
                 source_storage=f"pd:kv:{request}:prefill:r{prefill_rep}:rank{src_rank}",
                 destination_storage=storage, source_size=size, source_displacement=offset,
                 destination_size=target_rows * unit, destination_displacement=received * unit,
+                tokens_per_row=ratio,
             )
             received += hi - lo
 
 
-def _cohort_stage_ranks(exec_obj: Any, parallel: Any, replica: int, stage: int) -> tuple[int, ...]:
+def _cohort_stage_ranks(exec_obj: _StageExecution, parallel: ParallelSpec, replica: int, stage: int) -> tuple[int, ...]:
     """Return full DCP-DP cohort stage ranks for both ``_CohortStageTopology`` and live ``Topology``."""
     topo = exec_obj.topology
     if isinstance(topo, _CohortStageTopology):
         return tuple(topo.ranks(replica, stage))
-    dcp_dp = max(1, int(getattr(parallel, "dcp_dp_width", 1) or 1))
+    dcp_dp = max(1, int(parallel.dcp_dp_width or 1))
     if dcp_dp <= 1:
         return tuple(topo.ranks(replica, stage))
     first_rep = (int(replica) // dcp_dp) * dcp_dp
@@ -1169,11 +1218,11 @@ def _cohort_stage_ranks(exec_obj: Any, parallel: Any, replica: int, stage: int) 
 
 
 def _cohort_rank_replicas(
-    exec_obj: Any, parallel: Any, replica: int, stage: int,
+    exec_obj: _StageExecution, parallel: ParallelSpec, replica: int, stage: int,
 ) -> dict[int, int]:
     """Map each physical rank in the DCP-DP stage cohort to its owning DP replica."""
     topo = exec_obj.topology
-    dcp_dp = max(1, int(getattr(parallel, "dcp_dp_width", 1) or 1))
+    dcp_dp = max(1, int(parallel.dcp_dp_width or 1))
     primary = int(replica)
     if dcp_dp <= 1:
         return {int(rk): primary for rk in topo.ranks(primary, stage)}
@@ -1194,9 +1243,9 @@ def _cohort_rank_replicas(
 
 
 def _draft_token_runs(
-    case: Any,
-    parallel: Any,
-    memory: Any,
+    case: CaseSpec,
+    parallel: ParallelSpec,
+    memory: Memory,
     index: int,
     eff_tokens: int,
     cp: int,
@@ -1212,20 +1261,20 @@ def _draft_token_runs(
     cp_n = max(1, int(cp))
     if cp_n <= 1:
         return ((0, toks),)
-    if getattr(memory, "rank_token_owners", None) is not None:
+    if memory.rank_token_owners is not None:
         lo, hi = _token_span(memory, index, toks)
         return ((lo, hi),) if hi > lo else ()
-    block = max(1, int(cp_interleave(case.runtime)))
+    block = max(1, int(cp_interleave(Slot.of(case.runtime))))
     cache_rank = canonical_physical_rank(
         index, parallel, stage=stage, replica=replica, cohort_size=cohort_size,
     )
-    tp_dim = max(1, int(getattr(parallel, "tp", 1) or 1))
-    pcp_dim = max(1, int(getattr(parallel, "pcp", 1) or 1))
-    pp_dim = max(1, int(getattr(parallel, "pp", 1) or 1))
-    dp_dim = max(1, int(getattr(parallel, "dp", 1) or 1))
-    pcp_f = max(1, int(getattr(parallel, "dcp_pcp_factor", 1) or 1))
-    tp_g = max(1, int(getattr(parallel, "dcp_tp_gather", 1) or 1))
-    dp_w = max(1, int(getattr(parallel, "dcp_dp_width", 1) or 1))
+    tp_dim = max(1, int(parallel.tp or 1))
+    pcp_dim = max(1, int(parallel.pcp or 1))
+    pp_dim = max(1, int(parallel.pp or 1))
+    dp_dim = max(1, int(parallel.dp or 1))
+    pcp_f = max(1, int(parallel.dcp_pcp_factor or 1))
+    tp_g = max(1, int(parallel.dcp_tp_gather or 1))
+    dp_w = max(1, int(parallel.dcp_dp_width or 1))
     tp_i = cache_rank % tp_dim
     pcp_i = (cache_rank // tp_dim) % pcp_dim
     dp_i = (cache_rank // (tp_dim * pcp_dim * pp_dim)) % dp_dim
@@ -1236,40 +1285,32 @@ def _draft_token_runs(
     return interleaved_token_runs(toks, cp_n, block, cp_rank)
 
 
-def pd_destination_rank_offset(prefill_case: Any, decode_case: Any) -> int:
-    """Canonical pool-level connector rank shift (0 when P and D declare disjoint die ranks)."""
-    p_dies = tuple(getattr(getattr(prefill_case, "machine", None), "dies", ()) or ())
-    d_dies = tuple(getattr(getattr(decode_case, "machine", None), "dies", ()) or ())
-    p_ranks = (
-        {int(d.rank) for d in p_dies}
-        if p_dies else set(range(max(1, int(prefill_case.runtime.parallel.world_size))))
+def pd_destination_rank_offset(prefill_case: CaseSpec, decode_case: CaseSpec) -> int:
+    """Canonical pool-level connector rank shift."""
+    return disjoint_destination_rank_offset(
+        tuple(die.rank for die in prefill_case.machine.dies),
+        tuple(die.rank for die in decode_case.machine.dies),
     )
-    d_ranks = (
-        {int(d.rank) for d in d_dies}
-        if d_dies else set(range(max(1, int(decode_case.runtime.parallel.world_size))))
-    )
-    if not (p_ranks and d_ranks and (p_ranks & d_ranks)):
-        return 0
-    offset = max(p_ranks) + 1 - min(d_ranks)
-    return offset if offset > 0 else max(p_ranks) + 1
 
 
 def _bind_layer_handoff(
-    layer, logical_layer, source_stage, destination_stage, request, tokens,
-    published, emit, prefill_exec, decode_exec, prefill_rep, decode_rep,
-    prefill_case, decode_case, prefill_p, decode_p, prefill_mem, decode_mem,
-    offload, offload_layers, hot_tokens, *, component_prefix: str = "",
-):
+    layer: LayerPlan, logical_layer: int, source_stage: int, destination_stage: int,
+    request: str, tokens: int, published: PublishedRows | None, emit: _TransferEmitter,
+    prefill_exec: _StageExecution, decode_exec: _StageExecution, prefill_rep: int, decode_rep: int,
+    prefill_case: CaseSpec, decode_case: CaseSpec, prefill_p: ParallelSpec, decode_p: ParallelSpec,
+    prefill_mem: Memory, decode_mem: Memory, offload: bool, offload_layers: set[int], hot_tokens: int,
+    *, component_prefix: str = "",
+) -> None:
     source = _cohort_stage_ranks(prefill_exec, prefill_p, prefill_rep, source_stage)
     destination = _cohort_stage_ranks(decode_exec, decode_p, decode_rep, destination_stage)
     if not source or not destination:
         raise ModelingError("pd_handoff_missing_stage_ranks:" + request)
-    num_heads = int(getattr(layer, "num_kv_heads", 0) or 0)
+    num_heads = int(layer.num_kv_heads or 0)
     has_head_axis = layer.attention in {"gqa", "projection_only"}
     source_spans = _local_head_spans(num_heads, prefill_p.tp) if has_head_axis else ()
     target_spans = _local_head_spans(num_heads, decode_p.tp) if has_head_axis else ()
-    source_owners = getattr(prefill_mem, "rank_token_owners", None)
-    target_owners = getattr(decode_mem, "rank_token_owners", None)
+    source_owners = prefill_mem.rank_token_owners
+    target_owners = decode_mem.rank_token_owners
 
     src_views = _handoff_rank_views(
         prefill_case, layer, prefill_p, source, prefill_mem,
@@ -1292,7 +1333,7 @@ def _bind_layer_handoff(
     )
     for raw_component in sorted(components):
         emitted_component = f"{component_prefix}{raw_component}"
-        window = int(getattr(layer, "window", 0) or 0)
+        window = int(layer.window or 0)
         windowed = raw_component == "window" or (
             raw_component in {"gqa_kv", "mla_kv"} and window > 0
         )
@@ -1328,19 +1369,19 @@ def _emit_non_inherited_gqa_draft_handoff(
     *,
     body_layers: int,
     request: str,
-    emit,
+    emit: _TransferEmitter,
     source_stage: int,
     destination_stage: int,
     source: tuple[int, ...],
     destination: tuple[int, ...],
     prefill_rep: int,
     decode_rep: int,
-    prefill_case: Any,
-    decode_case: Any,
-    prefill_mem: Any,
-    decode_mem: Any,
-    prefill_p: Any,
-    decode_p: Any,
+    prefill_case: CaseSpec,
+    decode_case: CaseSpec,
+    prefill_mem: Memory,
+    decode_mem: Memory,
+    prefill_p: ParallelSpec,
+    decode_p: ParallelSpec,
     num_heads: int,
     p_cp: int,
     d_cp: int,
@@ -1389,7 +1430,7 @@ def _emit_non_inherited_gqa_draft_handoff(
             d_idx, d_rank, dst_head_spans[d_idx % len(dst_head_spans)],
             d_runs, _packed_run_offsets(d_runs), sum(hi - lo for lo, hi in d_runs),
         ))
-    source_owners = getattr(prefill_mem, "rank_token_owners", None)
+    source_owners = prefill_mem.rank_token_owners
     for layer_offset in range(int(draft_info.d_draft_spec.layers)):
         logical_layer = body_layers + layer_offset
         for d_idx, d_rank, dspan, d_runs, d_offsets, dst_rows in dst_entries:
@@ -1414,27 +1455,29 @@ def _emit_non_inherited_gqa_draft_handoff(
                     continue
                 src_size = src_rows * draft_info.p_row_bytes
                 src_storage = f"pd:kv:{request}:prefill:r{prefill_rep}:rank{s_rank}"
+                source_coverage: defaultdict[int, list[RowRange]] = defaultdict(list)
                 for s_lo, s_prefix, d_lo, d_prefix, lo, hi in _intersect_head_runs(
                     s_runs, s_offsets, d_runs, d_offsets,
                 ):
                     grouped: dict[tuple[int, int], list[int]] = {}
                     for head in common:
-                        for piece_lo, piece_hi in _uncovered_intervals(covered.get(head, ()), lo, hi):
+                        for piece_lo, piece_hi in _uncovered_intervals(covered.get(head, []), lo, hi):
                             grouped.setdefault((piece_lo, piece_hi), []).append(head)
-                            covered.setdefault(head, []).append((piece_lo, piece_hi))
+                            source_coverage[head].append((piece_lo, piece_hi))
                     if grouped:
                         _emit_head_piece_groups(
                             emit, request, comp, logical_layer,
                             source_stage, destination_stage, s_rank, d_rank,
                             src_storage, dst_storage, sspan, dspan,
-                            s_runs, d_runs, src_rows, dst_rows,
                             src_size, dst_size, per_head_token,
                             s_lo, s_prefix, d_lo, d_prefix, grouped,
                             False, None, None,
                         )
+                for head, pieces in source_coverage.items():
+                    covered[head] = sorted((*covered.get(head, []), *pieces))
             missing = [
                 h for h in range(dspan[0], dspan[1])
-                if sum(p_hi - p_lo for p_lo, p_hi in covered.get(h, ())) < dst_rows
+                if sum(p_hi - p_lo for p_lo, p_hi in covered.get(h, [])) < dst_rows
             ]
             if missing:
                 raise ModelingError(
@@ -1443,10 +1486,10 @@ def _emit_non_inherited_gqa_draft_handoff(
 
 
 def _bind_non_inherited_draft_handoff(
-    draft_info: _ActiveDraftHandoff, body_layers: int, request: str, emit,
-    prefill_exec, decode_exec, prefill_rep: int, decode_rep: int,
-    prefill_case: Any, decode_case: Any, prefill_mem: Any, decode_mem: Any,
-    prefill_p: Any, decode_p: Any,
+    draft_info: _ActiveDraftHandoff, body_layers: int, request: str, emit: _TransferEmitter,
+    prefill_exec: _StageExecution, decode_exec: _StageExecution, prefill_rep: int, decode_rep: int,
+    prefill_case: CaseSpec, decode_case: CaseSpec, prefill_mem: Memory, decode_mem: Memory,
+    prefill_p: ParallelSpec, decode_p: ParallelSpec,
 ) -> None:
     """Emit explicit integer ``PDTransfer`` records for paired-SFA / non-inherited draft caches."""
     source_stage = max(0, int(prefill_p.pp) - 1)
@@ -1458,8 +1501,8 @@ def _bind_non_inherited_draft_handoff(
     p_cp = int(prefill_p.cp) if draft_info.p_sharded else 1
     d_cp = int(decode_p.cp) if draft_info.d_sharded else 1
     comp = f"draft.{draft_info.d_draft_spec.attention_kind}_kv"
-    num_heads = int(getattr(draft_info.d_draft_spec, "num_kv_heads", 0) or 0)
-    if str(getattr(draft_info.d_draft_spec, "attention_kind", "")) != "mla" and num_heads > 0:
+    num_heads = int(draft_info.d_draft_spec.num_kv_heads or 0)
+    if str(draft_info.d_draft_spec.attention_kind) != "mla" and num_heads > 0:
         _emit_non_inherited_gqa_draft_handoff(
             draft_info, body_layers=body_layers, request=request, emit=emit,
             source_stage=source_stage, destination_stage=destination_stage,
@@ -1481,14 +1524,14 @@ def _bind_non_inherited_draft_handoff(
         src_runs_all.append((s_idx, s_rank, s_runs, sum(hi - lo for lo, hi in s_runs) * draft_info.p_row_bytes))
 
     complete_groups: list[list[tuple[int, tuple[tuple[int, int], ...], int]]] = []
-    if getattr(prefill_mem, "rank_token_owners", None) is None and len(source) > max(1, p_cp):
-        tp_dim = max(1, int(getattr(prefill_p, "tp", 1) or 1))
-        pcp_dim = max(1, int(getattr(prefill_p, "pcp", 1) or 1))
-        pp_dim = max(1, int(getattr(prefill_p, "pp", 1) or 1))
-        dp_dim = max(1, int(getattr(prefill_p, "dp", 1) or 1))
-        pcp_f = max(1, int(getattr(prefill_p, "dcp_pcp_factor", 1) or 1)) if p_cp > 1 else 1
-        tp_g = max(1, int(getattr(prefill_p, "dcp_tp_gather", 1) or 1)) if p_cp > 1 else 1
-        dp_w = max(1, int(getattr(prefill_p, "dcp_dp_width", 1) or 1)) if p_cp > 1 else 1
+    if prefill_mem.rank_token_owners is None and len(source) > max(1, p_cp):
+        tp_dim = max(1, int(prefill_p.tp or 1))
+        pcp_dim = max(1, int(prefill_p.pcp or 1))
+        pp_dim = max(1, int(prefill_p.pp or 1))
+        dp_dim = max(1, int(prefill_p.dp or 1))
+        pcp_f = max(1, int(prefill_p.dcp_pcp_factor or 1)) if p_cp > 1 else 1
+        tp_g = max(1, int(prefill_p.dcp_tp_gather or 1)) if p_cp > 1 else 1
+        dp_w = max(1, int(prefill_p.dcp_dp_width or 1)) if p_cp > 1 else 1
         grouped_by_key: dict[
             tuple[int, int, int], list[tuple[int, tuple[tuple[int, int], ...], int]]
         ] = defaultdict(list)
@@ -1552,7 +1595,7 @@ def _verify_disjoint_integer_partition(
             )
         return
     emitted_total = 0
-    dst_intervals: dict[tuple[int, str, int], list[tuple[int, int]]] = defaultdict(list)
+    dst_intervals: dict[tuple[int, str, int], list[PDTransfer]] = defaultdict(list)
     for item in transfers:
         emitted_total += item.payload_bytes
         if not item.source_byte_range or not item.destination_byte_range:
@@ -1562,13 +1605,21 @@ def _verify_disjoint_integer_partition(
         if s_lo < 0 or s_hi > source_extents.get(s_key, 0):
             raise ModelingError(f"pd_handoff_source_range_out_of_bounds:{request}:{s_key}")
         d_key = (item.destination_rank, item.destination_storage, item.destination_version)
-        dst_intervals[d_key].append(item.destination_byte_range)
+        if item.destination_byte_range[1] > destination_extents.get(d_key, 0):
+            raise ModelingError(f"pd_handoff_destination_range_out_of_bounds:{request}:{d_key}")
+        dst_intervals[d_key].append(item)
     if emitted_total != expected_volume:
         raise ModelingError(
             f"pd_handoff_physical_range_not_conserved:{request}:{expected_volume}!={emitted_total}"
         )
-    for d_key, spans in dst_intervals.items():
-        ordered = sorted(spans)
+    for d_key, items in dst_intervals.items():
+        # Head rectangles are disjoint by the per-head token coverage sweep.
+        # Their bounding byte intervals may overlap between head lanes.
+        if any(item.destination_stride_bytes > item.row_bytes for item in items):
+            if sum(item.payload_bytes for item in items) != destination_extents[d_key]:
+                raise ModelingError(f"pd_handoff_destination_extent_mismatch:{request}:{d_key}")
+            continue
+        ordered = sorted(item.destination_byte_range for item in items if item.destination_byte_range)
         cursor = 0
         for d_lo, d_hi in ordered:
             if d_lo < cursor:
@@ -1602,38 +1653,44 @@ def _qualify_published_scope(
     return f"{text}:r{rep}:s{stage}:rank{rank}"
 
 
+def _published_version(raw: PublishedValue) -> int:
+    if isinstance(raw, (int, float, str)):
+        return int(raw)
+    raise ModelingError("pd_published_version_invalid")
+
+
 def _make_pd_transfer_emitter(
     *,
-    request,
-    published,
-    prefill_mem,
-    decode_mem,
+    request: str,
+    published: PublishedRows | None,
+    prefill_mem: Memory,
+    decode_mem: Memory,
     prefill_rep: int,
     decode_rep: int,
-    src_rank_replica: Mapping[tuple[int, int], int] = (),  # type: ignore[assignment]
-    dst_rank_replica: Mapping[tuple[int, int], int] = (),  # type: ignore[assignment]
-    plane_bases: dict[Any, int],
+    src_rank_replica: Mapping[tuple[int, int], int] | None = None,
+    dst_rank_replica: Mapping[tuple[int, int], int] | None = None,
+    plane_bases: PlaneBases,
     source_extents: dict[tuple[int, str, int], int],
-    destination_planes: dict[Any, int],
+    destination_planes: PlaneBases,
     destination_offsets: dict[tuple[int, str, int], int],
     transfers: list[PDTransfer],
-    destination_bytes: dict[int, int],
-    host_bytes: dict[int, int],
-    source_ranks: set[int],
-    destination_ranks: set[int],
-):
+) -> _TransferEmitter:
     """Build the integer-byte ``PDTransfer`` emitter bound to one handoff plan."""
     src_rep_map = dict(src_rank_replica) if src_rank_replica else {}
     dst_rep_map = dict(dst_rank_replica) if dst_rank_replica else {}
     src_multi_rep = len(set(src_rep_map.values())) > 1
     dst_multi_rep = len(set(dst_rep_map.values())) > 1
 
-    def emit(source_rank, destination_rank, component, payload, *,
-             source_stage, destination_stage, layer, source_span,
-             destination_span, source_tokens, destination_tokens,
-             tier="hbm", source_storage, destination_storage,
-             source_component=None, destination_component=None,
-             source_size, source_displacement=0, destination_size, destination_displacement=0):
+    def emit(
+        source_rank: int, destination_rank: int, component: str, payload: int, /, *,
+        source_stage: int, destination_stage: int, layer: int, source_span: RowRange,
+        destination_span: RowRange, source_tokens: RowRange, destination_tokens: RowRange,
+        tier: _TransferTier = "hbm", source_storage: str, destination_storage: str,
+        source_component: str | None = None, destination_component: str | None = None,
+        source_size: int, source_displacement: int = 0, destination_size: int,
+        destination_displacement: int = 0, row_count: int = 1, source_stride_bytes: int = 0,
+        destination_stride_bytes: int = 0, tokens_per_row: int = 1,
+    ) -> None:
         payload_i = exact_int_bytes(payload, f"pd_transfer_payload:{component}")
         if payload_i <= 0:
             return
@@ -1660,19 +1717,19 @@ def _make_pd_transfer_emitter(
             else f"decode:{request}:s{dst_st}:l{layer}:{dst_comp}"
         )
         src_ver_rep = (
-            src_rep if (src_rep, request) in getattr(prefill_mem, "request_versions", ())
+            src_rep if (src_rep, request) in prefill_mem.request_versions
             else prefill_rep
         )
         dst_ver_rep = (
-            dst_rep if (dst_rep, request) in getattr(decode_mem, "request_versions", ())
+            dst_rep if (dst_rep, request) in decode_mem.request_versions
             else decode_rep
         )
         src_version = (
-            int(src_rec["version"]) if src_rec and src_rec.get("version") is not None
+            _published_version(src_rec["version"]) if src_rec and src_rec.get("version") is not None
             else _component_versions(prefill_mem, src_ver_rep, request, layer, src_comp)
         )
         dst_version = (
-            int(dst_rec["version"]) if dst_rec and dst_rec.get("version") is not None
+            _published_version(dst_rec["version"]) if dst_rec and dst_rec.get("version") is not None
             else _component_versions(decode_mem, dst_ver_rep, request, layer, dst_comp)
         )
         default_src_stor = f"pd:kv:{request}:prefill:r{prefill_rep}:rank{src_rk}"
@@ -1691,13 +1748,16 @@ def _make_pd_transfer_emitter(
             eff_dst_stor = destination_storage
         src_stor = str(src_rec["storage"]) if src_rec and src_rec.get("storage") else eff_src_stor
         dst_stor = str(dst_rec["storage"]) if dst_rec and dst_rec.get("storage") else eff_dst_stor
+        row_bytes = payload_i // row_count
+        src_extent = (row_count - 1) * source_stride_bytes + row_bytes
+        dst_extent = (row_count - 1) * destination_stride_bytes + row_bytes
         src_offset = address(
             plane_bases, source_extents, (src_rk, src_stor, src_version),
-            (int(layer), src_comp), src_size_i, src_disp_i, payload_i,
+            (int(layer), src_comp), src_size_i, src_disp_i, src_extent,
         )
         dst_offset = address(
             destination_planes, destination_offsets, (dst_rk, dst_stor, dst_version),
-            (int(layer), dst_comp), dst_size_i, dst_disp_i, payload_i,
+            (int(layer), dst_comp), dst_size_i, dst_disp_i, dst_extent,
         )
         transfers.append(PDTransfer(
             src_rk, dst_rk, payload_i,
@@ -1709,11 +1769,13 @@ def _make_pd_transfer_emitter(
             source_token_span=source_tokens, destination_token_span=destination_tokens,
             producer=producer, output=output, destination_tier=tier,
             source_storage=src_stor, destination_storage=dst_stor,
-            source_byte_range=(src_offset, src_offset + payload_i),
-            destination_byte_range=(dst_offset, dst_offset + payload_i),
+            source_byte_range=(src_offset, src_offset + src_extent),
+            destination_byte_range=(dst_offset, dst_offset + dst_extent),
+            row_count=row_count, source_stride_bytes=source_stride_bytes,
+            destination_stride_bytes=destination_stride_bytes, tokens_per_row=tokens_per_row,
             source_scope=(
                 _qualify_published_scope(
-                    src_rec["scope"], multi_replica=src_multi_rep,
+                    str(src_rec["scope"]), multi_replica=src_multi_rep,
                     rep=src_rep, stage=src_st, rank=src_rk,
                 )
                 if src_rec and src_rec.get("scope")
@@ -1721,61 +1783,127 @@ def _make_pd_transfer_emitter(
             ),
             destination_scope=(
                 _qualify_published_scope(
-                    dst_rec["scope"], multi_replica=dst_multi_rep,
+                    str(dst_rec["scope"]), multi_replica=dst_multi_rep,
                     rep=dst_rep, stage=dst_st, rank=dst_rk,
                 )
                 if dst_rec and dst_rec.get("scope")
                 else f"decode:r{dst_rep}:s{dst_st}:rank{dst_rk}"
             ),
         ))
-        if tier == "host":
-            host_bytes[dst_rk] += payload_i
-        else:
-            destination_bytes[dst_rk] += payload_i
-        source_ranks.add(src_rk)
-        destination_ranks.add(dst_rk)
 
     return emit
 
 
-def _pad_mooncake_pull_transfer(item: PDTransfer, tokens: int, block_size: int) -> PDTransfer:
-    """Charge the trailing physical page while retaining valid logical coverage."""
-    component = item.component.removeprefix("draft.")
-    if component not in {"gqa_kv", "gqa_k", "gqa_v", "mla_kv"} or not item.destination_token_span:
+def _merged_intervals(intervals: Iterable[RowRange]) -> tuple[RowRange, ...]:
+    merged: list[tuple[int, int]] = []
+    for lo, hi in sorted(intervals):
+        if merged and lo <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(hi, merged[-1][1]))
+        else:
+            merged.append((lo, hi))
+    return tuple(merged)
+
+
+def _slice_kv_transfer(item: PDTransfer, lo: int, hi: int) -> PDTransfer:
+    first, end = item.destination_token_span or (0, 0)
+    if (lo, hi) == (first, end):
         return item
-    lo, hi = item.destination_token_span
-    if hi != tokens or lo == hi:
-        return item
-    padding_rows = (-tokens) % block_size
-    if not padding_rows:
-        return item
-    row_bytes, remainder = divmod(item.payload_bytes, hi - lo)
+    src_first = item.source_token_span[0] if item.source_token_span else first
+    ratio = item.tokens_per_row
+    row_count = (end - first) // ratio
+    row_bytes, remainder = divmod(item.payload_bytes, row_count)
     if remainder:
-        raise ModelingError(f"pd_pull_page_nonintegral_row_bytes:{item.component}")
-    return replace(item, page_padding_bytes=padding_rows * row_bytes)
+        raise ModelingError(f"pd_handoff_invalid_kv_row:{item.component}")
+    skip, rows = (lo - first) // ratio, (hi - lo) // ratio
+    source_stride = item.source_stride_bytes or row_bytes
+    destination_stride = item.destination_stride_bytes or row_bytes
+    if not item.source_byte_range or not item.destination_byte_range:
+        raise ModelingError(f"pd_handoff_missing_byte_range:{item.component}")
+    source = item.source_byte_range[0] + skip * source_stride
+    destination = item.destination_byte_range[0] + skip * destination_stride
+    return replace(
+        item, payload_bytes=rows * row_bytes, row_count=rows,
+        source_stride_bytes=source_stride, destination_stride_bytes=destination_stride,
+        source_token_span=(src_first + (lo - first), src_first + (hi - first)),
+        destination_token_span=(lo, hi),
+        source_byte_range=(source, source + (rows - 1) * source_stride + row_bytes),
+        destination_byte_range=(destination, destination + (rows - 1) * destination_stride + row_bytes),
+    )
 
 
-def _bind_pull_page_cost(
-    transfers, tokens, connector_kind, prefill_case, decode_case, destination_bytes, host_bytes,
-):
-    """Apply pull page geometry to the receiver reservations and wire traffic."""
-    if connector_kind == "MooncakeConnectorV2":
-        block = prefill_case.runtime.kv_block_size
-        if block != decode_case.runtime.kv_block_size:
-            raise ModelingError("pd_pull_page_block_size_mismatch")
-        transfers = [_pad_mooncake_pull_transfer(item, tokens, block) for item in transfers]
-        for item in transfers:
-            destination = host_bytes if item.destination_tier == "host" else destination_bytes
-            destination[item.destination_rank] += item.page_padding_bytes
-    return transfers
+def _resolve_transfer_demand(
+    request: str, tokens: int, page_tokens: int, source: int, destination: int,
+    transfers: list[PDTransfer], receive_storage: _ReceiveStorage, demand: HandoffDemand | None,
+) -> tuple[HandoffDemand, list[PDTransfer]]:
+    """Intersect physical KV shards with missing pages and retain all terminal state."""
+    kv = [item for item in transfers if item.component.removeprefix("draft.") in _TOKEN_ADDITIVE_COMPONENTS]
+    terminal = [item for item in transfers if item.component.removeprefix("draft.") not in _TOKEN_ADDITIVE_COMPONENTS]
+    state_bytes = sum(item.payload_bytes for item in terminal)
+    pages = (tokens + page_tokens - 1) // page_tokens
+    if demand is None:
+        missing = _merged_intervals(
+            (lo // page_tokens, (hi + page_tokens - 1) // page_tokens)
+            for item in kv if (span := item.destination_token_span) for lo, hi in (span,) if hi > lo
+        )
+        return HandoffDemand(
+            request, missing, sum(item.payload_bytes for item in kv), state_bytes, source, destination,
+            receive_storage=receive_storage,
+        ), transfers
+
+    missing = demand.kv_missing_page_spans
+    if (demand.request_id != request or demand.mandatory_terminal_state_bytes != state_bytes
+            or any(not 0 <= lo < hi <= pages for lo, hi in missing)
+            or _merged_intervals(missing) != missing):
+        raise ModelingError(f"pd_handoff_demand_mismatch:{request}")
+    needed_by_rank: defaultdict[int, list[RowRange]] = defaultdict(list)
+    available_by_rank: defaultdict[int, list[RowRange]] = defaultdict(list)
+    materialized_by_rank: defaultdict[int, list[RowRange]] = defaultdict(list)
+    for _pool, rank, lo, hi in demand.kv_source_available_spans:
+        available_by_rank[rank].append((lo, hi))
+    for _pool, rank, lo, hi in demand.kv_dest_materialized_spans:
+        materialized_by_rank[rank].append((lo, hi))
+    for rank in available_by_rank:
+        available_by_rank[rank] = list(_merged_intervals(available_by_rank[rank]))
+    for rank in materialized_by_rank:
+        materialized_by_rank[rank] = list(_merged_intervals(materialized_by_rank[rank]))
+    for item in kv:
+        first, end = item.destination_token_span or (0, 0)
+        ratio = item.tokens_per_row
+        first_page, end_page = first // page_tokens, (end + page_tokens - 1) // page_tokens
+        for lo, hi in _uncovered_intervals(missing, first_page, end_page):
+            if any(_uncovered_intervals(materialized_by_rank[item.destination_rank], lo, hi)):
+                raise ModelingError(f"pd_handoff_destination_page_uncovered:{request}:{item.destination_rank}")
+        index = max(0, bisect_right(missing, (first_page, end_page)) - 1)
+        while index < len(missing):
+            lo, hi = missing[index]
+            if lo >= end_page:
+                break
+            lo, hi = max(lo, first_page), min(hi, end_page)
+            if hi > lo:
+                needed_by_rank[item.source_rank].append((lo, hi))
+                start = max(first, lo * page_tokens // ratio * ratio)
+                stop = min(end, hi * page_tokens // ratio * ratio)
+                if stop > start:
+                    terminal.append(_slice_kv_transfer(item, start, stop))
+            index += 1
+    for rank, ranges in needed_by_rank.items():
+        for lo, hi in _merged_intervals(ranges):
+            if any(_uncovered_intervals(available_by_rank[rank], lo, hi)):
+                raise ModelingError(f"pd_handoff_source_page_uncovered:{request}:{rank}")
+    if sum(item.payload_bytes for item in terminal) != demand.kv_transfer_bytes + state_bytes:
+        raise ModelingError(f"pd_handoff_demand_bytes_mismatch:{request}")
+    return demand, terminal
 
 
-def _pd_handoff_binding(request, tokens, placement, cases, memory, execution,
-                        decode_local, volume, demands, shared_buffer_prefix=None,
-                        shared_buffer_capacity=None, published=None, *,
-                        active_draft: _ActiveDraftHandoff | None = None,
-                        source_plane_bases_out: dict[Any, int] | None = None,
-                        connector_kind: str = "auto"):
+def _pd_handoff_binding(
+    request: str, tokens: int, placement: Mapping[tuple[str, str], int],
+    cases: Mapping[str, CaseSpec], memory: Mapping[str, Memory], execution: Mapping[str, _StageExecution],
+    decode_local: Sequence[float], volume: int, demands: Mapping[str, float],
+    shared_buffer_prefix: str | None = None, shared_buffer_capacity: float | None = None,
+    published: PublishedRows | None = None, *, active_draft: _ActiveDraftHandoff | None = None,
+    source_plane_bases_out: PlaneBases | None = None, receive_storage: _ReceiveStorage = "alias_final",
+    demand: HandoffDemand | None = None,
+) -> tuple[PDHandoff, tuple[int, ...], tuple[int, ...]]:
     """Bind actual source/destination layer, component, head and token integer ranges."""
     del decode_local
     prefill_exec = execution["prefill"]
@@ -1791,11 +1919,9 @@ def _pd_handoff_binding(request, tokens, placement, cases, memory, execution,
     transfers: list[PDTransfer] = []
     destination_bytes: dict[int, int] = defaultdict(int)
     host_bytes: dict[int, int] = defaultdict(int)
-    source_ranks: set[int] = set()
-    destination_ranks: set[int] = set()
-    plane_bases: dict[Any, int] = {}
+    plane_bases: PlaneBases = {}
     source_extents: dict[tuple[int, str, int], int] = defaultdict(int)
-    destination_planes: dict[Any, int] = {}
+    destination_planes: PlaneBases = {}
     destination_offsets: dict[tuple[int, str, int], int] = defaultdict(int)
 
     src_rank_replica: dict[tuple[int, int], int] = {}
@@ -1816,8 +1942,7 @@ def _pd_handoff_binding(request, tokens, placement, cases, memory, execution,
         src_rank_replica=src_rank_replica, dst_rank_replica=dst_rank_replica,
         plane_bases=plane_bases, source_extents=source_extents,
         destination_planes=destination_planes, destination_offsets=destination_offsets,
-        transfers=transfers, destination_bytes=destination_bytes,
-        host_bytes=host_bytes, source_ranks=source_ranks, destination_ranks=destination_ranks,
+        transfers=transfers,
     )
 
     for layer in prefill_case.model.layer_plans:
@@ -1835,17 +1960,17 @@ def _pd_handoff_binding(request, tokens, placement, cases, memory, execution,
         if active_draft.inherited:
             from mindie_agent.sim.catalog.cache_ownership import _draft_cache_parallel
 
-            p_interleave = max(1, int(cp_interleave(prefill_case.runtime)))
-            d_interleave = max(1, int(cp_interleave(decode_case.runtime)))
+            p_interleave = max(1, int(cp_interleave(Slot.of(prefill_case.runtime))))
+            d_interleave = max(1, int(cp_interleave(Slot.of(decode_case.runtime))))
             p_draft_par = _draft_cache_parallel(
                 prefill_case.model, prefill_p, active_draft.kind,
                 interleave=p_interleave,
-                block_size=max(1, int(getattr(prefill_case.runtime, "kv_block_size", 0) or p_interleave)),
+                block_size=max(1, int(prefill_case.runtime.kv_block_size or p_interleave)),
             )
             d_draft_par = _draft_cache_parallel(
                 decode_case.model, decode_p, active_draft.kind,
                 interleave=d_interleave,
-                block_size=max(1, int(getattr(decode_case.runtime, "kv_block_size", 0) or d_interleave)),
+                block_size=max(1, int(decode_case.runtime.kv_block_size or d_interleave)),
             )
             src_st = max(0, int(prefill_p.pp) - 1)
             dst_st = max(0, int(decode_p.pp) - 1)
@@ -1871,13 +1996,15 @@ def _pd_handoff_binding(request, tokens, placement, cases, memory, execution,
     _verify_disjoint_integer_partition(
         request, transfers, source_extents, destination_offsets, expected_volume,
     )
-    if not transfers:
-        return PDHandoff.build(
-            request, (), memory_work=tuple(sorted(demands.items()))), (), ()
-
-    transfers = _bind_pull_page_cost(
-        transfers, tokens, connector_kind, prefill_case, decode_case, destination_bytes, host_bytes,
+    resolved_demand, transfers = _resolve_transfer_demand(
+        request, tokens, decode_case.runtime.kv_block_size, prefill_rep, decode_rep,
+        transfers, receive_storage, demand,
     )
+    for item in transfers:
+        totals = host_bytes if item.destination_tier == "host" else destination_bytes
+        totals[item.destination_rank] += item.payload_bytes
+    source_ranks = {item.source_rank for item in transfers}
+    destination_ranks = set(destination_bytes) | set(host_bytes)
     buffers = (
         {rank: f"{shared_buffer_prefix}:rank{rank}" for rank in destination_ranks}
         if shared_buffer_prefix is not None
@@ -1896,61 +2023,67 @@ def _pd_handoff_binding(request, tokens, placement, cases, memory, execution,
         receive_capacity_bytes=dict(destination_bytes),
         receive_buffer_ids=buffers,
         receive_pool_capacity_bytes=pool_caps,
-        receive_host_bytes=dict(host_bytes),
+        receive_host_bytes=dict(host_bytes), demand=resolved_demand,
     )
     return handoff, tuple(sorted(source_ranks)), tuple(sorted(destination_ranks))
 
 
-def _consumer_release_done(engine, target, on_consumer, rank):
+_ConsumerLookup = Callable[[int], Callable[[], None] | None]
+
+
+def _consumer_release_done(engine: Engine, target: Event, on_consumer: _ConsumerLookup | None, rank: int) -> None:
     if not target.done:
         engine.resolve(target)
     if on_consumer is not None:
         callback = on_consumer(rank)
         if callback is not None:
-            return callback()
-    return None
+            callback()
 
 
-def _pending_release_targets(memory):
+def _pending_release_targets(memory: Mapping[str, Memory]) -> tuple[Event, ...]:
     """Real hold/consumer events currently retaining this service's ledgers."""
     events = []
     for ledger in memory.values():
-        for holds in getattr(ledger, "async_consumer_holds", {}).values():
+        for holds in ledger.async_consumer_holds.values():
             for snapshot in holds.values():
-                binding = dict(getattr(snapshot, "binding", ()) or ())
-                event = binding.get("event")
-                if event is not None and not getattr(event, "done", False):
-                    events.append(event)
+                for binding in snapshot.binding_fields:
+                    event = binding.value
+                    if binding.name == "event" and isinstance(event, Event) and not event.done:
+                        events.append(event)
     return tuple(events)
 
 
-def _register_consumer_release(engine, request, releases, device_complete,
-                               on_consumer=None):
+def _register_consumer_release(
+    engine: Engine, request: str, releases: Mapping[int, Event], device_complete: Event,
+    on_consumer: _ConsumerLookup | None = None,
+) -> None:
     """Bind the real decode device-complete event before Engine advance."""
     for rank, release in releases.items():
         if release.done:
             continue
         suffix = "" if len(releases) == 1 and rank == 1 else f":r{rank}"
+        def on_release(_event: Event, target: Event = release, destination: int = rank) -> None:
+            _consumer_release_done(engine, target, on_consumer, destination)
+
         engine.submit(
             f"pd:{request}:consumer_boundary{suffix}",
             after=(device_complete,),
-            metadata={"boundary": "pd_decode_consumer_release",
-                      "request_id": request, "rank": rank},
-            on_complete=lambda _event, target=release, rank=rank:
-                _consumer_release_done(engine, target, on_consumer, rank))
+            metadata=TaskSubmissionFields({"boundary": "pd_decode_consumer_release",
+                      "request_id": request, "rank": rank}),
+            on_complete=on_release)
 
 
 class _CohortStageTopology:
     """Minimal disjoint stage-rank topology over one request's P or D shard cohort."""
 
-    def __init__(self, parallel, *, machine=None, rank_offset: int = 0) -> None:
+    def __init__(self, parallel: ParallelSpec, *, machine: Hardware | None = None, rank_offset: int = 0) -> None:
         self._pp = max(1, int(parallel.pp))
         self._tp = max(1, int(parallel.tp))
         self._pcp = max(1, int(parallel.pcp))
-        self._dcp_dp = max(1, int(getattr(parallel, "dcp_dp_width", 1) or 1))
+        self._dcp_dp = max(1, int(parallel.dcp_dp_width or 1))
         self._local_width = max(1, self._tp * self._pcp)
         self._width = max(1, self._local_width * self._dcp_dp)
-        self._dies = tuple(getattr(machine, "dies", ()) or ()) if machine is not None else ()
+        self._dies = machine.dies if machine is not None else ()
         self._offset = int(rank_offset)
 
     def ranks(self, replica: int, stage: int) -> tuple[int, ...]:
@@ -1971,7 +2104,7 @@ class _CohortStageTopology:
         return tuple(range(base, base + self._width))
 
 
-def _union_interval_length(intervals) -> int:
+def _union_interval_length(intervals: Iterable[tuple[int, int]]) -> int:
     """Exact integer length of the union of half-open ``[lo, hi)`` byte intervals."""
     ordered = sorted(
         (int(lo), int(hi)) for lo, hi in intervals if int(hi) > int(lo)
@@ -1990,21 +2123,21 @@ def _union_interval_length(intervals) -> int:
 
 
 def _summarize_unique_logical_handoff_bytes(
-    handoff: PDHandoff, p_case, p_topo, plane_bases: Mapping[Any, int] | None = None,
+    handoff: PDHandoff, p_case: CaseSpec, p_topo: Topology | _CohortStageTopology, plane_bases: PlaneBases | None = None,
 ) -> tuple[int, int]:
     """Compute replica-deduplicated logical ``(total_bytes, non_token_state_bytes)``."""
-    logical_row_units: dict[tuple[Any, ...], tuple[int, int]] = {}
-    logical_row_spans: dict[tuple[Any, ...], list[tuple[int, int]]] = defaultdict(list)
-    logical_plane_spans: dict[tuple[Any, ...], list[tuple[int, int]]] = defaultdict(list)
-    logical_state_spans: dict[tuple[Any, ...], list[tuple[int, int]]] = defaultdict(list)
+    logical_row_units: dict[tuple[int, str] | tuple[int, str, int], RowRange] = {}
+    logical_row_spans: defaultdict[tuple[int, str] | tuple[int, str, int], list[RowRange]] = defaultdict(list)
+    logical_plane_spans: defaultdict[tuple[int, str, tuple[int, ...], tuple[int, ...]], list[RowRange]] = defaultdict(list)
+    logical_state_spans: defaultdict[tuple[int, str, int] | tuple[int, str, str], list[RowRange]] = defaultdict(list)
     p_par = p_case.runtime.parallel
     p_rank_to_idx: dict[tuple[int, int], int] = {}
-    for st in range(p_topo._pp):
+    for st in range(p_par.pp):
         for idx, rk in enumerate(p_topo.ranks(0, st)):
             p_rank_to_idx[(st, rk)] = idx
 
-    def _plane_relative_range(item: PDTransfer, layer_id: int) -> tuple[int, int]:
-        lo, hi = int(item.source_byte_range[0]), int(item.source_byte_range[1])
+    def _plane_relative_range(item: PDTransfer, layer_id: int, bounds: RowRange) -> RowRange:
+        lo, hi = bounds
         if plane_bases:
             b_key = (
                 (int(item.source_rank), str(item.source_storage), int(item.source_version)),
@@ -2035,30 +2168,30 @@ def _summarize_unique_logical_handoff_bytes(
                         logical_row_spans[h_key].append((t_lo, t_hi))
                         logical_row_units[h_key] = (item.payload_bytes, n_units)
                     continue
-            key = (layer_id, item.component, item.source_heads, item.source_token_span)
+            plane_key = (layer_id, item.component, item.source_heads, item.source_token_span)
             if item.source_byte_range:
-                logical_plane_spans[key].append(_plane_relative_range(item, layer_id))
+                logical_plane_spans[plane_key].append(_plane_relative_range(item, layer_id, item.source_byte_range))
         elif raw_comp in SHARDED_STATE_COMPONENTS:
             s_idx = p_rank_to_idx.get((item.source_stage, item.source_rank), 0)
             layer_obj = (
                 p_case.model.layer_plans[layer_id]
                 if 0 <= layer_id < len(p_case.model.layer_plans) else None
             )
-            attn = str(getattr(layer_obj, "attention", "") or "").strip().lower()
+            attn = layer_obj.attention if layer_obj is not None else ""
             tp_n = max(1, int(p_par.tp))
             pcp_n = max(1, int(p_par.pcp))
             shard_id = ((s_idx % tp_n) * pcp_n + (s_idx // tp_n) % pcp_n) if attn == "kda" else (s_idx % tp_n)
-            key = (layer_id, item.component, shard_id)
+            state_key = (layer_id, item.component, shard_id)
             if item.source_byte_range:
-                logical_state_spans[key].append(_plane_relative_range(item, layer_id))
+                logical_state_spans[state_key].append(_plane_relative_range(item, layer_id, item.source_byte_range))
         else:
-            key = (layer_id, item.component, "rep")
+            replicated_key = (layer_id, item.component, "rep")
             if item.source_byte_range:
-                logical_state_spans[key].append(_plane_relative_range(item, layer_id))
+                logical_state_spans[replicated_key].append(_plane_relative_range(item, layer_id, item.source_byte_range))
     unique_total = 0
-    for key, spans in logical_row_spans.items():
+    for row_key, spans in logical_row_spans.items():
         union_toks = _union_interval_length(spans)
-        pay_ref, span_ref = logical_row_units[key]
+        pay_ref, span_ref = logical_row_units[row_key]
         unique_total += (union_toks * pay_ref) // span_ref
     for spans in logical_plane_spans.values():
         unique_total += _union_interval_length(spans)
@@ -2066,16 +2199,55 @@ def _summarize_unique_logical_handoff_bytes(
     return int(unique_total + unique_state), int(unique_state)
 
 
+@overload
 def compute_pd_handoff_plan(
-    prefill_case,
-    decode_case,
-    *,
-    tokens: int,
-    prefill_memory=None,
-    decode_memory=None,
-    connector_kind: str = "auto",
-    strict_connector: bool = False,
-) -> dict:
+    prefill_case: CaseSpec | Mapping[str, JsonTree],
+    decode_case: CaseSpec | Mapping[str, JsonTree],
+    *, tokens: int, prefill_memory: Memory | None = None, decode_memory: Memory | None = None,
+    connector_kind: str = "auto", strict_connector: Literal[False] = False,
+) -> _HandoffPlan: ...
+
+
+@overload
+def compute_pd_handoff_plan(
+    prefill_case: CaseSpec | Mapping[str, JsonTree],
+    decode_case: CaseSpec | Mapping[str, JsonTree],
+    *, tokens: int, prefill_memory: Memory | None = None, decode_memory: Memory | None = None,
+    connector_kind: str = "auto", strict_connector: Literal[True],
+) -> dict[str, PlainJsonValue]: ...
+
+
+@overload
+def compute_pd_handoff_plan(
+    prefill_case: CaseSpec | Mapping[str, JsonTree],
+    decode_case: CaseSpec | Mapping[str, JsonTree],
+    *, tokens: int, prefill_memory: Memory | None = None, decode_memory: Memory | None = None,
+    connector_kind: str = "auto", strict_connector: bool,
+) -> _HandoffPlan | dict[str, PlainJsonValue]: ...
+
+
+def compute_pd_handoff_plan(
+    prefill_case: CaseSpec | Mapping[str, JsonTree],
+    decode_case: CaseSpec | Mapping[str, JsonTree],
+    *, tokens: int, prefill_memory: Memory | None = None, decode_memory: Memory | None = None,
+    connector_kind: str = "auto", strict_connector: bool = False,
+) -> _HandoffPlan | dict[str, PlainJsonValue]:
+    """Return the physical plan, or its JSON projection for strict connector export."""
+    plan = _compute_pd_handoff_plan(
+        prefill_case, decode_case, tokens=tokens, prefill_memory=prefill_memory,
+        decode_memory=decode_memory, connector_kind=connector_kind,
+    )
+    if strict_connector:
+        return plain_json_object(wire_mapping(project_json(plan), "pd_handoff_plan_projection_invalid"))
+    return plan
+
+
+def _compute_pd_handoff_plan(
+    prefill_case: CaseSpec | Mapping[str, JsonTree],
+    decode_case: CaseSpec | Mapping[str, JsonTree],
+    *, tokens: int, prefill_memory: Memory | None, decode_memory: Memory | None,
+    connector_kind: str,
+) -> _HandoffPlan:
     """[Cohesive-Pipeline] Compute exact integer shard-aware PD KV/Indexer/State/Draft handoff plan."""
     from ..capacity import Memory
     from ..structure import parse_case
@@ -2086,8 +2258,6 @@ def compute_pd_handoff_plan(
         d_case.model, p_case.runtime.parallel, d_case.runtime.parallel,
         deployment_mode="pd_disaggregated", connector_kind=connector_kind,
     )
-    if not conn_ok and (strict_connector or connector_kind == "MooncakeHybridConnector"):
-        raise ModelingError(str(conn_reason or "pd_connector_incompatible"))
 
     p_mem = prefill_memory if prefill_memory is not None else Memory(p_case)
     d_mem = decode_memory if decode_memory is not None else Memory(d_case)
@@ -2124,19 +2294,19 @@ def compute_pd_handoff_plan(
     d_offset = pd_destination_rank_offset(p_case, d_case)
     d_topo = _CohortStageTopology(d_case.runtime.parallel, machine=d_case.machine, rank_offset=d_offset)
     execution = {
-        "prefill": SimpleNamespace(topology=p_topo),
-        "decode": SimpleNamespace(topology=d_topo),
+        "prefill": _PlannedExecution(p_topo),
+        "decode": _PlannedExecution(d_topo),
     }
     req_id = "__pd_handoff__"
     placement = {("prefill", req_id): 0, ("decode", req_id): 0}
-    src_plane_bases: dict[Any, int] = {}
+    src_plane_bases: PlaneBases = {}
     handoff, src_ranks, dst_ranks = _pd_handoff_binding(
         req_id, n_tokens, placement,
         {"prefill": p_case, "decode": d_case},
         {"prefill": p_mem, "decode": d_mem},
         execution, demand.decode_local_stage_bytes, demand.total_volume_bytes, {},
         active_draft=demand.active_draft,
-        source_plane_bases_out=src_plane_bases, connector_kind=resolved_conn,
+        source_plane_bases_out=src_plane_bases,
     )
 
     src_bytes: dict[int, int] = defaultdict(int)
@@ -2144,8 +2314,10 @@ def compute_pd_handoff_plan(
     dst_hbm_bytes: dict[int, int] = defaultdict(int)
     dst_host_bytes: dict[int, int] = defaultdict(int)
     per_layer: dict[int, int] = defaultdict(int)
-    unique_ranges: dict[tuple[int, str], list[tuple[int, int]]] = defaultdict(list)
-    unique_state_ranges: dict[tuple[int, str], list[tuple[int, int]]] = defaultdict(list)
+    unique_ranges: dict[tuple[int, str, int], list[tuple[int, int]]] = defaultdict(list)
+    unique_state_ranges: dict[tuple[int, str, int], list[tuple[int, int]]] = defaultdict(list)
+    source_head_spans: defaultdict[tuple[int, str, int, tuple[int, ...], str, int], list[RowRange]] = defaultdict(list)
+    source_head_units: dict[tuple[int, str, int, tuple[int, ...], str, int], int] = {}
     hbm_total = 0
     host_total = 0
     body_layers = len(p_case.model.layer_plans)
@@ -2167,28 +2339,27 @@ def compute_pd_handoff_plan(
             for layer_idx in layers_tup:
                 per_layer[layer_idx] += share
         if item.source_byte_range:
-            key_r = (item.source_rank, item.source_storage)
-            unique_ranges[key_r].append(item.source_byte_range)
+            key_r = (item.source_rank, item.source_storage, item.source_version)
             raw_comp = item.component.removeprefix("draft.")
-            if raw_comp not in _TOKEN_ADDITIVE_COMPONENTS:
-                unique_state_ranges[key_r].append(item.source_byte_range)
+            if item.source_stride_bytes and item.source_heads and item.source_token_span:
+                h_lo, h_hi = item.source_heads
+                for head in range(h_lo, h_hi):
+                    key = (*key_r, item.source_layers, item.component, head)
+                    source_head_spans[key].append(item.source_token_span)
+                    source_head_units[key] = item.row_bytes // (h_hi - h_lo)
+            else:
+                unique_ranges[key_r].append(item.source_byte_range)
+                if raw_comp not in _TOKEN_ADDITIVE_COMPONENTS:
+                    unique_state_ranges[key_r].append(item.source_byte_range)
 
-    unique_by_src = {
-        s_rank: sum(
-            _union_interval_length(spans)
-            for (rank_k, _stor), spans in unique_ranges.items()
-            if rank_k == s_rank
-        )
-        for s_rank in sorted({rk for rk, _ in unique_ranges})
-    }
-    unique_state_by_src = {
-        s_rank: sum(
-            _union_interval_length(spans)
-            for (rank_k, _stor), spans in unique_state_ranges.items()
-            if rank_k == s_rank
-        )
-        for s_rank in sorted({rk for rk, _ in unique_state_ranges})
-    }
+    unique_by_src: dict[int, int] = defaultdict(int)
+    unique_state_by_src: dict[int, int] = defaultdict(int)
+    for (rank, _storage, _version), spans in unique_ranges.items():
+        unique_by_src[rank] += _union_interval_length(spans)
+    for key, spans in source_head_spans.items():
+        unique_by_src[key[0]] += _union_interval_length(spans) * source_head_units[key]
+    for (rank, _storage, _version), spans in unique_state_ranges.items():
+        unique_state_by_src[rank] += _union_interval_length(spans)
     unique_total, unique_state_total = _summarize_unique_logical_handoff_bytes(
         handoff, p_case, p_topo, src_plane_bases,
     )

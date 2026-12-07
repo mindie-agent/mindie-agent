@@ -34,8 +34,11 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from mindie_agent.profiler.sources.events import ProfilerUsageError
+
 from .operators_common import (
     BFLOAT16,
+    DTYPE_NAMES,
     FLOAT32,
     INT32,
     INT64,
@@ -54,6 +57,7 @@ from .operators_common import (
     ones,
     raise_unmodeled,
     record_actual_shape,
+    require_declared_dtype,
     require_kernel,
     require_npu_surface,
     resolve_case_dtype,
@@ -180,7 +184,7 @@ def _conv1d_builder(
             int(OP_CFG["conv1d_fla_min_kernel_width"]),
             min(int(OP_CFG["conv1d_fla_max_kernel_width"]), state_len),
         )
-        dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+        dtype_name = require_declared_dtype(case)
         record_actual_shape(
             context, tokens=tokens, width=width, state_len=state_len,
             conv_tokens=eff_tokens, conv_width=eff_width,
@@ -367,7 +371,7 @@ def build_attn_res_prefix(
             blocks = write_idx + 1
         if valid_blocks > write_idx:
             valid_blocks = write_idx
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     actual_extra: dict[str, Any] = {}
     for key in ("num_blocks", "bank_blocks"):
         if key in shape:
@@ -459,23 +463,30 @@ def _build_hc_pre_step(
     resolved: str,
     tokens: int,
     width: int,
+    streams: int,
     dtype: Any,
+    dtype_name: str,
     fp32: Any,
     device: str,
 ) -> Callable[[], Any]:
-    hc_mult = int(OP_CFG["hc_pre_mult_default"])
-    mix_hc = int(OP_CFG["hc_pre_mix_dim"])
+    native = resolved == "npu_mhc_pre"
+    hc_mult = streams if native else int(OP_CFG["hc_pre_mult_default"])
+    mix_hc = hc_mult * (hc_mult + 2) if native else int(OP_CFG["hc_pre_mix_dim"])
     scale_dim = int(OP_CFG["hc_pre_scale_dim"])
     sinkhorn_iters = int(OP_CFG["hc_pre_sinkhorn_iters"])
     eps = float(case.get("epsilon", OP_CFG["rms_norm_epsilon"]))
     eff_tokens, eff_width = _hc_factor_dims(tokens, width, hc_mult)
-    bf16_dt = torch_dtype(torch, BFLOAT16) or dtype
+    if native:
+        x_label, x_dtype = dtype_name, dtype
+    else:
+        x_label = BFLOAT16
+        x_dtype = resolve_case_dtype(torch, {"dtype": x_label})
     slots = cold_ring_slot_count(
-        case, context, eff_tokens * hc_mult * eff_width * element_bytes(BFLOAT16)
+        case, context, eff_tokens * hc_mult * eff_width * element_bytes(x_label)
     )
     x_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=(eff_tokens, hc_mult, eff_width),
-        dtype=bf16_dt, dtype_name=BFLOAT16, device=device,
+        dtype=x_dtype, dtype_name=x_label, device=device,
     )
     hc_fn = zeros(torch, mix_hc, hc_mult * eff_width, dtype=fp32, device=device)
     hc_scale = ones(torch, scale_dim, dtype=fp32, device=device)
@@ -484,6 +495,12 @@ def _build_hc_pre_step(
     def operands(slot: int) -> dict[str, Any]:
         return {"x": x_ring[slot], "hc_fn": hc_fn, "hc_scale": hc_scale, "hc_base": hc_base}
 
+    if native:
+        return wrap_ring_step(
+            slots,
+            lambda s: op(x_ring[s], hc_fn, hc_scale, hc_base, norm_eps=eps, hc_eps=eps),
+            retain_outputs=True, operands=operands,
+        )
     if resolved == "npu_hc_pre_v3":
         return wrap_ring_step(
             slots,
@@ -553,6 +570,7 @@ def _build_hc_combine_norm_step(
 
 
 _HC_POST_FLOAT_DTYPES = frozenset({"bf16", "bfloat16", "fp16", "float16", "fp32", "float32"})
+_NATIVE_MHC_OPS = {"hc_pre": "npu_mhc_pre", "hc_post": "npu_mhc_post"}
 
 
 def _mhc_builder(
@@ -563,14 +581,14 @@ def _mhc_builder(
     extra_modules: Sequence[str] = (),
 ) -> Callable[[Any, Mapping[str, Any], Mapping[str, Any]], Callable[[], Any]]:
     def build(torch: Any, case: Mapping[str, Any], context: Mapping[str, Any]) -> Callable[[], Any]:
-        if builder in {"hc_pre", "hc_post"}:
-            ensure_vllm_ascend_custom_ops(torch, context)
         req_op = str(case.get("op") or "").strip()
-        eff_candidates = (
-            (req_op, *(c for c in candidates if c != req_op))
-            if req_op in candidates and req_op != builder
-            else candidates
-        )
+        eff_candidates = candidates
+        soc_arch = str(context.get("soc_arch") or context.get("arch") or "").strip().upper()
+        if builder in _NATIVE_MHC_OPS and soc_arch == "A5":
+            # A5 ships the native mHC ABI. Legacy hc kernels target A3.
+            eff_candidates = (_NATIVE_MHC_OPS[builder],)
+        elif req_op in candidates and req_op != builder:
+            eff_candidates = (req_op, *(c for c in candidates if c != req_op))
         op = require_kernel(
             torch, case, context, eff_candidates, builder=builder, upstream_abi=upstream_abi,
             extra_modules=extra_modules,
@@ -581,15 +599,31 @@ def _mhc_builder(
         shape, device = shape_of(case), device_of(context)
         tokens, width = dims_2d(case)
         streams = max(1, dim_int(shape, "streams", int(OP_CFG["mhc_streams_default"])))
-        dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+        dtype_name = require_declared_dtype(case)
+        if builder == "hc_post" and dtype_name.lower() not in _HC_POST_FLOAT_DTYPES:
+            raise_unmodeled(
+                case, builder=builder, upstream_abi=upstream_abi,
+                reason=f"hc_post_dtype_unsupported:{dtype_name}", candidates=eff_candidates,
+                context=context,
+            )
+        native = resolved in {"npu_mhc_pre", "npu_mhc_post"}
+        if native and dtype_name.lower() not in {"bf16", BFLOAT16, "fp16", "float16"}:
+            raise_unmodeled(
+                case, builder=builder, upstream_abi=resolved,
+                reason=f"native_mhc_dtype_unsupported:{dtype_name}", candidates=eff_candidates, context=context,
+            )
         dtype = resolve_case_dtype(torch, case)
         eb = element_bytes(dtype_name)
-        fp32 = getattr(torch, FLOAT32, dtype)
+        if native:
+            fp32 = resolve_case_dtype(torch, {"dtype": FLOAT32})
+        else:
+            fp32 = getattr(torch, FLOAT32, dtype)
         record_actual_shape(context, tokens=tokens, width=width, streams=streams, dtype=dtype_name)
         if builder == "hc_pre" or resolved in {"npu_hc_pre_v2", "npu_hc_pre_v3"}:
             return _build_hc_pre_step(
                 torch, case, context, op, resolved=resolved,
-                tokens=tokens, width=width, dtype=dtype, fp32=fp32, device=device,
+                tokens=tokens, width=width, streams=streams, dtype=dtype, dtype_name=dtype_name,
+                fp32=fp32, device=device,
             )
         if builder == "hc_combine_norm":
             return _build_hc_combine_norm_step(
@@ -659,22 +693,31 @@ def _mhc_builder(
                 slots, lambda s: op(x_ring[s], gate_ring[s], hc_count), retain_outputs=True,
             )
         if builder == "hc_post":
-            post_dtype_name = dtype_name if dtype_name.lower() in _HC_POST_FLOAT_DTYPES else BFLOAT16
-            post_dtype = (
-                dtype if post_dtype_name == dtype_name else (torch_dtype(torch, BFLOAT16) or dtype)
-            )
-            post_eb = element_bytes(post_dtype_name)
             eff_tokens, eff_width = _hc_factor_dims(tokens, width, streams)
             slots = cold_ring_slot_count(
-                case, context, (eff_tokens * eff_width + eff_tokens * streams * eff_width) * post_eb
+                case, context, (eff_tokens * eff_width + eff_tokens * streams * eff_width) * eb
             )
+            if native:
+                x_ring = slice_ring_tensors(
+                    torch, context, num_slots=slots, dims=(eff_tokens, streams, eff_width),
+                    dtype=dtype, dtype_name=dtype_name, device=device,
+                )
+                out_ring = slice_ring_tensors(
+                    torch, context, num_slots=slots, dims=(eff_tokens, eff_width),
+                    dtype=dtype, dtype_name=dtype_name, device=device,
+                )
+                h_res = ones(torch, eff_tokens, streams, streams, dtype=fp32, device=device)
+                h_post = ones(torch, eff_tokens, streams, dtype=fp32, device=device)
+                return wrap_ring_step(
+                    slots, lambda s: op(x_ring[s], h_res, out_ring[s], h_post), retain_outputs=True,
+                )
             x_ring = slice_ring_tensors(
-                torch, context, num_slots=slots, dims=(1, eff_tokens, eff_width), dtype=post_dtype,
-                dtype_name=post_dtype_name, device=device,
+                torch, context, num_slots=slots, dims=(1, eff_tokens, eff_width), dtype=dtype,
+                dtype_name=dtype_name, device=device,
             )
             res_ring = slice_ring_tensors(
                 torch, context, num_slots=slots, dims=(1, eff_tokens, streams, eff_width),
-                dtype=post_dtype, dtype_name=post_dtype_name, device=device,
+                dtype=dtype, dtype_name=dtype_name, device=device,
             )
             post_t = ones(torch, 1, eff_tokens, streams, dtype=fp32, device=device)
             comb_t = ones(torch, 1, eff_tokens, streams, streams, dtype=fp32, device=device)
@@ -738,15 +781,19 @@ def build_ple_lookup(torch: Any, case: Mapping[str, Any], context: Mapping[str, 
     tokens = len(lookup) if lookup else dim_int(shape, "tokens")
     max_id = (max(lookup) + 1) if lookup else tokens
     rows = max(max_id, dim_int(shape, "rows", int(OP_CFG["engram_vocab_default"])))
-    dtype_name = str(case.get("dtype", BFLOAT16)).lower()
+    dtype_name = require_declared_dtype(case).lower()
+    if dtype_name not in DTYPE_NAMES:
+        raise ProfilerUsageError(f"bench_ple_dtype_unsupported: {dtype_name}")
     if "row_bytes" in shape:
         row_bytes = int(shape["row_bytes"])
     elif "width" in shape:
         row_bytes = dim_int(shape, "width") * element_bytes(dtype_name)
+    elif dtype_name == "int8":
+        row_bytes = int(OP_CFG["ple_int8_row_bytes"])
+    elif dtype_name in {"bf16", BFLOAT16}:
+        row_bytes = int(OP_CFG["ple_bf16_row_bytes"])
     else:
-        row_bytes = int(
-            OP_CFG["ple_int8_row_bytes"] if dtype_name == "int8" else OP_CFG["ple_bf16_row_bytes"]
-        )
+        raise ProfilerUsageError(f"bench_ple_row_bytes_missing: {dtype_name} requires row_bytes or width")
     path = str(case.get("path") or case.get("placement") or "hbm")
     record_actual_shape(context, tokens=tokens, row_bytes=row_bytes, width=row_bytes // element_bytes(dtype_name))
     reuse = str(case.get("reuse") or "repeated")
@@ -764,12 +811,7 @@ def build_ple_lookup(torch: Any, case: Mapping[str, Any], context: Mapping[str, 
         shift = slot if reuse == "rotating" else 0
         return [(int(item) + shift) % span for item in base_ids] or [0] * tokens
 
-    def host_index(slot: int) -> Any:
-        values = ids_for(slot)
-        if hasattr(torch, "tensor"):
-            return torch.tensor(values, dtype=getattr(torch, INT64, None), device="cpu")
-        return zeros(torch, tokens, dtype=getattr(torch, INT64, None), device="cpu")
-
+    int64_dt = resolve_case_dtype(torch, {"dtype": INT64})
     if path in {"host_pinned", "uva", "host_dram", "uva_gather", "pinned_h2d"}:
         host_table = zeros(torch, rows, row_bytes, dtype=u8, device="cpu")
         slots = cold_ring_slot_count(case, context, tokens * row_bytes * 2)
@@ -798,7 +840,6 @@ def build_ple_lookup(torch: Any, case: Mapping[str, Any], context: Mapping[str, 
                     case, builder="ple_lookup", upstream_abi="npu_uva_gather",
                     reason="uva_source_requires_pinned_cpu_memory", context=context,
                 )
-            int64_dt = getattr(torch, INT64, None)
             dev_idx = [device_values(torch, ids_for(slot), dtype=int64_dt, device=device)
                        for slot in range(count)]
             return _preallocated_step(
@@ -806,7 +847,10 @@ def build_ple_lookup(torch: Any, case: Mapping[str, Any], context: Mapping[str, 
                 op=gather_op, slots=slots, outputs=dst_ring,
                 operands=lambda slot: (host_table, dev_idx[slot % count]),
             )
-        cpu_idx_ring = [host_index(slot) for slot in range(count)]
+        cpu_idx_ring = [
+            device_values(torch, ids_for(slot), dtype=int64_dt, device="cpu")
+            for slot in range(count)
+        ]
         staged_ring = []
         for _ in range(count):
             staged = zeros(torch, tokens, row_bytes, dtype=u8, device="cpu")
@@ -828,10 +872,7 @@ def build_ple_lookup(torch: Any, case: Mapping[str, Any], context: Mapping[str, 
     )
     count = slots if reuse == "rotating" else 1
     dev_idx_ring = [
-        torch.tensor(
-            ids_for(slot), dtype=getattr(torch, INT64, None), device=device
-        ) if hasattr(torch, "tensor")
-        else zeros(torch, tokens, dtype=getattr(torch, INT64, None), device=device)
+        device_values(torch, ids_for(slot), dtype=int64_dt, device=device)
         for slot in range(count)
     ]
     out_ring = slice_ring_tensors(
@@ -854,7 +895,7 @@ def build_engram_uva_h2d(
     )
     device = device_of(context)
     tokens, width = dims_2d(case)
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     dtype = resolve_case_dtype(torch, case)
     eb = element_bytes(dtype_name)
     record_actual_shape(context, tokens=tokens, width=width, bytes=tokens * width * eb, dtype=dtype_name)
@@ -1014,7 +1055,7 @@ def build_vocab_embedding(
     tokens, width = dims_2d(case)
     eff_tokens, eff_width = _unflatten_vocab_embedding_dims(case, shape, tokens, width)
     vocab = max(2, dim_int(shape, "vocab_size", int(OP_CFG["vocab_size_default"])))
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     extra_rec: dict[str, Any] = {}
     if eff_tokens != tokens:
         extra_rec["eff_tokens"] = eff_tokens
@@ -1189,21 +1230,21 @@ def _binary_ew_builder(
         tokens, width = dims_2d(case)
         record_actual_shape(context, tokens=tokens, width=width)
         dtype = resolve_case_dtype(torch, case)
-        eb = element_bytes(case.get("dtype", "bf16"))
+        eb = element_bytes(require_declared_dtype(case))
         slots = cold_ring_slot_count(
             case, context, tokens * width * eb * int(OP_CFG["binary_io_tensor_count"])
         )
         a_ring = slice_ring_tensors(
             torch, context, num_slots=slots, dims=(tokens, width), dtype=dtype,
-            dtype_name=str(case.get("dtype", "bf16")), device=device,
+            dtype_name=require_declared_dtype(case), device=device,
         )
         b_ring = slice_ring_tensors(
             torch, context, num_slots=slots, dims=(tokens, width), dtype=dtype,
-            dtype_name=str(case.get("dtype", "bf16")), device=device,
+            dtype_name=require_declared_dtype(case), device=device,
         )
         out_ring = slice_ring_tensors(
             torch, context, num_slots=slots, dims=(tokens, width), dtype=dtype,
-            dtype_name=str(case.get("dtype", "bf16")), device=device,
+            dtype_name=require_declared_dtype(case), device=device,
         )
 
         return _preallocated_step(
@@ -1274,17 +1315,22 @@ def build_vector_pack_indices(
         dim_int(shape, "world_size", int(case.get("world_size") or OP_CFG["vector_pack_default_world_size"])),
     )
     interleave = max(1, dim_int(shape, "interleave", 1))
-    dtype_name = str(case.get("dtype") or BFLOAT16).strip() or BFLOAT16
+    dtype_name = require_declared_dtype(case)
     if resolved == "_pack_sorted_candidates" and dtype_name.lower() in {"fp16", "float16", "half"}:
         raise_unmodeled(
             case, builder="vector_pack_indices", upstream_abi=upstream_abi,
             reason="pack_sorted_candidates_score_dtype_unsupported:fp16",
             candidates=candidates, context=context,
         )
-    score_dtype_name = FLOAT32 if dtype_name.lower() in {"fp32", "float32"} else BFLOAT16
-    score_dt = torch_dtype(torch, score_dtype_name) or resolve_case_dtype(torch, case)
+    if dtype_name.lower() not in {"fp32", FLOAT32, "bf16", BFLOAT16}:
+        raise_unmodeled(
+            case, builder="vector_pack_indices", upstream_abi=upstream_abi,
+            reason=f"vector_pack_indices_score_dtype_unsupported:{dtype_name}",
+            candidates=candidates, context=context,
+        )
+    score_dt = resolve_case_dtype(torch, case)
     int32_dt = getattr(torch, INT32, None)
-    eb = element_bytes(score_dtype_name)
+    eb = element_bytes(dtype_name)
     int32_eb = int(OP_CFG["float32_element_bytes"])
     actual_extra: dict[str, Any] = {}
     if "rows" in shape:
@@ -1305,7 +1351,7 @@ def build_vector_pack_indices(
     slots = cold_ring_slot_count(case, context, rows * topk * (eb + int32_eb + int32_eb * 2))
     scores_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=(rows, 1, topk),
-        dtype=score_dt, dtype_name=score_dtype_name, device=device,
+        dtype=score_dt, dtype_name=dtype_name, device=device,
     )
     indices_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=(rows, 1, topk),
@@ -1343,6 +1389,11 @@ def build_vector_pack_indices(
         )
         programs = min(rows, _vector_pack_core_count(torch, context, extra_mods))
         block = 1 << (topk - 1).bit_length()
+        op_args = vars(op).get("arg_names", ())
+        visible_args: tuple[Any, ...] = ()
+        if "visible_lengths_ptr" in op_args:
+            visible_lengths = device_values(torch, [topk] * rows, dtype=int32_dt, device=device)
+            visible_args = (visible_lengths,)
 
         def _run_prepare(slot: int) -> Any:
             ind, scr, keys, vals = indices_ring[slot], scores_ring[slot], keys_ring[slot], vals_ring[slot]
@@ -1350,7 +1401,7 @@ def build_vector_pack_indices(
             i_c = int(ind.stride(-1)) if callable(getattr(ind, "stride", None)) else 1
             s_r = int(scr.stride(0)) if callable(getattr(scr, "stride", None)) else topk
             s_c = int(scr.stride(-1)) if callable(getattr(scr, "stride", None)) else 1
-            op[(programs,)](ind, scr, keys, vals, rows, i_r, i_c, s_r, s_c, topk, block)
+            op[(programs,)](ind, scr, keys, vals, rows, i_r, i_c, s_r, s_c, topk, block, *visible_args)
             return keys, vals
 
         return wrap_ring_step(slots, _run_prepare, retain_outputs=True)
@@ -1417,7 +1468,7 @@ def build_vector_pack_indices(
         log_block = topk.bit_length() - 1
         score_bits = int(
             OP_CFG["vector_pack_score_bits_fp32"]
-            if score_dtype_name == FLOAT32
+            if dtype_name.lower() in {"fp32", FLOAT32}
             else OP_CFG["vector_pack_score_bits_bf16"]
         )
         programs = min(rows, cores)
@@ -1464,7 +1515,7 @@ def build_strided_gather(
     )
     device, shape = device_of(context), shape_of(case)
     dtype = resolve_case_dtype(torch, case)
-    eb = element_bytes(case.get("dtype", "bf16"))
+    eb = element_bytes(require_declared_dtype(case))
     if "length" in shape:
         tokens = dim_int(shape, "length")
         row_bytes = dim_int(shape, "row_bytes", int(OP_CFG["gather_row_bytes"]))
@@ -1481,11 +1532,11 @@ def build_strided_gather(
     slots = cold_ring_slot_count(case, context, (rows + tokens) * width * eb)
     src = slice_ring_tensors(
         torch, context, num_slots=slots, dims=(rows, width), dtype=dtype,
-        dtype_name=str(case.get("dtype", "bf16")), device=device,
+        dtype_name=require_declared_dtype(case), device=device,
     )
     out_ring = slice_ring_tensors(
         torch, context, num_slots=slots, dims=(tokens, width), dtype=dtype,
-        dtype_name=str(case.get("dtype", "bf16")), device=device,
+        dtype_name=require_declared_dtype(case), device=device,
     )
     idx = (
         torch.tensor(
@@ -1507,13 +1558,19 @@ def build_strided_gather(
 def build_dtype_cast(
     torch: Any, case: Mapping[str, Any], context: Mapping[str, Any]
 ) -> Callable[[], Any]:
+    src_name = require_declared_dtype(case)
+    dst_raw = case.get("output_dtype")
+    dtypes = case.get("dtypes")
+    if dst_raw is None and isinstance(dtypes, Mapping):
+        dst_raw = dtypes.get("output")
+    if not isinstance(dst_raw, str) or not dst_raw.strip():
+        raise ProfilerUsageError("bench_output_dtype_missing: dtype_cast requires explicit output_dtype")
+    dst_name = dst_raw.strip()
     require_npu_surface(torch, case, context, builder="dtype_cast", upstream_abi="aclnnCast")
     device = device_of(context)
     tokens, width = dims_2d(case)
-    src_name = str(case.get("dtype") or "bf16").strip() or "bf16"
     src_dt = resolve_case_dtype(torch, case)
-    dst_name = str(case.get("output_dtype", FLOAT32))
-    dst_dt = torch_dtype(torch, dst_name)
+    dst_dt = resolve_case_dtype(torch, {"dtype": dst_name})
     record_actual_shape(context, tokens=tokens, width=width, dtype=src_name, output_dtype=dst_name)
     slots = cold_ring_slot_count(
         case, context, tokens * width * (element_bytes(src_name) + element_bytes(dst_name))
@@ -1537,7 +1594,7 @@ def build_tensor_copy(
     )
     device = device_of(context)
     tokens, width = dims_2d(case)
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     record_actual_shape(context, tokens=tokens, width=width, dtype=dtype_name)
     dtype = resolve_case_dtype(torch, case)
     eb = element_bytes(dtype_name)
@@ -1561,7 +1618,7 @@ def build_tensor_fill(
     )
     device = device_of(context)
     tokens, width = dims_2d(case)
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     record_actual_shape(context, tokens=tokens, width=width, dtype=dtype_name)
     dtype = resolve_case_dtype(torch, case)
     eb = element_bytes(dtype_name)
@@ -1589,7 +1646,7 @@ def build_tensor_pad(
     device = device_of(context)
     tokens, width = dims_2d(case)
     pad_w = int(OP_CFG["pad_width_default"])
-    dtype_name = str(case.get("dtype") or "bf16").strip() or "bf16"
+    dtype_name = require_declared_dtype(case)
     record_actual_shape(context, tokens=tokens, width=width, pad_width=pad_w, dtype=dtype_name)
     dtype = resolve_case_dtype(torch, case)
     eb = element_bytes(dtype_name)
@@ -1610,15 +1667,15 @@ def build_index_add(
     rows = max(1, dim_int(shape, "rows", tokens))
     record_actual_shape(context, tokens=tokens, width=width, rows=rows)
     dtype = resolve_case_dtype(torch, case)
-    eb = element_bytes(case.get("dtype", "bf16"))
+    eb = element_bytes(require_declared_dtype(case))
     slots = cold_ring_slot_count(case, context, (rows + tokens) * width * eb)
     dst = slice_ring_tensors(
         torch, context, num_slots=slots, dims=(rows, width), dtype=dtype,
-        dtype_name=str(case.get("dtype", "bf16")), device=device,
+        dtype_name=require_declared_dtype(case), device=device,
     )
     src = slice_ring_tensors(
         torch, context, num_slots=slots, dims=(tokens, width), dtype=dtype,
-        dtype_name=str(case.get("dtype", "bf16")), device=device,
+        dtype_name=require_declared_dtype(case), device=device,
     )
     contention = str(case.get("contention") or "")
     if contention == "shared_cacheline":
@@ -1730,9 +1787,11 @@ RECURRENT_MHC_BUILDERS: dict[str, Callable[..., Callable[[], Any]]] = {
     ),
     "hc_pre": _mhc_builder(
         builder="hc_pre", upstream_abi="aclnnHcPre",
-        candidates=("npu_hc_pre_v2", "npu_hc_pre_v3", "npu_hc_pre", "hc_pre"),
+        candidates=("npu_hc_pre_v2", "npu_hc_pre_v3", "npu_hc_pre", "hc_pre", "npu_mhc_pre"),
     ),
-    "hc_post": _mhc_builder(builder="hc_post", upstream_abi="aclnnHcPost", candidates=("npu_hc_post", "hc_post")),
+    "hc_post": _mhc_builder(
+        builder="hc_post", upstream_abi="aclnnHcPost", candidates=("npu_hc_post", "hc_post", "npu_mhc_post"),
+    ),
     "hc_combine_norm": _mhc_builder(
         builder="hc_combine_norm", upstream_abi="_hc_combine_norm_kernel",
         candidates=("hc_combine_norm", "qwen4_exp_ascend_hc_combine_norm", "_hc_combine_norm_kernel"),

@@ -54,8 +54,8 @@ enum {
     MSIM_COMP_STRIDE = 3,     /* u64 cells per completion record */
     MSIM_SVC_STRIDE = 3,      /* f64 cells per per-link service record */
     MSIM_MAX_T = 65536,       /* reusable task slots per context */
-    MSIM_MAX_R = 2048,        /* ABI probe wire compatibility constant */
-    MSIM_MAX_RES = 65536,     /* dynamic growable resource-table ceiling */
+    MSIM_MAX_R = 65536,       /* prepared terms and ABI resource ceiling */
+    MSIM_MAX_RES = MSIM_MAX_R,     /* dynamic growable resource-table ceiling */
     MSIM_MAX_U = 128,         /* 36-AIC / 72-AIV and wider owner groups */
     MSIM_MAX_L = 262144,      /* live link cells per context */
     MSIM_MAX_F = 65536,       /* one flow per live link at most */
@@ -108,8 +108,11 @@ enum {
     MSIM_F_CALLBACK = 4,      /* completion needs a Python callback */
     MSIM_F_STOP = 8,          /* observed ``until`` target: stop after it */
     MSIM_F_OCCURRENCE = 16,   /* completion updates occurrence metrics */
-    MSIM_F_EXT_START = 32     /* Python admits the start (allocations) */
+    MSIM_F_EXT_START = 32,    /* Python admits the start (allocations) */
+    MSIM_F_FIRST_SERVICE = 64 /* latency is anchored to first positive service */
 };
+#define MSIM_TASK_FLAGS (MSIM_F_COUPLED | MSIM_F_LATENCY | MSIM_F_CALLBACK \
+    | MSIM_F_STOP | MSIM_F_OCCURRENCE | MSIM_F_EXT_START | MSIM_F_FIRST_SERVICE)
 
 /* Error codes carried by a negative i32[0] plus i32[1]. */
 enum {
@@ -145,6 +148,7 @@ typedef struct {
     int64_t nlink;
     int64_t lstart;
     double start;
+    double first_service;  /* NaN until the first positive service interval */
     double latency;
     double release;
     int32_t flags;
@@ -172,24 +176,44 @@ typedef struct {
     double cap;
     double rate;
     double svc;             /* accumulated ``task.service`` for this link */
+    double interval_rem, interval_svc;
 } msim_link;
 
 typedef struct {
     uint64_t t_start_ns;
     uint64_t t_end_ns;
     uint64_t task_id;
+    uint64_t occ_id;
+    uint64_t pred_task_id;
+    double work_done;
     uint32_t pipe_id;
     uint32_t owner_id;
     uint16_t kind;
     uint16_t reason_code;
-    double work_done;
+    uint16_t stage_id;
+    uint8_t phase_and_slot;
+    uint8_t sync_kind;
 } msim_obs;
+typedef msim_obs msim_obs_t;
+typedef struct { double start, end; } msim_obs_clock;
+typedef struct { msim_obs rec; msim_obs_clock clock; } msim_obs_pending;
+enum { MSIM_OBS_OFF, MSIM_OBS_ARCHETYPE_REP, MSIM_OBS_ALL };
+enum {
+    MSIM_SYNC_NONE, MSIM_SYNC_HARD_EVENT_SET_WAIT_FLAG, MSIM_SYNC_FFTS_CROSS_CORE,
+    MSIM_SYNC_STARS_EVENT_SYNC, MSIM_SYNC_NOTIFY_RECORD_WAIT, MSIM_SYNC_AICPU_TO_DEVICE,
+    MSIM_SYNC_BARRIER
+};
+#define MSIM_OBS_MAX_RECORDS ((16u * 1024u * 1024u) / 64u)
+_Static_assert(sizeof(msim_obs_t) == 64, "msim_obs_t size");
+_Static_assert(offsetof(msim_obs_t, work_done) == 40, "msim_obs_t.work_done");
+_Static_assert(offsetof(msim_obs_t, sync_kind) == 63, "msim_obs_t.sync_kind");
 
 typedef struct {
     double rate;
     int32_t units;
     int32_t policy;
     int32_t mode;           /* branch used for the binary64 accumulation order */
+    double interval_busy, interval_serv;
 } msim_res;
 
 typedef struct { int32_t res; int32_t link; double amount; } msim_coef;
@@ -199,6 +223,8 @@ typedef struct { double cap; int32_t start, count; } msim_slot;
 typedef struct { int32_t flow, pstart, plen; double amount; } msim_row;
 
 typedef struct msim_ctx {
+    double interval_t0, interval_last;
+    bool interval_open;
     uint32_t magic;
     int32_t alive;
     msim_res *res;
@@ -231,7 +257,7 @@ typedef struct msim_ctx {
     int32_t pending_hold;     /* preserve admission hold across B_OUTPUT */
     /* Task slots: fixed cap, free list, append-only link cells. */
     msim_task *task;
-    int32_t task_cap, live_n;
+    int32_t task_cap, task_alloc, live_n;
     int32_t *free;
     int32_t free_n, free_cap;
     msim_link *link;
@@ -258,7 +284,8 @@ typedef struct msim_ctx {
     int32_t sn, s_cap;
     int32_t *sfree;
     int32_t sfree_n, sfree_cap;
-    /* Scratch sized once from the documented structural caps. */
+    /* Scratch grown to the submitted/live shape. */
+    int32_t index_cap, coupled_cap;
     int32_t *idx;
     int32_t *gid;
     int32_t *rep;
@@ -295,7 +322,12 @@ typedef struct msim_ctx {
     int32_t own_cap;          /* grown owner/entry scratch capacity */
     /* Caller-owned observation buffer (non-owning pointer, never freed). */
     msim_obs *obs_buf;
-    uint32_t obs_cap, obs_count, obs_overflow;
+    msim_obs_clock *obs_clocks;
+    msim_obs_pending *obs_pending;
+    size_t obs_cap, obs_count, obs_emitted, obs_overflow;
+    size_t obs_pending_count, obs_cursor, obs_budget;
+    int32_t obs_pending_cap;
+    uint8_t obs_mode;
     /* Prepared-terms epoch solver tables (owned by ctx). */
     void *pt_rows;
     void *pt_progs;
@@ -334,6 +366,52 @@ static double msim_ulp(double x)
     return DBL_MAX - nextafter(DBL_MAX, 0.0);
 }
 
+/* Incremental form of CPython math.fsum. Non-overlapping binary64 partials
+ * fit in 64 cells across the full finite exponent range (including subnormals).
+ * A non-finite intermediate or exhausted partial array fails the solve. */
+#define MSIM_FSUM_PARTIALS 64
+typedef struct { double partial[MSIM_FSUM_PARTIALS]; int32_t count; } msim_sum;
+
+static bool msim_sum_add(msim_sum *sum, double x)
+{
+    int32_t i, n = 0;
+    for (i = 0; i < sum->count; i++) {
+        double y = sum->partial[i], hi, lo;
+        if (fabs(x) < fabs(y)) { double swap = x; x = y; y = swap; }
+        hi = x + y;
+        lo = y - (hi - x);
+        if (lo != 0.0) sum->partial[n++] = lo;
+        x = hi;
+    }
+    if (!isfinite(x)) return false;
+    if (x != 0.0) {
+        if (n >= MSIM_FSUM_PARTIALS) return false;
+        sum->partial[n++] = x;
+    }
+    sum->count = n;
+    return true;
+}
+
+static double msim_sum_value(const msim_sum *sum)
+{
+    int32_t n = sum->count;
+    double hi, lo = 0.0;
+    if (n == 0) return 0.0;
+    hi = sum->partial[--n];
+    while (n > 0) {
+        double x = hi, y = sum->partial[--n];
+        hi = x + y;
+        lo = y - (hi - x);
+        if (lo != 0.0) break;
+    }
+    if (n > 0 && ((lo < 0.0 && sum->partial[n - 1] < 0.0)
+               || (lo > 0.0 && sum->partial[n - 1] > 0.0))) {
+        double y = lo * 2.0, x = hi + y;
+        if (y == x - hi) hi = x;
+    }
+    return hi;
+}
+
 static double msim_min(double a, double b) { return a <= b ? a : b; }
 
 /* Overflow-free ``idx + len <= cap`` for non-negative values. */
@@ -342,7 +420,7 @@ static bool msim_fits(size_t idx, size_t len, size_t cap)
     return idx <= cap && len <= cap - idx;
 }
 
-static bool msim_grow(void **block, int32_t *cap, int32_t need, size_t elem)
+static bool msim_grow_raw(void **block, int32_t *cap, int32_t need, size_t elem)
 {
     int32_t target;
     void *next;
@@ -353,13 +431,39 @@ static bool msim_grow(void **block, int32_t *cap, int32_t need, size_t elem)
         if (target > 0x3fffffff) { target = need; break; }
         target *= 2;
     }
-    if ((size_t)target > (size_t)-1 / elem) return false;
+    if (elem == 0 || (size_t)target > SIZE_MAX / elem) return false;
     next = realloc(*block, (size_t)target * elem);
     if (next == NULL) return false;
     *block = next;
     *cap = target;
     return true;
 }
+
+/* Use a genuine void * temporary for realloc and assign through the actual
+ * pointer type. Casting T ** to void ** would violate strict aliasing. */
+#define MSIM_GROW_TYPED(type, suffix)                                            \
+    static inline bool msim_grow_##suffix(type **block, int32_t *cap, int32_t need,        \
+                                   size_t elem)                                 \
+    {                                                                            \
+        void *next = *block;                                                     \
+        if (!msim_grow_raw(&next, cap, need, elem)) return false;                 \
+        *block = next;                                                           \
+        return true;                                                             \
+    }
+MSIM_GROW_TYPED(int32_t, i32)
+MSIM_GROW_TYPED(uint32_t, u32)
+MSIM_GROW_TYPED(double, f64)
+MSIM_GROW_TYPED(msim_res, res)
+MSIM_GROW_TYPED(msim_link, link)
+MSIM_GROW_TYPED(msim_task, task)
+MSIM_GROW_TYPED(msim_obs_pending, obs)
+#undef MSIM_GROW_TYPED
+#define msim_grow(block, cap, need, elem) _Generic((block),                       \
+    void **: msim_grow_raw, int32_t **: msim_grow_i32, uint32_t **: msim_grow_u32,  \
+    double **: msim_grow_f64, msim_res **: msim_grow_res,                         \
+    msim_link **: msim_grow_link, msim_task **: msim_grow_task,                    \
+    msim_obs_pending **: msim_grow_obs)(                                         \
+        (block), (cap), (need), (elem))
 
 static void *msim_zalloc(size_t count, size_t elem)
 {
@@ -405,7 +509,7 @@ static int32_t msim_edge_alloc(msim_ctx *c)
 
 static bool msim_edge_push_free(msim_ctx *c, int32_t edge_idx)
 {
-    if (!msim_grow((void **)&c->sfree, &c->sfree_cap, c->sfree_n + 1, sizeof(int32_t)))
+    if (!msim_grow(&c->sfree, &c->sfree_cap, c->sfree_n + 1, sizeof(int32_t)))
         return false;
     c->sfree[c->sfree_n++] = edge_idx;
     return true;
@@ -560,7 +664,7 @@ static bool msim_res_reserve(msim_ctx *c, int32_t need)
     uint32_t *efifo, *ecoef, *emode, *eseen, *ecomp, *eord;
     msim_ubits *nhot;
     if (need < 0 || need > MSIM_MAX_RES) return false;
-    if (!msim_grow((void **)&c->res, &c->res_cap, need, sizeof(msim_res)))
+    if (!msim_grow(&c->res, &c->res_cap, need, sizeof(msim_res)))
         return false;
     if (need <= old_cap) return true;
     target = old_cap > 0 ? old_cap : 64;
@@ -701,53 +805,93 @@ static void msim_ctx_release(msim_ctx *c)
     free(c->coef); free(c->flow); free(c->entry); free(c->slot); free(c->row);
     free(c->slot_rem); free(c->slot_slope); free(c->slot_bounds);
     free(c->ohead); free(c->onext); free(c->oslot);
+    free(c->obs_clocks); free(c->obs_pending);
     free(c->pt_rows); free(c->pt_progs); free(c->pt_terms);
     free(c->pt_dels); free(c->pt_ctrs);
     memset(c, 0, sizeof *c);
     free(c);
 }
 
-/* One-time allocation of the bounded solver workspace. */
+/* Grow reusable task slots without changing existing slot numbers. */
+static bool msim_tasks_reserve(msim_ctx *c, int32_t need)
+{
+    int32_t i;
+    if (need <= c->task_cap) return true;
+    if (need > MSIM_MAX_T
+        || !msim_grow(&c->task, &c->task_alloc, need, sizeof(msim_task))
+        || !msim_grow(&c->free, &c->free_cap, c->task_alloc, sizeof(int32_t))) return false;
+    /* Keep the existing free stack on top so a grow preserves reuse ordering. */
+    memmove(c->free + c->task_alloc - c->task_cap, c->free,
+            (size_t)c->free_n * sizeof(int32_t));
+    for (i = c->task_cap; i < c->task_alloc; i++) {
+        c->task[i].state = 2;
+        c->task[i].link_block = -1;
+        c->task[i].link_block_len = 0;
+        c->task[i].act_slot = -1;
+        c->free[i - c->task_cap] = i;
+    }
+    c->free_n += c->task_alloc - c->task_cap;
+    c->task_cap = c->task_alloc;
+    return true;
+}
+
+#define MSIM_RESERVE_CELL(field, type)                                           \
+    do {                                                                         \
+        type *next = realloc(c->field, (size_t)target * sizeof(type));             \
+        if (next == NULL) return false;                                          \
+        c->field = next;                                                         \
+    } while (0)
+
+static int32_t msim_scratch_target(int32_t cap, int32_t need)
+{
+    int32_t target = cap > 0 ? cap : 256;
+    while (target < need) target *= 2;
+    return target;
+}
+
+static bool msim_index_reserve(msim_ctx *c, int32_t need)
+{
+    int32_t target;
+    if (need <= c->index_cap) return true;
+    if (need > MSIM_MAX_L) return false;
+    target = msim_scratch_target(c->index_cap, need);
+    MSIM_RESERVE_CELL(idx, int32_t);
+    MSIM_RESERVE_CELL(gid, int32_t);
+    MSIM_RESERVE_CELL(rep, int32_t);
+    MSIM_RESERVE_CELL(pend, int32_t);
+    MSIM_RESERVE_CELL(surv, int32_t);
+    MSIM_RESERVE_CELL(over, double);
+    MSIM_RESERVE_CELL(active, bool);
+    c->index_cap = target;
+    return true;
+}
+
+static bool msim_coupled_reserve(msim_ctx *c, int32_t need)
+{
+    int32_t target;
+    if (need <= c->coupled_cap) return true;
+    if (need > MSIM_MAX_COEF) return false;
+    target = msim_scratch_target(c->coupled_cap, need);
+    MSIM_RESERVE_CELL(coef, msim_coef);
+    MSIM_RESERVE_CELL(coef_next, int32_t);
+    MSIM_RESERVE_CELL(coef_flow, int32_t);
+    MSIM_RESERVE_CELL(flow, msim_flow);
+    MSIM_RESERVE_CELL(row, msim_row);
+    MSIM_RESERVE_CELL(ohead, int32_t);
+    c->coupled_cap = target;
+    return true;
+}
+#undef MSIM_RESERVE_CELL
+
 static bool msim_ctx_scratch(msim_ctx *c)
 {
-    c->coef = (msim_coef *)msim_zalloc((size_t)MSIM_MAX_COEF, sizeof(msim_coef));
-    c->coef_next = (int32_t *)msim_zalloc((size_t)MSIM_MAX_COEF, sizeof(int32_t));
-    c->coef_flow = (int32_t *)msim_zalloc((size_t)MSIM_MAX_COEF, sizeof(int32_t));
-    c->flow = (msim_flow *)msim_zalloc((size_t)MSIM_MAX_F, sizeof(msim_flow));
-    c->entry = NULL;
-    c->slot = NULL;
-    c->slot_rem = NULL;
-    c->slot_slope = NULL;
-    c->slot_bounds = NULL;
-    c->changed = NULL;
-    c->slot_cap = 0;
-    c->row = (msim_row *)msim_zalloc((size_t)MSIM_MAX_MROW, sizeof(msim_row));
-    c->ohead = (int32_t *)msim_zalloc((size_t)MSIM_MAX_F, sizeof(int32_t));
-    c->onext = NULL;
-    c->oslot = NULL;
-    c->idx = (int32_t *)msim_zalloc((size_t)MSIM_MAX_L, sizeof(int32_t));
-    c->gid = (int32_t *)msim_zalloc((size_t)MSIM_MAX_L, sizeof(int32_t));
-    c->rep = (int32_t *)msim_zalloc((size_t)MSIM_MAX_L, sizeof(int32_t));
-    c->pend = (int32_t *)msim_zalloc((size_t)MSIM_MAX_L, sizeof(int32_t));
-    c->surv = (int32_t *)msim_zalloc((size_t)MSIM_MAX_L, sizeof(int32_t));
-    c->fifo_first = NULL;
-    c->uhead = (int32_t *)msim_zalloc((size_t)MSIM_MAX_U, sizeof(int32_t));
-    c->unext = NULL;
-    c->uflow = NULL;
-    c->uamt = NULL;
-    c->over = (double *)msim_zalloc((size_t)MSIM_MAX_L, sizeof(double));
-    c->remu = (double *)msim_zalloc((size_t)MSIM_MAX_U, sizeof(double));
-    c->bounds = (double *)msim_zalloc((size_t)MSIM_MAX_U, sizeof(double));
-    c->slope = (double *)msim_zalloc((size_t)MSIM_MAX_U, sizeof(double));
-    c->active = (bool *)msim_zalloc((size_t)MSIM_MAX_L, sizeof(bool));
-    c->active2 = (bool *)msim_zalloc((size_t)MSIM_MAX_U, sizeof(bool));
-    c->task = (msim_task *)msim_zalloc((size_t)MSIM_MAX_T, sizeof(msim_task));
-    c->task_cap = MSIM_MAX_T;
-    return c->coef && c->coef_next && c->coef_flow && c->flow && c->row && c->ohead
-        && c->idx && c->gid && c->rep && c->pend
-        && c->surv && c->uhead && c->over
-        && c->remu && c->bounds && c->slope
-        && c->active && c->active2 && c->task;
+    c->uhead = msim_zalloc(MSIM_MAX_U, sizeof(int32_t));
+    c->remu = msim_zalloc(MSIM_MAX_U, sizeof(double));
+    c->bounds = msim_zalloc(MSIM_MAX_U, sizeof(double));
+    c->slope = msim_zalloc(MSIM_MAX_U, sizeof(double));
+    c->active2 = msim_zalloc(MSIM_MAX_U, sizeof(bool));
+    return c->uhead && c->remu && c->bounds && c->slope && c->active2
+        && msim_tasks_reserve(c, 256) && msim_index_reserve(c, 512);
 }
 
 #endif /* MSIM_ENGINE_ACCEL_CORE_H */

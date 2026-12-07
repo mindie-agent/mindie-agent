@@ -31,14 +31,19 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from typing import TypedDict
 from dataclasses import replace
-from functools import cache
 from pathlib import Path
-from typing import Any
 
-from mindie_agent.sim.catalog.config import _int, _require, flatten_config
+from mindie_agent.sim.schema.json_wire import normalize_json_object
+from mindie_agent.sim.schema.json_wire import wire_required_integer
+from mindie_agent.sim.schema.json_wire import wire_array, wire_integer, wire_number
+from mindie_agent.sim.ir.total_values import JsonValue
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.catalog.config import _int
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec, merge_source
 
@@ -62,29 +67,35 @@ KIMI_DSPARK_GQA_KV_HEADS = 16
 KIMI_DSPARK_GQA_HEAD_DIM = 64
 KIMI_DSPARK_PP_CAPABILITY = (1, 2, 4, 8, 16)
 KIMI_DEFAULT_VOCAB_SIZE = 163840
-KIMI_DSPARK_MLA_SOURCE: dict[str, str] = {
-    "repository": "vllm-project/vllm-ascend",
-    "revision": "405617bae227fe5b097ff163efaa60bb7f22c698",
-    "relative_path": "vllm_ascend/models/kimi_k3/kimi_k3_dspark.py",
-    "source_sha256": "6af8077aab72054aca0df8d3dd97e1ece568acd4c32976015e30b9f61f0a63d6",
-}
-KIMI_DSPARK_GQA_SOURCE: dict[str, str] = {
-    "repository": "vllm-project/vllm-ascend",
-    "revision": "405617bae227fe5b097ff163efaa60bb7f22c698",
-    "relative_path": "vllm_ascend/models/qwen3_dspark.py",
-    "source_sha256": "62d27df987013fc808b3d03a0730056e1a37f941790ad8299c090f2e3ef48d38",
-}
+KIMI_DSPARK_MLA_SOURCE: dict[str, str] = SourceRef(
+    repository="vllm-project/vllm-ascend",
+    revision="405617bae227fe5b097ff163efaa60bb7f22c698",
+    relative_path="vllm_ascend/models/kimi_k3/kimi_k3_dspark.py",
+    source_sha256="6af8077aab72054aca0df8d3dd97e1ece568acd4c32976015e30b9f61f0a63d6",
+).to_dict()
+KIMI_DSPARK_GQA_SOURCE: dict[str, str] = SourceRef(
+    repository="vllm-project/vllm-ascend",
+    revision="405617bae227fe5b097ff163efaa60bb7f22c698",
+    relative_path="vllm_ascend/models/qwen3_dspark.py",
+    source_sha256="62d27df987013fc808b3d03a0730056e1a37f941790ad8299c090f2e3ef48d38",
+).to_dict()
 
 
-@cache
-def _external_dspark_config(filename: str) -> Mapping[str, Any]:
+class _KimiActivation(TypedDict):
+    ffn_activation: str
+    activation_situ_beta: float
+    activation_situ_linear_beta: Slot[float]
+
+
+def _external_dspark_config(filename: str) -> Mapping[str, JsonValue]:
     path = Path(__file__).resolve().parent.parent / "_data" / "model_configs" / filename
     if not path.is_file():
         return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+    declared: JsonValue = json.loads(path.read_text(encoding="utf-8"))
+    return normalize_json_object(declared)
 
 
-def _dspark_block5_causal(c: Mapping[str, Any], config: Mapping[str, Any]) -> bool:
+def _dspark_block5_causal(c: Mapping[str, JsonValue], config: Mapping[str, JsonValue]) -> bool:
     if "full_attention_causal" in c:
         return bool(c.get("full_attention_causal", False))
     if "full_attention_causal" in config:
@@ -96,10 +107,11 @@ def _dspark_block5_causal(c: Mapping[str, Any], config: Mapping[str, Any]) -> bo
     return bool(companion.get("full_attention_causal", False))
 
 
-def _kimi_plans(config: Mapping[str, Any]) -> list[LayerPlan]:
-    c, _, _ = flatten_config(config)
-    h = int(_require(c, "hidden_size"))
-    layers = int(_require(c, "num_hidden_layers"))
+def _kimi_plans(config: Mapping[str, JsonValue]) -> list[LayerPlan]:
+    text = config.get("text_config")
+    c = {**config, **text} if isinstance(text, dict) else dict(config)
+    h = wire_required_integer(c, "hidden_size")
+    layers = wire_required_integer(c, "num_hidden_layers")
     experts = _int(c, "num_experts")
     top_k = _int(c, "num_experts_per_token", _int(c, "num_experts_per_tok"))
     moe_i = _int(c, "moe_intermediate_size")
@@ -110,11 +122,12 @@ def _kimi_plans(config: Mapping[str, Any]) -> list[LayerPlan]:
     if latent <= 0:
         raise ModelingError(f"model_config_kimi_latent_invalid:{latent}")
     latent = 0 if latent == h else latent
+    latent_norm_position = "post" if latent and c.get("latent_moe_use_norm", False) else "none"
     linear = c.get("linear_attn_config")
-    if not isinstance(linear, Mapping):
+    if not isinstance(linear, dict):
         raise ModelingError("model_config_kimi_linear_attn_missing")
-    full_one_based = {int(v) for v in linear.get("full_attn_layers", ())}
-    kda_one_based = {int(v) for v in linear.get("kda_layers", ())}
+    full_one_based = {wire_integer(v, "invalid_native_layer") for v in wire_array(linear.get("full_attn_layers", []), "invalid_full_attn_layers")}
+    kda_one_based = {wire_integer(v, "invalid_native_layer") for v in wire_array(linear.get("kda_layers", []), "invalid_kda_layers")}
     if not full_one_based and not kda_one_based:
         raise ModelingError("model_config_kimi_attention_layers_missing")
     if full_one_based and kda_one_based and full_one_based & kda_one_based:
@@ -126,30 +139,30 @@ def _kimi_plans(config: Mapping[str, Any]) -> list[LayerPlan]:
     kda_zero = set(range(layers)) - full_zero
     if any(v < 0 or v >= layers for v in full_zero | kda_zero):
         raise ModelingError("model_config_kimi_native_layer_out_of_range")
-    heads = int(_require(c, "num_attention_heads"))
-    kv_heads = int(_require(c, "num_key_value_heads"))
-    q_rank = int(_require(c, "q_lora_rank"))
-    kv_rank = int(_require(c, "kv_lora_rank"))
-    qk_nope = int(_require(c, "qk_nope_head_dim"))
-    rope = int(_require(c, "qk_rope_head_dim"))
-    v_dim = int(_require(c, "v_head_dim"))
+    heads = wire_required_integer(c, "num_attention_heads")
+    kv_heads = wire_required_integer(c, "num_key_value_heads")
+    q_rank = wire_required_integer(c, "q_lora_rank")
+    kv_rank = wire_required_integer(c, "kv_lora_rank")
+    qk_nope = wire_required_integer(c, "qk_nope_head_dim")
+    rope = wire_required_integer(c, "qk_rope_head_dim")
+    v_dim = wire_required_integer(c, "v_head_dim")
     gate_lower_bound = linear.get("gate_lower_bound")
     if gate_lower_bound is not None:
         if isinstance(gate_lower_bound, bool) or not isinstance(gate_lower_bound, (int, float)):
             raise ModelingError("model_config_kimi_gate_lower_bound_must_be_numeric")
         gate_lower_bound = float(gate_lower_bound)
-    kda_heads = int(linear.get("num_heads", 0) or 0)
-    kda_dim = int(linear.get("head_dim", 0) or 0)
-    conv_k = int(linear.get("short_conv_kernel_size", 4) or 4)
+    kda_heads = wire_integer(linear.get("num_heads", 0) or 0, "invalid_linear_attention_dimension")
+    kda_dim = wire_integer(linear.get("head_dim", 0) or 0, "invalid_linear_attention_dimension")
+    conv_k = wire_integer(linear.get("short_conv_kernel_size", 4) or 4, "invalid_linear_attention_dimension")
     if kda_heads <= 0 or kda_dim <= 0:
         raise ModelingError("model_config_kimi_kda_heads_missing")
     conv_width = 3 * kda_heads * kda_dim
-    activation = {
+    activation: _KimiActivation = {
         "ffn_activation": str(c.get("hidden_act", "silu")),
-        "activation_situ_beta": float(c.get("activation_situ_beta", 1.0)),
+        "activation_situ_beta": wire_number(c.get("activation_situ_beta", 1.0), "invalid_activation_situ_beta"),
         "activation_situ_linear_beta": (
-            None if c.get("activation_situ_linear_beta") is None
-            else float(c["activation_situ_linear_beta"])),
+            Slot.of(wire_number(c["activation_situ_linear_beta"], "invalid_activation_situ_linear_beta"))
+            if c.get("activation_situ_linear_beta") is not None else EMPTY_SLOT),
     }
     router_mode = str(c.get("moe_router_activation_func", c.get("scoring_func", "sigmoid")))
     router_norm_topk = bool(c.get("moe_renormalize", c.get("norm_topk_prob", False)))
@@ -158,7 +171,7 @@ def _kimi_plans(config: Mapping[str, Any]) -> list[LayerPlan]:
     # Kimi K3 keeps the DeepSeek noaux_tc selection chain (sigmoid scores,
     # FP32 correction bias, group Top2/TopK, unbiased gather and routed scale).
     noaux_tc = str(c.get("topk_method", "")) == "noaux_tc"
-    scaling = float(c.get("routed_scaling_factor") or 1.0)
+    scaling = wire_number(c.get("routed_scaling_factor") or 1.0, "invalid_routed_scaling_factor")
     plans: list[LayerPlan] = []
     for index in range(layers):
         ffn = "dense" if index < dense_first else "moe"
@@ -172,7 +185,7 @@ def _kimi_plans(config: Mapping[str, Any]) -> list[LayerPlan]:
                 moe_intermediate_size=moe_i if ffn == "moe" else 0,
                 num_shared_experts=shared if ffn == "moe" else 0,
                 expert_latent_size=latent if ffn == "moe" else 0,
-                expert_latent_norm_position="post" if c.get("latent_moe_use_norm", False) else "none",
+                expert_latent_norm_position=latent_norm_position if ffn == "moe" else "none",
                 router_input_size=h,
                 shared_intermediate_size=shared * moe_i if ffn == "moe" else 0,
                 router_mode=router_mode,
@@ -191,7 +204,7 @@ def _kimi_plans(config: Mapping[str, Any]) -> list[LayerPlan]:
                 conv_kernel=conv_k, conv_width=conv_width,
                 recurrent_state_elements=kda_heads * kda_dim * kda_dim,
                 recurrent_state_dtype="fp32",
-                kda_gate_lower_bound=gate_lower_bound,
+                kda_gate_lower_bound=Slot.of(gate_lower_bound) if gate_lower_bound is not None else EMPTY_SLOT,
                 conv_state_elements=conv_width * (conv_k - 1),
                 conv_state_dtype="bf16",
                 state_bytes=float(kda_heads * kda_dim * kda_dim * KDA_STATE_DTYPE_BYTES
@@ -219,7 +232,7 @@ def _kimi_plans(config: Mapping[str, Any]) -> list[LayerPlan]:
                 moe_intermediate_size=moe_i if ffn == "moe" else 0,
                 num_shared_experts=shared if ffn == "moe" else 0,
                 expert_latent_size=latent if ffn == "moe" else 0,
-                expert_latent_norm_position="post" if c.get("latent_moe_use_norm", False) else "none",
+                expert_latent_norm_position=latent_norm_position if ffn == "moe" else "none",
                 router_input_size=h,
                 shared_intermediate_size=shared * moe_i if ffn == "moe" else 0,
                 router_mode=router_mode,
@@ -234,41 +247,42 @@ def _kimi_plans(config: Mapping[str, Any]) -> list[LayerPlan]:
                 kv_owner_layer_id=index, **activation,
             ))
     from .paired_sfa import sparse_plans
-    return sparse_plans(c, plans)
+    lower: Callable[[Mapping[str, JsonValue], list[LayerPlan]], list[LayerPlan]] = sparse_plans
+    return lower(c, plans)
 
 
 def kimi_dspark_for_checkpoint(
     model: ModelSpec, checkpoint_id: str,
-) -> DraftSpec | None:
+) -> Slot[DraftSpec]:
     """Use the selected companion's MLA geometry on both K3 targets."""
     if not any(plan.mla_qkv_a_gate_fused for plan in model.layer_plans):
-        return None
+        return EMPTY_SLOT
     companion = _external_dspark_config("kimi-k3-dspark-block5.json")
-    c = {
-        "hidden_size": int(companion["hidden_size"]),
-        "vocab_size": int(companion["vocab_size"]),
+    c: dict[str, JsonValue] = {
+        "hidden_size": wire_integer(companion["hidden_size"], "invalid_hidden_size"),
+        "vocab_size": wire_integer(companion["vocab_size"], "invalid_vocab_size"),
         "dspark_attention_kind": "mla",
-        "dspark_block_size": int(companion["block_size"]),
-        "dspark_markov_rank": int(companion["markov_rank"]),
+        "dspark_block_size": wire_integer(companion["block_size"], "invalid_block_size"),
+        "dspark_markov_rank": wire_integer(companion["markov_rank"], "invalid_markov_rank"),
         "dspark_target_layer_ids": companion["target_layer_ids"],
         "max_position_embeddings": companion["max_position_embeddings"],
         "full_attention_causal": companion["full_attention_causal"],
     }
     if c["hidden_size"] != model.hidden_size:
         raise ModelingError(f"draft_hidden_size_mismatch:{checkpoint_id}:{model.hidden_size}")
-    draft = _aux_kimi(c, companion).dspark
-    return replace(draft, source=merge_source(draft.source, {"checkpoint_repo": checkpoint_id}))
+    draft = _aux_kimi(c, companion).dspark.value
+    return Slot.of(replace(draft, source=merge_source(dict(draft.source), Slot.of({"checkpoint_repo": checkpoint_id}))))
 
 
-def _aux_kimi(c: Mapping[str, Any], config: Mapping[str, Any]) -> AuxiliarySpec:
+def _aux_kimi(c: Mapping[str, JsonValue], config: Mapping[str, JsonValue]) -> AuxiliarySpec:
     from mindie_agent.sim.catalog.draft_spec import parse_draft_max_position_embeddings
-    h = int(c["hidden_size"])
+    h = wire_integer(c["hidden_size"], "invalid_hidden_size")
     mla_block = c.get("dspark_attention_kind") == "mla" or c.get("dspark_block_size") == 5
     draft_max_len = parse_draft_max_position_embeddings(c) or parse_draft_max_position_embeddings(config)
     if mla_block:
         markov = _int(c, "dspark_markov_rank", 256)
-        target_ids = tuple(int(v) for v in (
-            c.get("dspark_target_layer_ids") or (2, 23, 47, 71, 89)))
+        target_ids = tuple(wire_integer(v, "catalog_numeric_value_invalid") for v in (
+            wire_array(c.get("dspark_target_layer_ids") or [2, 23, 47, 71, 89], "invalid_dspark_target_layer_ids")))
         block = _int(c, "dspark_block_size", 5)
         dspark = DraftSpec(
             kind="dspark", layers=KIMI_DSPARK_LAYERS, hidden_size=h,
@@ -290,24 +304,24 @@ def _aux_kimi(c: Mapping[str, Any], config: Mapping[str, Any]) -> AuxiliarySpec:
             base_logits=True, markov_replicated=True,
             noncausal_query_block=not _dspark_block5_causal(c, config),
             pp_capability=KIMI_DSPARK_PP_CAPABILITY,
-            vocab_size=int(c.get("vocab_size", KIMI_DEFAULT_VOCAB_SIZE)),
+            vocab_size=wire_integer(c.get("vocab_size", KIMI_DEFAULT_VOCAB_SIZE), "invalid_vocab_size"),
             num_experts=0, top_k=0,
             max_position_embeddings=draft_max_len,
             source=merge_source(
                 KIMI_DSPARK_MLA_SOURCE,
-                {
+                Slot.of({
                     "kind": "external_kimi_k3_dspark",
                     "independent_context": "true",
                     "context_projection_mode": "mla_prolog",
                     "embedding_owned_on_pp": "true",
-                },
+                }),
             ),
             notes=("external five-layer MLA dense draft; selected via explicit draft mode",),
             independent_context=True,
             context_projection_mode="mla_prolog",
         )
         return AuxiliarySpec(
-            dspark=dspark, external_draft_key="kimi-k3-dspark-block5",
+            dspark=Slot.of(dspark), external_draft_key="kimi-k3-dspark-block5",
             notes=("native K3 num_nextn_predict_layers=0 does not remove selected external DSpark",),
         )
     target_ids = (7, 23, 51, 67, 83)
@@ -327,17 +341,17 @@ def _aux_kimi(c: Mapping[str, Any], config: Mapping[str, Any]) -> AuxiliarySpec:
         target_shared_embedding=True, target_shared_lm_head=True,
         base_logits=True, markov_replicated=True,
         noncausal_query_block=True, pp_capability=KIMI_DSPARK_PP_CAPABILITY,
-        vocab_size=int(c.get("vocab_size", KIMI_DEFAULT_VOCAB_SIZE)),
+        vocab_size=wire_integer(c.get("vocab_size", KIMI_DEFAULT_VOCAB_SIZE), "invalid_vocab_size"),
         num_experts=0, top_k=0,
         max_position_embeddings=draft_max_len,
         source=merge_source(
             KIMI_DSPARK_GQA_SOURCE,
-            {
+            Slot.of({
                 "kind": "external_kimi_k3_dspark",
                 "independent_context": "true",
                 "context_projection_mode": "fused_kv_bank",
                 "dcp_sharded": "false",
-            },
+            }),
         ),
         notes=("external five-layer dense draft; selected via explicit draft mode",),
         independent_context=True,
@@ -345,7 +359,7 @@ def _aux_kimi(c: Mapping[str, Any], config: Mapping[str, Any]) -> AuxiliarySpec:
         dcp_sharded=False,
     )
     return AuxiliarySpec(
-        dspark=dspark, external_draft_key="kimi-k3-dspark",
+        dspark=Slot.of(dspark), external_draft_key="kimi-k3-dspark",
         notes=("native K3 num_nextn_predict_layers=0 does not remove selected external DSpark",),
     )
 
@@ -353,14 +367,16 @@ def _aux_kimi(c: Mapping[str, Any], config: Mapping[str, Any]) -> AuxiliarySpec:
 # --- standard Kimi-K2 / Kimi-VL text bodies --------------------------------
 
 def _standard_kimi_flat(
-    config: Mapping[str, Any],
-) -> tuple[dict[str, Any], Mapping[str, Any] | None]:
+    config: Mapping[str, JsonValue],
+) -> tuple[dict[str, JsonValue], Slot[Mapping[str, JsonValue]]]:
     """Adapter selection is external; text geometry survives nested type tags."""
-    c, _, vision = flatten_config(config)
-    return c, vision
+    text = config.get("text_config")
+    c = {**config, **text} if isinstance(text, dict) else dict(config)
+    vision = config.get("vision_config")
+    return c, Slot.of(vision) if isinstance(vision, dict) else EMPTY_SLOT
 
 
-def _standard_kimi_plans(config: Mapping[str, Any]) -> list[LayerPlan]:
+def _standard_kimi_plans(config: Mapping[str, JsonValue]) -> list[LayerPlan]:
     """K2/VL text body: native DeepSeek MLA + first-dense/modulo MoE schedule."""
     from mindie_agent.sim.catalog.deepseek import _standard_deepseek_plans
 
@@ -368,23 +384,23 @@ def _standard_kimi_plans(config: Mapping[str, Any]) -> list[LayerPlan]:
     return _standard_deepseek_plans(c, packed_input_projection=True)
 
 
-def _aux_standard_kimi(config: Mapping[str, Any]) -> AuxiliarySpec:
+def _aux_standard_kimi(config: Mapping[str, JsonValue]) -> AuxiliarySpec:
     """No invented K3 DSpark/MTP; only the shared DeepSeek native aux rule."""
     from mindie_agent.sim.catalog.deepseek import _aux_standard_deepseek
 
     c, _ = _standard_kimi_flat(config)
     result = _aux_standard_deepseek(c)
-    return result if result is not None else AuxiliarySpec()
+    return result.value_or(AuxiliarySpec())
 
 
-def _standard_kimi_gaps(config: Mapping[str, Any]) -> tuple[str, ...]:
+def _standard_kimi_gaps(config: Mapping[str, JsonValue]) -> tuple[str, ...]:
     """Shared MLA gaps plus structural vision and hybrid-field visibility."""
     from mindie_agent.sim.catalog.deepseek import _standard_deepseek_gaps
 
     c, vision = _standard_kimi_flat(config)
     gaps = list(_standard_deepseek_gaps(c))
     has_vision = (
-        vision is not None
+        vision.present
         or bool(config.get("vision_config"))
         or bool(config.get("vision_tower"))
         or "media_placeholder_token_id" in config
@@ -394,7 +410,7 @@ def _standard_kimi_gaps(config: Mapping[str, Any]) -> tuple[str, ...]:
     )
     from .vision import kimi_patch_merger
 
-    if has_vision and kimi_patch_merger(config, c) is None:
+    if has_vision and not kimi_patch_merger(config, c).present:
         gaps.extend(("vision_tower_unmodeled", "vision_projector_unmodeled"))
     if any(key in c for key in (
         "linear_attn_config", "kda_layers", "linear_num_key_heads",
@@ -408,4 +424,4 @@ def _standard_kimi_gaps(config: Mapping[str, Any]) -> tuple[str, ...]:
         gaps.append("latent_expert_fields_present_in_standard_kimi_config")
     if any("dspark" in str(key).lower() or "dflash" in str(key).lower() for key in c):
         gaps.append("dspark_fields_present_in_standard_kimi_config")
-    return tuple(dict.fromkeys(gaps))
+    return tuple(dict.fromkeys(gaps, True).keys())

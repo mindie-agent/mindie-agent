@@ -40,15 +40,31 @@
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from collections import Counter, defaultdict
+from collections.abc import Sequence
+from dataclasses import asdict, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from statistics import median
-from typing import Any, Sequence
+from typing import Any
 
+from mindie_agent.contracts.capture_evidence import CaptureModeProvenance, DvfsEvidence
+from mindie_agent.contracts.trace_structure import (
+    ComponentScope,
+    DetectedForward,
+    StructureReason,
+    TraceStructure,
+)
+from mindie_agent.core.trace_structure import Component, summarize_structure
 from mindie_agent.profiler.sources.assets import write_json_atomic
-from mindie_agent.profiler.sources.events import Observation, PARSER_VERSION, REPORT_SCHEMA, SourceRef
+from mindie_agent.profiler.sources.events import (
+    PARSER_VERSION,
+    REPORT_SCHEMA,
+    Observation,
+    SourceRef,
+    StructureScan,
+)
 
-from .accounting import percentile
 from .classify import ALL_BLOCKS, EVENT_BLOCKS, MAPPING_RULES, MODEL_BLOCKS, model_block
 from .cross_rank import (
     _observation_accounting,
@@ -57,11 +73,17 @@ from .cross_rank import (
     cross_rank_stats,
     p50,
 )
+from .dvfs_provenance import capture_mode_to_dict, dvfs_to_dict
 from .report_sections import (
-    _bound_family, _clock_coverage, _execution_engine, _filter_sql, _hotspot_key,
-    _hotspots, _id_list, _metric_definitions, _ms, _schema_version, _source_kind,
+    _clock_coverage,
+    _hotspots,
+    _metric_definitions,
+    _ms,
+    _schema_version,
+    _source_kind,
     _source_sha_map,
 )
+
 
 def _comparison_projection(observations: Sequence[Observation]):
     """Return the common reference, its per-window projection and completeness.
@@ -221,173 +243,77 @@ def _block_breakdown(observations: Sequence[Observation]) -> list[dict]:
     return rows
 
 
-def _segment_by_threshold(raw: list[Any], gaps: list[int], threshold: int) -> list[list[Any]]:
-    cuts = [idx for idx, gap in enumerate(gaps, 1) if gap >= threshold]
-    if not cuts:
-        return []
-    bounds = [0, *cuts, len(raw)]
-    segments = [raw[left:right] for left, right in zip(bounds[:-1], bounds[1:]) if right - left >= 6]
-    if not segments:
-        return []
-    max_len = max(len(seg) for seg in segments)
-    min_len = max(6, max_len // 3) if max_len >= 36 else 6
-    return [seg for seg in segments if len(seg) >= min_len]
-
-
-def _candidate_step_windows(events: Sequence[Any]) -> list[tuple[list[Any], bool]]:
-    raw = list(events[:4096])
-    if len(raw) < 12:
-        return [(raw, False)]
-    gaps = [max(0, raw[idx].start_ns - raw[idx - 1].end_ns) for idx in range(1, len(raw))]
-    pos_gaps = sorted(g for g in gaps if g > 0)
-    if not pos_gaps:
-        return [(raw, False)]
-    med_gap = pos_gaps[len(pos_gaps) // 2]
-    durs = sorted(max(1, ev.end_ns - ev.start_ns) for ev in raw)
-    med_dur = durs[len(durs) // 2]
-    candidates: list[tuple[list[Any], bool]] = []
-    seen_spans: set[tuple[int, int]] = set()
-
-    def _push(seg: list[Any], isolated: bool) -> None:
-        key = (len(seg), seg[0].start_ns if seg else 0)
-        if key not in seen_spans:
-            seen_spans.add(key)
-            candidates.append((seg, isolated))
-
-    for threshold in (max(med_gap * 5, med_dur * 3, 50_000), max(med_gap * 25, med_dur * 15, 350_000)):
-        segments = _segment_by_threshold(raw, gaps, threshold)
-        if len(segments) >= 2:
-            # Prefer an interior steady step when available (skip partial trailing tail if last).
-            mid = len(segments) // 2 if len(segments) >= 3 else 0
-            _push(segments[mid], True)
-        elif len(segments) == 1 and len(segments[0]) < len(raw):
-            _push(segments[0], False)
-    _push(raw, False)
-    return candidates
-
-
-
-def _cadence_signature(event: Any) -> str:
-    from .classify import fold_text, operator_family
-
-    fam = operator_family(event)
-    if fam:
-        return fam
-    blk = "FFN" if getattr(event, "in_ffn_pattern", False) else model_block(getattr(event, "block", "Unclassified"))
-    if blk != "Unclassified":
-        return f"blk:{blk}"
-    text = fold_text(event.op_type or event.name)
-    for prefix in ("aclnnop", "aclnn"):
-        if text.startswith(prefix):
-            text = text[len(prefix):]
-    return text.split("_", 1)[0][:16] if text else "unk"
-
-
-def _layer_cadence(observation: Observation) -> dict | None:
-    for events, isolated_step in _candidate_step_windows(observation.events):
-        tokens = [_cadence_signature(event) for event in events]
-        if len(tokens) < 6 or len(set(tokens)) < 2:
-            continue
-        compute_prefix = [0]
-        running = 0
-        for ev, tok in zip(events, tokens):
-            if ev.block in {"Attention", "Norm", "MoE"} or ev.in_ffn_pattern or tok == "matmul":
-                running += 1
-            compute_prefix.append(running)
-        if compute_prefix[-1] == 0:
-            continue
-        max_start = min(36, max(0, len(tokens) - 6))
-        for start in range(max_start + 1):
-            tail_len = len(tokens) - start
-            for period in range(3, min(tail_len // 2, 512) + 1):
-                if tokens[start] != tokens[start + period]:
-                    continue
-                if compute_prefix[start + period] == compute_prefix[start]:
-                    continue
-                max_layers = tail_len // period
-                matched_layers = 1
-                periods_ns: list[int] = []
-                lo_dt = hi_dt = 0
-                unstable = False
-                ended_cleanly = False
-                for layer in range(1, max_layers):
-                    base_off = start + layer * period
-                    hits = sum(tokens[base_off + idx] == tokens[start + idx] for idx in range(period))
-                    if hits < 0.85 * period:
-                        ended_cleanly = True
-                        break
-                    cur_dt = events[base_off].start_ns - events[base_off - period].start_ns
-                    if cur_dt <= 0:
-                        unstable = True
-                        break
-                    new_lo = cur_dt if not periods_ns else min(lo_dt, cur_dt)
-                    new_hi = cur_dt if not periods_ns else max(hi_dt, cur_dt)
-                    if periods_ns and new_hi > 1.35 * new_lo:
-                        # A genuine >=2.5x inter-step pause terminates the stack; mild mid-stack jitter invalidates it.
-                        if cur_dt >= 2.5 * lo_dt and matched_layers >= 4:
-                            ended_cleanly = True
-                        else:
-                            unstable = True
-                        break
-                    lo_dt, hi_dt = new_lo, new_hi
-                    periods_ns.append(cur_dt)
-                    matched_layers += 1
-                if unstable or matched_layers < 3 or not periods_ns:
-                    continue
-                med_period_ns = median(periods_ns)
-                if matched_layers < 4 and (
-                    med_period_ns < 150_000
-                    or not any(
-                        ev.block in {"Attention", "MoE"} or ev.in_ffn_pattern or tok == "matmul"
-                        for ev, tok in zip(events[start:start + period], tokens[start:start + period])
-                    )
-                ):
-                    continue
-                breakdown = []
-                for layer in range(min(matched_layers, 128)):
-                    totals: dict[str, int] = {}
-                    for event in events[start + layer * period:start + (layer + 1) * period]:
-                        clipped = event.clipped(observation.window.start_ns, observation.window.end_ns)
-                        if clipped is not None:
-                            block = "FFN" if event.in_ffn_pattern else model_block(event.block)
-                            totals[block] = totals.get(block, 0) + clipped[1] - clipped[0]
-                    breakdown.append({"layer": layer, "blocks": {block: _ms(duration) for block, duration in totals.items()}})
-                bounded_end = start + matched_layers * period
-                full_stack_contained = ended_cleanly and matched_layers >= 4 and bounded_end <= len(tokens) - period
-                complete = (
-                    isolated_step
-                    or (observation.accounting.event_count <= len(observation.events) and len(observation.events) <= 4096)
-                    or full_stack_contained
-                    or bool(observation.events and observation.source.kind == "aggregate")
-                )
-                return {"rank_id": observation.rank_id, "step": observation.window.step,
-                        "window": observation.window.label, "layer_count": matched_layers if complete else None,
-                        "observed_repeats": matched_layers, "layer_period_ms": _ms(med_period_ns),
-                        "per_layer_breakdown": breakdown, "event_sample_complete": complete}
-    return None
-
-
-def _model_structure(observations: Sequence[Observation]) -> dict:
-    total_ns = sum(obs.accounting.device_activity_sum_ns or 0 for obs in observations)
+def _model_structure(
+    observations: Sequence[Observation], native_step_count: int | None, *, aggregate_only: bool,
+) -> tuple[TraceStructure, dict]:
     block_ns = dict.fromkeys(MODEL_BLOCKS, 0)
+    scans: dict[int, tuple[str, StructureScan]] = {}
     for obs in observations:
         accounting = obs.accounting
         for block in EVENT_BLOCKS:
             block_ns[model_block(block)] += accounting.block_duration_ns.get(block, 0)
         block_ns["Unclassified"] -= accounting.model_ffn_pattern_ns
         block_ns["FFN"] += accounting.model_ffn_pattern_ns
-    windows = [result for obs in observations if (result := _layer_cadence(obs)) is not None]
-    counts = {row["layer_count"] for row in windows if row["layer_count"] is not None}
-    representative = next((row for row in windows if row["event_sample_complete"]), next(iter(windows), {}))
-    return {
-        "basis": "ordered operator families and recurring kernel cadence",
+        if obs.structure is not None:
+            scans.setdefault(id(obs.structure), (obs.rank_id, obs.structure))
+    total_ns = sum(block_ns.values())
+    scope_samples: dict[tuple[Component, int], ComponentScope] = {}
+    forwards: set[tuple[str, DetectedForward]] = set()
+    reasons = set()
+    for rank, scan in scans.values():
+        trace = scan.structure
+        reasons.add(trace.reason)
+        for scope in trace.components:
+            key = (scope.component, scope.layer_count)
+            current = scope_samples.get(key)
+            if current is None or scope.forward_count > current.forward_count:
+                scope_samples[key] = scope
+        forwards.update((rank, forward) for forward in trace.forwards)
+
+    # A forward can appear in overlapping windows or on multiple ranks.
+    # Count distinct forwards per rank before estimating the scope's step count.
+    by_scope: dict[tuple[Component, int], Counter[str]] = defaultdict(Counter)
+    for rank, forward in forwards:
+        if forward.complete:
+            by_scope[(forward.component, forward.layer_count)][rank] += 1
+    scopes = [
+        replace(scope, forward_count=max(by_scope[key].values(), default=0), is_primary=False)
+        for key, scope in scope_samples.items()
+    ]
+    scopes.sort(key=lambda scope: (
+        scope.forward_count == 0, scope.component != "backbone", -scope.layer_count,
+        -scope.forward_count, -(scope.hidden_width or 0), -(scope.vocab_width or 0),
+    ))
+    if scopes:
+        scopes[0] = replace(scopes[0], is_primary=True)
+    reason: StructureReason = "empty_trace"
+    if scopes:
+        reason = "incomplete_capture" if "incomplete_capture" in reasons else "no_step_markers"
+    elif "incomplete_capture" in reasons:
+        reason = "incomplete_capture"
+    elif "no_complete_layer" in reasons or aggregate_only:
+        reason = "no_complete_layer"
+    elif "single_operator_only" in reasons:
+        reason = "single_operator_only"
+    rows = sorted(forwards, key=lambda row: (row[1].start_ns, row[0], row[1].row_indices[0]))
+    trace = summarize_structure(tuple(scopes), tuple(forward for _, forward in rows), native_step_count, reason)
+    if trace.step_count is None and reasons == {"no_complete_layer"}:
+        trace = replace(trace, step_count=0)
+    timings = next(
+        (scan.layer_timings for _, scan in scans.values() if scan.structure.layer_count == trace.layer_count),
+        (),
+    )
+    return trace, {
         "blocks": {block: _ms(duration) for block, duration in block_ns.items()},
         "classified_pct": round(100 * (total_ns - block_ns["Unclassified"]) / total_ns, 6) if total_ns else None,
         "classified_pct_basis": "sum of classified clipped device activity durations",
-        "layer_count": next(iter(counts)) if len(counts) == 1 else None,
-        "layer_period_ms": _ms(median(row["layer_period_ms"] * 1_000_000 for row in windows)) if windows else None,
-        "per_layer_breakdown": representative.get("per_layer_breakdown", []),
-        "by_step": windows,
+        "layer_count": trace.layer_count,
+        "layer_period_ms": _ms(median(span for span, _ in timings)) if timings else None,
+        "per_layer_breakdown": [
+            {"layer": index, "blocks": {block: _ms(ns) for block, ns in blocks.items()}}
+            for index, (_, blocks) in enumerate(timings)
+        ],
+        "forwards": [{"rank_id": rank, **asdict(forward)} for rank, forward in rows],
     }
 
 
@@ -465,10 +391,12 @@ def _source_event_facts(source: SourceRef, observations: Sequence[Observation]) 
                     "end_tick": tick_end,
                 })
     stats = [observation.stats for observation in observations if observation.rank_id == source.rank_id]
+    scans = [item for item in stats if not item.shared_scan]
+    scans.extend([item for item in stats if item.shared_scan][:1])
     read_errors = {
-        "bad_rows": sum(item.bad_rows for item in stats),
+        "bad_rows": sum(item.bad_rows for item in scans),
         "unresolved_string_ids": sum(item.unresolved_string_ids for item in stats),
-        "rows_read": sum(item.rows_read for item in stats),
+        "rows_read": sum(item.rows_read for item in scans),
         "rows_selected": sum(item.rows_selected for item in stats),
         "query_errors": list(source.notes),
         "optional_missing": list(source.optional_missing),
@@ -511,6 +439,11 @@ def build_report(
     output_path: str | None,
     top_n: int,
     group_by: str = "variant",
+    native_step_count: int | None = None,
+    step_summaries: dict[str, list[dict]] | None = None,
+    dvfs: DvfsEvidence | None = None,
+    capture_mode: CaptureModeProvenance | None = None,
+    pipe_utilization_present: bool | None = None,
 ) -> dict:
     steps = sorted({int(step) for step in requested_steps})
     step_observations = [
@@ -518,7 +451,7 @@ def build_report(
     ]
     step_aggregate = aggregate_observations(step_observations) if steps else aggregate_observations([])
     step_cross = cross_rank_stats(step_observations) if steps else cross_rank_stats([])
-    analysis_observations = step_observations if steps else list(observations)
+    analysis_observations = list(observations)
     cross = cross_rank_stats(analysis_observations)
     source_by_rank = {source.rank_id: source for source in sources}
     source_facts = {
@@ -528,6 +461,7 @@ def build_report(
         "steady_steps": steps,
         "observed_steps": step_aggregate["steady_steps"],
         "step_status": "explicit" if steps else "not_provided",
+        "cann_summary_by_rank": step_summaries or {},
         "rank_scope": sorted({observation.rank_id for observation in observations}),
         "aggregation": "p50_over_step_rank_observations",
         "request_wall_ms_p50": step_aggregate["request_wall_ms_p50"],
@@ -558,8 +492,13 @@ def build_report(
             ),
         },
     }
-    model_structure = _model_structure(analysis_observations)
+    trace, model_structure = _model_structure(
+        analysis_observations, native_step_count, aggregate_only=all(source.kind == "aggregate" for source in sources),
+    )
     limitations = list(limitations)
+    for rank in step_summaries or ():
+        limitations.append({"code": "step_trace_summary_only", "scope": rank, "severity": "low",
+                            "detail": "CANN step summary metrics have no interval endpoints."})
     if model_structure["classified_pct"] is not None and model_structure["classified_pct"] < 70:
         limitations.append({"code": "structure_low_confidence", "scope": "global", "severity": "medium",
                             "required": False, "degraded": False,
@@ -567,8 +506,13 @@ def build_report(
     report = {
         "schema_version": REPORT_SCHEMA,
         "model_structure": model_structure,
+        "layer_count": trace.layer_count,
+        "components": [asdict(scope) for scope in trace.components],
+        "step_count": trace.step_count,
+        "step_source": trace.step_source,
+        "complete_forward_count": trace.complete_forward_count,
+        "unsliceable_reason": trace.reason,
         "classified_pct": model_structure["classified_pct"],
-        "layer_count": model_structure["layer_count"],
         "layer_period_ms": model_structure["layer_period_ms"],
         "per_layer_breakdown": model_structure["per_layer_breakdown"],
         "source_identity": {
@@ -676,8 +620,15 @@ def build_report(
             "report_html_v2": None,
             "remote_output_dir": str(Path(output_path).resolve().parent) if output_path else None,
         },
-        "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "generated_at_utc": datetime.now(UTC).isoformat(timespec="seconds"),
     }
+    if dvfs is not None:
+        report["dvfs"] = dvfs_to_dict(dvfs)
+        report["observed_aicore_freq_mhz"] = dvfs.observed_aicore_freq_mhz
+    if capture_mode is not None:
+        report["capture_mode"] = capture_mode_to_dict(capture_mode)
+    if pipe_utilization_present is not None:
+        report["pipe_utilization_present"] = pipe_utilization_present
     return report
 
 

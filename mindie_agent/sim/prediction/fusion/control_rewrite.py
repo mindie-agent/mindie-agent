@@ -34,7 +34,7 @@
   raises ``fusion_boundary_order_invalid``.  The shared classifier owns
   data-vs-control precedence, so no genuine tensor is deleted by a merged edge.
 [Timeouts & Locks] Finite tuple/mapping arithmetic; no I/O, clocks or locks.
-[Side-Effect Policy] Pure functions over immutable metadata tuples.
+[Side-Effect Policy] Pure functions over immutable port contracts.
 """
 from __future__ import annotations
 
@@ -42,30 +42,33 @@ import heapq
 from collections.abc import Mapping
 from dataclasses import replace
 
-from mindie_agent.sim.hub.graph_rewrite import remap_dependencies, rewritten_control_metadata
+from mindie_agent.sim.hub.graph_rewrite import remap_dependencies
+from mindie_agent.sim.ir.domain_types import NodeId
+from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord, OpPortContract
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.operators import (
+    OpSpec,
     control_dependency_names,
     declared_control_order,
     input_port_entries,
     is_control_node,
-    metadata_pairs,
     replace_input_ports,
     rewritten_dependencies,
 )
 
 
-def _declared_order(spec, by_name: Mapping | None) -> tuple[str, ...]:
+def _declared_order(spec: OpSpec, by_name: Mapping[str, OpSpec]) -> tuple[str, ...]:
     """Only the control names explicitly declared in the five metadata keys."""
     controls = control_dependency_names(spec, by_name)
-    return tuple(name for name in declared_control_order(getattr(spec, "metadata", ()))
+    return tuple(name for name in declared_control_order(spec)
                  if name in controls)
 
 
-def _spec_control_order(spec, by_name: Mapping | None) -> tuple[str, ...]:
+def _spec_control_order(spec: OpSpec, by_name: Mapping[str, OpSpec]) -> tuple[str, ...]:
     """External control names in declared/scheduling first-occurrence order."""
     controls = control_dependency_names(spec, by_name)
     ordered: list[str] = []
-    for dep in getattr(spec, "deps", ()):
+    for dep in spec.deps:
         name = str(dep)
         if name in controls and name not in ordered:
             ordered.append(name)
@@ -75,8 +78,8 @@ def _spec_control_order(spec, by_name: Mapping | None) -> tuple[str, ...]:
     return tuple(ordered)
 
 
-def external_control_names(member_specs: tuple, members: set[str],
-                           by_name: Mapping | None) -> tuple[str, ...]:
+def external_control_names(member_specs: tuple[OpSpec, ...], members: set[str],
+                           by_name: Mapping[str, OpSpec]) -> tuple[str, ...]:
     """Every external control predecessor carried by a region's members."""
     found: list[str] = []
     for spec in member_specs:
@@ -86,8 +89,8 @@ def external_control_names(member_specs: tuple, members: set[str],
     return tuple(found)
 
 
-def external_declared_control_names(member_specs: tuple, members: set[str],
-                                    by_name: Mapping | None) -> tuple[str, ...]:
+def external_declared_control_names(member_specs: tuple[OpSpec, ...], members: set[str],
+                                    by_name: Mapping[str, OpSpec]) -> tuple[str, ...]:
     """Only control predecessors declared through a supported metadata key."""
     found: list[str] = []
     for spec in member_specs:
@@ -97,7 +100,7 @@ def external_declared_control_names(member_specs: tuple, members: set[str],
     return tuple(found)
 
 
-def region_boundary_ports(ops: tuple, members: set[str],
+def region_boundary_ports(ops: tuple[OpSpec, ...], members: set[str],
                           operand_layout: Mapping[str, tuple[tuple[str, str], ...]]
                           ) -> tuple[tuple[str, str], ...]:
     """Boundary ``(producer, port)`` occurrences consumed by a region.
@@ -121,9 +124,9 @@ def region_boundary_ports(ops: tuple, members: set[str],
     return tuple(found)
 
 
-def incoming_boundary_controls(member_specs: tuple, members: set[str],
+def incoming_boundary_controls(member_specs: tuple[OpSpec, ...], members: set[str],
                                boundary: tuple[tuple[str, str], ...],
-                               by_name: Mapping | None
+                               by_name: Mapping[str, OpSpec]
                                ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Return the fused scheduling deps and its pure-control declarations.
 
@@ -143,44 +146,64 @@ def incoming_boundary_controls(member_specs: tuple, members: set[str],
     scheduled = tuple(
         name for name in external
         if (by_name is not None and name in by_name)
-        or any(name in getattr(spec, "deps", ()) for spec in member_specs))
+        or any(name in spec.deps for spec in member_specs))
     deps = [str(dep) for dep, _port in boundary]
     deps.extend(scheduled)
-    return tuple(dict.fromkeys(deps)), pure
+    return tuple({dep: None for dep in deps}), pure
 
 
-def apply_incoming_controls(fused, member_specs: tuple, members: set[str],
+def apply_incoming_controls(fused: OpSpec, member_specs: tuple[OpSpec, ...], members: set[str],
                             boundary: tuple[tuple[str, str], ...],
-                            by_name: Mapping | None):
+                            by_name: Mapping[str, OpSpec]) -> OpSpec:
     """Carry a region's external control classification onto the fused node."""
     deps, pure = incoming_boundary_controls(
         member_specs, members, boundary, by_name)
-    metadata = tuple(metadata_pairs(getattr(fused, "metadata", ())))
+    ports = fused.ports
     if pure:
-        metadata = tuple((key, value) for key, value in metadata
-                         if key != "control_deps")
-        metadata = (*metadata, ("control_deps", pure))
-    return replace(fused, deps=deps, metadata=metadata)
+        controls = tuple(edge for edge in ports.control_edges.value_or(())
+                         if edge.kind != "control_deps")
+        controls += tuple(ControlEdgeRecord(NodeId(name)) for name in pure)
+        ports = replace(ports, control_edges=Slot.of(controls))
+    return replace(fused, deps=deps, ports=ports)
 
 
-def references_member(op, members: set[str]) -> bool:
+def rewrite_control_edges(ports: OpPortContract, replacements: Mapping[str, str]) -> OpPortContract:
+    """Redirect controls, retaining the first edge per declaration kind and target."""
+    if not ports.control_edges.present or not replacements:
+        return ports
+    controls = []
+    seen = set()
+    for edge in ports.control_edges.value:
+        source = edge.predecessor.value
+        target = replacements.get(source, source)
+        key = edge.kind, target
+        if key in seen:
+            continue
+        seen.add(key)
+        controls.append(edge if target == source else replace(
+            edge, predecessor=NodeId(target),
+            rewritten_from=edge.rewritten_from if edge.rewritten_from.present else Slot.of(edge.predecessor),
+        ))
+    return replace(ports, control_edges=Slot.of(tuple(controls)))
+
+
+def references_member(op: OpSpec, members: set[str]) -> bool:
     """True when ``op`` names a contracted member outside its data operands."""
-    if any(str(dep) in members for dep in getattr(op, "deps", ())):
+    if any(str(dep) in members for dep in op.deps):
         return True
     return any(name in members
-               for name in declared_control_order(getattr(op, "metadata", ())))
+               for name in declared_control_order(op))
 
 
-def ordering_prerequisites(all_ops: tuple) -> dict[str, set[str]]:
+def ordering_prerequisites(all_ops: tuple[OpSpec, ...]) -> dict[str, set[str]]:
     """Complete known ordering relation over survivors plus the fused node.
 
     Every node contributes its scheduling ``deps``, its explicit
     ``fusion_input_ports`` producers and every control name declared under the
     five supported keys.  Untouched survivors are therefore first-class ordering
     nodes: a control path through them is never omitted merely because the
-    contraction did not rewrite them.  Raw metadata pairs are walked rather than
-    ``dict(metadata)`` so duplicate same-key declarations all contribute.  An
-    explicit data-port binding keeps precedence over the same name as a control
+    contraction did not rewrite them.  All declared control edges contribute.
+    An explicit data-port binding keeps precedence over the same name as a control
     declaration, although the name stays ordered through the data edge.  The
     relation is restricted to ids in ``all_ops`` and excludes self edges: a
     removed member, an unavailable external producer or a self-loop is never
@@ -190,21 +213,20 @@ def ordering_prerequisites(all_ops: tuple) -> dict[str, set[str]]:
     prerequisites: dict[str, set[str]] = {}
     for op in all_ops:
         op_id = op.op_id
-        metadata = getattr(op, "metadata", ())
-        entries = input_port_entries(metadata)
+        entries = input_port_entries(op)
         explicit = {dep for dep, _port in entries}
-        names = {str(dep) for dep in getattr(op, "deps", ())}
+        names = {str(dep) for dep in op.deps}
         names.update(dep for dep, _port in entries)
         names.update(control_dependency_names(op, known))
-        names.update(name for name in declared_control_order(metadata)
+        names.update(name for name in declared_control_order(op)
                      if name not in explicit)
         prerequisites[op_id] = {
             name for name in names if name in known and name != op_id}
     return prerequisites
 
 
-def _stable_topological_placement(rewritten: list, fused,
-                                  first_member: int) -> tuple[list, int]:
+def _stable_topological_placement(rewritten: list[OpSpec], fused: OpSpec,
+                                  first_member: int) -> tuple[list[OpSpec], int]:
     """Deterministically order survivors plus the fused node.
 
     The complete multi-hop ordering relation (:func:`ordering_prerequisites`)
@@ -242,10 +264,10 @@ def _stable_topological_placement(rewritten: list, fused,
     return [by_id[op_id] for op_id in ordered if op_id != fused_id], anchor
 
 
-def rewrite_consumers(ops: tuple, members: set[str],
+def rewrite_consumers(ops: tuple[OpSpec, ...], members: set[str],
                       operand_layout: Mapping[str, tuple[tuple[str, str], ...]],
-                      fused, value_port: Mapping[str, str],
-                      by_name: Mapping | None) -> tuple[tuple, int]:
+                      fused: OpSpec, value_port: Mapping[str, str],
+                      by_name: Mapping[str, OpSpec]) -> tuple[tuple[OpSpec, ...], int]:
     """Rewrite surviving consumers and return them with the fused anchor.
 
     A consumer is rewritten when it consumes a removed member as a data operand
@@ -278,7 +300,7 @@ def rewrite_consumers(ops: tuple, members: set[str],
         # member.  An operand the caller explicitly declared is a real tensor
         # and must be retargeted instead.
         control_node = is_control_node(op.op_id, by_name)
-        explicit_ports = frozenset(input_port_entries(op.metadata))
+        explicit_ports = frozenset(input_port_entries(op))
         port_entries: list[tuple[str, str]] = []
         replaced = False
         for dep, port in operand_layout[op.op_id]:
@@ -300,15 +322,14 @@ def rewrite_consumers(ops: tuple, members: set[str],
         # Materialize the positional sequence before ``rewritten_dependencies``
         # deduplicates producers: deduplication must never reduce the number of
         # genuine tensor operand occurrences.
-        metadata = replace_input_ports(op.metadata, tuple(port_entries))
-        metadata = rewritten_control_metadata(metadata, replacements)
+        ports = rewrite_control_edges(replace_input_ports(op.ports, tuple(port_entries)), replacements)
         scheduled = remap_dependencies(
             rewritten_dependencies(op, operand_layout[op.op_id], {}, by_name),
             replacements,
         )
         if fused_id not in scheduled:
             scheduled = (*scheduled, fused_id)
-        rewritten.append(replace(op, deps=scheduled, metadata=metadata))
+        rewritten.append(replace(op, deps=scheduled, ports=ports))
     # The first member's original slot is a preference, never a hard upper
     # bound: a later member's external predecessor (or generated event wait)
     # can legitimately sit after it.  Ordering bounds use the complete known

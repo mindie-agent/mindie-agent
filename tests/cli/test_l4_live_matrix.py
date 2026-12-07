@@ -10,46 +10,130 @@
 
 """Fleet admission checks against the committed timing matrix."""
 
+from __future__ import annotations
+
 import argparse
 import json
-from types import SimpleNamespace
+import os
+import sys
+import textwrap
+from pathlib import Path
 
 import pytest
+from mindie_agent.coord.api import MachineRecord
+from mindie_agent.coord.machines import upsert_machine
 from mindie_agent.core.io import atomic_write_text
 from scripts.l4 import live_verify
 
 A3_TEST_HOST = "a3-admission-node"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _install_ssh_command(bin_dir: Path, script_body: str) -> Path:
+    """Create a real cross-platform `ssh` executable (`ssh` on POSIX, signed distlib `ssh.exe` on Windows)."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    body = textwrap.dedent(script_body).lstrip()
+    if os.name == "nt":
+        from pip._vendor.distlib.scripts import ScriptMaker
+
+        src_dir = bin_dir / "_src"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        src_script = src_dir / "ssh.py"
+        src_script.write_text("#!python\n" + body, encoding="utf-8")
+        maker = ScriptMaker(str(src_dir), str(bin_dir))
+        maker.executable = sys.executable
+        maker.make("ssh.py")
+        return bin_dir / "ssh.exe"
+    target = bin_dir / "ssh"
+    target.write_text(f"#!{sys.executable}\n" + body, encoding="utf-8", newline="\n")
+    target.chmod(0o755)
+    return target
 
 
 @pytest.mark.parametrize("version", ["26.1.1", "V100R001C10SPC009B220", "26.2.rc1 / 26.1.1"])
-def test_a3_preflight_quarantines_driver_before_device_probe(tmp_path, monkeypatch, version):
+def test_a3_preflight_quarantines_driver_before_device_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
     hosts = {
         A3_TEST_HOST: {"family": "A3", "sku": "Ascend910_9362", "container": "test-container"},
         "a3-reserve-node": {"family": "A3", "priority": "reserve"},
     }
+    cfg_home = Path(os.environ["MINDIE_CONFIG_HOME"])
+    for alias in hosts:
+        upsert_machine(
+            MachineRecord(alias=alias, ssh_host=alias, ssh_user="tester"),
+            config_home=cfg_home,
+        )
+
+    hq_state_root = tmp_path / "hq_state"
+    ssh_calls_log = tmp_path / "ssh_calls.jsonl"
+    ssh_calls_log.write_text("", encoding="utf-8")
+    ssh_cfg = tmp_path / "ssh_cfg.json"
+    ssh_cfg.write_text(
+        json.dumps(
+            {
+                "repo_root": str(REPO_ROOT),
+                "version": version,
+                "driver_info": live_verify.DRIVER_INFO,
+                "hq_state_root": str(hq_state_root),
+                "calls_log": str(ssh_calls_log),
+            }
+        ),
+        encoding="utf-8",
+    )
+    bin_dir = tmp_path / "bin"
+    _install_ssh_command(
+        bin_dir,
+        f"""
+        import json
+        import sys
+        from pathlib import Path
+
+        cfg = json.loads(Path({str(ssh_cfg)!r}).read_text(encoding="utf-8"))
+        args = sys.argv[1:]
+        with Path(cfg["calls_log"]).open("a", encoding="utf-8") as log_fh:
+            log_fh.write(json.dumps(args) + "\\n")
+        if len(args) >= 2 and args[-2:] == ["cat", cfg["driver_info"]]:
+            sys.stdout.write(f"Version={{cfg['version']}}\\n")
+            raise SystemExit(0)
+        # HostQueueClient status over real LocalHostQueueTransport + SQLite
+        sys.path.insert(0, cfg["repo_root"])
+        from mindie_agent.coord.api import MachineRecord
+        from mindie_agent.coord.host_queue_client import LocalHostQueueTransport, load_host_queue_payload
+
+        req = json.load(sys.stdin)
+        assert req["action"] == "status", req
+        host = args[-2]
+        state_dir = str(Path(cfg["hq_state_root"]) / host)
+        remote_state_dir = req["host_state_dir"]
+        req["host_state_dir"] = state_dir
+        transport = LocalHostQueueTransport(python_executable=sys.executable)
+        resp = transport.invoke(
+            MachineRecord(alias=host, ssh_host=host, ssh_user="tester"),
+            payload=load_host_queue_payload(),
+            host_state_dir=state_dir,
+            request=req,
+            timeout_s=float(req.get("budget_s", 5.0)),
+        )
+        # Translate the queue directory back to its SSH-visible identity.
+        assert resp["host_state_dir"] == state_dir, resp
+        resp["host_state_dir"] = remote_state_dir
+        sys.stdout.write(json.dumps(resp) + "\\n")
+        """,
+    )
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+
     matrix_path = tmp_path / "matrix.json"
     matrix_doc = {
         "schema": "mindie-l4-live-matrix/1",
         "hosts": hosts,
         "a3_driver_quarantine": {"hosts": ["a3-excluded-node"]},
-        "budgets": {"probe_seconds": 1},
+        "budgets": {"probe_seconds": 5},
         "reusable_hardware_truth": {"subgraph_recollection_targets": {}},
         "cells": [{"id": "test-cell", "host": A3_TEST_HOST, "wave": "R3", "devices": [0], "topology": "single"}],
     }
     atomic_write_text(matrix_path, json.dumps(matrix_doc))
 
-    def probe(doc, host, *argv):
-        assert doc["hosts"][host] == hosts[host]
-        assert argv == ("cat", live_verify.DRIVER_INFO)
-        return f"Version={version}\n".encode()
-
-    def status(host, *, timeout_s):
-        assert host in hosts and timeout_s == 1
-        return {"ok": True}
-
-    queue = SimpleNamespace(status=status)
-    monkeypatch.setattr(live_verify, "authority", lambda: queue)
-    monkeypatch.setattr(live_verify, "ssh", probe)
     args = argparse.Namespace(
         matrix=matrix_path,
         sku_family="A3",
@@ -58,47 +142,82 @@ def test_a3_preflight_quarantines_driver_before_device_probe(tmp_path, monkeypat
         out=tmp_path / "preflight.json",
     )
     assert live_verify.preflight(args) == 1
-    rows = live_verify.read(args.out)["hosts"]
+    assert args.out.is_file()
+    preflight_doc = live_verify.read(args.out)
+    rows = preflight_doc["hosts"]
     assert rows == [
         {"host": host, "priority": info.get("priority", "required"), "state": "unrun", "reason": "DriverQuarantined"}
         for host, info in sorted(hosts.items())
     ]
+    recorded_calls = [
+        json.loads(line) for line in ssh_calls_log.read_text(encoding="utf-8").splitlines() if line
+    ]
+    assert len(recorded_calls) >= len(hosts)
+    assert all("npu-smi" not in call for call in recorded_calls)
+    assert {
+        call[-3] for call in recorded_calls if len(call) >= 3 and call[-2:] == ["cat", live_verify.DRIVER_INFO]
+    } == set(hosts)
 
 
-def test_a5_preflight_excludes_alarmed_dies_and_accepts_idle_hbm(monkeypatch):
-    host = "a5-admission-node"
-    doc = {"hosts": {host: {"family": "A5"}}, "budgets": {"idle_sample_interval_seconds": 0}}
-    monkeypatch.setattr(live_verify, "A5_ALARMED_HOST", host)
-    idle_used = 4915
-    mixed_health = False
-    usage_probes = []
-    divider = "+===========================+===============+====================================================+"
+def test_a5_preflight_excludes_alarmed_dies_and_accepts_idle_hbm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = live_verify.A5_ALARMED_HOST
+    doc = {
+        "hosts": {host: {"family": "A5"}},
+        "budgets": {"idle_sample_interval_seconds": 0, "probe_seconds": 5},
+    }
+    state_file = tmp_path / "a5_state.json"
+    probes_log = tmp_path / "usage_probes.jsonl"
+    probes_log.write_text("", encoding="utf-8")
 
-    def ssh(_, target, *argv):
-        assert target == host
+    def _set_state(*, idle_used: int, mixed_health: bool) -> None:
+        state_file.write_text(
+            json.dumps({"idle_used": idle_used, "mixed_health": mixed_health, "host": host}),
+            encoding="utf-8",
+        )
+
+    _set_state(idle_used=4915, mixed_health=False)
+    bin_dir = tmp_path / "bin"
+    _install_ssh_command(
+        bin_dir,
+        f"""
+        import json
+        import sys
+        from pathlib import Path
+
+        st = json.loads(Path({str(state_file)!r}).read_text(encoding="utf-8"))
+        args = sys.argv[1:]
+        idx = args.index(st["host"])
+        target = args[idx]
+        argv = tuple(args[idx + 1:])
         if argv == ("npu-smi", "info", "-t", "usages", "-i", "0"):
-            usage_probes.append(target)
-            return (
-                "NPU ID                         : 0\n"
-                "Chip ID                        : 0\n"
-                "HBM Capacity(MB)               : 98304\n"
-                f"HBM Used(MB)                   : {idle_used}\n"
-                "HBM Usage Rate(%)              : 5\n"
-            ).encode()
-        assert argv == ("npu-smi", "info")
+            with Path({str(probes_log)!r}).open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(target) + "\\n")
+            sys.stdout.write(
+                "NPU ID                         : 0\\n"
+                "Chip ID                        : 0\\n"
+                "HBM Capacity(MB)               : 98304\\n"
+                f"HBM Used(MB)                   : {{st['idle_used']}}\\n"
+                "HBM Usage Rate(%)              : 5\\n"
+            )
+            raise SystemExit(0)
+        assert argv == ("npu-smi", "info"), argv
+        divider = "+===========================+===============+====================================================+"
         rows = [
             "| npu-smi 26.2.0                   Version: 26.2.0 |",
             "| NPU   Name                | Health        | Power(W)    Temp(C) |",
             "| Bus-Id                    | AICore(%)     | HBM-Usage(MB)      |",
             divider,
         ]
+        mixed_health = bool(st["mixed_health"])
         for phy in range(8):
             health = "Alarm" if phy in (4, 6) or (mixed_health and phy == 2) else "OK"
             utilization = 12 if mixed_health and phy == 3 else 0
             hbm = "0 / 0" if phy == 0 else "4915 / 98304"
             rows += [
-                f"| {phy}     Ascend950DT_9582    | {health:<13} | 112.4       41 |",
-                f"| 0000:C{phy}:00.0              | {utilization:<13} | {hbm} |",
+                f"| {{phy}}     Ascend950DT_9582    | {{health:<13}} | 112.4       41 |",
+                f"| 0000:C{{phy}}:00.0              | {{utilization:<13}} | {{hbm}} |",
                 divider,
             ]
         rows += [
@@ -108,16 +227,19 @@ def test_a5_preflight_excludes_alarmed_dies_and_accepts_idle_hbm(monkeypatch):
         if mixed_health:
             rows.append("| 1     77100               | vllm-engine   | 4096 |")
         else:
-            rows.extend(f"| No running processes found in NPU {phy} |" for phy in range(8))
+            rows.extend(f"| No running processes found in NPU {{phy}} |" for phy in range(8))
         rows.append(divider)
-        return "\n".join(rows).encode()
+        sys.stdout.write("\\n".join(rows) + "\\n")
+        """,
+    )
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
 
-    monkeypatch.setattr(live_verify, "ssh", ssh)
     snapshots = live_verify.fresh_devices(doc, host, None, "A5", 1)
     assert [[die["phy"] for die in sample["devices"]] for sample in snapshots] == [list(range(4))] * 2
-    assert [sample["devices"][0] for sample in snapshots] == [{
-        "phy": 0, "card": 0, "soc": "Ascend950DT_9582", "free_mb": 93389, "used_mb": 4915,
-    }] * 2
+    assert [sample["devices"][0] for sample in snapshots] == [
+        {"phy": 0, "card": 0, "soc": "Ascend950DT_9582", "free_mb": 93389, "used_mb": 4915}
+    ] * 2
+    usage_probes = [json.loads(line) for line in probes_log.read_text(encoding="utf-8").splitlines() if line]
     assert usage_probes == [host, host]
     assert set(snapshots[0]["hbm_usages_sha256"]) == {"0"}
     assert snapshots[0]["hbm_usages_sha256"] == snapshots[1]["hbm_usages_sha256"]
@@ -128,32 +250,62 @@ def test_a5_preflight_excludes_alarmed_dies_and_accepts_idle_hbm(monkeypatch):
         with pytest.raises(ValueError, match="outside the approved range"):
             live_verify.fresh_devices(doc, host, (phy,), "A5", 1)
 
-    mixed_health = True
+    _set_state(idle_used=4915, mixed_health=True)
     snapshots = live_verify.fresh_devices(doc, host, None, "A5", 1)
+    assert len(snapshots) == 2
     assert [[die["phy"] for die in sample["devices"]] for sample in snapshots] == [[0]] * 2
-    idle_used = 6145
+    assert all(sample["devices"][0]["used_mb"] == 4915 for sample in snapshots)
+    assert all(sample["devices"][0]["free_mb"] == 93389 for sample in snapshots)
+    _set_state(idle_used=6145, mixed_health=True)
     with pytest.raises(live_verify.Unavailable, match="HBM headroom"):
         live_verify.fresh_devices(doc, host, (0,), "A5", 1)
 
 
-def test_a3_running_driver_quarantined_even_if_install_metadata_is_clean(monkeypatch):
-    doc = {"hosts": {A3_TEST_HOST: {"family": "A3"}}}
+def test_a3_running_driver_quarantined_even_if_install_metadata_is_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    doc = {"hosts": {A3_TEST_HOST: {"family": "A3"}}, "budgets": {"probe_seconds": 5}}
+    calls_log = tmp_path / "a3_running_calls.jsonl"
+    calls_log.write_text("", encoding="utf-8")
+    bin_dir = tmp_path / "bin"
+    _install_ssh_command(
+        bin_dir,
+        f"""
+        import json
+        import sys
+        from pathlib import Path
 
-    def probe(_, host, *argv):
-        assert host == A3_TEST_HOST
-        if argv == ("cat", live_verify.DRIVER_INFO):
-            return b"Version=V100R001C12SPC001B242\n"
-        assert argv == ("npu-smi", "info")
-        return b"| npu-smi 26.1.1 |\n"
-
-    monkeypatch.setattr(live_verify, "ssh", probe)
-    with pytest.raises(live_verify.DriverQuarantined):
+        args = sys.argv[1:]
+        idx = args.index({A3_TEST_HOST!r})
+        argv = tuple(args[idx + 1:])
+        with Path({str(calls_log)!r}).open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(list(argv)) + "\\n")
+        if argv == ("cat", {live_verify.DRIVER_INFO!r}):
+            sys.stdout.write("Version=V100R001C12SPC001B242\\n")
+        else:
+            assert argv == ("npu-smi", "info"), argv
+            sys.stdout.write("| npu-smi 26.1.1 |\\n")
+        """,
+    )
+    monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))
+    with pytest.raises(live_verify.DriverQuarantined) as exc_info:
         live_verify.fresh_devices(doc, A3_TEST_HOST, (0,), "A3", 1)
+    assert "biased ACLGraph timing" in str(exc_info.value)
+    observed_argv = [
+        tuple(json.loads(line)) for line in calls_log.read_text(encoding="utf-8").splitlines() if line
+    ]
+    assert observed_argv == [("cat", live_verify.DRIVER_INFO), ("npu-smi", "info")]
 
 
-def test_hardware_truth_lock_rejects_same_size_archive_mutation(tmp_path):
+def test_hardware_truth_lock_rejects_same_size_archive_mutation(tmp_path: Path) -> None:
     doc, _ = live_verify.matrix(live_verify.DEFAULT_MATRIX)
     sources = doc["reusable_hardware_truth"]["hardware_truth_reused"]
+    canonical = sources["canonical_sim_json"]
+    canonical_root = live_verify.truth_locator(live_verify.REPO, canonical["path"])
+    canonical.update(
+        live_verify.tree_seal(canonical_root, "*.json")
+        | {"primitive_captures": live_verify.primitive_captures(canonical_root)}
+    )
     pod = sources["a5_dt_pod_historical_collectives"]
     pod_path = tmp_path / pod["path"]
     pod_path.parent.mkdir(parents=True)
@@ -163,12 +315,17 @@ def test_hardware_truth_lock_rejects_same_size_archive_mutation(tmp_path):
     campaign_dir = tmp_path / campaign["path"]
     campaign_dir.mkdir(parents=True)
     status = campaign_dir / "status.json"
-    status.write_bytes(b'{"status": "pass"}\n')
+    orig_bytes = b'{"status": "pass"}\n'
+    mutated_bytes = b'{"status": "fail"}\n'
+    assert len(orig_bytes) == len(mutated_bytes)
+    status.write_bytes(orig_bytes)
     campaign.update(live_verify.tree_seal(campaign_dir))
 
     receipt = live_verify.verify_hardware_truth(doc, tmp_path)
     assert receipt["hardware_truth_reused"] == sources
+    assert len(receipt["hardware_truth_reused"]["a5_multinode_full_coverage"]["tree_sha256"]) == 64
+    assert receipt["hardware_truth_reused"]["a5_multinode_full_coverage"]["files"] == 1
     assert set(receipt["subgraph_recollection_targets"]) == {"R1", "R2"}
-    status.write_bytes(b'{"status": "fail"}\n')
+    status.write_bytes(mutated_bytes)
     with pytest.raises(ValueError, match="a5_multinode_full_coverage"):
         live_verify.verify_hardware_truth(doc, tmp_path)

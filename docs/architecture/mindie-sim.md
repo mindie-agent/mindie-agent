@@ -1,95 +1,236 @@
-# Architecture
+# 因果性能模拟器架构（MindIE-Sim）
 
-`mindie-sim` is a **runtime-agnostic, hardware-neutral single-spine causal simulator**.
-Public entry points include `mindie_agent.sim.api` (`compose_case`, `evaluate_step`,
-`evaluate_three_tiers`, `optimize_ladder`, `evaluate_service`, `solve_sla`,
-`sweep_topology`, `export_structure`), `mindie_agent.sim.solve.solve_deployment`,
-`mindie_agent.sim.export`, and `mindie_agent.sim.predict`. Every supported workload domain
-(LLM, VLM, Diffusion/DiT), hardware generation, and deployment mode executes on
-the same discrete-event `prediction.runtime.engine.Engine` and one immutable
-`PrimitiveTable`. There is no separate GPU, A3, PD, target-projection, or
-calibrated engine.
+[English](./mindie-sim.en.md) · [系统架构](../architecture.md) · [Agent 集成架构](./agent-integration.md) · [CLI 与 MCP 参考](../cli-and-mcp.md) · [术语表](../glossary.md)
 
-The intended level is analytical resource/phase modeling plus causal event
-simulation. Timing is approximate. Correct structure does not require reproducing
-kernel instructions or a compiler schedule. Choose detail by repeated cost,
-heldout trends and decision stability; see `modeling-fidelity.md` for the
-industry comparison, refinement policy and current calibration limits.
+在大规模昇腾集群上部署千亿参数 MoE、多模态（VLM）或视频生成（Diffusion/DiT）模型前，研发团队最常遇到三个高成本问题：**显存到底够不够放？哪种并行切分与 Prefill-Decode（`PD`）分离配比能满足 TTFT / TPOT 延迟约束？当前端到端耗时究竟卡在 Cube 算力、HBM 访存、HCCS/RoCE 通信还是 Host 下发气泡，距离芯片物理极限还有多大优化空间？**
 
-## Single-spine layering & `Core <-> RuntimeStackAdapter` firewall
+`mindie_agent.sim`（CLI 入口 `mindie sim` / `mindie-agent sim`）是面向 AI 编程智能体与系统性能工程师的**运行时无关、第一性原理单主干因果性能模拟器**。它在**纯 CPU、零 `torch`/`torch_npu` 设备上下文、零真实权重加载、零物理 NPU 租约**的条件下，基于同一套离散事件引擎（`Engine`）与密封硬件原语表（`PrimitiveTable`），对算子、子图、整网前向、四阶段优化瀑布与全网格 SLA/PD 寻优进行确定性因果仿真。
 
-Core packages (L0–L3 plus generic solver, rewrite, and export frameworks) are
-100% runtime-agnostic and follow a strict acyclic unidirectional DAG enforced by
-`AG010` (layer ordering + package SCC checks):
+---
 
-| Layer | Canonical Subsystems (`ag015:architecture-manifest`) | Input -> Output | Responsibility |
-| --- | --- | --- | --- |
-| **L0 Contracts & Pure Metadata** | `L0_SCHEMA`: `schema/**`, `observed_contracts/**`, `public/errors.py`, `coverage/**` | validated inputs -> frozen `ScenarioContract`, `CheckpointQuantMap`, `SLAContract`, `DeploymentMode`, `TensorPrecisionABI`, `CacheStateABI` (`schema/stack.py`, separating allocator `kv_block_size` from backend-selected per-layer `kernel_block_size`), `CaptureBucketRule` (`schema/stack.py`, single canonical projection of capture mode, full keys, and piecewise keys), `StateEffect`, `StateSlotRef`, `SemanticRegion` / `SemanticRegionGraph`, `ShardingIR` (`schema/parallel.py`: axis-bound `AxisPartition` / `TensorShardingSpec` binding sharded dimensions to coordinates, exact-payload `ReshardAction` carrying original element count, packed width, partition geometry, and asymmetric peer splits via `derive_reshard` per-axis quotient/remainder intervals & exact transpose rectangle intersections + `peer_slices`), canonical `commit_tokens_for_view` (`schema/workload.py`), `BoundScope`, `DualTrackBoundSummary`, `EngineeringAttributionRecord`, `PhysicalFeasibilityVerdict`, `ResolvedLayerGeometry` (`resolve_layer_geometry`), `OwnerScheduleSpec`, `CoDesignOpportunity`, `AbiQueryKey`, `PhysicalRankMap`, `BenchPlanV2`, `BenchEnvFingerprint`, `CampaignManifest`, `CampaignCaseRecord` (`cold_coverage_verified` fail-closed default `False` requiring positive per-acquisition eviction proof), `CanonicalKernelKey`, `ReverseIndexEntry.occurrence_key()`, `OperatorMatrixManifest`, `UnmodeledCapabilityError`, CANN 9.3 pure `observed_contracts` | Immutable domain types, explicit 4-mode deployment & role-SLA validation, single-source zero-duplication `SemanticRegion` / axis-bound exact-payload `ShardingIR` / per-layer `CacheStateABI` (`kv_block_size` vs `kernel_block_size`) / single `CaptureBucketRule` projection / `commit_tokens_for_view` / `DualTrackBoundSummary` / `PhysicalFeasibilityVerdict` / `ResolvedLayerGeometry` contracts, deterministic digests, pure coverage/error/CANN-contract & fail-closed cross-repo bench-matrix vocabulary (`CampaignCaseRecord` with `cold_coverage_verified=False` default, `CanonicalKernelKey`, `ReverseIndexEntry.occurrence_key()`); zero runtime-vendor imports |
-| **L1 Hardware, Primitives & Catalog** | `L1_HW_PRIM_ABI` (`backends/**`, `primitives/**`, `hardware_derivation.py`, `_data/abi/*.json`, `_data/primitives/*.json`), `L1_CATALOG` (`catalog/**`, `model_configs/*.json`, `model_catalog.py`) | native `config.json` / `> 50 MiB` streamed ModelSlim or HF quant metadata + curated checkpoints (`curated_checkpoints.json`) -> `ModelSpec`, `CheckpointQuantMap`, `Hardware`, `PrimitiveTable`, `resolve_gather_cold_bw` (`primitives/loader.py`), `OperatorAbiValidator` (`backends/abi_registry.py`), sealed `_data/abi/cann_abi_matrix_{a2,a3,a5}.json` | Ascend + hardware-neutral primitive/ABI facts (zero shipping NVIDIA/CUDA profiles or GPU kernels), single hardware primitive rate SSOT (`primitives/schema.py:PrimitiveTable`, enforced by `AG019` banning parallel capacity table structs), shared sealed-surface interpolation (`primitives/loader.py:resolve_gather_cold_bw` over `P01_datacopy.parameters.gather_v2_cold_surface`), physical channel ceiling preservation in `backends/ascend_channels.py` (effective-rate overrides never overwrite physical link/host peak), `OperatorAbiValidator` ABI catalog contract, read-only streaming quantization descriptors, `CacheStateABI` delegation, explicit semantic-dimension & executed transfer-mode binding (`catalog/engram.py`: UVA gather vs pinned `HostStaging`), and `catalog/paired_sfa.py` manager-block minimum, kernel-page divisibility, and physical kernel-page ID expansion |
-| **L2 Unified Engine, Program, Collectives & Memory** | `L2_ENGINE_RUNTIME` (`prediction/{runtime,engine_periodic}/**`, `execution/capture_barriers.py`, `engine.py`, `graph.py`, L2 `network/{exposed_*,metrics,resource_attribution,roofline_graph,step_metrics,unmodeled_gate}.py`), `L2_PROGRAM_SCHED` (`prediction/program/**`, `prediction/{scheduling,values}/**`, `fusion/ports.py`, core L2), `L2_COLLECTIVES` (`prediction/collectives/**`, `sharding/{local_tp,routing,sequence_parallel}.py`), `L2_CAPACITY_OFFLOAD` (`prediction/{capacity,cache_path,cache_execution,offload}/**`) | lowered `GraphIR` + injected lowering/quant plans -> `StepEvaluation`, `LayerRunProgram`, `StreamExposureResult`, `ResidentMemoryReceipt` (`usable`, `current_live`, `reclaimable`, `historical_peak`, deterministic `allocation_digest`), directional `(die, allocation, version, sector interval)` admission records, `HostStaging` service/physical host-DMA rates (`offload/policy.py`), single canonical JSON-safe evaluated physical invocation transport receipt (`prediction/collectives/{protocol,band_plan}.py`) | Single hardware-neutral `Engine` (`Python == C11 ABI v4`, bitwise binary64 `_try_apply_live_read_skip`) + `PrimitiveTable`, formal `EngineObserver` Protocol, addressed read-only `AdmissionMemoryView.{preview_access,max_folded_read_periods,commit_folded_read_periods}` + completion-time L2 settlement preserving directional (`read`/`write`) `(die, allocation, version, sector interval)` geometry from bound access through `memory_physics.py`, `l2_residency.py`, and `engine_submit.py` (retiring scalar-only `ByteLedger` compulsory HBM ambiguity) plus admission-time exposed blocking cold read-miss first-line HBM RTT evaluation strictly in `engine_submit.py` (never on warm hits or writebacks), per-slot/gen `RefillPipeline`, unified physical directional host-DMA (`host_solo:{dir}:d{rank}`) & `RootComplexKey` with `offload/policy.py:resolve_sku_host_dma_rates` publishing calibrated service rate & provenance separately from the `64.0 GB/s` physical die cut, exact quotient/remainder per-rank shard packing once, `(owner, round)`-indexed clockwise/reverse ring chunks, explicit rank-shard aggregation in `hierarchical_2d`, & selected-rail resolution across `ring`, `halving_doubling`, `tree`, `hierarchical_2d`, and `direct`/mesh (`prediction/collectives/{protocol,band_plan,topology}.py`), and single evaluated physical invocation transport receipt publication (`protocol.py:publish_evaluated_transport_receipt` & `BandCollectivePlan`: ordered communicator ranks inside serialized `groups` & `invocation_id` with sorted `participants` for set ops only, deduplicated per-source per-physical-resource TX/RX/switch demands preserving pair-only traffic, dual directional physical ceiling vs matched service rate publication with zero empirical `P18` link-capacity overwrite, zero cross-scope `P18` fallback, zero unproven A5 `280 GB/s` compulsory die-injection cut, single boundary-matched startup publisher with eager host sync outside device-step helper, and transfer-ledger `total_wire_bytes`) |
-| **L3 Operator Families, Kernel Templates, Graph Execution & Sharding** | `L3_TEMPLATES` (`templates/**`, K2 CATLASS live/static periodic folding + streaming causal oracle / K3 DSL / FusedRegion compact row-aligned wave lowering), `L3_OPERATORS_SHARDING`: `prediction/{operators,frontend,scheduler,disaggregated,pd_connector}/**`, L3 `prediction/execution/*.py`, `observations/resource_services.py`, `fusion/{__init__,bridge,control_rewrite,graph,pool}.py`, `sharding/{__init__,context_parallel,ffn_rules}.py`, `compose/operator_defaults.py`, `graph_analysis.py`, `rewrite.py`, `transforms.py`, L3 `network/{__init__,analysis,attribution,capacity_window,cost,peaks,sla}.py`, core L3 builders | `OpSpec` + geometry -> `KernelBinding`, `OwnerScheduleSpec`, `FormulaKernelSpec`, `Program`, `SemanticRegion` projection & rank-local `ReshardAction` (`moe_transport_exchange.py:project_ep_exchange_action` -> `frontend/ports.py`), canonical paged-MLA ABI (`operators/paged_mla/common.py:resolve_paged_mla_native_abi`), forward native port projectors (`linear_attention/common.py:project_native_gdn_ports`, `moe_transport_exchange.py:project_native_dispatch_ports`), `PhysicalFeasibilityVerdict`, `CohortReplay`, `ServingStep`, `PDHandoff`, Roofline/SLA analysis | Governed single-rank Ascend/hardware-neutral kernels (`TARGET_BACKEND` + pinned `SourceRef`; zero GPU/CUDA or dead `custom_framework/*` kernels), pure physical feasibility & K2/K3 CATLASS/DSL/compact row-wave `templates/fuse_region.py` builders (both `templates/dsl_catalog.py` and `recover_ssm_work.py` consume L0 `schema/workload.py:commit_tokens_for_view` obeying `AG010`, zero `templates -> operators` edge), single-source rank-local `ReshardAction` & `SemanticRegion` publication, single canonical paged-MLA ABI owner, forward native GDN/DispatchV2 port projectors, manager-to-kernel-page geometry binding (`compose/operator_defaults.py`, `mla/mla_epilogs.py` -> `sparse_indexer/common.py` preserving CANN `<= 1024`-row guard), single `P15` STARS first-issue & replay launch eligibility owner (`execution/submission.py` honoring `includes_min_kernel`, zero duplicate raw `P15` reads in operator leaves), extended native padded/tail `Sort32`/`MrgSort4` lowering (`execution/primitive_lowering.py`), one-way physical invocation transport receipt consumption (`execution/runner.py` zero duplicate serializer; `execution/operator_replay.py` evaluating standalone L1 & fabric collectives on the exact executed invocation/ordered communicator and returning the evaluated transport receipt alongside duration; `network/peaks.py:step_transport_bound_ms` unioning repeated `(invocation, source, resource)` contributions then summing distinct contributions per physical resource strictly at the receipt's directional physical ceilings—retiring aggregate per-invocation `max`, `service_ms` fallback, and caller `resource_rates` physical-ceiling overrides—with full `OpOccurrence` dependency keys and transfer-ledger `total_wire_bytes`), L3 `operators/recipe_book.py` assembly, cohort/graph replay, causal serving scheduler & per-chunk `PDConnector`, distributed CP/FFN sharding |
-| **L4 Pluggable Runtime Stacks (Firewall)** | `L4_STACKS`: `stacks/**` | `(ModelSpec, CheckpointQuantMap, Hardware, ParallelSpec)` -> `ResolvedStackOptions`, `RuntimeQuantPlan`, `StackLoweringPlan`, per-layer `CacheStateABI.kernel_block_size`, optional `LaunchConfigCodec` | Encapsulates all inference-engine specifics behind `RuntimeStackAdapter` (`mindie-sim.stack-adapter/1`), custom JSON manifests, and `mindie_agent.sim.stacks` entry points (`vllm-ascend`, `diffusion-native`, `ideal-target`, `raw-eager`); publishes backend-selected index kernel page in per-layer `CacheStateABI.kernel_block_size` (`stacks/vllm_ascend/{adapter,quant_policy}.py`) and validates resolved manager/kernel page geometry; domain-aware default routing; never imports L5 (`compose/`, `rewrite/`, `export/`) |
-| **L5a Composition & Rewrite Algebra** | `L5A_COMPOSE_REWRITE`: `compose/{__init__,inputs,runtime}.py`, `rewrite/**`, `feature_mechanisms.py`, `runtime_advisor.py`, `sku_comparison.py`, `custom_hardware.py` | frozen `ScenarioContract` -> process-cache-safe `Case`, `(replica, op_id)`-scoped `RewritePlan` `/2`, `AppliedPlan`, pure forward K2/K3 `catalog_replay` bindings, directional compulsory HBM cuts (`rewrite/reload_bounds.py:compute_compulsory_hbm_cut`), `OptimalityCertificate` (`dual_cert.py`, single semantic-origin specialization across `BoundScope` in `{current_op, global_pre_lowering}`) | Case composition (`compose/__init__.py` resolving manager block satisfying both recurrent-state minimum and kernel-page divisibility and sharing manager-to-kernel-page ID expansion across key view, block table, and capacity receipt; `compose/runtime.py` unconditionally consuming `schema/stack.py:CaptureBucketRule`'s canonical mode/full/piecewise projection and normalizing `graph_buckets` alias and `compilation_config` capture fields without truthiness gating), neutral synthetic `custom_hardware.py` builder, canonical GraphIR rewrites, pure forward K2/K3 executable `catalog_replay` binding/replay (zero reverse pattern-guessing, enforced by `AG020`), structural commutativity & documented clock-precision transport-bound verification (`verify.py`), directional `(die, allocation, version, sector interval)` interval-union compulsory HBM certification (`rewrite/reload_bounds.py:compute_compulsory_hbm_cut`), `PrimitiveTable`-only primal-dual certification with single semantic-origin specialization (`build_global_pre_lowering_inputs` -> `build_dual_inputs_from_scenario(..., semantic_origin=...)`) consuming evaluated physical invocation transport receipts one-way, carrying `HostStaging` H2D + per-die and per-shared-`RootComplexKey` compulsory cuts (pre-lowering charging H2D strictly when semantic host-origin placement requires it across feasible alternatives), admitting route-specific transport cuts into `L_global_pre_lowering` strictly when unavoidable across feasible alternatives (`dual_cert.py`), separator-keyed PP causal event DAG, unified interval coverage & lossless cast identity, physical operand contraction disjointness/K-injectivity, and exact-witness Eq.7 verification (zero `rewrite -> optimization` SCC, zero `abi_registry` imports) |
-| **L5b Optimization, Solvers, Spine, Export, CLI & Profiler SSOT** | `L5B_OPT_SOLVE_EXPORT_CLI` (`optimization/**` incl. `fusion_witness.py`, `ladder.py`, `abi_attribution.py` & `framework_solver.py`, `sweep/**`, `solve.py`, `reporting.py`, `export/**` pure read-only view enforced by `AG018` incl. `models.py`, `bundle.py`, `operator_matrix.py` & `matrix_writer.py`, `cli/**` incl. `cli/matrix.py`, `public/**`, `onboarding/**`, `prediction/spine.py`, `api.py`, `dfx_trace.py`, `__init__.py`, `__main__.py`), `L5_OBSERVATIONS_SSOT` (L5 `observations/*.py`, `structure/**`, `structure_values/**`, `structure_*.py`, `subgraph_math.py`, `cohort_accuracy.py`, `study.py`) | frozen `ScenarioContract` & captures -> `DeploymentOutcome`, `CoDesignOpportunity`, `DualTrackBoundSummary`, `EngineeringAttributionRecord`, 4-sheet `.xlsx` / outward `msprof` multi-file matrix package (`Operator_Breakdown.xlsx`, `scaling_explorer.html`) / `BenchPlanV2` / `agent_brief.json` / `trace_view.json` / `digest.md`, Stage-4 onboarding receipts, packaged `mindie-sim matrix` & `mindie-sim obs {scoreboard,subgraph-parity,bench-packets,reconcile-campaign,diff-campaigns}`, `CasePredictionReference`, `mindie-model-structure/1` | Hardware-neutral `PredictionSpine` (zero hardcoded vendor `stack_id`, zero L3->L4 `stacks` import, zero duplicate transport serializer; one-way consumer of collective-owned physical invocation transport receipts; unconditional consumer of `schema/stack.py:CaptureBucketRule`'s canonical mode/full/piecewise projection normalizing `graph_buckets`/`compilation_config` without truthiness gating), `reporting.py` evaluation-to-export orchestrator, full-grid SLA/PD Pareto solvers, `PrimitiveTable`-backed dual-track bounds (`certify_global_pre_lowering_bound`, `BoundScope` in `{current_op, global_pre_lowering}` + `DualTrackBoundSummary`), forward `SemanticRegion` multi-replica `fusion_witness` with placed per-die `ResidentGrantEntry` workspaces (`WitnessCandidate.placed_hbm_workspaces`) & lossless capability memoization, strict one-way read-only `abi_attribution` & `framework_solver` consuming L3 forward native port projectors (`project_native_gdn_ports`, `project_native_dispatch_ports`, zero parallel `_BoundaryContext`, enforced by zero-allowlist `AG020`), per-stage `ResidentMemoryReceipt` digest recomputation, exact `(replica, stage, rank, op_id)` `OpOccurrence` region attribution, `AG018`-pure read-only 4-sheet & multi-model operator matrix export (`export/{models,bundle}.py` projecting single evaluated transport receipts via L3 `network/peaks.py`, directional compulsory HBM via `rewrite/reload_bounds.py:compute_compulsory_hbm_cut` without `MTE2`/`MTE3` scalar proration, and `HostStaging` H2D + per-shared-`RootComplexKey` cuts retiring the 5-slot fabric-last zeroing assumption; `export/operator_matrix.py` retiring hardcoded `"ring"` & synthetic `range(gsize)` participants, publishing canonical `BUILDER_TO_CANONICAL_FAMILY_MAP` + exact dense/grouped ABI bindings, and enforcing structured plan-compiler geometry & ABI builder routing—decode/inference attention to `fused_infer_attention`/`block_sparse_attention_c8` (never training `fusion_attention`), MLA decode to `absorbed_mla`, explicit structured `lightning_indexer`/`paged_mla_geometry`/`indexed_attention_geometry`/`attention_tensor_view` and 2D `vocab_embedding` geometry, and legal CANN `kv_kernel_block_size` (`<= 512`/`1024`) separate from allocator `kv_allocator_block_size`), CLI/SDK entrypoints, packaged bench-packet & campaign reconciliation (`observations/campaign_reconcile.py` resolving cache aliases to sealed source acquisitions, retiring `replay_step_dag_us` / L1-median `measured_step_us`, and binding `CasePredictionReference` clock/rank/timed-node contracts consumed directly by `scripts/verify_law5_silicon_bands.py` with candidate-independent frozen M1/M2/M3b acquisition boundaries, direct `CampaignCaseRecord`/`CanonicalKernelKey`/`ReverseIndexEntry.occurrence_key()`, cold L1 + same-`Engine` L2 replay + transitive Spine DAG cross-check, evaluated fabric receipts, and falsifiable witnessed-execution `ACTIVE=268/268` gate), and cross-repo `mindie-profiler` SSOT |
+## 1. 设计目标与五层因果性能仿真管线
 
-The L2 `hub/feature_resolver.py` resolves a frozen feature plan from Stage 1 weight quantization, the stack manifest, and the hardware and ABI snapshots. Cache and state ABI resolution consumes that plan in Stage 3. Feature launch settings belong to `FeatureRequestOptions`, while `RuntimeEnvSemantics` owns the CANN release, installed providers and HCCL execution mode. `hub/abi_resolver.py` uses the sealed v2 ABI matrix and the registry's joint input and output verifier when supplied with typed invocation ports. The built-in stack manifests use `mindie-sim.stack-manifest/2`.
+`mindie_agent.sim` 摒弃按模型名称硬编码经验系数或用端到端延迟反向拟合算子参数的黑盒做法，将性能建模严格拆分为三个正交维度：
+1. **结构保真（Structural Fidelity）**：完整保留原生模型层序 `0..L-1`（含投机解码 Draft 层与异构混合层）、张量逻辑与物理形状/步长/存储格式、实际控制流拷贝、算子 C-ABI 绑定、多流事件依赖以及片上存储容量（`L1 Buffer` / `L0A` / `L0B` / `L0C` / `UB` / `L2 Cache`）。
+2. **因果时序（Causal Timing）**：所有硬件执行单元、访存通道与跨卡链路在同一离散事件时钟上按真实前驱依赖与资源争用推进，支持在快速筛选与细粒度分核流水（`OwnerScheduleSpec`）之间按需切换。
+3. **校准与盲测解耦（Calibration vs. Blind Generalization）**：无实测数据时直接按硬件标称规格运行机理模型；接入经过托管验签的实测校准包时仅更新声明域内的硬件原语服务速率，并在独立盲测集上检验跨形状与跨拓扑泛化精度。
 
-`mindie_agent/sim/hub/leaf_registry.py` indexes typed leaf physics by ABI implementation,
-family and feature ownership. `mindie_agent/sim/hub/roofline.py` derives kernel cuts from
-directional DRAM service and summarizes utilization over wall-clock intervals. The L4
-lowerer passes ordered tensor ports to ABI verification before it freezes the physical plan.
+### 1.1 五层因果性能仿真管线与推理栈防火墙
 
-The hub DAG classifies `sim/ir/` and `sim/schema/` as L0. The `sim/ir/feature_plan.py`
-contracts carry resolved feature choices and execution evidence. The `sim/ir/memory_ledger.py`
-contracts account for weights, state planes, persistent buffers and transient workspace per die.
-`sim/schema/workload.py` supplies prefix splitting and the chunked prefill token budget.
-`sim/ir/leaf_linkage.py` defines the first-token commit boundary and typed capture eligibility.
-The step receipt records host dispatch work and exposed host bubbles separately. `StepCaptureSummary`
-records step-wide capture metadata alongside per-kernel capture lineage.
+所有 CLI 子命令（`report`、`solve`、`export`、`matrix`）与 Python SDK 入口均通过**统一因果预测主干（Prediction Spine）**一次性冻结不可变场景契约，随后沿自底向上的**五层因果性能仿真管线**单向推进：
 
-The shared standard-library contracts in `mindie_agent/contracts/cann_abi.py` and
-`mindie_agent/contracts/calibration_custody.py` define CANN release windows and offline
-calibration custody. The hub DAG permits these imports from `sim/ir/`, and the monorepo
-isolation gate checks the shared package's dependency boundary.
+```mermaid
+flowchart LR
+    subgraph L_IN["输入与推理栈适配层"]
+        CFG["模型架构与流式量化描述 (56 个内置模型 + 5 类工作负载画像 + safetensors / ModelSlim)"]
+        HW["昇腾硬件规格与密封原语表 (A2 / A3 双 Die / A5 + 自定义派生 SKU)"]
+        STK["可插拔推理引擎栈 (RuntimeStackAdapter: vllm-ascend / diffusion-native / ideal-target / raw-eager)"]
+    end
 
+    SPINE["统一因果预测主干 (Prediction Spine: 冻结场景契约与物理执行计划)"]
 
-`sim/primitives/custody.py` re-exports the shared verifier. The simulator loader
-binds verified artifacts and accepts canonical Ascend SKU identifiers in sealed
-v1 bundles. It checks target architecture, quarantined A3 drivers, artifact hashes,
-and fabric qualification before applying overlays.
+    subgraph PIPELINE["五层因果性能仿真管线"]
+        STAGE1["第 1 层: 硬件原语与四级互联 (Cube / Vector / MTE / HBM / SIO / HCCS / RoCE)"]
+        STAGE2["第 2 层: Track A 算子降阶 (前端逻辑图、Hub ABI 解析与 L3 叶子算子)"]
+        STAGE3["第 3 层: 子图融合与并行切分 (TP / DP / EP / PP / CP / SP 与多流重叠)"]
+        STAGE4["第 4 层: 整网前向与逐 Die 显存账本 (0..L-1 原生层 + ResidentMemoryReceipt)"]
+        STAGE5["第 5 层: 服务负载与 SLA/PD 寻优 (混部 / PD 分离队列 + 四阶优化瀑布 + L* 下界)"]
+        STAGE1 --> STAGE2 --> STAGE3 --> STAGE4 --> STAGE5
+    end
 
-`sim/_data/primitives/` ships one manifest and five sealed P01–P20 tables, checked
-by `scripts/ci/check_primitives_purity.py`. The A5 DT table supplies TileLang UB
-ceilings and physical vector rates to `primitives/tilelang.py`. Composite silicon
-anchors live in `tests/fixtures/falsification/tilelang_a5_anchors.json`. The A5 PR
-table declares `Ascend950PR_9579` and `Ascend950PR_958b` as uncalibrated. A3 P18
-records carry separate SIO and intra-node HCCS evidence. The 9382 P01 binding
-retains the distinction between L2-allocating probes and 128-byte HBM bursts.
+    subgraph OUT["纯只读多格式交付物 (零二次计算)"]
+        XLSX["双语对账工作簿 (.xlsx) & 离线交互式看板 (.html)"]
+        TRC["msprof 兼容时间线 (trace_view.json) & 基准测试计划"]
+        BRF["智能体紧凑决策简报 (agent_brief.json)"]
+    end
 
+    CFG --> SPINE
+    HW --> SPINE
+    STK --> SPINE
+    SPINE --> STAGE1
+    STAGE5 --> XLSX
+    STAGE5 --> TRC
+    STAGE5 --> BRF
+```
 
-Model labels and source revisions are provenance. Physical work does not branch
-on them. Family adapters decode native configurations into structural records;
-they contain no latency correction tables. Hardware profiles are data, not
-alternate execution algorithms.
+- **核心物理层与外部推理栈严格隔离（控制反转防火墙）**：核心仿真层仅表达通用计算图、张量切分代数与达芬奇硬件机理，绝不硬编码特定推理框架的环境变量或参数互斥逻辑；所有框架专属行为全部封装在 `mindie_agent/sim/stacks/` 的 `RuntimeStackAdapter` 插件中。
 
-## Machine-Checked Architecture Ownership Manifest (`AG015-A`)
+---
+
+## 2. 达芬奇硬件原语、片上存储与四级互联建模
+
+### 2.1 单一硬件原语速率真源（`PrimitiveTable`）
+
+全模拟器仅维护唯一一份硬件原语容量与速率真源 `mindie_agent/sim/primitives/schema.py:PrimitiveTable`（由架构门禁禁止在外部定义平行的硬件速率表结构），随包内置 `Ascend 910B (A2)`、`Ascend 910C (A3)`（含双 Die 封装变体）与 `Ascend 950DT (A5)` 密封原语资产（`_data/primitives/*.json` 与 `_data/profiles/ascend.json`），同时支持通过 `custom_hardware.py` 与 `--aic-count` / `--aiv-count` / `--hardware-derivation` 从架构模板按核数协同缩放 HBM 频带与 AIC 算力峰值派生新型硬件规格：
+
+- **多流水线并发与共享约束**：精细建模 `Cube`（矩阵乘）、`Vector`（向量计算）、`MTE1` / `MTE2` / `MTE3`（各级搬运单元）、`Fixpipe`（累加器量化回写）、`Scalar`、`AICPU`、`SDMA` 以及 `STARS` 硬件描述符发射队列（首包唤醒开销与最小执行下限分离）。通过 `Device.service_modes` 将寄存器发射槽位或片上拷贝归并至真实物理单元，防止把共享向量单元误算作无限并行资源。
+- **片上存储与方向感知 L2 驻留模型**：完整追踪 `L1 Buffer`、`L0A`、`L0B`、`L0C`、`UB` 容量上界与尾块面板（Tail Panel）利用率；在 `prediction/runtime/{memory_physics,l2_residency,engine_submit}.py` 中按 `(die, allocation, version, sector_interval)` 区间集合精确结算读写方向的 `L2 Cache` 命中与驱逐，仅在前驱完成且证实发生暴露冷读缺失时计入首行 HBM 往返延迟（RTT）。
+- **主机侧 PCIe / Root Complex 卸载建模**：针对权重预取、KV 池化卸载与 `Engram` 词表访存，`offload/policy.py` 独立追踪单 Die 主机 DMA 速率与共享 `RootComplexKey` 总线带宽上限，区分双工 `H2D` / `D2H` 物理峰值与校准服务速率。
+
+### 2.2 四级物理互联与精确分片集合通信
+
+分布式通信建模覆盖昇腾集群完整的四级物理拓扑：封装内双 Die 互联（`SIO`）、节点内高速互联（`HCCS` / `HCCS_SW` / PCIe）、超节点直连网络（`SuperPoD` / UB-Direct）以及跨机 RDMA 网络（`RoCE`）：
+1. **精确商余分片与单次封包（`schema/parallel.py`）**：`AxisPartition` 与 `TensorShardingSpec` 将切分轴精确绑定到张量逻辑维度，`derive_reshard` 基于整除商余区间（`divmod`）与二维转置矩形交集计算每个 Rank 的真实字节载荷，支持专家并行（`EP`）非对称路由流量。
+2. **多算法轮次级因果通信（`prediction/collectives/`）**：支持 `ring`、双向 `double_ring`、`halving_doubling`、`tree`、`hierarchical_2d` 与 `direct` 等通信算法，保留有序通信域 Rank 排列与选定网卡轨道（`rail_id`），输出统一的物理通信传输回执，严格区分物理链路峰值容量与实测有效吞吐。
+
+---
+
+## 3. 模型与算子目录、量化契约与可插拔推理栈
+
+### 3.1 56 个内置模型架构、工作负载会话画像与流式量化解析
+
+`mindie_agent/sim/catalog/` 与 `_data/model_configs/*.json` 原生覆盖 **56 个内置目录模型**（`46` 份随包 JSON 架构配置 + `10` 个精选权重档案，涵盖 `53` 个自回归 LLM/VLM、`1` 个 DiT 扩散模型与 `2` 个独立 Draft 模型，包括 `DeepSeek-V3.2`、`Qwen3/3.5/3.6/3.8`、`Kimi-K2.5`、`GLM-4.5`、`Llama-3.1`、`MiniMax-M2` 等），并配套 `_data/workloads/*.json` 中的 **5 类真实会话工作负载画像**（`agentx`、`code_agent`、`long_context_rag`、`reasoning_r1`、`sharegpt`）与结构化前缀缓存会话建模（替代已退役的标量 `--prefix-hit-rate` 参数），无需加载模型权重即可从 `config.json` 与量化描述文件构建完整计算图：
+- **注意力与序列状态机制**：标准 MHA / GQA / 滑动窗口注意力、多头潜在注意力（`MLA` 与吸收态 Paged-MLA）、动态稀疏闪电索引器（`DSA` Lightning Indexer）、线性注意力与循环状态机（`GDN` / `KDA`）、预填充上下文并行（`PCP`，`--pcp`）以及 `mHC` 超连接残差；
+- **前馈、稀疏与多模态组件**：稠密 MLP、细粒度路由 `MoE`（含共享专家重叠与专家负载均衡映射）、`Engram` 记忆模块、多词元预测投机头（`MTP` `--mtp-tokens`、EAGLE / N-gram，含 A5 投机解码支持）以及视觉编码塔（ViT）与扩散去噪时间步（DiT）；
+- **有界内存流式量化契约（`CheckpointQuantMap`）**：流式读取超过 `50 MiB` 的 ModelSlim `quant_model_description*.json` 与 HuggingFace 原生 `quantization_config`（支持 `BF16`、`FP16`、`W8A8`、`FP8`、`MXFP8`、`MXFP4`、`W4A8`、`FlatQuant`、`AWQ`、`GPTQ` 等及逐层/逐专家精度例外）；遇到未知量化标签立即显式报错（`ModelingError`），严禁静默回退至浮点精度。
+
+### 3.2 算子目录、CANN ABI 矩阵与推理栈插件
+
+- **昇腾原生算子族与源码溯源**：`prediction/operators/` 下辖 20 余个治理算子族（`attention`、`mla`、`paged_mla`、`mla_prolog`、`sparse_indexer`、`linear_attention`、`kda`、`recurrent`、`matrix`、`mx_quant_matrix`、`grouped_moe`、`moe_routing`、`moe_transport`、`mc2`、`collectives`、`hyper_connections`、`diffusion`、`rotary`、`causal_conv`、`sharedkv`、`vector`）及 `templates/`（CATLASS 周期波折叠、TileLang / AscendC 核函数公式模板）。每个算子绑定三代密封 CANN ABI 矩阵（`_data/abi/cann_abi_matrix_{a2,a3,a5}.json`）与上游源码引用（`SourceRef`）；对尚未建模的硬件特性显式返回结构化能力缺口（`CapabilityGap` / `UnmodeledCapabilityError`），绝不编造虚假耗时。
+- **四款内置可插拔推理栈（`stacks/`）**：
+  - **`vllm-ascend`**：LLM / VLM 默认生产推理栈，封装算子融合、投机解码、`ACLGraph` 捕获分桶规则（`CaptureBucketRule`）、逐层索引页大小（`CacheStateABI.kernel_block_size` 与分配器 `kv_block_size` 解耦）以及启动脚本解析/生成编解码器（`--from-script`，经 `STACK_HOOKS` 规范化 `FULL_DECODE_ONLY` 配置并安全加载用户主目录下的本地 HuggingFace 权重，同时在全部输出与错误路径中将私有路径脱敏为 `<redacted>`）；
+  - **`diffusion-native`**：扩散生成模型（DiT）默认推理栈，建模去噪时间步、VAE 编解码与条件分支，绝不混入自回归 KV Cache 假设；
+  - **`ideal-target`**：遵守盘上量化精度边界的硬件可实现理想融合参考栈；
+  - **`raw-eager`**：无算子融合、无图捕获的逐算子 Eager 基线栈。
+
+### 3.3 Track A 单一执行核心
+
+`prediction/frontend/` 中的前端构建器组装逻辑图（`LogicalModelGraph`）。`hub/lowering.py` 生成物理算子执行计划，`hub/abi_resolver.py` 解析 CANN ABI，`hub/leaf_registry.py` 将计划绑定到 L3 叶子算子实现。`prediction/operators/` 下的叶子包包含 48 个 Python 模块，其设计职责是根据类型化输入进行纯算子建模。`hub/evaluator.py` 将降阶后的叶子程序提交给 `prediction/runtime/engine.py` 中的离散事件引擎 `Engine`。
+
+Wave 4B 退役了 Track B 算子外壳和三个旧注册表（`prediction/operators/registry.py`、`prediction/operators/diffusion/registry.py` 和 `prediction/physical_recipe_registry.py`），并将 `prediction/program/implementation_registry.py` 重构为 L4 前端绑定表 `prediction/frontend/software_bindings.py`。`prediction/execution/` 下的五个文件中，`runner.py`、`lazy_submit.py`、`lazy_dag.py` 和 `state.py` 已退役，`split_barrier.py` 已迁至 `prediction/runtime/split_barrier.py`。`AG015-B` 以 `hub/leaf_registry.py:_DEFAULT_DESCRIPTORS` 为叶子算子可达性校验的见证根。
+
+---
+
+## 4. 离散事件因果引擎与 C11 原生加速（`engine-arena/2`）
+
+### 4.1 有限窗口离散事件引擎与逐 Die 显存账本
+
+Track A 求值器将降阶后的程序提交给 `mindie_agent/sim/prediction/runtime/engine.py`。引擎在保持 $O(\text{活跃任务} + \text{活跃流水窗口} + \text{在途请求})$ 有界内存的前提下执行高精度离散事件推进：
+- **延迟展开与窗口流控**：待执行算子仅保留图级前驱依赖，直至输入就绪且满足发射条件时才展开核内多阶段流水（`PipelineProgram`），休眠模型层不占用冗余流水状态；
+- **逐 Die 驻留显存峰值账本（`ResidentMemoryLedger`）**：从矩阵维度、量化格式与并行归属精确推导权重显存，结合逐层异构 KV / 循环状态缓存、图捕获池、通信缓冲与瞬态算子工作区，生成带确定性 `allocation_digest` 的 `ResidentMemoryReceipt`（区分 `usable`、`current_live`、`reclaimable` 与同时并存峰值 `historical_peak`），在任何网格寻优前先行拦截 OOM 不可行方案。
+
+### 4.2 零外部依赖 C11 竞技场加速器（ABI v2）
+
+在进行跨并行度全网格扫描、长序列队列回放或多目标 Pareto 寻优时，纯解释器循环容易成为吞吐瓶颈。`prediction/runtime/` 内置了纯标准 C11 原生加速库（`_engine_accel.c` 与 `_engine_accel_{abi,core,coupled,rates,submit,terms}.h`，ABI 契约版本 `ABI_VERSION = 2` / `engine-arena/2`）：
+- **二进制浮点一致性校验**：加载时执行 `msim_abi_probe` 黄金探针校验结构体布局与 IEEE-754 `binary64` 精度，确保 C11 加速路径与纯 Python 参考引擎保持严格数值一致；
+- **20–60× 网格寻优加速与受控优雅回退**：可通过 `mindie sim build-accel` 或按需自动编译启用（`mindie sim doctor --no-compile` 可执行零编译只读就绪检查）；若目标主机未安装 C 编译器，系统自动回退至纯 Python 引擎并在结果回执中显式记录结构化 `DegradedReason`，功能 100% 可用且绝不静默掩盖运行模式差异。
+
+### 4.3 主机算力预检准入、有界并发池（`BoundedMapPool` v2）与零污染心跳
+
+为防止大规模拓扑寻优在轻薄开发机（如 16 GiB 内存笔记本或未编译 C11 加速的终端）上耗尽内存、触发 Swap 抖动或中断后遗留孤儿进程，仿真执行层强制贯彻三道主机安全防护：
+
+1. **预检耗时准入（Pre-Flight ETA Admission，`runtime_advisor.py`）**：派发多候选网格（`solve`、`sweep`、`sla`、`matrix`、`export`、`compare-skus` 与 `workflow model-ceiling`）前，纯标准库实时探测 cgroup v1/v2 可用核数、空闲物理内存、Swap / Windows 提交负载压力（`ok` / `elevated` / `critical`）以及 C11 原生步探针状态（`c11_active`）。当未启用 C11 或受限主机预估本地耗时超过 `120 s`（或压力进入 `critical` 态且候选数 `> 1`）时，快速阻断并返回退出码 `3`、`status: "local_compute_insufficient"`、`decision: "offload_recommended"` 及四条可执行指引（`--target auto` 远端卸载、`mindie sim build-accel` 编译加速、收窄搜索空间、或显式传入 `--allow-slow-local` / `--budget-s <秒>` / `MINDIE_SIM_BUDGET_S`）。
+2. **`BoundedMapPool` v2 有界内存与跨三端 `<= 2 s` 零孤儿清理（`sweep/mapreduce.py`）**：每个工作流严格维护单个扁平工作进程池（零嵌套子池），并发数受 `min(cpu, ram_budget_workers, tasks, 32)` 约束——`<= 16 GiB` 内存主机自动封顶至 `<= 2` 并发并按 `16` 任务/子进程周期回收内存（大内存主机 `32`），Swap 利用率达 `>= 80%` 或 `>= 4 GiB` 时自动限流。借助三端原生父进程退出监控机制——**macOS `kqueue`（`KQ_FILTER_PROC` / `NOTE_EXIT`）**、**Windows 嵌套 Win32 Job Object（`KILL_ON_JOB_CLOSE`）+ `OpenProcess`/`WaitForSingleObject`** 与 **Linux `PR_SET_PDEATHSIG(SIGKILL)` + `pidfd_open`（含 `SYS_pidfd_open=434` 原生系统调用兜底）**——收到 `SIGINT`/`SIGTERM` 或父进程异常终止后 **`<= 2 s`** 内彻底清理全部子进程，确保 **`0` 孤儿进程残留**。
+3. **纯 `stderr` 进度心跳帧（`mindie-sim-heartbeat/1`）**：执行期按固定节拍仅向 `stderr` 输出结构化心跳帧（含 `stage`、`completed`、`total`、`elapsed_s`、`eta_s`、`active_workers`、`rss_mb`、`c11_active`；可用 `--quiet` 或 `MINDIE_DFX_HEARTBEAT=0` 关闭），严格保证 `stdout` 在 `--json` / `--stdout-only` 模式下保持 **`0` 杂散字节污染**；通过 MCP `mindie_workflow` 调用且传入 `_meta.progressToken` 时自动桥接为标准 `notifications/progress`。
+
+---
+
+## 5. 实测校准、五桶暴露归因与 Profiling 对账闭环
+
+`mindie_agent.sim` 与 `mindie_agent.profiler` 虽然在代码包层面严格物理隔离，但通过共享契约形成了完整的**仿真 <-> 实测对账飞轮**：
+
+1. **受托管验签的用户空间校准包（`calibration/` & `contracts/calibration_custody.py`）**：通过 `mindie workflow calibrate-stack` 采集目标芯片与软件栈的微基准与通信曲线后，校准产物保存在用户数据目录（`$MINDIE_DATA_HOME/calibrations/`，绝不篡改安装包内只读 `_data/` 密封表）。加载时严格校验目标芯片架构、文件哈希与互联资质；跨芯片误套校准包默认直接阻断（退出码 `2`）。
+2. **统一实测对账与五桶暴露份额评估（`reconciliation/`）**：集成桥接层调用 profiler 的算子、层、通信和 Host 气泡对账引擎，将 `EvaluatedOriginReceipt` 与实测 `msprof` 采集证据在同一时钟与采样窗口下逐项比对：
+   - **五桶暴露时间份额对齐（`FiveBucketShareParity`）**：同时核验 `cube`（矩阵计算）、`vector`（向量计算）、`hbm`（显存带宽暴露）、`comm`（跨卡通信暴露）与 `host`（主机侧调度气泡）五类暴露耗时占比偏差；
+   - **有符号反事实增量检验（`CounterfactualDeltaVerdict`）**：检验开启某项融合、量化或并行改动前后，仿真预测增益方向与幅度是否同真机 AB 对照实验一致；
+   - **拓扑排序一致性（`TopologyRankVerdict`）**：验证多组候选并行配置在仿真器中的优劣排序与实机压测排序高度一致，确保容量规划决策可靠。
+
+---
+
+## 6. 显式四形态部署、SLA/PD 帕累托寻优与理论下界证明
+
+### 6.1 显式四形态部署契约（拒绝模糊猜测）
+
+为彻底根除将分离解码池误当混部评估或把缺省 TTFT 静默替换成任意常数的隐患，`schema/scenario.py` 强制要求每次容量求解或出表显式绑定以下四种部署形态之一：
+
+| `--deployment-mode` | 物理资源池形态 | `tpot_slo_ms`（Decode 约束） | `ttft_slo_ms`（Prefill 约束） | 形态专属校验规则 |
+| --- | --- | --- | --- | --- |
+| **`colocated`** | 单池混部（同池处理 Prefill 与 Decode） | **必填** | 可选（省略则保持显式无约束） | 拒绝传入分离态专用的 KV 传输或预热状态假设 |
+| **`pd_disaggregated`** | 独立 Prefill 池 + 独立 Decode 池联合寻优 | **必填** | 可选（省略则保持显式无约束） | 建模跨池物理 `PDConnector` 传输、目标池缓存预留与并发反压，自动搜索最优 P:D 卡数配比 |
+| **`pd_prefill`** | 纯 Prefill 实例池 | **禁止传入**（显式报错拦截） | **必填** | 仅评估首词延迟与吞吐边界，不伪造 Decode 指标 |
+| **`pd_decode`** | 纯 Decode 实例池 | **必填** | **禁止传入**（显式报错拦截） | 必须显式声明 `ReadyStateAssumption`（HBM 预置或 DRAM/SSD 池化恢复带宽） |
+
+### 6.2 四阶段优化瀑布、原始对偶物理下界（`L*`）与软硬协同建议
+
+- **四阶段三归属因果优化瀑布（`optimization/ladder.py`）**：在同一引擎上沿 `基线图 (Before) -> 配置调优图 (ops_config) -> 框架改写图 (framework_python) -> 算子精调图 (kernel_dev_tune)` 逐步归因每项改动的真实端到端收益，并在每次内存布局变化时重新计算 `ResidentMemoryReceipt` 摘要。
+- **独立理论物理下界证明（`rewrite/dual_cert.py` & `optimization/dual_bound.py`）**：严格基于 `PrimitiveTable` 计算算子级（`current_op`）与降维前全局级（`global_pre_lowering`）理论物理下界 `L*`（涵盖方向感知必选 HBM 扇区并集、主机 `HostStaging` 必选传输与不可避免的跨卡通信割集）。`DualTrackBoundSummary` 清晰拆分“当前仿真耗时与理论物理极限的差距”以及“融合/算子调优可回收的空间”。
+- **可执行软硬协同机会卡（`optimization/codesign.py`）**：自动识别超大子图融合（`MegaFusionBound`）、空间换时间策略（循环状态快照环、吸收态投影、激活重计算）与跨层卸载机会，生成面向 `TileLang / AscendC / Catlass` 算子研发的结构化优化建议。
+
+---
+
+## 7. 纯只读多格式导出管线与 CLI / SDK 入口
+
+`mindie_agent/sim/export/` 严格遵守**纯只读投影铁律**（由静态架构门禁强制禁止在导出层进行二次物理重算、Roofline 补算或隐藏重跑），仅消费已密封的计算回执生成面向人类专家与 AI 智能体的多维交付物：
+
+| 交付产物 / 接口 | 目标受众 | 内容与工程特性 |
+| --- | --- | --- |
+| **双语对比工作簿（`*_en.xlsx` & `*_zh.xlsx`）** | 性能与容量架构师 | 通过 `--lang both\|en\|zh`（默认 `both`）生成的零依赖 ECMA-376 多工作表工作簿，覆盖 7 张标准工作表（`Summary & Ceiling`、`Kernel Breakdown & Regions`、`HBM & KV Memory`、`Pending & Provenance`、`Reconciliation_msprof`、`SLA Concurrency Ramp`、`Per-Op Trajectory & ABI`），所有公式单元格均预填确定性缓存值，离线打开零报错 |
+| **零外网依赖交互式看板（`.html`）** | 研发团队评审 | 单文件离线可视化工作台，内置 7 大交互视图（L1/L2 暴露耗时、5 级性能上限瀑布、昇腾对数 Roofline、逐 Die 显存与并发墙、多流调度与子图区、SLA 并发爬坡曲线与算子轨迹），零外部 CDN 脚本请求，完美适配企业内网 |
+| **双层时间线追踪（2-Tier `trace_view.json`）** | 算子与调度调优工程师 | 兼容 `msprof` / Perfetto 的双层因果时间线（严格 `< 25 MB`）：**Tier-A** 呈现 Host/CANN 下发、Ascend 硬件计算、HCCL/SDMA/AICPU 服务、Subgraph MSTX 掩盖与硬件计数器；**Tier-B** 细粒度展开达芬奇核内流水轨（`AICube` / `AIVec` / `MTE1–3` / `Fixpipe` / `Scalar`） |
+| **智能体决策简报（`agent_brief.json`）** | **AI 编程智能体** | 紧凑结构化 JSON 摘要（`< 8 KB`），直出最优并行方案、四维效率指标（`Cube_MFU / Vec_MFU / MBU / Link_Util`）与优先级调优动作；MCP 侧超 `8,192 B` 回复自动落盘并可通过 `read_artifact` 按 `4,096 B` 分片经 SHA-256 校验读取 |
+| **原子代际发布与零落盘模式** | 自动化流水线与只读调用 | 默认先在临时目录渲染、验证完整性并 `fsync`，再经 `.runs/<run_id>/` 与 `artifact_manifest.json`（`mindie-sim.artifact-set/1`）原子推进指针；显式传入 `--stdout-only` 时严禁任何落盘或溢出写入，仅向 `stdout` 输出 `<= 16,384 B` 的 `mindie.result/1` 信封 |
+| **多模型算子矩阵与基准包（`matrix`）** | 算子库与评测团队 | 跨模型算子覆盖矩阵与去重后的 `bench-plan/2` 标准微基准测试规格 |
+
+### 常用 CLI 与 Python SDK 入口速查
+
+```bash
+# 1. 查看快速上手示例与内置硬件/模型/量化目录
+mindie sim quickstart
+mindie sim catalog --hardware
+
+# 2. 一键完成部署配比求解并双语原子导出 *_en.xlsx + *_zh.xlsx + .html + 2-Tier trace_view.json + agent_brief.json
+mindie sim report --model qwen3-32b --hardware a3 --num-devices 8 --context 32k --deployment-mode colocated --tpot-ms 25 --lang both --out-dir ./sim_out
+
+# 3. 只读零落盘求解并设定耗时预算（stdout 保持纯 JSON，心跳仅输出至 stderr）
+mindie sim solve --model qwen3-8b --hardware a3 --deployment-mode colocated --tpot-slo-ms 25 --budget-s 60 --stdout-only
+
+# 4. 直接解析现有推理启动脚本进行瓶颈诊断与优化推演
+mindie sim report --from-script ./serve.sh --hardware a3 --deployment-mode colocated --out-dir ./sim_from_script
+```
+
+在 Python 代码中可直接通过 `mindie_agent.sim.api` 调用强类型接口（如 `compose_case`、`evaluate_step`、`evaluate_service`、`optimize_ladder`、`solve_deployment`、`solve_sla`、`sweep_topology`、`certify_global_pre_lowering_bound` 与 `build_export_bundle`）。
+
+---
+
+## 8. 架构与文档双向同构清单（`AG015-A`）
+
+`scripts/ci/sim/check_arch_governance.py` 中的 `AG015-A` 要求每个受管仿真文件（`.py`、`.c`、`.h` 或 `.json`）归属唯一子系统。清单中的 16 个子系统 ID 和允许依赖边（`allowed_edges`）须与图中的实线节点和箭头一致。箭头从导入方指向被导入方，每条跨子系统的运行时导入都须由清单授权。中英文版共用同一份 JSON 清单与依赖图。
+
+Sim 预门禁检查完整的模块导入有向无环图（DAG），并强制执行 L3 叶子模块的严格纯度约束。门禁要求 Hub 组和叶子组的成环强连通分量（SCC）均为零。运行 `python3 scripts/ci/check_sim_hub_dag.py --phase all --strict-leaf-purity` 可独立执行同一检查。
+
+### L0 IR 与全量类型化
+
+- `ir/op_semantics.py` 将 `OpAlgebraicSemantics` 定义为包含 12 个分支的封闭联合类型。`ir/leaf_specs.py` 中的 `AicpuCommKernelSpec` 是封闭联合类型 `LeafKernelSpec` 的第 12 个独立变体。
+- `ir/window_lag.py` 定义 `TransferOffloadSemantics` 和 `PositiveLagWindowSpec`，用四条公理规定正滞后窗口的信用额度与切割约束。
+- `ir/bindings.py` 定义带 `$slot`、`$f64`、`$tuple` 和 `$type` 标签的双射线格式编解码器 `sim.canonical_wire/2`。静态门禁 `TT09_CODEC_BIJECTION` 检查线格式标记，并要求 `canonical_fields()` 无条件输出数据类声明及继承的字段。`ir/` 禁止使用 `compare=False`，`schema/` 则要求覆盖参与相等性比较的字段。
 
 <!-- ag015:architecture-manifest:start -->
 ```json
 {
   "schema": "mindie-sim.ag015-architecture-manifest/1",
-  "bilingual_mirror_required": false,
+  "bilingual_mirror_required": true,
   "subsystems": [
     {
       "id": "L0_SCHEMA",
       "layer": "L0",
+      "interface": "ir/stack_protocol.py declares stack hooks. ir/total_values.py owns total values. schema/json_wire.py and schema/overrides.py own JSON and overrides at ingress.",
       "selectors": [
         "mindie_agent/sim/schema/**",
-        "mindie_agent/sim/public/errors.py",
         "mindie_agent/sim/coverage/**",
         "mindie_agent/sim/ir/**"
       ],
       "allowed_edges": []
+    },
+    {
+      "id": "L1_WORKLOAD",
+      "layer": "L1",
+      "selectors": [
+        "mindie_agent/sim/workload/**",
+        "mindie_agent/sim/_data/workloads/*.json"
+      ],
+      "allowed_edges": [
+        "L0_SCHEMA"
+      ]
     },
     {
       "id": "L1_HW_PRIM_ABI",
@@ -128,7 +269,6 @@ alternate execution algorithms.
       ],
       "allowed_edges": [
         "L0_SCHEMA",
-        "L1_HW_PRIM_ABI",
         "L2_ENGINE_RUNTIME",
         "L2_PROGRAM_SCHED"
       ]
@@ -146,17 +286,12 @@ alternate execution algorithms.
         "mindie_agent/sim/prediction/network/exposed_program.py",
         "mindie_agent/sim/prediction/network/metrics.py",
         "mindie_agent/sim/prediction/network/resource_attribution.py",
-        "mindie_agent/sim/prediction/network/roofline_graph.py",
         "mindie_agent/sim/prediction/network/step_metrics.py",
         "mindie_agent/sim/prediction/network/unmodeled_gate.py"
       ],
       "allowed_edges": [
         "L0_SCHEMA",
-        "L1_HW_PRIM_ABI",
-        "L1_CATALOG",
         "L2_PROGRAM_SCHED",
-        "L2_COLLECTIVES",
-        "L2_CAPACITY_OFFLOAD",
         "L5A_COMPOSE_REWRITE",
         "L3_OPERATORS_SHARDING"
       ]
@@ -175,11 +310,9 @@ alternate execution algorithms.
         "mindie_agent/sim/prediction/results.py",
         "mindie_agent/sim/prediction/streams.py",
         "mindie_agent/sim/prediction/tensors.py",
-        "mindie_agent/sim/prediction/source_program_service.py",
         "mindie_agent/sim/prediction/lowering.py",
         "mindie_agent/sim/prediction/structure_groups.py",
         "mindie_agent/sim/prediction/fusion_regions.py",
-        "mindie_agent/sim/prediction/instructions.py",
         "mindie_agent/sim/prediction/ownership.py",
         "mindie_agent/sim/prediction/projections.py",
         "mindie_agent/sim/prediction/rewrite_mhc_rules.py",
@@ -191,7 +324,7 @@ alternate execution algorithms.
         "L1_CATALOG",
         "L2_ENGINE_RUNTIME",
         "L2_COLLECTIVES",
-        "L2_CAPACITY_OFFLOAD",
+        "L2_HUB_RESOLVERS",
         "L4_HUB_SPINE"
       ]
     },
@@ -229,7 +362,6 @@ alternate execution algorithms.
       ],
       "allowed_edges": [
         "L0_SCHEMA",
-        "L1_HW_PRIM_ABI",
         "L1_CATALOG",
         "L2_ENGINE_RUNTIME",
         "L2_PROGRAM_SCHED",
@@ -240,6 +372,7 @@ alternate execution algorithms.
     {
       "id": "L3_OPERATORS_SHARDING",
       "layer": "L3",
+      "ep_transport": ["frontend/expert_parallelism.py", "frontend/expert_overlap.py", "frontend/moe_transport_builders.py"],
       "selectors": [
         "mindie_agent/sim/prediction/operators/**",
         "mindie_agent/sim/prediction/execution/__init__.py",
@@ -252,14 +385,9 @@ alternate execution algorithms.
         "mindie_agent/sim/prediction/execution/decode_probe.py",
         "mindie_agent/sim/prediction/execution/dispatch.py",
         "mindie_agent/sim/prediction/execution/layer_runs.py",
-        "mindie_agent/sim/prediction/execution/lazy_dag.py",
-        "mindie_agent/sim/prediction/execution/lazy_submit.py",
         "mindie_agent/sim/prediction/execution/operator_replay.py",
         "mindie_agent/sim/prediction/execution/rank_ledger.py",
-        "mindie_agent/sim/prediction/execution/runner.py",
         "mindie_agent/sim/prediction/execution/serving_io.py",
-        "mindie_agent/sim/prediction/execution/split_barrier.py",
-        "mindie_agent/sim/prediction/execution/state.py",
         "mindie_agent/sim/prediction/execution/streams.py",
         "mindie_agent/sim/prediction/execution/submission.py",
         "mindie_agent/sim/prediction/execution/weight_prefetch.py",
@@ -284,7 +412,6 @@ alternate execution algorithms.
         "mindie_agent/sim/prediction/graph_analysis.py",
         "mindie_agent/sim/prediction/implementation_selection.py",
         "mindie_agent/sim/prediction/operator_analysis.py",
-        "mindie_agent/sim/prediction/physical_recipe_registry.py",
         "mindie_agent/sim/prediction/rewrite.py",
         "mindie_agent/sim/prediction/structure.py",
         "mindie_agent/sim/prediction/transforms.py",
@@ -315,6 +442,7 @@ alternate execution algorithms.
     {
       "id": "L4_STACKS",
       "layer": "L4",
+      "bootstrap": "registry.py:register_stack_hooks owns discovery and wire.py owns legacy names",
       "selectors": [
         "mindie_agent/sim/stacks/**",
         "mindie_agent/sim/_data/stacks/*.json"
@@ -323,8 +451,6 @@ alternate execution algorithms.
         "L0_SCHEMA",
         "L1_HW_PRIM_ABI",
         "L1_CATALOG",
-        "L2_PROGRAM_SCHED",
-        "L3_OPERATORS_SHARDING",
         "L5A_COMPOSE_REWRITE",
         "L2_HUB_RESOLVERS"
       ]
@@ -351,10 +477,8 @@ alternate execution algorithms.
         "L3_TEMPLATES",
         "L2_ENGINE_RUNTIME",
         "L2_PROGRAM_SCHED",
-        "L2_COLLECTIVES",
         "L2_CAPACITY_OFFLOAD",
         "L3_OPERATORS_SHARDING",
-        "L4_STACKS",
         "L5B_OPT_SOLVE_EXPORT_CLI",
         "L2_HUB_RESOLVERS",
         "L4_HUB_SPINE"
@@ -370,35 +494,17 @@ alternate execution algorithms.
         "mindie_agent/sim/reporting.py",
         "mindie_agent/sim/export/**",
         "mindie_agent/sim/cli/**",
-        "mindie_agent/sim/public/__init__.py",
-        "mindie_agent/sim/public/api.py",
-        "mindie_agent/sim/public/api_support.py",
-        "mindie_agent/sim/public/contracts.py",
-        "mindie_agent/sim/public/environment.py",
-        "mindie_agent/sim/public/formula_sdk.py",
-        "mindie_agent/sim/public/values.py",
-        "mindie_agent/sim/public/workflow_facade.py",
+        "mindie_agent/sim/public/**",
         "mindie_agent/sim/onboarding/**",
         "mindie_agent/sim/prediction/spine.py",
         "mindie_agent/sim/api.py",
         "mindie_agent/sim/dfx_trace.py",
         "mindie_agent/sim/__init__.py",
-        "mindie_agent/sim/__main__.py",
-        "mindie_agent/sim/public/calibration_bundle.py",
-        "mindie_agent/sim/public/calibration_reconciliation.py",
-        "mindie_agent/sim/public/origin.py",
-        "mindie_agent/sim/public/reporting.py",
-        "mindie_agent/sim/public/sdk.py",
-        "mindie_agent/sim/public/structure.py",
-        "mindie_agent/sim/public/version.py",
-        "mindie_agent/sim/public/workflow_catalog.py",
-        "mindie_agent/sim/public/workflow_efficiency.py",
-        "mindie_agent/sim/public/workflow_experiments.py",
-        "mindie_agent/sim/public/workflow_launch.py",
-        "mindie_agent/sim/public/workflow_screen.py"
+        "mindie_agent/sim/__main__.py"
       ],
       "allowed_edges": [
         "L0_SCHEMA",
+        "L1_WORKLOAD",
         "L1_HW_PRIM_ABI",
         "L1_CATALOG",
         "L3_TEMPLATES",
@@ -407,7 +513,6 @@ alternate execution algorithms.
         "L2_COLLECTIVES",
         "L2_CAPACITY_OFFLOAD",
         "L3_OPERATORS_SHARDING",
-        "L4_STACKS",
         "L5A_COMPOSE_REWRITE",
         "L5_OBSERVATIONS_SSOT",
         "L2_HUB_RESOLVERS",
@@ -418,15 +523,7 @@ alternate execution algorithms.
       "id": "L5_OBSERVATIONS_SSOT",
       "layer": "L5b",
       "selectors": [
-        "mindie_agent/sim/observations/__init__.py",
-        "mindie_agent/sim/observations/acquisition.py",
-        "mindie_agent/sim/observations/bench_packets.py",
-        "mindie_agent/sim/observations/campaign_reconcile.py",
-        "mindie_agent/sim/observations/captures.py",
-        "mindie_agent/sim/observations/comparison.py",
-        "mindie_agent/sim/observations/multilevel.py",
-        "mindie_agent/sim/observations/scoreboard.py",
-        "mindie_agent/sim/observations/subgraph_parity.py",
+        "mindie_agent/sim/observations/**",
         "mindie_agent/sim/structure/**",
         "mindie_agent/sim/cohort_accuracy.py",
         "mindie_agent/sim/study.py",
@@ -442,13 +539,10 @@ alternate execution algorithms.
         "L0_SCHEMA",
         "L1_HW_PRIM_ABI",
         "L1_CATALOG",
-        "L3_TEMPLATES",
         "L2_ENGINE_RUNTIME",
         "L2_PROGRAM_SCHED",
         "L2_COLLECTIVES",
-        "L2_CAPACITY_OFFLOAD",
         "L3_OPERATORS_SHARDING",
-        "L4_STACKS",
         "L5A_COMPOSE_REWRITE",
         "L5B_OPT_SOLVE_EXPORT_CLI",
         "L2_HUB_RESOLVERS",
@@ -493,8 +587,6 @@ alternate execution algorithms.
         "L2_COLLECTIVES",
         "L2_CAPACITY_OFFLOAD",
         "L3_OPERATORS_SHARDING",
-        "L3_TEMPLATES",
-        "L4_STACKS",
         "L5B_OPT_SOLVE_EXPORT_CLI",
         "L5A_COMPOSE_REWRITE"
       ]
@@ -504,57 +596,53 @@ alternate execution algorithms.
 ```
 <!-- ag015:architecture-manifest:end -->
 
-### UML-1-AMEND
+### 分层子系统依赖图
 
 ```mermaid
 flowchart TD
-    L0_SCHEMA["L0_SCHEMA (L0)\nir/**, schema/** (incl. bench_matrix.py: CampaignCaseRecord cold_coverage_verified=False fail-closed default, CanonicalKernelKey, ReverseIndexEntry.occurrence_key), public/errors.py, coverage/**\nHardwareIngress, PhysicalRankMap, TensorPrecisionABI, CacheStateABI (kv_block_size + kernel_block_size), CaptureBucketRule (canonical mode/full/piecewise projection), StateSlotRef,\nSemanticRegion, ShardingIR (axis-bound AxisPartition/TensorShardingSpec, ReshardAction exact elems/packed width/per-axis intervals & transpose rect intersections + derive_reshard), commit_tokens_for_view (workload.py),\nDualTrackBoundSummary, PhysicalFeasibilityVerdict, ResolvedLayerGeometry, CANN 9.3"]
+    L0_SCHEMA["L0_SCHEMA (L0)\nir/**, schema/** (incl. bench_matrix.py: CampaignCaseRecord cold_coverage_verified=False fail-closed default, CanonicalKernelKey, ReverseIndexEntry.occurrence_key), coverage/**\nServingStackAdapter and stack hooks (ir/stack_protocol.py), HardwareIngress, PhysicalRankMap, TensorPrecisionABI, CacheStateABI (kv_block_size + kernel_block_size), CaptureBucketRule (canonical mode/full/piecewise projection), StateSlotRef,\nSemanticRegion, ShardingIR (axis-bound AxisPartition/TensorShardingSpec, ReshardAction exact elems/packed width/per-axis intervals & transpose rect intersections + derive_reshard), commit_tokens_for_view (workload.py),\nDualTrackBoundSummary, PhysicalFeasibilityVerdict, ResolvedLayerGeometry, CANN 9.3"]
 
+    L1_WORKLOAD["L1_WORKLOAD (L1)\nworkload/**, _data/workloads/*.json\nJoint session profiles and bounded token-count dataset ingress"]
     L1_HW_PRIM_ABI["L1_HW_PRIM_ABI (L1)\nbackends/**, primitives/**, hardware_derivation.py,\n_data/abi/*.json, _data/primitives/*.json, _data/profiles/*.json\nAscend + Neutral Primitives ONLY (0 NVIDIA/CUDA), Single PrimitiveTable SSOT (AG019), OperatorAbiValidator,\nprimitives/loader.py:resolve_gather_cold_bw (sealed P01_datacopy gather_v2_cold_surface), ascend_channels.py physical ceiling preserved separate from service overrides"]
     L1_CATALOG["L1_CATALOG (L1)\ncatalog/**, _data/model_configs/*.json, _data/checkpoints/*.json, model_catalog.py\nStreaming CheckpointQuantMap, curated_checkpoints.json, CacheStateABI Delegate, engram.py explicit transfer-mode binding (UVA vs pinned HostStaging),\npaired_sfa.py manager-block minimum, kernel-page divisibility & physical kernel-page ID expansion"]
     L3_TEMPLATES["L3_TEMPLATES (L3)\ntemplates/**\nFormulaKernelSpec, CATLASS/DSL Live+Static Periodic & Streaming Oracle, 216K/248K UB,\nCompact Row-Aligned Wave Repetition (fuse_region.py), dsl_catalog -> L0 commit_tokens_for_view (AG010)"]
 
-    L2_ENGINE_RUNTIME["L2_ENGINE_RUNTIME (L2)\nprediction/{runtime,engine_periodic}/**, execution/capture_barriers.py, engine.py, graph.py + L2 metrics\nEngine (Python == C11 ABI v4, _try_apply_live_read_skip), EngineObserver,\nAdmissionMemoryView.{max,commit}_folded_read_periods, directional (die, alloc, ver, sector interval) admission preservation (retiring scalar ByteLedger ambiguity),\nAdmission-time exposed blocking cold read-miss first-line HBM RTT strictly in engine_submit.py (never warm hit/writeback), Exposed Metrics"]
-    L2_PROGRAM_SCHED["L2_PROGRAM_SCHED (L2)\nprediction/program/**, scheduling, values, fusion/ports.py\nStreamOwners, LiveBufferSpec, RefillPipeline, PipelineProgram, RecipeBook, Mechanism"]
+    L2_ENGINE_RUNTIME["L2_ENGINE_RUNTIME (L2)\nprediction/{runtime,engine_periodic}/**, execution/capture_barriers.py, engine.py, graph.py + L2 metrics\nTrack A discrete-event Engine (Python and C11 ABI v2), EngineObserver,\nAdmissionMemoryView.{max,commit}_folded_read_periods, directional (die, alloc, ver, sector interval) admission preservation (retiring scalar ByteLedger ambiguity),\nAdmission-time exposed blocking cold read-miss first-line HBM RTT strictly in engine_submit.py (never warm hit/writeback), Exposed Metrics"]
+    L2_PROGRAM_SCHED["L2_PROGRAM_SCHED (L2)\nprediction/program/**, scheduling, values, fusion/ports.py\nStreamOwners, LiveBufferSpec, RefillPipeline, PipelineProgram, Mechanism\nprediction/program/primitive_lowering.py lowers primitives including Sort32 and MrgSort4"]
     L2_COLLECTIVES["L2_COLLECTIVES (L2)\nprediction/collectives/**, sharding/{local_tp,routing,sequence_parallel}.py\nPhysical Directional Ports (host_solo:dir:dR), RootComplexKey, Uncapped Issuance,\nExact shard packing once, (owner, round) clockwise/reverse ring chunks, explicit rank-shard hierarchical_2d & selected-rail lookup,\nSingle JSON-safe physical invocation receipt (ordered communicator ranks in groups & invocation_id; sorted participants for set ops only; deduplicated per-source TX/RX/switch demands preserving pair-only traffic; dual physical directional ceiling vs matched service rate, zero P18 link-capacity overwrite/cross-scope fallback/unproven 280 GB/s cut; single boundary-matched startup publisher; ledger total_wire_bytes)"]
     L2_CAPACITY_OFFLOAD["L2_CAPACITY_OFFLOAD (L2)\nprediction/{capacity,cache_path,cache_execution,offload}/**\nResidentMemoryReceipt (current/reclaimable/peak + allocation_digest), Full-Duplex H2D/D2H,\noffload/policy.py:resolve_sku_host_dma_rates calibrated service rate & provenance separate from 64 GB/s physical die & RootComplexKey cuts"]
 
-    L3_OPERATORS_SHARDING["L3_OPERATORS_SHARDING (L3)\nprediction/{operators,frontend,scheduler,fusion,disaggregated,pd_connector}/**, L3 execution/*.py, network/peaks.py, compose/operator_defaults.py\nAscend/Neutral Kernels (TARGET_BACKEND + SourceRef), Pure Physical Feasibility & K2/K3 Builders,\nRank-Local ReshardAction (project_ep_exchange_action -> frontend/ports), Paged-MLA ABI (paged_mla/common.py),\nForward Native Port Projectors (project_native_gdn_ports, project_native_dispatch_ports), recover_ssm_work -> L0 commit_tokens_for_view,\nSingle STARS P15 launch eligibility owner (execution/submission.py honoring includes_min_kernel) & extended Sort32/MrgSort4 lowering (execution/primitive_lowering.py),\nRequest-bound FIA and source-selected owner tiles; mla_epilogs.py -> sparse_indexer/common.py kernel-page ABI (<=1024-row guard),\nOne-way transport receipt consumer (runner.py zero dup serializer; operator_replay.py returns evaluated fabric receipt + duration; peaks.py unions (invocation, source, resource) then sums per resource strictly at receipt directional physical ceilings, retiring service_ms/caller overrides, OpOccurrence keys)"]
+    L3_OPERATORS_SHARDING["L3_OPERATORS_SHARDING (L3)\nprediction/operators/** owns 48 leaf-package Python modules for kernel modeling.\nprediction/frontend/** builds the LogicalModelGraph and projects native operand ports.\nSharding, fusion, and scheduling include EP volume and exchange, Paged-MLA ABI, request-bound FIA, and source-selected owner tiles.\nexecution/submission.py owns STARS launch eligibility. execution/operator_replay.py returns evaluated fabric receipts and durations.\nnetwork/peaks.py deduplicates receipt demands by invocation, source, and resource before aggregating directional ceilings."]
 
-    L4_STACKS["L4_STACKS (L4 — Core Firewall)\nstacks/**, _data/stacks/*.json (incl. W2a checkpoint_registry.py)\nRuntimeStackAdapter, vllm-ascend (Z-WIRE-4), diffusion-native, ideal-target, raw-eager,\nSource ABI selection, CaptureBucketRule and StarsSubmitPolicy per occurrence or captured segment,\nvllm_ascend/{adapter,quant_policy}.py publishes backend index kernel page in per-layer CacheStateABI.kernel_block_size"]
+    L4_STACKS["L4_STACKS (L4 — Core Firewall)\nstacks/**, _data/stacks/*.json (incl. checkpoint_registry.py)\nRuntimeStackAdapter, registry.py bootstraps stack hooks, vllm_ascend/wire.py translates legacy fields, diffusion-native, ideal-target, raw-eager,\nSource ABI selection, CaptureBucketRule and StarsSubmitPolicy per occurrence or captured segment,\nvllm_ascend/{adapter,quant_policy}.py publishes backend index kernel page in per-layer CacheStateABI.kernel_block_size"]
 
     L5A_COMPOSE_REWRITE["L5A_COMPOSE_REWRITE (L5a)\ncompose/{__init__,inputs,runtime}.py, rewrite/**, feature_mechanisms.py, custom_hardware.py\nProcess-Cache-Safe Compose (manager block divisibility + physical kernel-page ID expansion; compose/runtime.py unconditional CaptureBucketRule projection normalizing graph_buckets & compilation_config),\nPure Forward K2/K3 catalog_replay, Directional Interval-Union Compulsory HBM (rewrite/reload_bounds.py:compute_compulsory_hbm_cut),\nSingle Semantic-Origin Specialization DualCert (dual_cert.py: current_op + global_pre_lowering; HostStaging H2D + per-die/RootComplexKey compulsory cuts; route-specific global cuts only when unavoidable), Zero Reverse Pattern-Guessing (AG020),\nOne-way physical invocation receipt & clock-precision bound check (dual_cert.py, verify.py); ReshardAction semantic cut from one origin"]
     L5B_OPT_SOLVE_EXPORT_CLI["L5B_OPT_SOLVE_EXPORT_CLI (L5b)\noptimization/**, sweep/**, solve.py, reporting.py, export/{models,bundle,operator_matrix,matrix_writer,ooxml,*.py}, cli/{matrix,*.py}, public/**, onboarding/**, spine.py\nNeutral Spine (zero dup transport serializer; unconditional CaptureBucketRule projection normalizing graph_buckets & compilation_config), DualTrackBoundSummary,\nPlaced Per-Die ResidentGrantEntry Workspaces (fusion_witness/ladder), One-Way abi_attribution & framework_solver <- L3 Native Port Projectors (AG020), AG018-Pure Export,\nspine.py, reporting.py & export/{models,bundle}.py consume evaluated transport receipt, directional compute_compulsory_hbm_cut (no MTE proration) & HostStaging H2D/RootComplexKey cuts (retiring 5-slot fabric-last zeroing); operator_matrix.py exports BUILDER_TO_CANONICAL_FAMILY_MAP & structured geometry/ABI builder routing (inference/MLA attention, lightning_indexer, legal kv_kernel_block_size vs allocator, 2D vocab_embedding; no hardcoded ring/range(gsize))"]
-    L5_OBSERVATIONS_SSOT["L5_OBSERVATIONS_SSOT (L5b)\nL5 observations/{bench_packets,campaign_reconcile,*.py}, structure/**, calibration/**, reconciliation/**, prediction/structure_*.py, study.py\nCANN 9.3 Profiler SSOT, Packaged mindie-sim obs {scoreboard,subgraph-parity,bench-packets,reconcile-campaign,diff-campaigns},\ncampaign_reconcile.py sealed cache-alias resolution & CasePredictionReference binding (retiring replay_step_dag_us/L1-median step) consumed by verify_law5_silicon_bands.py with candidate-independent frozen M1/M2/M3b boundaries, cold L1 + same-Engine L2 + transitive Spine DAG check & witnessed ACTIVE=268/268 gate"]
+    L5_OBSERVATIONS_SSOT["L5_OBSERVATIONS_SSOT (L5b)\nL5 observations/**, structure/**, calibration/**, reconciliation/** (incl. campaign_integrity.py), prediction/structure_*.py, study.py\nCANN 9.3 Profiler SSOT, Packaged mindie sim obs {scoreboard,subgraph-parity,bench-packets,reconcile-campaign,diff-campaigns},\ncampaign_reconcile.py sealed cache-alias resolution & CasePredictionReference binding (retiring replay_step_dag_us/L1-median step) consumed by verify_law5_silicon_bands.py with candidate-independent frozen M1/M2/M3b boundaries, cold L1 + same-Engine L2 + transitive Spine DAG check & witnessed ACTIVE=268/268 gate"]
 
-    L2_HUB_RESOLVERS["L2 Hub Resolvers\nHardware, ABI, feature and checkpoint quantization"]
-    L4_HUB_SPINE["L4 Hub Spine\nLeaf registry, lowering, graph rewrites, roofline and evaluator"]
+    L2_HUB_RESOLVERS["L2_HUB_RESOLVERS (L2)\nhub/abi_resolver.py resolves CANN ABIs.\nHardware, feature, and checkpoint quantization resolution"]
+    L4_HUB_SPINE["L4_HUB_SPINE (L4)\nTrack A: hub/lowering.py builds physical plans, leaf_registry.py binds L3 leaves,\nand evaluator.py submits programs to the Engine. AG015-B roots leaf reachability at _DEFAULT_DESCRIPTORS.\nGraph rewrites and roofline estimates"]
 
-    subgraph RETIRED["WAVE-0 + STEP 5 + TODO2 + PASS 4 RETIRED (Excluded from AG015-A Runtime Nodes)"]
-        W0_RET["Retired Code & Data (-50 Code/Data Files, -19,241 .py LOC + 16 GPU Fixtures/Tests)\nassembly, wave_*, engine_plan, legacy fusion/*, migration/*, _dual_obligations,\nkernel_synthesis, nvidia.{py,json}, data/measurements/gpu/*, 13 GPU + 7 custom_framework,\ntools/{_fleet_400k_reconcile,bench_packets,bench_plan_builders,bench_plan_parallel,export_subgraph_bench_plan}.py,\nPass 4: rewrite/algebra.py (-3,430L), rewrite/_oracle_prefetch.py (-247L)"]
+    subgraph RETIRED["Retired Shims & Legacy Modules (Excluded from AG015-A Runtime Graph)"]
+        W0_RET["Wave 4B retired the Track B operator shell and three legacy registries.\nprediction/program/implementation_registry.py became the L4 binding table prediction/frontend/software_bindings.py.\nFive prediction/execution/ files retired or moved. runner.py, lazy_submit.py, lazy_dag.py, and state.py retired. split_barrier.py moved to prediction/runtime/split_barrier.py."]
     end
 
     L1_HW_PRIM_ABI --> L0_SCHEMA
     L1_CATALOG --> L0_SCHEMA
     L1_CATALOG --> L1_HW_PRIM_ABI
     L3_TEMPLATES --> L0_SCHEMA
-    L3_TEMPLATES --> L1_HW_PRIM_ABI
     L3_TEMPLATES --> L2_ENGINE_RUNTIME
     L3_TEMPLATES --> L2_PROGRAM_SCHED
 
     L2_ENGINE_RUNTIME --> L0_SCHEMA
-    L2_ENGINE_RUNTIME --> L1_HW_PRIM_ABI
-    L2_ENGINE_RUNTIME --> L1_CATALOG
     L2_ENGINE_RUNTIME --> L2_PROGRAM_SCHED
-    L2_ENGINE_RUNTIME --> L2_COLLECTIVES
-    L2_ENGINE_RUNTIME --> L2_CAPACITY_OFFLOAD
 
     L2_PROGRAM_SCHED --> L0_SCHEMA
     L2_PROGRAM_SCHED --> L1_HW_PRIM_ABI
     L2_PROGRAM_SCHED --> L1_CATALOG
     L2_PROGRAM_SCHED --> L2_ENGINE_RUNTIME
     L2_PROGRAM_SCHED --> L2_COLLECTIVES
-    L2_PROGRAM_SCHED --> L2_CAPACITY_OFFLOAD
+    L2_PROGRAM_SCHED --> L2_HUB_RESOLVERS
 
     L2_COLLECTIVES --> L0_SCHEMA
     L2_COLLECTIVES --> L1_HW_PRIM_ABI
@@ -563,7 +651,6 @@ flowchart TD
     L2_COLLECTIVES --> L2_PROGRAM_SCHED
 
     L2_CAPACITY_OFFLOAD --> L0_SCHEMA
-    L2_CAPACITY_OFFLOAD --> L1_HW_PRIM_ABI
     L2_CAPACITY_OFFLOAD --> L1_CATALOG
     L2_CAPACITY_OFFLOAD --> L2_ENGINE_RUNTIME
     L2_CAPACITY_OFFLOAD --> L2_PROGRAM_SCHED
@@ -581,8 +668,6 @@ flowchart TD
     L4_STACKS --> L0_SCHEMA
     L4_STACKS --> L1_HW_PRIM_ABI
     L4_STACKS --> L1_CATALOG
-    L4_STACKS --> L2_PROGRAM_SCHED
-    L4_STACKS --> L3_OPERATORS_SHARDING
 
     L5A_COMPOSE_REWRITE --> L0_SCHEMA
     L5A_COMPOSE_REWRITE --> L1_HW_PRIM_ABI
@@ -590,12 +675,12 @@ flowchart TD
     L5A_COMPOSE_REWRITE --> L3_TEMPLATES
     L5A_COMPOSE_REWRITE --> L2_ENGINE_RUNTIME
     L5A_COMPOSE_REWRITE --> L2_PROGRAM_SCHED
-    L5A_COMPOSE_REWRITE --> L2_COLLECTIVES
     L5A_COMPOSE_REWRITE --> L2_CAPACITY_OFFLOAD
     L5A_COMPOSE_REWRITE --> L3_OPERATORS_SHARDING
-    L5A_COMPOSE_REWRITE --> L4_STACKS
     L5A_COMPOSE_REWRITE --> L5B_OPT_SOLVE_EXPORT_CLI
 
+    L1_WORKLOAD --> L0_SCHEMA
+    L5B_OPT_SOLVE_EXPORT_CLI --> L1_WORKLOAD
     L5B_OPT_SOLVE_EXPORT_CLI --> L0_SCHEMA
     L5B_OPT_SOLVE_EXPORT_CLI --> L1_HW_PRIM_ABI
     L5B_OPT_SOLVE_EXPORT_CLI --> L1_CATALOG
@@ -605,24 +690,20 @@ flowchart TD
     L5B_OPT_SOLVE_EXPORT_CLI --> L2_COLLECTIVES
     L5B_OPT_SOLVE_EXPORT_CLI --> L2_CAPACITY_OFFLOAD
     L5B_OPT_SOLVE_EXPORT_CLI --> L3_OPERATORS_SHARDING
-    L5B_OPT_SOLVE_EXPORT_CLI --> L4_STACKS
     L5B_OPT_SOLVE_EXPORT_CLI --> L5A_COMPOSE_REWRITE
     L5B_OPT_SOLVE_EXPORT_CLI --> L5_OBSERVATIONS_SSOT
 
     L5_OBSERVATIONS_SSOT --> L0_SCHEMA
     L5_OBSERVATIONS_SSOT --> L1_HW_PRIM_ABI
     L5_OBSERVATIONS_SSOT --> L1_CATALOG
-    L5_OBSERVATIONS_SSOT --> L3_TEMPLATES
     L5_OBSERVATIONS_SSOT --> L2_ENGINE_RUNTIME
     L5_OBSERVATIONS_SSOT --> L2_PROGRAM_SCHED
     L5_OBSERVATIONS_SSOT --> L2_COLLECTIVES
-    L5_OBSERVATIONS_SSOT --> L2_CAPACITY_OFFLOAD
     L5_OBSERVATIONS_SSOT --> L3_OPERATORS_SHARDING
-    L5_OBSERVATIONS_SSOT --> L4_STACKS
     L5_OBSERVATIONS_SSOT --> L5A_COMPOSE_REWRITE
     L5_OBSERVATIONS_SSOT --> L5B_OPT_SOLVE_EXPORT_CLI
 
-    W0_RET -. "git rm in W0B & Step 5 W3b" .-> L3_OPERATORS_SHARDING
+    W0_RET -. "physically removed" .-> L3_OPERATORS_SHARDING
 
     style RETIRED fill:#fff0f0,stroke:#c00,stroke-dasharray: 5 5
     style W0_RET fill:#ffe0e0,stroke:#c00,stroke-dasharray: 5 5
@@ -642,8 +723,6 @@ flowchart TD
     L4_HUB_SPINE --> L2_COLLECTIVES
     L4_HUB_SPINE --> L2_CAPACITY_OFFLOAD
     L4_HUB_SPINE --> L3_OPERATORS_SHARDING
-    L4_HUB_SPINE --> L3_TEMPLATES
-    L4_HUB_SPINE --> L4_STACKS
     L2_CAPACITY_OFFLOAD --> L3_OPERATORS_SHARDING
     L2_ENGINE_RUNTIME --> L3_OPERATORS_SHARDING
     L2_ENGINE_RUNTIME --> L5A_COMPOSE_REWRITE
@@ -660,383 +739,10 @@ flowchart TD
     L5_OBSERVATIONS_SSOT --> L4_HUB_SPINE
 ```
 
-## Explicit deployment modes, 4-stage waterfall & co-design
+---
 
-- **Explicit 4-Mode `--deployment-mode` Contract (`schema/scenario.py`)**: Every
-  sizing or report invocation binds one of four explicit modes—`colocated`,
-  `pd_disaggregated`, `pd_prefill`, or `pd_decode`—with zero `"auto"`/`"pd"`
-  guessing and zero `5000.0 ms` TTFT coercion. `pd_decode` requires an explicit
-  `ReadyStateAssumption` and rejects `ttft_slo_ms`; `pd_prefill` requires
-  `ttft_slo_ms` and rejects `tpot_slo_ms`/`itl_ms`; `colocated` and
-  `pd_disaggregated` require `tpot_slo_ms` while keeping omitted `ttft_slo_ms`
-  explicitly unconstrained.
-- **4-Stage / 3-Owner Causal Waterfall**: Before-vs-After comparison executes on
-  one causal graph chain on the same `Engine` and `PrimitiveTable`:
-  `Before -> Graph_cfg ([1] ops_config) -> Graph_fwk ([2] framework_python) -> Graph_After ([3] kernel_dev_tune)`.
-  `OptimizationMode="simulation"` restricts execution to shipping/proposed
-  kernels and `config` track tuning only; `OptimizationMode="modeling"` unlocks
-  verified framework rewrites and tiled kernel targets while keeping the
-  independent physical lower bound `L*` (`optimization/dual_bound.py`) strictly
-  separate from primal latencies.
-- **Single Hardware Primitive Rate SSOT (`AG019`) & Honest Dual Certification**:
-  100% of simulation (`resolve_sim_rate_overlay`), ladder `L*`
-  (`optimization/ladder.py:_certify_stage_l_star`), and primal-dual certificates
-  (`rewrite/dual_cert.py`) exclusively consume `mindie_agent/sim/primitives/schema.py:PrimitiveTable`.
-  Parallel primitive capacity table structs/protocols/aliases outside
-  `mindie_agent/sim/primitives/schema.py` are forbidden by AST gate **`AG019`** in
-  `scripts/check_arch_governance.py`. Missing required certification event
-  evidence raises `ModelingError` explicitly (zero silent collapse of the event
-  DAG into a `(0,)` single-zero node). Every dual certificate and receipt
-  declares explicit `BoundScope` in `{"current_op", "global_pre_lowering"}`
-  (strictly rejecting ambiguous `"global"`), while `DualTrackBoundSummary`
-  separates `T_sim - L_global`, `T_sim - L_cur(ship)`, `T_sim - U_fused`, and
-  `T_obs - T_sim` alongside read-only `EngineeringAttributionRecord` entries.
-  Permanent zero-allowlist AST & import firewall **`AG020`** (`AG020-A/B/C`)
-  bans deleted `rewrite.algebra`/`rewrite._oracle_prefetch`/reverse
-  `catalog_replay` guessing symbols and parallel `_SEMANTIC_*FLOPS` constants,
-  forbids `.recipe` semantic substring matching across `rewrite/**` and
-  `optimization/**` (excluding `abi_attribution.py`), and locks `abi_registry`
-  imports out of `fusion_witness.py` and `rewrite/**`.
-- **Per-Stage `ResidentMemoryReceipt` Digest Recomputation & Exact `OpOccurrence`
-  Region Attribution**: `ResidentMemoryReceipt` carries a deterministic
-  `allocation_digest` covering per-die placement, allocations, scratch,
-  lifetimes, and grants. Across 4-stage optimization (`optimization/ladder.py`),
-  unconditional baseline receipt pass-through is forbidden: whenever a candidate
-  stage changes its allocation, scratch, lifetime, or placement digest,
-  `ResidentMemoryReceipt` is recomputed through `Memory.resident_memory_receipt`
-  (reuse is permitted strictly when the allocation & placement digest is
-  identical). Region wall-time attribution (`_by_region` /
-  `RegionWallAttribution.occurrences`) performs exact many-to-many association on
-  full `(replica, stage, rank, op_id)` `OpOccurrence` coordinates without
-  forging member coordinates from owner rank.
-- **Canonical Single-Owner Tech-Closure Contracts (`L0 -> L3 -> L5a/L5b`)**:
-  - *Single Semantic-Origin Specialization (`rewrite/dual_cert.py`)*: `build_global_pre_lowering_inputs` certifies the shared `ResolvedScenario` semantic origin once (`ResourceChoiceProgram.site_modes`), and `build_dual_inputs_from_scenario(..., semantic_origin=...)` specializes the identical site skeleton with matched integer rounding boundaries, separator-keyed PP causal event DAG, unified interval coverage subtraction before sector union, lossless identity cast propagation, and physical `(allocation_id, byte_intervals)` contraction disjointness / `gcd` K-injectivity.
-  - *Axis-Bound Reshard Payloads, Owner-Indexed Ring/Hierarchical Schedules & Rank-Local `ReshardAction` Publication (`L0 -> L2 -> L3`)*: `schema/parallel.py` (`AxisPartition` / `TensorShardingSpec`) binds each sharded tensor dimension to its logical coordinate; `derive_reshard(..., peer_slices=None)` computes per-axis quotient/remainder intervals along that sharded dimension and exact source-by-destination rectangle intersections for same-axis dimension transposes—packing each peer packet once (`pack(n, b) = (n * b + 7) // 8`), retaining diagonal local-copy volume separately, and retiring the flat-element divisibility shortcut and lossy inversion of floored per-rank averages—carrying original element count, packed bit/byte width, partition geometry, explicit asymmetric peer splits (`peer_slices` / `directed_peer_bytes`), and separate non-compulsory rational `ep_remote_fraction` expectation inside `ReshardAction`. `prediction/collectives/{protocol,band_plan,topology}.py` constructs exact integral per-rank shards from quotient and remainder (`divmod`), packs each physical packet once, preserves explicit peer splits for asymmetric traffic, indexes clockwise and reverse (`double_ring`) ring chunks by `(owner, round)` (clockwise AllGather forwarding owner `(i - round) mod n`, ReduceScatter sending owner `(i - 1 - round) mod n` so completed shards land on their declared ranks, mirrored reverse lane, and succeeding AllGather starting from actual resulting owners), aggregates explicit rank shards by package and slot in `hierarchical_2d` (never sending from empty ranks), and resolves/forwards selected `rail_id` for band lookup and transfer construction across every collective algorithm (`ring`, `halving_doubling`, `tree`, `hierarchical_2d`, and `direct`/mesh). `prediction/operators/moe_transport/moe_transport_exchange.py:project_ep_exchange_action` projects finalized rank-local EP occurrences for publication by `prediction/frontend/ports.py`.
-  - *Single Evaluated Physical Invocation Transport Receipt, Ordered Communicators & Physical/Service Separation (`L1 / L2 -> L3 -> L5a/L5b`)*: The collective owner (`prediction/collectives/protocol.py:publish_evaluated_transport_receipt` and `prediction/collectives/band_plan.py:BandCollectivePlan`) publishes ONE canonical JSON-safe evaluated physical invocation transport receipt carrying: (1) **ordered communicator ranks** inside serialized `groups` and `invocation_id` so rank permutations `(0,1,2,3)` vs `(2,0,3,1)` remain distinct while keeping sorted `participants` strictly for set operations; (2) separate TX port, RX port, and switch per-resource service demands plus deduplicated per-source per-physical-resource transfer totals preserved across `BandCollectivePlan` and source-filtered views (`frontend/ports.py`) so mixed TX-port/pair views deduplicate one transfer, count distinct executions twice, and never drop pair-only traffic; (3) **dual directional physical ceiling vs matched service rate publication**—keeping `backends/ascend_channels.py` and `collectives/topology.py` physical peak link capacities (`A5 UB 56.0 GB/s`, `A3 SIO 270.0 GB/s`, `A3 HCCS_SW 196.0 GB/s` from `ascend.json`) strictly separate from effective-rate overrides and empirical `P18` service rates (`A5 UB 47.5 GB/s`, retiring `P18` `AllReduce p50` overwrite of `link.capacity_bytes_per_ms`, cross-scope package-to-node `P18` flow-cap fallback, and the unproven A5 `280 GB/s` compulsory die-injection cut); (4) **single boundary-matched startup publication** (`P18 -> P19 -> device_steps -> exclusive table-absent profile`, retiring `max(base, matched)` startup leakage and moving eager host synchronization out of device-step helpers); and (5) transfer-ledger `total_wire_bytes` (never summing TX + RX + switch service bytes back into wire bytes). `prediction/execution/runner.py`, `prediction/execution/operator_replay.py`, `prediction/spine.py`, `prediction/network/peaks.py`, `rewrite/dual_cert.py`, `rewrite/verify.py`, and `export/{models,bundle}.py` (strictly `AG018`-pure via evaluated receipts and L3 `network/peaks.py`) consume this receipt one-way with zero duplicate serializers in `execution/runner.py` or `prediction/spine.py`. In `prediction/network/peaks.py:step_transport_bound_ms`, consumers union repeated contributions keyed by `(invocation, source, resource)` and then sum distinct contributions per physical resource strictly at the receipt's directional physical ceilings—retiring aggregate per-invocation `max` over partial views, `service_ms` fallbacks, and caller `resource_rates` physical-ceiling overrides—key dependencies on full `(replica, stage, rank, op_id)` `OpOccurrence` coordinates, and enforce occurrence/step transport bounds in `rewrite/verify.py` at the producer's documented clock precision rather than an arbitrary fixed epsilon. In `rewrite/dual_cert.py`, route-specific transport cuts enter `L_global_pre_lowering` strictly after proving they are unavoidable across feasible alternatives.
-  - *Directional Interval-Union Compulsory HBM, `HostStaging` H2D/Root-Complex Cuts & Export Projection (`L1 / L2 -> L5a -> L5b`)*: Bound memory accesses preserve direction (`read`/`write`) and `(die, allocation, version, sector interval)` identity from bound access through `prediction/runtime/{memory_physics,l2_residency,engine_submit}.py` (`AdmissionMemoryView`, retiring scalar-only `ByteLedger` compulsory HBM ambiguity) into `rewrite/reload_bounds.py:compute_compulsory_hbm_cut` (distinguishing repeated accesses to the same sector interval from disjoint intervals) for both `rewrite/dual_cert.py` and `export/bundle.py` at the SKU's certified directional/coupled HBM ceiling—retiring `export/bundle.py` `MTE2`/`MTE3` scalar proration (`scale = hbm_total / copy_total`). For host-origin transfers (`HostStaging`, `collectives/ports.py:RootComplexKey` & `host_transfer_demand`), `prediction/offload/policy.py:resolve_sku_host_dma_rates` publishes calibrated service rate and provenance (`l0_p20_calibrated` vs channel fallback) separately from the `64.0 GB/s` physical die cut; `rewrite/dual_cert.py` (charging pre-lowering H2D strictly when semantic host-origin placement requires it across feasible alternatives), `export/models.py` (`OperatorExportRow`), and `export/bundle.py` carry `HostStaging` H2D plus per-die and per-shared-`RootComplexKey` compulsory obligations end-to-end (summing bytes per shared root complex across the step before taking the max over die and shared-root cuts), retiring the 5-slot fabric-last export assumption that zeroed out `HostStaging` H2D obligations. `primitives/loader.py:resolve_gather_cold_bw` provides the shared sealed-surface accessor interpolating `P01_datacopy.parameters.gather_v2_cold_surface`.
-  - *Single STARS `P15` Launch Owner, Sort Lowering & Admission-Time Exposed Read-Miss RTT (`L2 / L3`)*: `prediction/execution/submission.py` (`StarsDescriptorQueue` / `compute_uncovered_stars_ns`) is the single owner of `P15` STARS first-issue and replay launch eligibility honoring `includes_min_kernel` (retiring duplicate raw `P15` reads in operator leaves such as `mx_quant_matrix/mxfp8_grouped.py`); `prediction/program/primitive_lowering.py` owns native padded/tail `Sort32`/`MrgSort4` lowering across operator callers. Cold first-line HBM RTT is evaluated strictly at runtime admission inside `prediction/runtime/engine_submit.py` when predecessor completion and resident coverage prove an **exposed, blocking cold read miss** (never on warm hits or writebacks, and without double-billing latency already embedded in service primitives).
-  - *Candidate-Independent Measurement Boundaries, Evaluated Fabric Runner & Witnessed `ACTIVE=268/268` Gate (`L0 / L3 / L5b -> scripts/verify_law5_silicon_bands.py`)*: `schema/bench_matrix.py:CampaignCaseRecord.cold_coverage_verified` defaults fail-closed to `False` (unknown entry state earns `0` cold coverage without positive per-acquisition eviction proof). `observations/campaign_reconcile.py` resolves cache aliases to sealed source acquisitions (retiring `replay_step_dag_us` and L1-median `measured_step_us` reconstruction) and binds live `CasePredictionReference` records with canonical clock (`clock_operator` and observed clock band), rank, and timed-node checks. `export/operator_matrix.py` exports canonical `BUILDER_TO_CANONICAL_FAMILY_MAP`, binds exact dense/grouped ABI symbol/version, scale shapes, and effective `K`, retires hardcoded `coll_algo = "ring"` and synthetic `range(gsize)`/guessed-tier collective participants, and enforces structured plan-compiler geometry and ABI builder contracts—routing decode/inference attention (`is_prefill=0` or `aclnnFusedInferAttentionScore`/`aclnnBlockSparseAttention`) to `fused_infer_attention`/`block_sparse_attention_c8` (never training `fusion_attention`) and MLA decode (`head_dim==512, kv_heads==1` or MLA geometry) to `absorbed_mla`, emitting explicit structured `lightning_indexer` geometry (`batch, q_len, kv_len, heads, kv_heads, head_dim, index_topk, kv_kernel_block_size`) and parsing `paged_mla_geometry`/`indexed_attention_geometry`/`attention_tensor_view` explicitly (retiring positional `dims[1]/dims[2]` swaps), separating/clamping CANN `kv_kernel_block_size` (`<= 512` FIA, `<= 1024` `QuantLightningIndexerV2`) from allocator `kv_allocator_block_size`, and preserving 2D `(tokens, width)` + `vocab_size` for `vocab_embedding`. `scripts/verify_law5_silicon_bands.py` ingests L0 `CampaignCaseRecord`, `CanonicalKernelKey`, and `ReverseIndexEntry.occurrence_key()` directly (retiring shadow `QualifiedRecord`/`CellOpRef`, canonical shape fallback, `case_id` overwrite, surviving-only group construction, first-row-per-`op_id` lookup, greedy L2 assignment, and second synthetic `range(parts)` fabric topology); freezes `(family, regime, band, axes, point_limit)` and full acquisition identity `(acquisition_uid, case_id, boundary, split, timer, mode)` strictly from acquisition evidence BEFORE candidate execution (zero candidate-byte band flipping, preserving all absent qualified slices and reporting raw-store conservation separately from required-point coverage); evaluates L1 standalone via `operator_costs` on exact executed invocations with positive cold-entry proof and L2 via normal same-`Engine` graph `Execution` initialized cold once at entry alongside a separate whole-cell unique `OpOccurrence` transitive Spine DAG cross-check; constructs requested physical fabric communicators (`ordered_rank_placement`, `link_tiers`, splits, silicon-forced algorithm) through `prediction/execution/operator_replay.py` consuming that run's evaluated receipt without scaling observed time; classifies M2 censoring strictly from observed Event timing + matched full-fingerprint controls + uncertainty band and enforces M3b arrival-skew tagging, aligned-iteration reduction before quantiles, linked heldout device startup traces, and signed downward-cliff validation; and enforces a falsifiable `ACTIVE = 268/268` production coverage gate (`active_count == 268`, `static_only_count == 0`, `failed_probes == 0`, demoting selected-name hits to diagnostics and requiring entered production functions or witnessed runtime consumption of zero-`def` data leaves reported separately).
-  - *Single Unconditional Capture-Rule Projection (`L0 -> L5a / L5b`)*: `schema/stack.py:CaptureBucketRule` owns one canonical projection of capture mode, full keys, and piecewise keys consumed unconditionally by both `compose/runtime.py` (`sync_case_lowerings_from_plan`) and `prediction/spine.py` (`_reconcile_injected_contracts` / `prepare_base`) whenever a rule is present—writing both key tuples even when empty, retiring both truthiness-gated projections, and normalizing the bound case's `graph_buckets` alias and capture fields in `compilation_config` so parsing or `GraphPolicy.select` cannot resurrect removed buckets.
-  - *Manager Block vs Index Kernel Page Geometry (`L0 / L1 / L4 -> L5a -> L3`)*: `schema/stack.py:CacheStateABI` separates allocator/manager `kv_block_size` from backend-selected per-layer `kernel_block_size`. The runtime stack (`stacks/vllm_ascend/adapter.py` and `stacks/vllm_ascend/quant_policy.py`) publishes the backend-selected index kernel page in per-layer `CacheStateABI.kernel_block_size` and validates resolved geometry. `catalog/paired_sfa.py`, `compose/__init__.py`, and `compose/operator_defaults.py` resolve a manager block satisfying both the paired-SFA recurrent-state minimum and exact divisibility by `kernel_block_size`, and expand manager block IDs into physical kernel-page IDs using one shared mapping across the index key view, block table, capacity receipt (`ResidentMemoryReceipt`), and V1 lowering. `prediction/operators/mla/mla_epilogs.py` (`_select_index_rows`) binds V1 `PA_BSND` key-page geometry directly from the resolved per-layer index kernel page (never substituting allocator `runtime.kv_block_size`) into `prediction/operators/sparse_indexer/common.py`, preserving CANN's 16-row alignment and `<= 1024`-row page-size guard.
-  - *L0 Canonical Commit Advancement (`schema/workload.py`)*: `commit_tokens_for_view(view: RequestView, runtime: Any = None) -> int` lives once in L0 `schema/workload.py` and is consumed directly by both `prediction/operators/recurrent/recover_ssm_work.py` (L3 re-export) and `templates/dsl_catalog.py` (L3), strictly obeying `AG010` without any `templates -> operators` edge.
-  - *Single Paged-MLA Native ABI Owner (`prediction/operators/paged_mla/common.py`)*: `resolve_paged_mla_native_abi` owns precedence across explicit declarations, `force_flash`, and architecture defaults for both `paged_mla.py` and `optimization/fusion_witness.py`.
-  - *Placed Per-Die `ResidentGrantEntry` Workspaces & Compact Row-Aligned Wave Lowering*: `templates/fuse_region.py` retains row-aligned `TileShape(1, width, 1)` tiling with equivalence-guarded compact full-wave repetition + explicit tail; `optimization/fusion_witness.py` & `optimization/ladder.py` validate all participating replicas and publish placed per-die `WitnessCandidate.placed_hbm_workspaces: tuple[ResidentGrantEntry, ...]`.
-  - *Forward Native Port Projectors (`L3 -> L5b`)*: `prediction/operators/linear_attention/common.py:project_native_gdn_ports` and `prediction/operators/moe_transport/moe_transport_exchange.py:project_native_dispatch_ports` project complete ordered native `OperandPortSig` tuples consumed directly by `optimization/abi_attribution.py` and `optimization/framework_solver.py` alongside `ResolvedLayerGeometry` (zero parallel `_BoundaryContext`).
-- **Typed Co-Design Opportunities (`CoDesignOpportunity`)**: `MegaFusionBound`,
-  `SpaceTimeTradeoffSpec` (`recover_ssm_snapshot_ring`,
-  `prepared_weight_materialization`, `absorbed_kv_projection`,
-  `activation_recompute`), and `CrossHwOffloadSpec` feed `ComparisonPlan`,
-  Sheet 4 cards, and `agent_brief.json` with open Ascend/NPU kernel
-  recommendations targeting **`TileLang / AscendC / Catlass`**.
+## 延伸阅读
 
-## Resource time
-
-Rates are work per millisecond inside the engine. Each task declares its resource
-work and dependencies. Independent resources may serve the same ready task at
-once; all requested work and any minimum duration must finish before completion.
-Consumers of a fair resource share its rate, redistributing unused capped supply.
-FIFO resources serialize host submissions or other explicitly ordered service.
-
-A dependency, stream order and contention are distinct constraints. Two independent
-streams can contend for the same memory or link. Moving them to different streams
-cannot delete bytes or FLOPs. Host launch tasks may run ahead of device work;
-graph capture replaces groups of submissions with graph-replay submissions.
-
-`Device.service_modes` binds distinct instruction work to a shared physical
-pipe at an explicit rate. UB-to-UB copy bytes and register issue slots can
-therefore contend with other vector instructions without becoming separate
-unlimited resources. Work remains in its native units; only engine service is
-converted to the pipe's units. Ownership follows that physical pipe.
-
-A measured primitive duration is an optional completion constraint on an exact
-implementation identity. It does not alter FLOPs or bytes. If resource service is
-slower, the physical program still determines completion. Hardware-rate calibration
-changes a declared resource rate instead. No end-to-end residual is applied.
-
-Explicit `kernels.invocations` rules bind device startup and an inclusive
-completion minimum to implementation axes. Both start at original device
-readiness: completion is `max(minimum, startup + body)`. Logical joins and nested
-resource phases do not gain another invocation. Host launch/replay and transport
-propagation remain separate. Hardware execution-class declarations provide
-low-priority defaults; runtime rules override them. A3 profiles carry separately
-labeled user-reported completion minima. Undeclared classes remain zero; an
-unexplained residual does not establish a startup parameter. See
-`invocation-costs.md`.
-
-`ResourceService` optionally interpolates a one-resource invocation's response
-inside a declared work domain. It turns service time into a per-invocation supply
-cap while preserving physical work, ownership and shared capacity. Native units
-and phase boundaries are checked before binding; opaque mixed-resource timings
-cannot be decomposed by this interface. `RecipeContext.for_phase` composes an
-isolated phase without inheriting the enclosing kernel's startup or completion
-constraint. See `resource-services.md` for schema, explicit analytical behavior
-outside the domain and the retained GPU copy replay.
-
-Observable whole-kernel service regimes additionally support small-payload,
-per-call and per-group responses without pretending to identify every internal
-resource from elapsed time. Their declared domains and optional resource-rate
-scaling feed one inclusive completion constraint through the same engine.
-Parameters from operator observations are supported; the comparison API itself
-does not silently fit them. See `observable-service-regimes.md` (standalone sim reference).
-
-## Finite programs
-
-`KernelProgram` is a finite stage DAG. `PipelineProgram` lazily issues at most its
-slot window, retaining stage tails and allocation lifetimes. Finished tasks and
-waiter lists are released. Trace history is a bounded deque; request metrics use
-constant-sized aggregates per request.
-
-Execution retains graph dependencies for pending operators and expands their
-per-core programs only when inputs, stream predecessors and submission are ready.
-Collective participants share their rendezvous before that expansion. Inactive
-model layers therefore do not each retain a full set of core pipelines.
-
-`TiledMatmul` explicitly partitions M/N tiles across physical cores and K panels. It keeps accumulator
-buffers across K panels and releases operand buffers after consumption. Declared
-buffer capacities and residency are independent per physical unit. Tail panels retain their
-real dimensions. Default tiles are 128 x 128 x 128 with two slots. Operand reuse
-is idealized across relevant M/N tiles by default; disabling `reuse_inputs` or
-`reuse_weights` charges reload traffic. This is not a reconstruction of a vendor's
-GEMM implementation, cache replacement or instruction schedule.
-
-The opt-in `hierarchical_matmul` and `mapped_matmul` recipes separate private
-L1 refill tiles from inner matrix operand tiles. Independent finite producer
-and consumer windows overlap refills with micro products while preserving
-MTE1 service, per-owner L0A/B storage and accumulator lifetime. The finite
-selector filters declared candidates by capacity and ranks their resource
-lower bounds; it does not infer vendor dispatch. Equal independent head/group
-matrices retain separate operand domains. Aggregate expert geometry keeps its
-separate approximate family binding until actual unequal row counts are modeled.
-See `operators/matrix-mapping.md`.
-
-The explicit `phase_matmul` alternative retains the selected mapping's
-per-owner work in a short load/operand/compute/output phase chain. It omits
-within-owner K/micro overlap and dynamic tile residency. It is a declared
-fidelity choice for full-model screening, not an equal-time optimization of
-the detailed recipe. Source-bound plans keep precedence. See
-`graph-runtime-diagnosis.md` for the complete V4 cohort and work comparisons.
-
-`steady_matmul` preserves nominal refill/operand/cube overlap through a bounded
-finite-state recurrence and exact translated-cycle jumps. It compresses regular
-K panels and repeated per-owner output tiles into resource-coupled tasks, with
-finite buffers and unchanged physical work. Nominal output tiles remain serial;
-external contention is a declared fluid approximation. The individual-output
-control remains selectable. See `operators/steady-matrix.md`.
-
-An explicit quantized-grouped source call can supply lazy owner rectangles to
-that same matrix core. A declared partitioned output program publishes local
-accumulators, reserves per-vector buffers, loads scales and executes finite
-output chunks. This preserves source AIC/AIV dependencies without inferring
-the historical kernel's dispatch or scalar latency from an event residual.
-See `operators/grouped-source-execution.md`.
-
-Every operator without a specialized source planner binds one of the five
-declared physical mechanism classes (tiled attention, sparse indexer, chunked
-linear attention, AIV vector/gather or topology collective). There is no
-implicit aggregate `ResourceEnvelope` default. A source-derived `OpSpec`
-declares `source_boundary="kernel"` or `"call"`. Its exact recipe id must bind a
-`PlannedRecipe` before isolated analysis or iteration execution; family/program
-defaults cannot substitute for its work and dependencies.
-Calls require a kernel expander; an unexpanded call cannot be priced as one
-kernel. Already expanded kernels retain their boundary through repeated passes.
-Generic conversion/fusion passes preserve these implementation boundaries.
-A bound source planner may use a compact physical phase model when that is
-sufficient for its declared work and constraints. The binding requirement
-establishes selection, not a minimum instruction-level modeling depth.
-A custom recipe can introduce serial stages, transaction limits, conversion work,
-additional resource roles and real tensor lifetimes using the same engine.
-`Stage.previous` expresses named dependencies on the prior pipeline tile in
-addition to same-stage pipe order. A nested program must respect its parent's
-ready event, including independent-looking prefetches. The public operator
-verifier delays input readiness and rejects any earlier resource service.
-
-Typed register inventories retain source calls, active lanes, UB payload and
-barriers. Their issue/port/lane projections are independent capacity bounds,
-not a compiler instruction schedule or a dependency-latency model. A masked
-single-lane operation still consumes an instruction call.
-
-`QueuedStore` models finite issue/response slots and address-granule dependencies
-on that engine. Memory contention delays responses and therefore queue reuse.
-`TiledPointwise` preserves independent unit streams, grouping only identical
-ownership/address phases. Subprograms can be nested inside a stage; allocations
-remain live until its nested program completes. Scalar transfer parameters and
-their actual validation limits are documented in `scalar-transfers.md`.
-
-Matrix waves limit both compute and declared distributed copy-engine service to
-participating units. A tail wave cannot borrow inactive units' transfer supply.
-Devices with unified memory service do not acquire an artificial copy-engine
-bottleneck. `Device.resource_units` separates vector and matrix scheduling units.
-
-`RecurrentVector` models GDN decode as load, decay, key dot, delta, rank-one
-update, query dot and store. State remains resident across a sequence's dependent
-tokens. Independent sequence/head tasks share a launch; each retains its own
-length and state. Tail waves cap vector and distributed copy service. This
-expresses elementary work and state dependencies, not a compiled instruction
-schedule or calibrated reduction/synchronization latency.
-
-## Semantic frontend
-
-Explicit implementation domains (`implementation-selection.md`) resolve declared
-phase and batch geometry alternatives before lowering in Serving and body/model
-probes. Unmatched domains fail by default; analytical alternatives are explicit
-and recorded. Source planner failures never trigger another branch.
-
-Attention, FFN and residual builders are registries. Supported building blocks
-include GQA/windowed attention; latent MLA; compressed/window caches, index/top-k
-selection and shared owners; GDN/KDA state transitions; dense and MoE feed-forward;
-hyper connections and attention residuals; optional MTP/DSpark and vision towers.
-
-GEMMs keep logical arithmetic, packed payload, scales, activation traffic and
-compute precision separate. `activation_quantization` inserts explicit producers
-of low-precision activation payloads and scales. Activation group geometry is
-independent of weight blocks. Optional `norm_quant` and `residual_norm` passes
-remove intermediate traffic only when consumers allow it; live residual outputs
-remain. Packed weight dequantization is still an analytical in-kernel assumption
-for formats that require it. It is not a reconstruction of vendor instructions.
-
-`TensorLayout` carries shape, stride, offset and backing shape. Splits and
-permutations retain address maps. Reshapes that cross storage gaps and consumers
-requiring contiguous inputs introduce real copy operators. The current GDN
-builder uses this mechanism for projection slices, full-batch QKV packing,
-phase slices, native inputs/exports and the output gate. `TensorValue.output`
-distinguishes multiple outputs from one producer so equal Q/K shapes do not
-alias in the copy cache. A contiguous consumer reuses a view when possible;
-concatenation and caller-owned output assignment still perform transfers.
-
-Declared native fusion groups reuse that semantic graph. The optional
-`native_fusion` lowering folds a selected complete group into one resource
-program after capture boundaries are assigned. Child work and dependencies
-remain; redundant startup and only source-confirmed internal materializations
-are removed. Structure export preserves semantic members and their executable
-resource boundary. Profiler cohorts reconcile repeated candidates with equal
-tensor contracts and physical work; `cohort_comparison` prices that same
-declared program without assigning individual layer occurrences. Explicit
-recipe bindings participate in structure identity. See
-`native-fusion-resources.md` and
-`profiler-structure.md` for comparison limits.
-
-The explicit `gdn_prefill_arch35` implementation selects the retained
-noninterleaved QKVZ/BA non-spec caller. Its native convolution and Prepare/H/O
-use the same planners as isolated analysis. Mixed batches keep a decode prefix,
-a native prefill suffix and the actual output concatenation. Projection,
-zero-fill and output normalization retain padded rows, while the core processes
-only actual rows. Decode recurrence remains a declared analytical mechanism.
-Other projection, speculative mixed, PCP and state-precision branches require
-their own implementations; selecting an unimplemented branch is an error.
-
-`final_norm_scope=all` normalizes the whole forward output before selecting rows
-for logits, including unfinished prefill chunks. `selected` declares the
-alternative software ordering explicitly. Selection carries its payload and
-index traffic. PCP normalizes local rows before the selected hidden-state gather.
-
-A draft body precedes one target verification body. A declared acceptance trace,
-distribution or mean determines integer commits, never a discount on target work.
-Burst tokens share their real commit time, preserving long inter-token gaps.
-Draft prefill populates draft cache after target processing. Noncausal block draft
-behavior and persistent feature layout are analytical declarations, not a claim
-that all serving implementations use that schedule. Standalone draft checkpoints
-can be inspected, but cannot serve target requests without a target model.
-
-## Serving and placement
-
-Requests retain arrival, admission, first-token, last-token and completion times.
-The scheduler supports open-loop arrivals and closed-loop chains, sequence and
-token budgets, chunked prefill and priority/running-first ordering. Cache is
-reserved before work. Preemption releases cache and explicitly recomputes it.
-A prefix cache hit still recomputes the last hidden state needed for sampling.
-
-DP replicas have distinct memory/compute resources. EP can span DP and includes
-idle collective participants. TP, EP/ETP, PP, CP and PCP derive separate groups.
-CP shards KV within TP; PCP adds a physical query-shard axis. Unsupported PCP/CP
-or PCP/EP schedules are rejected rather than ignored.
-
-Each PP stage simulates one representative local shard. Its TP/PCP group requires
-matching physical owner topology, resource roles and service-mode bindings.
-Rates and per-owner capacities may differ and use conservative member values.
-Combining different core counts requires per-rank execution, which is not yet
-implemented; the representative path rejects it instead of mixing one rank's
-total rate with another rank's unit count. Separate DP/PP groups may have
-different geometry. CP uses maximum
-local work/capacity and exact block ownership where implemented; sparse selection
-still uses a balanced selected-row assumption. It is not per-rank skew simulation.
-
-P/D pools share a clock and engine. A destination reserves cache before transfer;
-the source owns cache until completion. Transfer consumes the physical connector
-and both memory services. Decode starts after handoff. Source/destination token
-budgets and destination concurrency cause real backpressure. The connector volume
-uses the destination shard layout; heterogeneous layout conversion is not modeled.
-
-## Capacity and metrics
-
-Weights are derived from matrix terms, quantized formats and parallel ownership.
-Cache is derived from owner layers, block sizes, compression, windows, persistent
-recurrent states and selected draft geometry. Measured total memory never replaces
-these terms. Workspace estimates simultaneous layer tensors, residual history,
-draft feature staging and the default vision score buffers. Compiler graph pools,
-communication reserves and runtime allocations are explicit user parameters.
-
-Default request latencies use `device_token_commit`. Host scheduling, launch and
-queue work that causes commit delay is included. Explicit `runtime.serving_io`
-adds causal input/output copies and host preparation/results. Named
-`metric_boundaries` distinguish actual device commits, host result readiness and
-explicit client delivery; top-level metrics retain the legacy scheduler window
-for compatibility. Undeclared client transport, serialization and consumption
-remain outside prediction. See `serving-io.md` for event and payload
-contracts; a captured `client_stream` remains non-comparable unless its measured
-boundary matches an explicit modeled delivery contract.
-
-TTFT includes queueing. TPOT is `(last - first)/(output_tokens - 1)` and does not
-replace maximum ITL. Throughput uses the modeled serving window. Unserved requests
-remain in the SLO denominator. One-token responses have no TPOT/ITL interval.
-
-Operator analysis precedes this service layer. `operators` runs each distinct
-physical operator through the same recipes and engine and sums isolated device
-times. This sum is neither a serving latency nor an overlap-aware graph span.
-Operator errors are prioritized by cumulative effect and trend/ranking failures
-before using TTFT/TPOT as service constraints. Structural bugs are corrected
-independently of that timing tolerance.
-
-`graph_costs` composes a subgraph or pure target model through `Execution`,
-without request scheduling or sampling. It preserves source kernel expansion,
-barriers, streams, physical contention and complete cross-DP expert cohorts.
-The default excludes host submissions; an explicit alternative includes their
-declared costs. It reports graph duration separately from isolated cost sums
-and precedence/resource lower bounds. Target capture scope is inherited and
-media geometry is explicit. See `graph-analysis.md`.
-
-Expert cohorts synchronize inputs and join completions around each participant's
-actual recipe. Collective setup, invocation supply caps and phase dependencies
-remain part of those programs; a cohort does not replace them with an aggregate
-resource-envelope task.
-
-`call_costs` composes a complete declared callback and finite repetitions through
-this same graph path. It excludes serving scheduler/completion work and retains
-the chosen eager or replay submission schedule. Historical binding and conditional
-event comparisons are separate consumers; see `call-analysis.md`.
-
-An explicit `ring_collective` recipe adds receive-forward dependencies between
-transport rounds on the same Engine. Each rank waits for its own prior source
-service and its predecessor's prior arrival, with propagation overlapping other
-traffic. It creates no global round barrier. Shared framing is applied once per
-hop/message. The current domain is uniform-chunk transport within complete
-local groups; cross-DP round coordination and reduction compute are not supplied
-by this recipe. See `operators/collective-rounds.md`.
-
-## Boundedness
-
-Engine storage is O(active tasks + active pipeline windows + request records).
-The active iteration DAG scales with layers and requests, not historical output
-tokens. Per-request statistics and final rows scale with request count. Exact
-primitive lookups use a bounded LRU and indexed SQLite reads. Large observations
-are streamed; the CLI refuses metadata documents larger than 50 MiB.
-
-## Issue #34 boundaries
-
-Node-local dense projection TP, physical expert-slot residency, shared prefix
-pooling/read reuse, pure hardware derivation, indexed recurrent templates,
-proved homogeneous graph reuse and exposed-time attribution extend the same
-schema, Frontend DAG, Engine and Memory ledger. See
-`issue34-features.md` for canonical fields, units,
-physical assumptions and compatibility rules. Placement roles are structural
-annotations shared by graph and weight geometry; they never branch on vendor,
-model or op-id text.
+- [MindIE-Agent 系统架构](../architecture.md)：单包分层全景、无守护进程集群协调与跨引擎懒加载桥接。
+- [AI Agent 集成架构（AI-Agent-as-a-User）](./agent-integration.md)：8 大编程宿主适配与 `agent_brief.json` 智能体消费闭环。
+- [CLI、MCP 网关与知识检索参考](../cli-and-mcp.md) · [多平台与实机端到端巡检验证](../verification.md) · [文档防漂移治理规范](../doc-governance.md)

@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
+import socket
 import sys
 from dataclasses import replace
 from io import StringIO
@@ -40,6 +42,7 @@ from mindie_agent.offload.router import (
 )
 from mindie_agent.remote import ops_exec, rpc_worker, ssh_pool, subreaper_daemon
 from mindie_agent.remote.api import (
+    SUBREAPER_EXIT_HOOK_TIMEOUT_MS,
     AuthProfile,
     ContainerMode,
     ContainerPinnedError,
@@ -52,21 +55,19 @@ from mindie_agent.remote.api import (
     SubreaperStartSpec,
     TargetSpec,
 )
+from mindie_agent.remote.auth import (
+    compute_auth_id,
+    compute_identity_sha256,
+    save_auth_profile,
+)
+from mindie_agent.remote.cli import run as remote_cli
 from mindie_agent.remote.target import (
+    endpoint_key_for_target,
     get_job_state,
     machines_json_path,
     resolve_target,
     update_machine_entry,
     upsert_job_state,
-)
-from tests.remote.test_remote_ops import (
-    isolated_env as isolated_env,
-)
-from tests.remote.test_remote_ops import (
-    local_worker_pool as local_worker_pool,
-)
-from tests.remote.test_remote_ops import (
-    loopback_ssh as loopback_ssh,
 )
 
 pytestmark = pytest.mark.tier0
@@ -250,7 +251,9 @@ def test_job_list_paginates_before_remote_status(tmp_path):
         state = JobLifecycleState.COMPLETED if i else JobLifecycleState.RUNNING
         upsert_job_state(RemoteJobState(f"job-{i}", "build:22:tester:host", state, started_at=2_000_000_000.0 + i), state_dir=tmp_path)
     result = ops_exec.remote_job(RemoteJobRequest(JobAction.LIST, active_only=False), state_dir=tmp_path)
+    assert result.payload["scope"] == "tracked"
     assert result.payload["targets_probed"] == 0
+    assert result.payload["remote_verified"] is False
     assert result.payload["total_count"] == 150
     assert result.payload["count"] == result.payload["next_cursor"] == 25
     assert result.payload["truncated"] is True
@@ -261,62 +264,178 @@ def test_job_list_paginates_before_remote_status(tmp_path):
     assert second.payload["jobs"][0]["job_id"] == "job-124"
 
 
-def test_stop_default_deadline_includes_drain_and_transport(loopback_ssh, tmp_path, monkeypatch):
-    upsert_machine(MachineRecord(alias="build", ssh_host="build.example"), path=machines_json_path())
-    pool = ssh_pool.get_rpc_pool()
-    started = ops_exec.remote_bash(
-        RemoteBashRequest("exec sleep 120", target="build", cwd=str(tmp_path), yield_ms=0), pool=pool,
-    )
+def test_job_list_probes_scoped_empty_tracked_index(loopback_ssh, tmp_path, capsys):
+    assert remote_cli(["job", "list", "--json"]) == 0
+    local = json.loads(capsys.readouterr().out)["payload"]
+    assert local["scope"] == "tracked"
+    assert local["targets_probed"] == 0
+    assert local["jobs"] == [] and local["remote_verified"] is False
+    assert not (Path(os.environ["MINDIE_SUBREAPER_RUN_DIR"]) / "daemon.sock").exists()
+
+    target = "tester@127.0.0.1:2222"
+    assert remote_cli(["job", "list", "--target", target, "--json"]) == 0
+    scoped = json.loads(capsys.readouterr().out)["payload"]
+    assert scoped["scope"] == "tracked"
+    assert scoped["targets_probed"] == 1
+    assert scoped["jobs"] == [] and scoped["remote_verified"] is False
+    assert (Path(os.environ["MINDIE_SUBREAPER_RUN_DIR"]) / "daemon.sock").is_socket()
+
+    started = ops_exec.remote_bash(RemoteBashRequest("sleep 30", target=target, cwd=str(tmp_path), yield_ms=0))
+    assert not started.is_error
     job_id = started.payload["job_id"]
-    dispatch = pool.call_builtin
+    try:
+        untracked = ops_exec.remote_job(
+            RemoteJobRequest(JobAction.LIST, target=target), state_dir=tmp_path / "another-index",
+        )
+        assert not untracked.is_error
+        assert untracked.payload["scope"] == "tracked"
+        assert untracked.payload["targets_probed"] == 1
+        assert untracked.payload["jobs"] == [] and untracked.payload["remote_verified"] is False
+    finally:
+        stopped = ops_exec.remote_job(RemoteJobRequest(JobAction.STOP, target=target, job_id=job_id, grace_ms=100))
+        assert not stopped.is_error
+
+    terminal = ops_exec.remote_job(RemoteJobRequest(JobAction.LIST, target=target, active_only=False))
+    assert not terminal.is_error and terminal.payload["remote_verified"] is True
+    assert terminal.payload["targets_probed"] == 1
+    assert [job["job_id"] for job in terminal.payload["jobs"]] == [job_id]
+
+
+@pytest.mark.parametrize("populated", [False, True])
+@pytest.mark.skipif(os.name != "posix" or shutil.which("ssh") is None, reason="Requires native POSIX SSH")
+def test_job_list_propagates_closed_ssh_port(isolated_env, populated, capsys):
+    with socket.socket() as port_guard:
+        port_guard.bind(("127.0.0.1", 0))
+        port = port_guard.getsockname()[1]
+        target = f"tester@127.0.0.1:{port}"
+        if populated:
+            spec = resolve_target(target)
+            upsert_job_state(
+                RemoteJobState("job_tracked", endpoint_key_for_target(spec), JobLifecycleState.RUNNING), target=spec,
+            )
+        assert remote_cli(["job", "list", "--target", target, "--json"]) == 1
+
+    response = json.loads(capsys.readouterr().out)
+    assert response["error_code"] == "ssh_connect_refused"
+    payload = response["payload"]
+    assert payload["scope"] == "tracked"
+    assert payload["targets_probed"] == 1
+    assert payload["remote_verified"] is False
+    assert len(payload["jobs"]) == int(populated)
+    if populated:
+        assert payload["jobs"][0]["state"] == "stale"
+
+
+def test_job_list_preserves_healthy_row_alongside_corrupt_remote_record(loopback_ssh, tmp_path, capsys):
+    target = "tester@127.0.0.1:2222"
+    spec = resolve_target(target)
+    key = endpoint_key_for_target(spec)
+    jobs_dir = Path(os.environ["SUBREAPER_JOBS_DIR"])
+    broken_id = "job_corrupt"
+    broken = jobs_dir / broken_id / "job.json"
+    broken.parent.mkdir(parents=True)
+    broken.write_text("{bad remote JSON", encoding="utf-8")
+    upsert_job_state(RemoteJobState(broken_id, key, JobLifecycleState.RUNNING), target=spec)
+
+    started = ops_exec.remote_bash(RemoteBashRequest("sleep 30", target=target, cwd=str(tmp_path), yield_ms=0))
+    assert not started.is_error
+    job_id = started.payload["job_id"]
+    try:
+        assert remote_cli(["job", "list", "--target", target, "--json"]) == 1
+        response = json.loads(capsys.readouterr().out)
+        assert response["error_code"] == "job_state_corrupt"
+        payload = response["payload"]
+        assert payload["scope"] == "tracked" and payload["targets_probed"] == 1
+        assert payload["remote_verified"] is False
+        rows = {row["job_id"]: row for row in payload["jobs"]}
+        assert rows[job_id]["state"] == "running"
+        assert rows[broken_id]["state"] == "unknown"
+        (error,) = payload["errors"]
+        assert error["job_id"] == broken_id and error["error_code"] == "job_state_corrupt"
+    finally:
+        stopped = ops_exec.remote_job(RemoteJobRequest(JobAction.STOP, target=target, job_id=job_id, grace_ms=100))
+        assert not stopped.is_error
+
+
+def test_job_list_rejects_corrupt_local_index_before_probe(isolated_env, capsys):
+    index = Path(os.environ["REMOTE_DEV_STATE_DIR"]) / "jobs_index.json"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    index.write_text("{bad local JSON", encoding="utf-8")
+    assert remote_cli(["job", "list", "--target", "tester@127.0.0.1:2222", "--json"]) == 1
+    response = json.loads(capsys.readouterr().out)
+    assert response["error_code"] == "STATE_CORRUPT"
+    assert response["payload"] == {"scope": "tracked", "targets_probed": 0, "remote_verified": False}
+    assert index.read_text(encoding="utf-8") == "{bad local JSON"
+
+
+def test_stop_default_deadline_includes_drain_and_transport(loopback_ssh, tmp_path):
+    upsert_machine(MachineRecord(alias="build", ssh_host="build.example"), path=machines_json_path())
+    started = ops_exec.remote_bash(
+        RemoteBashRequest("exec sleep 120", target="build", cwd=str(tmp_path), yield_ms=0),
+    )
+    assert not started.is_error
+    job_id = started.payload["job_id"]
     stop_budgets = []
 
-    def observe_stop(target, op, params, *, deadline, **kwargs):
-        if op == "subreaper.stop":
-            stop_budgets.append((params["drain_ms"], deadline.remaining_s()))
-        return dispatch(target, op, params, deadline=deadline, **kwargs)
+    # Observe the actual RPC request as it enters the transport.
+    def observe_request(frame, event, result):
+        if event == "call" and frame.f_code is ssh_pool.RpcConnection.call.__code__:
+            request = frame.f_locals
+            if request["op"] == "subreaper.stop":
+                stop_budgets.append((request["params"]["drain_ms"], request["deadline"].remaining_s()))
 
-    monkeypatch.setattr(pool, "call_builtin", observe_stop)
-    stopped = ops_exec.remote_job(RemoteJobRequest(JobAction.STOP, job_id=job_id, grace_ms=60_000), pool=pool)
+    previous = sys.getprofile()
+    try:
+        sys.setprofile(observe_request)
+        stopped = ops_exec.remote_job(RemoteJobRequest(JobAction.STOP, job_id=job_id, grace_ms=60_000))
+    finally:
+        sys.setprofile(previous)
     assert not stopped.is_error and stopped.payload["state"] == "killed"
     assert get_job_state(job_id).state is JobLifecycleState.KILLED
     ((drain_ms, outer_seconds),) = stop_budgets
-    assert drain_ms == 63_000 and outer_seconds > drain_ms / 1000
+    assert drain_ms == 63_000
+    assert outer_seconds >= (drain_ms + SUBREAPER_EXIT_HOOK_TIMEOUT_MS) / 1000 + 9
 
 
 @pytest.mark.parametrize("failure", ["auth", "host_key", "timeout"])
 def test_cold_container_inspect_repairs_only_predispatch_public_key_failure(loopback_ssh, monkeypatch, tmp_path, failure):
     target = TargetSpec("build.example", 22, "tester", container_mode=ContainerMode.DOCKER_EXEC, container_name="builder")
-    profile = AuthProfile(
-        "build-auth", target.host, target.port, target.user, str(tmp_path / "identity"), "key-hash",
+    identity = tmp_path / "identity"
+    identity.write_text("test identity used by the SSH shim\n", encoding="utf-8")
+    public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey tester@build.example"
+    identity.with_suffix(".pub").write_text(public_key + "\n", encoding="utf-8")
+    save_auth_profile(AuthProfile(
+        compute_auth_id(target.host, target.port, target.user),
+        target.host, target.port, target.user, str(identity), compute_identity_sha256(identity),
         fallback_mode="env", password_env_var="MINDIE_TEST_SSH_REPAIR_VALUE",
-    )
-    monkeypatch.setattr(ssh_pool, "load_auth_profile_for_target", lambda _: profile)
-    monkeypatch.setenv("MINDIE_TEST_SSH_REPAIR_VALUE", tmp_path.name)
-    repaired = tmp_path / "repaired"
-    response = {"auth": "Permission denied (publickey).", "host_key": "Host key verification failed.", "timeout": "Permission denied (publickey)."}[failure]
+    ))
+    monkeypatch.setenv("MINDIE_TEST_SSH_REPAIR_VALUE", "repair-password")
+    authorized_keys = Path.home() / ".ssh" / "authorized_keys"
+    response = "Host key verification failed." if failure == "host_key" else "Permission denied (publickey)."
     stall = "sleep 10\n" if failure == "timeout" else ""
     loopback_ssh.write_text(
-        f"#!/bin/sh\nif [ -f {shlex.quote(str(repaired))} ]; then printf '%s true\\n' {'a' * 64}; exit 0; fi\n"
+        "#!/bin/sh\nfor arg do command=$arg; done\n"
+        "case \"$command\" in\n"
+        "  *__MINDIE_REPAIR_OK__*)\n"
+        "    reply=$(\"$SSH_ASKPASS\" 'tester@build.example password:') || exit 255\n"
+        "    [ \"$reply\" = \"$MINDIE_TEST_SSH_REPAIR_VALUE\" ] || exit 255\n"
+        "    exec /bin/sh -c \"$command\";;\n"
+        "  'docker inspect '*) ;;\n"
+        "  *) exit 1;;\nesac\n"
+        f"if [ -f {shlex.quote(str(authorized_keys))} ]; then printf '%s true\\n' {'a' * 64}; exit 0; fi\n"
         f"printf '%s\\n' {shlex.quote(response)} >&2\n{stall}exit 255\n",
         encoding="utf-8",
     )
 
-    def repair(host, auth, deadline):
-        assert host == replace(target, container_mode=ContainerMode.NONE, container_name=None)
-        assert auth == profile and deadline.remaining_s() > 0
-        repaired.touch()
-        return True
-
-    pool = ssh_pool.RpcConnectionPool(repair_fn=repair)
+    pool = ssh_pool.RpcConnectionPool()
     if failure == "auth":
         assert pool._default_container_inspect(target) == ("a" * 64, True)
-        assert repaired.is_file()
+        assert authorized_keys.read_text(encoding="utf-8").splitlines() == [public_key]
     else:
         with pytest.raises(ContainerPinnedError) as exc:
             pool._default_container_inspect(target, deadline=Deadline.from_timeout(0.3, cleanup_grace_s=0.0))
         assert exc.value.code == "container_inspect_failed"
-        assert not repaired.exists()
+        assert not authorized_keys.exists()
 
 
 def test_acquire_timeout_returns_exact_client_lease_id(loopback_ssh, monkeypatch, tmp_path):
@@ -386,7 +505,8 @@ def test_compile_command_dispatches_with_default_bridge(loopback_ssh, tmp_path):
     job_id = json.loads(output.getvalue())["job_id"]
     from mindie_agent.coord.lease_manager import RemoteManagedJobBridge
 
-    assert RemoteManagedJobBridge().wait(resolve_target("build"), job_id, timeout_s=5.0)[:3] == (0, "", "")
+    observed = RemoteManagedJobBridge().wait_with_receipt(resolve_target("build"), job_id, timeout_s=5.0)
+    assert (observed.exit_code, observed.stdout, observed.stderr, observed.state) == (0, "", "", "completed")
     assert compiled.read_text(encoding="utf-8") == "compiled"
     output = StringIO()
     assert main(argv, deps=replace(deps, stdout=output, subreaper_bridge=None)) != 0

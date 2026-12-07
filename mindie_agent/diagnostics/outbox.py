@@ -38,11 +38,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from mindie_agent.core.api import readonly_snapshot_policy
 from mindie_agent.core.locks import FileLock
 from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.outcome import Deadline, DrvFSUnsupportedError, ExitCode, MindieCoreError
 from mindie_agent.core.platform import is_wsl_drvfs, resolve_reporter_db_path
-from mindie_agent.core.api import readonly_snapshot_policy
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
 from mindie_agent.diagnostics.api import IssueProvider, OutboxEntry, OutboxState
 from mindie_agent.diagnostics.context import is_valid_hex32
@@ -150,7 +150,7 @@ _SELECT_COLUMNS = (
     "fingerprint, build_fingerprint, fault_signature, incident_id, incident_ids_json, "
     "component, operation, repository, provider, consent_revision, state, attempts, "
     "occurrences, first_seen, last_seen, next_attempt, attempt_timestamp, "
-    "issue_number, issue_url, last_error, payload_json"
+    "issue_number, issue_url, last_error, payload_json, lease_until"
 )
 
 
@@ -244,6 +244,7 @@ def _row_to_entry(row: tuple[object, ...]) -> OutboxEntry:
         issue_url=str(row[18]) if row[18] is not None else None,
         last_error=str(row[19]) if row[19] is not None else None,
         payload_json=str(row[20]),
+        lease_until=float(row[21]),
     )
 
 
@@ -254,7 +255,8 @@ def _chmod_dir_0700_best_effort(directory: Path) -> None:
         os.chmod(directory, 0o700)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("outbox_directory_chmod_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return
 
 
@@ -273,13 +275,16 @@ def _create_exclusive_db_file(db_path: Path) -> None:
         flags |= os.O_NOFOLLOW
     try:
         fd = os.open(str(db_path), flags, 0o600)
-    except FileExistsError:
+    except FileExistsError as exc:
+        if not stat.S_ISREG(db_path.lstat().st_mode):
+            raise OutboxCorruptedError(f"Invalid outbox database leaf: {db_path}") from exc
         return
     try:
         os.close(fd)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("outbox_fd_close_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return
 
 
@@ -632,8 +637,8 @@ class Outbox:
                 "WHERE state = 'pending' "
                 "  AND attempts = 0 "
                 "  AND attempt_timestamp IS NULL "
-                "  AND first_seen <= ?",
-                (cutoff,),
+                "  AND first_seen <= ? AND lease_until <= ?",
+                (cutoff, cur_now),
             ).fetchall()
 
             expired_count = 0
@@ -659,8 +664,8 @@ class Outbox:
                     "  AND state = 'pending' "
                     "  AND attempts = 0 "
                     "  AND attempt_timestamp IS NULL "
-                    "  AND first_seen <= ?",
-                    (compact, cur_now, fp, cutoff),
+                    "  AND first_seen <= ? AND lease_until <= ?",
+                    (compact, cur_now, fp, cutoff, cur_now),
                 )
                 expired_count += cur.rowcount
 
@@ -1001,11 +1006,11 @@ class Outbox:
         """Strictly read-only row fetch (0 disk writes when DB absent; used by --dry-run)."""
         path = Path(db_path)
         try:
+            if not path.exists() and not path.is_symlink():
+                return ()
             st = path.lstat()
         except TimeoutError:
             raise
-        except FileNotFoundError:
-            return ()
         except OSError as exc:
             raise OutboxCorruptedError(f"Cannot inspect outbox: {type(exc).__name__}") from exc
         if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
@@ -1052,11 +1057,14 @@ def expire_stale_pending(
     """Zero-create maintenance helper expiring untouched >7d pending rows only if reporter.sqlite3 exists."""
     target_db = Path(db_path) if db_path is not None else resolve_reporter_db_path(diagnostics_root)
     try:
-        if not target_db.is_file() or target_db.stat().st_size == 0:
+        conn = open_database(
+            target_db, policy=SqlitePolicy(create=False, readonly=False), deadline=deadline,
+        )
+        if conn is None:
             return 0
-    except TimeoutError:
-        raise
-    except OSError:
-        return 0
-    with Outbox.open_writable(target_db, deadline=deadline) as obx:
-        return obx.expire_stale_pending(now=now)
+        with Outbox(target_db, conn) as outbox:
+            if not _verify_tables(conn):
+                raise OutboxCorruptedError("Existing outbox database is missing required tables")
+            return outbox.expire_stale_pending(now=now)
+    except sqlite3.Error as exc:
+        raise OutboxCorruptedError("Unable to expire pending outbox rows") from exc

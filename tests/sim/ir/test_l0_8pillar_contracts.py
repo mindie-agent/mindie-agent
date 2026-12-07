@@ -23,6 +23,7 @@ from mindie_agent.contracts.calibration_custody import (
     verify_calibration_bundle,
 )
 from mindie_agent.contracts.cann_abi import cann_version_in_window, parse_cann_version
+from mindie_agent.sim.hub.hardware_env import _ascend_hardware, resolve_hardware_env
 from mindie_agent.sim.ir import (
     AbiEntryRecord,
     CacheTransferContract,
@@ -39,6 +40,7 @@ from mindie_agent.sim.ir import (
     PersistentBufferBudget,
     PostLoadWeightABI,
     RuntimeEnvSemantics,
+    Slot,
     SpeculativeMethod,
     SpeculativeRecurrentFeatureConfig,
     SpeculativeStepContract,
@@ -46,7 +48,15 @@ from mindie_agent.sim.ir import (
     StepSummaryMetrics,
     StorageFormat,
 )
-from mindie_agent.sim.primitives.loader import CalibratedDispatchEnvelope
+from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
+from mindie_agent.sim.ir.total_values import Metric, Slot
+from mindie_agent.sim.prediction.collectives.protocol import lower_collective
+from mindie_agent.sim.prediction.collectives.topology import Topology
+from mindie_agent.sim.prediction.runtime.primitive_program import invocation_dispatch_ms
+from mindie_agent.sim.primitives.loader import CalibratedDispatchEnvelope, load_primitives
+from mindie_agent.sim.public.calibration_bundle import load_calibration_bundle
+from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.workload import _prefill_step_token_budget, resolve_prefix_split
 
 pytestmark = pytest.mark.tier0
@@ -58,7 +68,7 @@ def test_cann_timeline_orders_rc_and_ga_across_version_eras():
     assert [version.timeline_rank for version in versions] == [850, 850, 930, 2620, 2621]
     assert cann_version_in_window(versions[3], "9.3", "26.2.rc1")
     assert not cann_version_in_window("26.2", "9.3", "26.2.rc1")
-    entry = AbiEntryRecord("row", "abi", "symbol", versions[2], versions[3])
+    entry = AbiEntryRecord("row", "abi", "symbol", Slot.of(versions[2]), Slot.of(versions[3]))
     assert CannAbiSnapshot(versions[3], "A3", frozenset({"symbol"}), "probe", entries=(entry,)).entries == (entry,)
     with pytest.raises(ValueError, match="invalid_cann_version"):
         parse_cann_version("driver-26.2")
@@ -75,11 +85,101 @@ def test_dispatch_fields_keep_loader_positional_constructor_and_distinct_costs()
     assert all(item.kw_only for item in fields(DispatchEnvelopeSpec)[11:])
 
 
+def test_vector_work_requires_positive_typed_rate_or_declared_alias():
+    work = ResourceWorkTerms(aiv_ops_by_dtype=(("bf16", 4e6), ("fp32", 1e6), ("int8", 0)))
+    assert work.vector_time_us({"bf16": 2.0, "fp32": 1.0}) == 3.0
+    assert work.vector_time_us({"fp16": 4.0, "fp32": 1.0}, aliases=(("bf16", "fp16"),)) == 2.0
+    for peaks in ({"vector": 4.0}, {"bf16": 0.0}, {"bf16": float("nan")}):
+        with pytest.raises(ModelingError, match="vector_precision_rate_required:bf16"):
+            work.vector_time_us(peaks)
+    assert ResourceWorkTerms(aiv_ops=2e6).vector_time_us({"vector": 4.0}) == 0.5
+
+
+def test_calibrated_dispatch_failure_reports_each_missing_base_metric():
+    sku = "Ascend950DT_9582"
+    table = load_primitives(sku)
+    p13, p15 = "P13_crosscore_sync", "P15_rts_stars"
+    cells = dict(table.primitives)
+    for primitive, metric in ((p13, "mode0_aiv_barrier_ns"), (p15, "issue_interval_ns")):
+        cell = cells[primitive]
+        cells[primitive] = replace(cell, metrics={name: band for name, band in cell.metrics.items() if name != metric})
+    with pytest.raises(ModelingError, match=r"dispatch_envelope_metrics_required:.*issue_interval_ns.*mode0_aiv_barrier_ns"):
+        resolve_hardware_env(sku, primitive_table=Slot.of(replace(table, primitives=cells)))
+
+
+@pytest.mark.parametrize(("field", "metric"), [
+    ("aic_barrier_ms", "mode0_aic_barrier_ns"),
+    ("stream_event_ms", "stream_event_ns"),
+    ("aicpu_launch_floor_ms", "aicpu_base_ns"),
+    ("graph_task_update_ms", "graph_task_update_ns"),
+    ("min_kernel_floor_ms", "min_kernel_floor_ns"),
+])
+def test_dispatch_costs_are_required_when_the_plan_uses_them(field, metric):
+    sku = "Ascend950DT_9582"
+    table = load_primitives(sku)
+    if field == "stream_event_ms":
+        primitive = "P16_multistream_core_control"
+        cell = table.cell(primitive)
+        cell = replace(cell, status="unmeasured", metrics={name: band for name, band in cell.metrics.items()
+                                                           if name != metric})
+        table = replace(table, primitives={**table.primitives, primitive: cell})
+    env = resolve_hardware_env(sku, primitive_table=Slot.of(table))
+    assert env.dispatch_envelope.value.issue_interval_ms > 0
+    assert getattr(env.dispatch_envelope.value, field) == 0
+    with pytest.raises(ModelingError, match=f"dispatch_envelope_metrics_required:.*{metric}"):
+        resolve_hardware_env(sku, primitive_table=Slot.of(table), required_dispatch_costs=(field,))
+    with pytest.raises(ModelingError, match=f"dispatch_envelope_metrics_required:.*{metric}"):
+        resolve_hardware_env(sku, mode="disabled", required_dispatch_costs=(field,))
+
+
+def test_dispatch_values_are_independent_and_aicpu_sync_needs_positive_floor():
+    env = resolve_hardware_env("Ascend950DT_9582")
+    envelope = env.dispatch_envelope.value
+    assert envelope.aic_barrier_ms == 0
+    assert envelope.aiv_barrier_ms > 0
+    assert envelope.aiv_first_issue_ms != envelope.issue_interval_ms
+    unsealed_first_issue = resolve_hardware_env("Ascend910B4").dispatch_envelope.value
+    assert unsealed_first_issue.aiv_first_issue_ms == 0
+    assert unsealed_first_issue.aiv_full_die_floor_ms == unsealed_first_issue.issue_interval_ms
+    capture = CaptureEligibility(False, "eager", "aicpu_host_sync")
+    for candidate in (None, envelope, replace(envelope, aicpu_launch_floor_ms=float("inf"))):
+        hw = replace(env, primitive_binding=replace(env.primitive_binding, dispatch_envelope=Slot.of(candidate) if candidate is not None else Slot()))
+        with pytest.raises(ModelingError, match="aicpu_host_sync_dispatch_cost_required"):
+            invocation_dispatch_ms(hw, capture)
+    hw = replace(env, primitive_binding=replace(
+        env.primitive_binding, dispatch_envelope=Slot.of(replace(envelope, aicpu_launch_floor_ms=0.003)),
+    ))
+    assert invocation_dispatch_ms(hw, capture) == 0.003
+    with pytest.raises(ModelingError, match="graph_task_update_ns"):
+        invocation_dispatch_ms(
+            env, CaptureEligibility(True, "aclgraph_full", "aclgraph_replay", requires_mutable_task_update=True),
+        )
+
+
+def test_collective_alignment_uses_complete_storage_blocks():
+    machine = _ascend_hardware("Ascend950DT_9582", None)
+    topo = Topology(machine, ParallelSpec(tp=4))
+    group = (0, 1, 2, 3)
+    lowered = lower_collective("allreduce", group, topo, 17 * 5, dtype="mxfp4", collective_algorithm="ring")
+    amounts = [transfer.payload_bytes for phase in lowered.phases for transfer in phase.transfers]
+    assert set(amounts) == {17.0, 34.0}
+    assert sum(amounts) == 2 * (len(group) - 1) * 17 * 5
+    for dtype, size in (("mxfp4", 33), ("mxfp8", 32), ("int4", 1.5), ("bf16", 3)):
+        with pytest.raises(ModelingError, match="collective_payload_requires_whole_storage_blocks"):
+            lower_collective("allreduce", group, topo, size, dtype=dtype)
+    with pytest.raises(ModelingError, match="unsupported_dtype"):
+        lower_collective("allreduce", group, topo, 32, dtype="mx_unknown")
+    with pytest.raises(ModelingError, match="collective_dtype_or_byte_message_required"):
+        lower_collective({"collective": "allreduce"}, group, topo, 32)
+    raw = lower_collective({"collective": "allreduce", "message_unit": "bytes"}, group, topo, 33)
+    assert raw.total_payload_bytes > 0
+
+
 def test_native_physical_fabric_limits_and_clock_provenance():
     d2d = FabricTierSpec("d2d_intra_package", "package", "SIO", "per_pair", 270, 126.7, 1,
-                         rails=2, switch_capacity_gbps=400)
-    host = FabricTierSpec("host_h2d", "host", "PCIE_GEN5", "per_port", 32, 25, 1, node_rc_ceiling_gbps=60)
-    fabric = CommFabricTopology(2, 8, None, (d2d, host))
+                         rails=2, switch_capacity_gbps=Slot.of(400))
+    host = FabricTierSpec("host_h2d", "host", "PCIE_GEN5", "per_port", 32, 25, 1, node_rc_ceiling_gbps=Slot.of(60))
+    fabric = CommFabricTopology(2, 8, Slot(), (d2d, host))
     assert fabric.resolve_tier_for_group(2, spans_packages=False, spans_nodes=False, spans_pods=False) == d2d
     assert d2d.aggregate_physical_peak_gbps(2) == 400
     assert fabric.host_channel_service_gbps("h2d", 4) == 15
@@ -93,8 +193,8 @@ def test_native_physical_fabric_limits_and_clock_provenance():
 def test_workload_split_topology_and_speculative_tail():
     assert resolve_prefix_split(2048, 2048) == (2047, 1)
     assert resolve_prefix_split(2048, -1) == (0, 2048)
-    assert _prefill_step_token_budget(1024, 128) == 128
-    assert _prefill_step_token_budget(1024, 0) == 1024
+    assert _prefill_step_token_budget(1024, Slot.of(128)) == 128
+    assert _prefill_step_token_budget(1024, Slot.of(0)) == 1024
     assert _prefill_step_token_budget(1024) == 1024
     topology = ParallelTopology(4, 2, 2, 2, False, pcp=2, external_dp=3, pp_layer_partition=(32, 29))
     assert topology.world_size == 96
@@ -111,17 +211,17 @@ def test_workload_split_topology_and_speculative_tail():
 
 
 def test_capture_metrics_and_resident_bytes_are_independent():
-    config = GraphCaptureFeatureConfig(capture_mode="FULL_DECODE_ONLY", decode_capture_request_sizes=(2, 4),
+    config = GraphCaptureFeatureConfig(capture_mode="DECODE_ONLY_GRAPH_CAPTURE", decode_capture_request_sizes=(2, 4),
                                        piecewise_capture_buckets=(8, 16))
     assert config.step_uses_graph_replay("decode") and not config.step_uses_graph_replay("prefill")
     assert config.decode_capture_request_sizes == (2, 4)
     capture = CaptureEligibility(True, "aclgraph_full", "aclgraph_replay", requires_mutable_task_update=True)
     assert capture.requires_mutable_task_update
-    summary = StepSummaryMetrics(20, 15, 0.75, 0.5, 0.5, 0, 2, 0.01, None, 0, 100,
+    summary = StepSummaryMetrics(20, 15, 0.75, 0.5, 0.5, 0, 2, Metric.present(0.01), Metric.unobserved(), 0, 100,
                                  host_dispatch_work_us=5, exposed_host_bubble_us=1)
     assert summary.host_dispatch_work_us == 5 and summary.exposed_host_bubble_us == 1
-    assert StepCaptureSummary("aclgraph_full", 4, 2).mutable_task_updates == 2
-    runtime = RuntimeEnvSemantics(parse_cann_version("26.2.rc1"), hccl_buffsize_mib=1024, hccl_buffsize_ep_mib=2048)
+    assert StepCaptureSummary("aclgraph_full", Slot.of(4), 2).mutable_task_updates == 2
+    runtime = RuntimeEnvSemantics(parse_cann_version("26.2.rc1"), hccl_buffsize_mib=1024, hccl_buffsize_ep_mib=Slot.of(2048))
     assert runtime.effective_buffsize_bytes("ep") == 2 * runtime.effective_buffsize_bytes("pp") == 2 << 30
     assert PersistentBufferBudget(hccl_comm_buffer_bytes=32, allocator_fragmentation_bytes=8).total_bytes == 40
     assert "INT4PACK" in get_args(StorageFormat)
@@ -154,6 +254,9 @@ def test_calibration_custody_checks_seal_and_environment(tmp_path):
     receipt = verify_calibration_bundle(bundle)
     assert receipt.bundle_sha256 == doc["bundle_sha256"] and receipt.fabric_profile_path == member
     assert receipt.verified_members[0].role == "fabric_profile"
+    applied = load_calibration_bundle(bundle)
+    assert applied["bundle_sha256"] == receipt.bundle_sha256
+    assert applied["fabric_profile"] == fabric
     member.write_bytes(b"changed")
     with pytest.raises(ValueError, match="member_sha256_mismatch"):
         verify_calibration_bundle(bundle)
@@ -165,3 +268,23 @@ def test_calibration_custody_checks_seal_and_environment(tmp_path):
         assert_no_blackbox_luts({"nested": [[{"operator_scales": {"op": 1.2}}]]})
     with pytest.raises(ValueError, match="CALIBRATION_DRIVER_QUARANTINED"):
         check_driver_quarantine("A3", "V100R001C10SPC009B220")
+
+
+def test_inline_calibration_is_diagnostic_without_verified_members(tmp_path):
+    document = {
+        "schema": "mindie-calibration-bundle/1", "target_stack": {"sku": "Ascend910_9382"},
+        "fabric_profile": {"status": "calibrated", "usable_for_link_override": True},
+    }
+    unsealed = load_calibration_bundle(document, target_sku="Ascend910_9382")
+    assert unsealed["provenance"] == "user-calibration-diagnostic"
+    assert unsealed["fabric_profile"] is None and unsealed["bundle_sha256"] is None
+    assert unsealed["raw_bundle"]["fabric_profile"] == document["fabric_profile"]
+    assert unsealed["warnings"] == ["fabric_fit_diagnostic_only"]
+    path = tmp_path / "bundle.json"
+    document["artifacts"] = []
+    path.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(ModelingError, match="calibration_bundle_sha256_required"):
+        load_calibration_bundle(path)
+    document["bundle_sha256"] = canonical_bundle_sha256(document)
+    path.write_text(json.dumps(document), encoding="utf-8")
+    assert load_calibration_bundle(path)["fabric_profile"] is None

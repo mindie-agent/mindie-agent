@@ -35,21 +35,100 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from ...contracts.digest import canonical_bytes, canonical_sha256
-from ..abi.native_abi_model import build_plan
+from ..abi.native_abi_model import NativeOpSpec, build_plan
 from ..sources import _dfx_trace
 from ..sources.assets import profile_section
-from ..sources.events import ProfilerError, ProfilerUsageError
+from ..sources.events import Event, ProfilerError, ProfilerUsageError
+from ..sources.normalized import KernelRow
 from .sim_bridge_catalog import _resolve_hw_spec
 from .sim_bridge_observed import NATIVE_REQUEST_SCHEMA, _native_timing_path
 
 if TYPE_CHECKING:
-    from ...contracts.abi_invocation import AbiInvocationSpec, AbiSourceOrigin
+    from ...contracts.abi_invocation import AbiInvocationSpec
+
+
+@runtime_checkable
+class _SupportsToDict(Protocol):
+    def to_dict(self) -> Mapping[str, Any]: ...
+
+
+@runtime_checkable
+class _InvocationResult(Protocol):
+    @property
+    def invocation(self) -> Any: ...
+
+
+@runtime_checkable
+class _T12Projection(_InvocationResult, Protocol):
+    @property
+    def program(self) -> Any: ...
+
+    @property
+    def binding(self) -> object: ...
+
+    @property
+    def spec(self) -> Any: ...
+
+
+@runtime_checkable
+class _ExecutionCase(Protocol):
+    @property
+    def case(self) -> Any: ...
+
+
+@runtime_checkable
+class _EnvironmentFactory(Protocol):
+    def from_hardware(self, machine: Any, *, runtime: Any) -> Any: ...
+
+
+@runtime_checkable
+class _MachineContext(Protocol):
+    @property
+    def machine(self) -> Any: ...
+
+
+@runtime_checkable
+class _HardwareKey(Protocol):
+    @property
+    def hardware_key(self) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _DictBinding:
+    payload: Mapping[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self.payload)
+
+
+@dataclass(frozen=True, slots=True)
+class _CanonicalSimResult:
+    status: str
+    reasons: list[str]
+    binding_bound: bool
+    invocation: Mapping[str, Any]
+    program: Mapping[str, Any]
+    binding: _DictBinding
+    environment: Mapping[str, Any]
+    spec: Mapping[str, Any]
+    prediction: Mapping[str, Any]
+    payload: Mapping[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self.payload)
+
+
+_ABI_STAT_OUTPUT_SLOTS: dict[str, str] = {
+    "rstd": "fp32",
+    "softmax_lse": "fp32",
+    "dyn_quant_scale_out": "fp32",
+}
 
 _MEASURED_SUPPLY_CFG = profile_section("measured_supply")
 _QBMM_INPUT_SLOTS = int(_MEASURED_SUPPLY_CFG["matrix_input_slots"])
@@ -216,14 +295,14 @@ def _native_capture_selection(
     return Path(candidates[0]), discovery
 
 
-def _native_operator_identity(row: Any, event: Any) -> tuple[str | None, str | None]:
+def _native_operator_identity(row: KernelRow, event: Event) -> tuple[str | None, str | None]:
     """Separate a captured Type from an execution-core fallback.
 
     The CSV adapter uses ``Type or Accelerator Core``.  Treating that fallback
     as a native operator would invent an ABI identity from the execution engine.
     """
-    kind = str(getattr(row, "kind", "") or "").strip()
-    core = str(getattr(row, "core", "") or getattr(event, "core", "") or "").strip()
+    kind = row.kind.strip()
+    core = (row.core or event.core).strip()
     if not kind:
         return None, "native_type_missing"
     if kind.upper() in _NATIVE_EXECUTION_CORES:
@@ -950,7 +1029,7 @@ def _t12_invocation_from_request(
                 and primary_in_dtype is not None
             ):
                 slot_name = str(declared.get("name") or declared.get("c_name") or "")
-                inferred_dtype = "fp32" if slot_name in {"rstd", "softmax_lse", "dyn_quant_scale_out"} else primary_in_dtype
+                inferred_dtype = _ABI_STAT_OUTPUT_SLOTS.get(slot_name, primary_in_dtype)
                 slot_val = {**slot_val, "dtype": inferred_dtype}
                 sources.setdefault(f"outputs.{slot_name or index}.dtype", []).append("csv_input_dtype_propagation")
             bind_slot(declared, slot_val, output=True)
@@ -1038,7 +1117,8 @@ def _t12_duration_ms(value: Any) -> float | None:
         if isinstance(value, str) and "/" in value:
             return float(Fraction(value))
         number = float(value)
-    except (TypeError, ValueError, ZeroDivisionError):
+    except (TypeError, ValueError, ZeroDivisionError) as exc:
+        _dfx_trace.record_degraded("native_sim_duration_invalid", str(exc))
         return None
     return number
 
@@ -1094,11 +1174,12 @@ def _slots_equivalent(declared: list, actual: list) -> bool:
     """Ordered slot equivalence under the declared storage-transpose rule."""
     if len(declared) != len(actual):
         return False
-    for left, right in zip(declared, actual, strict=False):
+    for left, right in zip(declared, actual, strict=True):
         try:
             lshape, ldtype = json.loads(left)
             rshape, rdtype = json.loads(right)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            _dfx_trace.record_degraded("native_sim_tensor_slot_invalid", str(exc))
             return False
         if ldtype != rdtype:
             return False
@@ -1107,7 +1188,7 @@ def _slots_equivalent(declared: list, actual: list) -> bool:
     return True
 
 
-def _request_abi_lowered(result: Any, request_abi: Any) -> bool:
+def _request_abi_lowered(result: object, request_abi: Any) -> bool:
     """True when the selected program consumed exactly the declared request ABI."""
     if not isinstance(request_abi, Mapping):
         return False
@@ -1115,7 +1196,7 @@ def _request_abi_lowered(result: Any, request_abi: Any) -> bool:
         return False
     if not request_abi.get("digest") or not request_abi.get("verified"):
         return False
-    invocation = getattr(result, "invocation", None)
+    invocation = result.invocation if isinstance(result, _InvocationResult) else None
     if not isinstance(invocation, Mapping):
         return False
     declared = _declared_slot_signature(request_abi)
@@ -1123,24 +1204,24 @@ def _request_abi_lowered(result: Any, request_abi: Any) -> bool:
     return bool(declared) and _slots_equivalent(declared, actual)
 
 
-def _t12_abi(result: Any) -> dict[str, Any] | None:
+def _t12_abi(result: object) -> dict[str, Any] | None:
     """Project the actual declared invocation sequence, not a compressed dict."""
-    invocation = getattr(result, "invocation", None)
+    if not isinstance(result, _T12Projection):
+        return None
+    invocation, program, binding, spec = result.invocation, result.program, result.binding, result.spec
     if not isinstance(invocation, Mapping):
         return None
     declared = invocation.get("tensors")
     if not isinstance(declared, Mapping) or not declared:
         return None
-    program = getattr(result, "program", None)
     physical = program.get("physical") if isinstance(program, Mapping) else None
     physical_tensors = physical.get("tensors") if isinstance(physical, Mapping) else None
     physical_tensors = physical_tensors if isinstance(physical_tensors, Mapping) else {}
-    binding = getattr(result, "binding", None)
-    binding_dict = binding.to_dict() if hasattr(binding, "to_dict") else {}
+    binding_dict = binding.to_dict() if isinstance(binding, _SupportsToDict) else {}
     kernels = binding_dict.get("kernels") or []
     operator = kernels[0].get("name") if kernels and isinstance(kernels[0], Mapping) else None
     if not operator:
-        spec = getattr(result, "spec", None) or {}
+        spec = spec or {}
         kernels = spec.get("kernels") or ()
         operator = (
             kernels[0].get("name")
@@ -1256,9 +1337,8 @@ def _canonical_environment(hardware: Any, execution: Any = None) -> tuple[Any, s
     if isinstance(hardware, environment_type):
         return hardware, None
     runtime = None
-    if hardware is None and execution is not None:
-        case = getattr(execution, "case", None)
-        hardware, runtime = getattr(case, "machine", None), getattr(case, "runtime", None)
+    if hardware is None and isinstance(execution, _ExecutionCase) and execution.case is not None:
+        hardware, runtime = execution.case.machine, execution.case.runtime
     if isinstance(hardware, str):
         try:
             resolved = _resolve_hw_spec(hardware, strict=True)
@@ -1275,11 +1355,10 @@ def _canonical_environment(hardware: Any, execution: Any = None) -> tuple[Any, s
         hardware = hardware["machine"]
     if hardware is None:
         return None, "t12_environment_unavailable:hardware_required"
-    constructor = getattr(environment_type, "from_hardware", None)
-    if not callable(constructor):
+    if not isinstance(environment_type, _EnvironmentFactory) or not callable(environment_type.from_hardware):
         return None, "t12_environment_unavailable:environment_service_contract_mismatch"
     try:
-        return constructor(hardware, runtime=runtime), None
+        return environment_type.from_hardware(hardware, runtime=runtime), None
     except TimeoutError:
         raise
     except Exception as exc:
@@ -1357,23 +1436,31 @@ def _canonical_result(
         "dtype": next((str(t.get("dtype")) for t in plan.tensors.values() if t.get("dtype")), ""),
         "policy": "simulate_native_call",
     }
-    payload_dict = {
-        "status": "predicted" if bound else "declared_work_only",
-        "reasons": [gap] if gap is not None else [],
+    status_label = "predicted" if bound else "declared_work_only"
+    reasons_list = [gap] if gap is not None else []
+    invocation_map: dict[str, Any] = {
+        "api": dict(plan.api),
+        "version": dict(plan.version),
+        "tensors": plan.tensors,
+        "attrs": dict(plan.attrs),
+        "conditions": dict(plan.conditions),
+    }
+    spec_map: dict[str, Any] = {"entry": plan.operator, "kernels": [kernel]}
+    prediction_map: dict[str, Any] = {
+        "duration_ms": duration if bound else None,
+        "declared_duration_ms": duration,
+        "work": plan.work,
+    }
+    payload_dict: dict[str, Any] = {
+        "status": status_label,
+        "reasons": reasons_list,
         "binding_bound": bound,
-        "invocation": {
-            "api": dict(plan.api),
-            "version": dict(plan.version),
-            "tensors": plan.tensors,
-            "attrs": dict(plan.attrs),
-            "conditions": dict(plan.conditions),
-        },
+        "invocation": invocation_map,
         "program": program,
         "binding": binding,
         "environment": environment,
-        "spec": {"entry": plan.operator, "kernels": [kernel]},
-        "prediction": {"duration_ms": duration if bound else None,
-                       "declared_duration_ms": duration, "work": plan.work},
+        "spec": spec_map,
+        "prediction": prediction_map,
         "execution_receipt": (
             dict(execution_receipt) if isinstance(execution_receipt, Mapping) else None
         ),
@@ -1384,17 +1471,17 @@ def _canonical_result(
             "report": dict(report) if isinstance(report, Mapping) else None,
         },
     }
-    return SimpleNamespace(
-        status=payload_dict["status"],
-        reasons=payload_dict["reasons"],
+    return _CanonicalSimResult(
+        status=status_label,
+        reasons=reasons_list,
         binding_bound=bool(bound),
-        invocation=payload_dict["invocation"],
+        invocation=invocation_map,
         program=program,
-        binding=SimpleNamespace(to_dict=lambda: dict(binding)),
+        binding=_DictBinding(binding),
         environment=environment,
-        spec=payload_dict["spec"],
-        prediction=payload_dict["prediction"],
-        to_dict=lambda: dict(payload_dict),
+        spec=spec_map,
+        prediction=prediction_map,
+        payload=payload_dict,
     )
 
 
@@ -1407,7 +1494,7 @@ def _materialize_sim_ops(ops: Sequence[Any]) -> tuple[Any, ...]:
     for item in ops:
         if isinstance(item, OpSpec):
             materialized.append(item)
-        elif hasattr(item, "op_id") and hasattr(item, "family") and hasattr(item, "local_shape"):
+        elif isinstance(item, NativeOpSpec):
             materialized.append(
                 OpSpec(
                     op_id=item.op_id,
@@ -1463,7 +1550,7 @@ def _simulate_canonical(
             step, _actual, _result, normalized = environment.submit_graph(
                 sim_ops, execution=execution
             )
-            completion = getattr(step, "completion", None)
+            completion = step.completion
             receipt = {
                 "basis": "caller_supplied_execution",
                 "blocking": False,
@@ -1471,10 +1558,10 @@ def _simulate_canonical(
                 "duration_ms": None,
                 "duration_basis": "deferred_until_caller_advances_engine",
                 "operator_events": len(normalized),
-                "replica": getattr(step, "replica", None),
-                "iteration": getattr(step, "iteration", None),
-                "start_ms": getattr(step, "start_ms", None),
-                "completion_event": getattr(completion, "name", None),
+                "replica": step.replica,
+                "iteration": step.iteration,
+                "start_ms": step.start_ms,
+                "completion_event": completion.name if completion is not None else None,
                 "completion_pending": completion is None or not completion.done,
             }
             duration = None
@@ -1691,12 +1778,16 @@ def predict_native_requests(
         )
         actual_hardware = result_environment.get("hardware") or hardware
         if actual_hardware:
+            hardware_label = None
+            match actual_hardware:
+                case str():
+                    hardware_label = actual_hardware
+                case _HardwareKey() if actual_hardware.hardware_key:
+                    hardware_label = actual_hardware.hardware_key
+                case _MachineContext() if actual_hardware.machine is not None:
+                    hardware_label = actual_hardware.machine.sku
             add_actual(
-                "hardware",
-                actual_hardware
-                if isinstance(actual_hardware, str)
-                else getattr(actual_hardware, "hardware_key", None)
-                or getattr(getattr(actual_hardware, "machine", None), "sku", None),
+                "hardware", hardware_label,
                 "t12.environment.hardware"
                 if result_environment.get("hardware")
                 else "predict.argument.hardware",
@@ -1794,7 +1885,7 @@ def predict_native_requests(
             "abi": abi_for_eligibility,
             "evidence": [
                 'mindie_agent.sim.simulate_native_call',
-                "binding_bound=" + str(bool(getattr(result, "binding_bound", False))),
+                "binding_bound=" + str(bool(result.binding_bound)),
                 "request_contains_no_observed_duration",
                 *(["actual_submission_receipt"] if payload.get("execution_receipt") else []),
             ],
@@ -1802,7 +1893,7 @@ def predict_native_requests(
             "actual_execution": _native_json_safe(payload.get("execution_receipt")),
             "t12": {
                 "status": payload.get("status"),
-                "binding_bound": bool(getattr(result, "binding_bound", False)),
+                "binding_bound": bool(result.binding_bound),
                 "reasons": list(payload.get("reasons") or ()),
                 "binding": payload.get("binding"),
                 "occurrence": payload.get("occurrence"),

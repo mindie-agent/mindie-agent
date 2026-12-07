@@ -167,7 +167,7 @@ def test_non_mcp_subcommands_invalid_flag_with_json_emit_strict_result_envelope_
     capsys: pytest.CaptureFixture[str],
     isolated_cli_home: Path,
 ) -> None:
-    rc = main([subcmd, "--nonexistent-wave3-flag", "--json"])
+    rc = main([subcmd, "--nonexistent-test-flag", "--json"])
     captured = capsys.readouterr()
 
     assert rc == ExitCode.USAGE_ERROR, (subcmd, rc, captured)
@@ -188,14 +188,14 @@ def test_non_mcp_subcommands_invalid_flag_with_json_emit_strict_result_envelope_
 
 @pytest.mark.tier0
 def test_mcp_invalid_flag_emits_startup_diagnostic_on_stderr(tmp_path: Path) -> None:
-    proc = _run_cli(tmp_path, "mcp", "--nonexistent-wave3-flag", "--json")
+    proc = _run_cli(tmp_path, "mcp", "--nonexistent-test-flag", "--json")
     assert proc.exit_code == ExitCode.USAGE_ERROR, proc
     assert proc.stdout == b""
     diagnostic_line, = proc.stderr.splitlines()
     diagnostic = json.loads(diagnostic_line)
     assert diagnostic["schema"] == "mindie-startup-error/1"
     assert diagnostic["error_code"] == "CONFIG_CORRUPT"
-    assert "--nonexistent-wave3-flag" in diagnostic["message"]
+    assert "--nonexistent-test-flag" in diagnostic["message"]
     assert _snapshot_tree(tmp_path) == {}
 
 

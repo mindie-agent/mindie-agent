@@ -30,6 +30,7 @@ from mindie_agent.debugger.api import ErrorCodeDecodeResult
 
 __all__ = (
     "CANN_CODES",
+    "CANN_CODE_PREFIX_PATTERN",
     "RTS_CODES",
     "ErrorCodeSpec",
     "decode_cann_error_code",
@@ -44,6 +45,27 @@ class ErrorCodeSpec:
     subsystem: str
     summary: str
     next_actions: tuple[str, ...]
+    symbol: str | None = None
+    source_version: str | None = None
+    source_url: str | None = None
+
+
+_RUNTIME_REFERENCE = (
+    "https://www.hiascend.com/doc_center/source/en/CANNCommunityEdition/910/API/runtimeapi/aclcppdevg_03_1345.html"
+)
+_STREAM_DIAGNOSTIC_REFERENCE = (
+    "https://github.com/vllm-project/vllm-ascend/blob/"
+    "e17b54cc5fbd67713da20c9bd5c335ab578fc106/docs/source/faqs.md#17-how-to-troubleshoot-and-resolve-size-"
+    "capture-failures-resulting-from-stream-resource-exhaustion-and-what-are-the-underlying-causes"
+)
+_STREAM_ACTIONS = (
+    "Inspect the runtime stream count and release unused streams.",
+    "If failure occurs during graph capture, reduce capture-size coverage and check matching CANN/HDK capacity.",
+)
+
+
+def _runtime_code(subsystem: str, symbol: str, summary: str, *actions: str) -> ErrorCodeSpec:
+    return ErrorCodeSpec(subsystem, summary, actions, symbol, "CANN 9.1", _RUNTIME_REFERENCE)
 
 
 _CANN_PREFIX_SUBSYSTEM: dict[str, str] = {
@@ -51,6 +73,7 @@ _CANN_PREFIX_SUBSYSTEM: dict[str, str] = {
     "EL": "HCCL",
     "E8": "TBE/AICore-Compiler",
     "EI": "HCCL/Transport",
+    "EJ": "HCCL/Initialization",
     "EE": "AscendCL/Execution",
     "EA": "AscendCL/Memory",
     "EH": "GE/Host-Framework",
@@ -59,6 +82,7 @@ _CANN_PREFIX_SUBSYSTEM: dict[str, str] = {
     "E4": "TBE/Operator-Build",
     "EC": "CANN/Driver",
 }
+CANN_CODE_PREFIX_PATTERN = "|".join(_CANN_PREFIX_SUBSYSTEM)
 
 CANN_CODES: dict[str, ErrorCodeSpec] = {
     # EZ* (4)
@@ -95,6 +119,14 @@ CANN_CODES: dict[str, ErrorCodeSpec] = {
         ),
     ),
     # EL* (7)
+    "EL0009": ErrorCodeSpec(
+        subsystem="AscendCL/Runtime",
+        summary="Insufficient stream resources.",
+        next_actions=_STREAM_ACTIONS,
+        symbol="Insufficient_Stream_Resources",
+        source_version="vLLM Ascend e17b54cc",
+        source_url=_STREAM_DIAGNOSTIC_REFERENCE,
+    ),
     "EL0001": ErrorCodeSpec(
         subsystem="HCCL",
         summary="HCCL invalid parameter or mismatched rank/world_size configuration.",
@@ -225,6 +257,15 @@ CANN_CODES: dict[str, ErrorCodeSpec] = {
             "Verify HCCL/CANN firmware and driver compatibility across all nodes.",
         ),
     ),
+    "EJ0001": ErrorCodeSpec(
+        subsystem="HCCL/Initialization",
+        summary="The device's HCCP process failed to start.",
+        next_actions=(
+            "Export the device logs with msnpureport and inspect the first HCCP error on the failing device.",
+        ),
+        source_version="CANN 8.0",
+        source_url="https://www.hiascend.com/document/detail/en/canncommercial/800/hcclug/hcclug/hcclug_000039.html",
+    ),
     # EE* (3)
     "EE1001": ErrorCodeSpec(
         subsystem="AscendCL/Execution",
@@ -296,109 +337,85 @@ CANN_CODES: dict[str, ErrorCodeSpec] = {
 }
 
 RTS_CODES: dict[str, ErrorCodeSpec] = {
-    "107000": ErrorCodeSpec(
-        subsystem="RTS",
-        summary="RTS invalid parameter or illegal runtime API state.",
-        next_actions=(
-            "Verify runtime stream, event, and device pointer arguments in the failing call.",
-            "Check plog immediately above code 107000 for the triggering API call.",
-        ),
+    "107000": _runtime_code(
+        "RTS", "ACL_ERROR_RT_PARAM_INVALID", "Runtime argument validation failed.",
+        "Check the input arguments to the failing runtime call.",
     ),
-    "107002": ErrorCodeSpec(
-        subsystem="RTS",
-        summary="RTS device context not created or already destroyed on the current thread.",
-        next_actions=(
-            "Call torch.npu.set_device(rank) / aclrtSetDevice in every worker thread before NPU operations.",
-            "Avoid calling NPU APIs after process teardown or across uninitialized forked children.",
-        ),
+    "107002": _runtime_code(
+        "RTS", "ACL_ERROR_RT_CONTEXT_NULL", "The current runtime context is empty.",
+        "Check whether the calling thread established a context with aclrtSetCurrentContext or aclrtSetDevice.",
     ),
-    "107003": ErrorCodeSpec(
-        subsystem="RTS",
-        summary="RTS stream or context cross-thread access conflict (multi-thread safety violation).",
-        next_actions=(
-            "Bind each thread explicitly to its NPU context via aclrtSetCurrentContext / torch.npu.set_device.",
-            "Avoid concurrently sharing a single NPU stream or mutating context ownership across threads.",
-        ),
+    "107003": _runtime_code(
+        "RTS/Stream", "ACL_ERROR_RT_STREAM_CONTEXT", "The stream belongs to a different runtime context.",
+        "Check the context bound to the stream and the current context of the calling thread.",
     ),
-    "107006": ErrorCodeSpec(
-        subsystem="RTS",
-        summary="RTS event synchronize timeout or invalid event handle.",
-        next_actions=(
-            "Inspect whether the stream recording the event hung or faulted earlier in plog.",
-            "Verify event lifetime exceeds all asynchronous stream waits referencing it.",
-        ),
+    "107006": _runtime_code(
+        "RTS/Event", "ACL_ERROR_RT_EVENT_TIMESTAMP_INVALID", "The event timestamp is invalid.",
+        "Check that the event was created and recorded before reading its timestamp.",
     ),
-    "107010": ErrorCodeSpec(
-        subsystem="RTS/Memory",
-        summary="RTS device memory allocation (`rtMalloc`) failed due to HBM exhaustion or fragmentation.",
-        next_actions=(
-            "Run `mindie-agent check checkpoint <model_spec> --per-die-hbm-gb <GB>` to audit weight footprint and fake-quant traps.",
-            "Tune PYTORCH_NPU_ALLOC_CONF, batch size, or KV cache memory utilization.",
-        ),
+    "107010": _runtime_code(
+        "RTS/File", "ACL_ERROR_RT_FILE_WRITE", "A runtime file write failed.",
+        "Inspect the runtime log for the affected file and check write permissions.",
     ),
     "161001": ErrorCodeSpec(
-        subsystem="RTS/ACLGraph",
-        summary="ACLGraph stream capture violation (forbidden host sync, dynamic allocation, or unsupported op during capture).",
+        subsystem="ACLNN",
+        symbol="ACLNN_ERR_PARAM_NULLPTR",
+        summary="An ACLNN operator parameter is a null pointer.",
         next_actions=(
-            "Run `mindie-agent check env` to confirm ASCEND_LAUNCH_BLOCKING=0 when graph mode is enabled.",
-            "Use ACLGraphCaptureGuard to locate forbidden .item()/.tolist()/host-sync calls during capture.",
+            "Check required input, output, and attribute pointers in the failing ACLNN call.",
+            "Call aclGetRecentErrMsg to identify the invalid parameter.",
         ),
+        source_version="CANN 9.1",
+        source_url="https://www.hiascend.com/document/detail/en/CANNCommunityEdition/910/API/aolapi/atlasascendc_api_07_1205.html",
     ),
-    "207000": ErrorCodeSpec(
-        subsystem="RTS/Driver",
-        summary="RTS driver or device communication ioctl failed.",
-        next_actions=(
-            "Check `npu-smi info` and host `dmesg` for Ascend driver or PCIe bus errors.",
-            "Verify container device mounts (/dev/davinci*, /dev/davinci_manager, /dev/hisi_hdc).",
-        ),
+    "207000": _runtime_code(
+        "RTS", "ACL_ERROR_RT_FEATURE_NOT_SUPPORT", "Runtime feature is unsupported.",
+        "Check the failing API and the runtime and driver feature support.",
     ),
-    "207001": ErrorCodeSpec(
-        subsystem="RTS/Driver",
-        summary="RTS memory copy (`rtMemcpy`) failed due to invalid device/host address or size mismatch.",
-        next_actions=(
-            "Check for freed/rebound tensor storage pointers (especially in ACLGraph replay buffers).",
-            "Validate host/device pointer validity and copy byte length bounds.",
-        ),
+    "207001": _runtime_code(
+        "RTS/Memory", "ACL_ERROR_RT_MEMORY_ALLOCATION", "Memory allocation failed.",
+        "Check the requested allocation size, free device memory and allocator statistics for exhaustion or fragmentation.",
     ),
-    "207008": ErrorCodeSpec(
-        subsystem="RTS/Hardware",
-        summary="Ascend device reset, HBM ECC uncorrectable error, or chip hardware fault detected.",
-        next_actions=(
-            "Run `npu-smi info -t health -i <id>` and inspect host `dmesg` / BMC logs for HBM ECC or reset events.",
-            "Drain workloads from the affected NPU/node before retrying; do not rely on software retry alone.",
-        ),
+    "207008": _runtime_code(
+        "RTS/Stream", "ACL_ERROR_RT_NO_STREAM_RESOURCE", "Insufficient stream resources.",
+        *_STREAM_ACTIONS,
     ),
-    "507001": ErrorCodeSpec(
-        subsystem="RTS/TaskScheduler",
-        summary="Task Scheduler (TS) queue full or task submission timeout.",
-        next_actions=(
-            "Inspect plog and device health for stalled AICore/AICPU tasks blocking the TS queue.",
-            "Check for deadlocked collective operations or excessive asynchronous kernel queueing.",
-        ),
+    "207018": _runtime_code(
+        "RTS/Memory", "ACL_ERROR_RT_DEVICE_OOM", "Device memory is exhausted.",
+        "Check per-device memory pressure and reduce model, batch or KV-cache memory demand.",
+        "Run `mindie-agent check checkpoint <model_spec> --per-die-hbm-gb <GB>` to audit weight footprint.",
     ),
-    "507011": ErrorCodeSpec(
-        subsystem="RTS/TaskScheduler",
-        summary="RTS task wait timeout (stream, kernel, or notify execution hung on device).",
-        next_actions=(
-            "Correlate timestamps across ranks to distinguish root hang from cascading HCCL peer timeouts.",
-            "Inspect the active kernel/collective name in plog and verify NPU health with `npu-smi info`.",
-        ),
+    "507001": _runtime_code(
+        "RTS/TaskScheduler", "ACL_ERROR_RT_TS_ERROR", "Internal device task scheduler error.",
+        "Inspect the failing task and scheduler logs for the originating error.",
     ),
-    "507015": ErrorCodeSpec(
-        subsystem="RTS/AICore",
-        summary="AICore execution exception (illegal HBM/UB address, out-of-bounds index, or vector/cube fault).",
-        next_actions=(
-            "Decode the AICore err_type/subunit (MTE1-3/VEC/CUBE/BIU/CCU/IFU/FIXP) from plog to pinpoint memory vs compute fault.",
-            "Reproduce in eager mode with ASCEND_LAUNCH_BLOCKING=1 and inspect out-of-bounds indices or unaligned shapes.",
-        ),
+    "507009": _runtime_code(
+        "RTS/TaskScheduler", "ACL_ERROR_RT_TASK_TYPE_NOT_SUPPORT", "The runtime does not support this task type.",
+        "Find the rejected operator or task in the capture log and test it outside capture.",
     ),
-    "507018": ErrorCodeSpec(
-        subsystem="RTS/AICPU",
-        summary="AICPU operator execution failed on device.",
-        next_actions=(
-            "Check device-side AICPU plog for out-of-bounds indices, invalid tensor metadata, or unsupported input values.",
-            "Verify CANN AICPU kernel package matches host CANN runtime version.",
-        ),
+    "507011": _runtime_code(
+        "RTS/Model", "ACL_ERROR_RT_MODEL_EXECUTE", "Model execution failed.",
+        "Find the originating model or operator error before the execution wrapper.",
+    ),
+    "507015": _runtime_code(
+        "RTS/AICore", "ACL_ERROR_RT_AICORE_EXCEPTION", "AI Core execution exception.",
+        "Inspect the failing operator and task for localized memory-transfer or compute evidence.",
+    ),
+    "507018": _runtime_code(
+        "RTS/AICPU", "ACL_ERROR_RT_AICPU_EXCEPTION", "AI CPU execution exception.",
+        "Inspect the device-side AI CPU task log and operator inputs.",
+    ),
+    "507035": _runtime_code(
+        "RTS/AICore", "ACL_ERROR_RT_VECTOR_CORE_EXCEPTION", "Vector Core execution exception.",
+        "Inspect the vector task and nearby subunit error details.",
+    ),
+    "507899": _runtime_code(
+        "RTS/Driver", "ACL_ERROR_RT_DRV_INTERNAL_ERROR", "Internal driver error.",
+        "Collect driver and runtime logs around the failing call to determine the underlying device cause.",
+    ),
+    "507903": _runtime_code(
+        "RTS/ACLGraph", "ACL_ERROR_RT_STREAM_CAPTURE_INVALIDATED", "Stream capture was invalidated.",
+        "Find the first rejected operation or resource failure before capture became invalid.",
     ),
     "561000": ErrorCodeSpec(
         subsystem="RTS/HCCL",
@@ -410,7 +427,7 @@ RTS_CODES: dict[str, ErrorCodeSpec] = {
     ),
 }
 
-_CANN_CODE_RE = re.compile(r"^(EZ|EL|E8|EI|EE|EA|EH|E1|E3|E4|EC)[0-9A-Z]{4}$")
+_CANN_CODE_RE = re.compile(rf"^({CANN_CODE_PREFIX_PATTERN})[0-9A-Z]{{4}}$")
 _RTS_CODE_RE = re.compile(r"^(107|161|207|507|561)\d{3}$")
 
 
@@ -450,7 +467,10 @@ def decode_cann_error_code(code: str) -> ErrorCodeDecodeResult:
             recognized=True,
             documented=True,
             summary=spec.summary,
-            next_actions=deduplicate_actions(spec.next_actions),
+            next_actions=spec.next_actions,
+            symbol=spec.symbol,
+            source_version=spec.source_version,
+            source_url=spec.source_url,
         )
 
     cann_match = _CANN_CODE_RE.match(normalized)
@@ -487,7 +507,7 @@ def decode_cann_error_code(code: str) -> ErrorCodeDecodeResult:
             documented=False,
             summary=(
                 f"Recognized {subsystem} 6-digit runtime code range ({prefix}xxx), "
-                "not in the built-in 14-code curated table."
+                "not in the built-in curated table."
             ),
             next_actions=deduplicate_actions(
                 (

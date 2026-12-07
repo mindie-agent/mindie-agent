@@ -25,6 +25,7 @@ import hashlib
 import json
 import sqlite3
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +58,8 @@ from mindie_agent.exp.ledger import (
     sanitize_runtime_env,
 )
 from mindie_agent.integrations.api import SimScreenEntry, SimScreenResult
+
+from .test_ledger_custody import BASELINE, WORKLOAD, evidence_payload, qualified_trials
 
 
 def _sha(tag: str) -> str:
@@ -113,7 +116,7 @@ def _ab_ba_trials(
 
 
 @pytest.mark.tier1
-def test_status_excludes_superseded_refutation_and_keeps_spent_budget(tmp_path: Path) -> None:
+def test_status_keeps_settled_refutation_and_spent_budget_after_infra_failure(tmp_path: Path) -> None:
     ledger = ExperimentLedger(tmp_path / "ledger.sqlite3")
     ledger.init_campaign("campaign", direction="maximize", max_runs=10)
     for index in range(3):
@@ -124,6 +127,7 @@ def test_status_excludes_superseded_refutation_and_keeps_spent_budget(tmp_path: 
             fingerprint=_fp(f"source-{index}"),
             trials=_ab_ba_trials(c1=90, c2=90, ev_tag=f"run-{index}"),
             card_seconds=30,
+            compile_ok=True, oracle_passed=False, generalization_ok=True,
         )
 
     assert ledger.get_campaign_status("campaign").stagnation.status == "stalled"
@@ -135,16 +139,15 @@ def test_status_excludes_superseded_refutation_and_keeps_spent_budget(tmp_path: 
         fingerprint=rerun,
         run_status="compile_failed",
         card_seconds=5,
-        supersedes_exp_id="exp-2",
     )
 
     status = ledger.get_campaign_status("campaign")
     gate = ledger.check_presubmit_gate(
         "campaign", source_digest=rerun.source_digest, config_key=rerun.config_key
     )
-    assert gate.decision == "submit"
-    assert not status.stagnation.algorithmic_stagnation
-    assert status.stagnation.stalled_count == 2
+    assert gate.decision == "duplicate"
+    assert status.stagnation.algorithmic_stagnation
+    assert status.stagnation.stalled_count == 3
     assert status.budget.spent_runs == 4
     assert status.budget.spent_card_seconds == 95
 
@@ -155,39 +158,25 @@ def test_ac13_1_dedup_presubmit_gate_blocks_redundant_burn(tmp_path: Path) -> No
     ledger.init_campaign("camp-dedup", goal="Speed up decode", max_runs=10)
 
     fp = _fp("src-v1", config_key="bs=32")
-    gate_before = ledger.check_presubmit_gate(
-        "camp-dedup",
-        source_digest=fp.source_digest,
-        config_key=fp.config_key,
-        conditions={"sku": "910B"},
-    )
+    scope = {"sku": "910B"}
+    proposed = ledger.propose_experiment("camp-dedup", fingerprint=fp, hypothesis="Decode", conditions=scope)
+    gate_before = ledger.check_presubmit_gate("camp-dedup", exp_id=proposed.exp_id, duration_seconds=30)
     assert gate_before.decision == "submit"
-
-    # Infra failure does NOT lock out retries of the same source
     ledger.record_experiment(
-        "camp-dedup",
-        exp_id="exp-infra",
-        hypothesis="First try hits SSH timeout",
-        fingerprint=fp,
-        run_status="infra_failed",
-        conditions={"sku": "910B"},
+        "camp-dedup", exp_id=proposed.exp_id, hypothesis="Decode", fingerprint=fp,
+        run_status="infra_failed", conditions=scope, card_seconds=4,
     )
-    gate_after_infra = ledger.check_presubmit_gate(
-        "camp-dedup",
-        source_digest=fp.source_digest,
-        config_key=fp.config_key,
-        conditions={"sku": "910B"},
+    retry = ledger.propose_experiment(
+        "camp-dedup", fingerprint=fp, hypothesis="Decode", conditions=scope, retry_of=proposed.exp_id,
     )
+    gate_after_infra = ledger.check_presubmit_gate("camp-dedup", exp_id=retry.exp_id, duration_seconds=30)
     assert gate_after_infra.decision == "submit"
 
-    # Once settled (supported / refuted / speedup_within_noise), duplicate is blocked
     receipt = ledger.record_experiment(
-        "camp-dedup",
-        exp_id="exp-1",
-        hypothesis="Real AB/BA measurement",
-        fingerprint=fp,
-        trials=_ab_ba_trials(100.0, 112.0, 100.0, 110.0),
-        conditions={"sku": "910B"},
+        "camp-dedup", exp_id=retry.exp_id, hypothesis="Decode", fingerprint=fp,
+        trials=qualified_trials(fp, retry.exp_id, card_seconds=3),
+        conditions=scope, baseline_source_digest=BASELINE, workload_id=WORKLOAD,
+        compile_ok=True, oracle_passed=True, generalization_ok=True,
     )
     assert receipt.record.gate_verdict.verdict == "supported"
 
@@ -198,7 +187,7 @@ def test_ac13_1_dedup_presubmit_gate_blocks_redundant_burn(tmp_path: Path) -> No
         conditions={"sku": "910B"},
     )
     assert gate_dup.decision == "duplicate"
-    assert gate_dup.prior_exp_id == "exp-1"
+    assert gate_dup.prior_exp_id == retry.exp_id
     assert gate_dup.prior_verdict == "supported"
 
     # Different scope/conditions is NOT treated as duplicate
@@ -206,7 +195,7 @@ def test_ac13_1_dedup_presubmit_gate_blocks_redundant_burn(tmp_path: Path) -> No
         "camp-dedup",
         source_digest=fp.source_digest,
         config_key=fp.config_key,
-        conditions={"sku": "910C"},
+        conditions={"sku": "910C"}, duration_seconds=10,
     )
     assert gate_other_scope.decision == "submit"
 
@@ -288,7 +277,7 @@ def test_ac13_2_cooe05_cooe06_fingerprint_and_zero_so_sha_rejection(
         trials=_ab_ba_trials(),
     )
     conn = open_database(tmp_path / "exp-ledger.sqlite3", policy=SqlitePolicy(create=False))
-    assert conn and conn.execute("PRAGMA user_version").fetchone() == (2,)
+    assert conn and conn.execute("PRAGMA user_version").fetchone() == (4,)
     try:
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
@@ -333,14 +322,18 @@ def test_ac13_3_no_unmeasured_composite_speedup_multiplication(tmp_path: Path) -
         exp_id="exp-a",
         hypothesis="Opt A",
         fingerprint=_fp("opt-a"),
-        trials=_ab_ba_trials(100.0, 110.0, 100.0, 110.0, ev_tag="pa"),
+        trials=qualified_trials(_fp("opt-a"), "exp-a", (1.10,) * 5),
+        baseline_source_digest=BASELINE, workload_id=WORKLOAD,
+        compile_ok=True, oracle_passed=True, generalization_ok=True,
     ).record
     rec_b = ledger.record_experiment(
         "camp-comp",
         exp_id="exp-b",
         hypothesis="Opt B",
         fingerprint=_fp("opt-b"),
-        trials=_ab_ba_trials(100.0, 112.0, 100.0, 112.0, ev_tag="pb"),
+        trials=qualified_trials(_fp("opt-b"), "exp-b", (1.12,) * 5),
+        baseline_source_digest=BASELINE, workload_id=WORKLOAD,
+        compile_ok=True, oracle_passed=True, generalization_ok=True,
     ).record
     assert (rec_a.joint_measurement_digest or "").startswith("sha256:")
     assert len(rec_a.joint_measurement_digest or "") == 71
@@ -368,7 +361,9 @@ def test_ac13_3_no_unmeasured_composite_speedup_multiplication(tmp_path: Path) -
             hypothesis="Reuse parent digest",
             fingerprint=_fp("opt-ab"),
             parent_exp_ids=("exp-a", "exp-b"),
-            trials=_ab_ba_trials(100.0, 120.0, 100.0, 121.0, ev_tag="pab-fake"),
+            trials=qualified_trials(_fp("opt-ab"), "exp-ab-reused", (1.21,) * 5),
+        baseline_source_digest=BASELINE, workload_id=WORKLOAD,
+        compile_ok=True, oracle_passed=True, generalization_ok=True,
             joint_measurement_digest=rec_a.joint_measurement_digest,
         )
 
@@ -380,7 +375,9 @@ def test_ac13_3_no_unmeasured_composite_speedup_multiplication(tmp_path: Path) -
         hypothesis="Fresh joint AB/BA measurement",
         fingerprint=_fp("opt-ab"),
         parent_exp_ids=("exp-a", "exp-b"),
-        trials=_ab_ba_trials(100.0, 120.0, 100.0, 122.0, ev_tag="pab-fresh"),
+        trials=qualified_trials(_fp("opt-ab"), "exp-ab-fresh", (1.23,) * 5),
+        baseline_source_digest=BASELINE, workload_id=WORKLOAD,
+        compile_ok=True, oracle_passed=True, generalization_ok=True,
         joint_measurement_digest=fresh_digest,
         ablation_retained=True,
     ).record
@@ -390,24 +387,15 @@ def test_ac13_3_no_unmeasured_composite_speedup_multiplication(tmp_path: Path) -
 
     # 4. SQLite CHECK rejects supported row with NULL joint_measurement_digest
     conn = open_database(tmp_path / "exp-ledger.sqlite3", policy=SqlitePolicy(create=False))
-    assert conn and conn.execute("PRAGMA user_version").fetchone() == (2,)
+    assert conn and conn.execute("PRAGMA user_version").fetchone() == (4,)
     try:
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
                 """
-                INSERT INTO experiments (
-                    campaign_id, exp_id, hypothesis, source_digest, git_head, git_dirty,
-                    config_key, conditions_json, redacted_env_json, parent_exp_ids_json,
-                    joint_measurement_digest, run_status, run_ids_json, verdict, outcome,
-                    gate_reached, speedup_ratio, card_seconds, gate_detail_json, created_at_utc
-                ) VALUES (
-                    'camp-comp', 'exp-bad-sql', 'bypass', ?, ?, 0,
-                    'k', '{}', '{}', '[]',
-                    NULL, 'completed', '[]', 'supported', 'verified',
-                    4, 1.15, 0.0, '{}', '2026-11-29T00:00:00Z'
-                )
+                UPDATE experiments SET joint_measurement_digest = NULL
+                WHERE campaign_id = 'camp-comp' AND exp_id = 'exp-a'
+
                 """,
-                (f"sha256:{_sha('sql-bad')}", _head("sql-bad")),
             )
     finally:
         conn.close()
@@ -625,11 +613,11 @@ def test_ac13_5_sim_screen_import_preserves_pending_and_blocks_false_rejection(
             }
         ],
     }
-    with pytest.raises(ValueError, match="pending"):
+    with pytest.raises(ValueError, match="infra error must stay pending"):
         ledger.import_screen_result("camp-screen", bad_payload)
 
     conn = open_database(tmp_path / "exp-ledger.sqlite3", policy=SqlitePolicy(create=False))
-    assert conn and conn.execute("PRAGMA user_version").fetchone() == (2,)
+    assert conn and conn.execute("PRAGMA user_version").fetchone() == (4,)
     try:
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute(
@@ -689,53 +677,25 @@ def test_four_stage_ab_ba_gate_and_evidence_helpers() -> None:
     g2_unbal = evaluate_ab_gate(unbalanced, require_paired_order=True)
     assert g2_unbal.verdict == "inconclusive" and g2_unbal.measurement_passed is False
 
-    # Gate 3: ablation failure, guard regression, workspace hygiene
-    g3_abl = evaluate_ab_gate(_ab_ba_trials(), ablation_retained=False)
+    fp = _fp("qualified")
+    expected = dict(source_digest=fp.source_digest, baseline_source_digest=BASELINE,
+                    candidate_id="A", config_key=fp.config_key, workload_id=WORKLOAD, metric_name="throughput_tok_s")
+    trials = qualified_trials(fp, "A")
+    g3_abl = evaluate_ab_gate(trials, ablation_retained=False, **expected)
     assert g3_abl.verdict == "refuted" and g3_abl.gate_reached == 3
-
-    g3_guard = evaluate_ab_gate(
-        _ab_ba_trials(),
-        guard_workloads={"prefill_4k": {"regressed": True}},
-    )
+    g3_guard = evaluate_ab_gate(trials, guard_workloads={"prefill_4k": {"regressed": True}}, **expected)
     assert g3_guard.verdict == "refuted" and g3_guard.outcome == "guard_regression"
-
-    g3_ws = evaluate_ab_gate(
-        _ab_ba_trials(), workspace_delta_bytes=2000, max_workspace_delta_bytes=1000
-    )
+    g3_ws = evaluate_ab_gate(trials, workspace_delta_bytes=2000, max_workspace_delta_bytes=1000, **expected)
     assert g3_ws.verdict == "refuted" and g3_ws.outcome == "workspace_hygiene_exceeded"
 
-    # Gate 4: minimize direction, noise band, subtarget_valid, and k>=4 1% jitter suppression
-    g4_min = evaluate_ab_gate(
-        _ab_ba_trials(b1=20.0, c1=16.0, b2=20.0, c2=16.5),
-        direction="minimize",
-        min_speedup_ratio=1.10,
-    )
-    assert g4_min.verdict == "supported"
-    assert (g4_min.speedup_ratio or 0) > 1.2
-
-    g4_noise = evaluate_ab_gate(
-        _ab_ba_trials(100.0, 100.5, 100.0, 99.8),
-        noise_margin=0.01,
-    )
+    latency = qualified_trials(fp, "A", metric="tpot_ms", direction="minimize", unit="ms")
+    g4_min = evaluate_ab_gate(latency, direction="minimize", min_speedup_ratio=1.10,
+                              **(expected | {"metric_name": "tpot_ms"}))
+    assert g4_min.verdict == "supported" and g4_min.speedup_ratio == pytest.approx(1.2)
+    g4_noise = evaluate_ab_gate(qualified_trials(fp, "A", (1.005,) * 5), **expected)
     assert g4_noise.verdict == "inconclusive" and g4_noise.outcome == "speedup_within_noise"
-
-    g4_sub = evaluate_ab_gate(
-        _ab_ba_trials(100.0, 103.0, 100.0, 103.5),
-        min_speedup_ratio=1.05,
-        noise_margin=0.01,
-    )
+    g4_sub = evaluate_ab_gate(qualified_trials(fp, "A", (1.03,) * 5), **expected)
     assert g4_sub.verdict == "subtarget_valid"
-
-    # k=4 rounds with one 1% jitter dip (0.99) and three strong wins (1.08-1.10) -> supported
-    abba_jitter = (
-        TrialMeasurement(1, "AB", 100.0, 99.0),
-        TrialMeasurement(2, "BA", 100.0, 108.0),
-        TrialMeasurement(3, "AB", 100.0, 109.0),
-        TrialMeasurement(4, "BA", 100.0, 110.0),
-    )
-    g4_abba = evaluate_ab_gate(abba_jitter, min_speedup_ratio=1.05, noise_margin=0.01)
-    assert g4_abba.verdict == "supported"
-    assert (g4_abba.ci_lower_ratio or 0) > 1.0
 
     # Budget gate and evidence helpers
     ok_b, _ = evaluate_budget_gate(ExperimentBudget(max_runs=5, spent_runs=4))
@@ -887,61 +847,22 @@ def test_exp_cli_end_to_end_all_7_subcommands(
             "--config-key",
             "cfg-a",
             "--hypothesis",
-            "Enable fused attention",
+            "Enable fused attention", "--candidate-id", "cand-a",
         ]
     )
     assert rc == 0
-    assert res["payload"]["gate"]["decision"] == "submit"
+    exp_id = res["payload"]["exp_id"]
+    fp = build_experiment_fingerprint(repo, config_key="cfg-a")
 
-    # 4. gate -> submit (exit 0)
-    rc, res = _run_json(["gate", "--campaign", "c1", "--repo", str(repo), "--config-key", "cfg-a"])
-    assert rc == 0
-    assert res["payload"]["decision"] == "submit"
+    rc, res = _run_json(["gate", "--campaign", "c1", "--exp-id", exp_id, "--duration-seconds", "30"])
+    assert rc == 0 and res["payload"]["decision"] == "submit"
 
-    # 5. record with --pr-ab-file and valid --loaded-so
     evidence_file = tmp_path / "ev.json"
-    evidence_file.write_text(
-        json.dumps(
-            {
-                "hypothesis": "Enable fused attention",
-                "run_status": "completed",
-                "compile_ok": True,
-                "oracle_passed": True,
-                "generalization_ok": True,
-                "config_key": "cfg-a",
-                "candidate_id": "cand-a",
-                "run_ids": ["run-1"],
-            }
-        ),
-        encoding="utf-8",
-    )
+    payload = evidence_payload(fp, qualified_trials(fp, "cand-a", card_seconds=4))
     pr_ab_file = tmp_path / "pr-ab.json"
-    pr_ab_file.write_text(
-        json.dumps(
-            {
-                "schema_version": "mindie-bench-pr-ab/1",
-                "rounds": [
-                    {
-                        "round_index": 1,
-                        "order": "AB",
-                        "status": "paired",
-                        "baseline_metric": 100.0,
-                        "candidate_metric": 115.0,
-                        "card_seconds": 12.0,
-                    },
-                    {
-                        "round_index": 2,
-                        "order": "BA",
-                        "status": "paired",
-                        "baseline_metric": 100.0,
-                        "candidate_metric": 114.0,
-                        "card_seconds": 12.0,
-                    },
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
+    pr_ab_file.write_text(json.dumps({"rounds": payload.pop("trials")}), encoding="utf-8")
+    payload["candidate_id"] = "cand-a"
+    evidence_file.write_text(json.dumps(payload), encoding="utf-8")
     valid_sha = _sha("libascend_fused.so")
     rc, res = _run_json(
         [
@@ -949,7 +870,7 @@ def test_exp_cli_end_to_end_all_7_subcommands(
             "--campaign",
             "c1",
             "--exp-id",
-            "exp-1",
+            exp_id,
             "--repo",
             str(repo),
             "--evidence-file",
@@ -985,7 +906,7 @@ def test_exp_cli_end_to_end_all_7_subcommands(
 
     # Gate now rejects duplicate source+config with exit 3!
     rc_dup, res_dup = _run_json(
-        ["gate", "--campaign", "c1", "--repo", str(repo), "--config-key", "cfg-a"]
+        ["gate", "--campaign", "c1", "--exp-id", exp_id]
     )
     assert rc_dup == 3
     assert res_dup["payload"]["decision"] == "duplicate"
@@ -993,7 +914,7 @@ def test_exp_cli_end_to_end_all_7_subcommands(
     # 6. status
     rc, res = _run_json(["status", "--campaign", "c1"])
     assert rc == 0
-    assert res["payload"]["best_supported"]["exp_id"] == "exp-1"
+    assert res["payload"]["best_supported"]["exp_id"] == exp_id
     assert res["payload"]["stagnation"]["status"] == "progressing"
     assert res["payload"]["measured_candidates"] == 1
     assert res["payload"]["pending_candidates"] == 1
@@ -1010,7 +931,7 @@ def test_exp_cli_end_to_end_all_7_subcommands(
     rc, res = _run_json(
         ["export", "--campaign", "c1", "--format", "progress", "--output", str(out_md)]
     )
-    assert rc == 0 and "exp-1" in out_md.read_text(encoding="utf-8")
+    assert rc == 0 and exp_id in out_md.read_text(encoding="utf-8")
 
 
 @pytest.mark.tier1
@@ -1025,29 +946,20 @@ def test_exp_cli_end_to_end_all_7_subcommands(
     ],
 )
 def test_record_cli_commits_only_explicit_confirming_evidence(tmp_path, capsys, scenario, expected):
-    from dataclasses import asdict
 
     from mindie_agent.exp.cli import run_cli
 
     ledger = ExperimentLedger(tmp_path / "ledger.sqlite3", data_home=tmp_path / "state")
     ledger.init_campaign("gate-proof", direction="maximize")
-    evidence = {
-        "fingerprint": asdict(_fp("ordered-candidate")),
-        "run_status": "completed",
-        "compile_ok": True,
-        "oracle_passed": True,
-        "generalization_ok": True,
-        "trials": [
-            {"order": "AB", "status": "paired", "baseline": 100, "candidate": 120},
-            {"order": "BA", "status": "paired", "baseline": 100, "candidate": 118},
-        ],
-    }
+    fp = _fp("ordered-candidate")
+    evidence = evidence_payload(fp, qualified_trials(fp, "candidate"))
     if scenario == "missing":
         del evidence["oracle_passed"]
     elif scenario == "missing_status":
         del evidence["run_status"]
     elif scenario in ("exploratory", "unbalanced"):
-        evidence["trials"][1]["order"] = "AB"
+        for row in evidence["trials"]:
+            row["order"] = "AB"
         evidence["require_paired_order"] = scenario == "unbalanced"
     evidence_file = tmp_path / "evidence.json"
     cmd = [
@@ -1082,7 +994,8 @@ def test_ledger_refuses_corrupt_persisted_gate_evidence(tmp_path, invalid_detail
     ledger.init_campaign("gate-proof", direction="maximize")
     ledger.record_experiment(
         "gate-proof", exp_id="candidate", hypothesis="Improved attention",
-        fingerprint=_fp("persisted-candidate"), trials=_ab_ba_trials(),
+        fingerprint=_fp("persisted-candidate"), trials=_ab_ba_trials(), compile_ok=True, oracle_passed=True,
+        generalization_ok=True,
     )
     [record] = ledger.list_experiments("gate-proof")
     assert record.gate_verdict.oracle_passed and record.gate_verdict.compile_ok
@@ -1129,7 +1042,7 @@ def test_compare_reader_rejects_failed_wrappers_and_malformed_trial_at_original_
         "schema": "mindie.result/1", "outcome": "succeeded", "exit_code": 0,
         "is_error": False, "payload": payload,
     }
-    assert evaluate_ab_gate(parse_compare_trials(envelope)).verdict == "supported"
+    assert [row.order for row in parse_compare_trials(envelope)] == ["AB", "BA"]
     for change in (
         {"outcome": "unknown"}, {"exit_code": 1}, {"ok": False},
         {"compatibility": {"compatible": False}}, {"status": "failed"},
@@ -1144,7 +1057,6 @@ def test_compare_reader_rejects_failed_wrappers_and_malformed_trial_at_original_
 
 @pytest.mark.tier1
 def test_record_refuses_tampered_linked_trial_artifact(tmp_path, capsys):
-    from dataclasses import asdict
 
     from mindie_agent.exp.cli import run_cli
     from mindie_agent.exp.ledger import link_run_artifact

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Literal
 
 from ._validate import (
     require_finite_nonneg,
@@ -96,12 +97,12 @@ class KernelRecord:
             ("wait_ns", self.wait_ns),
         ):
             require_nonneg_int(value, name)
-        for name, value in (
+        for name, label in (
             ("name", self.name),
             ("op_type", self.op_type),
             ("accelerator_core", self.accelerator_core),
         ):
-            require_nonempty_str(value, name)
+            require_nonempty_str(label, name)
         if self.end_ns < self.start_ns or self.duration_ns != (self.end_ns - self.start_ns):
             raise ValueError(
                 f"duration_ns ({self.duration_ns}) != end_ns - start_ns ({self.end_ns - self.start_ns})"
@@ -211,18 +212,20 @@ class StepDecomposition:
             ("aicpu_event_count", self.aicpu_event_count),
         ):
             require_nonneg_int(value, name)
-        for name in (
-            "wall_us",
-            "busy_union_us",
-            "compute_us",
-            "comm_total_us",
-            "exposed_comm_us",
-            "exposed_aicpu_us",
-            "host_dispatch_gap_us",
-            "internal_bubble_us",
-            "largest_bubble_us",
+        for name, duration in (
+            ("wall_us", self.wall_us),
+            ("busy_union_us", self.busy_union_us),
+            ("compute_us", self.compute_us),
+            ("comm_total_us", self.comm_total_us),
+            ("exposed_comm_us", self.exposed_comm_us),
+            ("exposed_aicpu_us", self.exposed_aicpu_us),
+            ("host_dispatch_gap_us", self.host_dispatch_gap_us),
+            ("internal_bubble_us", self.internal_bubble_us),
+            ("largest_bubble_us", self.largest_bubble_us),
         ):
-            require_finite_nonneg(value, name)
+            require_finite_nonneg(duration, name)
+        if self.wall_us > 0 and self.busy_union_us > self.wall_us + 1e-6:
+            raise ValueError("busy_union_us must be <= wall_us")
         if self.exposed_comm_us > self.comm_total_us + 1e-6:
             raise ValueError("exposed_comm_us must be <= comm_total_us")
         if self.largest_bubble_us > self.internal_bubble_us + 1e-6:
@@ -250,6 +253,11 @@ class TraceSummary:
     top_kernels: tuple[KernelRecord, ...]
     comm_events: tuple[CommEventRecord, ...]
     summary_digest: str
+    observed_aicore_freq_mhz: float | None = None
+    dvfs_status: Literal["observed", "unobserved"] | None = None
+    dvfs_source: str | None = None
+    capture_mode: str | None = None
+    pipe_utilization_present: bool | None = None
 
     def __post_init__(self) -> None:
         require_nonempty_str(self.capture_id, "capture_id")
@@ -269,6 +277,12 @@ class TraceSummary:
             if value is not None:
                 require_finite_nonneg(value, name)
         require_sha256_hex(self.summary_digest, "summary_digest")
+        if self.observed_aicore_freq_mhz is not None:
+            require_finite_pos(self.observed_aicore_freq_mhz, "observed_aicore_freq_mhz")
+            if self.dvfs_status == "unobserved":
+                raise ValueError("unobserved DVFS status cannot carry a frequency")
+        elif self.dvfs_status == "observed":
+            raise ValueError("observed DVFS status requires a frequency")
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,6 +323,8 @@ class ProfileCompareResult:
     alignment_basis_or_reason: str
     metric_deltas: tuple[CompareMetricDelta, ...]
     verdict: str
+    report_integrity: Literal["consistent", "incomplete", "failed", "not_checked"] | None = None
+    integrity_violations: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         require_nonempty_str(self.baseline_capture_id, "baseline_capture_id")
@@ -319,6 +335,8 @@ class ProfileCompareResult:
         require_sorted_unique_nonneg_ints(self.common_steps, "common_steps", nonempty=False)
         require_nonempty_str(self.alignment_basis_or_reason, "alignment_basis_or_reason")
         require_nonempty_str(self.verdict, "verdict")
+        if self.report_integrity not in (None, "consistent", "incomplete", "failed", "not_checked"):
+            raise ValueError("invalid report_integrity")
 
 
 @dataclass(frozen=True, slots=True)

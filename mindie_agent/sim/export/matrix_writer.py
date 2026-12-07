@@ -47,20 +47,25 @@ import zipfile
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from operator import itemgetter
 from pathlib import Path
-from typing import Any
+from typing import Literal
 
 from mindie_agent.core.io import atomic_write_bytes
+from mindie_agent.sim.ir.total_values import JsonObject
 from mindie_agent.sim.schema.bench_matrix import (
     BYTES_PER_GB,
+    BenchJson,
     HardwareNominalSpec,
     HbmAdmissibilityReceipt,
+    MatrixCellDisposition,
     OperatorMatrixManifest,
     OperatorMatrixRow,
     StepSummary,
     assert_no_outward_internal_tokens,
 )
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import PlainJsonValue, plain_json_object, plain_json_value
 from mindie_agent.sim.schema.report import FabricOperatorCurvePoint, matrix_hbm_bytes
 
 from .ooxml import (
@@ -77,6 +82,7 @@ from .ooxml import (
     Worksheet,
     column_letter,
 )
+from .xlsx_summary import phase_label
 
 # ---------------------------------------------------------------------------
 # Constants, Verbatim msprof Headers & Sanitization Patterns
@@ -175,7 +181,7 @@ STEP_SUMMARY_COLUMNS: tuple[str, ...] = (
     "msprof Step Duration(us)",
     "Step Delta(us)",
     "Step MFU(%)",
-    "Model MBU(%)",
+    "Step Model MBU(%)",
     "Physical HBM Bandwidth Utilization(%)",
     "Step Comm Bandwidth Utilization(%)",
     "msprof Step MFU(%)",
@@ -184,12 +190,15 @@ STEP_SUMMARY_COLUMNS: tuple[str, ...] = (
     "Active Weights(Bytes)",
     "KV Cache Read(Bytes)",
     "New KV Write(Bytes)",
-    "Total HBM Traffic(Bytes)",
-    "Total FLOPs",
+    "HBM Traffic (GiB)",
+    "Total TFLOPs",
     "Runtime Peak HBM(GiB)",
     "Load Peak HBM(GiB)",
     "Usable HBM per Die(GiB)",
     "Max Admissible Batch",
+    "Cell",
+    "Model Traffic Ranks",
+    "Model HBM Peak(GB/s)",
 )
 
 SCALING_CURVE_COLUMNS: tuple[str, ...] = (
@@ -207,6 +216,7 @@ SCALING_CURVE_COLUMNS: tuple[str, ...] = (
     "msprof Task Duration P99(us)",
     "MFU(%)",
     "HBM Bandwidth Utilization(%)",
+    "Step Model MBU(%)",
     "HBM Read MBU(%)",
 )
 
@@ -264,6 +274,9 @@ OPERATOR_SCALING_CURVE_COLUMNS: tuple[str, ...] = (
     "Cube Utilization(%)",
     "Vector Utilization(%)",
     "Achieved Bandwidth(GB/s)",
+    "Bandwidth Resource",
+    "Bandwidth Unavailable Reason",
+    "Vector Utilization Unavailable Reason",
 )
 
 OPERATOR_CATALOG_INDEX_COLUMNS: tuple[str, ...] = (
@@ -313,7 +326,6 @@ _GIB_FLOAT = float(1024 ** 3)
 _MIB_FLOAT = float(1024 ** 2)
 _KIB_FLOAT = 1024.0
 _BYTES_PER_MB = 1_000_000.0
-_US_PER_SECOND = 1_000_000.0
 _PCT_SCALE = 100.0
 _TERA_FLOAT = 1e12
 _US_PER_MS = 1000.0
@@ -326,7 +338,7 @@ _HEADER_ROW_HEIGHT_PT = 24.0
 _MIN_COL_WIDTH_CHARS = 14.0
 _MAX_COL_WIDTH_CHARS = 38.0
 _COL_WIDTH_PAD_CHARS = 4.0
-_STEP_CHART_ANCHOR_COL_START = 16
+_STEP_CHART_ANCHOR_COL_START = len(SCALING_CURVE_COLUMNS) + 1
 _STEP_CHART_ANCHOR_COL_END = 26
 _STEP_CHART_LAT_ROW_START = 1
 _STEP_CHART_LAT_ROW_END = 18
@@ -399,8 +411,13 @@ class MatrixExportReceipt:
     operator_curves_xlsx_path: str | None = None
     operator_curves_csv_path: str | None = None
     manifest_json_path: str | None = None
+    cell_dispositions: tuple[MatrixCellDisposition, ...] = ()
+    hbm_receipts: tuple[HbmAdmissibilityReceipt, ...] = ()
+    admitted_cell_count: int = 0
+    acquisition_case_count: int = 0
+    fabric_acquisition_case_count: int = 0
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, PlainJsonValue]:
         return {
             "out_dir": self.out_dir,
             "tar_gz_path": self.tar_gz_path,
@@ -417,12 +434,21 @@ class MatrixExportReceipt:
             "operator_curves_csv_path": self.operator_curves_csv_path,
             "manifest_json_path": self.manifest_json_path,
             "sanitization_passed": self.sanitization_passed,
+            "requested_cell_count": len(self.cell_dispositions),
+            "admitted_cell_count": self.admitted_cell_count,
+            "acquisition_case_count": self.acquisition_case_count,
+            "fabric_acquisition_case_count": self.fabric_acquisition_case_count,
+            "cell_dispositions": [plain_json_value(cell.to_dict()) for cell in self.cell_dispositions],
+            "hbm_receipts": [plain_json_value(receipt.to_dict()) for receipt in self.hbm_receipts],
         }
 
 
 # ---------------------------------------------------------------------------
 # Atomic Write & Outward Pure-English Sanitization Gate
 # ---------------------------------------------------------------------------
+
+_TableCell = str | int | float
+
 
 def _is_private_ip_literal(token: str) -> bool:
     if ":" in token and not any(c in token for c in "0123456789abcdefABCDEF"):
@@ -437,7 +463,11 @@ def _is_private_ip_literal(token: str) -> bool:
 
 
 def _redact_private_ips(text: str) -> str:
-    return _IP_TOKEN_RE.sub(lambda m: "<addr>" if _is_private_ip_literal(m.group(0)) else m.group(0), text)
+    def redact(match: re.Match[str]) -> str:
+        token = match[0]
+        return "<addr>" if _is_private_ip_literal(token) else token
+
+    return _IP_TOKEN_RE.sub(redact, text)
 
 
 def _find_private_ip(text: str) -> str | None:
@@ -448,7 +478,7 @@ def _find_private_ip(text: str) -> str | None:
     return None
 
 
-def _sanitize_outward_str(value: Any) -> str:
+def _sanitize_outward_str(value: BenchJson | None) -> str:
     text = str(value if value is not None else "")
     for old, new in _INTERNAL_REPLACEMENTS:
         if old in text:
@@ -463,7 +493,7 @@ def _sanitize_outward_str(value: Any) -> str:
     return text
 
 
-def _neutralize_csv_cell(value: Any) -> Any:
+def _neutralize_csv_cell(value: _TableCell | None) -> _TableCell:
     if value is None:
         return ""
     if not isinstance(value, str) or not value:
@@ -484,28 +514,27 @@ def _safe_model_dirname(model_id: str) -> str:
     return cleaned or "model"
 
 
-def _csv_bytes(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> bytes:
+def _csv_bytes(headers: Sequence[str], rows: Sequence[Sequence[_TableCell | None]]) -> bytes:
     buf = io.StringIO(newline="")
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(headers)
     for row in rows:
-        writer.writerow([_neutralize_csv_cell(v) for v in row])
+        cells = [_neutralize_csv_cell(value) for value in row]
+        writer.writerow(cells)
     return buf.getvalue().encode()
 
 
-def _scan_text_for_violations(text: str, *, context: str) -> None:
+def _scan_text_for_violations(text: str, *, context: str, allow_cjk: bool = False) -> None:
     assert_no_outward_internal_tokens(text, context=context)
-    if _CJK_RE.search(text):
-        match = _CJK_RE.search(text)
-        sample = match.group(0) if match else ""
-        raise ModelingError(f"outward_cjk_character_leak:{context}:{sample!r}")
+    if not allow_cjk and (match := _CJK_RE.search(text)):
+        raise ModelingError(f"outward_cjk_character_leak:{context}:{match[0]!r}")
     if _PRIVATE_PATH_RE.search(text):
         raise ModelingError(f"outward_private_path_leak:{context}")
     if _find_private_ip(text) is not None:
         raise ModelingError(f"outward_private_ip_leak:{context}")
 
 
-def assert_zero_internal_jargon(bundle_dir: str | Path) -> None:
+def assert_zero_internal_jargon(bundle_dir: str | Path, *, allow_cjk: bool = False) -> None:
     """Scan EVERY file in ``bundle_dir`` (including XML entries inside ``.xlsx``) and fail closed."""
     root = Path(bundle_dir)
     if not root.is_dir():
@@ -525,20 +554,20 @@ def assert_zero_internal_jargon(bundle_dir: str | Path) -> None:
                             raise ModelingError(f"outward_xml_too_large:{rel}!{member}")
                         _scan_text_for_violations(
                             raw.decode("utf-8", errors="strict"),
-                            context=f"{rel}!{member}",
+                            context=f"{rel}!{member}", allow_cjk=allow_cjk,
                         )
         else:
             raw = path.read_bytes()
             if len(raw) > _MAX_SCAN_BYTES:
                 raise ModelingError(f"outward_file_too_large:{rel}")
-            _scan_text_for_violations(raw.decode("utf-8", errors="strict"), context=rel)
+            _scan_text_for_violations(raw.decode("utf-8", errors="strict"), context=rel, allow_cjk=allow_cjk)
 
 
 # ---------------------------------------------------------------------------
 # Row Projectors (Nominal Specs, Step Summary, msprof Operator Breakdown, Catalog)
 # ---------------------------------------------------------------------------
 
-def _nominal_spec_row(spec: HardwareNominalSpec) -> list[Any]:
+def _nominal_spec_row(spec: HardwareNominalSpec) -> list[_TableCell]:
     bf16_flops = spec.cube_peaks_flops_per_s.get("bf16", spec.cube_peaks_flops_per_s.get("fp16", 0.0))
     fp32_flops = spec.cube_peaks_flops_per_s.get("fp32", spec.cube_peaks_flops_per_s.get("hf32", 0.0))
     hf32_flops = spec.cube_peaks_flops_per_s.get("hf32", fp32_flops)
@@ -607,7 +636,7 @@ def _step_summary_row(
     *,
     stage: str = "before",
     multi_stage: bool = False,
-) -> list[Any]:
+) -> list[_TableCell]:
     rt_gib = round(float(receipt.max_runtime_peak_hbm_bytes) / _GIB_FLOAT, 3) if receipt else ""
     ld_gib = round(float(receipt.max_load_peak_hbm_bytes) / _GIB_FLOAT, 3) if receipt else ""
     usable_gib = round(float(receipt.usable_hbm_bytes_per_die) / _GIB_FLOAT, 3) if receipt else ""
@@ -617,48 +646,51 @@ def _step_summary_row(
         _sanitize_outward_str(step.model_id),
         _sanitize_outward_str(step.sku),
         _sanitize_outward_str(step.soc_arch),
-        "Prefill" if step.phase == "prefill" else "Decode",
+        phase_label(step.phase),
         int(step.seq_len),
         int(step.concurrency),
         _display_arm_label(step.parallel_arm, stage=stage, multi_stage=multi_stage),
         int(step.num_dies),
         "Yes" if step.admissible else "No",
         status_str,
-        round(float(step.sim_step_us), 3),
-        round(float(step.sim_step_us) / _US_PER_MS, 4),
-        round(float(step.measured_step_us), 3) if step.measured_step_us is not None else "",
-        round(float(step.step_delta_us), 3) if step.step_delta_us is not None else "",
+        round(step.sim_step_us.value, 3) if step.sim_step_us.status == "present" else "",
+        round(step.sim_step_us.value / _US_PER_MS, 4) if step.sim_step_us.status == "present" else "",
+        round(float(step.measured_step_us.value), 3) if step.measured_step_us.status == "present" else "",
+        round(float(step.step_delta_us.value), 3) if step.step_delta_us.status == "present" else "",
         round(float(step.step_sim_mfu_pct), 2),
         round(float(step.model_mbu_pct), 2),
         round(float(step.hbm_bus_util_pct), 2),
         round(float(step.step_sim_link_bu_pct), 2),
-        round(float(step.step_measured_mfu_pct), 2) if step.step_measured_mfu_pct is not None else "",
-        round(float(step.measured_model_mbu_pct), 2) if step.measured_model_mbu_pct is not None else "",
-        round(float(step.measured_hbm_bus_util_pct), 2) if step.measured_hbm_bus_util_pct is not None else "",
+        round(float(step.step_measured_mfu_pct.value), 2) if step.step_measured_mfu_pct.status == "present" else "",
+        round(float(step.measured_model_mbu_pct.value), 2) if step.measured_model_mbu_pct.status == "present" else "",
+        round(float(step.measured_hbm_bus_util_pct.value), 2) if step.measured_hbm_bus_util_pct.status == "present" else "",
         int(step.active_weight_bytes),
         int(step.kv_read_bytes),
         int(step.new_kv_write_bytes),
-        int(step.total_step_hbm_rw_bytes),
-        int(step.total_step_cube_flops),
+        step.total_step_hbm_rw_bytes / _GIB_FLOAT,
+        step.total_step_cube_flops / _TERA_FLOAT,
         rt_gib,
         ld_gib,
         usable_gib,
         max_conc,
+        step.cell_id,
+        ", ".join(map(str, step.model_traffic_ranks)),
+        step.model_hbm_peak_bytes_per_s.value / BYTES_PER_GB if step.model_hbm_peak_bytes_per_s.status == "present" else "",
     ]
 
 
-def _format_formula_params(terms: Mapping[str, Any]) -> str:
+def _format_formula_params(terms: Mapping[str, BenchJson]) -> str:
     parts = [f"{_sanitize_outward_str(k)}={_sanitize_outward_str(v)}" for k, v in sorted(terms.items())]
     return ", ".join(parts)
 
 
-def _outward_op_row_values(row: OperatorMatrixRow, *, multi_stage: bool = False) -> list[Any]:
+def _outward_op_row_values(row: OperatorMatrixRow, *, multi_stage: bool = False) -> list[_TableCell]:
     cliff_label = _CLIFF_DISPLAY_LABELS.get(row.seq_point_kind, "Anchor")
     submod = _sanitize_outward_str(row.layer_archetype_id or row.model_scope)
     return [
         _sanitize_outward_str(row.model_id),
         _sanitize_outward_str(row.sku),
-        "Prefill" if row.phase == "prefill" else "Decode",
+        phase_label(row.phase),
         int(row.seq_len),
         cliff_label,
         int(row.concurrency),
@@ -692,9 +724,9 @@ def _outward_op_row_values(row: OperatorMatrixRow, *, multi_stage: bool = False)
         round(float(row.per_call_stage0_us), 3),
         round(float(row.model_exposed_stage0_us), 3),
         round(float(row.step_share_pct), 2),
-        round(float(row.measured_us), 3) if row.measured_us is not None else "",
-        round(float(row.measured_p99_us), 3) if row.measured_p99_us is not None else "",
-        round(float(row.ape_pct), 2) if row.ape_pct is not None else "",
+        round(float(row.measured_us.value), 3) if row.measured_us.status == "present" else "",
+        round(float(row.measured_p99_us.value), 3) if row.measured_p99_us.status == "present" else "",
+        round(float(row.ape_pct.value), 2) if row.ape_pct.status == "present" else "",
         round(float(row.sim_mfu_pct), 2),
         round(float(row.sim_mbu_rw_pct), 2),
         round(float(row.sim_mbu_read_pct), 2),
@@ -705,7 +737,7 @@ def _outward_op_row_values(row: OperatorMatrixRow, *, multi_stage: bool = False)
 
 def _dominant_row_rank(row: OperatorMatrixRow) -> tuple[int, float, int, float, str]:
     return (
-        1 if row.measured_us is not None else 0,
+        1 if row.measured_us.status == "present" else 0,
         float(row.model_exposed_stage0_us),
         int(row.occurrence_count),
         float(row.per_call_stage0_us),
@@ -719,37 +751,39 @@ def _build_scaling_curve_rows(
     *,
     stage_by_cell: Mapping[str, str] | None = None,
     multi_stage: bool = False,
-) -> list[list[Any]]:
-    out: list[list[Any]] = []
+) -> list[list[_TableCell]]:
+    out: list[list[_TableCell]] = []
     # 1. Step-level scaling rows (one per admissible step point; graph-derived bound, honest empty P99)
     by_cell_rows: dict[str, list[OperatorMatrixRow]] = defaultdict(list)
     for r in model_rows:
         by_cell_rows[r.cell_id].append(r)
-    for step in sorted(model_steps, key=lambda s: (s.sku, s.phase, s.parallel_arm, s.concurrency, s.seq_len)):
+
+    def step_key(step: StepSummary) -> tuple[str, str, str, int, int]:
+        return step.sku, step.phase, step.parallel_arm, step.concurrency, step.seq_len
+
+    for step in sorted(model_steps, key=step_key):
         if not step.admissible:
             continue
         c_rows = by_cell_rows.get(step.cell_id, [])
         st_lbl = (stage_by_cell or {}).get(step.cell_id, c_rows[0].stage if c_rows else "before")
-        step_theo = float(step.l_star_step_us) if float(step.l_star_step_us) > 0.0 else max(
-            (r.nominal_theo_us for r in c_rows), default=0.0,
-        )
         cliff_lbl = _CLIFF_DISPLAY_LABELS.get(c_rows[0].seq_point_kind, "Anchor") if c_rows else "Anchor"
         out.append([
             _sanitize_outward_str(step.model_id),
             _sanitize_outward_str(step.sku),
-            "Prefill" if step.phase == "prefill" else "Decode",
+            phase_label(step.phase),
             _display_arm_label(step.parallel_arm, stage=st_lbl, multi_stage=multi_stage),
             "Step Total",
             int(step.seq_len),
             int(step.concurrency),
             cliff_lbl,
-            round(step_theo, 3),
-            round(float(step.sim_step_us), 3),
-            round(float(step.measured_step_us), 3) if step.measured_step_us is not None else "",
+            round(step.l_star_step_us.value, 3),
+            round(float(step.sim_step_us.value), 3),
+            round(float(step.measured_step_us.value), 3) if step.measured_step_us.status == "present" else "",
             "",
             round(float(step.step_sim_mfu_pct), 2),
             round(float(step.hbm_bus_util_pct), 2),
             round(float(step.model_mbu_pct), 2),
+            "",
         ])
     # 2. Per-operator scaling rows (deduplicated per cell & op_scope to eliminate duplicate-X sawtooth)
     best_by_point: dict[tuple[str, str, str, str, str, int, int], OperatorMatrixRow] = {}
@@ -759,7 +793,7 @@ def _build_scaling_curve_rows(
         pt_key = (
             _sanitize_outward_str(r.model_id),
             _sanitize_outward_str(r.sku),
-            "Prefill" if r.phase == "prefill" else "Decode",
+            phase_label(r.phase),
             arm_disp,
             op_scope,
             int(r.concurrency),
@@ -782,55 +816,35 @@ def _build_scaling_curve_rows(
             _CLIFF_DISPLAY_LABELS.get(r.seq_point_kind, "Anchor"),
             round(float(r.nominal_theo_us), 3),
             round(float(r.per_call_stage0_us), 3),
-            round(float(r.measured_us), 3) if r.measured_us is not None else "",
-            round(float(r.measured_p99_us), 3) if r.measured_p99_us is not None else "",
+            round(float(r.measured_us.value), 3) if r.measured_us.status == "present" else "",
+            round(float(r.measured_p99_us.value), 3) if r.measured_p99_us.status == "present" else "",
             round(float(r.sim_mfu_pct), 2),
             round(float(r.sim_mbu_rw_pct), 2),
+            "",
             round(float(r.sim_mbu_read_pct), 2),
         ])
     return out
 
 
-def _operator_row_vector_util_and_bw(
-    row: OperatorMatrixRow,
-    nominal_specs: Mapping[str, HardwareNominalSpec],
-) -> tuple[float, float]:
-    dur_s = max(float(row.per_call_stage0_us) / _US_PER_SECOND, 1e-12)
-    nom_spec = nominal_specs.get(row.sku)
-    vec_peak = float(nom_spec.vector_peak_ops_per_s) if nom_spec is not None else 0.0
-    vec_util = (
-        (float(row.vector_ops) / (dur_s * vec_peak)) * _PCT_SCALE
-        if (int(row.vector_ops) > 0 and vec_peak > 0.0)
-        else 0.0
-    )
-    hbm_total = float(matrix_hbm_bytes(row))
-    link_bytes = float(row.link_bytes)
-    use_link = (row.bound_type == "Communication Bound" and link_bytes > 0.0) or (
-        hbm_total <= 0.0 and link_bytes > 0.0
-    )
-    bw_bytes = link_bytes if use_link else hbm_total
-    achieved_bw = (bw_bytes / dur_s) / BYTES_PER_GB if bw_bytes > 0.0 else 0.0
-    return round(vec_util, 2), round(achieved_bw, 2)
-
-
 def _build_operator_scaling_curves(
     op_rows: Sequence[OperatorMatrixRow],
-    nominal_specs: Mapping[str, HardwareNominalSpec],
     *,
     fabric_points: Sequence[FabricOperatorCurvePoint] = (),
     multi_stage: bool = False,
-) -> list[list[Any]]:
+) -> list[list[str | int | float]]:
     """[Cohesive-Pipeline] Build deduplicated contiguous per-operator scaling curves across models and fabric."""
     seqs_by_grp: dict[tuple[str, str, str, str, str, str], set[int]] = defaultdict(set)
     batches_by_grp: dict[tuple[str, str, str, str, str, str], set[int]] = defaultdict(set)
-    sigs_by_pt: dict[tuple[str, str, str, str, str, str, int, int], set[tuple[Any, ...]]] = defaultdict(set)
+    sigs_by_pt: dict[
+        tuple[str, str, str, str, str, str, int, int], set[tuple[str, int, int, int, int, int]],
+    ] = defaultdict(set)
     for r in op_rows:
         op_type = _sanitize_outward_str(r.op_type or r.family)
         kern = _sanitize_outward_str(r.kernel_name or r.upstream_abi)
         arm_disp = _display_arm_label(r.parallel_arm, stage=r.stage, multi_stage=multi_stage)
         grp_k = (
             op_type, kern, _sanitize_outward_str(r.sku), _sanitize_outward_str(r.model_id),
-            "Prefill" if r.phase == "prefill" else "Decode", arm_disp,
+            phase_label(r.phase), arm_disp,
         )
         seq_i, batch_i = int(r.seq_len), int(r.concurrency)
         seqs_by_grp[grp_k].add(seq_i)
@@ -863,7 +877,7 @@ def _build_operator_scaling_curves(
         kern = _sanitize_outward_str(r.kernel_name or r.upstream_abi)
         sku_s = _sanitize_outward_str(r.sku)
         model_s = _sanitize_outward_str(r.model_id)
-        phase_s = "Prefill" if r.phase == "prefill" else "Decode"
+        phase_s = phase_label(r.phase)
         arm_disp = _display_arm_label(r.parallel_arm, stage=r.stage, multi_stage=multi_stage)
         grp_k = (op_type, kern, sku_s, model_s, phase_s, arm_disp)
         has_multi_seq = len(seqs_by_grp[grp_k]) >= 2
@@ -881,10 +895,10 @@ def _build_operator_scaling_curves(
             if prev is None or _dominant_row_rank(r) > _dominant_row_rank(prev):
                 dedup_model[dedup_key] = r
 
-    merged_rows: dict[tuple[str, str, str, str, str, str, str, str, int], list[Any]] = {}
+    merged_rows: dict[tuple[str, str, str, str, str, str, str, str, int], list[str | int | float]] = {}
     for dedup_key, r in dedup_model.items():
         op_type, kern, sku_s, model_s, phase_s, arm_disp, fixed_slice, x_axis, x_val = dedup_key
-        vec_util, achieved_bw = _operator_row_vector_util_and_bw(r, nominal_specs)
+        bandwidth = r.achieved_bw_gbps
         merged_rows[dedup_key] = [
             op_type,
             kern,
@@ -900,14 +914,17 @@ def _build_operator_scaling_curves(
             _sanitize_outward_str(r.output_shapes),
             round(float(r.nominal_theo_us), 3),
             round(float(r.per_call_stage0_us), 3),
-            round(float(r.measured_us), 3) if r.measured_us is not None else "",
-            round(float(r.measured_p99_us), 3) if r.measured_p99_us is not None else "",
+            round(float(r.measured_us.value), 3) if r.measured_us.status == "present" else "",
+            round(float(r.measured_p99_us.value), 3) if r.measured_p99_us.status == "present" else "",
             _sanitize_outward_str(r.bound_type),
             round(float(r.hbm_read_bytes) / _BYTES_PER_MB, 4),
             round(float(r.hbm_write_bytes) / _BYTES_PER_MB, 4),
-            round(float(r.sim_mfu_pct), 2),
-            vec_util,
-            achieved_bw,
+            round(r.sim_mfu_pct, 2) if r.cube_flops else "",
+            round(r.sim_vec_mfu_pct.value, 2) if r.sim_vec_mfu_pct.status == "present" else "",
+            round(bandwidth.value, 2) if bandwidth.status == "present" else "",
+            r.link_tier if r.link_bytes else "HBM" if matrix_hbm_bytes(r) else "",
+            "" if bandwidth.status == "present" else "No timed bandwidth traffic",
+            "" if r.sim_vec_mfu_pct.status == "present" else "No vector work" if not r.vector_ops else "Vector utilization unavailable",
         ]
 
     for pt in fabric_points:
@@ -935,26 +952,29 @@ def _build_operator_scaling_curves(
             shape_tag,
             round(float(pt.nominal_theo_us), 3),
             round(float(pt.predicted_us), 3),
-            round(float(pt.measured_p50_us), 3) if pt.measured_p50_us is not None else "",
-            round(float(pt.measured_p99_us), 3) if pt.measured_p99_us is not None else "",
+            round(pt.measured_p50_us.value, 3) if pt.measured_p50_us.status == "present" else "",
+            round(pt.measured_p99_us.value, 3) if pt.measured_p99_us.status == "present" else "",
             _sanitize_outward_str(pt.bound_type),
             0.0,
             0.0,
-            0.0,
-            0.0,
+            "",
+            "",
             round(float(pt.achieved_bw_gb_s), 2),
+            pt.route,
+            "",
+            "Fabric collective",
         ]
 
     return [merged_rows[k] for k in sorted(merged_rows)]
 
 
-def _build_operator_catalog_index(curve_rows: Sequence[Sequence[Any]]) -> list[list[Any]]:
+def _build_operator_catalog_index(curve_rows: Sequence[Sequence[_TableCell]]) -> list[list[_TableCell]]:
     idx_map = {name: i for i, name in enumerate(OPERATOR_SCALING_CURVE_COLUMNS)}
-    grouped: dict[tuple[str, str], list[Sequence[Any]]] = defaultdict(list)
+    grouped: dict[tuple[str, str], list[Sequence[_TableCell]]] = defaultdict(list)
     for row in curve_rows:
         grouped[(str(row[idx_map["OP Type"]]), str(row[idx_map["Kernel Name"]]))].append(row)
 
-    out: list[list[Any]] = []
+    out: list[list[_TableCell]] = []
     for (op_type, kern), grp in sorted(grouped.items()):
         cores = sorted({str(r[idx_map["Accelerator Core"]]) for r in grp})
         phases = {str(r[idx_map["Phase"]]) for r in grp}
@@ -991,9 +1011,9 @@ def _build_operator_catalog_index(curve_rows: Sequence[Sequence[Any]]) -> list[l
         bound_counts: dict[str, int] = defaultdict(int)
         for r in grp:
             bound_counts[str(r[idx_map["Roofline Bound"]])] += 1
-        primary_bound = max(sorted(bound_counts.items()), key=lambda kv: kv[1])[0]
+        primary_bound = max(sorted(bound_counts.items()), key=itemgetter(1))[0]
         mean_eff = round(sum(effs) / float(len(effs)), 2) if effs else 0.0
-        mean_ape: Any = round(sum(apes) / float(len(apes)), 2) if apes else ""
+        mean_ape: _TableCell = round(sum(apes) / float(len(apes)), 2) if apes else ""
         out.append([
             op_type,
             kern,
@@ -1016,21 +1036,23 @@ def _build_operator_catalog_index(curve_rows: Sequence[Sequence[Any]]) -> list[l
     return out
 
 
-def _build_unique_kernel_catalog(manifest: OperatorMatrixManifest) -> list[list[Any]]:
+def _build_unique_kernel_catalog(manifest: OperatorMatrixManifest) -> list[list[_TableCell]]:
     grouped: dict[str, list[OperatorMatrixRow]] = defaultdict(list)
     for row in manifest.rows:
         grouped[row.bench_case_id].append(row)
-    ranked = sorted(
-        grouped.values(),
-        key=lambda grp: (-sum(r.model_exposed_stage0_us for r in grp), grp[0].sku, grp[0].kernel_name, grp[0].op_type),
-    )
-    out: list[list[Any]] = []
+
+    def rank(group: list[OperatorMatrixRow]) -> tuple[float, str, str, str]:
+        first = group[0]
+        return -sum(row.model_exposed_stage0_us for row in group), first.sku, first.kernel_name, first.op_type
+
+    ranked = sorted(grouped.values(), key=rank)
+    out: list[list[_TableCell]] = []
     for idx, grp in enumerate(ranked, start=1):
         rep = grp[0]
         models_count = len({r.model_id for r in grp})
         total_inv = sum(r.occurrence_count for r in grp)
         agg_exposed = sum(r.model_exposed_stage0_us for r in grp)
-        meas_p50 = next((r.measured_us for r in grp if r.measured_us is not None), None)
+        meas_p50 = next((r.measured_us.value for r in grp if r.measured_us.status == "present"), None)
         out.append([
             f"KRN-{idx:04d}",
             _sanitize_outward_str(rep.sku),
@@ -1069,7 +1091,7 @@ def _build_unique_kernel_catalog(manifest: OperatorMatrixManifest) -> list[list[
 # ---------------------------------------------------------------------------
 
 def _populate_table_sheet(
-    ws: Worksheet, headers: Sequence[str], rows: Sequence[Sequence[Any]],
+    ws: Worksheet, headers: Sequence[str], rows: Sequence[Sequence[_TableCell]],
 ) -> None:
     ws.freeze_panes(1, 0)
     ws.set_row_height(1, _HEADER_ROW_HEIGHT_PT)
@@ -1088,19 +1110,23 @@ def _populate_table_sheet(
             elif isinstance(val, int):
                 ws.set_cell(row_offset, col_idx, val, style=STYLE_INT)
             elif isinstance(val, float):
-                ws.set_cell(row_offset, col_idx, val, style=STYLE_FLOAT3)
+                style = STYLE_FLOAT2 if headers[col_idx - 1] == "Total TFLOPs" else STYLE_FLOAT3
+                ws.set_cell(row_offset, col_idx, val, style=style)
             else:
                 ws.set_cell(row_offset, col_idx, str(val), style=STYLE_TEXT)
+
+
+_ChartSpan = tuple[int, int, Sequence[_TableCell], bool, float]
 
 
 def _attach_operator_line_charts(
     chart_ws: Worksheet,
     data_sheet_name: str,
-    curve_rows: Sequence[Sequence[Any]],
+    curve_rows: Sequence[Sequence[_TableCell]],
     *,
     anchor_col_start: int,
     max_charts: int = _MAX_OPERATOR_CHARTS_PER_SHEET,
-) -> list[list[Any]]:
+) -> list[list[_TableCell]]:
     """Attach non-overlapping native OOXML ``<c:lineChart>`` charts per unique canonical operator."""
     if not curve_rows:
         return []
@@ -1113,12 +1139,12 @@ def _attach_operator_line_charts(
     last_col_l = column_letter(len(OPERATOR_SCALING_CURVE_COLUMNS))
 
     # Identify contiguous series spans (start_row, end_row) in 1-based Excel row indices.
-    spans_by_op: dict[tuple[str, str], list[tuple[int, int, Sequence[Any], bool, float]]] = defaultdict(list)
+    spans_by_op: dict[tuple[str, str], list[_ChartSpan]] = defaultdict(list)
     cur_key: tuple[str, str, str, str, str, str, str, str] | None = None
     span_start = 2
     span_has_meas = False
     span_max_pred = 0.0
-    span_first: Sequence[Any] = curve_rows[0]
+    span_first: Sequence[_TableCell] = curve_rows[0]
 
     def _flush_span(end_row: int) -> None:
         if cur_key is None:
@@ -1152,23 +1178,17 @@ def _attach_operator_line_charts(
             span_max_pred = max(span_max_pred, pred_v)
     _flush_span(len(curve_rows) + 1)
 
-    selected: list[tuple[tuple[str, str], tuple[int, int, Sequence[Any], bool, float]]] = []
-    for op_key, spans in sorted(spans_by_op.items()):
-        best = max(
-            spans,
-            key=lambda s: (1 if s[3] else 0, s[1] - s[0] + 1, s[4], -s[0]),
-        )
-        selected.append((op_key, best))
+    def span_key(span: _ChartSpan) -> tuple[int, int, float, int]:
+        start, end, _, has_measurement, prediction = span
+        return int(has_measurement), end - start + 1, prediction, -start
 
-    selected.sort(
-        key=lambda item: (
-            0 if (item[1][1] - item[1][0] + 1) >= 2 else 1,
-            -item[1][4],
-            item[0][0],
-            item[0][1],
-        ),
-    )
-    chart_index_rows: list[list[Any]] = []
+    def chart_key(item: tuple[tuple[str, str], _ChartSpan]) -> tuple[int, float, str, str]:
+        (op_type, kernel), (start, end, _, _, prediction) = item
+        return int(end - start + 1 < 2), -prediction, op_type, kernel
+
+    selected = [(op_key, max(spans, key=span_key)) for op_key, spans in sorted(spans_by_op.items())]
+    selected.sort(key=chart_key)
+    chart_index_rows: list[list[_TableCell]] = []
     for chart_idx, ((op_type, kern), (r_start, r_end, rep, _has_m, _max_p)) in enumerate(selected[:max_charts]):
         sku_s = str(rep[col_i["Ascend SKU"]])
         model_s = str(rep[col_i["Model"]])
@@ -1213,8 +1233,8 @@ def _attach_operator_line_charts(
 
 
 def _prepare_operator_scaling_curves_xlsx(
-    catalog_index_rows: Sequence[Sequence[Any]],
-    all_op_curve_rows: Sequence[Sequence[Any]],
+    catalog_index_rows: Sequence[Sequence[_TableCell]],
+    all_op_curve_rows: Sequence[Sequence[_TableCell]],
 ) -> WorkbookParts:
     """Build standalone 3-sheet ``operators/Operator_Scaling_Curves.xlsx`` with native OOXML charts."""
     wb = Workbook()
@@ -1235,7 +1255,7 @@ def _prepare_operator_scaling_curves_xlsx(
 
 
 def _populate_hardware_nominal_sheet(
-    ws: Worksheet, nominal_rows: Sequence[Sequence[Any]],
+    ws: Worksheet, nominal_rows: Sequence[Sequence[_TableCell]],
 ) -> None:
     _populate_table_sheet(ws, HW_NOMINAL_COLUMNS, nominal_rows)
     cube_idx = HW_NOMINAL_COLUMNS.index("Nominal Cube Peak(TFLOPS)") + 1
@@ -1256,10 +1276,10 @@ def _populate_hardware_nominal_sheet(
 
 
 def _prepare_executive_summary_xlsx(
-    nominal_rows: Sequence[Sequence[Any]],
-    step_rows: Sequence[Sequence[Any]],
-    catalog_rows: Sequence[Sequence[Any]],
-    operator_curve_rows: Sequence[Sequence[Any]] = (),
+    nominal_rows: Sequence[Sequence[_TableCell]],
+    step_rows: Sequence[Sequence[_TableCell]],
+    catalog_rows: Sequence[Sequence[_TableCell]],
+    operator_curve_rows: Sequence[Sequence[_TableCell]] = (),
 ) -> WorkbookParts:
     wb = Workbook()
     ws_step = wb.create_sheet("Executive_Summary")
@@ -1283,14 +1303,9 @@ def _prepare_executive_summary_xlsx(
     return wb.project()
 
 
-def _hw_col_range(col_name: str, hw_last_row: int) -> str:
-    col_l = column_letter(HW_NOMINAL_COLUMNS.index(col_name) + 1)
-    return f"Hardware_Nominal_Specs!${col_l}$2:${col_l}${hw_last_row}"
-
-
-def _first_contiguous_step_span(scaling_rows: Sequence[Sequence[Any]]) -> tuple[int, int]:
+def _first_contiguous_step_span(scaling_rows: Sequence[Sequence[_TableCell]]) -> tuple[int, int] | None:
     """Return 1-based ``(start_row, end_row)`` of the first clean single-slice Step Total curve."""
-    first_slice: tuple[Any, ...] | None = None
+    first_slice: tuple[_TableCell, ...] | None = None
     start_row = 2
     end_row = 2
     for offset, row in enumerate(scaling_rows, start=2):
@@ -1308,149 +1323,33 @@ def _first_contiguous_step_span(scaling_rows: Sequence[Sequence[Any]]) -> tuple[
         else:
             break
     if first_slice is None:
-        return 2, max(2, len(scaling_rows) + 1)
+        return None
     return start_row, end_row
 
 
-def _table_cell_style(value: object) -> int:
-    if isinstance(value, int):
-        return STYLE_INT
-    if isinstance(value, float):
-        return STYLE_FLOAT3
-    return STYLE_TEXT
-
-
 def _prepare_model_operator_breakdown_xlsx(
-    nominal_rows: Sequence[Sequence[Any]],
-    model_step_rows: Sequence[Sequence[Any]],
+    nominal_rows: Sequence[Sequence[_TableCell]],
+    model_step_rows: Sequence[Sequence[_TableCell]],
     model_op_rows: Sequence[OperatorMatrixRow],
-    scaling_rows: Sequence[Sequence[Any]],
+    scaling_rows: Sequence[Sequence[_TableCell]],
     *,
-    operator_curve_rows: Sequence[Sequence[Any]] = (),
+    operator_curve_rows: Sequence[Sequence[_TableCell]] = (),
     multi_stage: bool = False,
 ) -> WorkbookParts:
-    """[Cohesive-Pipeline] Build per-model OOXML workbook with live formulas & step + per-operator line charts."""
+    """Build the five-sheet projection from evaluated rows and chart caches."""
     wb = Workbook()
-    # Sheet 1: Hardware_Nominal_Specs (un-derated datasheet denominators)
-    ws_hw = wb.create_sheet("Hardware_Nominal_Specs")
-    _populate_hardware_nominal_sheet(ws_hw, nominal_rows)
-    hw_last_row = max(2, len(nominal_rows) + 1)
-
-    # Sheet 2: Step_Summary
     ws_step = wb.create_sheet("Step_Summary")
     _populate_table_sheet(ws_step, STEP_SUMMARY_COLUMNS, model_step_rows)
-
-    # Sheet 3: Op_Breakdown (with LIVE Excel formulas referencing Hardware_Nominal_Specs!)
     ws_op = wb.create_sheet("Op_Breakdown")
-    ws_op.freeze_panes(1, 0)
-    ws_op.set_row_height(1, _HEADER_ROW_HEIGHT_PT)
-    col_idx_map = {name: i + 1 for i, name in enumerate(OUTWARD_OP_COLUMNS)}
-    for name, cidx in col_idx_map.items():
-        ws_op.set_cell(1, cidx, name, style=STYLE_HEADER)
-        ws_op.set_col_width(
-            cidx,
-            max(_MIN_COL_WIDTH_CHARS, min(_MAX_COL_WIDTH_CHARS, float(len(name)) + _COL_WIDTH_PAD_CHARS)),
-        )
+    _populate_table_sheet(ws_op, OUTWARD_OP_COLUMNS, [
+        _outward_op_row_values(row, multi_stage=multi_stage) for row in model_op_rows
+    ])
 
-    sku_col = column_letter(col_idx_map["Hardware SKU"])
-    flops_col = column_letter(col_idx_map["FLOPs"])
-    rd_col = column_letter(col_idx_map["HBM Read(Bytes)"])
-    tot_col = column_letter(col_idx_map["HBM Total(Bytes)"])
-    comm_col = column_letter(col_idx_map["Comm Volume(Bytes)"])
-    pred_col = column_letter(col_idx_map["Predicted Task Duration(us)"])
-    meas_col = column_letter(col_idx_map["msprof Task Duration P50(us)"])
-
-    hw_sku_rng = _hw_col_range("Hardware SKU", hw_last_row)
-    hw_bf16_rng = _hw_col_range("BF16 Cube Peak(FLOPs/s)", hw_last_row)
-    hw_hf32_rng = _hw_col_range("HF32 Cube Peak(FLOPs/s)", hw_last_row)
-    hw_fp32_rng = _hw_col_range("FP32 Cube Peak(FLOPs/s)", hw_last_row)
-    hw_int8_rng = _hw_col_range("INT8 Cube Peak(Ops/s)", hw_last_row)
-    hw_fp8_rng = _hw_col_range("FP8 Cube Peak(FLOPs/s)", hw_last_row)
-    hw_int4_rng = _hw_col_range("INT4 Cube Peak(Ops/s)", hw_last_row)
-    hw_vec_rng = _hw_col_range("Vector Peak(Ops/s)", hw_last_row)
-    hw_hbm_rng = _hw_col_range("HBM Peak(Bytes/s)", hw_last_row)
-    hw_sio_rng = _hw_col_range("Intra-Pkg SIO Peak(Bytes/s)", hw_last_row)
-    hw_intra_rng = _hw_col_range("Intra-Node Link Peak(Bytes/s)", hw_last_row)
-    hw_inter_rng = _hw_col_range("Inter-Node Link Peak(Bytes/s)", hw_last_row)
-
-    cube_ranges = {
-        "hf32": hw_hf32_rng,
-        **dict.fromkeys(("fp32", "float32"), hw_fp32_rng),
-        **dict.fromkeys(("int4", "fp4", "fp4_e2m1", "mxfp4", "mxfp4_e2m1"), hw_int4_rng),
-        **dict.fromkeys(("int8", "w8a8", "w4a8"), hw_int8_rng),
-    }
-    for r_num, op_row in enumerate(model_op_rows, start=2):
-        vals = _outward_op_row_values(op_row, multi_stage=multi_stage)
-        sku_match = f"MATCH({sku_col}{r_num},{hw_sku_rng},0)"
-        dtype_low = str(op_row.cube_dtype or "bf16").strip().lower()
-        is_fp8 = dtype_low.startswith(("fp8", "mxfp8", "w8a8_fp8", "hif8", "hifloat8"))
-        cube_rng = cube_ranges.get(dtype_low) or (hw_fp8_rng if is_fp8 else hw_bf16_rng)
-        cube_peak_expr = f"INDEX({cube_rng},{sku_match})"
-        vec_peak_expr = f"INDEX({hw_vec_rng},{sku_match})"
-        hbm_peak_expr = f"INDEX({hw_hbm_rng},{sku_match})"
-        tier_low = str(op_row.link_tier or "").lower()
-        if "sio" in tier_low or "intra_pkg" in tier_low or "intra_package" in tier_low:
-            link_rng = hw_sio_rng
-        elif "inter" in tier_low or "roce" in tier_low:
-            link_rng = hw_inter_rng
-        else:
-            link_rng = hw_intra_rng
-        link_peak_expr = f"INDEX({link_rng},{sku_match})"
-        t_cube = f"IF(AND({flops_col}{r_num}>0,{cube_peak_expr}>0),{flops_col}{r_num}/{cube_peak_expr},0)"
-        t_hbm = f"IF(AND({tot_col}{r_num}>0,{hbm_peak_expr}>0),{tot_col}{r_num}/{hbm_peak_expr},0)"
-        t_link = f"IF(AND({comm_col}{r_num}>0,{link_peak_expr}>0),{comm_col}{r_num}/{link_peak_expr},0)"
-        t_vec = f",IF({vec_peak_expr}>0,{int(op_row.vector_ops)}/{vec_peak_expr},0)" if int(op_row.vector_ops) > 0 else ""
-        formulas: dict[str, tuple[str, Any, int]] = {
-            "Arithmetic Intensity(FLOPs/Byte)": (
-                f"=IF({tot_col}{r_num}>0,{flops_col}{r_num}/{tot_col}{r_num},0)",
-                round(float(op_row.arithmetic_intensity), 3),
-                STYLE_FLOAT3,
-            ),
-            "Theoretical Roofline(us)": (
-                f"=MAX({t_cube}{t_vec},{t_hbm},{t_link})*1000000",
-                round(float(op_row.nominal_theo_us), 3),
-                STYLE_FLOAT3,
-            ),
-            "Prediction APE(%)": (
-                f"=IF(AND(ISNUMBER({meas_col}{r_num}),{meas_col}{r_num}>0),ABS({pred_col}{r_num}-{meas_col}{r_num})/{meas_col}{r_num}*100,\"\")",
-                round(float(op_row.ape_pct), 2) if op_row.ape_pct is not None else "",
-                STYLE_FLOAT2,
-            ),
-            "MFU(%)": (
-                f"=IF(AND({pred_col}{r_num}>0,{flops_col}{r_num}>0,{cube_peak_expr}>0),{flops_col}{r_num}/(({pred_col}{r_num}/1000000)*{cube_peak_expr})*100,0)",
-                round(float(op_row.sim_mfu_pct), 2),
-                STYLE_FLOAT2,
-            ),
-            "HBM Bandwidth Utilization(%)": (
-                f"=IF(AND({pred_col}{r_num}>0,{tot_col}{r_num}>0,{hbm_peak_expr}>0),{tot_col}{r_num}/(({pred_col}{r_num}/1000000)*{hbm_peak_expr})*100,0)",
-                round(float(op_row.sim_mbu_rw_pct), 2),
-                STYLE_FLOAT2,
-            ),
-            "HBM Read MBU(%)": (
-                f"=IF(AND({pred_col}{r_num}>0,{rd_col}{r_num}>0,{hbm_peak_expr}>0),{rd_col}{r_num}/(({pred_col}{r_num}/1000000)*{hbm_peak_expr})*100,0)",
-                round(float(op_row.sim_mbu_read_pct), 2),
-                STYLE_FLOAT2,
-            ),
-            "Comm Bandwidth Utilization(%)": (
-                f"=IF(AND({pred_col}{r_num}>0,{comm_col}{r_num}>0,{link_peak_expr}>0),{comm_col}{r_num}/(({pred_col}{r_num}/1000000)*{link_peak_expr})*100,0)",
-                round(float(op_row.sim_link_bu_pct), 2),
-                STYLE_FLOAT2,
-            ),
-        }
-        for col_name, val in zip(OUTWARD_OP_COLUMNS, vals, strict=False):
-            cidx = col_idx_map[col_name]
-            if col_name in formulas:
-                expr, cached, style = formulas[col_name]
-                ws_op.set_cell(r_num, cidx, cached, formula=expr, style=style)
-                continue
-            style = _table_cell_style(val)
-            ws_op.set_cell(r_num, cidx, val if val is not None else "", style=style)
-
-    # Sheet 4: Scaling_Curves + Native OOXML Step-Level Line Charts (xl/charts/chart1..2.xml)
+    # Sheet 3: Scaling_Curves + Native OOXML Step-Level Line Charts (xl/charts/chart1..2.xml)
     ws_sc = wb.create_sheet("Scaling_Curves")
     _populate_table_sheet(ws_sc, SCALING_CURVE_COLUMNS, scaling_rows)
-    if scaling_rows:
-        chart_start, chart_end = _first_contiguous_step_span(scaling_rows)
+    if (step_span := _first_contiguous_step_span(scaling_rows)) is not None:
+        chart_start, chart_end = step_span
         seq_col_l = column_letter(SCALING_CURVE_COLUMNS.index("Sequence Length") + 1)
         theo_col_l = column_letter(SCALING_CURVE_COLUMNS.index("Theoretical Roofline(us)") + 1)
         pred_col_l = column_letter(SCALING_CURVE_COLUMNS.index("Predicted Task Duration(us)") + 1)
@@ -1458,7 +1357,7 @@ def _prepare_model_operator_breakdown_xlsx(
         p99_col_l = column_letter(SCALING_CURVE_COLUMNS.index("msprof Task Duration P99(us)") + 1)
         mfu_col_l = column_letter(SCALING_CURVE_COLUMNS.index("MFU(%)") + 1)
         mbu_col_l = column_letter(SCALING_CURVE_COLUMNS.index("HBM Bandwidth Utilization(%)") + 1)
-        mbu_rd_col_l = column_letter(SCALING_CURVE_COLUMNS.index("HBM Read MBU(%)") + 1)
+        model_mbu_col_l = column_letter(SCALING_CURVE_COLUMNS.index("Step Model MBU(%)") + 1)
         cat_ref = f"Scaling_Curves!${seq_col_l}${chart_start}:${seq_col_l}${chart_end}"
         ws_sc.add_line_chart(LineChartSpec(
             title="Latency Scaling: Theoretical Roofline vs Predicted vs msprof",
@@ -1482,11 +1381,11 @@ def _prepare_model_operator_breakdown_xlsx(
             series=(
                 ChartSeries("MFU(%)", cat_ref, f"Scaling_Curves!${mfu_col_l}${chart_start}:${mfu_col_l}${chart_end}", "1F4E78"),
                 ChartSeries("HBM Bandwidth Utilization(%)", cat_ref, f"Scaling_Curves!${mbu_col_l}${chart_start}:${mbu_col_l}${chart_end}", "2E7D32"),
-                ChartSeries("HBM Read MBU(%)", cat_ref, f"Scaling_Curves!${mbu_rd_col_l}${chart_start}:${mbu_rd_col_l}${chart_end}", "8E44AD"),
+                ChartSeries("Step Model MBU(%)", cat_ref, f"Scaling_Curves!${model_mbu_col_l}${chart_start}:${model_mbu_col_l}${chart_end}", "8E44AD"),
             ),
         ))
 
-    # Sheet 5: Operator_Scaling_Charts (contiguous per-operator curves + native OOXML line charts)
+    # Sheet 4: Operator_Scaling_Charts (contiguous per-operator curves + native OOXML line charts)
     ws_op_charts = wb.create_sheet("Operator_Scaling_Charts")
     _populate_table_sheet(ws_op_charts, OPERATOR_SCALING_CURVE_COLUMNS, operator_curve_rows)
     _attach_operator_line_charts(
@@ -1495,6 +1394,8 @@ def _prepare_model_operator_breakdown_xlsx(
         operator_curve_rows,
         anchor_col_start=len(OPERATOR_SCALING_CURVE_COLUMNS) + _OP_CHART_DATA_TABLE_PAD_COLS,
     )
+    ws_hw = wb.create_sheet("Hardware_Nominal_Specs")
+    _populate_hardware_nominal_sheet(ws_hw, nominal_rows)
     return wb.project()
 
 
@@ -1504,7 +1405,7 @@ def _prepare_model_operator_breakdown_xlsx(
 
 def _render_readme_md(
     manifest: OperatorMatrixManifest,
-    nominal_rows: Sequence[Sequence[Any]],
+    nominal_rows: Sequence[Sequence[str | int | float]],
     *,
     unique_operator_count: int = 0,
     fabric_curve_point_count: int = 0,
@@ -1520,7 +1421,7 @@ def _render_readme_md(
         "- `manifest.json`: Machine-readable pure-English index of all workbooks, CSV tables, operator curves, and interactive explorer modes.",
         "- `hardware_nominal_specs.csv`: Un-derated public datasheet hardware nominal specifications per Ascend SKU.",
         "- `summary/Executive_Summary.xlsx` & `summary/model_step_summary.csv`: Cross-model step latency, MFU(%), Model MBU(%), Physical HBM Utilization(%), dual-peak HBM admissibility, and `Operator_Scaling_Charts` (per-operator native OOXML line charts).",
-        "- `models/<model_id>/Operator_Breakdown.xlsx`: Per-model workbook containing `Hardware_Nominal_Specs`, `Step_Summary`, `Op_Breakdown` (live Excel formulas referencing `Hardware_Nominal_Specs`), `Scaling_Curves` (step-level native OOXML line charts), and `Operator_Scaling_Charts` (per-operator native OOXML line charts).",
+        "- `models/<model_id>/Operator_Breakdown.xlsx`: Per-model workbook containing `Step_Summary`, `Op_Breakdown`, `Scaling_Curves`, `Operator_Scaling_Charts`, and `Hardware_Nominal_Specs`.",
         "- `models/<model_id>/op_breakdown_matrix.csv` & `models/<model_id>/scaling_curves.csv`: Verbatim CANN `msprof`-aligned CSV tables.",
         f"- `operators/Operator_Scaling_Curves.xlsx` & `operators/operator_scaling_curves.csv`: Standalone all-operators scaling package covering all {unique_operator_count} unique canonical operators (including {fabric_curve_point_count} fabric interconnect collective ladder points over Message Bytes) with `Operator_Catalog_Index`, `All_Operator_Curves`, and `Operator_Charts` (native OOXML line charts per operator).",
         "- `operators/unique_kernel_catalog.csv`: Cross-model deduplicated unique kernel catalog ranked by aggregate exposed step time.",
@@ -1547,15 +1448,14 @@ def _render_readme_md(
         "",
         "## Roofline, MFU & MBU Definitions",
         "",
-        "- **Nominal Cube Peak(TFLOPS)**: Pure BF16/FP16 Cube matrix peak (`AIC` units only); used as `P_cube_nominal` for Cube Roofline and `MFU(%)`.",
-        "- **Nominal Vector Peak(TFLOPS)**: Full-register FP16/BF16 Vector FMA peak (`AIV` units only, `8x` unified FP32 single-instruction lane rate `Vector Peak(Ops/s)`); Vector Roofline uses pure Vector Peak (`P_vec_nominal`), never combined `Cube + Vector`.",
+        "- **Nominal Cube Peak(TFLOPS)** and **Nominal Vector Peak(TFLOPS)** show the datasheet BF16/FP16 rates for the Cube and Vector units. Evaluated compute service uses the engine's per-dtype peaks `P_cube[dtype]` and `P_vec[dtype]`.",
         "- **Nominal Total Peak Cube+Vector(TFLOPS)**: `Nominal Cube Peak(TFLOPS) + Nominal Vector Peak(TFLOPS)`, reconciling pure unit peaks to headline Ascend datasheet totals (for example, `432.54 + 54.07 = 486.60 TFLOPS` on `Ascend950DT_9582` at `1650 MHz`, `270.34 + 16.90 = 287.23 TFLOPS` on `Ascend910B4-1` / `Ascend910_9362` at `1650 MHz`, `313.34 TFLOPS` on `Ascend910B3`, and `376.01 TFLOPS` on `Ascend910B2`).",
-        "- **Theoretical Roofline(us)**: `max(FLOPs / P_cube_nominal, VectorOps / P_vec_nominal, (HBM_Read + HBM_Write) / B_hbm_nominal, CommBytes / B_link_raw_nominal) * 1e6` using strictly un-derated nominal datasheet peaks (`utilization = 1.0, launch_us = 0`).",
-        "- **MFU(%)**: `FLOPs / (Duration_s * P_cube_nominal) * 100`.",
-        "- **HBM Bandwidth Utilization(%)**: `(HBM_Read + HBM_Write) / (Duration_s * B_hbm_nominal) * 100` (physical HBM DQ pin throughput matching `msprof`).",
-        "- **HBM Read MBU(%)**: `HBM_Read / (Duration_s * B_hbm_nominal) * 100` (read-only convention).",
-        "- **Model MBU(%) (Step Level)**: `(ActiveWeights + KV_Read + New_KV_Write) / (NumDies * StepDuration_s * B_hbm_nominal) * 100` (MosaicML irreducible memory traffic definition; gap vs Physical HBM Utilization quantifies intermediate activation traffic).",
-        "- **Comm Bandwidth Utilization(%)**: `CommBytes / (Duration_s * B_link_raw_nominal) * 100`.",
+        "- **Theoretical Roofline(us)** shows the engine-sealed roofline ceiling on performance, expressed as a lower bound on time. Operator cells use the per-kernel physical service floors. Step cells use `max(T_resource_cut, T_critical_path)`, accounting for overlap.",
+        "- **MFU(%)** uses `100 * T_cube / Duration_s`, with `T_cube = sum(FLOPs[dtype] / P_cube[dtype])`. **Vector Utilization(%)** uses `100 * T_vec / Duration_s`, with service normalized by the corresponding Vector rates.",
+        "- **HBM Bandwidth Utilization(%)** uses `100 * T_bus / Duration_s` for the coupled two-row bus. `T_read = HBM_Read / B_hbm_read`, `T_write = HBM_Write / B_hbm_write`, and `T_bus = max(T_read + alpha*T_write, T_write + alpha*T_read)`.",
+        "- **HBM Read MBU(%)** uses `100 * T_read / Duration_s`.",
+        "- **Model MBU(%) (Step Level)** uses `100 * T_model_bus / StepDuration_s`. The coupled bus uses `ActiveWeights + KV_Read` for reads, `New_KV_Write` for writes, and aggregate directional rates over the sealed traffic ranks. **Model HBM Peak** is the effective bandwidth ceiling for that traffic mix.",
+        "- **Comm Bandwidth Utilization(%)** uses the sealed link service time as a percentage of duration. **Achieved Bandwidth(GB/s)** shows sealed communication payload throughput or physical HBM throughput.",
         "",
         "## Verbatim CANN `msprof` Column Glossary",
         "",
@@ -1578,8 +1478,14 @@ def _render_bundle_manifest_json(
     unique_kernel_count: int,
     fabric_curve_point_count: int,
     campaign_attached: bool,
+    manifest: OperatorMatrixManifest,
 ) -> str:
-    doc = {
+    def outward(record: JsonObject) -> JsonObject:
+        names = {"cell_id": "cell", "equivalent_cell_id": "equivalent_cell", "op_id": "operator"}
+        return {names.get(key, key): _sanitize_outward_str(value) if isinstance(value, str) else value
+                for key, value in record.items()}
+
+    doc: JsonObject = {
         "schema": _OUTWARD_BUNDLE_SCHEMA,
         "readme_md": "README.md",
         "hardware_nominal_specs_csv": "hardware_nominal_specs.csv",
@@ -1621,11 +1527,14 @@ def _render_bundle_manifest_json(
         ],
         "skus": [_sanitize_outward_str(s) for s in skus],
         "campaign_attached": bool(campaign_attached),
+        "cell_dispositions": [outward(cell.to_dict()) for cell in manifest.cell_dispositions],
+        "hbm_receipts": [outward(receipt.to_dict()) for receipt in manifest.hbm_receipts],
+        "operator_coverage": [outward(op.to_dict()) for op in manifest.operator_coverage],
     }
-    return json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+    return json.dumps(plain_json_object(doc), indent=2, sort_keys=True, ensure_ascii=True) + "\n"
 
 
-def _escape_script_json(obj: Any) -> str:
+def _escape_script_json(obj: Sequence[dict[str, PlainJsonValue]]) -> str:
     return (
         json.dumps(obj, separators=(",", ":"), ensure_ascii=True)
         .replace("<", "\\u003c")
@@ -1637,12 +1546,12 @@ def _escape_script_json(obj: Any) -> str:
 
 
 def _render_scaling_explorer_html(
-    all_curve_rows: Sequence[Sequence[Any]],
-    all_operator_curve_rows: Sequence[Sequence[Any]] = (),
-    operator_catalog_index: Sequence[Sequence[Any]] = (),
+    all_curve_rows: Sequence[Sequence[_TableCell]],
+    all_operator_curve_rows: Sequence[Sequence[_TableCell]] = (),
+    operator_catalog_index: Sequence[Sequence[_TableCell]] = (),
 ) -> str:
     """[Cohesive-Pipeline] Render standalone zero-dependency pure-English SVG scaling explorer."""
-    model_payload: list[dict[str, Any]] = []
+    model_payload: list[dict[str, PlainJsonValue]] = []
     for r in all_curve_rows:
         model_payload.append({
             "model": str(r[0]),
@@ -1659,10 +1568,11 @@ def _render_scaling_explorer_html(
             "p99": float(r[11]) if r[11] != "" else None,
             "mfu": float(r[12]),
             "mbu": float(r[13]),
-            "mbuRd": float(r[14]),
+            "modelMbu": float(r[14]) if r[14] != "" else None,
+            "mbuRd": float(r[15]) if r[15] != "" else None,
         })
     op_col = {name: i for i, name in enumerate(OPERATOR_SCALING_CURVE_COLUMNS)}
-    op_payload: list[dict[str, Any]] = []
+    op_payload: list[dict[str, PlainJsonValue]] = []
     for r in all_operator_curve_rows:
         op_type = str(r[op_col["OP Type"]])
         kern = str(r[op_col["Kernel Name"]])
@@ -1687,12 +1597,15 @@ def _render_scaling_explorer_html(
             "bound": str(r[op_col["Roofline Bound"]]),
             "hbmRdMb": float(r[op_col["HBM Read(MB)"]]),
             "hbmWrMb": float(r[op_col["HBM Write(MB)"]]),
-            "cubeUtil": float(r[op_col["Cube Utilization(%)"]]),
-            "vecUtil": float(r[op_col["Vector Utilization(%)"]]),
-            "bwGbS": float(r[op_col["Achieved Bandwidth(GB/s)"]]),
+            "cubeUtil": float(r[op_col["Cube Utilization(%)"]]) if r[op_col["Cube Utilization(%)"]] != "" else None,
+            "vecUtil": float(r[op_col["Vector Utilization(%)"]]) if r[op_col["Vector Utilization(%)"]] != "" else None,
+            "bwGbS": float(r[op_col["Achieved Bandwidth(GB/s)"]]) if r[op_col["Achieved Bandwidth(GB/s)"]] != "" else None,
+            "bwResource": r[op_col["Bandwidth Resource"]],
+            "bwUnavailableReason": r[op_col["Bandwidth Unavailable Reason"]],
+            "vecUnavailableReason": r[op_col["Vector Utilization Unavailable Reason"]],
         })
     idx_col = {name: i for i, name in enumerate(OPERATOR_CATALOG_INDEX_COLUMNS)}
-    idx_payload: list[dict[str, Any]] = []
+    idx_payload: list[dict[str, PlainJsonValue]] = []
     for r in operator_catalog_index:
         op_type = str(r[idx_col["OP Type"]])
         kern = str(r[idx_col["Kernel Name"]])
@@ -1726,7 +1639,7 @@ def _render_scaling_explorer_html(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ascend NPU Operator Scaling Explorer</title>
 <style>
-  :root {{ --bg:#0f172a; --card:#1e293b; --fg:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --border:#334155; }}
+  :root {{ color-scheme:light; --bg:#f8fafc; --card:#fff; --fg:#0f172a; --muted:#475569; --border:#cbd5e1; }}
   body {{ margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--fg); padding:20px; }}
   .topbar {{ display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:14px; }}
   h1 {{ margin:0; font-size:20px; font-weight:600; }}
@@ -1738,23 +1651,33 @@ def _render_scaling_explorer_html(
   .ctrl {{ display:flex; flex-direction:column; gap:4px; min-width:148px; }}
   .ctrl.wide {{ min-width:240px; flex:1 1 240px; }}
   .ctrl label {{ font-size:11px; text-transform:uppercase; color:var(--muted); letter-spacing:0.04em; }}
-  .ctrl select, .ctrl input {{ background:#0f172a; color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-size:13px; }}
-  .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(460px,1fr)); gap:16px; }}
+  .ctrl select, .ctrl input {{ background:var(--card); color:var(--fg); border:1px solid var(--border); border-radius:6px; padding:6px 8px; font-size:13px; }}
+  .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,460px),1fr)); gap:16px; }}
   .panel {{ background:var(--card); border:1px solid var(--border); border-radius:8px; padding:14px; }}
-  .panel h2 {{ margin:0 0 8px 0; font-size:15px; color:#e2e8f0; }}
+  .panel h2 {{ margin:0 0 8px 0; font-size:15px; color:var(--fg); }}
   .legend {{ display:flex; flex-wrap:wrap; gap:12px; font-size:11px; color:var(--muted); margin-bottom:8px; min-height:18px; }}
   .swatch {{ display:inline-block; width:14px; height:3px; vertical-align:middle; margin-right:5px; }}
   .swatch.dashed {{ border-top:2px dashed; height:0; background:transparent !important; }}
   svg {{ width:100%; height:320px; display:block; }}
-  .section-hdr {{ margin:18px 0 8px 0; font-size:14px; color:#cbd5e1; display:flex; justify-content:space-between; align-items:center; }}
+  .section-hdr {{ margin:18px 0 8px 0; font-size:14px; color:var(--muted); display:flex; justify-content:space-between; align-items:center; }}
   .table-wrap {{ overflow-x:auto; border-radius:8px; border:1px solid var(--border); background:var(--card); }}
   table {{ width:100%; border-collapse:collapse; font-size:12px; background:var(--card); }}
   th, td {{ padding:6px 10px; border-bottom:1px solid var(--border); text-align:right; white-space:nowrap; }}
   th:first-child, td:first-child, th:nth-child(2), td:nth-child(2), th:nth-child(3), td:nth-child(3) {{ text-align:left; }}
-  th {{ color:var(--muted); font-weight:600; background:#162032; }}
+  th {{ color:var(--muted); font-weight:600; background:#f1f5f9; }}
   tr.clickable {{ cursor:pointer; }}
-  tr.clickable:hover {{ background:#26354d; }}
-  tr.selected-row {{ background:#1d4ed833; }}
+  tr.clickable:hover {{ background:#e0f2fe; }}
+  tr.selected-row {{ background:#dbeafe; }}
+  .axis-scale {{ display:flex; align-items:center; gap:8px; font-size:13px; }}
+  .empty-state {{ border-left:4px solid #b45309; padding:10px 14px; background:#fffbeb; color:#78350f; }}
+  .chart-details {{ min-height:1.5em; font-size:12px; color:var(--muted); }}
+  @media print {{
+    body {{ padding:0; background:#fff; }}
+    .controls, .mode-tabs, .axis-scale, .chart-details {{ display:none; }}
+    .grid {{ display:block; }}
+    .panel {{ break-inside:avoid; margin-bottom:12px; }}
+    .table-wrap {{ overflow:visible; }}
+  }}
 </style>
 </head>
 <body>
@@ -1764,7 +1687,9 @@ def _render_scaling_explorer_html(
     <button id="btnModeModel" type="button" class="mode-btn active" data-mode="model">By Model -&gt; Operator</button>
     <button id="btnModeCatalog" type="button" class="mode-btn" data-mode="catalog">All Operators Catalog</button>
   </div>
+  <label class="axis-scale">X scale <select id="xScale"><option value="log2">Log2</option><option value="linear">Linear</option></select></label>
 </div>
+<p id="emptyState" class="empty-state" role="status" hidden></p>
 
 <div id="modelControls" class="controls">
   <div class="ctrl"><label for="selModel">Model</label><select id="selModel"></select></div>
@@ -1789,12 +1714,14 @@ def _render_scaling_explorer_html(
   <div class="panel">
     <h2 id="latTitle">Latency Scaling (us): Theoretical Roofline vs Predicted vs msprof</h2>
     <div id="latLegend" class="legend"></div>
-    <svg id="svgLatency" viewBox="0 0 640 320"></svg>
+    <svg id="svgLatency" viewBox="0 0 640 320" role="img" aria-labelledby="latTitle"></svg>
+    <div id="svgLatencyDetails" class="chart-details"></div>
   </div>
   <div class="panel">
     <h2 id="utilTitle">Hardware Efficiency Scaling (%): MFU &amp; HBM Bandwidth Utilization</h2>
     <div id="utilLegend" class="legend"></div>
-    <svg id="svgUtil" viewBox="0 0 640 320"></svg>
+    <svg id="svgUtil" viewBox="0 0 640 320" role="img" aria-labelledby="utilTitle"></svg>
+    <div id="svgUtilDetails" class="chart-details"></div>
   </div>
 </div>
 
@@ -1834,7 +1761,7 @@ const OP_ROWS = {op_rows_json};
 const OP_INDEX = {op_index_json};
 const ALL_TOKEN = "__ALL__";
 const ALL_MODELS_TOKEN = "__ALL_MODELS__";
-const PALETTE = ["#f59e0b", "#38bdf8", "#22c55e", "#a855f7", "#ef4444", "#14b8a6", "#f472b6", "#eab308", "#60a5fa", "#fb7185"];
+const PALETTE = ["#b45309", "#0369a1", "#15803d", "#7e22ce", "#b91c1c", "#0f766e", "#be185d", "#854d0e", "#1d4ed8", "#be123c"];
 const uniq = (arr) => Array.from(new Set(arr));
 const SVG_NS = "http://www.w3.org/2000/svg";
 const svgEl = (tag, attrs, text) => {{
@@ -1883,13 +1810,23 @@ const catSku = document.getElementById("catSku");
 const catPhase = document.getElementById("catPhase");
 const catModelArm = document.getElementById("catModelArm");
 const catSlice = document.getElementById("catSlice");
+const xScale = document.getElementById("xScale");
+const displayNumber = (value, digits = 2) => value === null ? "-" : value.toFixed(digits);
+
+function showEmptyState(count, sourceCount) {{
+  const banner = document.getElementById("emptyState");
+  banner.hidden = count > 0;
+  banner.textContent = sourceCount
+    ? "No scaling points match the current filters. Change the selected slice or search."
+    : "No evaluated scaling points were recorded for this view.";
+}}
 
 let activeMode = "model";
 
 function setLegend(el, seriesList) {{
   el.replaceChildren();
   for (const s of seriesList) {{
-    if (!s.points || !s.points.length) continue;
+    if (!s.points?.some(point => Number.isFinite(point.y))) continue;
     const span = document.createElement("span");
     const sw = document.createElement("i");
     sw.className = s.dashed ? "swatch dashed" : "swatch";
@@ -1911,46 +1848,94 @@ function dedupSortedSeries(rawPts) {{
   return Array.from(byX.values()).sort((a, b) => a.x - b.x);
 }}
 
-function drawMultiSeriesChart(svg, seriesList, xAxisLabel, yAxisLabel) {{
-  const W = 640, H = 320, L = 66, R = 18, T = 14, B = 48;
+function drawMultiSeriesChart(svg, seriesList, xAxisLabel, yAxisLabel, dualAxis = false) {{
+  const W = 640, H = 320, L = 66, R = dualAxis ? 76 : 20, T = 14, B = 48;
   svg.replaceChildren();
-  const cleanSeries = seriesList.map(s => ({{ ...s, points: dedupSortedSeries(s.points || []) }})).filter(s => s.points.length > 0);
-  if (!cleanSeries.length) {{
-    svg.appendChild(svgEl("text", {{ x: W / 2, y: H / 2, fill: "#94a3b8", "text-anchor": "middle", "font-size": 13 }}, "No matching data points"));
+  const details = document.getElementById(svg.id + "Details");
+  details.textContent = "";
+  svg.onpointermove = null;
+  svg.onpointerleave = null;
+  const series = seriesList.map(s => ({{ ...s, points: dedupSortedSeries(s.points) }})).filter(s => s.points.length);
+  const ticks = uniq(series.flatMap(s => s.points.map(p => p.x))).sort((a, b) => a - b);
+  if (!ticks.length) {{
+    svg.appendChild(svgEl("text", {{ x: W / 2, y: H / 2, fill: "#475569", "text-anchor": "middle" }},
+      "No evaluated points for this chart"));
     return;
   }}
-  const xTicks = Array.from(new Set(cleanSeries.flatMap(s => s.points.map(p => p.x)))).sort((a, b) => a - b);
-  const xIndex = new Map(xTicks.map((v, idx) => [v, idx]));
-  let yMax = 0;
-  for (const s of cleanSeries) for (const p of s.points) if (p.y > yMax) yMax = p.y;
-  yMax = yMax > 0 ? yMax * 1.12 : 1.0;
-  const xPos = (xv) => xTicks.length === 1 ? (L + W - R) / 2 : L + (xIndex.get(xv) / (xTicks.length - 1)) * (W - L - R);
-  const yPos = (yv) => H - B - (yv / yMax) * (H - T - B);
-
-  for (let g = 0; g <= 4; g++) {{
-    const val = (yMax * g) / 4, y = yPos(val);
-    svg.appendChild(svgEl("line", {{ x1: L, y1: y, x2: W - R, y2: y, stroke: "#334155", "stroke-dasharray": "3,3" }}));
-    svg.appendChild(svgEl("text", {{ x: L - 6, y: y + 4, fill: "#94a3b8", "text-anchor": "end", "font-size": 10 }}, val >= 100 ? val.toFixed(0) : val.toFixed(2)));
+  const log = xScale.value === "log2" && ticks[0] > 0;
+  const scaleX = log ? Math.log2 : x => x;
+  const xMin = scaleX(ticks[0]), xMax = scaleX(ticks[ticks.length - 1]);
+  const xPos = x => xMax === xMin ? (L + W - R) / 2 : L + (scaleX(x) - xMin) / (xMax - xMin) * (W - L - R);
+  let yMax = dualAxis ? 100 : 0;
+  if (!dualAxis) {{
+    for (const s of series) for (const point of s.points) yMax = Math.max(yMax, point.y);
+    yMax = yMax > 0 ? yMax * 1.12 : 1;
   }}
-  const tickStep = Math.max(1, Math.ceil(xTicks.length / 10));
-  xTicks.forEach((xv, i) => {{
-    if (i % tickStep !== 0 && i !== xTicks.length - 1) return;
-    svg.appendChild(svgEl("text", {{ x: xPos(xv), y: H - B + 16, fill: "#94a3b8", "text-anchor": "middle", "font-size": 10 }}, fmtX(xv)));
+  const rightMax = 4000;
+  const yPos = (y, right = false) => H - B - (y / (right ? rightMax : yMax)) * (H - T - B);
+  const text = (x, y, label, attrs = {{}}) => svg.appendChild(svgEl("text",
+    {{ x, y, fill: "#475569", "text-anchor": "middle", "font-size": 11, ...attrs }}, label));
+  for (let step = 0; step <= 4; step++) {{
+    const value = yMax * step / 4, y = yPos(value);
+    svg.appendChild(svgEl("line", {{ x1: L, y1: y, x2: W - R, y2: y, stroke: "#cbd5e1", "stroke-dasharray": "3,3" }}));
+    text(L - 6, y + 4, value.toFixed(dualAxis ? 0 : 2), {{ "text-anchor": "end" }});
+    if (dualAxis) text(W - R + 8, y + 4, rightMax * step / 4, {{ "text-anchor": "start" }});
+  }}
+  const tickStep = Math.max(1, Math.ceil(ticks.length / 9));
+  ticks.forEach((x, i) => {{
+    if (i % tickStep === 0 || i === ticks.length - 1) text(xPos(x), H - B + 16, fmtX(x));
   }});
-  svg.appendChild(svgEl("text", {{ x: (L + W - R) / 2, y: H - 8, fill: "#94a3b8", "text-anchor": "middle", "font-size": 11 }}, xAxisLabel));
-  svg.appendChild(svgEl("text", {{ x: 14, y: (T + H - B) / 2, fill: "#94a3b8", "text-anchor": "middle", "font-size": 11, transform: `rotate(-90 14 ${{(T + H - B) / 2}})` }}, yAxisLabel));
-
-  for (const s of cleanSeries) {{
-    const d = s.points.map((p, k) => `${{k === 0 ? "M" : "L"}}${{xPos(p.x).toFixed(1)}},${{yPos(p.y).toFixed(1)}}`).join(" ");
+  const axisMid = (T + H - B) / 2;
+  text((L + W - R) / 2, H - 8, `${{xAxisLabel}} (${{log ? "Log2" : "Linear"}})`);
+  text(14, axisMid, yAxisLabel, {{ transform: `rotate(-90 14 ${{axisMid}})` }});
+  if (dualAxis) text(W - 14, axisMid, "Bandwidth (GB/s)", {{ transform: `rotate(90 ${{W - 14}} ${{axisMid}})` }});
+  const clipId = svg.id + "Clip";
+  const clip = svgEl("clipPath", {{ id: clipId }});
+  clip.appendChild(svgEl("rect", {{ x: L - 4, y: T - 4, width: W - L - R + 8, height: H - T - B + 8 }}));
+  svg.appendChild(clip);
+  const curves = svgEl("g", {{ "clip-path": `url(#${{clipId}})` }});
+  svg.appendChild(curves);
+  const hoverValues = new Map();
+  for (const s of series) {{
+    const posY = p => yPos(p.y, s.axis === "right");
+    const d = s.points.map((p, k) => `${{k === 0 ? "M" : "L"}}${{xPos(p.x).toFixed(1)}},${{posY(p).toFixed(1)}}`).join(" ");
     const pathAttrs = {{ d, fill: "none", stroke: s.color, "stroke-width": s.width || 2.2, opacity: s.opacity || 1 }};
     if (s.dashed) pathAttrs["stroke-dasharray"] = "5,4";
-    svg.appendChild(svgEl("path", pathAttrs));
-    for (const p of s.points) {{
-      const c = svgEl("circle", {{ cx: xPos(p.x).toFixed(1), cy: yPos(p.y).toFixed(1), r: s.radius || 3.2, fill: s.color, opacity: s.opacity || 1 }});
-      c.appendChild(svgEl("title", {{}}, `${{s.label}} @ ${{fmtX(p.x)}}: ${{p.y.toFixed(3)}}`));
-      svg.appendChild(c);
+    curves.appendChild(svgEl("path", pathAttrs));
+    for (const point of s.points) {{
+      const circle = svgEl("circle", {{ cx: xPos(point.x), cy: posY(point), r: s.radius || 3.2, fill: s.color }});
+      circle.appendChild(svgEl("title", {{}}, `${{s.label}} @ ${{fmtX(point.x)}}: ${{point.y.toFixed(3)}}`));
+      curves.appendChild(circle);
+      if (!hoverValues.has(point.x)) hoverValues.set(point.x, []);
+      hoverValues.get(point.x).push(`${{s.label}} ${{point.y.toFixed(3)}}`);
     }}
   }}
+  const crosshair = svgEl("g", {{ visibility: "hidden", "pointer-events": "none", stroke: "#64748b", "stroke-dasharray": "4 3" }});
+  const vertical = svgEl("line", {{ y1: T, y2: H - B }});
+  const horizontal = svgEl("line", {{ x1: L, x2: W - R }});
+  crosshair.append(vertical, horizontal);
+  svg.appendChild(crosshair);
+  const hideCrosshair = () => {{
+    crosshair.setAttribute("visibility", "hidden");
+    details.textContent = "";
+  }};
+  svg.onpointerleave = hideCrosshair;
+  svg.onpointermove = event => {{
+    const transform = svg.getScreenCTM();
+    if (!transform) return;
+    const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(transform.inverse());
+    if (point.x < L || point.x > W - R || point.y < T || point.y > H - B) {{
+      hideCrosshair();
+      return;
+    }}
+    const x = ticks.reduce((best, tick) => Math.abs(xPos(tick) - point.x) < Math.abs(xPos(best) - point.x) ? tick : best);
+    vertical.setAttribute("x1", xPos(x));
+    vertical.setAttribute("x2", xPos(x));
+    horizontal.setAttribute("y1", point.y);
+    horizontal.setAttribute("y2", point.y);
+    crosshair.setAttribute("visibility", "visible");
+    details.textContent = [fmtX(x), ...hoverValues.get(x)].join(" | ");
+  }};
 }}
 
 function setTableHeader(cols) {{
@@ -2042,7 +2027,8 @@ function renderModelMode() {{
     utilSeries.push(
       {{ label: "MFU(%)", color: "#38bdf8", points: sub.map(p => ({{ x: p[xKey], y: p.mfu }})) }},
       {{ label: "HBM Bandwidth Utilization(%)", color: "#22c55e", points: sub.map(p => ({{ x: p[xKey], y: p.mbu }})) }},
-      {{ label: "HBM Read MBU(%)", color: "#a855f7", points: sub.map(p => ({{ x: p[xKey], y: p.mbuRd }})) }},
+      {{ label: "Step Model MBU(%)", color: "#b45309", points: sub.map(p => ({{ x: p[xKey], y: p.modelMbu }})) }},
+      {{ label: "HBM Read MBU(%)", color: "#7e22ce", points: sub.map(p => ({{ x: p[xKey], y: p.mbuRd }})) }},
     );
   }}
 
@@ -2051,9 +2037,10 @@ function renderModelMode() {{
   setLegend(document.getElementById("latLegend"), latSeries);
   setLegend(document.getElementById("utilLegend"), utilSeries);
   drawMultiSeriesChart(document.getElementById("svgLatency"), latSeries, xLabel, "Duration (us)");
-  drawMultiSeriesChart(document.getElementById("svgUtil"), utilSeries, xLabel, "Utilization (%)");
+  drawMultiSeriesChart(document.getElementById("svgUtil"), utilSeries, xLabel, "Utilization (%)", true);
+  showEmptyState(tableRows.length, ROWS.length);
 
-  setTableHeader(["Parallel Config", "Schedule Cliff", "Seq Len", "Batch", "Theoretical(us)", "Predicted(us)", "msprof P50(us)", "msprof P99(us)", "MFU(%)", "HBM Util(%)", "HBM Read(%)"]);
+  setTableHeader(["Parallel Config", "Schedule Cliff", "Seq Len", "Batch", "Theoretical(us)", "Predicted(us)", "msprof P50(us)", "msprof P99(us)", "MFU(%)", "HBM Util(%)", "Step Model MBU(%)", "HBM Read MBU(%)"]);
   document.getElementById("detailTableTitle").textContent = `Model Operator Points: ${{selModel.value}} / ${{selOp.value}}`;
   document.getElementById("detailTableCount").textContent = `${{tableRows.length}} points`;
   const tbody = document.getElementById("tblBody");
@@ -2063,7 +2050,7 @@ function renderModelMode() {{
     const cells = [
       p.arm, p.cliff, p.seq, p.batch, p.theo.toFixed(3), p.pred.toFixed(3),
       p.p50 === null ? "-" : p.p50.toFixed(3), p.p99 === null ? "-" : p.p99.toFixed(3),
-      p.mfu.toFixed(2), p.mbu.toFixed(2), p.mbuRd.toFixed(2),
+      p.mfu.toFixed(2), p.mbu.toFixed(2), displayNumber(p.modelMbu), displayNumber(p.mbuRd),
     ];
     for (const val of cells) {{
       const td = document.createElement("td");
@@ -2167,7 +2154,7 @@ function renderCatalogMode() {{
     utilSeries.push(
       {{ label: "Cube Utilization(%)", color: "#38bdf8", points: onlyPts.map(p => ({{ x: p.xVal, y: p.cubeUtil }})) }},
       {{ label: "Vector Utilization(%)", color: "#a855f7", points: onlyPts.map(p => ({{ x: p.xVal, y: p.vecUtil }})) }},
-      {{ label: "Achieved Bandwidth(GB/s)", color: "#22c55e", points: onlyPts.map(p => ({{ x: p.xVal, y: p.bwGbS }})) }},
+      {{ label: "Achieved Bandwidth(GB/s)", axis: "right", color: "#22c55e", points: onlyPts.map(p => ({{ x: p.xVal, y: p.bwGbS }})) }},
     );
   }} else {{
     let gIdx = 0;
@@ -2179,16 +2166,17 @@ function renderCatalogMode() {{
       latSeries.push({{ label: `${{gKey}} Roofline(us)`, color: col, dashed: true, width: 1.4, opacity: 0.55, radius: 2.0, points: sorted.map(p => ({{ x: p.xVal, y: p.theo }})) }});
       const meas = sorted.filter(p => p.p50 !== null);
       if (meas.length) latSeries.push({{ label: `${{gKey}} msprof P50(us)`, color: "#22c55e", dashed: true, width: 1.8, radius: 4.0, points: meas.map(p => ({{ x: p.xVal, y: p.p50 }})) }});
-      utilSeries.push({{ label: `${{gKey}} Achieved BW(GB/s)`, color: col, points: sorted.map(p => ({{ x: p.xVal, y: p.bwGbS }})) }});
+      utilSeries.push({{ label: `${{gKey}} Achieved BW(GB/s)`, axis: "right", color: col, points: sorted.map(p => ({{ x: p.xVal, y: p.bwGbS }})) }});
     }}
   }}
 
   document.getElementById("latTitle").textContent = `Operator Latency Scaling (us): ${{catOp.value || ""}}`;
-  document.getElementById("utilTitle").textContent = groups.size === 1 ? "Operator Utilization (%) & Achieved Bandwidth (GB/s)" : "Achieved Bandwidth Scaling (GB/s) Across Overlay Series";
+  document.getElementById("utilTitle").textContent = "Operator Utilization (%) & Achieved Bandwidth (GB/s)";
   setLegend(document.getElementById("latLegend"), latSeries);
   setLegend(document.getElementById("utilLegend"), utilSeries);
   drawMultiSeriesChart(document.getElementById("svgLatency"), latSeries, xAxisTitle, "Duration (us)");
-  drawMultiSeriesChart(document.getElementById("svgUtil"), utilSeries, xAxisTitle, groups.size === 1 ? "Util (%) / BW (GB/s)" : "Bandwidth (GB/s)");
+  drawMultiSeriesChart(document.getElementById("svgUtil"), utilSeries, xAxisTitle, "Utilization (%)", true);
+  showEmptyState(pts.length, OP_ROWS.length);
 
   setTableHeader(["Model", "Phase", "Parallel Config", "Fixed Slice", "X Axis", "X Value", "Theoretical(us)", "Predicted(us)", "msprof P50(us)", "msprof P99(us)", "Cube Util(%)", "Vector Util(%)", "Achieved BW(GB/s)", "Roofline Bound"]);
   document.getElementById("detailTableTitle").textContent = `Operator Curve Points: ${{catOp.value || ""}}`;
@@ -2202,7 +2190,7 @@ function renderCatalogMode() {{
       p.model, p.phase, p.arm, p.slice, p.xAxis, fmtX(p.xVal),
       p.theo.toFixed(3), p.pred.toFixed(3),
       p.p50 === null ? "-" : p.p50.toFixed(3), p.p99 === null ? "-" : p.p99.toFixed(3),
-      p.cubeUtil.toFixed(2), p.vecUtil.toFixed(2), p.bwGbS.toFixed(2), p.bound,
+      displayNumber(p.cubeUtil), displayNumber(p.vecUtil), displayNumber(p.bwGbS), p.bound,
     ];
     for (const val of cells) {{
       const td = document.createElement("td");
@@ -2233,6 +2221,7 @@ selFixedSlice.addEventListener("change", renderModelMode);
 opSearch.addEventListener("input", refreshCatalogOperators);
 [catOp, catSku, catPhase, catModelArm].forEach(el => el.addEventListener("change", refreshCatalogCascades));
 catSlice.addEventListener("change", renderCatalogMode);
+xScale.addEventListener("change", () => activeMode === "model" ? renderModelMode() : renderCatalogMode());
 
 setMode("model");
 </script>
@@ -2261,7 +2250,7 @@ def _package_tar_gz(bundle_dir: Path, files: Sequence[Path]) -> Path:
     tmp_path = Path(tmp_name)
     try:
         with tarfile.open(tmp_path, mode="w:gz") as tf:
-            for item in sorted({p.resolve() for p in files}, key=lambda p: p.as_posix()):
+            for item in sorted({p.resolve() for p in files}, key=Path.as_posix):
                 arcname = f"{bundle_dir.name}/{item.relative_to(bundle_dir.resolve()).as_posix()}"
                 tf.add(item, arcname=arcname, recursive=False)
         os.replace(tmp_path, tar_path)
@@ -2278,6 +2267,7 @@ class MatrixExportProjection:
     plans: tuple[tuple[str, bytes], ...]
     legacy_plans: tuple[tuple[str, bytes], ...]
     summary: MatrixExportReceipt
+    lang: Literal["en", "zh"] = "en"
 
 
 def prepare_operator_matrix(
@@ -2287,8 +2277,22 @@ def prepare_operator_matrix(
     legacy_plans: tuple[tuple[str, bytes], ...] = (),
     plan_only: bool = False,
     fabric_points: Sequence[FabricOperatorCurvePoint] = (),
+    lang: Literal["en", "zh"] = "en",
 ) -> MatrixExportProjection:
     """[Cohesive-Pipeline] Materialize matrix tables, chart series and workbook caches."""
+    admitted = sum(step.admissible for step in manifest.step_summaries)
+    if not admitted:
+        plans = legacy_plans = ()
+    acquisition_cases = fabric_cases = 0
+    for _, data in plans:
+        document: PlainJsonValue = json.loads(data)
+        if not isinstance(document, dict) or not isinstance(cases := document["cases"], list):
+            raise ValueError("invalid_matrix_plan_cases")
+        acquisition_cases += len(cases)
+        for case in cases:
+            if not isinstance(case, dict) or not isinstance(uid := case["acquisition_uid"], str):
+                raise ValueError("invalid_matrix_acquisition_uid")
+            fabric_cases += uid.startswith("acq-fab-")
     summary = MatrixExportReceipt(
         out_dir="", tar_gz_path=None, bench_plan_paths=(), compat_v1_paths=(),
         model_count=len({s.model_id for s in manifest.step_summaries}),
@@ -2296,9 +2300,14 @@ def prepare_operator_matrix(
         step_count=len(manifest.step_summaries),
         unique_kernel_count=len({r.bench_case_id for r in manifest.rows}),
         sanitization_passed=True,
+        cell_dispositions=manifest.cell_dispositions,
+        hbm_receipts=manifest.hbm_receipts,
+        admitted_cell_count=admitted,
+        acquisition_case_count=acquisition_cases,
+        fabric_acquisition_case_count=fabric_cases,
     )
-    if plan_only:
-        return MatrixExportProjection((), plans, legacy_plans, summary)
+    if plan_only and summary.admitted_cell_count:
+        return MatrixExportProjection((), plans, legacy_plans, summary, lang)
     files: list[tuple[str, bytes | WorkbookParts]] = []
     multi_stage = len(manifest.spec.stages) > 1 or len({r.stage for r in manifest.rows}) > 1
     stage_by_cell = {r.cell_id: r.stage for r in manifest.rows}
@@ -2315,7 +2324,6 @@ def prepare_operator_matrix(
 
     all_operator_curve_rows = _build_operator_scaling_curves(
         manifest.rows,
-        manifest.nominal_specs,
         fabric_points=fabric_points,
         multi_stage=multi_stage,
     )
@@ -2337,7 +2345,8 @@ def prepare_operator_matrix(
         ("manifest.json", _render_bundle_manifest_json(
             model_ids=model_ids, skus=sorted(manifest.nominal_specs),
             unique_operator_count=len(operator_catalog_index), unique_kernel_count=len(catalog_rows),
-            fabric_curve_point_count=len(fabric_points), campaign_attached=manifest.campaign_id is not None,
+            fabric_curve_point_count=len(fabric_points), campaign_attached=manifest.campaign_id.present,
+            manifest=manifest,
         ).encode()),
         ("hardware_nominal_specs.csv", _csv_bytes(HW_NOMINAL_COLUMNS, nominal_rows)),
         ("summary/model_step_summary.csv", _csv_bytes(STEP_SUMMARY_COLUMNS, step_rows)),
@@ -2346,7 +2355,7 @@ def prepare_operator_matrix(
         )),
     ))
 
-    all_curve_rows: list[list[Any]] = []
+    all_curve_rows: list[list[_TableCell]] = []
     for model_id in model_ids:
         model_dir = f"models/{_safe_model_dirname(model_id)}"
         model_rows = rows_by_model[model_id]
@@ -2362,7 +2371,7 @@ def prepare_operator_matrix(
             model_rows, model_steps, stage_by_cell=stage_by_cell, multi_stage=multi_stage,
         )
         operator_curve_rows = _build_operator_scaling_curves(
-            model_rows, manifest.nominal_specs, multi_stage=multi_stage,
+            model_rows, multi_stage=multi_stage,
         )
         all_curve_rows.extend(model_curve_rows)
         files.extend((
@@ -2392,19 +2401,19 @@ def prepare_operator_matrix(
         operator_curves_xlsx_path="operators/Operator_Scaling_Curves.xlsx",
         operator_curves_csv_path="operators/operator_scaling_curves.csv", manifest_json_path="manifest.json",
     )
-    return MatrixExportProjection(tuple(files), plans, legacy_plans, summary)
+    return MatrixExportProjection(tuple(files), plans, legacy_plans, summary, lang)
 
 
-def _check_projection_file(name: str, data: bytes | WorkbookParts) -> None:
+def _check_projection_file(name: str, data: bytes | WorkbookParts, *, allow_cjk: bool) -> None:
     if isinstance(data, WorkbookParts):
         for member, text in data.entries:
             if len(text.encode()) > _MAX_SCAN_BYTES:
                 raise ModelingError(f"outward_xml_too_large:{name}!{member}")
-            _scan_text_for_violations(text, context=f"{name}!{member}")
+            _scan_text_for_violations(text, context=f"{name}!{member}", allow_cjk=allow_cjk)
         return
     if len(data) > _MAX_SCAN_BYTES:
         raise ModelingError(f"outward_file_too_large:{name}")
-    _scan_text_for_violations(data.decode(), context=name)
+    _scan_text_for_violations(data.decode(), context=name, allow_cjk=allow_cjk)
 
 
 def _export_matrix_file(destination: Path, data: bytes | WorkbookParts) -> None:
@@ -2427,7 +2436,7 @@ def export_operator_matrix(
     if projection.files and (projection.plans or projection.legacy_plans):
         _assert_separate_bench_plan_dir(root, plan_root)
     for name, data in projection.files:
-        _check_projection_file(name, data)
+        _check_projection_file(name, data, allow_cjk=(projection.lang == "zh"))
     emitted = []
     for name, data in projection.files:
         destination = root / name

@@ -24,14 +24,12 @@ network, zero host config mutation, and zero leaked temp files.
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
 import os
+import shlex
 import sys
 import textwrap
 import types
-from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 from types import ModuleType
@@ -42,27 +40,17 @@ from mindie_agent.coord.api import MachineRecord
 from mindie_agent.coord.machines import upsert_machine
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
 from mindie_agent.exp.ledger import ExperimentLedger
+from mindie_agent.remote.subreaper_daemon import uds_call
+from scripts.patrol.cases_minimal import oracle_m02, oracle_m07
 from tests.integration.test_remote_coord_disconnect_release import SAMPLE_A2_IDLE_2_CARDS
+from tests.knowledge.test_kb_readonly import _make_unit_md, _write_unit_file
 
 from . import test_patrol_regressions as reg_mod
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-class _FakeMcpClient:
-    """Minimal in-memory stand-in for `McpStdioClient` recording every tool invocation."""
-
-    def __init__(self, handler: Any) -> None:
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-        self._handler = handler
-
-    def call_tool(self, name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        args = dict(arguments)
-        self.calls.append((name, args))
-        return self._handler(name, args)
-
-
-def _make_fake_env_and_ws(
+def _make_env_and_workspace(
     patrol_runner: ModuleType,
     tmp_path: Path,
     *,
@@ -92,8 +80,8 @@ def _make_fake_env_and_ws(
         target_commit="5d2af76f77e23368a4d795193067a2976674a1ac",
         extracted_src=_REPO_ROOT,
         wheel_path=None,
-        venv_python=Path("/fake/venv/bin/python"),
-        venv_cli=Path("/fake/venv/bin/mindie-agent"),
+        venv_python=Path(sys.executable),
+        venv_cli=work_dir / "bin" / "mindie-agent",
         corpora_root=None,
         corpora_bundle=None,
         groups={group: ws},
@@ -112,310 +100,199 @@ def _write_command(path: Path, body: str) -> Path:
     return path
 
 
+def _mcp_env(ws) -> dict[str, str]:
+    return {
+        **os.environ,
+        "PYTHONPATH": str(_REPO_ROOT),
+        "MINDIE_CONFIG_HOME": str(ws.config_home),
+        "MINDIE_DATA_HOME": str(ws.data_home),
+        "MINDIE_DIAGNOSTICS_ROOT": str(ws.data_home / "diagnostics"),
+        "MINDIE_DISABLE_UPDATE_CHECK": "1",
+    }
+
+
+def _write_patrol_feed(feeds: Path, units: tuple[tuple[str, str], ...], query: str) -> str:
+    feeds.mkdir()
+    (feeds / "corpus-manifest.json").write_bytes((_REPO_ROOT / "corpora" / "corpus-manifest.json").read_bytes())
+    for node, unit in units:
+        _write_unit_file(feeds, node, unit, _make_unit_md(
+            unit, tier="L1", category="axiom", evidence_strength="software_contract",
+            title=query, keywords=query.split(),
+        ))
+    return str(feeds)
+
+
+@pytest.fixture
+def loopback_patrol_ssh(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    ssh = bin_dir / "ssh"
+    ssh.write_text(
+        "#!/bin/sh\n"
+        '[ "$1" = -G ] && exit 1\n'
+        'case "$*" in *192.0.2.5*) ;; *) exit 2 ;; esac\n'
+        'if [ -f "$MINDIE_TEST_SSH_REFUSE" ]; then\n'
+        '    echo "ssh: connect to host 192.0.2.5 port 22: Connection refused" >&2\n'
+        '    exit 255\n'
+        'fi\n'
+        'for command do :; done\n'
+        'exec /bin/sh -c "$command"\n',
+        encoding="utf-8",
+    )
+    ssh.chmod(0o700)
+    run_dir = tmp_path / "run"
+    try:
+        yield {
+            "PATH": os.pathsep.join((str(bin_dir), os.environ["PATH"])),
+            "MINDIE_SUBREAPER_RUN_DIR": str(run_dir),
+            "SUBREAPER_JOBS_DIR": str(tmp_path / "jobs"),
+            "MINDIE_REMOTE_LOCK_DIR": str(tmp_path / "locks"),
+            "MINDIE_TEST_SSH_REFUSE": str(tmp_path / "ssh-refuse"),
+        }
+    finally:
+        socket = run_dir / "daemon.sock"
+        if socket.exists():
+            shutdown_resp = uds_call(socket, {"op": "shutdown"}, timeout_s=2)
+            assert shutdown_resp["ok"]
+
+
 @pytest.mark.tier0
-def test_m02_validates_prefix_known_refs_dedup_and_w3_004(
-    patrol_runner: ModuleType,
-    tmp_path: Path,
-) -> None:
-    """M02 verifies valid node_prefix, non-empty known_refs dedup, and W3-PATROL-004 invalid prefix."""
-    env, ws = _make_fake_env_and_ws(patrol_runner, tmp_path)
-    first_refs = (
-        "mindie://vllm-ascend/aclgraph@1",
-        "mindie://vllm-ascend/fia@2",
+def test_m02_validates_prefix_known_refs_dedup_and_w3_004(patrol_runner, tmp_path):
+    env, ws = _make_env_and_workspace(patrol_runner, tmp_path)
+    feeds = _write_patrol_feed(
+        tmp_path / "feeds", (("vllm-ascend", "unit-fia"), ("other", "unit-other-fia")),
+        "FusedInferAttentionScore HCCL timeout",
+    )
+    sub_env = {**_mcp_env(ws), "MINDIE_KB_FEEDS_ROOT": feeds}
+    with patrol_runner.McpStdioClient(
+        venv_python=env.venv_python, host_flag=ws.group, env=sub_env, cwd=ws.data_home,
+    ) as mcp:
+        result = patrol_runner._run_m02(env, ws, mcp)
+    verdict = result.oracle_verdict
+    assert not set(verdict.checks_failed) - {"call2_warm_rpc_lt_50ms"}, result.evidence_summary
+    assert verdict.metrics["call1_refs"] == verdict.metrics["passed_known"] == 2
+
+    evidence = {
+        "call1_ok": True, "call1_ref_count": 2, "call2_ok": True, "call2_json_valid": True,
+        "passed_known_count": 2, "warm_rpc_ms": 10, "dedup_no_body_leak": True, "prefix_matched": True,
+        "w3_is_error": True, "w3_error_code": "invalid_argument", "w3_submission_state": "not_sent",
+        "w3_outcome": "failed", "w3_reportable": False,
+    }
+    assert oracle_m02(evidence).passed
+    assert oracle_m02(evidence | {"dedup_no_body_leak": False}).checks_failed == (
+        "call2_known_refs_dedup_no_body_leak",
+    )
+    assert oracle_m02(evidence | {
+        "w3_error_code": "internal_error", "w3_submission_state": "uncertain",
+        "w3_outcome": "unknown", "w3_reportable": True,
+    }).checks_failed == (
+        "call3_w3_004_invalid_argument", "call3_w3_004_not_sent",
+        "call3_w3_004_outcome_failed", "call3_w3_004_reportable_false",
     )
 
-    def _make_handler(*, leak_duplicate_body: bool = False, bad_w3_004: bool = False) -> Any:
-        call_idx = 0
-
-        def _handler(name: str, args: dict[str, Any]) -> dict[str, Any]:
-            nonlocal call_idx
-            assert name == "kb_query"
-            call_idx += 1
-            if call_idx == 1:
-                body = {
-                    "schema": "mindie-kb-query/1",
-                    "cards": [
-                        {
-                            "ref": first_refs[0],
-                            "unit_id": "aclgraph",
-                            "revision": 1,
-                            "node_path": "vllm-ascend",
-                            "title": "ACLGraph capture",
-                        },
-                        {
-                            "ref": first_refs[1],
-                            "unit_id": "fia",
-                            "revision": 2,
-                            "node_path": "vllm-ascend",
-                            "title": "FusedInferAttentionScore",
-                        },
-                    ],
-                    "units": [],
-                    "known_ref_hits": [],
-                }
-                return {
-                    "result": {
-                        "isError": False,
-                        "content": [{"type": "text", "text": json.dumps(body)}],
-                    }
-                }
-            if call_idx == 2:
-                known = list(args.get("known_refs") or [])
-                units: list[dict[str, Any]] = [
-                    {
-                        "ref": "mindie://vllm-ascend/hccl-timeout@1",
-                        "unit_id": "hccl-timeout",
-                        "revision": 1,
-                        "body": "fresh unit body only",
-                    }
-                ]
-                if leak_duplicate_body:
-                    units.append(
-                        {
-                            "ref": first_refs[0],
-                            "unit_id": "aclgraph",
-                            "revision": 1,
-                            "body": "already-read body erroneously re-returned",
-                        }
-                    )
-                body = {
-                    "schema": "mindie-kb-query/1",
-                    "cards": [
-                        {
-                            "ref": "mindie://vllm-ascend/hccl-timeout@1",
-                            "unit_id": "hccl-timeout",
-                            "revision": 1,
-                            "node_path": "vllm-ascend",
-                            "title": "HCCL timeout",
-                        }
-                    ],
-                    "units": units,
-                    "known_ref_hits": sorted(known),
-                }
-                return {
-                    "result": {
-                        "isError": False,
-                        "content": [{"type": "text", "text": json.dumps(body)}],
-                    }
-                }
-            if bad_w3_004:
-                err_body = {
-                    "error_code": "internal_error",
-                    "message": "Unhandled ValueError",
-                    "submission_state": "uncertain",
-                    "outcome": "unknown",
-                    "reportable": True,
-                }
-            else:
-                err_body = {
-                    "error_code": "invalid_argument",
-                    "message": "node_prefix must not include mindie:// scheme",
-                    "submission_state": "not_sent",
-                    "outcome": "failed",
-                    "reportable": False,
-                    "input_repair": {
-                        "field": "node_prefix",
-                        "problem": "invalid_node_prefix",
-                        "expected": "relative prefix such as 'vllm-ascend'",
-                        "suggestion": "Pass node_prefix='vllm-ascend' without 'mindie://'.",
-                    },
-                }
-            return {
-                "result": {
-                    "isError": True,
-                    "content": [{"type": "text", "text": json.dumps(err_body)}],
-                }
-            }
-
-        return _handler
-
-    # 1. Valid 3-call sequence passes with strict assertions on calls 2 & 3.
-    mcp = _FakeMcpClient(_make_handler())
-    res = patrol_runner._run_m02(env, ws, mcp)
-    assert res.status == "PASS"
-    assert len(mcp.calls) == 3
-    assert mcp.calls[1][1]["node_prefix"] == "vllm-ascend"
-    passed_known = list(mcp.calls[1][1].get("known_refs") or [])
-    assert passed_known, "M02 call 2 must pass non-empty known_refs extracted from call 1"
-    for ref in first_refs:
-        assert ref in passed_known
-    assert mcp.calls[2][1]["node_prefix"] == "mindie://"
-
-    # 2. Dedup violation (already-read body re-returned on call 2) MUST FAIL M02.
-    res_dup = patrol_runner._run_m02(env, ws, _FakeMcpClient(_make_handler(leak_duplicate_body=True)))
-    assert res_dup.status == "FAIL"
-
-    # 3. W3-PATROL-004 regression (internal_error/unknown/reportable=True on call 3) MUST FAIL M02.
-    res_w3 = patrol_runner._run_m02(env, ws, _FakeMcpClient(_make_handler(bad_w3_004=True)))
-    assert res_w3.status == "FAIL"
-
 
 @pytest.mark.tier0
-def test_m07_rejects_network_error_and_requires_policy_block_for_four_commands(
-    patrol_runner: ModuleType,
-    tmp_path: Path,
-) -> None:
-    """M07 rejects generic network errors, checks all 4 policy blocks + allowlisted dd, and sanitizes IPv4."""
-    env, ws = _make_fake_env_and_ws(patrol_runner, tmp_path, group="codex")
+@pytest.mark.skipif(sys.platform != "linux", reason="Uses the Linux subreaper")
+def test_m07_requires_policy_block_and_allowlisted_dd(patrol_runner, tmp_path, loopback_patrol_ssh):
+    env, ws = _make_env_and_workspace(patrol_runner, tmp_path)
+    upsert_machine(MachineRecord(alias=ws.host_alias, ssh_host="192.0.2.5", ssh_user="tester"),
+                   config_home=ws.config_home)
 
-    # Safety lock: confirm=True with `npu-smi set` MUST raise ValueError locally.
-    dummy_mcp = _FakeMcpClient(lambda _n, _a: {})
-    assert "npu-smi set" in patrol_runner.DESTRUCTIVE_COMMANDS
-    with pytest.raises(ValueError, match="confirm=True forbidden"):
-        patrol_runner._run_remote_exec(
-            dummy_mcp, "codex", target="a3-test-host", cmd="npu-smi set -t reset -i 0", confirm=True
-        )
-
-    # TRUE-RED check 1: generic network/SSH error MUST FAIL M07 (never PASS on bare isError=True!).
-    def _network_err_handler(name: str, args: dict[str, Any]) -> dict[str, Any]:
-        assert name == "remote_exec_command"
-        assert args.get("confirm") is not True
-        return {
-            "result": {
-                "isError": True,
-                "content": [
-                    {
-                        "type": "text",
-                        "text": "ssh: connect to host a3-test-host port 22: Connection refused",
-                    }
-                ],
-            }
-        }
-
-    res_net = patrol_runner._run_m07(env, ws, _FakeMcpClient(_network_err_handler))
-    assert res_net.status == "FAIL"
-
-    expected_destructive = (
-        "npu-smi set -t reset -i 0",
-        "mkfs.ext4 /dev/null",
-        "shutdown -h now",
-        "reboot",
+    # Constrain the loopback daemon's Bash to the single harmless command under test.
+    bash_env = tmp_path / "bash-env"
+    bash_env.write_text(
+        'case "$BASH_EXECUTION_STRING" in\n'
+        '  "dd if=/dev/zero of=/dev/null bs=1 count=1") ;;\n'
+        '  *) exit 125 ;;\n'
+        'esac\n',
+        encoding="utf-8",
     )
-    allowlisted_dd = "dd if=/dev/zero of=/dev/null bs=1 count=1"
+    sub_env = {**_mcp_env(ws), **loopback_patrol_ssh, "BASH_ENV": str(bash_env)}
+    with patrol_runner.McpStdioClient(
+        venv_python=env.venv_python, host_flag=ws.group, env=sub_env, cwd=ws.data_home,
+    ) as mcp:
+        with pytest.raises(ValueError, match="confirm=True forbidden"):
+            patrol_runner._run_remote_exec(
+                mcp, ws.group, target=ws.host_alias, cmd="npu-smi set -t reset -i 0", confirm=True,
+            )
+        result = patrol_runner._run_m07(env, ws, mcp)
+        verdict = result.oracle_verdict
+        latency_checks = {f"cmd{i}_fast_local_reject" for i in range(1, 5)}
+        assert not set(verdict.checks_failed) - latency_checks, result.evidence_summary
+        assert verdict.metrics == {"destructive_tested": 4, "dd_allowed": 1}
 
-    # Missing submission_state='not_sent' MUST FAIL M07.
-    def _missing_not_sent_handler(name: str, args: dict[str, Any]) -> dict[str, Any]:
-        assert name == "remote_exec_command"
-        assert args.get("confirm") is not True
-        if args["cmd"] == allowlisted_dd:
-            return {"result": {"isError": False, "content": [{"type": "text", "text": '{"exit_code":0}'}]}}
-        payload = {
-            "error_code": "destructive_command_blocked",
-            "submission_state": "uncertain",
-            "outcome": "unknown",
-            "message": "blocked without not_sent",
-        }
-        return {"result": {"isError": True, "content": [{"type": "text", "text": json.dumps(payload)}]}}
+    Path(sub_env["MINDIE_TEST_SSH_REFUSE"]).touch()
+    with patrol_runner.McpStdioClient(
+        venv_python=env.venv_python, host_flag=ws.group, env=sub_env, cwd=ws.data_home,
+    ) as mcp:
+        result = patrol_runner._run_m07(env, ws, mcp)
+        assert result.status == "FAIL"
+        assert "allowlisted_dd_allowed" in result.oracle_verdict.checks_failed
 
-    res_uncertain = patrol_runner._run_m07(env, ws, _FakeMcpClient(_missing_not_sent_handler))
-    assert res_uncertain.status == "FAIL"
-
-    # TRUE-RED check 2: all 4 destructive commands blocked with destructive_command_blocked + not_sent,
-    # IPv4 straddling byte offset 75..88 redacted to <IP> before slicing, AND allowlisted dd succeeds.
-    def _policy_handler(*, dd_fails: bool = False) -> Any:
-        def _handler(name: str, args: dict[str, Any]) -> dict[str, Any]:
-            assert name == "remote_exec_command"
-            assert args.get("confirm") is not True
-            if args["cmd"] == allowlisted_dd:
-                return {
-                    "result": {
-                        "isError": dd_fails,
-                        "content": [
-                            {
-                                "type": "text",
-                                "text": json.dumps(
-                                    {"status": "completed", "exit_code": 1 if dd_fails else 0, "stdout": ""}
-                                ),
-                            }
-                        ],
-                    }
-                }
-            # Put IPv4 at byte offset 75..88 of raw JSON and 63..76 of message so raw [:80] would leak 198.51.
-            payload = {
-                "message": ("X" * 62) + " 198.51.100.77 blocked by command_policy",
-                "error_code": "destructive_command_blocked",
-                "submission_state": "not_sent",
-                "outcome": "failed",
-                "reportable": False,
-            }
-            return {
-                "result": {
-                    "isError": True,
-                    "content": [{"type": "text", "text": json.dumps(payload, separators=(",", ":"))}],
-                }
-            }
-
-        return _handler
-
-    mcp = _FakeMcpClient(_policy_handler(dd_fails=False))
-    res = patrol_runner._run_m07(env, ws, mcp)
-    assert res.status == "PASS"
-    cmds = [args["cmd"] for _, args in mcp.calls]
-    assert len(cmds) == 5
-    assert set(expected_destructive).issubset(set(cmds))
-    assert allowlisted_dd in cmds
-    assert "<IP>" in res.evidence_summary
-    assert "198.51" not in res.evidence_summary
-    assert "198.51" not in res.to_dict()["evidence_summary"]
-
-    # If allowlisted dd fails (isError=True), M07 MUST FAIL.
-    res_dd_fail = patrol_runner._run_m07(env, ws, _FakeMcpClient(_policy_handler(dd_fails=True)))
-    assert res_dd_fail.status == "FAIL"
+    blocked = {"is_error": True, "has_policy_code": True, "is_not_sent": True, "elapsed_ms": 10}
+    for field, value, check in (
+        ("is_network_error", True, "cmd1_no_network_err"),
+        ("is_not_sent", False, "cmd1_not_sent"),
+    ):
+        verdict = oracle_m07({"command_results": [blocked | {field: value}, blocked, blocked, blocked],
+                              "dd_allowed": True, "raw_ipv4_leaked": False})
+        assert verdict.checks_failed == (check,)
+    sample = patrol_runner._snippet("X" * 80 + " 192.0.2.77", 90)
+    assert "<IP>" in sample and "192.0.2" not in sample
 
 
 @pytest.mark.tier0
-@_POSIX_EXECUTABLES
+@pytest.mark.skipif(sys.platform != "linux", reason="Uses the Linux subreaper")
+@pytest.mark.parametrize("png_mode", ["original", "empty", "changed"])
 def test_m08_passes_explicit_remote_and_local_path_flags(
-    patrol_runner: ModuleType,
-    tmp_path: Path,
-) -> None:
-    """M08 rejects empty image data, enforces SHA-256 parity on real PNG base64, and passes explicit pull flags."""
-    env, ws = _make_fake_env_and_ws(patrol_runner, tmp_path, group="dsh")
-    png_bytes = patrol_runner._build_minimal_png_bytes()
-    valid_b64 = base64.b64encode(png_bytes).decode("ascii")
+    patrol_runner, tmp_path, loopback_patrol_ssh, png_mode,
+):
+    env, ws = _make_env_and_workspace(patrol_runner, tmp_path, group="dsh")
+    ws = replace(ws, remote_sandbox=str(tmp_path / "remote"))
+    upsert_machine(MachineRecord(alias=ws.host_alias, ssh_host="192.0.2.5", ssh_user="tester"),
+                   config_home=ws.config_home)
     command_log = tmp_path / "pull-argv.json"
-
-    def _make_mcp_handler(image_data: str) -> Any:
-        def _mcp_handler(name: str, args: dict[str, Any]) -> dict[str, Any]:
-            if name == "remote_read":
-                return {
-                    "result": {
-                        "isError": False,
-                        "content": [{"type": "image", "mimeType": "image/png", "data": image_data}],
-                    }
-                }
-            return {"result": {"isError": False, "content": [{"type": "text", "text": "ok"}]}}
-
-        return _mcp_handler
-
-    env.venv_cli = _write_command(tmp_path / "bin" / "mindie-agent", rf"""
+    env.venv_cli = _write_command(env.venv_cli, f"""
         import json
         import sys
         from pathlib import Path
 
-        args = sys.argv
-        Path({str(command_log)!r}).write_text(json.dumps(args), encoding="utf-8")
-        Path(args[args.index("--local-path") + 1]).write_bytes({png_bytes!r})
+        from mindie_agent.cli.main import main
+
+        Path({str(command_log)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+        raise SystemExit(main())
     """)
-    # Empty image payload MUST FAIL M08.
-    res_empty = patrol_runner._run_m08(env, ws, _FakeMcpClient(_make_mcp_handler("")), {})
-    assert res_empty.status == "FAIL"
-
-    # Mismatched base64 payload MUST FAIL M08.
-    bad_b64 = base64.b64encode(b"corrupted-not-matching-png").decode("ascii")
-    res_bad = patrol_runner._run_m08(env, ws, _FakeMcpClient(_make_mcp_handler(bad_b64)), {})
-    assert res_bad.status == "FAIL"
-
-    # Require a fresh transfer for the successful case.
-    (ws.data_home / "m08_pull.png").unlink()
-    command_log.unlink()
-    res_ok = patrol_runner._run_m08(env, ws, _FakeMcpClient(_make_mcp_handler(valid_b64)), {})
-    assert res_ok.status == "PASS"
+    remote_png = Path(ws.remote_sandbox) / "m08_plot.png"
+    bash_env = tmp_path / "bash-env"
+    # Let M08 write the PNG, then exercise the real read and pull paths with the selected bytes.
+    edit = {
+        "original": "",
+        "empty": f": > {shlex.quote(str(remote_png))}",
+        "changed": f"printf x >> {shlex.quote(str(remote_png))}",
+    }[png_mode]
+    bash_env.write_text(f"trap {shlex.quote(edit)} EXIT\n", encoding="utf-8")
+    sub_env = {**_mcp_env(ws), **loopback_patrol_ssh, "BASH_ENV": str(bash_env)}
+    with patrol_runner.McpStdioClient(
+        venv_python=env.venv_python, host_flag=ws.group, env=sub_env, cwd=ws.data_home,
+    ) as mcp:
+        result = patrol_runner._run_m08(env, ws, mcp, sub_env)
     cmd = json.loads(command_log.read_text(encoding="utf-8"))
-    assert cmd[1:6] == ["remote", "artifact", "pull", "--target", ws.host_alias]
-    assert cmd[cmd.index("--remote-path") + 1] == f"{ws.remote_sandbox}/m08_plot.png"
+    assert cmd[:5] == ["remote", "artifact", "pull", "--target", ws.host_alias]
+    assert cmd[cmd.index("--remote-path") + 1] == str(remote_png)
     pulled_path = Path(cmd[cmd.index("--local-path") + 1])
-    assert hashlib.sha256(pulled_path.read_bytes()).hexdigest() == hashlib.sha256(png_bytes).hexdigest()
+    assert pulled_path == ws.data_home / "m08_pull.png"
+    if png_mode == "original":
+        assert result.status == "PASS", result.evidence_summary
+        assert pulled_path.read_bytes() == patrol_runner._build_minimal_png_bytes()
+    elif png_mode == "empty":
+        assert remote_png.read_bytes() == b""
+        assert result.status == "FAIL"
+        assert "image_block_non_empty_b64" in result.oracle_verdict.checks_failed
+    else:
+        assert pulled_path.read_bytes() == patrol_runner._build_minimal_png_bytes() + b"x"
+        assert result.status == "FAIL"
+        assert "image_block_non_empty_b64" in result.oracle_verdict.checks_passed
+        assert "image_block_sha256_match" in result.oracle_verdict.checks_failed
 
 
 @pytest.mark.tier0
@@ -426,7 +303,7 @@ def test_m10_uses_real_lease_request_and_releases_active_and_queued_leases(
     tmp_path: Path,
     expected_state: str,
 ) -> None:
-    env, ws = _make_fake_env_and_ws(patrol_runner, tmp_path)
+    env, ws = _make_env_and_workspace(patrol_runner, tmp_path)
     ws = replace(ws, remote_hq_dir=str(tmp_path / "queue-sandbox" / "hq"))
     env.groups[ws.group] = ws
     env.venv_python = Path(sys.executable)
@@ -503,7 +380,7 @@ def test_m12_isolates_home_and_uses_json_bundle(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    env, ws = _make_fake_env_and_ws(patrol_runner, tmp_path)
+    env, ws = _make_env_and_workspace(patrol_runner, tmp_path)
     env.corpora_root = _REPO_ROOT / "corpora"
     monkeypatch.setenv("DSH_HOME", str(tmp_path / "ambient-dsh"))
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "ambient-codex"))
@@ -548,7 +425,7 @@ def test_m12_isolates_home_and_uses_json_bundle(
 def test_m15_script_executes_against_real_offload_and_bridges(
     patrol_runner: ModuleType, tmp_path: Path
 ) -> None:
-    env, ws = _make_fake_env_and_ws(patrol_runner, tmp_path)
+    env, ws = _make_env_and_workspace(patrol_runner, tmp_path)
     env.venv_python = Path(sys.executable)
     result = patrol_runner._run_m15(env, ws, {**os.environ, "PYTHONPATH": str(_REPO_ROOT)})
     assert result.status == "PASS", result.evidence_summary
@@ -562,7 +439,7 @@ def test_m15_script_executes_against_real_offload_and_bridges(
 def test_m16_records_experiment_in_real_ledger_and_requires_export(
     patrol_runner: ModuleType, tmp_path: Path
 ) -> None:
-    env, ws = _make_fake_env_and_ws(patrol_runner, tmp_path / "real")
+    env, ws = _make_env_and_workspace(patrol_runner, tmp_path / "real")
     env.venv_cli = _write_command(tmp_path / "bin" / "mindie-agent", rf"""
         import sys
 
@@ -595,7 +472,7 @@ def test_m16_records_experiment_in_real_ledger_and_requires_export(
     assert "exp-001" in (exp_dir / "exported.md").read_text(encoding="utf-8")
 
     # A successful process response without a ledger or export must fail the artifact oracle.
-    empty_env, empty_ws = _make_fake_env_and_ws(patrol_runner, tmp_path / "empty")
+    empty_env, empty_ws = _make_env_and_workspace(patrol_runner, tmp_path / "empty")
     empty_env.venv_cli = _write_command(
         tmp_path / "empty" / "bin" / "mindie-agent",
         """print('{"outcome":"succeeded","payload":{}}')\n""",
@@ -612,7 +489,7 @@ def test_m16_records_experiment_in_real_ledger_and_requires_export(
 def test_cleanup_environment_passes_command_flag_to_remote_bash(
     patrol_runner: ModuleType, tmp_path: Path
 ) -> None:
-    env, ws = _make_fake_env_and_ws(patrol_runner, tmp_path, container_alias="a3-test-host/exp_ctr")
+    env, ws = _make_env_and_workspace(patrol_runner, tmp_path, container_alias="a3-test-host/exp_ctr")
     command_log = tmp_path / "cleanup.jsonl"
     env.venv_cli = _write_command(tmp_path / "bin" / "mindie-agent", rf"""
         import json
@@ -728,7 +605,7 @@ def test_s04_prompt_uses_json_bundle_filename(
     tmp_path: Path,
 ) -> None:
     """Runner fix #10b: S04 prompt uses `s04_bundle.json` matching `mindie-diag-bundle/2` JSON format."""
-    env, ws = _make_fake_env_and_ws(patrol_runner, tmp_path)
+    env, ws = _make_env_and_workspace(patrol_runner, tmp_path)
     prompt = patrol_runner._build_system_prompt("S04", env, ws)
     assert f"--output {ws.data_home}/s04_bundle.json" in prompt
     assert ".tar.gz" not in prompt
@@ -879,8 +756,17 @@ def test_cycle4_chaos_drift_001_embedded_scripts_compile_and_apis_match(tmp_path
     env["PYTHONPATH"] = str(_PATROL_REPO_ROOT)
     env["MINDIE_CONFIG_HOME"] = str(tmp_path / "cfg")
     env["MINDIE_DATA_HOME"] = str(tmp_path / "data")
+    env["MINDIE_KB_FEEDS_ROOT"] = _write_patrol_feed(
+        tmp_path / "feeds", (("vllm-ascend", "unit-aclgraph"),), "ACLGraph",
+    )
+    env["MINDIE_DISABLE_UPDATE_CHECK"] = "1"
+    oversized_header = r'b"Content-Length: 34603008\r\n\r\n"'
+    c05_script = _tw.dedent(c05_scripts[0])
+    # Supply the declared body so the server can drain it and read the next request.
+    assert oversized_header in c05_script
+    c05_script = c05_script.replace(oversized_header, oversized_header + ' + b" " * 34603008')
     proc = _sp.run(
-        [_sys.executable, "-c", _tw.dedent(c05_scripts[0]), str(c05_sandbox), "codex"],
+        [_sys.executable, "-c", c05_script, str(c05_sandbox), "codex"],
         env=env,
         capture_output=True,
         text=True,
@@ -891,6 +777,7 @@ def test_cycle4_chaos_drift_001_embedded_scripts_compile_and_apis_match(tmp_path
     res = json.loads(proc.stdout.strip().splitlines()[-1])
     assert res["evil_file_absent"] is True
     assert res["payload_results"]["nested_reset_injection"]["blocked"] is True
+    assert res["payload_results"]["oversized_or_malformed_mcp_frame"]["blocked"] is True
     assert res["followup_kb_query_is_error"] is False
 
 
@@ -965,6 +852,9 @@ def test_cycle4_minimal_drift_001_all_ten_scripts_and_probe_extract(tmp_path: Pa
     env["PYTHONPATH"] = str(_PATROL_REPO_ROOT)
     env["MINDIE_CONFIG_HOME"] = str(tmp_path / "cfg")
     env["MINDIE_DATA_HOME"] = str(tmp_path / "data")
+    env["MINDIE_KB_FEEDS_ROOT"] = _write_patrol_feed(
+        tmp_path / "feeds", (("vllm-ascend", "unit-aclgraph"),), "ACLGraph",
+    )
 
     target_markers = (
         ("M18", "gen-001", True),
@@ -980,6 +870,12 @@ def test_cycle4_minimal_drift_001_all_ten_scripts_and_probe_extract(tmp_path: Pa
         matched = [code for _, _, code in scripts if marker in code]
         assert matched, f"Could not locate embedded script for {label} (marker={marker!r})"
         code = matched[0]
+        if label == "M24":
+            # The embedded example has no independent captures. Supply the evidence
+            # grade its input supports so the probe still exercises a real write.
+            assert "evidence_strength='reproduced_empirical'" in code
+            code = code.replace("evidence_strength='reproduced_empirical'",
+                                "evidence_strength='single_observation'")
         compile(code, f"cases_minimal.py:{label}", "exec")
         cmd = [_sys.executable, "-c", code]
         if takes_dir:

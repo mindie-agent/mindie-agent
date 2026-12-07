@@ -19,10 +19,15 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import replace
-from threading import Lock
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Literal, NotRequired, TypeAlias, TypedDict, TypeGuard, Unpack
 
+from mindie_agent.core.memo_scope import ScopedMemo, memoized_operation
+from mindie_agent.sim.coverage import _ModelCoverage
+from mindie_agent.sim.ir.total_values import JsonObject
+from mindie_agent.sim.prediction.body_defaults import BodySelection, TargetGraphSet
 from mindie_agent.sim.prediction.structure import parse_case
+from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 
 from .frontend.body_spec import (
@@ -30,6 +35,7 @@ from .frontend.body_spec import (
     describe_included_components,
     physical_global_ranks,
 )
+from .graph_analysis import _GraphResult
 
 _RMSNORM_OPS_PER_ELEMENT = 5
 _HC_AFFINE_OPS_PER_ELEMENT = 5
@@ -43,116 +49,191 @@ _RESIDUAL_SOFTMAX_OPS_PER_ELEMENT = 5
 _FP32_BYTES = 4
 FINAL_LAYER = -1
 
-# Qwen4Exp's Ascend HC kernels are not yet in structure_groups' source
-# registry; this release consumes the local worktree source directly.
-_QWEN4_HC_SOURCE = {
-    "repository": "vllm-ascend",
-    "base_revision": "175ef4d49c2072f9233619636f0309f4f88b4e2c",
-    "source_state": "local_worktree",
-    "sha256": "28c6c8c6f26ff6c92023334eaed86d3c8606200dd27a67446cef1d624a0c1f91",
-    "path": "vllm_ascend/ops/triton/qwen4_exp/hc.py",
-    "scope": "independent_source_semantics; not_capture_binary_identity",
-}
+if TYPE_CHECKING:
+    from mindie_agent.sim.primitives.schema import PrimitiveTable
+
+    from .evaluation import ExecutionProgramSelection, ReportValue
+    from .execution.decode_probe import _ProbeValue
+    from .execution.dispatch import _Lower
+    from .frontend.driver import Frontend
+    from .operator_analysis import ModelGraphSet
+    from .program.binding import Recipe
+    from .program.primitives import PrimitiveStore
+
+    _CaseInput: TypeAlias = Case | Mapping[str, ReportValue]
+    _Recipes: TypeAlias = ExecutionProgramSelection | Mapping[str, Recipe]
+
+_SequenceCounts = int | list[int] | tuple[int, ...]
+_Components = dict[str, str | int | None]
 
 
-_GRAPH_CACHE: dict = {}
-_GRAPH_CACHE_LOCK = Lock()
+class _BodyOptions(TypedDict, total=False):
+    phase: str
+    tokens: int
+    context: int
+    sequences: _SequenceCounts
+    scope: str
+    recipes: _Recipes | None
+    primitives: PrimitiveStore | None
+    event_limit: int
+    compact: bool
+    padded_idle: bool
+    primitive_table: PrimitiveTable | Literal[False] | None
 
 
-def _freeze_key(value):
-    if isinstance(value, Mapping):
-        return tuple(sorted((k, _freeze_key(v)) for k, v in value.items()))
-    if isinstance(value, (list, tuple)):
-        return tuple(_freeze_key(v) for v in value)
-    return value
+class _BodyGeometry(TypedDict):
+    phase: str
+    tokens_per_sequence: int
+    context_tokens: int
+    sequences_per_replica: _SequenceCounts
+    participating_replicas: list[int]
+    sequences_by_replica: dict[int, int]
+    valid_query_tokens_by_replica: dict[int, int]
+    graph_query_tokens_by_replica: dict[int, int]
+    graph_query_tokens: int
+    padded_query_tokens_by_replica: dict[int, int]
+    physical_global_rank_basis: str
+    physical_global_ranks_by_replica: dict[int, tuple[int, ...]]
+    padding_basis: str
+    valid_query_tokens: int
+    padded_query_tokens: int
 
 
-def _declaration_key(case, geometry):
+class _BodyReport(_GraphResult, total=False):
+    status: str
+    scope: str
+    production_entry: str
+    body_forward_ms: float
+    metric_boundary: str
+    included_components: _Components
+    geometry: _BodyGeometry
+    routing: JsonObject
+    default_mechanisms: BodySelection
+    capacity: dict[str, _ProbeValue]
+    boundary_details: Mapping[str, str | list[str]]
+
+
+class _PdBodyHead(TypedDict):
+    schema: str
+    status: str
+    scope: str
+    deployment: str
+    production_entry: NotRequired[str]
+
+
+class _PdBodyReport(_ModelCoverage, _PdBodyHead):
+    metric_boundary: str
+    included_components: dict[str, _Components]
+    body_forward_ms: dict[str, float]
+    pools: dict[str, _BodyReport]
+
+
+@dataclass(frozen=True, slots=True)
+class _GraphGeometry:
+    phase: str
+    tokens: int
+    context: int
+    sequences: int | tuple[int, ...]
+    scope: str
+    defaults: bool
+    padded_idle: bool
+
+
+_GRAPH_CACHE: ScopedMemo[tuple[str, _GraphGeometry], tuple[Case, TargetGraphSet | ModelGraphSet]] = ScopedMemo()
+
+
+def _declaration_key(case: _CaseInput, geometry: _GraphGeometry) -> tuple[str, _GraphGeometry]:
     if isinstance(case, Mapping):
-        payload = json.dumps(case, sort_keys=True, default=repr,
-                             ensure_ascii=False)
+        payload = json.dumps(case, sort_keys=True, default=repr, ensure_ascii=False)
     else:
         payload = repr(case)
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    return digest, _freeze_key(geometry)
+    return digest, geometry
 
 
-def _declared_graphs(case, *, phase, tokens, context, sequences, scope,
-                     apply_body_defaults, padded_idle):
-    key = _declaration_key(case, {
-        "phase": phase, "tokens": tokens, "context": context,
-        "sequences": sequences, "scope": scope,
-        "defaults": apply_body_defaults, "padded_idle": padded_idle})
-    with _GRAPH_CACHE_LOCK:
-        cached = _GRAPH_CACHE.get(key)
-        if cached is not None:
-            return cached
+def _declared_graphs(
+    case: _CaseInput, *, phase: str, tokens: int, context: int, sequences: _SequenceCounts,
+    scope: str, apply_body_defaults: bool, padded_idle: bool,
+) -> tuple[Case, TargetGraphSet | ModelGraphSet]:
+    graph_cache = _GRAPH_CACHE.table()
+    key = _declaration_key(case, _GraphGeometry(
+        phase, tokens, context, tuple(sequences) if isinstance(sequences, list) else sequences,
+        scope, apply_body_defaults, padded_idle,
+    ))
+    if (cached := graph_cache.get(key)) is not None:
+        return cached
     parsed = parse_case(case)
     from mindie_agent.sim.prediction.operator_analysis import target_graphs
     graphs = target_graphs(
         parsed, phase=phase, tokens=tokens, context=context,
         sequences=sequences, scope=scope,
         apply_body_defaults=apply_body_defaults, padded_idle=padded_idle)
-    with _GRAPH_CACHE_LOCK:
-        cached = _GRAPH_CACHE.get(key)
-        if cached is not None:
-            return cached
-        while len(_GRAPH_CACHE) >= _GRAPH_CACHE_LIMIT:
-            _GRAPH_CACHE.pop(next(iter(_GRAPH_CACHE)))
-        _GRAPH_CACHE[key] = (parsed, graphs)
-        return parsed, graphs
+    if len(graph_cache) >= _GRAPH_CACHE_LIMIT:
+        graph_cache.pop(next(iter(graph_cache)))
+    graph_cache[key] = (parsed, graphs)
+    return parsed, graphs
 
 
-def body_forward(case, *, phase="decode", tokens=1, context=0, sequences=1,
-                 scope="body", recipes=None, primitives=None, event_limit=0, compact=False,
-                 padded_idle=False, primitive_table=None):
+@memoized_operation
+def body_forward(
+    case: _CaseInput, *, phase: str = "decode", tokens: int = 1, context: int = 0,
+    sequences: _SequenceCounts = 1, scope: str = "body", recipes: _Recipes | None = None,
+    primitives: PrimitiveStore | None = None, event_limit: int = 0, compact: bool = False,
+    padded_idle: bool = False, primitive_table: PrimitiveTable | Literal[False] | None = None,
+) -> _BodyReport:
     if scope not in {"body", "model"}:
         raise ModelingError(f"invalid_forward_scope:{scope}")
-    case, graphs = _declared_graphs(
+    parsed, graphs = _declared_graphs(
         case, phase=phase, tokens=tokens, context=context, sequences=sequences,
         scope=scope, apply_body_defaults=recipes is None,
         padded_idle=padded_idle)
-    if case.model.is_standalone_draft:
+    if parsed.model.is_standalone_draft:
         raise ModelingError("draft_requires_target_model:attach_auxiliary_to_target;catalog_inspection_available")
-    default_selection = (dict(graphs.default_selection) if recipes is None else
+    default_selection: BodySelection = (dict(graphs.default_selection) if recipes is None else
                          {"profile": "explicit_recipe_book_preserved"})
     ext_in = {"analysis_input": 0} if scope == "body" else None
-    from mindie_agent.sim.prediction.evaluation import EvaluationContext
+    from mindie_agent.sim.prediction.evaluation import context_for
     from mindie_agent.sim.prediction.graph_analysis import graph_costs
     from mindie_agent.sim.prediction.operator_analysis import cohort_sequence_counts
-    evaluation = (
-        EvaluationContext.create(case, recipes, primitives, primitive_table=primitive_table)
-        if primitive_table is not None else None
-    )
-    result = graph_costs(case, graphs, recipes=recipes, primitives=primitives,
+    evaluation = context_for(parsed, None, recipes, primitives, primitive_table=primitive_table)
+    if recipes is None:
+        from mindie_agent.sim.prediction.frontend.leaf_replay import LeafReplayPrograms
+
+        recipes = LeafReplayPrograms(evaluation.programs_for(parsed), parsed)
+    result = graph_costs(parsed, graphs, recipes=recipes, primitives=primitives,
                          external_inputs=ext_in,
                          include_submission=False, isolated=False,
                          trace_limit=event_limit, compact=compact,
                          evaluation=evaluation)
     if phase == "denoise_step":
-        return {**result, "status": "modeled", "scope": scope}
+        denoising: _BodyReport = {}
+        graph_fields: _GraphResult = denoising
+        graph_fields.update(result)
+        denoising["status"] = "modeled"
+        denoising["scope"] = scope
+        return denoising
     counts = cohort_sequence_counts(sequences, tuple(graphs))
     from mindie_agent.sim.prediction.execution.decode_probe import probe_capacity
-    capacity = probe_capacity(case, context=context, tokens=tokens,
+    capacity = probe_capacity(parsed, context=context, tokens=tokens,
                               sequences=sequences, phase=phase,
                               padded_idle=padded_idle)
-    padded = capacity["padded_query_tokens_by_replica"]
-    graph_rows = capacity["graph_query_tokens_by_replica"]
-    included = describe_included_components(case, scope=scope)
+    padded = _query_rows(capacity["padded_query_tokens_by_replica"])
+    graph_rows = _query_rows(capacity["graph_query_tokens_by_replica"])
+    included = describe_included_components(parsed, scope=scope)
     active_stages = tuple(sorted({
         int(op.stage) for ops in graphs.values() for op in ops
     })) or None
-    p = case.runtime.parallel
+    p = parsed.runtime.parallel
     canonical_ranks = all(
-        int(die.rank) == idx for idx, die in enumerate(case.machine.dies)
+        int(die.rank) == idx for idx, die in enumerate(parsed.machine.dies)
     )
     rank_basis = (
         "dp_replica * tp + tp_rank"
         if int(p.pp) == 1 and int(p.pcp) == 1 and canonical_ranks
         else "machine.dies[((dp_replica * pp + stage) * pcp + pcp_rank) * tp + tp_rank].rank"
     )
-    return {
-        **result, "schema": "mindie-sim.body-forward/1", "status": "modeled",
+    details: _BodyReport = {
+        "schema": "mindie-sim.body-forward/1", "status": "modeled",
         "scope": scope, "body_forward_ms": result["duration_ms"],
         "metric_boundary": (
             "target_body_device_graph" if scope == "body" else "full_model_step_device_graph"
@@ -168,12 +249,12 @@ def body_forward(case, *, phase="decode", tokens=1, context=0, sequences=1,
                      "padded_query_tokens_by_replica": padded,
                      "physical_global_rank_basis": rank_basis,
                      "physical_global_ranks_by_replica": physical_global_ranks(
-                         case.runtime, tuple(graphs),
-                         machine=case.machine, stages=active_stages),
+                         parsed.runtime, tuple(graphs),
+                         machine=parsed.machine, stages=active_stages),
                      "padding_basis": "graph_bucket_then_declared_sequence_parallel_padding",
                      "valid_query_tokens": tokens * sum(counts.values()),
                      "padded_query_tokens": sum(padded.values())},
-        "routing": case.runtime.routing or {"policy": "probability_moments"},
+        "routing": parsed.runtime.routing or {"policy": "probability_moments"},
         "default_mechanisms": default_selection,
         "capacity": capacity,
         "boundary_details": {
@@ -192,19 +273,47 @@ def body_forward(case, *, phase="decode", tokens=1, context=0, sequences=1,
         },
     }
 
+    return {**result, **details}
 
-def pd_body_forward(raw, **options):
+
+def _is_query_rows(value: _ProbeValue) -> TypeGuard[dict[int, int]]:
+    return isinstance(value, dict) and all(isinstance(count, int) for count in value.values())
+
+
+def _query_rows(value: _ProbeValue) -> dict[int, int]:
+    if not _is_query_rows(value):
+        raise ModelingError("body_capacity_query_rows_invalid")
+    return value
+
+
+def _is_input_record(value: ReportValue) -> TypeGuard[Mapping[str, ReportValue]]:
+    return isinstance(value, Mapping)
+
+
+def _input_record(value: ReportValue, key: str) -> Mapping[str, ReportValue]:
+    if not _is_input_record(value):
+        raise ModelingError(f"body_case_mapping_required:{key}")
+    return value
+
+
+def pd_body_forward(raw: Mapping[str, ReportValue], **options: Unpack[_BodyOptions]) -> _PdBodyReport:
     common = {k: v for k, v in raw.items() if k not in {"pools", "connector"}}
     resolved_scope = str(options.get("scope", "body"))
-    pools = {name: body_forward(
-        {**common, **raw["pools"][name], "model": raw["model"], "workload": raw["workload"]},
-        **options) for name in ("prefill", "decode")}
+    declarations = _input_record(raw["pools"], "pools")
+    cases = {
+        name: {**common, **_input_record(declarations[name], name),
+               "model": raw["model"], "workload": raw["workload"]}
+        for name in ("prefill", "decode")
+    }
+    pools = {name: body_forward(declaration, **options) for name, declaration in cases.items()}
     from mindie_agent.sim.coverage import combine_coverage
-    models = [parse_case({**common, **raw["pools"][name], "model": raw["model"],
-                          "workload": raw["workload"]}).model for name in pools]
-    return {
+    models = [parse_case(declaration).model for declaration in cases.values()]
+    head: _PdBodyHead = {
         "schema": "mindie-sim.body-forward/1", "status": "modeled", "scope": resolved_scope,
-        "deployment": "disaggregated", **combine_coverage(models),
+        "deployment": "disaggregated",
+    }
+    return {
+        **head, **combine_coverage(models),
         "metric_boundary": (
             "independent_target_body_device_graph_per_pool" if resolved_scope == "body"
             else "independent_full_model_step_device_graph_per_pool"
@@ -215,33 +324,46 @@ def pd_body_forward(raw, **options):
     }
 
 
-def _body_prediction_case(case, *, pd_case, resource_fusion):
-    if pd_case:
-        pools = {}
-        for name, pool in case["pools"].items():
-            runtime = pool.get("runtime", case.get("runtime", {}))
-            metadata = {**dict(runtime.get("metadata") or {}), "deployment_role": f"pd_{name}",
-                        "resource_fusion": resource_fusion}
-            pools[name] = {**pool, "runtime": {**runtime, "metadata": metadata}}
-        return {**case, "pools": pools}
+def _pd_body_prediction_case(
+    case: Mapping[str, ReportValue], *, resource_fusion: bool,
+) -> Mapping[str, ReportValue]:
+    from mindie_agent.sim.compose.bindings import _declaration_record
+
+    pools: dict[str, ReportValue] = {}
+    for name, value in _input_record(case["pools"], "pools").items():
+        pool = _input_record(value, name)
+        runtime = _input_record(pool.get("runtime", case.get("runtime", {})), f"{name}.runtime")
+        declarations = _declaration_record(runtime.get("metadata"), "runtime_metadata_invalid")
+        declarations.update(deployment_role=f"pd_{name}", resource_fusion=resource_fusion)
+        pools[name] = {**pool, "runtime": {**runtime, "metadata": declarations}}
+    return {**case, "pools": pools}
+
+
+def _body_prediction_case(case: _CaseInput, *, resource_fusion: bool) -> _CaseInput:
     if resource_fusion:
         return case
-    case = parse_case(case)
-    runtime = case.runtime
-    metadata = {**dict(runtime.metadata), "resource_fusion": False}
-    return replace(case, runtime=replace(runtime, metadata=tuple(metadata.items())))
+    parsed = parse_case(case)
+    runtime = parsed.runtime
+    declarations = {key: value for key, value in runtime.metadata}
+    declarations["resource_fusion"] = False
+    return replace(parsed, runtime=replace(runtime, metadata=tuple(declarations.items())))
 
 
-def predict_body(case, *, scope, phase, tokens, context, sequences, primitives, recipes,
-                 lower, event_limit, primitive_table, resource_fusion):
+@memoized_operation
+def predict_body(
+    case: _CaseInput, *, scope: str, phase: str | None, tokens: int | None,
+    context: int | None, sequences: int | None, primitives: PrimitiveStore | None,
+    recipes: _Recipes | None, lower: _Lower | Frontend | None, event_limit: int,
+    primitive_table: PrimitiveTable | Literal[False] | None, resource_fusion: bool,
+) -> _BodyReport | _PdBodyReport:
     if lower is not None:
         raise ModelingError("body_scope_uses_target_frontend_not_custom_serving_lowerer")
-    from collections.abc import Mapping
-
-    pd_case = isinstance(case, Mapping) and "pools" in case
-    probe = pd_body_forward if pd_case else body_forward
-    case = _body_prediction_case(case, pd_case=pd_case, resource_fusion=resource_fusion)
-    return probe(case, phase=phase or "decode", tokens=1 if tokens is None else tokens,
-                 context=0 if context is None else context, sequences=1 if sequences is None else sequences,
-                 scope="model" if scope == "model" else "body", primitives=primitives,
-                 recipes=recipes, event_limit=event_limit, primitive_table=primitive_table)
+    options: _BodyOptions = {
+        "phase": phase or "decode", "tokens": 1 if tokens is None else tokens,
+        "context": 0 if context is None else context, "sequences": 1 if sequences is None else sequences,
+        "scope": "model" if scope == "model" else "body", "primitives": primitives,
+        "recipes": recipes, "event_limit": event_limit, "primitive_table": primitive_table,
+    }
+    if isinstance(case, Mapping) and "pools" in case:
+        return pd_body_forward(_pd_body_prediction_case(case, resource_fusion=resource_fusion), **options)
+    return body_forward(_body_prediction_case(case, resource_fusion=resource_fusion), **options)

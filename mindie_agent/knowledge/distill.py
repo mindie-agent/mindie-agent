@@ -29,13 +29,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from statistics import median
 from typing import Any, Literal, cast
 
 from mindie_agent.core.cli_kit import InputPayloadError, load_json_input_file
@@ -46,7 +48,7 @@ from mindie_agent.core.consent import (
     evaluate_consent,
 )
 from mindie_agent.core.io import atomic_write_text, safe_read_bounded
-from mindie_agent.core.outcome import Deadline, OutcomeState
+from mindie_agent.core.outcome import Deadline, EffectState, ExitCode, MindieCoreError, OutcomeState
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.core.redact import has_redaction_findings, redact_json_value
 from mindie_agent.knowledge.api import (
@@ -71,11 +73,13 @@ from mindie_agent.knowledge.api import (
     UnitTier,
     UnitTriggers,
 )
+from mindie_agent.knowledge.conditions import match_conditions
 from mindie_agent.knowledge.index import (
     DependencyGraphError,
     IndexedUnit,
     validate_and_compute_closures,
 )
+from mindie_agent.knowledge.maintenance import redact_evidence_hostnames, resolve_linked_evidence
 from mindie_agent.knowledge.model import (
     UnitValidationError,
     canonical_json,
@@ -309,10 +313,28 @@ def scaffold_distill_proposal(
     has_evidence = has_receipt_or_ref
     for raw_ev in quick.evidence_paths:
         ev_path = Path(raw_ev).expanduser().resolve()
+        if not ev_path.exists():
+            raise MindieCoreError(
+                f"Distill --evidence file does not exist: {ev_path}",
+                error_code="EVIDENCE_FILE_NOT_FOUND",
+                remediation="Pass an existing local regular file path to --evidence.",
+                reportable=False,
+                exit_code=ExitCode.USAGE_ERROR,
+                effect_state=EffectState.NOT_APPLIED,
+            )
+        if not ev_path.is_file():
+            raise MindieCoreError(
+                f"Distill --evidence path is not a regular file: {ev_path}",
+                error_code="EVIDENCE_NOT_A_FILE",
+                remediation="Pass a regular file path (not a directory) to --evidence.",
+                reportable=False,
+                exit_code=ExitCode.USAGE_ERROR,
+                effect_state=EffectState.NOT_APPLIED,
+            )
         res = safe_read_bounded(ev_path, root=ev_path.parent, max_bytes=256 * 1024, compute_sha256=True)
-        sha = res.sha256 or hashlib.sha256(res.data).hexdigest()
+        sha = res.sha256
         excerpt = res.data.decode("utf-8", errors="replace")[:4096]
-        file_has_evidence = has_receipt_or_ref or bool(res.data.strip())
+        file_has_evidence = bool(res.data.strip())
         has_evidence |= file_has_evidence
         materials.append(
             DistillMaterial(
@@ -333,7 +355,7 @@ def scaffold_distill_proposal(
                 DistillMaterial(
                     kind="experiment",
                     outcome="verified" if has_evidence else "observed",
-                    source_locator=f"exp:{exp_tag}@{head_tag}",
+                    source_locator=quick.evidence_refs[0] if quick.evidence_refs else f"exp:{exp_tag}@{head_tag}",
                     content="\n".join(p for p in (observation, root_cause, fix) if p),
                     evidence_refs=quick.evidence_refs,
                     source_digest=quick.source_digest,
@@ -376,14 +398,16 @@ def scaffold_distill_proposal(
     elif fix or root_cause:
         tier = "L2"
     else:
-        tier = "L1"
+        tier = "L2"
     category: UnitCategory = {
         "L1": "measurement",
         "L2": "sop",
         "L3": "workflow",
         "L4": "mutator",
     }[tier]
-    evidence_strength: EvidenceStrength = "reproduced_empirical" if has_evidence else "single_observation"
+    evidence_strength: EvidenceStrength = "single_observation"
+    if existing_u is not None and existing_u.evidence_strength in ("hardware_spec", "software_contract"):
+        evidence_strength = existing_u.evidence_strength
 
     action: Literal["create", "update"] = "create"
     conditions = quick.conditions if conditions_override is None else conditions_override
@@ -704,12 +728,116 @@ def compact_unit_body(
     return normalized
 
 
+def _ablation_reproduced(receipt: Mapping[str, Any], scope: Mapping[str, Any]) -> bool:
+    if (
+        receipt.get("schema_version") != "mindie-bench-ablation/1"
+        or receipt.get("status") != "passed"
+        or receipt.get("final_combination_verified") is not True
+    ):
+        return False
+    final = receipt.get("final_combination")
+    runs = receipt.get("runs")
+    if not isinstance(final, Mapping) or not isinstance(runs, (list, tuple)):
+        return False
+    if not all(final.get(key) is True for key in ("correctness_verified", "performance_verified")):
+        return False
+    speedup = final.get("final_speedup_p50")
+    if not isinstance(speedup, (int, float)) or isinstance(speedup, bool) or not math.isfinite(speedup) or speedup <= 1:
+        return False
+    by_id: dict[str, Mapping[str, Any]] = {}
+    for run in runs:
+        if not isinstance(run, Mapping) or not isinstance(run.get("run_id"), str):
+            return False
+        run_id = run["run_id"]
+        if not run_id or run_id in by_id:
+            return False
+        by_id[run_id] = run
+    run_ids = (
+        receipt.get("baseline_run_id"),
+        receipt.get("full_candidate_run_id"),
+        final.get("verification_run_id"),
+    )
+    if not all(isinstance(run_id, str) and run_id in by_id for run_id in run_ids):
+        return False
+    baseline, full, repeated = (by_id[run_id] for run_id in run_ids)
+    task = receipt.get("task_id")
+    if not isinstance(task, str) or not task.strip():
+        return False
+    digests: set[str] = set()
+    captures: set[str] = set()
+    medians = []
+    for run in (baseline, full, repeated):
+        if run.get("correctness_status") != "passed" or run.get("run_status") != "passed":
+            return False
+        if run.get("measurement_valid") is not True:
+            return False
+        conditions = run.get("conditions")
+        samples = run.get("samples_ms")
+        refs = run.get("evidence_refs")
+        if not isinstance(conditions, Mapping) or conditions.get("task_id") != task:
+            return False
+        if not re.fullmatch(r"[0-9a-f]{64}", str(conditions.get("oracle_manifest_sha256", ""))):
+            return False
+        if match_conditions(scope, conditions).state != "matched":
+            return False
+        if not isinstance(samples, (list, tuple)) or not samples:
+            return False
+        if not all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in samples):
+            return False
+        if not isinstance(refs, (list, tuple)) or not refs or not all(isinstance(ref, str) for ref in refs):
+            return False
+        capture_refs = [ref for ref in refs if ref.endswith("/samples.json")]
+        if len(capture_refs) != 1:
+            return False
+        captures.add(capture_refs[0])
+        canonical_samples = canonical_json(sorted(float(x) for x in samples))
+        digests.add(hashlib.sha256(canonical_samples.encode("utf-8")).hexdigest())
+        medians.append(median(samples))
+    base_ms, full_ms, repeated_ms = medians
+    return (
+        len(digests) == len(captures) == 3
+        and baseline["conditions"] == full["conditions"] == repeated["conditions"]
+        and full.get("active_factors") == repeated.get("active_factors") == final.get("retained_factors")
+        and bool(final.get("retained_factors"))
+        and not baseline.get("active_factors")
+        and full_ms < base_ms
+        and repeated_ms < base_ms
+        and math.isclose(base_ms / repeated_ms, speedup, rel_tol=1e-6)
+    )
+
+
+def _verify_ablation_source(
+    proposal: DistillProposal, *, workspace: Path, feeds: Path | None
+) -> bool:
+    receipt = proposal.provenance.ablation_receipt
+    if receipt is None or not _ablation_reproduced(receipt, proposal.conditions):
+        return False
+    source_digest = proposal.provenance.source_digest
+    if source_digest is None or not re.fullmatch(r"sha256:[0-9a-f]{64}", source_digest):
+        return False
+    for ref in proposal.provenance.evidence_refs:
+        for root in (workspace, feeds):
+            if root is None:
+                continue
+            path = resolve_linked_evidence(ref, proposal.node_path, root=root)
+            if path is None:
+                continue
+            file = safe_read_bounded(
+                path, root=root, max_bytes=MAX_DISTILL_INPUT_BYTES, compute_sha256=True
+            )
+            if file.truncated or source_digest != f"sha256:{file.sha256}":
+                return False
+            return canonical_json(json.loads(file.data)) == canonical_json(receipt)
+    return False
+
+
 def value_gate(
     proposal: DistillProposal,
     materials: Sequence[DistillMaterial],
     *,
     store: KbStateStore | None = None,
     deadline: Deadline | None = None,
+    reproduced: bool = False,
 ) -> tuple[bool, str]:
     """Deterministic quality and anti-duplication gate prior to projection and write."""
     if not materials:
@@ -720,12 +848,8 @@ def value_gate(
         return False, f"invalid_category:{proposal.category}_for_{proposal.tier}"
     if proposal.tier == "L1" and proposal.evidence_strength not in L1_ALLOWED_STRENGTHS:
         return False, f"l1_forbids_evidence_strength:{proposal.evidence_strength}"
-    if (
-        proposal.tier == "L4"
-        and proposal.evidence_strength == "reproduced_empirical"
-        and not proposal.provenance.ablation_receipt
-    ):
-        return False, "l4_reproduced_empirical_requires_ablation_receipt"
+    if proposal.evidence_strength == "reproduced_empirical" and not reproduced:
+        return False, "reproduced_empirical_requires_independent_verified_captures"
     if not proposal.title.strip() or not proposal.summary.strip() or not proposal.body.strip():
         return False, "missing_title_summary_or_body"
 
@@ -777,7 +901,8 @@ def redact_proposal_local(proposal: DistillProposal) -> tuple[DistillProposal, i
 
     def scan_mapping(value: Mapping[str, Any]) -> Mapping[str, Any]:
         nonlocal blocked
-        cleaned = cast(dict[str, Any], redact_json_value(value, on_finding=count_finding))
+        structured = redact_evidence_hostnames(value, on_finding=count_finding)
+        cleaned = cast(dict[str, Any], redact_json_value(structured, on_finding=count_finding))
         pending: list[object] = [value]
         while pending and not blocked:
             item = pending.pop()
@@ -1154,13 +1279,13 @@ def run_distill(
     model_calls = 0
     active_proposal = proposal
     if active_proposal is None:
-        if model_mode != "explicit" or not model_cmd:
+        if dry_run or model_mode != "explicit" or not model_cmd:
             return DistillReceipt(
                 ok=False,
                 action="rejected",
                 origin_tier=consent.origin_tier,
                 model_calls=0,
-                reason="proposal_required_when_model_mode_off",
+                reason="proposal_required_for_dry_run" if dry_run else "proposal_required_when_model_mode_off",
                 elapsed_ms=_elapsed(),
             )
         active_proposal, model_reason = _invoke_explicit_model(
@@ -1200,7 +1325,18 @@ def run_distill(
         affected_components=active_proposal.affected_components,
         action=active_proposal.action,
     )
-    gate_ok, gate_reason = value_gate(compacted, materials, store=store, deadline=budget)
+    reproduced = _verify_ablation_source(compacted, workspace=Path(workspace_root), feeds=feeds_root)
+    if reproduced and compacted.provenance.experiment_status == "supported":
+        compacted = replace(
+            compacted,
+            evidence_strength="reproduced_empirical",
+            provenance=replace(compacted.provenance, experiment_status="ablation_verified"),
+        )
+    gate_ok, gate_reason = value_gate(
+        compacted, materials, store=store, deadline=budget, reproduced=reproduced
+    )
+    if gate_ok and compacted.provenance.ablation_receipt is not None and not reproduced:
+        gate_ok, gate_reason = False, "ablation_requires_verified_hash_linked_evidence"
     if not gate_ok:
         return DistillReceipt(
             ok=False,
@@ -1256,27 +1392,15 @@ def run_distill(
             elapsed_ms=_elapsed(),
         )
 
-    if is_noop:
+    if dry_run or is_noop:
         return DistillReceipt(
             ok=True,
-            action="noop",
+            action="dry_run" if dry_run else "noop",
             origin_tier=effective_origin,
             model_calls=model_calls,
-            written_refs=(validated_unit.ref,),
+            planned_refs=(validated_unit.ref,) if dry_run and not is_noop else (),
             redaction_hits=redaction_hits,
-            reason="unchanged_semantic_digest",
-            elapsed_ms=_elapsed(),
-        )
-
-    if dry_run:
-        return DistillReceipt(
-            ok=True,
-            action="dry_run",
-            origin_tier=effective_origin,
-            model_calls=model_calls,
-            written_refs=(validated_unit.ref,),
-            redaction_hits=redaction_hits,
-            reason="dry_run_validated",
+            reason="unchanged_semantic_digest" if is_noop else "dry_run_validated",
             elapsed_ms=_elapsed(),
         )
 

@@ -27,8 +27,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -65,6 +66,7 @@ from mindie_agent.knowledge.snapshot import (
     CORPORA_EMPTY_REMEDIATION,
     CORPORA_EMPTY_WARNING,
     SnapshotManager,
+    load_compact_feed_manifest,
     resolve_active_feeds_root,
     resolve_kb_root,
 )
@@ -179,23 +181,97 @@ class RetrievalEvalReport:
 # ---------------------------------------------------------------------------
 
 
+_HOSTNAME_REPLACEMENT = "[REDACTED:HOSTNAME]"
+_HOSTNAME_REDACTION_MARKER = re.compile(r"<redacted:[a-z-]+:[0-9a-f]{12}>")
+_MAX_STRUCTURED_EVIDENCE_BYTES = 16 * 1024 * 1024
+
+
+def redact_evidence_hostnames(
+    value: object, *, on_finding: Callable[[RedactionFinding], None], path: str | None = None
+) -> object:
+    """Redact hostname values in structured evidence, including nested capture runs."""
+    if isinstance(value, Mapping):
+        cleaned: dict[str, object] = {}
+        for key, child in value.items():
+            if (
+                str(key).casefold() == "hostname"
+                and child not in (None, "", _HOSTNAME_REPLACEMENT)
+                and not _HOSTNAME_REDACTION_MARKER.fullmatch(str(child))
+            ):
+                on_finding(RedactionFinding(
+                    "evidence_hostname", "r4", "hostname", 1, 1, 1, _HOSTNAME_REPLACEMENT, path
+                ))
+                cleaned[key] = _HOSTNAME_REPLACEMENT
+            else:
+                cleaned[key] = redact_evidence_hostnames(child, on_finding=on_finding, path=path)
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [redact_evidence_hostnames(item, on_finding=on_finding, path=path) for item in value]
+    return value
+
+
+def resolve_linked_evidence(ref: str, node_path: str, *, root: Path) -> Path | None:
+    logical = resolve_evidence_path(ref, node_path, corpus_root=root)
+    if logical is not None:
+        return root / logical
+    compact = load_compact_feed_manifest(root)
+    if compact is None:
+        return None
+    names, _ = compact
+    logical = resolve_evidence_path(ref, node_path)
+    if logical is None:
+        return None
+    relative = names.get(logical)
+    return root / relative if relative is not None else None
+
+
+def structured_evidence_findings(path: Path, *, root: Path) -> tuple[RedactionFinding, ...]:
+    if path.suffix.casefold() != ".json":
+        return ()
+    result = safe_read_bounded(path, root=root, max_bytes=_MAX_STRUCTURED_EVIDENCE_BYTES)
+    if result.truncated:
+        raise ValueError(f"Structured evidence exceeds scan limit: {path.relative_to(root)}")
+    value = json.loads(result.data)
+    findings: list[RedactionFinding] = []
+    redact_evidence_hostnames(value, on_finding=findings.append, path=str(path.relative_to(root)))
+    return tuple(findings)
+
+
+def _walk_scan_paths(root: Path) -> list[Path]:
+    def fail_walk(error: OSError) -> None:
+        raise error
+
+    collected = []
+    for directory, dirs, files in os.walk(root, followlinks=False, onerror=fail_walk):
+        dirs[:] = sorted(d for d in dirs if d not in _REDACT_SKIP_DIRS)
+        collected.extend(Path(directory) / name for name in sorted(files))
+    return collected
+
+
 def _collect_scan_paths(repo_root: Path, paths: Sequence[Path | str] | None) -> list[Path]:
-    root = repo_root.resolve()
-    if paths:
+    root = repo_root.resolve(strict=True)
+    if paths is not None:
         collected: list[Path] = []
         for raw in paths:
-            p = Path(raw)
-            resolved = (root / p).resolve() if not p.is_absolute() else p.resolve()
-            if resolved.is_file():
-                collected.append(resolved)
-            elif resolved.is_dir():
-                for dirpath, dirnames, filenames in os.walk(resolved, followlinks=False):
-                    dirnames[:] = sorted(d for d in dirnames if d not in _REDACT_SKIP_DIRS)
-                    for fname in sorted(filenames):
-                        cand = Path(dirpath) / fname
-                        if not cand.is_symlink():
-                            collected.append(cand)
-        return collected
+            candidate = root / raw
+            resolved = candidate.resolve(strict=True)
+            if not resolved.is_relative_to(root):
+                raise ValueError(f"Redaction scan path escapes the repository root: {raw}")
+            files = _walk_scan_paths(resolved) if resolved.is_dir() else [resolved]
+            if not files:
+                raise ValueError(f"Redaction scan path has no supported files: {raw}")
+            for path in files:
+                physical = path.resolve(strict=True)
+                if not physical.is_relative_to(root) or not physical.is_file():
+                    raise ValueError(f"Unsupported redaction scan path: {path}")
+                with physical.open(encoding="utf-8") as stream:
+                    for chunk in iter(lambda: stream.read(8192), ""):
+                        if "\x00" in chunk:
+                            raise ValueError(f"Binary file is unsupported for redaction scanning: {path}")
+                collected.append(physical)
+        if not collected:
+            raise ValueError("Specify at least one redaction scan path")
+        return list(dict.fromkeys(collected))
 
     git_bin = resolve_git()
     if git_bin is not None and (root / ".git").exists():
@@ -206,23 +282,15 @@ def _collect_scan_paths(repo_root: Path, paths: Sequence[Path | str] | None) -> 
                 max_capture_bytes=16 * 1024 * 1024,
             )
         )
-        if res.outcome is OutcomeState.SUCCEEDED and res.stdout:
-            tracked = [
-                root / rel
-                for rel in res.stdout.decode("utf-8", errors="replace").split("\x00")
-                if rel and (root / rel).is_file() and not (root / rel).is_symlink()
-            ]
-            if tracked:
-                return tracked
+        if res.outcome is not OutcomeState.SUCCEEDED:
+            raise ValueError("Git could not list tracked files for the redaction scan")
+        return [
+            root / rel
+            for rel in res.stdout.decode("utf-8", errors="surrogateescape").split("\x00")
+            if rel and (root / rel).is_file() and not (root / rel).is_symlink()
+        ]
 
-    fallback: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in _REDACT_SKIP_DIRS)
-        for fname in sorted(filenames):
-            cand = Path(dirpath) / fname
-            if not cand.is_symlink():
-                fallback.append(cand)
-    return fallback
+    return [p for p in _walk_scan_paths(root) if p.is_file() and not p.is_symlink()]
 
 
 def run_redact_check(
@@ -233,7 +301,12 @@ def run_redact_check(
     """Scan .py source files, docs, and corpus files via core.redact.scan_source_files."""
     root = Path(repo_root).resolve()
     files = _collect_scan_paths(root, paths)
-    findings = scan_source_files(files, repo_root=root)
+    if not files:
+        raise ValueError("Redaction scan found no files")
+    findings = (
+        *scan_source_files(files, repo_root=root),
+        *(finding for path in files for finding in structured_evidence_findings(path, root=root)),
+    )
     return RedactCheckReport(ok=(len(findings) == 0), scanned_files=len(files), findings=findings)
 
 
@@ -462,8 +535,10 @@ def run_publication_check(
     if ev_dir.is_dir():
         scan_files.extend(p for p in sorted(ev_dir.rglob("*.json")) if not p.is_symlink())
 
-    redaction_findings: list[RedactionFinding] = []
-    redaction_blocked = False
+    redaction_findings = [
+        finding for path in scan_files for finding in structured_evidence_findings(path, root=root)
+    ]
+    redaction_blocked = bool(redaction_findings)
     if check_outbound_redaction:
         out_res = redact_outbound(scan_files, gitleaks_bin=gitleaks_bin, deadline=budget)
         for res in out_res:
@@ -471,7 +546,9 @@ def run_publication_check(
             if res.blocked or res.findings:
                 redaction_blocked = True
                 if res.block_reason:
-                    errors.append(f"Outbound redaction blocked: {res.block_reason}")
+                    reason = f"Outbound redaction blocked: {res.block_reason}"
+                    if reason not in errors:
+                        errors.append(reason)
     else:
         local_findings = scan_source_files(scan_files, repo_root=root)
         if local_findings:
@@ -614,12 +691,12 @@ def run_doctor(
 
     has_sources = (
         (resolved_kb / "snapshots" / "active-pointer.json").is_file()
-        or resolve_active_feeds_root(resolved_kb)[0] is not None
+        or resolve_active_feeds_root(resolved_kb, read_only=True)[0] is not None
         or (resolved_kb / "local" / "nodes").is_dir()
     )
     if has_sources:
         mgr = SnapshotManager(kb_root=resolved_kb)
-        snap = mgr.current()
+        snap = mgr.current(read_only=True)
         snap_digest = snap.snapshot_digest
         vocab_digest = snap.vocab_digest
         unit_count = len(snap.units)

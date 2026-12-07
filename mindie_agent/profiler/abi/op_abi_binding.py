@@ -43,7 +43,14 @@ import json
 from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 
-from mindie_agent.contracts.abi_invocation import AbiInvocationSpec
+from mindie_agent.contracts.abi_derivation import (
+    KERNEL_DEFINING_ATTRS,
+    bind_sparse_optional_slots,
+    canonicalize_matrix_storage,
+    matrix_binding_axes,
+)
+from mindie_agent.contracts.abi_invocation import AbiInvocationSpec, AbiTensorArg
+from mindie_agent.contracts.abi_signatures import AbiSlotTemplate
 from mindie_agent.profiler.sources.errors import ProfilerSchemaError, ProfilerUsageError
 from mindie_agent.profiler.sources.values import (
     bounded_container_len,
@@ -159,67 +166,18 @@ def _declared_lengths(declared: Sequence[Mapping[str, Any]],
     return resolved, issues
 
 
-def _assign(declared: Sequence[Mapping[str, Any]], slots: Sequence[Mapping[str, Any]],
-            lengths: Mapping[str, int] | None = None,
-            names: Sequence[str] | None = None
-            ) -> tuple[list[tuple[Mapping[str, Any], list[Mapping[str, Any]]]],
-                       list[Mapping[str, Any]], bool, list[dict[str, Any]]]:
-    """Assign descriptors to declared contiguous spans in parameter order."""
-    groups: list[list[Mapping[str, Any]]] = [[] for _ in declared]
-    issues: list[dict[str, Any]] = []
-    if names:
-        by_name: dict[str, list[Mapping[str, Any]]] = {}
-        for name, slot in zip(names, slots, strict=False):
-            by_name.setdefault(str(name), []).append(slot)
-        used: set[int] = set()
-        named_lengths = dict(lengths or {})
-        for position, spec in enumerate(declared):
-            candidates = by_name.get(spec["name"], [])
-            if spec.get("cat") == "tensor_list":
-                groups[position] = list(candidates)
-                expected = named_lengths.get(spec["name"])
-                if expected is not None and len(candidates) != int(expected):
-                    code = ("span_deficit" if len(candidates) < int(expected)
-                            else "tensor_list_lengths_invalid")
-                    issues.append({"code": code, "name": spec["name"],
-                                   "declared": int(expected),
-                                   "captured": len(candidates)})
-            else:
-                groups[position] = list(candidates[:1])
-                for surplus in candidates[1:]:
-                    issues.append({"code": "surplus_slots",
-                                   "name": spec["name"], "slot": surplus})
-            used.update(id(slot) for slot in groups[position])
-        extras = [slot for slot in slots if id(slot) not in used]
-        return list(zip(declared, groups, strict=True)), extras, False, issues
-    lengths = dict(lengths or {})
-    missing_required = [spec["name"] for spec in declared
-                        if spec.get("cat") == "tensor_list"
-                        and not spec.get("optional")
-                        and spec["name"] not in lengths]
-    index = 0
-    for position, spec in enumerate(declared):
-        is_list = spec.get("cat") == "tensor_list"
-        if is_list and lengths:
-            declared_count = max(0, int(lengths.get(spec["name"], 0)))
-            available = max(0, len(slots) - index)
-            if declared_count > available:
-                issues.append({"code": "span_deficit", "name": spec["name"],
-                               "declared": declared_count, "captured": available})
-                count = available
-            else:
-                count = declared_count
-        else:
-            count = 1
-        for _ in range(count):
-            if index < len(slots):
-                groups[position].append(slots[index])
-                index += 1
-    extras = list(slots[index:])
-    unverified = bool(missing_required) or bool(
-        extras and not lengths and any(
-            spec.get("cat") == "tensor_list" for spec in declared))
-    return list(zip(declared, groups, strict=True)), extras, unverified, issues
+def _assignment_descriptors(
+    slots: Sequence[Mapping[str, Any]], direction: str,
+) -> tuple[AbiTensorArg, ...]:
+    return tuple(
+        canonicalize_matrix_storage(AbiTensorArg(
+            index, f"{direction}_{index}", direction, "activation",
+            "null" if slot["state"] in {"absent", "undefined"} else slot["state"],
+            shape=tuple(slot["shape"]) if slot["state"] in {"tensor", "scalar"} else None,
+            dtype=slot["dtype"], storage_format=slot["layout"], provenance="observed",
+        ))
+        for index, slot in enumerate(slots)
+    )
 
 
 def _slot_policy(spec: Mapping[str, Any]) -> bool | None:
@@ -284,18 +242,39 @@ def _tensor_list_item_issues(item: Mapping[str, Any], spec: Mapping[str, Any],
 
 def _bind_side(declared: Sequence[Mapping[str, Any]], parsed: Mapping[str, Any],
                direction: str, lengths: Mapping[str, int] | None = None,
-               names: Sequence[str] | None = None
+               names: Sequence[str] | None = None, *,
+               symbol: str, descriptors: Sequence[AbiTensorArg],
+               matrix_axes: tuple[int | None, int | None] = (None, None),
                ) -> tuple[list[dict[str, Any]], list[dict[str, Any]],
                           list[dict[str, Any]]]:
     records: list[dict[str, Any]] = []
     issues: list[dict[str, Any]] = list(parsed.get("issues") or ())
-    pairs, extras, unverified, assignment_issues = _assign(
-        declared, parsed.get("slots") or (), lengths, names)
-    issues.extend(assignment_issues)
-    if unverified:
+    raw_slots = parsed.get("slots") or ()
+    templates = tuple(
+        AbiSlotTemplate(
+            spec["name"], spec["name"], direction, spec.get("role") or "activation",
+            bool(spec.get("optional")), spec.get("cat") == "tensor_list",
+        )
+        for spec in declared
+    )
+    groups, unmatched = bind_sparse_optional_slots(
+        descriptors, templates, symbol=symbol, list_lengths=lengths,
+        names=names or (), matrix_axes=matrix_axes,
+    )
+    extras = [raw_slots[index] for index in unmatched]
+    lengths = lengths or {}
+    if not names and any(
+        slot.is_list and slot.name not in lengths and (not slot.optional or unmatched)
+        for slot in templates
+    ):
         issues.append({"code": "tensor_list_layout_unverified", "direction": direction,
                        "detail": "provide input_tensor_list_lengths or input_names"})
-    for index, (spec, assigned) in enumerate(pairs):
+    for index, (spec, group) in enumerate(zip(declared, groups, strict=True)):
+        assigned = [raw_slots[ordinal] for ordinal in group]
+        if spec["name"] in lengths and len(group) != (expected := lengths[spec["name"]]):
+            issues.append({"code": "span_deficit" if len(group) < expected
+                           else "tensor_list_lengths_invalid", "name": spec["name"],
+                           "declared": expected, "captured": len(group)})
         base = {"position": index, "name": spec["name"], "role": spec.get("role"),
                 "optional": bool(spec.get("optional")), "cat": spec.get("cat", "tensor")}
         declared_dtypes = list(spec.get("dtypes") or ())
@@ -329,6 +308,10 @@ def _bind_side(declared: Sequence[Mapping[str, Any]], parsed: Mapping[str, Any],
             records[-1]["usable"] = usable
             continue
         slot = dict(assigned[0])
+        descriptor = descriptors[group[0]]
+        if descriptor.physical_shape is not None:
+            slot["shape"] = list(descriptor.shape)
+            slot["physical_shape"] = list(descriptor.physical_shape)
         record = {**base, **slot, "present": bool(slot.get("present")),
                   "undefined_means_null": policy}
         records.append(record)
@@ -451,37 +434,34 @@ class AbiEligibility(Protocol):
     @property
     def fallback_reason(self) -> str | None: ...
 
+    @property
+    def verification_basis(self) -> str: ...
 
-def _apply_abi_eligibility(match: Mapping[str, Any], eligibility: AbiEligibility) -> dict[str, Any]:
-    original_support = match["version_supported"]
-    reason = match["unknown_reason"]
-    if not eligibility.available:
-        reason = eligibility.fallback_reason
-    elif reason == "unverified_cann_version":
-        reason = None if match["abi_id_supported"] else "abi_id_mismatch"
-    return {
-        **match,
-        "version_supported": eligibility.available,
-        "version_qualified": eligibility.available and match["version_qualified"],
-        "qualification_state": (
-            match["qualification_state"] if original_support and eligibility.available
-            else "release_unverified" if eligibility.available else "release_not_declared"
-        ),
-        "unknown_reason": reason,
-    }
+
+ABI_DECISION_FIELDS = ("invocation_status", "recipe_status", "build_qualification")
+
+
+def build_qualification(match: Mapping[str, Any] | None,
+                        eligibility: AbiEligibility | None = None) -> str:
+    if match is None or not match["abi_id_supported"]:
+        return "unverified"
+    if eligibility is not None:
+        return eligibility.verification_basis
+    if match["release_verified"]:
+        return "verified_release"
+    return "unverified"
 
 
 def bind_resolved_occurrence(row: Any, match: Mapping[str, Any] | None, *,
                              cann_version: str | None = None,
                              device: str | None = None,
-                             eligibility: AbiEligibility | None = None) -> dict[str, Any]:
+                             eligibility: AbiEligibility | None = None,
+                             inspect_trace: bool = False) -> dict[str, Any]:
     """Bind a capture row to a resolved catalog match or return ``unknown_abi``."""
     if isinstance(row, Mapping):
         row = bounded_mapping(row, "capture row")
     if match is not None:
         match = bounded_mapping(match, "catalog match")
-        if eligibility is not None:
-            match = _apply_abi_eligibility(match, eligibility)
     name = operator_name(row)
     inputs_parsed = slot_descriptors(row, "input")
     outputs_parsed = slot_descriptors(row, "output")
@@ -489,6 +469,7 @@ def bind_resolved_occurrence(row: Any, match: Mapping[str, Any] | None, *,
     version = cann_version if cann_version is not None else captured_version(row)
     base = {
         "schema": BINDING_SCHEMA, "operator": name, "cann_version": version,
+        "build_qualification": build_qualification(match, eligibility),
         "raw_input_slots": len(inputs_parsed.get("slots") or ()),
         "raw_output_slots": len(outputs_parsed.get("slots") or ()),
         "raw_evidence": {"inputs": _raw_evidence(inputs_parsed),
@@ -504,8 +485,15 @@ def bind_resolved_occurrence(row: Any, match: Mapping[str, Any] | None, *,
         base["abi_attr_provenance"] = attr_provenance
     if eligibility is not None:
         base["canonical_release_available"] = eligibility.available
-    if match is None or not (match.get("version_supported")
-                             and match.get("abi_id_supported", True)):
+    release_warning = (
+        match.get("release_warning") if match is not None and eligibility is None
+        and (match["signature_supported"] or inspect_trace) else None
+    )
+    release_available = (
+        eligibility.available if eligibility is not None
+        else match is not None and (match["version_supported"] or release_warning)
+    )
+    if match is None or not match["abi_id_supported"] or not release_available:
         reason = (eligibility.fallback_reason if eligibility is not None and not eligibility.available
                   else (match or {}).get("unknown_reason"))
         code = f"unknown_abi_{reason}" if reason else (
@@ -513,6 +501,7 @@ def bind_resolved_occurrence(row: Any, match: Mapping[str, Any] | None, *,
             else "unknown_abi_unverified_version" if match is not None
             else "unknown_abi_uncatalogued_name")
         return {**base, "status": "unknown_abi", "slot_status": "unknown_abi",
+                "invocation_status": "unknown_abi", "recipe_status": "unavailable",
                 "canonical": None, "catalog_match": None, "inputs": [], "outputs": [],
                 "attr_slots": [], "attrs": captured_attrs, "padding": None,
                 "effective_tokens": 0, "identity": None,
@@ -548,11 +537,19 @@ def bind_resolved_occurrence(row: Any, match: Mapping[str, Any] | None, *,
     out_lengths, out_names = list_metadata("output")
     in_lengths, in_length_issues = _declared_lengths(declared_inputs, in_lengths)
     out_lengths, out_length_issues = _declared_lengths(declared_outputs, out_lengths)
+    in_descriptors = _assignment_descriptors(inputs_parsed["slots"], "input")
+    out_descriptors = _assignment_descriptors(outputs_parsed["slots"], "output")
     inputs, input_issues, extra_inputs = _bind_side(
-        declared_inputs, inputs_parsed, "input", in_lengths, in_names)
+        declared_inputs, inputs_parsed, "input", in_lengths, in_names,
+        symbol=match["name"], descriptors=in_descriptors,
+        matrix_axes=matrix_binding_axes(in_descriptors, out_descriptors))
     outputs, output_issues, extra_outputs = _bind_side(
-        declared_outputs, outputs_parsed, "output", out_lengths, out_names)
+        declared_outputs, outputs_parsed, "output", out_lengths, out_names,
+        symbol=match["name"], descriptors=out_descriptors)
     issues = [*in_length_issues, *out_length_issues, *input_issues, *output_issues]
+    if release_warning:
+        issues.append({"code": release_warning, "severity": "warning",
+                       "requested_version": version, "declared_versions": match["versions"]})
     if extra_inputs:
         issues.append({"code": "surplus_slots", "direction": "input",
                        "count": len(extra_inputs), "slots": extra_inputs})
@@ -594,10 +591,17 @@ def bind_resolved_occurrence(row: Any, match: Mapping[str, Any] | None, *,
     recipe_attr_required = {
         spec["attr"] for spec in (recipe.get("keyword") or {}).values()
         if isinstance(spec, dict) and spec.get("attr") and not spec.get("optional")}
-    required_missing = [record["name"] for record in attr_slots
-                        if record["required"] and not record["present"]
-                        and (not recipe_attrs_known
-                             or record["name"] in recipe_attr_required)]
+    invocation_evidence = base.get("abi_invocation")
+    observed_required = {
+        attr["name"] for attr in invocation_evidence["attrs"] if attr["required"]
+    } if invocation_evidence is not None else set()
+    required_missing = [
+        record["name"] for record in attr_slots
+        if record["required"] and not record["present"]
+        and (record["name"] in observed_required
+             or invocation_evidence is None and not recipe_attrs_known
+             or record["name"] in recipe_attr_required)
+    ]
     if required_missing:
         issues.append({"code": "required_attrs_absent", "names": required_missing})
 
@@ -657,8 +661,20 @@ def bind_resolved_occurrence(row: Any, match: Mapping[str, Any] | None, *,
     version_qualified = bool(match.get("version_qualified"))
     capture_verified = bool(match.get("capture_verified"))
     identity = None
-    if slot_status == "bound":
-        if schema_pinned and version_qualified and capture_verified:
+    invocation_status = (
+        invocation_evidence["status"]
+        if invocation_evidence is not None and invocation_evidence["status"] != "unknown_abi"
+        else "complete" if slot_status == "bound" else "incomplete"
+    )
+    if slot_status == "bound" or invocation_status == "complete":
+        kernel_attrs_observed = all(
+            record["present"] for record in attr_slots if record["name"] in KERNEL_DEFINING_ATTRS
+        )
+        if isinstance(invocation, AbiInvocationSpec):
+            kernel_attrs_observed = kernel_attrs_observed and invocation.status == "complete"
+        elif invocation is not None:
+            kernel_attrs_observed = kernel_attrs_observed and invocation["status"] == "complete"
+        if schema_pinned and version_qualified and capture_verified and kernel_attrs_observed:
             identity_status = "complete"
         elif schema_pinned:
             identity_status = "schema_bound"
@@ -692,6 +708,8 @@ def bind_resolved_occurrence(row: Any, match: Mapping[str, Any] | None, *,
             by_name[record["name"]] = {**record, "direction": direction}
     return {
         **base, "status": status, "slot_status": slot_status,
+        "invocation_status": invocation_status,
+        "recipe_status": ("available" if repro_supported else "unavailable"),
         "canonical": match["name"], "catalog_match": match.get("match"),
         "versions": match["versions"], "family": entry.get("family"),
         "surface": entry.get("surface"), "pipe": entry.get("pipe"),

@@ -8,14 +8,14 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Stage 2A entry-bar gate tests for `mindie_profiler` standalone isolation & Seam S1 DFX contract.
+"""Entry-bar gates for profiler isolation and the Seam S1 DFX contract.
 
 Covers:
-- Hermetic standalone execution (`python3 -s -B` with `sys.meta_path` physically blocking
-  `mindie_sim`, `mindie_agent`, `ijson`, `torch`, `torch_npu`, `psutil`, `numpy`) across
+- Hermetic execution of `mindie_agent.profiler` with only its shared foundation installed,
+  using `python3 -I -B -S` and an import guard against other subsystems and optional modules, across
   `version`, `doctor`, `inventory`, `analyze --source csv`, `sql`, `aclgraph sq-budget`,
   `inspect-op-abi`, `repro-op`, and stdlib `iter_trace_events`.
-- Cold-import & zero-`mindie_agent` AST isolation invariant across `src/mindie_profiler/**`.
+- AST isolation across `mindie_agent/profiler/**`.
 - Seam S1 `G-DFX` entry-bar contracts (`G-DFX-01`, `G-DFX-02`, `G-DFX-03`, `G-DFX-06`,
   `G-DFX-07`, `G-DFX-08`, `G-DFX-09`) verified against `mindie_profiler` CLI & primitives.
 """
@@ -25,7 +25,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
-import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -36,13 +36,14 @@ from types import ModuleType
 from typing import Any
 
 import pytest
-
 from mindie_agent.core.dfx_trace import DFX_TRACE_SENTINEL, parse_dfx_trace_sentinel
+from mindie_agent.core.process import Deadline, ProcessSpec, SpawnSpec, run_owned, spawn_owned
 from mindie_agent.core.redact import redact_local
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SRC_ROOT = REPO_ROOT / "src"
-PROFILER_SRC = SRC_ROOT / "mindie_profiler"
+PACKAGE_ROOT = REPO_ROOT / "mindie_agent"
+PROFILER_SRC = PACKAGE_ROOT / "profiler"
+PROFILER_DEPENDENCIES = ("mindie_agent.contracts", "mindie_agent.core", "mindie_agent.profiler")
 CI_DIR = REPO_ROOT / "scripts" / "ci"
 
 FIXTURE_SFA_DIR = REPO_ROOT / "tests" / "profiler" / "fixtures" / "r64_sfa_service"
@@ -91,19 +92,19 @@ def _run_profiler_subprocess(
     env_extra: dict[str, str] | None = None,
     timeout_s: float = 30.0,
 ) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "PYTHONPATH": str(SRC_ROOT)}
-    env.pop("MINDIE_DFX_TRACE", None)
-    env.pop("MINDIE_DFX_TRACE_PROTOCOL", None)
-    env.pop("MINDIE_DFX_OP_ID", None)
-    if env_extra:
-        env.update(env_extra)
-    return subprocess.run(
-        [sys.executable, "-s", "-B", "-m", 'mindie_agent.profiler', *args],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
+    argv = (sys.executable, "-s", "-B", "-m", "mindie_agent.profiler", *args)
+    env = {"PYTHONPATH": str(REPO_ROOT), "PYTHONIOENCODING": "utf-8", **(env_extra or {})}
+    proc = run_owned(ProcessSpec(
+        argv,
+        Deadline.from_timeout(timeout_s),
+        cwd=REPO_ROOT,
+        env_unset=("MINDIE_DFX_TRACE", "MINDIE_DFX_TRACE_PROTOCOL", "MINDIE_DFX_OP_ID"),
+        env_overrides=tuple(env.items()),
+    ))
+    assert proc.exit_code is not None and not proc.timed_out, proc.stderr
+    assert not proc.stdout_truncated and not proc.stderr_truncated and not proc.output_errors
+    return subprocess.CompletedProcess(
+        argv, proc.exit_code, proc.stdout.decode("utf-8"), proc.stderr.decode("utf-8"),
     )
 
 
@@ -122,11 +123,22 @@ def _find_child_error_line(stderr: str) -> dict[str, Any] | None:
 
 
 # ---------------------------------------------------------------------------
-# 1. Hermetic standalone execution (without mindie_sim, mindie_agent, ijson, torch, psutil, numpy)
+# 1. Hermetic profiler execution with the shared foundation only
 # ---------------------------------------------------------------------------
 @pytest.mark.tier1
 def test_profiler_hermetic_standalone_without_sim_agent_ijson_or_torch(tmp_path: Path) -> None:
-    """Block mindie_sim/mindie_agent/ijson/torch/torch_npu/psutil/numpy via sys.meta_path."""
+    """Run real profiler commands with the shared foundation and stdlib."""
+    isolated_root = tmp_path / "isolated"
+    isolated_package = isolated_root / PACKAGE_ROOT.name
+    isolated_package.mkdir(parents=True)
+    shutil.copy2(PACKAGE_ROOT / "__init__.py", isolated_package)
+    for dependency in PROFILER_DEPENDENCIES:
+        subpackage = dependency.rsplit(".", 1)[1]
+        shutil.copytree(
+            PACKAGE_ROOT / subpackage, isolated_package / subpackage,
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+
     trace_arr = tmp_path / "trace_array.json"
     trace_arr.write_text(
         json.dumps(
@@ -160,22 +172,25 @@ def test_profiler_hermetic_standalone_without_sim_agent_ijson_or_torch(tmp_path:
 import contextlib, io, json, sys
 from pathlib import Path
 
-BLOCKED = {{"mindie_sim", "mindie_agent", "ijson", "torch", "torch_npu", "psutil", "numpy"}}
+sys.path.insert(0, {str(isolated_root)!r})
+ALLOWED = {PROFILER_DEPENDENCIES!r}
+BLOCKED = {{"mindie_sim", "ijson", "torch", "torch_npu", "psutil", "numpy"}}
+
+def _blocked(fullname):
+    if fullname.startswith("mindie_agent."):
+        return not any(fullname == root or fullname.startswith(root + ".") for root in ALLOWED)
+    return fullname.split(".", 1)[0] in BLOCKED
 
 class _HermeticBlocker:
     def find_spec(self, fullname, path=None, target=None):
-        root = fullname.split(".", 1)[0]
-        if root in BLOCKED:
+        if _blocked(fullname):
             raise ModuleNotFoundError(f"blocked by hermetic standalone test: {{fullname}}", name=fullname)
         return None
 
 sys.meta_path.insert(0, _HermeticBlocker())
-for name in list(sys.modules):
-    if name.split(".", 1)[0] in BLOCKED:
-        sys.modules.pop(name, None)
 
-from mindie_profiler.__main__ import main
-from mindie_profiler.sources.sources_trace_stream import iter_trace_events
+from mindie_agent.profiler.__main__ import main
+from mindie_agent.profiler.sources.sources_trace_stream import iter_trace_events
 
 def _call(argv):
     out, err = io.StringIO(), io.StringIO()
@@ -190,7 +205,7 @@ rc, out, err = _call(["version", "--json"])
 assert rc == 0 and json.loads(out)["package"] == "mindie-profiler", (rc, out, err)
 
 # 2. doctor (confirms mindie_sim & ijson are unavailable yet doctor succeeds cleanly)
-rc, out, err = _call(["doctor"])
+rc, out, err = _call(["doctor", "--json"])
 assert rc == 0, (rc, out, err)
 doc = json.loads(out)
 assert doc["status"] == "ok", doc
@@ -202,7 +217,7 @@ rc, out, err = _call(["inventory", "--root", {str(FIXTURE_SFA_DIR)!r}])
 assert rc == 0 and int(json.loads(out)["rank_count"]) >= 1, (rc, out, err)
 
 # 4. analyze --source csv
-rc, out, err = _call(["analyze", "--root", {str(FIXTURE_SFA_CSV)!r}, "--source", "csv", "--full-range"])
+rc, out, err = _call(["analyze", "--root", {str(FIXTURE_SFA_CSV)!r}, "--source", "csv", "--full-range", "--full-report"])
 assert rc == 0 and json.loads(out)["schema_version"] == "mindie-profile-summary/1", (rc, out, err)
 
 # 5. sql
@@ -210,10 +225,14 @@ rc, out, err = _call(["sql", "--db", {str(local_db)!r}, "--query", "SELECT name,
 assert rc == 0 and json.loads(out)["row_count"] == 1, (rc, out, err)
 
 # 6. aclgraph sq-budget
-rc, out, err = _call(["aclgraph", "sq-budget", "--op-count", "512", "--active-streams-per-graph", "4"])
+rc, out, err = _call([
+    "aclgraph", "sq-budget", "--captured-batch-sizes", "2", "--subgraphs-per-step", "64",
+    "--active-streams-per-graph", "4", "--available-streams", "1024",
+])
 assert rc == 0, (rc, out, err)
 acl = json.loads(out)
 assert acl["ok"] == 1 and acl["r"] == "sq-budget" and acl["fits"] == 1
+assert acl["need"] == 512, acl
 
 # 7. inspect-op-abi
 rc, out, err = _call(["inspect-op-abi", "--list", "--page", "1"])
@@ -229,34 +248,35 @@ assert [e["name"] for e in ev_arr] == ["MatmulV3", "Add"], ev_arr
 ev_obj = list(iter_trace_events(Path({str(trace_obj)!r})))
 assert [e["name"] for e in ev_obj] == ["FlashAttention"], ev_obj
 
-leaked = sorted(BLOCKED & {{m.split(".", 1)[0] for m in sys.modules}})
+leaked = sorted(name for name in sys.modules if _blocked(name))
 assert not leaked, f"Leaked blocked modules: {{leaked}}"
 print("HERMETIC_STANDALONE_OK")
 """
-    env = {**os.environ, "PYTHONPATH": str(SRC_ROOT)}
-    proc = subprocess.run(
-        [sys.executable, "-s", "-B", "-c", driver],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30.0,
-        check=False,
-    )
-    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
-    assert "HERMETIC_STANDALONE_OK" in proc.stdout
+    proc = run_owned(ProcessSpec(
+        (sys.executable, "-I", "-B", "-S", "-c", driver),
+        Deadline.from_timeout(30.0),
+        cwd=tmp_path,
+    ))
+    assert proc.exit_code == 0 and not proc.timed_out, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert b"HERMETIC_STANDALONE_OK" in proc.stdout
 
 
 @pytest.mark.tier0
 def test_profiler_zero_mindie_agent_and_zero_top_level_optional_imports() -> None:
-    'Enforce zero mindie_agent imports and zero top-level torch/ijson/psutil/numpy/mindie_sim in mindie_agent/profiler/.'
-    forbidden_anywhere = {"mindie_agent"}
+    """Allow only profiler, core and contracts imports from the MindIE package."""
     forbidden_top_level = {"torch", "torch_npu", "ijson", "numpy", "psutil", "mindie_sim"}
     violations: list[str] = []
+
+    def forbidden_package_import(name: str) -> bool:
+        return name.split(".", 1)[0] == "mindie_agent" and not any(
+            name == allowed or name.startswith(allowed + ".") for allowed in PROFILER_DEPENDENCIES
+        )
 
     for py_file in sorted(PROFILER_SRC.rglob("*.py")):
         if "__pycache__" in py_file.parts:
             continue
         rel = py_file.relative_to(REPO_ROOT).as_posix()
+        package = ".".join(py_file.relative_to(REPO_ROOT).parent.parts)
         tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
 
         # Top-level forbidden optional/device imports
@@ -271,15 +291,18 @@ def test_profiler_zero_mindie_agent_and_zero_top_level_optional_imports() -> Non
                 if root in forbidden_top_level:
                     violations.append(f"{rel}:{node.lineno}: forbidden top-level from-import {root!r}")
 
-        # Zero mindie_agent imports anywhere (including lazy or importlib.import_module)
+        # Enforce subsystem isolation for eager, lazy and literal dynamic imports.
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
-                    if alias.name.split(".", 1)[0] in forbidden_anywhere:
+                    if forbidden_package_import(alias.name):
                         violations.append(f"{rel}:{node.lineno}: forbidden import {alias.name!r}")
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                if node.module.split(".", 1)[0] in forbidden_anywhere:
-                    violations.append(f"{rel}:{node.lineno}: forbidden from-import {node.module!r}")
+            elif isinstance(node, ast.ImportFrom):
+                target = importlib.util.resolve_name("." * node.level + (node.module or ""), package)
+                names = (f"{target}.{alias.name}" for alias in node.names) if target == "mindie_agent" else (target,)
+                for name in names:
+                    if forbidden_package_import(name):
+                        violations.append(f"{rel}:{node.lineno}: forbidden from-import {name!r}")
             elif isinstance(node, ast.Call):
                 func = node.func
                 is_imp = (
@@ -290,7 +313,7 @@ def test_profiler_zero_mindie_agent_and_zero_top_level_optional_imports() -> Non
                     and node.args
                     and isinstance(node.args[0], ast.Constant)
                     and isinstance(node.args[0].value, str)
-                    and node.args[0].value.split(".", 1)[0] in forbidden_anywhere
+                    and forbidden_package_import(node.args[0].value)
                 ):
                     violations.append(
                         f"{rel}:{node.lineno}: forbidden dynamic import {node.args[0].value!r}"
@@ -300,7 +323,7 @@ def test_profiler_zero_mindie_agent_and_zero_top_level_optional_imports() -> Non
 
 
 # ---------------------------------------------------------------------------
-# 2. G-DFX-01: Static AST checks on src/mindie_profiler/
+# 2. G-DFX-01: Static AST checks on mindie_agent/profiler/
 # ---------------------------------------------------------------------------
 @pytest.mark.tier0
 def test_g_dfx_01_static_ast_checks_on_profiler() -> None:
@@ -339,7 +362,7 @@ def test_g_dfx_02_pure_json_stdout_under_dfx_trace_env(env_key: str) -> None:
     """G-DFX-02: Stdout stays pure valid JSON while telemetry goes to stderr sentinel."""
     op_id = f"op_dfx02_{uuid.uuid4().hex[:10]}"
     proc = _run_profiler_subprocess(
-        ["analyze", "--root", str(FIXTURE_SFA_CSV), "--source", "csv", "--full-range"],
+        ["analyze", "--root", str(FIXTURE_SFA_CSV), "--source", "csv", "--full-range", "--full-report"],
         env_extra={env_key: "1", "MINDIE_DFX_OP_ID": op_id},
     )
     assert proc.returncode == 0, proc.stderr
@@ -446,21 +469,21 @@ def test_g_dfx_07_corrupt_trace_degraded_and_bounded_lock_timeout(tmp_path: Path
     lock_path = tmp_path / "contended.lock"
     ready_file = tmp_path / "lock_ready"
     holder_code = (
-        "import sys, time\n"
+        "import time\n"
         "from pathlib import Path\n"
-        "from mindie_profiler.sources.storage_locks import exclusive_lock\n"
+        "from mindie_agent.profiler.sources.storage_locks import exclusive_lock\n"
         f"with exclusive_lock({str(lock_path)!r}, blocking=True, require_os=True):\n"
         f"    Path({str(ready_file)!r}).write_text('1', encoding='utf-8')\n"
         "    time.sleep(3.0)\n"
     )
-    holder = subprocess.Popen(
-        [sys.executable, "-s", "-B", "-c", holder_code],
-        env={**os.environ, "PYTHONPATH": str(SRC_ROOT)},
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
+    with spawn_owned(SpawnSpec(
+        (sys.executable, "-s", "-B", "-c", holder_code),
+        cwd=REPO_ROOT,
+        env_overrides=(("PYTHONPATH", str(REPO_ROOT)),),
+        stdin_pipe=False,
+        stdout_pipe=False,
+    )) as holder:
+        assert holder.stderr is not None
         deadline = time.monotonic() + 5.0
         while not ready_file.is_file() and time.monotonic() < deadline:
             assert holder.poll() is None, f"Lock holder exited early: {holder.stderr.read()}"
@@ -475,15 +498,8 @@ def test_g_dfx_07_corrupt_trace_degraded_and_bounded_lock_timeout(tmp_path: Path
             raise AssertionError("exclusive_lock must not yield True under OS lock contention")
         elapsed = time.monotonic() - t0
         assert elapsed < 2.0, f"Lock timeout was not bounded ({elapsed:.2f}s)"
-    finally:
-        holder.terminate()
-        try:
-            holder.wait(timeout=3.0)
-        except subprocess.TimeoutExpired:
-            holder.kill()
-            holder.wait(timeout=3.0)
 
-    # Part B: Corrupt CSV input surfaces degraded=True + non-zero dropped/corrupt integrity count
+    # Part B: The report surfaces corrupt CSV rows and DFX counts dropped trace entries.
     src_lines = FIXTURE_SFA_CSV.read_text(encoding="utf-8").splitlines()
     corrupt_csv = tmp_path / "corrupt_kernel_details.csv"
     corrupt_csv.write_text(
@@ -492,17 +508,32 @@ def test_g_dfx_07_corrupt_trace_degraded_and_bounded_lock_timeout(tmp_path: Path
     )
     op_id = f"op_dfx07_{uuid.uuid4().hex[:10]}"
     proc = _run_profiler_subprocess(
-        ["analyze", "--root", str(corrupt_csv), "--source", "csv", "--full-range"],
+        ["analyze", "--root", str(corrupt_csv), "--source", "csv", "--full-range", "--full-report"],
         env_extra={"MINDIE_DFX_TRACE": "1", "MINDIE_DFX_OP_ID": op_id},
     )
     assert proc.returncode == 0, proc.stderr
     report = json.loads(proc.stdout)
     assert report.get("degraded") is True, f"Expected report['degraded']=True on corrupt row: {report.get('limitations')}"
     sentinel = parse_dfx_trace_sentinel(proc.stderr)
-    assert sentinel is not None, f"Missing sentinel on degraded analyze: {proc.stderr!r}"
+    assert sentinel is not None, f"Missing sentinel on degraded CSV analyze: {proc.stderr!r}"
+    assert sentinel["degraded"] is True
+
+    corrupt_trace = tmp_path / "trace_view.json"
+    corrupt_trace.write_text(json.dumps({"traceEvents": [
+        {"name": "MatmulV3", "ph": "X", "cat": "kernel", "ts": 100, "dur": 5},
+        None,
+    ]}), encoding="utf-8")
+    proc = _run_profiler_subprocess(
+        ["analyze", "--root", str(corrupt_trace), "--source", "trace", "--full-range"],
+        env_extra={"MINDIE_DFX_TRACE": "1", "MINDIE_DFX_OP_ID": op_id},
+    )
+    assert proc.returncode == 0, proc.stderr
+    sentinel = parse_dfx_trace_sentinel(proc.stderr)
+    assert sentinel is not None, f"Missing sentinel on degraded trace analyze: {proc.stderr!r}"
     assert sentinel["degraded"] is True
     integrity = sentinel["profiler_integrity"]
     assert int(integrity["dropped_records"]) > 0 or int(integrity["skipped_corrupt_lines"]) > 0
+    assert "non_object_trace_event:NoneType" in integrity["dropped_reasons"]
 
     # Part C: Oversized (> 50 MiB) corrupt trace file fails loudly with ProfilerSchemaError (zero OOM replay)
     oversized_trace = tmp_path / "oversized_corrupt_trace.json"

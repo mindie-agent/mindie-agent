@@ -18,9 +18,14 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
-from typing import Any
+from decimal import Decimal
+from fractions import Fraction
+from typing import Protocol, TypeAlias, TypedDict
+
+from mindie_agent.sim.ir.bindings import ModelingError as ModelingError
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 
 _CASE_PROVENANCE_FIELDS = (
     "source", "revision", "commit", "git_commit", "source_sha", "name",
@@ -77,8 +82,6 @@ _BASE_PEAK_DTYPES = frozenset({"bf16", "bfloat16", "fp16", "float16"})
 ORDER_STAT_M2_Z = math.sqrt(2.0 / math.pi)
 #: Precomputed ln(4 * pi) term in the Cramér-Leadbetter normal maximum order statistic.
 ORDER_STAT_LN_FOUR_PI = math.log(4.0 * math.pi)
-#: Variance damping factor when redundant EPLB slots mitigate EP rank skew.
-EPLB_VARIANCE_DAMPING = 0.35
 
 
 def normal_max_order_z(rank_count: int) -> float:
@@ -107,32 +110,24 @@ def inclusion_probability(draws: float, hit_prob: float) -> float:
     return -math.expm1(n * math.log1p(-p))
 
 
-class ModelingError(ValueError):
-    """Invalid or unsupported modeling input."""
-
-    def __init__(self, reason: str) -> None:
-        super().__init__(str(reason))
-        self.reason = str(reason)
-
-
 class SimulationDeadlineExceeded(TimeoutError):
     """An explicit simulation evaluation budget expired."""
 
 
-def _mapping(value: Any, reason: str) -> Mapping[str, Any]:
+def _mapping(value: JsonValue | Mapping[str, JsonValue], reason: str) -> Mapping[str, JsonValue]:
     if not isinstance(value, Mapping):
         raise ModelingError(reason)
     return value
 
-def _unknown(mapping: Mapping[str, Any], allowed: set[str], context: str) -> None:
+def _unknown(mapping: Mapping[str, JsonValue], allowed: set[str], context: str) -> None:
     for key in mapping:
         if (key not in allowed and key not in _CASE_PROVENANCE_FIELDS
                 and key not in _IGNORED_DOCUMENT_FIELDS
                 and not str(key).startswith("x_")):
             raise ModelingError(f"unknown_field:{context}.{key}")
 
-def _int(value: Any, reason: str, *, minimum: int = 0) -> int:
-    if isinstance(value, bool):
+def _int(value: JsonValue | Fraction | Decimal, reason: str, *, minimum: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, Fraction, Decimal)):
         raise ModelingError(reason)
     try:
         result = int(value)
@@ -142,8 +137,8 @@ def _int(value: Any, reason: str, *, minimum: int = 0) -> int:
         raise ModelingError(reason)
     return result
 
-def _positive_float(value: Any, reason: str, *, allow_zero: bool = False) -> float:
-    if isinstance(value, bool):
+def _positive_float(value: JsonValue | Fraction | Decimal, reason: str, *, allow_zero: bool = False) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, Fraction, Decimal)):
         raise ModelingError(reason)
     try:
         result = float(value)
@@ -153,18 +148,36 @@ def _positive_float(value: Any, reason: str, *, allow_zero: bool = False) -> flo
         raise ModelingError(reason)
     return result
 
-def _text(value: Any, reason: str, *, default: str | None = None) -> str:
-    if value is None and default is not None:
-        return default
+def _text(value: JsonValue, reason: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ModelingError(reason)
     return value.strip()
+
+_COMPOSITE_MX_PAYLOAD_BITS = {
+    "mxfp8": 8,
+    "mx_fp8": 8,
+    "mxfp8_e4m3": 8,
+    "mxfp4": 4,
+    "mx_fp4": 4,
+    "mxfp4_e2m1": 4,
+}
+
 
 def dtype_bytes(dtype: str) -> float:
     key = str(dtype).strip().lower()
     if key not in _DTYPE_BYTES:
         raise ModelingError(f"unsupported_dtype:{dtype}")
     return _DTYPE_BYTES[key]
+
+
+def _elem_bits_for_dtype(raw: JsonValue) -> int:
+    tok = str("" if raw is JsonNull.NULL else raw or "").strip().lower().replace("-", "_")
+    if tok in _COMPOSITE_MX_PAYLOAD_BITS:
+        return _COMPOSITE_MX_PAYLOAD_BITS[tok]
+    bits = Fraction(str(dtype_bytes(tok))) * 8
+    if bits.denominator != 1 or bits.numerator < 1:
+        raise ModelingError(f"operand_element_bits_unsupported:{tok}:{bits}")
+    return bits.numerator
 
 def dtype_peak_scale(dtype: str) -> float:
     key = str(dtype).strip().lower()
@@ -177,20 +190,23 @@ def align_up(value: int, alignment: int) -> int:
         return int(value)
     return (int(value) + alignment - 1) // alignment * alignment
 
-def _normalize_dtype(value: Any, reason: str) -> str:
+def _normalize_dtype(value: JsonValue, reason: str) -> str:
     text = _text(value, reason).lower().replace("-", "_")
     if text not in _DTYPE_BYTES:
         raise ModelingError(f"{reason}:{text}")
     return text
 
-def _metadata(mapping: Mapping[str, Any]) -> tuple[tuple[str, Any], ...]:
-    items = {key: str(mapping[key]) for key in _CASE_PROVENANCE_FIELDS
-             if mapping.get(key) is not None}
-    if isinstance(mapping.get("metadata"), Mapping):
+def _metadata(mapping: Mapping[str, JsonValue]) -> tuple[tuple[str, JsonValue], ...]:
+    items: JsonObject = {}
+    for key in _CASE_PROVENANCE_FIELDS:
+        value = mapping.get(key)
+        if value is not None and value is not JsonNull.NULL:
+            items[key] = str(value)
+    extensions = mapping.get("metadata")
+    if isinstance(extensions, dict):
         # Coverage lists and nested source contracts remain structured through
         # normalization; explicit metadata overrides top-level provenance.
-        items.update((str(key), deepcopy(value))
-                     for key, value in mapping["metadata"].items())
+        items.update((str(key), deepcopy(value)) for key, value in extensions.items())
     return tuple(sorted(items.items()))
 
 
@@ -205,11 +221,30 @@ class ExtensionError(ModelingError):
     """A declared extension source or selected provider is unusable."""
 
 
-def _unpickle_capability_gap(kwargs: dict[str, Any]) -> CapabilityGap:
+class _GapFields(TypedDict):
+    capability: str
+    entry: str
+    code: str
+    message: str
+    affected_results: tuple[str, ...]
+    minimal_replay_input: JsonValue
+
+
+class _CapabilityGapFields(_GapFields):
+    kind: str
+    fallback: str
+
+
+class _UnmodeledCapabilityFields(_GapFields):
+    blockers: tuple[JsonObject, ...]
+    hints: tuple[JsonObject, ...]
+
+
+def _unpickle_capability_gap(kwargs: _CapabilityGapFields) -> CapabilityGap:
     return CapabilityGap(**kwargs)
 
 
-def _unpickle_unmodeled_capability_error(kwargs: dict[str, Any]) -> UnmodeledCapabilityError:
+def _unpickle_unmodeled_capability_error(kwargs: _UnmodeledCapabilityFields) -> UnmodeledCapabilityError:
     return UnmodeledCapabilityError(**kwargs)
 
 
@@ -222,10 +257,10 @@ class CapabilityGap(ExtensionError):
     """
 
     def __init__(self, *, capability: str, entry: str, kind: str, code: str,
-                 message: str, affected_results: Any = (),
-                 minimal_replay_input: Any = None,
+                 message: str, affected_results: Iterable[str] = (),
+                 minimal_replay_input: JsonValue = JsonNull.NULL,
                  fallback: str = "not_attempted",
-                 cause: BaseException | None = None) -> None:
+                 cause: Slot[BaseException] = EMPTY_SLOT) -> None:
         if kind not in GAP_KINDS:
             raise ValueError("capability_gap_kind_invalid:" + str(kind))
         self.capability = str(capability)
@@ -236,7 +271,7 @@ class CapabilityGap(ExtensionError):
         self.affected_results = tuple(str(item) for item in affected_results)
         self.minimal_replay_input = minimal_replay_input
         self.fallback = str(fallback)
-        payload: dict[str, Any] = {
+        payload: JsonObject = {
             "schema": GAP_SCHEMA,
             "status": "gap",
             "capability": self.capability,
@@ -245,28 +280,28 @@ class CapabilityGap(ExtensionError):
             "code": self.code,
             "message": self.message,
             "affected_results": list(self.affected_results),
-            "minimal_replay_input": minimal_replay_input,
+            "minimal_replay_input": self.minimal_replay_input,
             "fallback": self.fallback,
             "result_available": False,
-            "replayable": isinstance(minimal_replay_input, Mapping)
-            and bool(minimal_replay_input),
+            "replayable": isinstance(minimal_replay_input, Mapping) and bool(minimal_replay_input),
         }
-        self.gap: dict[str, Any] = payload
+        self.gap: JsonObject = payload
         super().__init__(self.code + ": " + self.message)
-        if cause is not None:
-            self.__cause__ = cause
+        if cause.present:
+            self.__cause__ = cause.value
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return dict(self.gap)
 
-    def __reduce__(self) -> tuple[Any, tuple[dict[str, Any]]]:
-        return (_unpickle_capability_gap, ({
+    def __reduce__(self) -> _GapReduction:
+        fields: _CapabilityGapFields = {
             "capability": self.capability, "entry": self.entry,
             "kind": self.kind, "code": self.code, "message": self.message,
             "affected_results": self.affected_results,
             "minimal_replay_input": self.minimal_replay_input,
             "fallback": self.fallback,
-        },))
+        }
+        return _unpickle_capability_gap, (fields,)
 
     def __repr__(self) -> str:
         return (f"CapabilityGap(capability={self.capability!r}, kind={self.kind!r}, code={self.code!r})")
@@ -287,9 +322,9 @@ class UnmodeledCapabilityError(CapabilityGap):
     FALLBACK = "timing_rejected"
 
     def __init__(self, *, capability: str, entry: str, code: str, message: str,
-                 blockers: Any = (), hints: Any = (),
-                 affected_results: Any = (), minimal_replay_input: Any = None,
-                 cause: BaseException | None = None) -> None:
+                 blockers: Iterable[JsonObject] = (), hints: Iterable[JsonObject] = (),
+                 affected_results: Iterable[str] = (), minimal_replay_input: JsonValue = JsonNull.NULL,
+                 cause: Slot[BaseException] = EMPTY_SLOT) -> None:
         hint_list = tuple(dict(hint) for hint in hints)
         super().__init__(
             capability=capability, entry=entry, kind=self.KIND, code=code,
@@ -307,13 +342,16 @@ class UnmodeledCapabilityError(CapabilityGap):
             "blockers": list(self.blockers),
         })
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         payload = dict(self.gap)
         payload["unmodeled_structure_onboarding_hints"] = [
             dict(hint) for hint in self.unmodeled_structure_onboarding_hints]
         return payload
 
-    def __reduce__(self) -> tuple[Any, tuple[dict[str, Any]]]:
+    def __reduce__(self) -> tuple[
+        Callable[[_UnmodeledCapabilityFields], UnmodeledCapabilityError],
+        tuple[_UnmodeledCapabilityFields],
+    ]:
         return (_unpickle_unmodeled_capability_error, ({
             "capability": self.capability, "entry": self.entry,
             "code": self.code, "message": self.message,
@@ -327,7 +365,32 @@ class UnmodeledCapabilityError(CapabilityGap):
         return (f"UnmodeledCapabilityError(capability={self.capability!r}, entry={self.entry!r}, code={self.code!r})")
 
 
-def validate_expert_partition(model, ep: int) -> None:
+_GapReduction: TypeAlias = (
+    tuple[Callable[[_CapabilityGapFields], CapabilityGap], tuple[_CapabilityGapFields]]
+    | tuple[Callable[[_UnmodeledCapabilityFields], UnmodeledCapabilityError], tuple[_UnmodeledCapabilityFields]]
+)
+
+
+class _ExpertLayer(Protocol):
+    @property
+    def ffn(self) -> str: ...
+
+    @property
+    def num_experts(self) -> int: ...
+
+    @property
+    def index(self) -> int: ...
+
+
+class _ExpertPartitionModel(Protocol):
+    @property
+    def layer_plans(self) -> Iterable[_ExpertLayer]: ...
+
+    @property
+    def num_experts(self) -> int: ...
+
+
+def validate_expert_partition(model: _ExpertPartitionModel, ep: int) -> None:
     """Every routed layer must partition its expert slots evenly over EP."""
     for layer in model.layer_plans:
         if layer.ffn == "moe":

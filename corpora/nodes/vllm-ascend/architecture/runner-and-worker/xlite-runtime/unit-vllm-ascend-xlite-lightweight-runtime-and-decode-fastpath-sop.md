@@ -18,7 +18,7 @@ provenance:
   source_locator: vllm-project/vllm-ascend@175ef4d49c2072f9233619636f0309f4f88b4e2c:vllm_ascend/xlite/xlite_model_runner.py
   source_type: architecture_and_runtime_guide
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L2
 title: Xlite lightweight C++/CANN runtime wrapper and decode fast-path execution SOP
@@ -33,7 +33,7 @@ triggers:
   - XliteWorker
   - XliteModelRunner
   - XliteWrapper
-  - enable_xlite
+  - xlite_graph_config
   - xlite_model_runner
 ---
 # Xlite lightweight C++/CANN runtime wrapper and decode fast-path execution SOP
@@ -44,14 +44,14 @@ Use this SOP when enabling or troubleshooting the `xlite` lightweight C++ execut
 
 ## Procedure
 
-1. **Check architecture and configuration gates (`vllm_ascend/xlite/utils.py`):**
-   - When `additional_config.enable_xlite` (or Xlite runner selection in `platform.py`) is enabled, `vllm_ascend` routes worker creation to `XliteWorker` and `XliteModelRunner`.
+1. **Check architecture and configuration gates (`vllm_ascend/ascend_config.py`, `vllm_ascend/platform.py`):**
+   - Enable Xlite via `--additional-config '{"xlite_graph_config": {"enabled": true}}'`; `platform.py` then routes worker creation to `XliteWorker` and `XliteModelRunner`.
    - Confirm that the target model architecture (e.g., Llama / Qwen dense or MoE variants supported by `XliteWrapper`) and quantization mode match the installed `xlite` native library capabilities.
 2. **Bind model weights and KV caches into `XliteWrapper` (`vllm_ascend/xlite/xlite.py`):**
-   - After vLLM loads model weights, `XliteWrapper.register_weight` binds each layer's weight tensor pointers (`qkv_proj`, `o_proj`, `gate_up_proj`, `down_proj`, `norm`, `embed_tokens`, `lm_head`) and KV cache block tensors directly into the C++ Xlite runtime without duplicating HBM storage.
+   - After vLLM loads model weights, the Xlite model adapter builds weight bindings and `register_kv_caches` binds the KV cache block tensors directly into the C++ Xlite runtime without duplicating HBM storage.
    - Verify that any post-load weight format conversion (such as transposition or NZ layout) is completed before `XliteWrapper` captures raw tensor data pointers.
 3. **Execute prefill and decode metadata handoff (`XliteModelRunner`):**
-   - `XliteModelRunner` prepares flattened token inputs, `positions`, `block_tables`, `seq_lens`, and `slot_mapping` and passes them to `XliteWrapper.forward()`, bypassing Python per-layer dispatch overhead during decode.
+   - `XliteModelRunner` prepares flattened token inputs, `positions`, `block_tables`, `seq_lens`, and `slot_mapping` and invokes `XliteWrapper.__call__`, bypassing Python per-layer dispatch overhead during decode.
 
 ## Verification
 

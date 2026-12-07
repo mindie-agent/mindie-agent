@@ -26,16 +26,18 @@ import hashlib
 import json
 import re
 import sqlite3
+from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
+
+from mindie_agent.profiler.sources import _dfx_trace
+
 from .events import (
     ClockDomain,
-    Event,
     ProfilerQueryError,
     ProfilerSchemaError,
-    QueryStats,
-    Window,
 )
 
 MAPPING_PATH = Path(__file__).resolve().parents[1] / "data" / "db_source_mapping.json"
@@ -71,9 +73,13 @@ def _task_clock() -> ClockDomain:
     """
     return _TASK_NS_CLOCK
 
-@functools.lru_cache(maxsize=1)
 def load_mapping(path: str | Path | None = None) -> dict[str, Any]:
-    mapping_path = Path(path) if path is not None else MAPPING_PATH
+    """Return an independent copy of the validated mapping."""
+    return deepcopy(_load_mapping(Path(path) if path is not None else MAPPING_PATH))
+
+
+@functools.lru_cache(maxsize=1)
+def _load_mapping(mapping_path: Path) -> dict[str, Any]:
     try:
         doc = json.loads(mapping_path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
@@ -159,7 +165,7 @@ def _missing_columns(columns: set[str], required: list[str]) -> list[str]:
     return [column for column in required if column not in columns]
 
 def _source_id_for_file(path: str | Path, size_bytes: int) -> str:
-    digest = hashlib.sha256(f"{Path(path).resolve()}\x1f{size_bytes}".encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(f"{Path(path).resolve()}\x1f{size_bytes}".encode()).hexdigest()
     return f"SRC-{digest[:16].upper()}"
 
 def _capture_id_for_file(path: str | Path) -> str:
@@ -281,6 +287,25 @@ def probe_db(path: str | Path, *, timeout_s: float = 20.0) -> DbSchema:
         con.close()
 
 
+def probe_repro_table(con: sqlite3.Connection) -> str:
+    """Choose the exported operator descriptors, or the task rows that carry them."""
+    tables = _table_names(con)
+    recognized = []
+    for table in ("COMPUTE_TASK_INFO", "TASK"):
+        if table not in tables:
+            continue
+        columns = {column.casefold() for column in _columns(con, table)}
+        if columns & {"name", "opname", "kernelname", "optype"} or (
+            table == "TASK" and "tasktype" in columns
+        ):
+            if {"inputshapes", "outputshapes"} <= columns:
+                return table
+            recognized.append(table)
+    if recognized:
+        return recognized[0]
+    raise ProfilerSchemaError("expected operator identity columns in COMPUTE_TASK_INFO or TASK")
+
+
 def _resolve_strings(con: sqlite3.Connection, table: str) -> dict[int, str]:
     try:
         return {int(row[0]): str(row[1]) if row[1] is not None else "" for row in con.execute(f"SELECT id, value FROM {table}")}
@@ -299,7 +324,8 @@ def _text(strings: Mapping[int, str], value: Any, unresolved: list[int]) -> str:
     else:
         try:
             key = int(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            _dfx_trace.record_degraded("profiler_db_string_id_invalid", str(exc))
             return ""
     resolved = strings.get(key)
     if resolved is None:

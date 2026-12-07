@@ -45,14 +45,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from packaging.version import InvalidVersion, Version
-
 try:
     import pwd
 except ImportError:  # pragma: no cover
     pwd = None  # type: ignore[assignment]
 
 from mindie_agent import __version__ as _LOADED_VERSION
+from mindie_agent.contracts.digest import lookup_sha256sum, parse_sha256sums
 from mindie_agent.core.io import (
     atomic_write_text,
     retire_to_trash,
@@ -73,8 +72,10 @@ from mindie_agent.core.outcome import (
     EffectState,
     ExitCode,
     LockContentionError,
+    MindieCoreError,
     OutcomeState,
     PreconditionError,
+    StateCorruptError,
 )
 from mindie_agent.core.platform import (
     PlatformKind,
@@ -93,7 +94,7 @@ from mindie_agent.core.runtime import (
     platform_abi_key,
     runtime_version_info,
 )
-from mindie_agent.install.api import HostInstallReceipt
+from mindie_agent.install.api import ALL_HOST_IDS, HostId, HostInstallReceipt
 from mindie_agent.install.channel import (
     DEFAULT_CHANNEL_URL,
     MAX_DOWNLOAD_BYTES,
@@ -307,6 +308,12 @@ class HostRefreshResult:
             for receipt in self.receipts
             if receipt.outcome is not OutcomeState.SUCCEEDED or not receipt.verified or receipt.receipt_unconfirmed
         )
+
+
+class UpdateLockDeferred(LockContentionError):
+    """Another process owns the update lock, so no update was attempted."""
+
+    outcome: Literal["deferred"] = "deferred"
 
 
 @dataclass(frozen=True, slots=True)
@@ -528,6 +535,8 @@ def resolve_wheelhouse_dir(source: Path | str, temp_root: Path) -> Path:
 
 def detect_wheelhouse_version(wheelhouse_dir: Path | str) -> str:
     """Inspect `mindie_agent-*.whl` filenames in `wheelhouse_dir` and return the highest PEP 440 version."""
+    from packaging.version import InvalidVersion, Version
+
     base = Path(wheelhouse_dir)
     versions: list[tuple[Version, str]] = []
     for whl in sorted(base.glob("*.whl")):
@@ -549,9 +558,9 @@ def detect_wheelhouse_version(wheelhouse_dir: Path | str) -> str:
     return versions[-1][1]
 
 
-def _make_slot_id(version: str, salt: str) -> str:
+def _make_slot_id(version: str, salt: str, wheel_set: _WheelSet) -> str:
     digest = hashlib.sha256(f"{version}|{salt}|{os.getpid()}|{time.time_ns()}".encode()).hexdigest()[:8]
-    return f"{platform_abi_key()}-{version}-{digest}"
+    return f"{wheel_set.platform}-{wheel_set.python_abi}-{version}-{digest}"
 
 
 @contextlib.contextmanager
@@ -567,6 +576,8 @@ def _win_safe_tempdir(prefix: str) -> Iterator[Path]:
 
 def _read_corpora_manifest_version(rel_dir: Path) -> str:
     manifest_path = rel_dir / "corpus-manifest.json"
+    from packaging.version import Version
+
     from mindie_agent.knowledge.api import CORPUS_SCHEMA_VERSION
 
     try:
@@ -751,7 +762,76 @@ def ingest_corpora_archive(
     return _publish_staged_corpora(staged)
 
 
-def _write_slot_ready_marker(slot_dir: Path) -> None:
+@dataclass(frozen=True, slots=True)
+class _WheelSet:
+    platform: str
+    python_abi: str
+    wheel_set_sha256: str
+
+
+def _verify_wheel_checksum(path: Path, digest: str, expected: str | None) -> None:
+    if digest != expected:
+        raise PreconditionError(
+            "WHEELHOUSE_CHECKSUM_MISMATCH",
+            f"SHA256SUMS does not match {path.name}: expected {expected}, got {digest}.",
+            "Use an intact wheelhouse with matching checksums.",
+        )
+
+
+def _wheel_set(
+    wheelhouse: Path, source: Path | str | None, python: Path, deadline: Deadline,
+    platform_kind: PlatformKind | None, checksums: dict[str, str] | None = None,
+) -> _WheelSet:
+    sums_path = wheelhouse / "SHA256SUMS"
+    if not sums_path.is_file() and source is not None and Path(source).is_file():
+        sums_path = Path(source).parent / "SHA256SUMS"
+    if sums_path.is_file():
+        try:
+            checksums = parse_sha256sums(sums_path.read_text(encoding="utf-8-sig"))
+        except (UnicodeError, ValueError) as exc:
+            raise PreconditionError(
+                "WHEELHOUSE_CHECKSUM_INVALID", f"Invalid {sums_path}: {exc}", "Use the release checksum manifest.",
+            ) from exc
+
+    pairs = [(wheel.name, sha256_file(wheel)) for wheel in sorted(wheelhouse.glob("*.whl"))]
+    if checksums is not None:
+        archive = Path(source) if source is not None and Path(source).is_file() else None
+        archive_sum = lookup_sha256sum(checksums, archive.name) if archive is not None else None
+        if archive is not None and archive_sum is not None:
+            _verify_wheel_checksum(archive, sha256_file(archive), archive_sum)
+        if archive_sum is None or any(name.endswith(".whl") for name in checksums):
+            for name, digest in pairs:
+                _verify_wheel_checksum(wheelhouse / name, digest, lookup_sha256sum(checksums, name))
+
+    platform, abi = platform_abi_key().rsplit("-", 1)
+    if platform_kind is not None:
+        platform = f"{platform_kind.value}-{platform.split('-', 1)[1]}"
+    if not python.samefile(sys.executable):
+        probe = run_owned(ProcessSpec(
+            argv=(str(python), "-I", "-c", "import sys; print('py%d%d' % sys.version_info[:2])"),
+            deadline=deadline,
+            max_capture_bytes=1024,
+        ))
+        abi = probe.stdout.decode("utf-8", "replace").strip()
+        if probe.outcome is not OutcomeState.SUCCEEDED or re.fullmatch(r"py[0-9]+", abi) is None:
+            raise PreconditionError(
+                "PYTHON_UNAVAILABLE", f"Could not identify the ABI of {python}.", "Choose a supported Python interpreter.",
+            )
+    digest = hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode("utf-8")).hexdigest()
+    return _WheelSet(platform, abi, digest)
+
+
+def _read_slot_ready_marker(slot_dir: Path) -> dict[str, Any] | None:
+    path = slot_dir / ".ready"
+    if not os.path.lexists(path):
+        return None
+    loaded = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(loaded, dict):
+        raise ValueError("ready_marker_not_object")
+    return loaded
+
+
+def _write_slot_ready_marker(slot_dir: Path, wheel_set: _WheelSet) -> None:
     """Atomically write `<slot_dir>/.ready` pointing to installed `mindie_agent/__init__.py` (DFX §3.4)."""
     hits = sorted((slot_dir / ".venv").rglob("mindie_agent/__init__.py"))
     if not hits:
@@ -759,11 +839,30 @@ def _write_slot_ready_marker(slot_dir: Path) -> None:
     rel_pkg = hits[0].relative_to(slot_dir).as_posix()
     atomic_write_text(
         slot_dir / ".ready",
-        json.dumps({"schema": "mindie-slot-ready/1", "pkg": rel_pkg}, separators=(",", ":")) + "\n",
+        json.dumps(
+            {"schema": "mindie-slot-ready/1", "pkg": rel_pkg, **asdict(wheel_set)}, separators=(",", ":"),
+        ) + "\n",
     )
     ok, detail = _validate_slot_ready_marker(slot_dir)
     if not ok:
         raise PreconditionError("SLOT_BUILD_FAILED", f"{slot_dir}: {detail}", "Rebuild the runtime slot.")
+
+
+def _warn_if_no_bundled_corpora(slot_dir: Path) -> None:
+    ready = _read_slot_ready_marker(slot_dir)
+    if ready is not None:
+        pkg_root = (slot_dir / ready["pkg"]).parent
+        corpora = pkg_root / "knowledge" / "_bundled" / "corpora"
+        if (pkg_root / "_bundled" / "corpora.tar.gz").is_file() or (
+            (corpora / "corpus-manifest.json").is_file()
+            and ((corpora / "nodes").is_dir() or (corpora / "compact-paths.json").is_file())
+        ):
+            return
+    sys.stderr.write(
+        "[WARN] --wheelhouse-dir has no --corpora and no sibling mindie-corpora-*.tar.gz; "
+        "0 KB units installed. Remediation: pass --corpora <mindie-corpora-*.tar.gz> "
+        "or run 'mindie kb sync --offline-bundle <path>'.\n"
+    )
 
 
 def _find_uv_binary(plat: PlatformKind) -> Path | None:
@@ -828,7 +927,8 @@ def _find_uv_binary(plat: PlatformKind) -> Path | None:
             return cand
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            record_degraded("uv_candidate_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             continue
     return None
 
@@ -855,6 +955,7 @@ def build_candidate_slot(
     index_url: str | None = None,
     no_uv: bool = False,
     airgap: bool = False,
+    wheel_set: _WheelSet | None = None,
 ) -> tuple[str, Path]:
     """Build an immutable isolated candidate `.venv` slot from an offline wheelhouse."""
     base = resolve_data_home() if data_home is None else Path(data_home)
@@ -871,7 +972,9 @@ def build_candidate_slot(
     uv_cache_dir.mkdir(parents=True, exist_ok=True)
 
     wh_path = Path(wheelhouse_dir).resolve()
-    slot_id = _make_slot_id(version, str(wh_path))
+    if wheel_set is None:
+        wheel_set = _wheel_set(wh_path, wh_path, python_bin, budget, plat)
+    slot_id = _make_slot_id(version, str(wh_path), wheel_set)
     slot_dir = runtimes_dir / slot_id
     venv_dir = slot_dir / ".venv"
     venv_dir_abs = os.path.abspath(str(venv_dir))
@@ -918,7 +1021,10 @@ def build_candidate_slot(
     env_overrides = tuple(env_list)
 
     try:
-        uv_bin = None if no_uv else _find_uv_binary(plat)
+        # Windows 11 Smart App Control (WDAC) blocks unsigned Rust trampoline `.exe` files
+        # created by `uv venv` and `uv pip` in `.venv\Scripts\` (WinError 4551).
+        # Always use signed CPython `-m venv` + `python -m pip` on Windows.
+        uv_bin = None if (no_uv or plat is PlatformKind.WIN32) else _find_uv_binary(plat)
         if uv_bin is not None:
             uv_bin_abs = os.path.abspath(str(uv_bin))
             venv_res = run_owned(
@@ -997,11 +1103,35 @@ def build_candidate_slot(
             )
             if venv_res.outcome is not OutcomeState.SUCCEEDED:
                 err_txt = _format_proc_error(venv_res)
-                raise PreconditionError(
-                    "SLOT_BUILD_FAILED",
-                    f"python -m venv failed for {slot_id} (exit={venv_res.exit_code}): {err_txt}",
-                    "Install `uv` or the OS python3-venv package (e.g. `apt install python3.12-venv`).",
+                err_low = err_txt.lower()
+                is_wdac = plat is PlatformKind.WIN32 and (
+                    "4551" in err_low
+                    or "application control" in err_low
+                    or "smart app control" in err_low
+                    or "应用程序控制" in err_txt
                 )
+                if is_wdac:
+                    remediation = (
+                        "Windows Smart App Control (WDAC, WinError 4551) blocked an unsigned Python launcher. "
+                        "Install official signed CPython 3.11+ from python.org and re-run with `py -3`."
+                    )
+                elif plat is PlatformKind.WIN32:
+                    remediation = (
+                        "Verify official signed CPython 3.11+ with stdlib `venv` and `pip` is installed "
+                        "(for example `py -3 -m venv --help`), then re-run."
+                    )
+                else:
+                    remediation = (
+                        "Install `uv` or the OS python3-venv package (e.g. `apt install python3.12-venv`)."
+                    )
+                raise PreconditionError(
+                    "WIN_APP_CONTROL_BLOCKED" if is_wdac else "SLOT_BUILD_FAILED",
+                    f"python -m venv failed for {slot_id} (exit={venv_res.exit_code}): {err_txt}",
+                    remediation,
+                )
+            if plat is PlatformKind.WIN32:
+                # MindIE-Agent is strictly headless; remove unused GUI pythonw.exe (frequently blocked by WDAC 4551).
+                (venv_dir / "Scripts" / "pythonw.exe").unlink(missing_ok=True)
             cand_py = slot_python_path(slot_dir, platform_kind=plat)
             cand_py_abs = os.path.abspath(str(cand_py))
             pip_res = run_owned(
@@ -1034,7 +1164,9 @@ def build_candidate_slot(
                 f"Offline wheel install failed for {slot_id} (exit={pip_res.exit_code}): {err_txt}",
                 "Re-run with --no-uv or ensure the wheelhouse contains mindie-agent, PyYAML, and packaging wheels.",
             )
-        _write_slot_ready_marker(slot_dir)
+        # The public launcher can take its shared generation lease without creating a file.
+        atomic_write_text(slot_dir / ".inuse", "", mode=0o644)
+        _write_slot_ready_marker(slot_dir, wheel_set)
         return slot_id, slot_dir
     except BaseException:
         if slot_dir.exists():
@@ -1118,19 +1250,14 @@ def _verify_mcp_probe_stdout(raw: bytes, expected_version: str) -> tuple[bool, s
 
 def _validate_slot_ready_marker(slot_path: Path) -> tuple[bool, str]:
     """Validate optional `<slot_dir>/.ready` JSON marker matching `shim.py`'s `_ready_ok` contract."""
-    ready_file = slot_path / ".ready"
     try:
-        try:
-            ready_file.lstat()
-        except FileNotFoundError:
-            return True, "ok"
-        loaded = json.loads(ready_file.read_text(encoding="utf-8-sig"))
+        loaded = _read_slot_ready_marker(slot_path)
     except TimeoutError:
         raise
     except (OSError, ValueError) as exc:
         return False, f"ready_marker_invalid:{exc}"
-    if not isinstance(loaded, dict):
-        return False, "ready_marker_not_object"
+    if loaded is None:
+        return True, "ok"
     pkg = loaded.get("pkg")
     if not isinstance(pkg, str) or not pkg.strip():
         return False, "ready_marker_missing_pkg"
@@ -1412,6 +1539,8 @@ def backoff_seconds(consecutive_failures: int) -> float:
 
 
 def _decode_update_state(raw: object) -> UpdateState:
+    from packaging.version import Version
+
     if not isinstance(raw, dict) or raw.get("schema") != UPDATE_STATE_SCHEMA:
         raise ValueError(f"expected {UPDATE_STATE_SCHEMA}")
     for field in ("last_check_epoch", "channel_cached_at_epoch", "next_retry_after_epoch"):
@@ -1446,6 +1575,7 @@ def _decode_update_state(raw: object) -> UpdateState:
             validate_channel_url(channel_url, allow_file_url=True)
         except ChannelError as exc:
             raise ValueError("channel_url is invalid") from exc
+        channel_url = normalize_channel_url(channel_url)
     last_success = raw.get("last_successful_check_epoch")
     if last_success is not None and (
         type(last_success) not in (int, float)
@@ -1493,6 +1623,8 @@ def write_update_state(state: UpdateState, *, cache_home: Path | None = None) ->
     base = resolve_cache_home() if cache_home is None else Path(cache_home)
     target = base / "update-state.json"
     payload = asdict(state)
+    if isinstance(payload.get("channel_url"), str) and payload["channel_url"].strip():
+        payload["channel_url"] = normalize_channel_url(payload["channel_url"])
     _decode_update_state(payload)
     read_update_state(cache_home=base)
     atomic_write_text(target, json.dumps(payload, indent=2) + "\n")
@@ -1517,6 +1649,8 @@ def should_check_for_update(
 
 
 def _is_version_equal(current_version: str, target_version: str) -> bool:
+    from packaging.version import InvalidVersion, Version
+
     try:
         return Version(target_version) == Version(current_version)
     except InvalidVersion:
@@ -1658,7 +1792,7 @@ def check_for_update(
                 available_version=prior_state.available_version if (prior_state and same_channel) else None,
                 available_revision=prior_state.available_revision if (prior_state and same_channel) else None,
                 last_error=err_clean,
-                channel_url=eff_url,
+                channel_url=eff_url_norm,
                 last_successful_check_epoch=prior_state.last_successful_check if same_channel and prior_state else None,
             )
             write_update_state(failed_state, cache_home=base_cache)
@@ -1685,7 +1819,7 @@ def check_for_update(
                 available_version=prior_state.available_version if (prior_state and same_channel) else None,
                 available_revision=prior_state.available_revision if (prior_state and same_channel) else None,
                 last_error=err_clean,
-                channel_url=eff_url,
+                channel_url=eff_url_norm,
                 last_successful_check_epoch=prior_state.last_successful_check if same_channel and prior_state else None,
             )
             write_update_state(failed_state, cache_home=base_cache)
@@ -1711,7 +1845,7 @@ def check_for_update(
         available_version=channel.version if upgrade else None,
         available_revision=channel.revision if upgrade else None,
         last_error=None,
-        channel_url=eff_url,
+        channel_url=eff_url_norm,
         last_successful_check_epoch=now,
     )
     write_update_state(next_state, cache_home=base_cache)
@@ -1764,52 +1898,139 @@ def trigger_async_update_check(
     return thread
 
 
+@dataclass(frozen=True, slots=True)
+class _HostRefreshTarget:
+    host_id: HostId
+    surface: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class PendingHostRefresh:
+    slot_id: str
+    channel_revision: int
+    targets: tuple[_HostRefreshTarget, ...]
+
+
+_PENDING_HOST_REFRESH = ".pending-host-refresh.json"
+
+
+def read_pending_host_refresh(data_home: Path, pointers: RuntimePointers | None) -> PendingHostRefresh | None:
+    if pointers is None or pointers.current is None:
+        return None
+    path = _runtime_paths(data_home)[1] / pointers.current / _PENDING_HOST_REFRESH
+    if not path.exists():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        targets = raw["targets"]
+        version = raw["channel_revision"]
+        if raw["slot_id"] != pointers.current or type(version) is not int or not isinstance(targets, list):
+            raise ValueError("Invalid pending host refresh identity")
+        if version == pointers.channel_revision:
+            entries = tuple(_HostRefreshTarget(item["host_id"], item["surface"]) for item in targets)
+            if any(item.host_id not in ALL_HOST_IDS or (
+                item.surface is not None and not isinstance(item.surface, str)
+            ) for item in entries):
+                raise ValueError("Invalid pending host refresh target")
+            return PendingHostRefresh(pointers.current, version, entries)
+    except TimeoutError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise StateCorruptError(path, str(exc)) from exc
+    return None
+
+
+def _capture_host_refresh(data_home: Path, platform_kind: PlatformKind | None) -> tuple[_HostRefreshTarget, ...]:
+    from mindie_agent.install.hosts import get_host_installers, read_registered_surface
+
+    targets: list[_HostRefreshTarget] = []
+    for hid, drv in get_host_installers(platform_kind=platform_kind).items():
+        try:
+            detection = drv.detect()
+            if drv.verify_readonly(detection).status == "not_installed":
+                continue
+            surface = read_registered_surface(detection, data_home=data_home, platform_kind=platform_kind)
+        except TimeoutError as exc:
+            record_degraded("UPDATE_HOST_REFRESH_TIMEOUT", f"{hid}: {exc}")
+            targets.append(_HostRefreshTarget(hid, None))
+        except (MindieCoreError, OSError, ValueError) as exc:
+            record_degraded("UPDATE_HOST_REFRESH_VERIFICATION_FAILED", f"{hid}: {exc}")
+            targets.append(_HostRefreshTarget(hid, None))
+        else:
+            targets.append(_HostRefreshTarget(hid, surface))
+    return tuple(targets)
+
+
 def _refresh_registered_hosts(
     *,
     data_home: Path,
     shim_path: Path,
     signed_python: Path,
+    pending: PendingHostRefresh,
     platform_kind: PlatformKind | None = None,
-    deadline: Deadline | None = None,
+    deadline: Deadline,
 ) -> HostRefreshResult:
-    """Refresh only hosts with verified native registration and retain each outcome."""
-    try:
-        from mindie_agent.install.hosts import get_host_installers, read_registered_surface
+    """Apply the recorded registration plans and retain only outstanding hosts."""
+    from mindie_agent.install.hosts import get_host_installers, read_registered_surface
 
-        drivers = get_host_installers(platform_kind=platform_kind)
-    except Exception as exc:
-        return HostRefreshResult(registry_error=f"{type(exc).__name__}: {exc}")
-
-    budget = deadline if deadline is not None else Deadline.from_timeout(30.0, cleanup_grace_s=2.0)
+    drivers = get_host_installers(platform_kind=platform_kind)
     receipts: list[HostInstallReceipt] = []
-    for hid, drv in drivers.items():
-        if budget.is_expired():
-            receipts.append(HostInstallReceipt(
-                hid, OutcomeState.UNKNOWN, (), False, "Refresh budget expired before verification or write.",
-            ))
-            continue
-        try:
-            det = drv.detect()
-            if drv.verify_readonly(det).status == "not_installed":
-                continue
-            surface = read_registered_surface(det, data_home=data_home, platform_kind=platform_kind)
-            plan = drv.plan(det, shim_path=shim_path, signed_python=signed_python, surface=surface)
-        except TimeoutError as exc:
-            record_degraded("UPDATE_HOST_REFRESH_TIMEOUT", f"{hid}: {exc}")
-            receipts.append(HostInstallReceipt(hid, OutcomeState.UNKNOWN, (), False, f"Verification timed out: {exc}"))
-        except Exception as exc:
-            record_degraded("UPDATE_HOST_REFRESH_VERIFICATION_FAILED", f"{hid}: {exc}")
-            receipts.append(HostInstallReceipt(hid, OutcomeState.FAILED, (), False, f"{type(exc).__name__}: {exc}"))
+    outstanding: list[_HostRefreshTarget] = []
+    for target in pending.targets:
+        hid, surface = target.host_id, target.surface
+        if deadline.is_expired():
+            receipt = HostInstallReceipt(hid, OutcomeState.UNKNOWN, (), False, "Host refresh deadline expired.")
         else:
             try:
-                receipts.append(drv.apply(plan, deadline=budget))
-            except Exception as exc:
-                record_degraded("UPDATE_HOST_REFRESH_RECEIPT_UNAVAILABLE", f"{hid}: {exc}")
-                receipts.append(HostInstallReceipt(
-                    hid, OutcomeState.UNKNOWN, (), False, f"Refresh receipt unavailable: {type(exc).__name__}: {exc}",
-                    receipt_unconfirmed=True,
-                ))
-    return HostRefreshResult(receipts=tuple(receipts))
+                drv = drivers[hid]
+                det = drv.detect()
+                if surface is None:
+                    surface = read_registered_surface(det, data_home=data_home, platform_kind=platform_kind)
+                plan = drv.plan(det, shim_path=shim_path, signed_python=signed_python, surface=surface)
+                receipt = drv.apply(plan, deadline=deadline)
+            except TimeoutError as exc:
+                record_degraded("UPDATE_HOST_REFRESH_TIMEOUT", f"{hid}: {exc}")
+                receipt = HostInstallReceipt(hid, OutcomeState.UNKNOWN, (), False, str(exc))
+            except (MindieCoreError, OSError, ValueError, KeyError) as exc:
+                receipt = HostInstallReceipt(hid, OutcomeState.FAILED, (), False, str(exc))
+        receipts.append(receipt)
+        if receipt.outcome is not OutcomeState.SUCCEEDED or not receipt.verified or receipt.receipt_unconfirmed:
+            outstanding.append(_HostRefreshTarget(hid, surface))
+
+    path = _runtime_paths(data_home)[1] / pending.slot_id / _PENDING_HOST_REFRESH
+    try:
+        if outstanding:
+            _write_pending_host_refresh(path, replace(pending, targets=tuple(outstanding)))
+        else:
+            path.unlink(missing_ok=True)
+    except TimeoutError as exc:
+        return HostRefreshResult(tuple(receipts), f"Updating pending host refresh timed out: {exc}")
+    except OSError as exc:
+        return HostRefreshResult(tuple(receipts), f"Could not update pending host refresh: {exc}")
+    return HostRefreshResult(tuple(receipts))
+
+
+def _write_pending_host_refresh(path: Path, pending: PendingHostRefresh) -> None:
+    atomic_write_text(path, json.dumps(asdict(pending), indent=2) + "\n")
+
+
+def _repair_host_refresh(
+    *, data_home: Path, pointers: RuntimePointers, shim_path: Path, signed_python: Path,
+    platform_kind: PlatformKind | None, deadline: Deadline,
+) -> HostRefreshResult:
+    assert pointers.current is not None
+    pending = read_pending_host_refresh(data_home, pointers)
+    if pending is None:
+        pending = PendingHostRefresh(
+            pointers.current, pointers.channel_revision, _capture_host_refresh(data_home, platform_kind),
+        )
+        if pending.targets:
+            path = _runtime_paths(data_home)[1] / pending.slot_id / _PENDING_HOST_REFRESH
+            _write_pending_host_refresh(path, pending)
+    return _refresh_registered_hosts(
+        data_home=data_home, shim_path=shim_path, signed_python=signed_python, pending=pending,
+        platform_kind=platform_kind, deadline=deadline,
+    )
 
 
 def _with_host_refresh(result: UpdateApplyResult, refresh: HostRefreshResult | None) -> UpdateApplyResult:
@@ -1896,6 +2117,7 @@ def apply_update(
     channel_url: str | None = None,
     allow_file_url: bool = False,
     allow_same_version: bool = False,
+    reuse_offline: bool = False,
     repair: bool = False,
     force: bool = False,
     refresh_hosts: bool = True,
@@ -1925,7 +2147,7 @@ def apply_update(
     _, runtimes_dir, trash_dir, _, _, update_lock_path = _runtime_paths(base_data)
     update_lock = try_singleflight_lock(update_lock_path)
     if update_lock is None:
-        raise LockContentionError(update_lock_path, "Another mindie-agent update is in progress")
+        raise UpdateLockDeferred(update_lock_path, "Another mindie-agent update is in progress")
 
     effective_allow_same = allow_same_version or force or repair
 
@@ -1955,8 +2177,9 @@ def apply_update(
             )
             expose_posix_user_bin_symlinks(base_data, platform_kind=platform_kind)
             refreshed = (
-                _refresh_registered_hosts(
+                _repair_host_refresh(
                     data_home=base_data,
+                    pointers=prior,
                     shim_path=shim_res.shim_path,
                     signed_python=shim_res.signed_python,
                     platform_kind=platform_kind,
@@ -1984,10 +2207,13 @@ def apply_update(
             target_revision = channel_revision if channel_revision is not None else (cur_rev + 1)
             corpora_archive: Path | None = Path(corpora_source) if corpora_source is not None else None
             corpora_sha: str | None = None
+            checksums: dict[str, str] | None = None
+            warn_missing_corpora = False
 
             if bundle_dir is not None:
                 discovered = discover_offline_bundle(bundle_dir, require_corpora=not skip_corpora and corpora_archive is None)
                 wheelhouse_dir = discovered["wheelhouse"]
+                checksums = discovered["sha256sums"]
                 if corpora_archive is None and discovered["corpora"] is not None:
                     corpora_archive = discovered["corpora"]
                     corpora_sha = discovered["corpora_sha256"]
@@ -2002,11 +2228,7 @@ def apply_update(
                         corpora_archive = sib_corp
                         corpora_sha = sib_sha
                     elif bundle_dir is None and os.environ.get("_MINDIE_NO_CORPORA_WARNED") != "1":
-                        sys.stderr.write(
-                            "[WARN] --wheelhouse-dir has no --corpora and no sibling mindie-corpora-*.tar.gz; "
-                            "0 KB units installed. Remediation: pass --corpora <mindie-corpora-*.tar.gz> "
-                            "or run 'mindie kb sync --offline-bundle <path>'.\n"
-                        )
+                        warn_missing_corpora = True
             else:
                 url = resolve_channel_url(channel_url, config_home=config_home)
                 channel, raw_json = fetch_release_channel(
@@ -2047,8 +2269,9 @@ def apply_update(
                         )
                         expose_posix_user_bin_symlinks(base_data, platform_kind=platform_kind)
                         if refresh_hosts:
-                            refreshed = _refresh_registered_hosts(
+                            refreshed = _repair_host_refresh(
                                 data_home=base_data,
+                                pointers=prior,
                                 shim_path=shim_res.shim_path,
                                 signed_python=shim_res.signed_python,
                                 platform_kind=platform_kind,
@@ -2092,8 +2315,43 @@ def apply_update(
                     corpora_archive = dl_corp.path
                     corpora_sha = channel.corpora.bundle_sha256
 
+            python = resolve_signed_python(preferred=signed_python, platform_kind=platform_kind)
+            wheel_set = _wheel_set(resolved_wh, wheelhouse_dir, python, budget, platform_kind, checksums)
+            if prior is not None and wheelhouse_dir is not None and (
+                reuse_offline or (not (force or repair) and _is_version_equal(cur_ver, target_version))
+            ):
+                active = runtimes_dir / prior.current
+                try:
+                    ready = _read_slot_ready_marker(active)
+                except TimeoutError:
+                    raise
+                except (OSError, ValueError) as exc:
+                    raise PreconditionError(
+                        "WHEEL_SET_CHANGED", f"Cannot read the active slot's .ready metadata: {exc}",
+                        "Use --repair or reinstall with --upgrade to replace the active generation.",
+                    ) from exc
+                matches = (
+                    ready is not None and ready.get("schema") == "mindie-slot-ready/1"
+                    and all(ready.get(key) == value for key, value in asdict(wheel_set).items())
+                )
+                if matches and not reuse_offline and _validate_slot_ready_marker(active)[0]:
+                    if corpora_source is not None and not skip_corpora:
+                        ingest_corpora_archive(corpora_source, data_home=base_data)
+                    return UpdateApplyResult(
+                        outcome=OutcomeState.SUCCEEDED, slot_id=prior.current, previous_slot_id=prior.previous,
+                        version=cur_ver, channel_revision=cur_rev, probe=None, gc=None, pointers=prior,
+                        message=f"Already up to date (current={cur_ver} rev={cur_rev}, identical offline wheels).",
+                    )
+                if reuse_offline and not matches:
+                    raise PreconditionError(
+                        "WHEEL_SET_CHANGED",
+                        "The supplied wheel set does not match the active slot's recorded platform, Python ABI and digest.",
+                        "Re-run install with --upgrade to explicitly replace the active generation.",
+                    )
+
             if (
-                prior is not None
+                not reuse_offline
+                and prior is not None
                 and not is_monotonic_upgrade(cur_ver, cur_rev, target_version, target_revision)
                 and not (effective_allow_same and _is_version_equal(cur_ver, target_version))
             ):
@@ -2115,17 +2373,41 @@ def apply_update(
                     reportable=False,
                 )
 
+            if reuse_offline and prior is not None and prior.current:
+                active = runtimes_dir / prior.current
+                interp, repair_err = _probe_active_slot_for_repair(
+                    runtimes_dir, prior, cur_ver=cur_ver, probe_a_budget_s=probe_a_budget_s,
+                    platform_kind=platform_kind,
+                )
+                if repair_err is not None:
+                    return replace(repair_err, message=f"{repair_err.message} Reinstall with --upgrade to replace it.")
+                assert interp is not None
+                if corpora_source is not None and not skip_corpora:
+                    ingest_corpora_archive(corpora_source, data_home=base_data)
+                if warn_missing_corpora:
+                    _warn_if_no_bundled_corpora(active)
+                write_shim_and_wrapper(
+                    data_home=base_data, signed_python=python, platform_kind=platform_kind, config_home=config_home,
+                )
+                expose_posix_user_bin_symlinks(base_data, platform_kind=platform_kind)
+                return UpdateApplyResult(
+                    outcome=OutcomeState.SUCCEEDED, slot_id=prior.current, previous_slot_id=prior.previous,
+                    version=interp.detected_version, channel_revision=cur_rev, probe=None, gc=None, pointers=prior,
+                    message=f"Reused active local runtime slot {prior.current} (v{interp.detected_version}).",
+                )
+
             slot_id, slot_dir = build_candidate_slot(
                 data_home=base_data,
                 wheelhouse_dir=resolved_wh,
                 version=target_version,
-                signed_python=signed_python,
+                signed_python=python,
                 deadline=budget,
                 platform_kind=platform_kind,
                 ca_bundle=ca_bundle,
                 index_url=index_url,
                 no_uv=no_uv,
                 airgap=airgap,
+                wheel_set=wheel_set,
             )
 
             staged_corpora: _StagedCorpora | None = None
@@ -2143,6 +2425,7 @@ def apply_update(
                     raise
 
         activated = False
+        pending: PendingHostRefresh | None = None
         try:
             probe = probe_candidate_slot(
                 slot_dir,
@@ -2170,6 +2453,8 @@ def apply_update(
                     reportable=False,
                 )
 
+            if warn_missing_corpora:
+                _warn_if_no_bundled_corpora(slot_dir)
             shim_res = write_shim_and_wrapper(
                 data_home=base_data,
                 signed_python=signed_python,
@@ -2177,6 +2462,16 @@ def apply_update(
                 config_home=config_home,
             )
             expose_posix_user_bin_symlinks(base_data, platform_kind=platform_kind)
+            if refresh_hosts:
+                targets = {target.host_id: target for target in _capture_host_refresh(base_data, platform_kind)}
+                prior_pending = read_pending_host_refresh(base_data, prior)
+                if prior_pending is not None:
+                    for target in prior_pending.targets:
+                        if target.surface is not None or target.host_id not in targets:
+                            targets[target.host_id] = target
+                if targets:
+                    pending = PendingHostRefresh(slot_id, target_revision, tuple(targets.values()))
+                    _write_pending_host_refresh(slot_dir / _PENDING_HOST_REFRESH, pending)
             new_pointers = cas_switch_pointers(
                 data_home=base_data,
                 new_current=slot_id,
@@ -2195,18 +2490,19 @@ def apply_update(
 
         if staged_corpora is not None:
             _publish_staged_corpora(staged_corpora)
-        refreshed = None
-        if refresh_hosts:
+        refreshed = HostRefreshResult() if refresh_hosts else None
+        if pending is not None:
             refreshed = _refresh_registered_hosts(
                 data_home=base_data,
+                pending=pending,
                 shim_path=shim_res.shim_path,
                 signed_python=shim_res.signed_python,
                 platform_kind=platform_kind,
                 deadline=budget,
             )
-        gc_report: GcReport | None = None
+        post_gc_report: GcReport | None = None
         try:
-            gc_report = gc_retired_slots(data_home=base_data, pointers=new_pointers)
+            post_gc_report = gc_retired_slots(data_home=base_data, pointers=new_pointers)
         except Exception as exc:
             record_degraded("UPDATE_POST_SWITCH_GC_FAILED", f"{type(exc).__name__}: {exc}")
         return _with_host_refresh(UpdateApplyResult(
@@ -2216,7 +2512,7 @@ def apply_update(
             version=target_version,
             channel_revision=new_pointers.channel_revision,
             probe=probe,
-            gc=gc_report,
+            gc=post_gc_report,
             pointers=new_pointers,
             exit_code=ExitCode.OK,
             message=f"Switched active runtime to {slot_id} (v{target_version}).",
@@ -2239,7 +2535,7 @@ def rollback_pointers(
     _, runtimes_dir, trash_dir, pointers_path, pointers_lock_path, update_lock_path = _runtime_paths(base)
     update_lock = try_singleflight_lock(update_lock_path)
     if update_lock is None:
-        raise LockContentionError(update_lock_path, "Another mindie-agent update is in progress")
+        raise UpdateLockDeferred(update_lock_path, "Another mindie-agent update is in progress")
 
     with update_lock, FileLock(pointers_lock_path, deadline=budget):
         prior = read_pointers(base, strict=True)

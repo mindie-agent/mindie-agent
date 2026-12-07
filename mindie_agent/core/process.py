@@ -31,21 +31,27 @@ import contextlib
 import ctypes
 import errno
 import os
+import platform
+import select
 import signal
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
-from typing import Any, BinaryIO, Literal
+from typing import BinaryIO, Literal, Protocol, cast
 from uuid import UUID
 
 from mindie_agent.core.outcome import Deadline, OutcomeState, PreconditionError
 from mindie_agent.core.platform import (
+    _WINDOWS_CTYPES,
     PlatformKind,
+    _native_pointer,
+    _NativeFunction,
+    _notify_degraded,
     current_platform,
     verify_pe32_gui_subsystem,
     which_native,
@@ -78,7 +84,7 @@ _PROC_PIDTBSDINFO = 3
 _MACOS_SZOMB = 5
 _LINUX_PR_SET_PDEATHSIG = 1
 _DEFAULT_PDEATHSIG: int | None = (
-    getattr(signal, "SIGKILL", None) if sys.platform == "linux" else None
+    cast(int | None, getattr(signal, "SIGKILL", None)) if sys.platform == "linux" else None
 )
 _WIN_PIPE_BUFFER_SIZE = 65536
 _WIN_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -107,7 +113,36 @@ _LINUX_BOOT_ID_PATH = _LINUX_PROC_ROOT / "sys/kernel/random/boot_id"
 _BOOT_ID_CACHE: str | None = None
 _DARWIN_LIBC: ctypes.CDLL | None = None
 _LINUX_LIBC: ctypes.CDLL | None = None
-_WIN32_KERNEL32: Any = None
+_WinHandle = ctypes.c_void_p | int
+_WIN32_KERNEL32: _Win32Kernel | None = None
+
+
+class _Win32Kernel(Protocol):
+    CreatePipe: _NativeFunction[int]
+    CreateFileW: _NativeFunction[_WinHandle | None]
+    SetHandleInformation: _NativeFunction[int]
+    CreateProcessW: _NativeFunction[int]
+    CreateJobObjectW: _NativeFunction[_WinHandle | None]
+    SetInformationJobObject: _NativeFunction[int]
+    AssignProcessToJobObject: _NativeFunction[int]
+    ResumeThread: _NativeFunction[int]
+    WaitForSingleObject: _NativeFunction[int]
+    TerminateJobObject: _NativeFunction[int]
+    TerminateProcess: _NativeFunction[int]
+    GenerateConsoleCtrlEvent: _NativeFunction[int]
+    GetExitCodeProcess: _NativeFunction[int]
+    CloseHandle: _NativeFunction[int]
+
+
+class _Win32ProcessIdentity(Protocol):
+    OpenProcess: _NativeFunction[int | None]
+    GetExitCodeProcess: _NativeFunction[int]
+    GetProcessTimes: _NativeFunction[int]
+    CloseHandle: _NativeFunction[int]
+
+
+class _Win32CRT(Protocol):
+    def open_osfhandle(self, handle: int, flags: int, /) -> int: ...
 
 
 class _ThreadSafeCancellationToken:
@@ -254,9 +289,9 @@ class OwnedProcess:
         kill_tree: bool,
         start_new_session: bool,
         proc: subprocess.Popen[bytes] | None = None,
-        win_kernel32: Any = None,
-        win_h_process: Any = None,
-        win_h_job: Any = None,
+        win_kernel32: _Win32Kernel | None = None,
+        win_h_process: _WinHandle | None = None,
+        win_h_job: _WinHandle | None = None,
     ) -> None:
         self._pid = int(pid)
         self._stdin = stdin
@@ -304,14 +339,14 @@ class OwnedProcess:
 
     def _close_win_job_locked(self) -> None:
         if self._win_h_job:
-            _win32_close_handle(self._win_kernel32, self._win_h_job)
+            _win32_close_handle(cast(_Win32Kernel, self._win_kernel32), self._win_h_job)
             self._win_h_job = None
 
     def _close_win_handles_locked(self) -> None:
         self._close_win_job_locked()
         if self._win_h_process:
             if self._win_active_waits == 0:
-                _win32_close_handle(self._win_kernel32, self._win_h_process)
+                _win32_close_handle(cast(_Win32Kernel, self._win_kernel32), self._win_h_process)
                 self._win_h_process = None
                 self._win_close_pending = False
             else:
@@ -319,8 +354,9 @@ class OwnedProcess:
 
     def poll(self) -> int | None:
         """Check whether the child has exited without blocking; return exit code or None."""
-        if self._returncode is not None:
-            return self._returncode
+        returncode = self._returncode
+        if returncode is not None:
+            return returncode
         if self._proc is not None:
             rc = self._proc.poll()
             if rc is not None:
@@ -332,11 +368,12 @@ class OwnedProcess:
             h_proc = self._win_h_process
             if not h_proc:
                 return self._returncode
-            wait_rc = self._win_kernel32.WaitForSingleObject(h_proc, 0)
+            kernel32 = cast(_Win32Kernel, self._win_kernel32)
+            wait_rc = kernel32.WaitForSingleObject(h_proc, 0)
             if wait_rc == _WIN_WAIT_TIMEOUT:
                 return None
             raw_code = ctypes.c_uint32(0)
-            if self._win_kernel32.GetExitCodeProcess(h_proc, ctypes.byref(raw_code)):
+            if kernel32.GetExitCodeProcess(h_proc, ctypes.byref(raw_code)):
                 self._returncode = int(raw_code.value)
             else:
                 self._returncode = -1
@@ -363,6 +400,7 @@ class OwnedProcess:
             if not h_proc:
                 raise OSError(f"Process handle already closed for pid {self._pid}")
             self._win_active_waits += 1
+        kernel32 = cast(_Win32Kernel, self._win_kernel32)
         try:
             deadline_mono = None if timeout is None else (time.monotonic() + max(0.0, timeout))
             while True:
@@ -371,7 +409,7 @@ class OwnedProcess:
                 else:
                     rem = deadline_mono - time.monotonic()
                     wait_ms = 0 if rem <= 0.0 else max(1, min(int(rem * 1000), 0x7FFFFFFF))
-                wait_rc = self._win_kernel32.WaitForSingleObject(h_proc, wait_ms)
+                wait_rc = kernel32.WaitForSingleObject(h_proc, wait_ms)
                 if wait_rc == _WIN_WAIT_OBJECT_0:
                     break
                 if wait_rc == _WIN_WAIT_TIMEOUT:
@@ -380,7 +418,7 @@ class OwnedProcess:
                     continue
                 raise _win32_error()
             raw_code = ctypes.c_uint32(0)
-            if self._win_kernel32.GetExitCodeProcess(h_proc, ctypes.byref(raw_code)):
+            if kernel32.GetExitCodeProcess(h_proc, ctypes.byref(raw_code)):
                 rc = int(raw_code.value)
             else:
                 rc = -1
@@ -412,26 +450,28 @@ class OwnedProcess:
         with self._lock:
             if self._returncode is not None or not self._win_h_process:
                 return
-            term_sigs = {signal.SIGTERM}
-            sigkill = getattr(signal, "SIGKILL", None)
+            kernel32 = cast(_Win32Kernel, self._win_kernel32)
+            term_sigs: set[int] = {signal.SIGTERM}
+            signal_members: Mapping[str, object] = vars(signal)
+            sigkill = cast(int | None, signal_members.get("SIGKILL"))
             if sigkill is not None:
                 term_sigs.add(sigkill)
             if sig in term_sigs:
                 if self._kill_tree and self._win_h_job:
-                    self._win_kernel32.TerminateJobObject(self._win_h_job, 137)
+                    kernel32.TerminateJobObject(self._win_h_job, 137)
                 else:
-                    self._win_kernel32.TerminateProcess(self._win_h_process, 137)
+                    kernel32.TerminateProcess(self._win_h_process, 137)
                 return
             ctrl_sigs = {
                 s
                 for s in (
-                    getattr(signal, "CTRL_C_EVENT", None),
-                    getattr(signal, "CTRL_BREAK_EVENT", None),
+                    cast(int | None, signal_members.get("CTRL_C_EVENT")),
+                    cast(int | None, signal_members.get("CTRL_BREAK_EVENT")),
                 )
                 if s is not None
             }
             if sig in ctrl_sigs:
-                self._win_kernel32.GenerateConsoleCtrlEvent(int(sig), int(self._pid))
+                kernel32.GenerateConsoleCtrlEvent(int(sig), int(self._pid))
                 return
             raise ValueError(f"Unsupported signal on Windows: {sig}")
 
@@ -477,17 +517,17 @@ class OwnedProcess:
             h_job = self._win_h_job
             h_proc = self._win_h_process
             if h_job:
-                terminate_win32_process(self._win_kernel32, h_proc, job_handle=h_job)
+                terminate_win32_process(cast(_Win32Kernel, self._win_kernel32), h_proc, job_handle=h_job)
                 self._close_win_job_locked()
             elif h_proc and self._returncode is None:
-                terminate_win32_process(self._win_kernel32, h_proc)
+                terminate_win32_process(cast(_Win32Kernel, self._win_kernel32), h_proc)
         if h_proc and self.poll() is None:
             try:
                 self._wait_win32(max(grace, 5.0))
             except TimeoutError as exc:
                 self._last_terminate_error = f"win32_terminate_wait_timeout:{exc}"
-            except OSError:
-                pass
+            except OSError as exc:
+                _notify_degraded("win32_terminate_wait_failed", f"{type(exc).__name__} (errno={exc.errno})")
         with self._lock:
             self._close_win_handles_locked()
             return self._returncode
@@ -501,8 +541,8 @@ class OwnedProcess:
                 stream.close()
             except TimeoutError:
                 raise
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                _notify_degraded("process_stream_close_failed", f"{type(exc).__name__} (errno={exc.errno if isinstance(exc, OSError) else None})")
         if self.poll() is None:
             self.terminate_tree()
         with self._lock:
@@ -543,11 +583,13 @@ class BoundedPipeCapture:
         """Drain and close a pipe, delivering chunks even after the retention cap."""
         if stream is None:
             return
+        read: object
         read = getattr(stream, "read1", stream.read)
+        read_chunk = cast(Callable[[int], bytes], read)
         try:
             while True:
                 try:
-                    chunk = read(_CHUNK_BYTES)
+                    chunk = read_chunk(_CHUNK_BYTES)
                 except TimeoutError as exc:
                     self.read_error = exc
                     raise
@@ -567,8 +609,8 @@ class BoundedPipeCapture:
                 stream.close()
             except TimeoutError:
                 raise
-            except OSError:
-                pass
+            except OSError as exc:
+                _notify_degraded("output_stream_close_failed", f"{type(exc).__name__} (errno={exc.errno})")
 
     def finalize(self, display_max_bytes: int | None) -> tuple[bytes, bool]:
         if display_max_bytes is not None:
@@ -606,8 +648,8 @@ def _build_env(spec: ProcessSpec | SpawnSpec) -> dict[str, str]:
     if spec.env_unset:
         if os.name == "nt":
             unset_upper = {k.upper() for k in spec.env_unset}
-            for existing in [k for k in env if k.upper() in unset_upper]:
-                del env[existing]
+            for existing_key in [k for k in env if k.upper() in unset_upper]:
+                del env[existing_key]
         else:
             for key in spec.env_unset:
                 env.pop(key, None)
@@ -644,8 +686,13 @@ def _signal_posix_target(
         return False
 
 
-def _get_linux_prctl() -> Any:
-    """Resolve libc.prctl in the parent process prior to fork."""
+_LINUX_SYS_PIDFD_OPEN = 434
+_LINUX_PIDFD_UNIFIED_ARCHES = frozenset(
+    {"x86_64", "amd64", "aarch64", "arm64", "riscv64", "i386", "i686", "armv7l", "ppc64le", "s390x"}
+)
+
+
+def _get_linux_libc() -> ctypes.CDLL:
     global _LINUX_LIBC
     if _LINUX_LIBC is None:
         libc = ctypes.CDLL(None, use_errno=True)
@@ -657,8 +704,75 @@ def _get_linux_prctl() -> Any:
             ctypes.c_ulong,
         ]
         libc.prctl.restype = ctypes.c_int
+        if hasattr(libc, "syscall"):
+            libc.syscall.restype = ctypes.c_long
         _LINUX_LIBC = libc
-    return _LINUX_LIBC.prctl
+    return _LINUX_LIBC
+
+
+def _get_linux_prctl() -> Callable[[int, int, int, int, int], int]:
+    """Resolve libc.prctl in the parent process prior to fork."""
+    return cast(Callable[[int, int, int, int, int], int], _get_linux_libc().prctl)
+
+
+class _PidfdUnset:
+    pass
+
+
+_PIDFD_UNSET = _PidfdUnset()
+
+
+def _open_linux_pidfd(
+    pid: int,
+    *,
+    pidfd_open_fn: Callable[[int], int] | _PidfdUnset | None = _PIDFD_UNSET,
+) -> int:
+    """Open a Linux pidfd via os.pidfd_open or raw SYS_pidfd_open=434 (for uv/manylinux Python builds)."""
+    open_pidfd = (
+        cast(Callable[[int], int] | None, getattr(os, "pidfd_open", None))
+        if pidfd_open_fn is _PIDFD_UNSET else cast(Callable[[int], int] | None, pidfd_open_fn)
+    )
+    if open_pidfd is not None:
+        return int(open_pidfd(pid))
+    if pid <= 0 or pid > 0x7FFFFFFF:
+        raise OverflowError("pid out of range")
+    if platform.machine().lower() not in _LINUX_PIDFD_UNIFIED_ARCHES:
+        raise OSError(errno.ENOSYS, "SYS_pidfd_open syscall number unsupported on architecture")
+    libc = _get_linux_libc()
+    syscall_fn: object
+    syscall_fn = getattr(libc, "syscall", None)
+    syscall = cast(_NativeFunction[int] | None, syscall_fn)
+    if syscall is None:
+        raise OSError(errno.ENOSYS, "libc.syscall unavailable")
+    ctypes.set_errno(0)
+    fd = int(syscall(ctypes.c_long(_LINUX_SYS_PIDFD_OPEN), ctypes.c_int(pid), ctypes.c_uint(0)))
+    if fd < 0:
+        err = ctypes.get_errno() or errno.ENOSYS
+        raise OSError(err, os.strerror(err))
+    return fd
+
+
+@contextlib.contextmanager
+def _linux_exit_poller(pid: int) -> Iterator[select.poll | None]:
+    """Wake on Linux child exit without relying on Popen.wait's timed polling."""
+    host_platform = sys.platform
+    if not host_platform.startswith("linux"):
+        yield None
+        return
+    try:
+        fd = _open_linux_pidfd(pid)
+    except TimeoutError:
+        raise
+    except OSError as exc:
+        _notify_degraded("process_exit_poll_unavailable", str(exc))
+        yield None
+        return
+    try:
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        yield poller
+    finally:
+        os.close(fd)
 
 
 def _build_linux_preexec_fn(
@@ -666,14 +780,14 @@ def _build_linux_preexec_fn(
     start_new_session: bool,
     pdeathsig: int,
     expected_ppid: int,
-    prctl_fn: Any,
+    prctl_fn: Callable[[int, int, int, int, int], object],
     setsid_fn: Callable[[], int] | None = None,
     getppid_fn: Callable[[], int] = os.getppid,
-    exit_fn: Callable[[int], Any] = os._exit,
+    exit_fn: Callable[[int], object] = os._exit,
 ) -> Callable[[], None]:
     """Build Linux post-fork hook: optional setsid -> PR_SET_PDEATHSIG -> ppid guard."""
     sig = int(pdeathsig)
-    resolved_setsid = setsid_fn if setsid_fn is not None else getattr(os, "setsid", None)
+    resolved_setsid = setsid_fn if setsid_fn is not None else cast(Callable[[], int] | None, getattr(os, "setsid", None))
     if start_new_session and resolved_setsid is None:
         raise RuntimeError("os.setsid is unavailable on this platform")
 
@@ -702,7 +816,7 @@ def _write_stdin_stream(stream: BinaryIO | None, data: bytes) -> None:
         view = memoryview(data)
         offset = 0
         while offset < len(view):
-            written = stream.write(view[offset : offset + _CHUNK_BYTES])
+            written = cast(int | None, stream.write(view[offset : offset + _CHUNK_BYTES]))
             if written is None:
                 offset += _CHUNK_BYTES
             elif written <= 0:
@@ -712,15 +826,16 @@ def _write_stdin_stream(stream: BinaryIO | None, data: bytes) -> None:
         stream.flush()
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _notify_degraded("stdin_write_failed", f"{type(exc).__name__} (errno={exc.errno})")
         return
     finally:
         try:
             stream.close()
         except TimeoutError:
             raise
-        except OSError:
-            return
+        except OSError as exc:
+            _notify_degraded("stdin_close_failed", f"{type(exc).__name__} (errno={exc.errno})")
 
 
 def terminate_posix_process(
@@ -739,7 +854,8 @@ def terminate_posix_process(
                 proc.send_signal(sig)
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            _notify_degraded("process_signal_failed", f"{type(exc).__name__} (errno={exc.errno})")
             return
 
     _signal_target(signal.SIGTERM)
@@ -766,7 +882,8 @@ def terminate_posix_process(
         _signal_target(signal.SIGKILL)
         try:
             proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            _notify_degraded("process_exit_unconfirmed", type(exc).__name__)
             return
 
 
@@ -775,6 +892,18 @@ def _run_owned_posix(
     env: dict[str, str],
     started_monotonic: float,
 ) -> ProcessOutcome:
+    preexec_fn: Callable[[], None] | None = None
+    popen_new_session = True
+    host_platform = sys.platform
+    if host_platform == "linux":
+        prctl_fn = _get_linux_prctl()
+        preexec_fn = _build_linux_preexec_fn(
+            start_new_session=True,
+            pdeathsig=signal.SIGKILL,
+            expected_ppid=os.getpid(),
+            prctl_fn=prctl_fn,
+        )
+        popen_new_session = False
     try:
         proc = subprocess.Popen(
             list(spec.argv),
@@ -783,7 +912,8 @@ def _run_owned_posix(
             stderr=subprocess.PIPE,
             cwd=str(spec.cwd) if spec.cwd is not None else None,
             env=env,
-            start_new_session=True,
+            start_new_session=popen_new_session,
+            preexec_fn=preexec_fn,
             close_fds=True,
         )
     except TimeoutError:
@@ -830,20 +960,24 @@ def _run_owned_posix(
 
     timed_out = False
     cancelled = False
-    while proc.poll() is None:
-        if spec.cancel_token is not None and spec.cancel_token.is_cancelled:
-            cancelled = True
-            break
-        remaining = spec.deadline.remaining_s()
-        if spec.deadline.is_expired() or remaining <= 0.0:
-            timed_out = True
-            break
-        wait_slice = min(remaining, 0.02 if spec.cancel_token is not None else 0.2)
-        try:
-            proc.wait(timeout=max(0.001, wait_slice))
-            break
-        except subprocess.TimeoutExpired:
-            continue
+    with _linux_exit_poller(proc.pid) as poller:
+        while proc.poll() is None:
+            if spec.cancel_token is not None and spec.cancel_token.is_cancelled:
+                cancelled = True
+                break
+            remaining = spec.deadline.remaining_s()
+            if spec.deadline.is_expired() or remaining <= 0.0:
+                timed_out = True
+                break
+            wait_slice = min(remaining, 0.02 if spec.cancel_token is not None else 0.2)
+            if poller is not None:
+                poller.poll(max(1, int(wait_slice * 1000)))
+                continue
+            try:
+                proc.wait(timeout=max(0.001, wait_slice))
+                break
+            except subprocess.TimeoutExpired:
+                continue
 
     if timed_out or cancelled:
         terminate_posix_process(
@@ -866,7 +1000,7 @@ def _run_owned_posix(
     if in_thread is not None:
         in_thread.join(timeout=0.0 if cancelled else max(0.0, min(1.0, spec.deadline.remaining_s())))
 
-    exit_code = proc.returncode
+    exit_code = cast(int | None, proc.returncode)
     stdout_bytes, stdout_truncated = finalize_pipe_capture(out_cap, out_thread, spec.display_max_bytes)
     stderr_bytes, stderr_truncated = finalize_pipe_capture(err_cap, err_thread, spec.display_max_bytes)
     elapsed_ms = (time.monotonic() - started_monotonic) * 1000.0
@@ -898,6 +1032,12 @@ class _WinSecurityAttributes(ctypes.Structure):
 
 
 class _WinStartupInfoW(ctypes.Structure):
+    cb: int
+    dwFlags: int
+    hStdInput: _WinHandle | None
+    hStdOutput: _WinHandle | None
+    hStdError: _WinHandle | None
+
     _fields_ = [
         ("cb", ctypes.c_uint32),
         ("lpReserved", ctypes.c_wchar_p),
@@ -921,6 +1061,10 @@ class _WinStartupInfoW(ctypes.Structure):
 
 
 class _WinProcessInformation(ctypes.Structure):
+    hProcess: int | None
+    hThread: int | None
+    dwProcessId: int
+
     _fields_ = [
         ("hProcess", ctypes.c_void_p),
         ("hThread", ctypes.c_void_p),
@@ -941,6 +1085,8 @@ class _WinIoCounters(ctypes.Structure):
 
 
 class _WinJobBasicLimitInfo(ctypes.Structure):
+    LimitFlags: int
+
     _fields_ = [
         ("PerProcessUserTimeLimit", ctypes.c_int64),
         ("PerJobUserTimeLimit", ctypes.c_int64),
@@ -955,9 +1101,12 @@ class _WinJobBasicLimitInfo(ctypes.Structure):
 
 
 class _WinJobExtendedLimitInfo(ctypes.Structure):
+    BasicLimitInformation: _WinJobBasicLimitInfo
+    JobMemoryLimit: int
+
     _fields_ = [
-        ("BasicLimitInformation", _WinJobBasicLimitInfo),
-        ("IoInfo", _WinIoCounters),
+        ("BasicLimitInformation", cast(type[ctypes.Structure], _WinJobBasicLimitInfo)),
+        ("IoInfo", cast(type[ctypes.Structure], _WinIoCounters)),
         ("ProcessMemoryLimit", ctypes.c_size_t),
         ("JobMemoryLimit", ctypes.c_size_t),
         ("PeakProcessMemoryUsed", ctypes.c_size_t),
@@ -966,27 +1115,27 @@ class _WinJobExtendedLimitInfo(ctypes.Structure):
 
 
 def _win32_last_error() -> int:
-    get_err = getattr(ctypes, "get_last_error", None)
+    get_err = cast(Callable[[], int] | None, getattr(ctypes, "get_last_error", None))
     return int(get_err()) if get_err is not None else 0
 
 
 def _win32_error(code: int | None = None) -> OSError:
     err = _win32_last_error() if code is None else code
-    win_err = getattr(ctypes, "WinError", None)
+    win_err = cast(Callable[[int], OSError] | None, getattr(ctypes, "WinError", None))
     if win_err is not None:
         return win_err(err)
     return OSError(err, f"Win32 error {err}")
 
 
-def _load_win32_kernel32() -> Any:
+def _load_win32_kernel32() -> _Win32Kernel:
     global _WIN32_KERNEL32
     if _WIN32_KERNEL32 is not None:
         return _WIN32_KERNEL32
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = cast(_Win32Kernel, _WINDOWS_CTYPES.WinDLL("kernel32", use_last_error=True))
     kernel32.CreatePipe.argtypes = [
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(_WinSecurityAttributes),
+        _native_pointer(ctypes.c_void_p),
+        _native_pointer(ctypes.c_void_p),
+        _native_pointer(cast(type[ctypes.Structure], _WinSecurityAttributes)),
         ctypes.c_uint32,
     ]
     kernel32.CreatePipe.restype = ctypes.c_int
@@ -994,7 +1143,7 @@ def _load_win32_kernel32() -> Any:
         ctypes.c_wchar_p,
         ctypes.c_uint32,
         ctypes.c_uint32,
-        ctypes.POINTER(_WinSecurityAttributes),
+        _native_pointer(cast(type[ctypes.Structure], _WinSecurityAttributes)),
         ctypes.c_uint32,
         ctypes.c_uint32,
         ctypes.c_void_p,
@@ -1011,8 +1160,8 @@ def _load_win32_kernel32() -> Any:
         ctypes.c_uint32,
         ctypes.c_void_p,
         ctypes.c_wchar_p,
-        ctypes.POINTER(_WinStartupInfoW),
-        ctypes.POINTER(_WinProcessInformation),
+        _native_pointer(cast(type[ctypes.Structure], _WinStartupInfoW)),
+        _native_pointer(cast(type[ctypes.Structure], _WinProcessInformation)),
     ]
     kernel32.CreateProcessW.restype = ctypes.c_int
     kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
@@ -1036,7 +1185,7 @@ def _load_win32_kernel32() -> Any:
     kernel32.TerminateProcess.restype = ctypes.c_int
     kernel32.GenerateConsoleCtrlEvent.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
     kernel32.GenerateConsoleCtrlEvent.restype = ctypes.c_int
-    kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, _native_pointer(ctypes.c_uint32)]
     kernel32.GetExitCodeProcess.restype = ctypes.c_int
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
     kernel32.CloseHandle.restype = ctypes.c_int
@@ -1045,7 +1194,7 @@ def _load_win32_kernel32() -> Any:
 
 
 def terminate_win32_process(
-    kernel32: Any, process_handle: ctypes.c_void_p | int | None, *,
+    kernel32: _Win32Kernel, process_handle: ctypes.c_void_p | int | None, *,
     job_handle: ctypes.c_void_p | int | None = None,
 ) -> None:
     """Terminate a Win32 job or process through a caller-owned native handle."""
@@ -1055,18 +1204,18 @@ def terminate_win32_process(
         kernel32.TerminateProcess(process_handle, 137)
 
 
-def _win32_close_handle(kernel32: Any, handle: ctypes.c_void_p | int | None) -> None:
+def _win32_close_handle(kernel32: _Win32Kernel, handle: ctypes.c_void_p | int | None) -> None:
     if handle:
         kernel32.CloseHandle(handle)
 
 
 def _win32_make_pipe(
-    kernel32: Any,
+    kernel32: _Win32Kernel,
     *,
     parent_reads: bool,
     buffer_size: int = _WIN_PIPE_BUFFER_SIZE,
 ) -> tuple[ctypes.c_void_p, ctypes.c_void_p]:
-    sa = _WinSecurityAttributes(ctypes.sizeof(_WinSecurityAttributes), None, 1)
+    sa = _WinSecurityAttributes(ctypes.sizeof(cast(type[ctypes.Structure], _WinSecurityAttributes)), None, 1)
     read_h = ctypes.c_void_p()
     write_h = ctypes.c_void_p()
     if not kernel32.CreatePipe(
@@ -1085,8 +1234,8 @@ def _win32_make_pipe(
     return read_h, write_h
 
 
-def _win32_open_nul(kernel32: Any, *, writable: bool) -> ctypes.c_void_p:
-    sa = _WinSecurityAttributes(ctypes.sizeof(_WinSecurityAttributes), None, 1)
+def _win32_open_nul(kernel32: _Win32Kernel, *, writable: bool) -> ctypes.c_void_p:
+    sa = _WinSecurityAttributes(ctypes.sizeof(cast(type[ctypes.Structure], _WinSecurityAttributes)), None, 1)
     access = _WIN_GENERIC_WRITE if writable else _WIN_GENERIC_READ
     handle = kernel32.CreateFileW(
         "NUL",
@@ -1103,11 +1252,11 @@ def _win32_open_nul(kernel32: Any, *, writable: bool) -> ctypes.c_void_p:
 
 
 def _win32_assign_job(
-    kernel32: Any,
-    h_process: Any,
+    kernel32: _Win32Kernel,
+    h_process: _WinHandle | None,
     *,
     memory_limit_bytes: int | None,
-) -> Any:
+) -> _WinHandle:
     h_job = kernel32.CreateJobObjectW(None, None)
     if not h_job:
         raise _win32_error()
@@ -1134,16 +1283,16 @@ def _win32_assign_job(
 
 
 def _win32_wrap_pipe_handle(
-    kernel32: Any,
-    msvcrt_mod: Any,
+    kernel32: _Win32Kernel,
+    msvcrt_mod: _Win32CRT,
     handle: ctypes.c_void_p | int,
     *,
     writable: bool,
 ) -> BinaryIO:
     """Transfer OS handle ownership to a Python BinaryIO stream without double-close."""
-    o_binary = getattr(os, "O_BINARY", 0)
+    o_binary = cast(int, getattr(os, "O_BINARY", 0))
     flags = o_binary if writable else (os.O_RDONLY | o_binary)
-    raw_handle = int(handle.value) if isinstance(handle, ctypes.c_void_p) else int(handle)
+    raw_handle = int(cast(int, handle.value)) if isinstance(handle, ctypes.c_void_p) else int(handle)
     try:
         fd = msvcrt_mod.open_osfhandle(raw_handle, flags)
     except BaseException:
@@ -1156,9 +1305,57 @@ def _win32_wrap_pipe_handle(
             os.close(fd)
         except TimeoutError:
             raise
-        except OSError:
-            pass
+        except OSError as exc:
+            _notify_degraded("pipe_fd_close_failed", f"{type(exc).__name__} (errno={exc.errno})")
         raise
+
+
+_WIN32_CMD_UNSAFE_CHARS = frozenset("\r\n\x00\"%!")
+_WIN32_CMD_QUOTE_CHARS = frozenset(" \t&|<>^();,=")
+
+
+def _win32_quote_cmd_arg(arg: str, *, is_executable: bool = False) -> str:
+    """Safely quote a single argument for cmd.exe /d /s /c batch dispatch (CVE-2024-24576)."""
+    bad = next((ch for ch in arg if ch in _WIN32_CMD_UNSAFE_CHARS), None)
+    if bad is not None:
+        raise ValueError(
+            f"Windows batch argument contains unsafe cmd.exe character {bad!r}; "
+            "cannot safely pass through cmd.exe two-pass batch expansion"
+        )
+    if not is_executable and arg and not arg.endswith("\\") and not any(ch in _WIN32_CMD_QUOTE_CHARS for ch in arg):
+        return arg
+    trailing_bs = len(arg) - len(arg.rstrip("\\"))
+    escaped = arg + ("\\" * trailing_bs)
+    return f'"{escaped}"'
+
+
+def _win32_build_cmdline(argv: Sequence[str], env: Mapping[str, str]) -> str:
+    """Build CreateProcessW command line, routing .cmd/.bat/.ps1 shims via cmd.exe/powershell.exe."""
+    args = [str(part) for part in argv]
+    if not args:
+        return ""
+    exe = args[0]
+    exe_path = Path(exe)
+    if not exe_path.suffix:
+        resolved = which_native(exe, env=env)
+        if resolved is not None:
+            exe = str(resolved)
+            exe_path = resolved
+            args[0] = exe
+    suffix = exe_path.suffix.lower()
+    if suffix in (".cmd", ".bat"):
+        comspec = env.get("COMSPEC") or env.get("ComSpec") or os.environ.get("COMSPEC") or "cmd.exe"
+        quoted = [_win32_quote_cmd_arg(args[0], is_executable=True)]
+        quoted.extend(_win32_quote_cmd_arg(part) for part in args[1:])
+        inner = " ".join(quoted)
+        return f'{subprocess.list2cmdline([comspec, "/d", "/s", "/c"])} "{inner}"'
+    if suffix == ".ps1":
+        ps_bin = which_native("powershell.exe", env=env) or which_native("pwsh.exe", env=env)
+        ps_exe = str(ps_bin) if ps_bin is not None else "powershell.exe"
+        return subprocess.list2cmdline(
+            [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", *args]
+        )
+    return subprocess.list2cmdline(args)
 
 
 def _run_owned_win32(
@@ -1169,9 +1366,10 @@ def _run_owned_win32(
     """Windows CreateProcessW(CREATE_NO_WINDOW | CREATE_SUSPENDED) + nested Job Object."""
     import msvcrt
 
+    crt = cast(_Win32CRT, msvcrt)
     kernel32 = _load_win32_kernel32()
     in_r = in_w = out_r = out_w = err_r = err_w = None
-    h_job: Any = None
+    h_job: _WinHandle | None = None
     pi = _WinProcessInformation()
     pid: int | None = None
     try:
@@ -1180,13 +1378,13 @@ def _run_owned_win32(
         err_r, err_w = _win32_make_pipe(kernel32, parent_reads=True)
 
         si = _WinStartupInfoW()
-        si.cb = ctypes.sizeof(_WinStartupInfoW)
+        si.cb = ctypes.sizeof(cast(type[ctypes.Structure], _WinStartupInfoW))
         si.dwFlags = _WIN_STARTF_USESTDHANDLES
         si.hStdInput = in_r
         si.hStdOutput = out_w
         si.hStdError = err_w
 
-        cmdline = ctypes.create_unicode_buffer(subprocess.list2cmdline(list(spec.argv)))
+        cmdline = ctypes.create_unicode_buffer(_win32_build_cmdline(spec.argv, env))
         env_block = "\0".join(f"{k}={v}" for k, v in env.items()) + "\0\0"
         env_buf = ctypes.create_unicode_buffer(env_block)
         cwd_str = str(spec.cwd) if spec.cwd is not None else None
@@ -1227,15 +1425,15 @@ def _run_owned_win32(
 
         handle_out = out_r
         out_r = None
-        out_stream = _win32_wrap_pipe_handle(kernel32, msvcrt, handle_out, writable=False)
+        out_stream = _win32_wrap_pipe_handle(kernel32, crt, handle_out, writable=False)
         handle_err = err_r
         err_r = None
-        err_stream = _win32_wrap_pipe_handle(kernel32, msvcrt, handle_err, writable=False)
+        err_stream = _win32_wrap_pipe_handle(kernel32, crt, handle_err, writable=False)
         in_stream: BinaryIO | None = None
         if spec.stdin_bytes is not None:
             handle_in = in_w
             in_w = None
-            in_stream = _win32_wrap_pipe_handle(kernel32, msvcrt, handle_in, writable=True)
+            in_stream = _win32_wrap_pipe_handle(kernel32, crt, handle_in, writable=True)
         else:
             _win32_close_handle(kernel32, in_w)
             in_w = None
@@ -1353,7 +1551,8 @@ def _spawn_owned_posix(spec: SpawnSpec, env: dict[str, str]) -> OwnedProcess:
     """Spawn a long-lived streaming POSIX child with session isolation and Linux PR_SET_PDEATHSIG."""
     preexec_fn: Callable[[], None] | None = None
     popen_new_session = spec.start_new_session
-    if sys.platform == "linux" and spec.pdeathsig is not None and spec.pdeathsig > 0:
+    host_platform = sys.platform
+    if host_platform == "linux" and spec.pdeathsig is not None and spec.pdeathsig > 0:
         prctl_fn = _get_linux_prctl()
         preexec_fn = _build_linux_preexec_fn(
             start_new_session=spec.start_new_session,
@@ -1377,9 +1576,9 @@ def _spawn_owned_posix(spec: SpawnSpec, env: dict[str, str]) -> OwnedProcess:
     )
     return OwnedProcess(
         pid=proc.pid,
-        stdin=proc.stdin,
-        stdout=proc.stdout,
-        stderr=proc.stderr,
+        stdin=cast(BinaryIO | None, proc.stdin),
+        stdout=cast(BinaryIO | None, proc.stdout),
+        stderr=cast(BinaryIO | None, proc.stderr),
         kill_tree=spec.kill_tree,
         start_new_session=spec.start_new_session,
         proc=proc,
@@ -1390,18 +1589,18 @@ def _spawn_owned_win32(
     spec: SpawnSpec,
     env: dict[str, str],
     *,
-    kernel32: Any | None = None,
-    msvcrt_mod: Any | None = None,
+    kernel32: _Win32Kernel | None = None,
+    msvcrt_mod: _Win32CRT | None = None,
 ) -> OwnedProcess:
     """Spawn a long-lived windowless Win32 child bound to a nested KILL_ON_JOB_CLOSE Job Object."""
     if msvcrt_mod is None:
         import msvcrt as _msvcrt
 
-        msvcrt_mod = _msvcrt
+        msvcrt_mod = cast(_Win32CRT, _msvcrt)
     k32 = _load_win32_kernel32() if kernel32 is None else kernel32
 
     in_r = in_w = out_r = out_w = err_r = err_w = None
-    h_job: Any = None
+    h_job: _WinHandle | None = None
     pi = _WinProcessInformation()
     in_stream: BinaryIO | None = None
     out_stream: BinaryIO | None = None
@@ -1423,13 +1622,13 @@ def _spawn_owned_win32(
             err_w = _win32_open_nul(k32, writable=True)
 
         si = _WinStartupInfoW()
-        si.cb = ctypes.sizeof(_WinStartupInfoW)
+        si.cb = ctypes.sizeof(cast(type[ctypes.Structure], _WinStartupInfoW))
         si.dwFlags = _WIN_STARTF_USESTDHANDLES
         si.hStdInput = in_r
         si.hStdOutput = out_w
         si.hStdError = err_w
 
-        cmdline = ctypes.create_unicode_buffer(subprocess.list2cmdline(list(spec.argv)))
+        cmdline = ctypes.create_unicode_buffer(_win32_build_cmdline(spec.argv, env))
         env_block = "\0".join(f"{k}={v}" for k, v in env.items()) + "\0\0"
         env_buf = ctypes.create_unicode_buffer(env_block)
         cwd_str = str(spec.cwd) if spec.cwd is not None else None
@@ -1508,8 +1707,8 @@ def _spawn_owned_win32(
                     stream.close()
                 except TimeoutError:
                     raise
-                except (OSError, ValueError):
-                    pass
+                except (OSError, ValueError) as exc:
+                    _notify_degraded("spawn_stream_close_failed", f"{type(exc).__name__} (errno={exc.errno if isinstance(exc, OSError) else None})")
         raise
     finally:
         for h in (in_r, in_w, out_r, out_w, err_r, err_w, pi.hThread, pi.hProcess, h_job):
@@ -1538,7 +1737,8 @@ def spawn_owned(spec: SpawnSpec) -> OwnedProcess:
             )
 
     env = _build_env(spec)
-    if sys.platform == "win32":
+    host_platform = sys.platform
+    if host_platform == "win32":
         if spec.pass_fds:
             raise ValueError("SpawnSpec.pass_fds is only supported on POSIX platforms")
         return _spawn_owned_win32(spec, env)
@@ -1595,13 +1795,19 @@ def run_owned(spec: ProcessSpec) -> ProcessOutcome:
         )
 
     env = _build_env(spec)
-    if sys.platform == "win32":
+    host_platform = sys.platform
+    if host_platform == "win32":
         return _run_owned_win32(spec, env, started)
     return _run_owned_posix(spec, env, started)
 
 
 class _ProcBsdInfo(ctypes.Structure):
     """macOS XNU struct proc_bsdinfo (sizeof == 136 bytes)."""
+
+    pbi_pid: int
+    pbi_status: int
+    pbi_start_tvsec: int
+    pbi_start_tvusec: int
 
     _fields_ = [
         ("pbi_flags", ctypes.c_uint32),
@@ -1649,12 +1855,13 @@ def _process_probe_error(code: str, detail: str) -> PreconditionError:
     return PreconditionError(code, detail, "Restore access to OS process identity telemetry and retry.")
 
 
-def _linux_boot_id() -> str:
+def _linux_boot_id(*, boot_id_path: Path | None = None) -> str:
     global _BOOT_ID_CACHE
-    if _BOOT_ID_CACHE is not None:
+    if boot_id_path is None and _BOOT_ID_CACHE is not None:
         return _BOOT_ID_CACHE
+    target = _LINUX_BOOT_ID_PATH if boot_id_path is None else boot_id_path
     try:
-        boot_id = _LINUX_BOOT_ID_PATH.read_text(encoding="ascii").strip()
+        boot_id = target.read_text(encoding="ascii").strip()
         parsed = UUID(boot_id)
         if str(parsed) != boot_id or parsed.int == 0:
             raise ValueError("Invalid boot UUID")
@@ -1664,28 +1871,36 @@ def _linux_boot_id() -> str:
         raise _process_probe_error(
             "BOOT_ID_UNAVAILABLE", f"Cannot verify Linux boot identity: {exc}",
         ) from exc
-    _BOOT_ID_CACHE = boot_id
+    if boot_id_path is None:
+        _BOOT_ID_CACHE = boot_id
     return boot_id
 
 
-def _confirm_linux_disappearance(pid: int, missing_stat: FileNotFoundError) -> None:
+def _confirm_linux_disappearance(
+    pid: int,
+    missing_stat: FileNotFoundError | ProcessLookupError,
+    *,
+    proc_root: Path | None = None,
+    pidfd_opener: Callable[[int], int] | None = None,
+    pidfd_open_fn: Callable[[int], int] | _PidfdUnset | None = _PIDFD_UNSET,
+) -> None:
     # procfs can hide live processes while the kernel still knows about their PID.
-    open_pidfd = getattr(os, "pidfd_open", None)
-    if open_pidfd is None:
-        raise _process_probe_error(
-            "PROCESS_PROBE_UNAVAILABLE", f"Cannot verify that Linux PID {pid} has exited",
-        ) from missing_stat
+    eff_proc = _LINUX_PROC_ROOT if proc_root is None else proc_root
     try:
-        fd = open_pidfd(pid)
+        fd = (
+            pidfd_opener(pid)
+            if pidfd_opener is not None
+            else _open_linux_pidfd(pid, pidfd_open_fn=pidfd_open_fn)
+        )
     except TimeoutError:
         raise
-    except ProcessLookupError:
-        return
     except (OSError, OverflowError) as exc:
+        if isinstance(exc, ProcessLookupError):
+            return
         if (
-            getattr(exc, 'errno', None) in (errno.EINVAL, errno.ENOSYS)
-            and (_LINUX_PROC_ROOT / 'self' / 'stat').is_file()
-            and not (_LINUX_PROC_ROOT / str(pid)).exists()
+            isinstance(exc, OSError) and exc.errno in (errno.EINVAL, errno.ENOSYS)
+            and (eff_proc / "self" / "stat").is_file()
+            and not (eff_proc / str(pid)).exists()
         ):
             return
         raise _process_probe_error(
@@ -1697,14 +1912,33 @@ def _confirm_linux_disappearance(pid: int, missing_stat: FileNotFoundError) -> N
     ) from missing_stat
 
 
-def _linux_signature(pid: int) -> tuple[ProcessStartSignature | None, bool]:
-    stat_path = _LINUX_PROC_ROOT / str(pid) / "stat"
+def _linux_signature(
+    pid: int,
+    *,
+    proc_root: Path | None = None,
+    boot_id_path: Path | None = None,
+    stat_reader: Callable[[Path], str] | None = None,
+    pidfd_opener: Callable[[int], int] | None = None,
+    pidfd_open_fn: Callable[[int], int] | _PidfdUnset | None = _PIDFD_UNSET,
+) -> tuple[ProcessStartSignature | None, bool]:
+    eff_proc = _LINUX_PROC_ROOT if proc_root is None else proc_root
+    stat_path = eff_proc / str(pid) / "stat"
     try:
-        raw = stat_path.read_text(encoding="utf-8", errors="surrogateescape")
+        raw = (
+            stat_path.read_text(encoding="utf-8", errors="surrogateescape")
+            if stat_reader is None
+            else stat_reader(stat_path)
+        )
     except TimeoutError:
         raise
-    except FileNotFoundError as exc:
-        _confirm_linux_disappearance(pid, exc)
+    except (FileNotFoundError, ProcessLookupError) as exc:
+        _confirm_linux_disappearance(
+            pid,
+            exc,
+            proc_root=eff_proc,
+            pidfd_opener=pidfd_opener,
+            pidfd_open_fn=pidfd_open_fn,
+        )
         return None, False
     except OSError as exc:
         raise _process_probe_error(
@@ -1722,7 +1956,7 @@ def _linux_signature(pid: int) -> tuple[ProcessStartSignature | None, bool]:
         )
     if fields[0] in ("Z", "X", "x"):
         return None, False
-    token = f"{fields[19]}:{_linux_boot_id()}"
+    token = f"{fields[19]}:{_linux_boot_id(boot_id_path=boot_id_path)}"
     return ProcessStartSignature(pid=pid, start_token=token, platform=current_platform()), True
 
 
@@ -1739,7 +1973,7 @@ def _darwin_signature(pid: int) -> tuple[ProcessStartSignature | None, bool]:
     info = _ProcBsdInfo()
     ctypes.set_errno(0)
     size = ctypes.sizeof(info)
-    ret = libc.proc_pidinfo(int(pid), _PROC_PIDTBSDINFO, 0, ctypes.byref(info), size)
+    ret = cast(_NativeFunction[int], libc.proc_pidinfo)(int(pid), _PROC_PIDTBSDINFO, 0, ctypes.byref(info), size)
     if ret != size:
         err = ctypes.get_errno()
         if ret <= 0 and err == errno.ESRCH:
@@ -1764,19 +1998,22 @@ def _darwin_signature(pid: int) -> tuple[ProcessStartSignature | None, bool]:
 
 def _win32_signature(pid: int) -> tuple[ProcessStartSignature | None, bool]:
     class _FileTime(ctypes.Structure):
+        dwLowDateTime: int
+        dwHighDateTime: int
+
         _fields_ = [("dwLowDateTime", ctypes.c_uint32), ("dwHighDateTime", ctypes.c_uint32)]
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = cast(_Win32ProcessIdentity, _WINDOWS_CTYPES.WinDLL("kernel32", use_last_error=True))
     kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
     kernel32.OpenProcess.restype = ctypes.c_void_p
-    kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+    kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, _native_pointer(ctypes.c_uint32)]
     kernel32.GetExitCodeProcess.restype = ctypes.c_int
     kernel32.GetProcessTimes.argtypes = [
         ctypes.c_void_p,
-        ctypes.POINTER(_FileTime),
-        ctypes.POINTER(_FileTime),
-        ctypes.POINTER(_FileTime),
-        ctypes.POINTER(_FileTime),
+        _native_pointer(cast(type[ctypes.Structure], _FileTime)),
+        _native_pointer(cast(type[ctypes.Structure], _FileTime)),
+        _native_pointer(cast(type[ctypes.Structure], _FileTime)),
+        _native_pointer(cast(type[ctypes.Structure], _FileTime)),
     ]
     kernel32.GetProcessTimes.restype = ctypes.c_int
     kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
@@ -1784,7 +2021,7 @@ def _win32_signature(pid: int) -> tuple[ProcessStartSignature | None, bool]:
 
     handle = kernel32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, 0, int(pid))
     if not handle:
-        last_err = ctypes.get_last_error()
+        last_err = _WINDOWS_CTYPES.get_last_error()
         return None, (last_err == _WIN_ERROR_ACCESS_DENIED)
     try:
         exit_code = ctypes.c_uint32(0)
@@ -1818,9 +2055,10 @@ def _win32_signature(pid: int) -> tuple[ProcessStartSignature | None, bool]:
 def _probe_pid(pid: int) -> tuple[ProcessStartSignature | None, bool]:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return None, False
-    if sys.platform == "win32":
+    host_platform = sys.platform
+    if host_platform == "win32":
         return _win32_signature(pid)
-    if sys.platform == "darwin":
+    if host_platform == "darwin":
         return _darwin_signature(pid)
     return _linux_signature(pid)
 

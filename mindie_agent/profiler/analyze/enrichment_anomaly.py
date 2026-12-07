@@ -37,25 +37,27 @@
 
 from __future__ import annotations
 
-import re
-from typing import Any, Mapping, Sequence
+import sys
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+from mindie_agent.profiler.sources.events import Event, Observation
+from mindie_agent.profiler.sources.sources_db import load_mapping
 
 from .anomaly_discovery import (
     KernelEvent,
     assess_aicpu_exposure,
     assess_wait_anchor,
 )
-from mindie_agent.profiler.sources.events import Event, Observation
 from .measured_supply import (
-    MatrixSupplyAccumulator,
     SELECTION_LIMITATION_CODES,
+    MatrixSupplyAccumulator,
     is_matrix_supply_event,
     measured_supply_event_record,
 )
 from .measured_supply_sparse import SparseSupplyAccumulator, build_measured_supply_summary
 from .measured_supply_summary import PmuEventDeduplicator
 from .pmu_derivation import derive_pmu_evidence, metric_units
-from mindie_agent.profiler.sources.sources_db import load_mapping
 from .wait_provenance import attach_wait_anchor
 
 WAIT_ANCHOR_REASON = (
@@ -126,15 +128,11 @@ def _explicit_task_type(event: Event) -> str | None:
 
 
 def _stream_id(event: Event) -> int | None:
-    match = re.fullmatch(r"[0-9]+", str(event.stream_id or ""))
-    if match is None:
+    text = str(event.stream_id or "")
+    limit = sys.get_int_max_str_digits()
+    if not text.isascii() or not text.isdecimal() or (limit and len(text) > limit):
         return None
-    try:
-        return int(match.group(0))
-    except ValueError:
-        return None
-
-
+    return int(text)
 
 
 def _wait_interval(

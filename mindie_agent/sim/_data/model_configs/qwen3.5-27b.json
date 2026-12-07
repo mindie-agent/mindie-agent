@@ -99,7 +99,8 @@
     "rms_norm_eps": 1e-06,
     "tie_word_embeddings": false,
     "use_cache": true,
-    "vocab_size": 248320
+    "vocab_size": 248320,
+    "mamba_ssm_dtype": "float32"
   },
   "tie_word_embeddings": false,
   "transformers_version": "5.8.0.dev0",

@@ -23,7 +23,7 @@ provenance:
   source_locator: cann/cann-recipes-infer@3c9266727c2a25bd17d503ad37d189a134ff364b:.agents/skills/model-infer-sota-approach/SKILL.md
   source_type: code
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 summary: Standardized 5-stage agentic workflow (`model-infer-migrator` + `model-infer-sota-approach`)
   for migrating HuggingFace models to Ascend NPU and systematically applying Parallelism,
@@ -64,7 +64,7 @@ Every stage must be applied **incrementally**, verified against the Golden Refer
    - Partition Attention (`TP` with merged `QKV` + row-parallel `o_proj`, or `DP` for MLA), MoE (`EP` with `GMM` / `MC2` or `TP` with merged `gate_up`), and Embedding/LM Head (`VocabParallel`).
 2. **Stage 2 — Static KV Cache & In-Place Update (`model-infer-kvcache`)**:
    - Eliminate dynamic `torch.cat([past_kv, new_kv], dim=-2)` allocation inside `forward()`.
-   - Pre-allocate static contiguous or paged KV pools and update via `torch_npu.scatter_update_` or `npu_reshape_and_cache`.
+   - Pre-allocate static contiguous or paged KV pools and update contiguous caches via `torch_npu.scatter_update_` or paged caches via vLLM-Ascend `DeviceOperator.reshape_and_cache` (which dispatches to `torch_npu.npu_scatter_pa_kv_cache` / `aclnnScatterPaKvCache` on A2/A3/A5; use `DeviceOperator.scatter_cache` for indexed row updates).
 3. **Stage 3 — Fused Operator Replacement (`model-infer-fusion`)**:
    - Replace decomposed norms, RoPE, attention, and MoE loops with `npu_add_rms_norm`, `npu_rotary_mul` / `npu_apply_rotary_pos_emb`, `npu_fused_infer_attention_score` (`FIA`), and `npu_moe_gating_top_k_softmax` + `npu_grouped_matmul` + `npu_swiglu`.
 4. **Stage 4 — Graph Mode Capture (`model-infer-graph`) & Multi-Stream Overlap (`model-infer-stream-overlap`)**:

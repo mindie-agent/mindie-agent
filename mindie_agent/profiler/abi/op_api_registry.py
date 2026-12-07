@@ -24,14 +24,14 @@
   * No prefix or fuzzy name matching exists.  ``aclnnMatmulBogusV999`` and
     ``aclnnFlashAttentionVarLenScoreV999`` are uncatalogued; they return
     ``unknown_abi`` with every raw descriptor preserved.
-  * A missing or unverified CANN release returns ``unknown_abi``; the binding is
-    never stamped with the entry's last declared release.
+  * A missing release blocks binding. Unverified modern releases preserve
+    the requested release and carry a qualification warning.
   * The registry text is scanned once per (mtime, size); a lookup parses only
     its own byte span.  Full validation runs in ``load_catalog`` for
     CLI/summary/builder projection.
-  * Paginated CLI responses (``--list``, ``--family``, ``--span``, ``--page``)
-    are deterministic and strictly bounded to ``<= 250`` tokens, while direct
-    Python resolvers and ``inspect_op_abi`` remain unstripped and lossless.
+  * Compact CLI cards and paginated responses use a 250-token budget.
+    Explicit larger lists and ``--full`` cards report when they exceed it.
+    Direct Python resolvers remain lossless.
 
 [Timeouts & Locks]
   One bounded file read per registry mtime/size plus cached span/lookup tables.
@@ -46,20 +46,32 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import lru_cache
 from pathlib import Path
-import re
 from typing import Any
-from collections.abc import Callable, Iterable, Mapping, Sequence
 
+from mindie_agent.contracts.abi_registry import resolve_captured_signature
+from mindie_agent.contracts.abi_signatures import DEFAULT_ABI_REGISTRY
 from mindie_agent.profiler.sources.errors import ProfilerUsageError
 from mindie_agent.profiler.sources.values import bounded_mapping
+
 from .op_abi_binding import (
-    BINDING_SCHEMA, bind_resolved_occurrence, captured_version, operator_name,
+    BINDING_SCHEMA,
+    _field,
+    bind_resolved_occurrence,
+    build_qualification,
+    captured_version,
+    operator_name,
+    row_attrs,
 )
 from .op_api_paging import (
-    DEFAULT_LIST_PAGE_SIZE, build_registry_ndjson_index, list_registry_page,
-    read_registry_span, span_page,
+    DEFAULT_LIST_PAGE_SIZE,
+    build_registry_ndjson_index,
+    list_registry_page,
+    read_registry_span,
+    span_page,
 )
 from .token_budget import TOKENIZER_ID, estimate_tokens
 
@@ -488,6 +500,11 @@ def _resolve_builder_name(index: Mapping[str, Any], raw: str) -> str | None:
     return alias if alias in spans else None
 
 
+def _warn_unverified_release(version: str) -> bool:
+    release = re.fullmatch(r"(8|9)\.([0-9]+)(?:\.[0-9]+)?(?:[.rcRC-][0-9A-Za-z.-]+)?", version.strip())
+    return release is not None and (release[1] == "9" or int(release[2]) >= 5)
+
+
 def catalog_operator(
     op_name: str,
     *,
@@ -535,7 +552,11 @@ def catalog_operator(
         "requested_version": None if cann_version is None else str(cann_version),
         "versions": versions,
         "version_supported": version_ok,
+        "release_warning": "unverified_cann_version" if (
+            cann_version is not None and not version_ok and _warn_unverified_release(str(cann_version))
+        ) else None,
         "version_qualified": version_qualified,
+        "release_verified": bool(cann_version and str(cann_version) in verified_versions),
         "qualification_state": qualification_state,
         "release_basis": ("declared_not_build_verified" if "not_build_verified"
                           in release_basis else release_basis),
@@ -831,18 +852,28 @@ def export_registry_builders(path: str | Path | None = None) -> dict[str, Any]:
 
 def bind_captured_occurrence(row: Any, *, cann_version: str | None = None,
                              catalog: Any = None,
-                             path: str | Path | None = None) -> dict[str, Any]:
+                             path: str | Path | None = None,
+                             inspect_trace: bool = False) -> dict[str, Any]:
     """Bind one captured occurrence, preserving raw slots on every failure."""
     if isinstance(row, Mapping):
+        from .abi_enrichment import derive_row_abi_invocation
+
         row = bounded_mapping(row, "capture row")
+        if "abi_invocation" not in row:
+            row = {**row, "abi_invocation": derive_row_abi_invocation(row, explicit_attrs=row_attrs(row))}
     version = cann_version if cann_version is not None else captured_version(row)
-    captured_abi = _text(getattr(row, "abi_id", None) if not isinstance(row, dict)
-                         else row.get("abi_id")) or None
+    captured_abi = _text(_field(row, "abi_id")) or None
     target = path if path is not None else (catalog if isinstance(catalog, (str, Path))
                                             else None)
-    match = catalog_operator(operator_name(row), cann_version=version,
-                             abi_id=captured_abi, path=target)
-    return bind_resolved_occurrence(row, match, cann_version=version)
+    name = operator_name(row)
+    match = catalog_operator(name, cann_version=version, abi_id=captured_abi, path=target)
+    if match is None:
+        signature = resolve_captured_signature(
+            DEFAULT_ABI_REGISTRY, op_type=name, name=_text(_field(row, "name")),
+        )
+        if signature is not None:
+            match = catalog_operator(signature.abi_id, cann_version=version, abi_id=captured_abi, path=target)
+    return bind_resolved_occurrence(row, match, cann_version=version, inspect_trace=inspect_trace)
 
 
 def _compact_slots(slots: list[dict[str, Any]], limit: int = 24) -> str:
@@ -946,27 +977,28 @@ def _builder_card(name: str, entry: Mapping[str, Any], index: Mapping[str, Any])
     }
 
 
-def _receipted(payload: dict[str, Any], limit: int,
-               optional: tuple[str, ...] = ()) -> dict[str, Any]:
-    """Attach a receipt after assembling the complete envelope.
-
-    ``optional`` keys are dropped in order until the whole serialized object
-    (receipt included) fits, so the advertised estimate is measured on exactly
-    the bytes that are returned.
-    """
-    body = bounded_mapping(payload, "receipt")
-    pending = list(optional)
+def _receipted(payload: dict[str, Any], limit: int) -> dict[str, Any]:
+    """Measure the complete card, including its receipt."""
+    candidate = bounded_mapping(payload, "receipt")
+    receipt = {"tokenizer": TOKENIZER_ID, "token_estimate": 0,
+               "token_limit": limit, "within_budget": True}
+    candidate["receipt"] = receipt
     while True:
-        body.pop("receipt", None)
-        estimate = estimate_tokens(body)
-        candidate = {**body, "receipt": {
-            "tokenizer": TOKENIZER_ID, "token_estimate": estimate,
-            "token_limit": int(limit), "within_budget": True}}
-        full = estimate_tokens(candidate)
-        candidate["receipt"]["within_budget"] = full <= int(limit)
-        if full <= int(limit) or not pending:
+        estimate = estimate_tokens(candidate)
+        if estimate == receipt["token_estimate"]:
             return candidate
-        body.pop(pending.pop(0), None)
+        receipt["token_estimate"] = estimate
+        receipt["within_budget"] = estimate <= limit
+
+
+def _compact_card(payload: Mapping[str, Any]) -> dict[str, Any]:
+    card = payload["card"]
+    identity = payload["identity"]
+    return {
+        "schema": payload["schema"],
+        "card": {key: card[key] for key in ("api", "abi_id", "surface")},
+        "identity": {key: identity[key] for key in ("requested_version", "version_supported")},
+    }
 
 
 def _span_target(index: Mapping[str, Any], span: Any) -> tuple[str, str] | None:
@@ -1053,12 +1085,10 @@ def inspect_op_abi(op_name: str | None = None, *,
     if by_abi is not None:
         raw = by_abi["name"]
 
-    match = None if force_builder else catalog_operator(raw, cann_version=cann_version, path=path)
+    match = None if force_builder else _require_supported_cann_version(
+        raw, cann_version=cann_version, path=path,
+    )
     if match is not None:
-        if cann_version is not None and not match["version_supported"]:
-            raise ProfilerUsageError(
-                f"{match['name']} is not declared for CANN {cann_version}; "
-                f"declared: {', '.join(match['versions']) or 'none'}")
         entry = match["entry"]
         index = _index(path)
         digests = [source.get("sha256") for source in entry.get("sources") or ()
@@ -1068,6 +1098,9 @@ def inspect_op_abi(op_name: str | None = None, *,
             card["builder_ids"] = list(entry["builder_ids"])
         payload = {
             "schema": CARD_SCHEMA, "card": card,
+            "invocation_status": "signature_only",
+            "recipe_status": ("available" if entry["repro_recipe"].get("supported") else "unavailable"),
+            "build_qualification": build_qualification(match),
             "identity": {"match": match["match"],
                          "source_sha256": digests[:1],
                          "requested_version": cann_version,
@@ -1085,6 +1118,9 @@ def inspect_op_abi(op_name: str | None = None, *,
     payload = {
         "schema": CARD_SCHEMA,
         "card": _builder_card(b_name, entry, index),
+        "invocation_status": "recipe_only",
+        "recipe_status": "available" if entry.get("upstream_abi") else "unavailable",
+        "build_qualification": "unverified",
         "identity": {
             "match": "builder",
             "source_sha256": [],
@@ -1241,6 +1277,7 @@ def _parser(parser: argparse.ArgumentParser | None = None) -> argparse.ArgumentP
     parser.add_argument("op_name", nargs="?", help="operator API, builder ID, or abi_id to inspect")
     parser.add_argument("--op", "--op-name", dest="op_flag", default=None, help="operator API, builder ID, or abi_id to inspect")
     parser.add_argument("--version", "--cann-version", dest="version", default=None, help="CANN release version to check qualification against")
+    parser.add_argument("--full", action="store_true", help="show the complete ABI card for an operator or builder")
     parser.add_argument("--list", action="store_true", help="page entries in the unified v3 ABI registry")
     parser.add_argument("--span", default=None, help="deterministic byte-offset span A:B (<=250 tok)")
     parser.add_argument("--page", type=int, default=None, help="page number (1-based for --list; 0-based for entry span)")
@@ -1262,6 +1299,9 @@ def main(
     if args.op_name and args.op_flag and args.op_name != args.op_flag:
         parser.error("conflicting positional op_name and --op")
     selected_op = args.op_flag or args.op_name
+    if args.full and (not selected_op or args.list
+                      or args.span is not None or args.page is not None):
+        parser.error("--full requires a direct operator or builder lookup")
 
     compact_wire = False
     if args.span is not None:
@@ -1280,7 +1320,9 @@ def main(
         payload = span_page(resolved["api"], resolved["artifact"], resolved["entry"], args.page)
         compact_wire = True
     else:
-        payload = inspect_op_abi(selected_op, cann_version=args.version)
+        card = inspect_op_abi(selected_op, cann_version=args.version)
+        compact_wire = not args.full
+        payload = _receipted(_compact_card(card) if compact_wire else card, CARD_TOKEN_LIMIT)
 
     if emit is not None and not args.output:
         return emit(payload)

@@ -928,7 +928,7 @@ def static_packaging(documents: dict[str, str], config: dict, audit: Audit) -> N
             )
 
 
-def forbidden(name: str, kind: str) -> bool:
+def forbidden(name: str, kind: str, *, is_file: bool) -> bool:
     path = PurePosixPath(name.lower())
     if set(path.parts) & {
         ".git",
@@ -940,8 +940,13 @@ def forbidden(name: str, kind: str) -> bool:
         ".tmp",
     }:
         return True
+    bundled_node = (
+        is_file
+        and name.startswith("mindie_agent/knowledge/_bundled/corpora/nodes/")
+        and name.endswith(".md")
+    )
     return (
-        (kind == "wheel" and ("tests" in path.parts or path.name == "test.mjs"))
+        (kind == "wheel" and (("tests" in path.parts and not bundled_node) or path.name == "test.mjs"))
         or path.name
         in {".ds_store", "agents.md", ".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"}
         or (path.name.startswith(".env.") and path.name != ".env.example")
@@ -1007,7 +1012,7 @@ def artifact(
             report(name, "archive-path", "Duplicate or case-colliding member")
         names.add(name.casefold())
         audit.counts[f"{kind}_members"] += 1
-        if forbidden(name, kind):
+        if forbidden(name, kind, is_file=data is not None):
             report(name, "archive-path", "Forbidden release member")
         audit.record("artifact", name, path_hits(name), artifact=path.name)
         if data is None:

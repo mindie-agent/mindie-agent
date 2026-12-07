@@ -19,12 +19,16 @@
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
+from mindie_agent.sim.prediction.runtime.stage import ProgramRuntime
+from mindie_agent.sim.prediction.runtime.state import RuntimeState
 from mindie_agent.sim.schema.common import ModelingError
 
 from ..cache_path.geometry import (
     CacheAccessGeometry,
+    Spans,
     drop_last_spans,
     intersect_spans,
     range_count,
@@ -39,11 +43,62 @@ from .contracts import (
     CacheAccessResult,
     CacheGeometry,
     CachePolicy,
+    SpeculativeSlot,
+    SpeculativeTreeCommit,
+    SpeculativeTreeCommitResult,
     _byte_spans_of_lines,
+    _Eviction,
 )
 from .contracts import (
     _Resident as _Resident,
 )
+
+
+def commit_speculative_tree(
+    live: tuple[SpeculativeSlot, ...], commit: SpeculativeTreeCommit,
+) -> SpeculativeTreeCommitResult:
+    """Gather from the scoped physical order and invalidate its complement."""
+    if commit.disposition == "activeCommit":
+        if not commit.path:
+            raise ModelingError("empty_active_commit_rejected")
+    elif commit.disposition == "retireTree":
+        if commit.path:
+            raise ModelingError("retire_tree_requires_empty_path")
+    else:
+        raise ModelingError("speculative_commit_disposition_invalid")
+
+    if len({slot.ref.slot_id for slot in live}) != len(live):
+        raise ModelingError("speculative_live_slot_id_not_unique")
+    scoped = tuple(slot for slot in live if slot.scope == commit.scope)
+    by_ref = {slot.ref: (index, slot) for index, slot in enumerate(scoped)}
+    selected_refs = set(commit.path)
+    if len(selected_refs) != len(commit.path):
+        raise ModelingError("speculative_commit_path_duplicate")
+
+    indices: list[int] = []
+    selected: list[SpeculativeSlot] = []
+    parent = None
+    for ref in commit.path:
+        entry = by_ref.get(ref)
+        if entry is None:
+            raise ModelingError(f"speculative_commit_slot_not_live_in_scope:{ref}")
+        index, slot = entry
+        if slot.parent != parent:
+            raise ModelingError(f"speculative_commit_parent_mismatch:{ref}")
+        indices.append(index)
+        selected.append(slot)
+        parent = slot.ref
+
+    retired = tuple(slot for slot in scoped if slot.ref not in selected_refs)
+    retired_refs = {slot.ref for slot in retired}
+    if commit.rest is not None and (
+        len(commit.rest) != len(retired) or set(commit.rest) != retired_refs
+    ):
+        raise ModelingError("speculative_commit_rest_not_scoped_complement")
+    return SpeculativeTreeCommitResult(
+        tuple(indices), tuple(selected), retired,
+        tuple(slot for slot in live if slot.ref not in retired_refs),
+    )
 
 
 class CacheState:
@@ -55,7 +110,7 @@ class CacheState:
     speculative work should pass ``clone()`` and commit only the selected path.
     """
 
-    def __init__(self, geometry: CacheGeometry):
+    def __init__(self, geometry: CacheGeometry) -> None:
         if not isinstance(geometry, CacheGeometry):
             raise ModelingError("cache_state_requires_geometry")
         self.geometry = geometry
@@ -77,7 +132,7 @@ class CacheState:
         self._version = 0
         # A pending writeback owns the dirty set. No access/invalidate/reset
         # may change it until the executable writeback completes.
-        self._pending_writeback = None
+        self._pending_writeback: CacheWriteback | None = None
         # One runtime root may own this mutable cache domain. A detached state
         # stays usable standalone; adopting it registers the same object in
         # RuntimeState.cache_domains and never copies residency.
@@ -94,16 +149,18 @@ class CacheState:
     def version(self) -> int:
         return self._version
 
-    def bind_runtime(self, state, *, domain_id: str | None = None) -> str | None:
+    @property
+    def _writeback_in_flight(self) -> bool:
+        return self._pending_writeback is not None
+
+    def bind_runtime(self, state: RuntimeState, *, domain_id: str | None = None) -> str | None:
         """Adopt this residency state into the one RuntimeState cache domain."""
-        uid = getattr(state, "uid", None)
+        uid = state.uid
         if not isinstance(uid, str) or not uid:
             raise ModelingError("cache_state_requires_runtime_uid")
         if self.runtime_uid is not None and self.runtime_uid != uid:
             raise ModelingError("cache_runtime_conflict")
-        domains = getattr(state, "cache_domains", None)
-        if domains is None:
-            raise ModelingError("cache_state_runtime_missing_cache_domains")
+        domains = state.cache_domains
         key = domain_id or self.cache_domain_id or f"cache:{id(self):x}"
         existing = domains.get(key)
         if existing is not None and existing is not self:
@@ -113,7 +170,7 @@ class CacheState:
         self.cache_domain_id = key
         return key
 
-    def clone(self) -> "CacheState":
+    def clone(self) -> CacheState:
         if self._pending_writeback is not None:
             raise ModelingError("cache_state_writeback_in_flight")
         self._require_no_inflight()
@@ -156,7 +213,7 @@ class CacheState:
         value = self._resident.get(identity)
         return (0, 0) if value is None else (value.lines, value.dirty_lines)
 
-    def resident_ranges(self, identity: str):
+    def resident_ranges(self, identity: str) -> tuple[Spans, Spans]:
         """Return actual retained and dirty line spans."""
         value = self._resident.get(identity)
         return ((), ()) if value is None else (value.ranges, value.dirty_ranges)
@@ -177,17 +234,18 @@ class CacheState:
         self._recency[identity] = self._next_recency()
         self._reorder_resident()
 
+    def _resident_order(self, identity: str) -> tuple[int, str]:
+        return self._recency.get(identity, 0), identity
+
     def _reorder_resident(self) -> None:
         if len(self._resident) > 1:
-            self._resident = dict(sorted(
-                self._resident.items(),
-                key=lambda item: (self._recency.get(item[0], 0),
-                                  item[0])))
+            self._resident = {key: self._resident[key]
+                              for key in sorted(self._resident, key=self._resident_order)}
 
     def _drop_recency(self, identity: str) -> None:
         self._recency.pop(identity, None)
 
-    def _claim(self, holder: int, identities) -> None:
+    def _claim(self, holder: int, identities: Iterable[str]) -> None:
         for identity in identities:
             self._inflight.setdefault(identity, set()).add(holder)
 
@@ -211,7 +269,7 @@ class CacheState:
         self._recency.clear()
         self._version += 1
 
-    def flush(self) -> "CacheWriteback":
+    def flush(self) -> CacheWriteback:
         """Return the executable writeback of the current dirty prefix.
 
         The dirty set is not cleared and counters do not change here. A
@@ -228,7 +286,7 @@ class CacheState:
         self._pending_writeback = plan
         return plan
 
-    def _finish_writeback(self, plan: "CacheWriteback") -> None:
+    def _finish_writeback(self, plan: CacheWriteback) -> None:
         if self._pending_writeback is not plan:
             raise ModelingError("cache_writeback_completion_without_pending_plan")
         written = plan.bytes
@@ -292,15 +350,13 @@ class CacheState:
         reservation.finish()
         return reservation.result
 
-    def _evict_ranges(self, needed_lines, keep):
+    def _evict_ranges(self, needed_lines: int, keep: str) -> tuple[int, int, tuple[_Eviction, ...]]:
         """Build a read-only eviction plan; no resident value is changed here."""
         line = self.geometry.line_bytes
         plans = []
         remaining = needed_lines
-        ordered = sorted(self._resident.items(),
-                         key=lambda item: (self._recency.get(item[0], 0),
-                                           item[0]))
-        for key, value in ordered:
+        for key in sorted(self._resident, key=self._resident_order):
+            value = self._resident[key]
             if key == keep or self._identity_held(key):
                 continue
             if remaining <= 0:
@@ -334,7 +390,7 @@ class CacheState:
         written = sum(item[5] * line for item in plans)
         return evicted, written, tuple(plans)
 
-    def _apply_evictions(self, plans) -> None:
+    def _apply_evictions(self, plans: Iterable[_Eviction]) -> None:
         line = self.geometry.line_bytes
         for key, _recency, _snapshot, updated, drop, _dirty in plans:
             if updated is None:
@@ -344,11 +400,13 @@ class CacheState:
                 self._resident[key] = updated
             self._resident_bytes -= drop * line
 
-    def _restore_resident_snapshots(self, restorations: list[tuple[int, str, _Resident]]) -> None:
+    def _restore_resident_snapshots(self, restorations: Iterable[tuple[int, str, _Resident]]) -> None:
         """Restore snapshots at their stable last-use rank."""
         line = self.geometry.line_bytes
-        for recency, key, snapshot in sorted(
-                restorations, key=lambda item: (item[0], str(item[1]))):
+        def restore_order(item: tuple[int, str, _Resident]) -> tuple[int, str]:
+            return item[0], item[1]
+
+        for recency, key, snapshot in sorted(restorations, key=restore_order):
             current = self._resident.pop(key, None)
             if current is not None:
                 self._resident_bytes -= current.lines * line
@@ -358,15 +416,15 @@ class CacheState:
         self._reorder_resident()
 
     @staticmethod
-    def _restore_victims(state, victims):
+    def _restore_victims(state: CacheState, victims: Iterable[_Eviction]) -> None:
         CacheState._restore_resident_snapshots(
             state, ((recency, key, snapshot)
                     for key, recency, snapshot, _updated, _drop, _dirty
                     in victims))
 
-    def prepare_access(self, identity: str, geometry: "CacheAccessGeometry", *,
+    def prepare_access(self, identity: str, geometry: CacheAccessGeometry, *,
                        write: bool = False,
-                       policy: CachePolicy | None = None) -> "CacheAccessReservation":
+                       policy: CachePolicy | None = None) -> CacheAccessReservation:
         """Reserve an access against current state for event-time execution.
 
         Existing lines of the same identity move to the reserved set. The
@@ -393,7 +451,7 @@ class CacheState:
         counters["hbm_read_bytes"] += result.hbm_read_bytes
         counters["hbm_write_bytes"] += result.hbm_write_bytes
 
-    def snapshot(self) -> dict:
+    def snapshot(self) -> dict[str, int | bool | dict[str, int]]:
         """Bounded export: totals and identity count, never one row per line."""
         return {
             "geometry": {
@@ -431,7 +489,7 @@ class CacheWriteback:
     def bytes(self) -> int:
         return self.lines * self.state.geometry.line_bytes
 
-    def start(self, engine: Engine, name: str, ready: Event, *,
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *,
               hbm_resource: str = "hbm", owner: str = "") -> Event:
         if not isinstance(engine, Engine):
             raise ModelingError("cache_writeback_requires_engine")
@@ -445,10 +503,14 @@ class CacheWriteback:
         if hbm_resource not in engine.resources:
             raise ModelingError(f"cache_writeback_hbm_resource_missing:{hbm_resource}")
         self.started = True
+
+        def finish(_: Event) -> None:
+            self.state._finish_writeback(self)
+
         try:
             event = engine.submit(
                 name, {hbm_resource: float(self.bytes)}, after=(ready,),
-                on_complete=lambda _: self.state._finish_writeback(self),
+                on_complete=finish,
                 owner=owner,
             )
         except Exception:

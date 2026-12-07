@@ -45,7 +45,7 @@ from mindie_agent import __version__ as _PKG_VERSION
 from mindie_agent.contracts.digest import lookup_sha256sum
 from mindie_agent.contracts.digest import parse_sha256sums as parse_checksum_manifest
 from mindie_agent.core.io import atomic_write_text, copy_and_hash_stream, sha256_file
-from mindie_agent.core.net import sanitize_url
+from mindie_agent.core.net import _is_sensitive_query_key, sanitize_url
 from mindie_agent.core.observability import record_degraded
 from mindie_agent.core.outcome import Deadline, ExitCode, MindieCoreError, PreconditionError
 from mindie_agent.core.platform import resolve_cache_home, resolve_config_home
@@ -56,6 +56,7 @@ from mindie_agent.install.api import ALL_HOST_IDS, HostId
 __all__ = (
     "CHANNEL_CACHE_ENTRY_SCHEMA",
     "CHANNEL_SCHEMA",
+    "DEFAULT_CHANNEL_FETCH_TIMEOUT_S",
     "DEFAULT_CHANNEL_URL",
     "MAX_CHANNEL_MANIFEST_BYTES",
     "MAX_DOWNLOAD_BYTES",
@@ -91,6 +92,7 @@ CHANNEL_SCHEMA: Literal["mindie-release-channel/1"] = "mindie-release-channel/1"
 CHANNEL_CACHE_ENTRY_SCHEMA: Literal["mindie-channel-cache-entry/1"] = "mindie-channel-cache-entry/1"
 MAX_DOWNLOAD_BYTES: int = 128 * 1024 * 1024  # 134_217_728 bytes (128 MiB hard cap)
 MAX_CHANNEL_MANIFEST_BYTES: int = 256 * 1024
+DEFAULT_CHANNEL_FETCH_TIMEOUT_S: float = 10.0
 _ZERO_SHA256: str = "0" * 64
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _EXPECTED_HOSTS = frozenset(ALL_HOST_IDS)
@@ -570,11 +572,16 @@ def fetch_release_channel(
     allow_loopback_http: bool = False,
 ) -> tuple[ReleaseChannel, str]:
     """Fetch and validate `release-channel.json`, returning `(ReleaseChannel, raw_json_text)`."""
+    eff_deadline = (
+        deadline
+        if deadline is not None
+        else Deadline.from_timeout(DEFAULT_CHANNEL_FETCH_TIMEOUT_S, cleanup_grace_s=0.5)
+    )
     raw_bytes = _read_stream_bounded(
         channel_url,
         max_bytes=MAX_CHANNEL_MANIFEST_BYTES,
         allow_file_url=allow_file_url,
-        deadline=deadline,
+        deadline=eff_deadline,
         ca_bundle=ca_bundle,
         airgap=airgap,
         allow_loopback_http=allow_loopback_http,
@@ -901,8 +908,22 @@ def discover_offline_bundle(
     }
 
 
+def _scrub_channel_query(query: str) -> str:
+    """Scrub sensitive query parameter values while keeping URL valid and benign params intact."""
+    if not query:
+        return ""
+    pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+    if not any(_is_sensitive_query_key(k) for k, _ in pairs):
+        return query
+    scrubbed = [
+        (k, "REDACTED" if _is_sensitive_query_key(k) else v)
+        for k, v in pairs
+    ]
+    return urllib.parse.urlencode(scrubbed)
+
+
 def normalize_channel_url(url: str) -> str:
-    """Canonicalize a release channel URL for deterministic cache keying and comparison."""
+    """Canonicalize a release channel URL for deterministic cache keying and secret-free persistence."""
     raw = url.strip()
     if not raw:
         return ""
@@ -910,25 +931,21 @@ def normalize_channel_url(url: str) -> str:
     scheme = parts.scheme.lower()
     if not scheme:
         return raw
+    query = _scrub_channel_query(parts.query)
     if scheme == "file":
-        return urllib.parse.urlunsplit(("file", parts.netloc.lower(), parts.path, parts.query, ""))
+        return urllib.parse.urlunsplit(("file", parts.netloc.lower(), parts.path, query, ""))
     hostname = (parts.hostname or "").lower()
+    safe_netloc = parts.netloc.rsplit("@", 1)[-1] if "@" in parts.netloc else parts.netloc
     try:
         port = parts.port
     except ValueError:
-        return urllib.parse.urlunsplit((scheme, parts.netloc, parts.path, parts.query, ""))
+        return urllib.parse.urlunsplit((scheme, safe_netloc, parts.path, query, ""))
     default_port = 443 if scheme == "https" else (80 if scheme == "http" else None)
     host_part = f"[{hostname}]" if ":" in hostname else hostname
     if port is not None and port != default_port:
         host_part = f"{host_part}:{port}"
-    userinfo = ""
-    if parts.username is not None:
-        userinfo = parts.username
-        if parts.password is not None:
-            userinfo = f"{userinfo}:{parts.password}"
-        userinfo = f"{userinfo}@"
-    netloc = f"{userinfo}{host_part}" if hostname else parts.netloc
-    return urllib.parse.urlunsplit((scheme, netloc, parts.path, parts.query, ""))
+    netloc = host_part if hostname else safe_netloc
+    return urllib.parse.urlunsplit((scheme, netloc, parts.path, query, ""))
 
 
 def channel_url_cache_key(url: str) -> str:
@@ -987,7 +1004,8 @@ def read_cached_channel_entry(
         return None
     try:
         channel = parse_release_channel(raw_json, allow_file_url=allow_file_url)
-    except ChannelValidationError:
+    except ChannelValidationError as exc:
+        record_degraded("cached_channel_invalid", type(exc).__name__)
         return None
     return CachedChannelEntry(
         channel_url=eff_url,

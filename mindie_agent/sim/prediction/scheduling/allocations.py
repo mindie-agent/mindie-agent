@@ -18,18 +18,75 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Protocol, runtime_checkable
 
+from mindie_agent.sim.ir.total_values import JsonNull, JsonValue
 from mindie_agent.sim.schema.operators import AllocationEffect, ProgramFragment
 
-from ..engine import Allocation, Event
+from ..engine import Allocation, Engine, Event
+from ..runtime.engine_types import (
+    _MemoryBindingField,
+    _MemoryField,
+    _MemoryTracker,
+    _project_memory_value,
+    _snapshot_memory_value,
+)
 from .state import FragmentContractError
 
 _CAPACITY_ROUNDING_ULPS = 4
+_MemoryRanges = float | Sequence[float | Sequence[float]]
+_BackingKey = tuple[int, int, str, str, str]
+_TierBackingKey = tuple[int, int, str, str, str, str]
 
 
-@dataclass(frozen=True)
+class _AllocationContext(Protocol):
+    @property
+    def engine(self) -> Engine: ...
+    @property
+    def memory(self) -> _MemoryTracker | None: ...
+    @property
+    def memory_replica(self) -> int: ...
+    @property
+    def memory_stage(self) -> int: ...
+    @property
+    def memory_pools(self) -> frozenset[str]: ...
+    @property
+    def prefix(self) -> str: ...
+    def _active(self, condition: str, conditions: Mapping[str, bool], owner: str) -> bool: ...
+    def _pool(self, declared: str) -> str: ...
+    def _allocation_binding(self, name: str) -> dict[str, _MemoryField]: ...
+
+
+def _wire_ranges(ranges: _MemoryRanges | None) -> JsonValue:
+    if ranges is None or isinstance(ranges, (int, float)):
+        from mindie_agent.sim.ir.total_values import JsonNull
+        return JsonNull.NULL if ranges is None else ranges
+    return [value if isinstance(value, (int, float)) else list(value) for value in ranges]
+
+
+@runtime_checkable
+class _GrantDecision(_MemoryTracker, Protocol):
+    def grant_decision(
+        self, replica: int, grants: Sequence[Mapping[str, _MemoryField]], *, stage: int,
+    ) -> Mapping[str, _MemoryField]: ...
+
+
+@runtime_checkable
+class _RankCapacity(_MemoryTracker, Protocol):
+    @property
+    def rank_capacity(self) -> Sequence[Sequence[Sequence[float]]]: ...
+
+
+@runtime_checkable
+class _HostCapacity(_MemoryTracker, Protocol):
+    @property
+    def host_dram_capacity(self) -> Sequence[float]: ...
+
+
+
+@dataclass(frozen=True, slots=True)
 class _PlannedAllocation:
     """One acquire/release lifetime; release boundaries stay per allocation."""
 
@@ -42,38 +99,41 @@ class _PlannedAllocation:
     #: ranges, generation, event, rank, stage, host_bytes, unit). It stays on
     #: this allocation until its real free; it is never applied globally to a
     #: different K/V entry.
-    memory: Mapping[str, Any] | None = None
+    memory: tuple[_MemoryBindingField, ...] = ()
+
+    def memory_binding(self) -> dict[str, _MemoryField]:
+        return {field.name: _project_memory_value(field.value) for field in self.memory}
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _AllocationPlan:
     stage: tuple[_PlannedAllocation, ...] = ()
     program: tuple[_PlannedAllocation, ...] = ()
 
 
-def _hashable_value(value: Any) -> Any:
-    try:
-        hash(value)
-    except TypeError:
-        return repr(value)
-    return value
+def _binding_int(value: _MemoryField) -> int:
+    if not isinstance(value, (int, float, str)):
+        raise FragmentContractError("fragment_allocation_memory_binding_invalid")
+    return int(value)
 
 
 def _normalize_half_open_ranges(
-    raw_ranges: Any, size: float,
+    raw_ranges: _MemoryField | None, size: float,
 ) -> tuple[tuple[float, float], ...]:
     """Normalize explicit half-open byte intervals using the Memory ledger convention."""
-    if raw_ranges is None:
-        return ((0.0, size),) if size > 0.0 else ()
-    if isinstance(raw_ranges, (int, float)) and not isinstance(raw_ranges, bool):
-        val = float(raw_ranges)
-        return ((0.0, val),) if val > 0.0 else ()
-    items = tuple(raw_ranges)
+    match raw_ranges:
+        case None | JsonNull.NULL:
+            return ((0.0, size),) if size > 0.0 else ()
+        case int() | float() if not isinstance(raw_ranges, bool):
+            return ((0.0, float(raw_ranges)),) if raw_ranges > 0.0 else ()
+        case list() | tuple():
+            items = tuple(raw_ranges)
+        case _:
+            raise FragmentContractError("fragment_allocation_memory_binding_invalid")
     if not items:
         return ((0.0, size),) if size > 0.0 else ()
-    if all(isinstance(item, (int, float)) and not isinstance(item, bool)
-           for item in items):
-        nums = [float(item) for item in items]
+    nums = [float(item) for item in items if isinstance(item, (int, float)) and not isinstance(item, bool)]
+    if len(nums) == len(items):
         if len(nums) == 1:
             return ((0.0, nums[0]),) if nums[0] > 0.0 else ()
         if len(nums) % 2:
@@ -83,11 +143,15 @@ def _normalize_half_open_ranges(
             for i in range(0, len(nums), 2)
             if nums[i + 1] > nums[i]
         )
-    return tuple(
-        (float(lo), float(hi))
-        for lo, hi in items
-        if float(hi) > float(lo)
-    )
+    pairs: list[tuple[float, float]] = []
+    for row in items:
+        match row:
+            case [(int() | float() | str()) as lo, (int() | float() | str()) as hi]:
+                if float(hi) > float(lo):
+                    pairs.append((float(lo), float(hi)))
+            case _:
+                raise FragmentContractError("fragment_allocation_memory_binding_invalid")
+    return tuple(pairs)
 
 
 def _union_interval_bytes(intervals: list[tuple[float, float]]) -> float:
@@ -101,27 +165,27 @@ def _union_interval_bytes(intervals: list[tuple[float, float]]) -> float:
     return float(sum(hi - lo for lo, hi in merged))
 
 
-def _memory_grant_spec(self, planned: _PlannedAllocation) -> dict[str, Any]:
+def _memory_grant_spec(self: _AllocationContext, planned: _PlannedAllocation) -> dict[str, _MemoryField]:
     allocation = planned.allocation
-    spec: dict[str, Any] = {
+    spec: dict[str, _MemoryField] = {
         "name": allocation.name,
         "bytes": float(allocation.size),
     }
     if planned.memory:
-        spec.update(planned.memory)
-    spec["stage"] = int(spec.get("stage", self.memory_stage))
+        spec.update(planned.memory_binding())
+    spec["stage"] = _binding_int(spec.get("stage", self.memory_stage))
     spec.setdefault("replica", self.memory_replica)
     return spec
 
 
 def _check_memory_backed_capacity(
-    self, memory_planned: list[_PlannedAllocation],
+    self: _AllocationContext, memory_planned: list[_PlannedAllocation],
 ) -> None:
     """Validate concurrent memory-backed allocations by physical-range union."""
     grants = [_memory_grant_spec(self, item) for item in memory_planned]
-    grant_decision = getattr(self.memory, "grant_decision", None)
-    if callable(grant_decision):
-        decision = grant_decision(
+    memory = self.memory
+    if isinstance(memory, _GrantDecision):
+        decision = memory.grant_decision(
             self.memory_replica, grants, stage=self.memory_stage)
         if decision.get("ok"):
             return
@@ -134,16 +198,24 @@ def _check_memory_backed_capacity(
             raise FragmentContractError(
                 f"fragment_allocation_concurrent_exceeds_capacity:"
                 f"{pool_name}:memory:{shortfall}")
+    _check_range_capacity(self, memory_planned, grants)
+
+
+def _check_range_capacity(
+    self: _AllocationContext, memory_planned: Sequence[_PlannedAllocation],
+    grants: Sequence[Mapping[str, _MemoryField]],
+) -> None:
+    memory = self.memory
     # Standalone physical-range union catches permanent overflows even when
     # existing live holders alias one of the candidate's backings (or when a
     # custom routing ledger does not expose grant_decision).
-    hbm_ranges: dict[tuple, list[tuple[float, float]]] = {}
-    host_ranges: dict[tuple, list[tuple[float, float]]] = {}
+    hbm_ranges: dict[_TierBackingKey, list[tuple[float, float]]] = {}
+    host_ranges: dict[_BackingKey, list[tuple[float, float]]] = {}
     pool_by_stage_rank: dict[tuple[int, int], str] = {}
-    for planned, spec in zip(memory_planned, grants):
-        stage_idx = int(spec["stage"])
+    for planned, spec in zip(memory_planned, grants, strict=True):
+        stage_idx = _binding_int(spec["stage"])
         rank_raw = spec.get("rank")
-        rank_idx = 0 if rank_raw is None else int(rank_raw)
+        rank_idx = 0 if rank_raw is None else _binding_int(rank_raw)
         storage = str(spec.get("storage") or "")
         tier = str(spec.get("tier") or "hbm").lower()
         backing_key = str(
@@ -152,10 +224,14 @@ def _check_memory_backed_capacity(
             or spec.get("physical_key")
             or spec["name"]
         )
-        generation = _hashable_value(spec.get("generation"))
-        size = float(spec["bytes"])
+        generation = repr(spec.get("generation"))
+        raw_size = spec["bytes"]
+        if not isinstance(raw_size, (int, float, str)):
+            raise FragmentContractError("fragment_allocation_memory_binding_invalid")
+        size = float(raw_size)
         ranges = _normalize_half_open_ranges(spec.get("ranges"), size)
-        host_bytes = float(spec.get("host_bytes", 0.0) or 0.0)
+        raw_host = spec.get("host_bytes", 0.0)
+        host_bytes = float(raw_host) if isinstance(raw_host, (int, float, str)) else 0.0
         host_key = (stage_idx, rank_idx, storage, backing_key, generation)
         if tier == "host":
             host_iv = ranges or (((0.0, host_bytes),) if host_bytes > 0.0 else ())
@@ -172,11 +248,11 @@ def _check_memory_backed_capacity(
             host_ranges.setdefault(host_key, []).append((0.0, host_bytes))
 
     hbm_by_stage_rank: dict[tuple[int, int], float] = {}
-    for (stage_idx, rank_idx, *_), intervals in hbm_ranges.items():
+    for (stage_idx, rank_idx, _storage, _tier, _backing, _generation), intervals in hbm_ranges.items():
         sr = (stage_idx, rank_idx)
         hbm_by_stage_rank[sr] = hbm_by_stage_rank.get(sr, 0.0) + _union_interval_bytes(intervals)
 
-    rank_caps = getattr(self.memory, "rank_capacity", None)
+    rank_caps = memory.rank_capacity if isinstance(memory, _RankCapacity) else None
     for (stage_idx, rank_idx), amount in hbm_by_stage_rank.items():
         pool_name = pool_by_stage_rank[(stage_idx, rank_idx)]
         if (rank_caps is not None
@@ -191,7 +267,7 @@ def _check_memory_backed_capacity(
                 f"fragment_allocation_concurrent_exceeds_capacity:"
                 f"{pool_name}:rank{rank_idx}:{amount}:{cap}")
 
-    host_caps = getattr(self.memory, "host_dram_capacity", None)
+    host_caps = memory.host_dram_capacity if isinstance(memory, _HostCapacity) else None
     if host_ranges and host_caps is not None and 0 <= self.memory_replica < len(host_caps):
         host_cap = float(host_caps[self.memory_replica])
         host_total = sum(_union_interval_bytes(ivs) for ivs in host_ranges.values())
@@ -202,13 +278,12 @@ def _check_memory_backed_capacity(
 
 
 def _plan_allocations(
-    self, fragment: ProgramFragment, conditions: Mapping[str, bool],
-    holds: Mapping[str, Any], sequence: int,
+    self: _AllocationContext, fragment: ProgramFragment, conditions: Mapping[str, bool],
+    holds: Mapping[str, Event], sequence: int,
 ) -> _AllocationPlan:
     acquires: dict[str, tuple[AllocationEffect, Allocation]] = {}
     releases: dict[str, tuple[AllocationEffect, Allocation]] = {}
-    ready_holds = {str(name): self._as_event(event, f"hold:{name}")
-                   for name, event in holds.items()}
+
     for effect in fragment.allocations:
         if not self._active(effect.condition, conditions, effect.name):
             continue
@@ -229,7 +304,7 @@ def _plan_allocations(
             raise FragmentContractError(
                 f"fragment_allocation_duplicate:{effect.name}")
         target[effect.name] = effect, allocation
-    unknown_holds = set(ready_holds) - set(acquires)
+    unknown_holds = set(holds) - set(acquires)
     if unknown_holds:
         raise FragmentContractError(
             f"fragment_hold_unknown:{sorted(unknown_holds)[0]}")
@@ -244,17 +319,20 @@ def _plan_allocations(
                     or other.lifetime != effect.lifetime):
                 raise FragmentContractError(
                     f"fragment_allocation_release_mismatch:{name}")
-            if name in ready_holds:
+            if name in holds:
                 raise FragmentContractError(
                     f"fragment_allocation_hold_conflict:{name}")
-        elif name not in ready_holds:
+        elif name not in holds:
             raise FragmentContractError(
                 f"fragment_allocation_release_missing:{name}")
         planned = _PlannedAllocation(
             name=name, allocation=allocation, lifetime=effect.lifetime,
-            external_hold=ready_holds.get(name),
+            external_hold=holds.get(name),
             local_release=release is not None,
-            memory=self._allocation_binding(name))
+            memory=tuple(
+                _MemoryBindingField(field, _snapshot_memory_value(value))
+                for field, value in self._allocation_binding(name).items()
+            ))
         if effect.lifetime in {"stage", "slot"}:
             stage.append(planned)
         elif effect.lifetime == "program":

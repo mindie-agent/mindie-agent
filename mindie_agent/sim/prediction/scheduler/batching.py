@@ -18,39 +18,108 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import replace
-from typing import Any, Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from enum import Enum, auto
+from operator import itemgetter
+from typing import Protocol, runtime_checkable
 
+from mindie_agent.sim.ir.total_values import JsonValue, Slot
 from mindie_agent.sim.schema.case import Case as CaseSpec
+from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.memory import DieResidentReceipt
 from mindie_agent.sim.schema.model import RequestSpec
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
 from ..capacity import Memory
-from .progress import DraftPolicy, Progress, running_first
+from ..engine import Engine
+from ..runtime.contracts import LocalBoundaryToken
+from ..runtime.engine_types import Event, _MemoryField
+from ..scheduling import FragmentConductor, RestartBindings
+from .progress import (
+    DraftPolicy,
+    Progress,
+    _describe_hold,
+    _FeedbackValue,
+    _memory_restart_state,
+    cache_execution_policy,
+    microbatch_policy,
+    running_first,
+)
 
-_PREEMPTED = object()
-_RETRY = object()
+
+class _Retry(Enum):
+    PREEMPTED = auto()
+    ADMISSION = auto()
+
+
+class _ExecutionMemory(Protocol):
+    memory: Memory | None
+    _offload_memory: Memory | None
+
+
+class _CompletedStep(Protocol):
+    @property
+    def completion(self) -> Event | None: ...
+    @property
+    def mode(self) -> str: ...
+    @property
+    def iteration(self) -> int | None: ...
+    @property
+    def commits(self) -> Mapping[str, Event | None]: ...
+
+
+@runtime_checkable
+class _OriginalIteration(Protocol):
+    @property
+    def original_iteration(self) -> int | None: ...
+
+
 _COMMIT_HISTORY_LIMIT = 2048
+_OrderKey = tuple[bool | int | float | str, ...]
+_Ranges = Iterable[float | Iterable[float]]
 
 
-def _live_ids(by_id: Mapping[str, Progress]) -> set[str]:
-    """Initialize the live request IDs owned by one scheduler instance."""
-    return set(by_id)
+@dataclass(frozen=True, slots=True)
+class _SlotIncarnation:
+    request: str
+    slot: int
+
+
+@dataclass(frozen=True, slots=True)
+class SchedulerRestartState:
+    iteration: int
+    in_flight_iteration: int | None
+    in_flight: tuple[RequestView, ...]
+    incarnations: tuple[_SlotIncarnation, ...]
+    next_slot: int
+    progress: tuple[str, ...]
+    live_requests: tuple[str, ...]
+    infeasible_requests: tuple[str, ...]
+    completion_order: tuple[int, ...]
+    last_retire: int | None
+    last_reason: str
+    blocked: bool
+    memory_state: str
 
 
 class Scheduler:
     def __init__(self, case: CaseSpec, requests: list[RequestSpec], memory: Memory, replica: int = 0,
-                 order: Callable[[Progress], tuple] = running_first, eligible: Callable = lambda state: True,
-                 handoff_after_prefill: bool = False):
+                 order: Callable[[Progress], _OrderKey] = running_first,
+                 eligible: Callable[[Progress], bool] = lambda state: True,
+                 handoff_after_prefill: bool = False) -> None:
         self.case, self.memory, self.replica, self.order = case, memory, replica, order
         self.eligible = eligible
         self.handoff_after_prefill = handoff_after_prefill
+        cache = cache_execution_policy(case.runtime)
+        self.chunked_prefill = cache.enable_chunked_prefill if cache is not None else case.runtime.enable_chunked_prefill
+        if cache is not None and not cache.enable_prefix_caching:
+            requests = [replace(request, prefix_tokens=0, prefix_cache_key="") for request in requests]
         self.states = [Progress(request) for request in requests]
         self.by_id = {state.request.request_id: state for state in self.states}
-        # Bounded per-decision projection: completed requests leave this set.
-        self._live_ids = _live_ids(self.by_id)
-        self._infeasible_ids = set()
+        self._live_ids = set(self.by_id)
+        self._infeasible_ids: set[str] = set()
         self.drafts = {state.request.request_id: DraftPolicy.for_request(case, state.request)
                        for state in self.states}
         self.iteration = 0
@@ -63,14 +132,15 @@ class Scheduler:
         #: Completion handles already committed (retaining references prevents
         #: id() reuse), stopping stale callbacks from advancing a subsequent
         #: batch without rejecting a new batch whose PP microbatch count shrunk.
-        self._committed_completion_refs: deque[Any] = deque(maxlen=_COMMIT_HISTORY_LIMIT)
+        self._committed_completion_refs: deque[Event] = deque(maxlen=_COMMIT_HISTORY_LIMIT)
         self._committed_completions: set[int] = set()
+        self._last_retire_completion: Event | None = None
         self.blocked = False
         #: Why the last ``schedule`` call produced or withheld a batch.  It is
         #: feedback for an assembler, not a second scheduler state machine.
         self.last_reason = "not_scheduled"
-        self.successors = {}
-        tails = {}
+        self.successors: dict[str, Progress] = {}
+        tails: dict[int, str] = {}
         for state in self.states:
             chain = state.request.chain_id
             if chain:
@@ -78,6 +148,23 @@ class Scheduler:
                     self.successors[tails[chain]] = state
                     state.release_ms = float("inf")
                 tails[chain] = state.request.request_id
+
+    def restart_bindings(self, engine: Engine) -> RestartBindings:
+        """Bind a fresh restart engine to this scheduler and its memory ledger."""
+        return RestartBindings(FragmentConductor(engine, memory=self.memory), self)
+
+    def restart_state(self) -> SchedulerRestartState:
+        """Describe the scheduler cut used to verify seeded reconstruction."""
+        return SchedulerRestartState(
+            self.iteration, self._in_flight_iteration, self.in_flight,
+            tuple(_SlotIncarnation(request, slot) for request, slot in self._state_slots.items()),
+            self._next_state_slot,
+            tuple(state.restart_state() for state in self.states),
+            tuple(sorted(self._live_ids)), tuple(sorted(self._infeasible_ids)),
+            tuple(event.sequence for event in self._committed_completion_refs),
+            None if self._last_retire_completion is None else self._last_retire_completion.sequence,
+            self.last_reason, self.blocked, _memory_restart_state(self.memory),
+        )
 
     @property
     def done(self) -> bool:
@@ -93,7 +180,7 @@ class Scheduler:
             raise ModelingError("scheduler_batch_already_in_flight")
         while True:
             result = self._schedule(now, defer_capacity_failure=defer_capacity_failure)
-            if result not in (_PREEMPTED, _RETRY):
+            if not isinstance(result, _Retry):
                 return result
 
     def _resize_memory(
@@ -101,38 +188,24 @@ class Scheduler:
         phase: str = "decode", valid_tokens: int | None = None,
     ) -> bool:
         """Reserve or update per-request KV/state demand with its active verify width."""
-        if isinstance(self.memory, Memory):
-            return self.memory.resize(
-                self.replica, request_id, tokens, query_tokens=query_tokens,
-                phase=phase, valid_tokens=valid_tokens,
-            )
-        return self.memory.resize(self.replica, request_id, tokens)
+        return self.memory.resize(
+            self.replica, request_id, tokens, query_tokens=query_tokens,
+            phase=phase, valid_tokens=valid_tokens,
+        )
 
     def _refresh_waiting_states(self) -> None:
-        """Recompute the preemption hold flag from the same Memory state.
-
-        A direct T04 ``Memory.release_async_consumer`` is the real last-read
-        edge even when the scheduler wrapper was not the caller.  An old
-        ``waiting_for_release`` flag must not survive that release, and a still
-        held reader must keep the request out of the next batch.
-        """
         for state in self.states:
-            if not state.waiting_for_release:
-                continue
-            request = state.request.request_id
-            held = False
-            if hasattr(self.memory, "pending_async_consumers"):
-                held = bool(self.memory.pending_async_consumers(
-                    self.replica, request))
-            if not held and hasattr(self.memory, "is_retired"):
-                held = bool(self.memory.is_retired(self.replica, request))
-            if not held:
-                state.waiting_for_release = False
+            if state.waiting_for_release:
+                request = state.request.request_id
+                state.waiting_for_release = bool(
+                    self.memory.pending_async_consumers(self.replica, request)
+                    or self.memory.is_retired(self.replica, request)
+                )
 
     def _minimum_request_tokens(self, state: Progress) -> int:
         """Smallest non-optimistic row count that can execute this request."""
         if (state.computed >= state.prompt_target
-                or self.case.runtime.enable_chunked_prefill):
+                or self.chunked_prefill):
             return state.computed + 1
         return state.prompt_target
 
@@ -147,33 +220,17 @@ class Scheduler:
         """
         runtime = self.case.runtime
         budget = runtime.max_num_batched_tokens
-        input_budget = runtime.max_num_input_tokens or budget
+        input_budget = runtime.max_num_input_tokens.value_or(0) or budget
         decode = state.computed >= state.prompt_target
         if budget <= 0 or (not decode and input_budget <= 0):
             return False
-        if not decode and not runtime.enable_chunked_prefill:
-            if state.prompt_target - state.computed > min(budget, input_budget):
-                return False
-        if hasattr(self.memory, "admission_decision"):
-            admit_kwargs = {"query_tokens": 1}
-            if isinstance(self.memory, Memory):
-                admit_kwargs["phase"] = "decode" if decode else "prefill"
-            decision = self.memory.admission_decision(
-                self.replica, state.request.request_id,
-                self._minimum_request_tokens(state),
-                **admit_kwargs,
-            )
-            return not bool(decision.get("permanent", False))
-        if not hasattr(self.memory, "cache_bytes") or not hasattr(self.memory, "capacity"):
-            return True
-        capacity_table = self.memory.capacity
-        if not isinstance(capacity_table, (list, tuple)) or self.replica >= len(capacity_table):
-            return True
-        needed = self.memory.cache_bytes(
-            self._minimum_request_tokens(state))
-        capacity = capacity_table[self.replica]
-        return all(float(need) <= float(cap) + max(1e-9, abs(float(cap)) * 1e-12)
-                   for need, cap in zip(needed, capacity))
+        if not decode and not self.chunked_prefill and state.prompt_target - state.computed > min(budget, input_budget):
+            return False
+        decision = self.memory.admission_decision(
+            self.replica, state.request.request_id, self._minimum_request_tokens(state),
+            query_tokens=1, phase="decode" if decode else "prefill",
+        )
+        return not bool(decision.get("permanent", False))
 
     def _mark_permanent(self, state: Progress) -> None:
         state.reason = "insufficient_cache_or_token_budget"
@@ -193,7 +250,7 @@ class Scheduler:
 
     def _handle_unscheduled_arrived(
         self, arrived: list[Progress], *, defer_capacity_failure: bool,
-    ):
+    ) -> _Retry | None:
         """Resolve an empty scheduling pass via permanent retirement, preemption, or wait."""
         permanent = [state for state in arrived
                      if not self._minimum_request_fits(state)]
@@ -203,7 +260,7 @@ class Scheduler:
             for state in permanent:
                 self._mark_permanent(state)
             if feasible:
-                return _RETRY
+                return _Retry.ADMISSION
             self.last_reason = "capacity_or_budget_exhausted"
             return None
         running = [state for state in arrived if state.started]
@@ -236,7 +293,7 @@ class Scheduler:
                 or self.memory.is_retired(
                     self.replica, victim.request.request_id))
             self.last_reason = "preempted"
-            return _PREEMPTED
+            return _Retry.PREEMPTED
         # A PD transfer, async consumer, delayed release, selected/shared
         # reservation or grant owns the same Memory until a real event.
         # That event can release capacity without evicting or failing a
@@ -254,7 +311,7 @@ class Scheduler:
             # retire only the blocked active set and retry waiting requests.
             for state in running:
                 self._mark_permanent(state)
-            return _RETRY
+            return _Retry.ADMISSION
         for state in feasible:
             self._mark_permanent(state)
         # The loop has exhausted admission and preemption. This is a real
@@ -262,7 +319,7 @@ class Scheduler:
         self.last_reason = "capacity_or_budget_exhausted"
         return None
 
-    def _schedule(self, now, *, defer_capacity_failure):
+    def _schedule(self, now: float, *, defer_capacity_failure: bool) -> IterationPlan | _Retry | None:
         runtime = self.case.runtime
         self._refresh_waiting_states()
         eligible = [state for state in self.states
@@ -283,7 +340,7 @@ class Scheduler:
             return None
         active = sum(state.started for state in arrived)
         budget = runtime.max_num_batched_tokens
-        input_budget = runtime.max_num_input_tokens or budget
+        input_budget = runtime.max_num_input_tokens.value_or(0) or budget
         views = []
         for state in arrived:
             if budget <= 0:
@@ -295,13 +352,13 @@ class Scheduler:
             remaining = state.request.output_tokens - state.generated
             proposal = draft.proposal_for_step(state, remaining, budget) if decode else 0
             q = 1 if decode else min(state.prompt_target - state.computed, budget, input_budget)
-            if not decode and not runtime.enable_chunked_prefill and q < state.prompt_target - state.computed:
+            if not decode and not self.chunked_prefill and q < state.prompt_target - state.computed:
                 continue
             if q <= 0:
                 continue
             allocation = q + proposal
             verify_width = 1 + proposal
-            lookahead_steps = getattr(self.memory, "async_in_flight_lookahead_steps", 0)
+            lookahead_steps = self.memory.async_in_flight_lookahead_steps
             lookahead = (
                 min(max(0, remaining - allocation), lookahead_steps * allocation)
                 if decode and lookahead_steps > 0
@@ -388,7 +445,7 @@ class Scheduler:
             slot = self._next_state_slot
             self._next_state_slot += 1
             self._state_slots[req_id] = slot
-        return RequestView(
+        return RequestView.create(
             request_id=req_id, q_len=q, context=state.computed, samples=samples,
             phase="decode" if decode else "prefill", prefix_tokens=state.request.prefix_tokens,
             prefix_cache_key=state.request.prefix_cache_key,
@@ -398,10 +455,10 @@ class Scheduler:
             draft_advanced_tokens=advance if decode else 0,
             draft_accepted_tokens=advance - 1 if decode else 0,
             prompt_tokens=state.request.prompt_tokens,
-            state_version=state.state_version, state_slot=slot,
+            state_version=state.state_version, state_slot=Slot.of(slot),
             state_generation=state.state_generation,
             previous_state_publication=state.last_state_publication,
-            next_draft_proposal_tokens=next_proposal,
+            next_draft_proposal_tokens=Slot.of(next_proposal),
         )
 
     def commit(self, at_ms: float, times: Mapping[str, float] | None = None) -> None:
@@ -415,8 +472,10 @@ class Scheduler:
         )
         for view in self.in_flight:
             state = self.by_id[view.request_id]
-            state.commit(view, (times or {}).get(view.request_id, at_ms))
-            slot = int(view.state_slot or self._state_slots.get(view.request_id, 0))
+            committed_at = times.get(view.request_id, at_ms) if times is not None else at_ms
+            state.commit(view, committed_at)
+            remembered_slot = self._state_slots.get(view.request_id)
+            slot = view.state_slot.value_or(remembered_slot if remembered_slot is not None else 0)
             pub_kind = (
                 "recover_ssm_commit"
                 if (view.phase == "decode" and view.draft_verify and view.draft_proposal_tokens > 0)
@@ -436,7 +495,7 @@ class Scheduler:
                 successor = self.successors.get(view.request_id)
                 if successor is not None and not self.case.runtime.serving_io:
                     successor.release_ms = max(successor.request.arrival_ms,
-                                               state.finish_ms + successor.request.gap_ms)
+                                               committed_at + successor.request.gap_ms)
             else:
                 verify_width = (
                     1 + int(view.draft_proposal_tokens)
@@ -464,7 +523,7 @@ class Scheduler:
         """
         views = []
         for view in plan.requests:
-            if getattr(view, "padding", False):
+            if view.padding:
                 continue
             if view.request_id not in self.by_id:
                 raise ModelingError(
@@ -497,7 +556,7 @@ class Scheduler:
                 emitted[view.request_id] = count
         return emitted
 
-    def commit_batch(self, step, at_ms: float | None = None) -> bool:
+    def commit_batch(self, step: _CompletedStep, at_ms: float | None = None) -> bool:
         """Commit only the batch that is actually in flight.
 
         ``step.commits`` carries per-request ``token_commit`` events; when a
@@ -506,25 +565,24 @@ class Scheduler:
         published iteration cannot advance the next in-flight request; a
         repeated callback for the current iteration is a no-op.
         """
-        if getattr(step, "mode", None) == "retire":
-            completion = getattr(step, "completion", None)
-            when = at_ms if at_ms is not None else getattr(completion, "time", None)
+        completion = step.completion
+        if step.mode == "retire":
+            when = at_ms if at_ms is not None else (completion.time if completion is not None else None)
             if when is None:
                 raise ModelingError("scheduled_batch_has_no_completion_event")
-            if completion is not None and completion is getattr(self, "_last_retire_completion", None):
+            if completion is not None and completion is self._last_retire_completion:
                 return False
             self._last_retire_completion = completion
-            if hasattr(self.memory, "has_delayed_releases") and self.memory.has_delayed_releases(self.replica):
+            if self.memory.has_delayed_releases(self.replica):
                 self.memory.step_delayed_releases(self.replica)
                 return True
             return False
         if not self.in_flight or self._in_flight_iteration is None:
             return False
-        completion = getattr(step, "completion", None)
         if completion is not None and id(completion) in self._committed_completions:
             return False
-        orig_iter = getattr(step, "original_iteration", None)
-        iteration = getattr(step, "iteration", None)
+        orig_iter = step.original_iteration if isinstance(step, _OriginalIteration) else None
+        iteration = step.iteration
         if orig_iter is not None:
             if int(orig_iter) != int(self._in_flight_iteration):
                 return False
@@ -532,9 +590,9 @@ class Scheduler:
             iter_val = int(iteration)
             # PP microbatches carry plan_iteration = original_iteration * cohort_count +
             # microbatch where cohort_count is the cohort-wide max microbatch count in
-            # [local_microbatches, pipeline_microbatches] (may exceed local len(in_flight)
+            # [local_microbatches, pp_microbatches] (may exceed local len(in_flight)
             # on asymmetric DP replicas). Accept only this transaction's valid range.
-            max_mb = max(1, int(getattr(self.case.runtime, "pipeline_microbatches", 1)))
+            max_mb = microbatch_policy(self.case.runtime).pp_microbatches
             local_mb = max(1, min(max_mb, max(1, len(self.in_flight))))
             cur_iter = int(self._in_flight_iteration)
             matched = iter_val == cur_iter or any(
@@ -543,12 +601,12 @@ class Scheduler:
             )
             if not matched:
                 return False
-        when = at_ms if at_ms is not None else getattr(completion, "time", None)
+        when = at_ms if at_ms is not None else (completion.time if completion is not None else None)
         if when is None:
             raise ModelingError("scheduled_batch_has_no_completion_event")
         times = {
             request: event.time
-            for request, event in getattr(step, "commits", {}).items()
+            for request, event in step.commits.items()
             if event is not None and event.time is not None
         }
         in_flight_ids = {view.request_id for view in self.in_flight}
@@ -563,7 +621,7 @@ class Scheduler:
         self.commit(when, times)
         return True
 
-    def bind_execution(self, execution: Any) -> None:
+    def bind_execution(self, execution: _ExecutionMemory) -> None:
         """Make Execution-owned offload readers use this exact Memory."""
         execution.memory = self.memory
         execution._offload_memory = self.memory
@@ -571,10 +629,10 @@ class Scheduler:
     def _affected_replicas(self) -> tuple[int, ...]:
         """Replicas whose pools can constrain admission on ``self.replica``."""
         p = self.case.runtime.parallel
-        dp_width = max(1, int(getattr(p, "dcp_dp_width", 1) or 1))
-        if (bool(getattr(p, "cp_spans_dp", False))
+        dp_width = max(1, p.dcp_dp_width)
+        if (p.cp_spans_dp
                 and dp_width > 1
-                and getattr(self.memory, "rank_token_owners", None) is None):
+                and self.memory.rank_token_owners is None):
             start = (self.replica // dp_width) * dp_width
             end = min(int(p.dp), start + dp_width)
             return tuple(range(start, end))
@@ -590,42 +648,23 @@ class Scheduler:
         when backed by the unified Memory ledger.  Stage reclaimable capacity
         is the exact difference between stage post-reclaim and immediate minima.
         """
-        if hasattr(self.memory, "resident_memory_receipt"):
-            receipt = self.memory.resident_memory_receipt()
-            by_stage: dict[int, list[Any]] = {}
-            for die in receipt.dies:
-                if die.replica == self.replica:
-                    by_stage.setdefault(die.stage, []).append(die)
-            if by_stage:
-                stages = sorted(by_stage)
-                immediate = [
-                    float(min(d.immediate_free_hbm_headroom_bytes for d in by_stage[st]))
-                    for st in stages
-                ]
-                post_reclaim = [
-                    float(min(d.post_reclaim_free_hbm_headroom_bytes for d in by_stage[st]))
-                    for st in stages
-                ]
-                reclaimable = [
-                    float(max(0.0, post - imm))
-                    for imm, post in zip(immediate, post_reclaim)
-                ]
-                return immediate, post_reclaim, reclaimable
-        if hasattr(self.memory, "physical_usage"):
-            usage = self.memory.physical_usage(self.replica)
-            caps = usage.get("rank_capacity_bytes_per_stage_rank") or ()
-            occ = usage.get("hbm_bytes_per_stage_rank") or ()
-            if caps and occ:
-                immediate = [
-                    float(min(float(c) - float(u) for c, u in zip(c_row, u_row)))
-                    for c_row, u_row in zip(caps, occ)
-                    if c_row and u_row
-                ]
-                return immediate, list(immediate), [0.0] * len(immediate)
-        immediate = [float(cap - used) for cap, used in zip(capacity, live)] if capacity else []
+        by_stage: dict[int, list[DieResidentReceipt]] = {}
+        for die in self.memory.resident_memory_receipt().dies:
+            if die.replica == self.replica:
+                by_stage.setdefault(die.stage, []).append(die)
+        if by_stage:
+            stages = sorted(by_stage)
+            immediate = [float(min(d.immediate_free_hbm_headroom_bytes for d in by_stage[st]))
+                         for st in stages]
+            post_reclaim = [float(min(d.post_reclaim_free_hbm_headroom_bytes for d in by_stage[st]))
+                            for st in stages]
+            reclaimable = [max(0.0, post - imm)
+                           for imm, post in zip(immediate, post_reclaim, strict=True)]
+            return immediate, post_reclaim, reclaimable
+        immediate = [float(cap - used) for cap, used in zip(capacity, live, strict=True)] if capacity else []
         return immediate, list(immediate), [0.0] * len(immediate)
 
-    def _has_reclaimable_capacity(self, states=None) -> bool:
+    def _has_reclaimable_capacity(self, states: Sequence[Progress] = ()) -> bool:
         """True when a real T08 release/hold event can make room.
 
         Inspects the authoritative ``ResidentMemoryReceipt`` post-reclaim
@@ -641,70 +680,42 @@ class Scheduler:
                 return False
         memory = self.memory
         replicas = set(self._affected_replicas())
-        if hasattr(memory, "resident_memory_receipt"):
-            receipt = memory.resident_memory_receipt()
-            if any(
-                die.post_reclaim_free_hbm_headroom_bytes > die.immediate_free_hbm_headroom_bytes
-                for die in receipt.dies
-                if die.replica in replicas
-            ):
-                return True
-        if states and hasattr(memory, "admission_decision"):
-            for state in states:
-                admit_kwargs = {"query_tokens": 1}
-                if isinstance(memory, Memory):
-                    admit_kwargs["phase"] = (
-                        "decode" if state.computed >= state.prompt_target else "prefill"
-                    )
-                decision = memory.admission_decision(
-                    self.replica, state.request.request_id,
-                    self._minimum_request_tokens(state),
-                    **admit_kwargs,
-                )
-                if decision.get("wake_events"):
-                    return True
-        if hasattr(memory, "has_delayed_releases"):
-            if any(memory.has_delayed_releases(rep) for rep in replicas):
-                return True
-        for attr in ("granted", "selected_reserved", "shared_reserved"):
-            rows = getattr(memory, attr, None)
-            if rows and any(
-                float(value) > 0.0
-                for rep in replicas if rep < len(rows)
-                for value in rows[rep]
-            ):
-                return True
-        granted_host = getattr(memory, "granted_host", None)
-        if granted_host and any(
-            float(granted_host[rep]) > 0.0
-            for rep in replicas if rep < len(granted_host)
-        ):
+        if any(die.post_reclaim_free_hbm_headroom_bytes > die.immediate_free_hbm_headroom_bytes
+               for die in memory.resident_memory_receipt().dies if die.replica in replicas):
             return True
-        grant_readers = getattr(memory, "grant_readers", {}) or {}
-        if any(replica in replicas and bool(readers)
-               for (replica, _grant), readers in grant_readers.items()):
-            return True
-        holders = getattr(memory, "owners", {}) or {}
-        for replica, request in holders:
-            if replica not in replicas:
-                continue
-            if replica != self.replica:
+        for state in states:
+            decision = memory.admission_decision(
+                self.replica, state.request.request_id, self._minimum_request_tokens(state),
+                query_tokens=1, phase="decode" if state.computed >= state.prompt_target else "prefill",
+            )
+            if decision.get("wake_events"):
                 return True
-            if hasattr(memory, "pending_async_consumers"):
-                if memory.pending_async_consumers(replica, request):
-                    return True
-            if hasattr(memory, "is_retired") and memory.is_retired(replica, request):
+        if any(memory.has_delayed_releases(rep) for rep in replicas):
+            return True
+        if any(value > 0.0 for rows in (memory.granted, memory.selected_reserved, memory.shared_reserved)
+               for rep in replicas if rep < len(rows) for value in rows[rep]):
+            return True
+        if any(memory.granted_host[rep] > 0.0 for rep in replicas if rep < len(memory.granted_host)):
+            return True
+        if any(replica in replicas and readers
+               for (replica, _grant), readers in memory.grant_readers.items()):
+            return True
+        for replica, request in memory.owners:
+            if replica in replicas and (
+                replica != self.replica or memory.pending_async_consumers(replica, request)
+                or memory.is_retired(replica, request)
+            ):
                 return True
         return False
 
-    def grant_state(self, grants, *, stage: int = 0) -> bool:
+    def grant_state(self, grants: Iterable[Mapping[str, _MemoryField] | tuple[str, float]], *, stage: int = 0) -> bool:
         """Atomically grant actual T08 state ranges in this replica budget."""
         return self.memory.grant_batch(self.replica, grants, stage=stage)
 
-    def release_state_grants(self, names) -> float:
+    def release_state_grants(self, names: Iterable[str]) -> float:
         return self.memory.release_grants(self.replica, names)
 
-    def retain_shared_state(self, owner: str, stages, *, version: int = 0) -> bool:
+    def retain_shared_state(self, owner: str, stages: Iterable[float], *, version: int = 0) -> bool:
         return self.memory.retain_shared_pages(
             self.replica, owner, stages, version=version)
 
@@ -712,8 +723,8 @@ class Scheduler:
         return self.memory.release_shared_pages(self.replica, owner)
 
     def hold_state_consumer(self, request: str, consumer: str, *,
-                            storage: str | None = None, ranges=None,
-                            generation: int | None = None, event=None) -> bool:
+                            storage: str | None = None, ranges: _Ranges | None = None,
+                            generation: int | None = None, event: Event | LocalBoundaryToken | None = None) -> bool:
         return self.memory.hold_for_async_consumer(
             self.replica, request, consumer, storage=storage, ranges=ranges,
             generation=generation, event=event)
@@ -731,7 +742,7 @@ class Scheduler:
 
     def retire_state(self, request: str, *, force: bool = False) -> None:
         """Retire a request through T08's async-hold-aware release edge."""
-        if force and hasattr(self.memory, "force_release"):
+        if force:
             self.memory.force_release(self.replica, request)
             for state in self.states:
                 if state.request.request_id == request:
@@ -739,14 +750,14 @@ class Scheduler:
         else:
             self.memory.release(self.replica, request)
 
-    def _async_consumer_bindings(self, request: str) -> dict[str, dict]:
-        holds = getattr(self.memory, "async_consumer_holds", {}).get(
+    def _async_consumer_bindings(self, request: str) -> dict[str, dict[str, _FeedbackValue]]:
+        holds = self.memory.async_consumer_holds.get(
             (self.replica, request), {})
-        return {consumer: dict(snapshot.binding)
+        return {consumer: {name: _describe_hold(value) for name, value in snapshot.binding}
                 for consumer, snapshot in holds.items()
-                if getattr(snapshot, "binding", None)}
+                if snapshot.binding}
 
-    def feedback(self, now: float | None = None, *, include_done: bool = False) -> dict:
+    def feedback(self, now: float | None = None, *, include_done: bool = False) -> dict[str, _FeedbackValue]:
         """Bounded state/capacity snapshot for the next assembly decision.
 
         It reports committed state, the in-flight transaction and free KV
@@ -757,12 +768,12 @@ class Scheduler:
         ``include_done=True`` is available for a terminal snapshot.
         """
         in_flight = {view.request_id for view in self.in_flight}
-        owners = getattr(self.memory, "owners", {})
-        memory_live = getattr(self.memory, "live", None)
-        memory_capacity = getattr(self.memory, "capacity", None)
-        memory_granted = getattr(self.memory, "granted", None)
-        memory_selected = getattr(self.memory, "selected_reserved", None)
-        memory_shared = getattr(self.memory, "shared_reserved", None)
+        owners = self.memory.owners
+        memory_live = self.memory.live
+        memory_capacity: Sequence[Sequence[float]] = self.memory.capacity
+        memory_granted = self.memory.granted
+        memory_selected: Sequence[Sequence[float]] = self.memory.selected_reserved
+        memory_shared = self.memory.shared_reserved
         live = list(memory_live[self.replica]) if memory_live else []
         capacity = list(memory_capacity[self.replica]) if memory_capacity else []
         clock = 0.0 if now is None else float(now)
@@ -779,7 +790,7 @@ class Scheduler:
                                    for request_id in sorted(self._infeasible_ids)
                                    if request_id not in selected_ids)
         selected_ids = {state.request.request_id for state in selected_states}
-        requests = []
+        requests: list[dict[str, _FeedbackValue]] = []
         for state in selected_states:
             request_id = state.request.request_id
             if state.done:
@@ -809,17 +820,15 @@ class Scheduler:
                 "cache_bytes": float(sum(cache)),
                 "logical_cache_bytes_by_stage": [
                     float(value) for value in
-                    getattr(self.memory, "logical_owners", {}).get(
+                    self.memory.logical_owners.get(
                         (self.replica, request_id), ())],
-                "request_version": getattr(self.memory, "request_versions", {}).get(
+                "request_version": self.memory.request_versions.get(
                     (self.replica, request_id)),
                 "pending_async_consumers": list(self.memory.pending_async_consumers(
-                    self.replica, request_id)) if hasattr(
-                        self.memory, "pending_async_consumers") else [],
+                    self.replica, request_id)),
                 "async_consumer_bindings": self._async_consumer_bindings(request_id),
                 "retired": bool(self.memory.is_retired(
-                    self.replica, request_id)) if hasattr(
-                        self.memory, "is_retired") else False,
+                    self.replica, request_id)),
                 "first_token_abs_ms": state.first_token_ms,
                 "finish_ms": state.finish_ms,
                 "reason": state.reason,
@@ -838,7 +847,7 @@ class Scheduler:
             "in_flight_requests": sorted(in_flight),
             "pending_retired_requests": sorted(
                 request for replica, request in
-                getattr(self.memory, "retired_requests", ())
+                self.memory.retired_requests
                 if replica == self.replica),
             "admission": {
                 "waiting_for_release": self.last_reason == "waiting_for_release",
@@ -877,10 +886,14 @@ class Scheduler:
             },
         }
 
-    def next_runtime(self, plan: IterationPlan):
-        metadata = dict(self.case.runtime.metadata)
+    def next_runtime(self, plan: IterationPlan) -> Software:
         modes = {draft.mode for draft in self.drafts.values() if draft.mode}
-        if modes:
-            metadata["draft_mode"] = next(iter(modes))
-            metadata["draft_proposal_tokens"] = str(max(d.proposal for d in self.drafts.values()))
-        return replace(self.case.runtime, metadata=tuple(sorted(metadata.items())))
+        if not modes:
+            return self.case.runtime
+        draft_settings: tuple[tuple[str, JsonValue], ...] = (
+            ("draft_mode", min(modes)),
+            ("draft_proposal_tokens", str(max(d.proposal for d in self.drafts.values()))),
+        )
+        overridden = {name for name, _ in draft_settings}
+        retained = tuple((name, value) for name, value in self.case.runtime.metadata if name not in overridden)
+        return replace(self.case.runtime, metadata=tuple(sorted((*retained, *draft_settings), key=itemgetter(0))))

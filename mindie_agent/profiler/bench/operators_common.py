@@ -158,6 +158,10 @@ def right_aligned_causal_pairs(query_len: int, kv_len: int) -> int:
     return k * (k + 1) // 2
 
 
+def matmul_flops(m: int, k: int, n: int) -> int:
+    return 2 * m * k * n
+
+
 def attention_flops(query_key_pairs: int, heads: int, head_dim: int) -> int:
     return _ATTENTION_FLOPS_FACTOR * heads * query_key_pairs * head_dim
 
@@ -337,50 +341,103 @@ def _prepend_env_path(var_name: str, entry: str) -> None:
         os.environ[var_name] = os.pathsep.join([entry, *parts]) if parts else entry
 
 
+def _merge_env_path(existing: str, entries: Sequence[str]) -> str:
+    """Idempotently prepend ``entries`` to a colon-separated environment path value."""
+    parts = [p for p in existing.split(os.pathsep) if p] if existing else []
+    ordered: list[str] = []
+    for entry in entries:
+        if entry and entry not in ordered and entry not in parts:
+            ordered.append(entry)
+    return os.pathsep.join([*ordered, *parts])
+
+
+def _discover_custom_op_vendor_dirs() -> tuple[list[str], list[str]]:
+    """Locate custom CANN OPP vendor dirs & op_api/lib dirs via stdlib ``find_spec``."""
+    vendor_dirs: list[str] = []
+    lib_dirs: list[str] = []
+    for pkg_name, preferred_vendor in (
+        ("vllm_ascend", "custom_transformer"),
+        ("fla_npu", "fla_npu_transformer"),
+    ):
+        try:
+            spec = importlib.util.find_spec(pkg_name)
+        except TimeoutError:
+            raise
+        except (ImportError, ValueError, OSError) as exc:
+            _LOGGER.warning("Could not locate optional package %s: %s", pkg_name, str(exc))
+            continue
+        if spec is None:
+            continue
+        pkg_dirs: list[str] = []
+        if spec.submodule_search_locations:
+            pkg_dirs.extend(str(loc) for loc in spec.submodule_search_locations if loc)
+        elif spec.origin:
+            pkg_dirs.append(os.path.dirname(os.path.abspath(spec.origin)))
+        for pkg_dir in pkg_dirs:
+            for vendors_root in (
+                os.path.join(pkg_dir, "_cann_ops_custom", "vendors"),
+                os.path.join(pkg_dir, "opp", "vendors"),
+                os.path.join(pkg_dir, "vendors"),
+            ):
+                if not os.path.isdir(vendors_root):
+                    continue
+                preferred = os.path.join(vendors_root, preferred_vendor)
+                names = sorted(
+                    name
+                    for name in os.listdir(vendors_root)
+                    if os.path.isdir(os.path.join(vendors_root, name))
+                )
+                candidates = [os.path.join(vendors_root, name) for name in names]
+                if os.path.isdir(preferred) and preferred in candidates:
+                    candidates = [preferred, *[c for c in candidates if c != preferred]]
+                for vendor_path in candidates:
+                    if vendor_path not in vendor_dirs:
+                        vendor_dirs.append(vendor_path)
+                    vendor_lib = os.path.join(vendor_path, "op_api", "lib")
+                    if os.path.isdir(vendor_lib) and vendor_lib not in lib_dirs:
+                        lib_dirs.append(vendor_lib)
+    return vendor_dirs, lib_dirs
+
+
+def discover_custom_op_env_overrides(
+    base_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Build pre-exec ``ASCEND_CUSTOM_OPP_PATH`` & ``LD_LIBRARY_PATH`` overrides without importing ``torch_npu``."""
+    vendor_dirs, lib_dirs = _discover_custom_op_vendor_dirs()
+    if not vendor_dirs and not lib_dirs:
+        return {}
+    env_src = os.environ if base_env is None else base_env
+    overrides: dict[str, str] = {}
+    if vendor_dirs:
+        overrides["ASCEND_CUSTOM_OPP_PATH"] = _merge_env_path(
+            env_src.get("ASCEND_CUSTOM_OPP_PATH", ""), vendor_dirs,
+        )
+    if lib_dirs:
+        overrides["LD_LIBRARY_PATH"] = _merge_env_path(
+            env_src.get("LD_LIBRARY_PATH", ""), lib_dirs,
+        )
+    return overrides
+
+
 def _bootstrap_vllm_ascend_opp_paths_stdlib() -> bool:
     """Populate ``ASCEND_CUSTOM_OPP_PATH`` & ``LD_LIBRARY_PATH`` via ``find_spec`` without importing ``torch_npu``.
 
     ``vllm_ascend.utils`` imports ``torch_npu`` at module top level, so locating
-    ``<vllm_ascend>/_cann_ops_custom/vendors/custom_transformer`` via stdlib
-    ``importlib.util.find_spec`` ensures ``ASCEND_CUSTOM_OPP_PATH`` is set strictly
-    BEFORE ``import torch_npu`` and BEFORE ``aclInit()`` ever execute.
+    ``<vllm_ascend>/_cann_ops_custom/vendors/custom_transformer`` (and ``fla_npu``
+    vendors) via stdlib ``importlib.util.find_spec`` ensures ``ASCEND_CUSTOM_OPP_PATH``
+    is set strictly BEFORE ``import torch_npu`` and BEFORE ``aclInit()`` ever execute.
+    Avoids ``ctypes.CDLL(..., RTLD_GLOBAL)`` on ``libcust_opapi.so``, which collides
+    with CANN's own C++ static destructors (``double free or corruption (!prev)``)
+    at process exit on Ascend A5.
     """
-    try:
-        spec = importlib.util.find_spec("vllm_ascend")
-    except TimeoutError:
-        raise
-    except Exception as exc:
-        _LOGGER.warning("Could not locate the vLLM Ascend package: %s", exc)
+    vendor_dirs, lib_dirs = _discover_custom_op_vendor_dirs()
+    if not vendor_dirs and not lib_dirs:
         return False
-    if spec is None:
-        return False
-    pkg_dirs: list[str] = []
-    if spec.submodule_search_locations:
-        pkg_dirs.extend(str(loc) for loc in spec.submodule_search_locations if loc)
-    elif spec.origin:
-        pkg_dirs.append(os.path.dirname(os.path.abspath(spec.origin)))
-    found = False
-    for pkg_dir in pkg_dirs:
-        vendors_root = os.path.join(pkg_dir, "_cann_ops_custom", "vendors")
-        if not os.path.isdir(vendors_root):
-            continue
-        preferred = os.path.join(vendors_root, "custom_transformer")
-        candidates = (
-            [preferred]
-            if os.path.isdir(preferred)
-            else sorted(
-                os.path.join(vendors_root, name)
-                for name in os.listdir(vendors_root)
-                if os.path.isdir(os.path.join(vendors_root, name))
-            )
-        )
-        for vendor_path in candidates:
-            _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", vendor_path)
-            vendor_lib = os.path.join(vendor_path, "op_api", "lib")
-            if os.path.isdir(vendor_lib):
-                _prepend_env_path("LD_LIBRARY_PATH", vendor_lib)
-            found = True
-    return found
+    for vendor_path in reversed(vendor_dirs):
+        _prepend_env_path("ASCEND_CUSTOM_OPP_PATH", vendor_path)
+    for lib_dir in reversed(lib_dirs):
+        _prepend_env_path("LD_LIBRARY_PATH", lib_dir)
+    return True
 
 
 def bootstrap_vllm_ascend_custom_op_env(
@@ -465,7 +522,7 @@ def ensure_vllm_ascend_custom_ops(
     try:
         utils_mod = importlib.import_module(_VLLM_ASCEND_UTILS_MODULE)
     except ImportError as exc:
-        _LOGGER.warning("Could not load vLLM Ascend custom operators: %s", exc)
+        _LOGGER.warning("Could not load vLLM Ascend custom operators: %s", str(exc))
         return False
     boot = getattr(utils_mod, "bootstrap_custom_op_env", None)
     if callable(boot):
@@ -476,7 +533,7 @@ def ensure_vllm_ascend_custom_ops(
     except TimeoutError:
         raise
     except Exception as exc:
-        _LOGGER.warning("Could not load vLLM Ascend custom operators: %s", exc)
+        _LOGGER.warning("Could not load vLLM Ascend custom operators: %s", str(exc))
         return False
     _VLLM_ASCEND_CUSTOM_OPS_READY = True
     return True
@@ -515,7 +572,7 @@ def ensure_triton_device_properties(
     except TimeoutError:
         raise
     except Exception as exc:
-        _LOGGER.warning("Could not initialize Triton device properties: %s", exc)
+        _LOGGER.warning("Could not initialize Triton device properties: %s", str(exc))
         return False
     _TRITON_PROPS_READY = True
     return True
@@ -561,7 +618,7 @@ def _lazy_module(name: str, context: Mapping[str, Any] | None) -> Any:
     except TimeoutError:
         raise
     except Exception as exc:
-        _LOGGER.warning("Could not import optional benchmark module %s: %s", name, exc)
+        _LOGGER.warning("Could not import optional benchmark module %s: %s", name, str(exc))
         return None
 
 
@@ -792,7 +849,7 @@ def shape_evidence_problem(requested: Mapping[str, Any], actual: Mapping[str, An
 
 
 def dim_int(shape: Mapping[str, Any], key: str, default: int | None = None) -> int:
-    value = shape[key] if key in shape else default
+    value = shape.get(key, default)
     parsed = _optional_positive_int(value)
     if parsed is None:
         raise ProfilerUsageError(f"bench_dimension_invalid: {key}={value!r}")
@@ -1108,8 +1165,10 @@ def _absorbed_mla_kv_is_batch_total(
         return abs(math.log(work_flops / flops_tot)) < abs(math.log(work_flops / flops_per))
     work_bytes = _case_work_metric(case, meta_map, "work_bytes")
     if work_bytes > 0.0:
-        q_eb = element_bytes(case.get("dtype") or BFLOAT16)
-        kv_eb = element_bytes(case.get("kv_dtype") or case.get("cache_dtype") or case.get("dtype") or BFLOAT16)
+        dtype = require_declared_dtype(case)
+        q_eb = element_bytes(dtype)
+        kv_field = next((field for field in ("kv_dtype", "cache_dtype") if field in case), "dtype")
+        kv_eb = element_bytes(require_declared_dtype(case, field=kv_field))
         q_out_b = float(tokens * heads * (2 * latent + rope) * q_eb)
         kv_row_b = float((latent + rope) * kv_eb)
         bytes_tot = max(1.0, q_out_b + float(raw_kv) * kv_row_b)
@@ -1145,7 +1204,8 @@ def _active_pages_from_page_geometry(
         work_bytes = int(round(_case_work_metric(case, meta_map, "work_bytes")))
         if work_bytes > 0:
             width = dim_int(shape, "width", int(OP_CFG["attention_head_dim"]))
-            eb = element_bytes(case.get("kv_dtype") or case.get("dtype") or BFLOAT16)
+            dtype_field = "kv_dtype" if "kv_dtype" in case else "dtype"
+            eb = element_bytes(require_declared_dtype(case, field=dtype_field))
             tensor_factor = 2 if builder == "scatter_pa_kv_cache" else 1
             page_b = max(1, block_size * width * eb * tensor_factor)
             work_pages = max(1, -(-work_bytes // page_b))
@@ -1174,7 +1234,7 @@ def _active_pages_from_page_geometry(
                     int(round(pairs_per_tok * float(pool_mult) + float(max_q - 1) * 0.5)),
                 )
             else:
-                dt_name = str(case.get("dtype") or BFLOAT16).strip().lower() or BFLOAT16
+                dt_name = require_declared_dtype(case).lower()
                 eb = element_bytes(dt_name)
                 cache_eb = element_bytes(case.get("kv_dtype") or dt_name)
                 scale_eb = (
@@ -1469,8 +1529,18 @@ def resolve_nd_shape(
     return dims, actual
 
 
-def resolve_case_dtype(torch: Any, case: Mapping[str, Any], default: str = "bf16") -> Any:
-    raw = str(case.get("dtype") or default).strip() or default
+def require_declared_dtype(
+    mapping: Mapping[str, Any], *, field: str = "dtype", context: str = "benchmark_case",
+) -> str:
+    """Return a stripped non-empty dtype declaration, failing closed if absent."""
+    raw = mapping.get(field)
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{context}_missing_declared_{field}")
+    return raw.strip()
+
+
+def resolve_case_dtype(torch: Any, case: Mapping[str, Any]) -> Any:
+    raw = require_declared_dtype(case)
     resolved = torch_dtype(torch, raw)
     if resolved is None:
         raise ProfilerUsageError(f"bench_dtype_unavailable: {raw!r} is not installed")
@@ -1689,9 +1759,13 @@ def cold_ring_slot_count(
     )
     if not active:
         return 1
-    ring_plan = ctx.get("ring_plan") or (getattr(ring, "plan", None) if ring is not None else None)
+    ring_plan = ctx.get("ring_plan")
+    allocated_plan = getattr(ring, "plan", None)
+    if ring_plan is None:
+        ring_plan = allocated_plan
+    plan_fields = ring_plan if isinstance(ring_plan, Mapping) else {}
     required = int(
-        (ring_plan or {}).get("required_bytes")
+        plan_fields.get("required_bytes")
         or case.get("cold_ring_bytes")
         or OP_CFG["default_cold_ring_bytes"]
     )
@@ -1700,8 +1774,8 @@ def cold_ring_slot_count(
     slots = min(int(OP_CFG["max_ring_slots"]), slots_wanted)
     cap = int((ctx.get("budget") or {}).get("cap_bytes") or 0)
     ring_total = int(
-        (getattr(ring, "plan", None) or {}).get("total_bytes")
-        or (ring_plan or {}).get("total_bytes")
+        (allocated_plan.get("total_bytes") if isinstance(allocated_plan, Mapping) else None)
+        or plan_fields.get("total_bytes")
         or 0
     )
     ring_reserved = (
@@ -1712,8 +1786,8 @@ def cold_ring_slot_count(
             "bench_vram_budget_exceeded: single-slot working set exceeds S0 cap"
         )
     ring_single_slot = bool(
-        (ring_plan or {}).get("single_slot_fallback")
-        or (ring_plan or {}).get("explicit_l2_flush_required")
+        plan_fields.get("single_slot_fallback")
+        or plan_fields.get("explicit_l2_flush_required")
     )
     single_slot_evict = False
     if ring_single_slot or (cap > 0 and touched * 2 + ring_reserved > cap):
@@ -1743,8 +1817,11 @@ def cold_ring_slot_count(
         ctx["_single_slot_l2_flush_required"] = bool(
             ctx.get("_single_slot_l2_flush_required") or single_slot_evict
         )
-        plan_ok = bool((ring_plan or {}).get("qualified", True))
-        evict_l2 = int((ring_plan or {}).get("l2_bytes") or 0)
+        if ring_plan is None:
+            plan_ok = not single_slot_evict
+        else:
+            plan_ok = bool(plan_fields.get("qualified", False))
+        evict_l2 = int(plan_fields.get("l2_bytes") or 0)
         explicit_flush = bool(ctx.get("explicit_l2_flush"))
         if single_slot_evict:
             qualified_cov = bool(plan_ok and explicit_flush)
@@ -1880,17 +1957,31 @@ def cast_weight_nz(
     builder: str = "matmul",
     required: bool = False,
     customize_dtype: Any = None,
+    require_exact_format: bool = False,
 ) -> Any:
     """Cast weights to ``ACL_FORMAT_FRACTAL_NZ`` (29) on NPU when available."""
     cast_op = resolve_op(torch, "npu_format_cast", context=context, allow_torch_attr=False)
-    code = int((case or {}).get("format_code") or OP_CFG["nz_format_code"])
+    nz_code = int(OP_CFG["nz_format_code"])
+    code = int((case or {}).get("format_code") or nz_code)
     allow_cpu_smoke = bool((context or {}).get("allow_cpu_smoke"))
     if callable(cast_op):
         weight = materialize_contiguous_zero_offset(weight)
-        if customize_dtype is not None:
-            return cast_op(weight, code, customize_dtype=customize_dtype)
-        return cast_op(weight, code)
-    if customize_dtype is not None or (required and not allow_cpu_smoke):
+        kwargs = {"customize_dtype": customize_dtype} if customize_dtype is not None else {}
+        converted = cast_op(weight, code, **kwargs)
+        if require_exact_format and not allow_cpu_smoke:
+            get_format = require_kernel(
+                torch, case or {}, context, ("get_npu_format",),
+                builder=builder, upstream_abi="get_npu_format",
+            )
+            actual = int(get_format(converted))
+            if actual != nz_code:
+                raise_unmodeled(
+                    case or {}, builder=builder, upstream_abi="npu_format_cast",
+                    reason=f"weight_format_mismatch:required={nz_code}:realized={actual}",
+                    context=context,
+                )
+        return converted
+    if require_exact_format or customize_dtype is not None or (required and not allow_cpu_smoke):
         raise_unmodeled(
             case or {},
             builder=builder,
@@ -1999,10 +2090,10 @@ __all__ = [
     "UNMODELED_HINT_SCHEMA", "UnmodeledCapabilityError",
     "bootstrap_vllm_ascend_custom_op_env", "capture_untimed_dispatch_receipt", "cast_weight_nz",
     "causal_attention_pairs", "charge_alloc_bytes", "cold_ring_slot_count", "device_of", "device_values",
-    "dim_int", "dims_2d", "element_bytes",
+    "dim_int", "dims_2d", "discover_custom_op_env_overrides", "element_bytes",
     "ensure_triton_device_properties", "ensure_vllm_ascend_custom_ops", "extract_realized_tensor_descriptors",
     "has_npu_surface", "materialize_contiguous_zero_offset", "ones", "raise_unmodeled", "randn",
-    "record_actual_shape", "require_kernel",
+    "record_actual_shape", "require_declared_dtype", "require_kernel",
     "require_npu_surface", "resolve_case_dtype", "resolve_head_count", "resolve_indexer_head_dims",
     "resolve_kv_block_size", "resolve_kv_sequence_geometry", "resolve_nd_shape",
     "resolve_npu_dtype", "resolve_op", "resolve_stride_dims",

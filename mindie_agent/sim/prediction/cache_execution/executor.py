@@ -18,13 +18,20 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Mapping
 
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import PlainJsonValue
 
-from ..cache_path import CacheState
-from ..engine import Engine, Event
+from ..cache_path import (
+    CacheState,
+    SpeculativeSlot,
+    SpeculativeTreeCommit,
+    SpeculativeTreeCommitResult,
+    commit_speculative_tree,
+)
+from ..engine import Allocation, Engine, Event
 from .operation import CacheAccessOperation
 from .requests import CacheAccessBinding, CacheAccessRequest
 
@@ -42,7 +49,7 @@ class CacheExecution:
 
     _RECEIPT_LIMIT = 256
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         # Unique launch key -> operation. Labels are indexes, never the
         # identity of a receipt; a held receipt therefore outlives re-execution.
         self._operations: dict[str, CacheAccessOperation] = {}
@@ -50,22 +57,25 @@ class CacheExecution:
         self._order: deque[str] = deque()
         self._occurrence_sequence = 0
 
-    def _adopt_runtime(self, engine: Engine) -> None:
-        """Claim the one runtime cache domain when that root is available.
+    @staticmethod
+    def commit_speculative_tree(
+        live: tuple[SpeculativeSlot, ...], commit: SpeculativeTreeCommit,
+    ) -> SpeculativeTreeCommitResult:
+        """Publish the surviving slot inventory and the physical gather receipt."""
+        return commit_speculative_tree(live, commit)
 
-        The new causal Engine exposes ``cache_domains``; the still-public legacy
-        Engine object in this parallel construction window does not.  No
-        execution path is selected here: cache math is identical, only the
-        owner of the mutable residency root is recorded when it exists.
+    def _adopt_runtime(self, engine: Engine) -> None:
+        """Claim the cache domain on the runtime that owns it.
+
+        A quiescent cache can move between execution runtimes.
         """
-        if getattr(engine, "cache_domains", None) is not None:
-            if (self.state.runtime_uid is not None
-                    and self.state.runtime_uid != getattr(engine, "uid", None)
-                    and not self.state._inflight
-                    and self.state._pending_writeback is None
-                    and all(op.closed for op in self._operations.values())):
-                self.state.runtime_uid = None
-            self.state.bind_runtime(engine)
+        if (self.state.runtime_uid is not None
+                and self.state.runtime_uid != engine.uid
+                and not self.state._inflight
+                and self.state._pending_writeback is None
+                and all(op.closed for op in self._operations.values())):
+            self.state.runtime_uid = None
+        self.state.bind_runtime(engine)
 
     def _register(self, operation: CacheAccessOperation) -> None:
         key = operation.launch_key
@@ -123,16 +133,13 @@ class CacheExecution:
         if operation is None:
             return False
         key = operation.launch_key
+        self._order.remove(key)
         self._operations.pop(key, None)
         keys = self._labels.get(operation.launch_name, [])
         if key in keys:
             keys.remove(key)
             if not keys:
                 self._labels.pop(operation.launch_name, None)
-        try:
-            self._order.remove(key)
-        except ValueError:
-            pass
         return True
 
     def access(self, request: CacheAccessRequest, engine: Engine, name: str,
@@ -227,10 +234,11 @@ class CacheExecution:
     def state_access(self, request: CacheAccessRequest, *, occurrence: str,
                      storage: str | None = None, request_id: str = "",
                      stage: int = 0, layer: int = 0, rank: int | None = None,
-                     scope: str = "target", state_version=None, source=None,
-                     reader=None, grant=None, decision=None,
-                     last_use=None, binding: CacheAccessBinding | None = None
-                     ) -> dict:
+                     scope: str = "target", state_version: int | str | None = None, source: Event | None = None,
+                     reader: Event | str | None = None, grant: Allocation | str | None = None,
+                     decision: str | None = None, last_use: Event | str | None = None,
+                     binding: CacheAccessBinding | None = None
+                     ) -> dict[str, PlainJsonValue | Event | Allocation]:
         """Project a request onto the existing SERVICE state-access fields.
 
         A runtime binding dereferences the actual immutable occurrence receipt.
@@ -298,8 +306,13 @@ class CacheExecution:
                           if binding and binding.last_use is not None
                           else last_use)
         output_actual = bool(binding and binding.output_actual)
-        staging = binding.staging if binding else None
-        gaps = []
+        staging: PlainJsonValue = None
+        if binding and binding.staging:
+            staging = {
+                "name": binding.staging["name"], "pool": binding.staging["pool"],
+                "size": binding.staging["size"],
+            }
+        gaps: list[PlainJsonValue] = []
         if binding is None:
             gaps.append("runtime_binding_not_established")
         if not output_actual:
@@ -314,6 +327,8 @@ class CacheExecution:
                          else (request_id or request.identity))
         line_segments = summary.line_segments
         byte_segments = summary.byte_segments
+        span: list[PlainJsonValue]
+        byte_span: list[PlainJsonValue]
         if summary.ranges_complete:
             span = [[start, count] for start, count in summary.line_ranges]
             byte_span = [[start, count] for start, count in summary.byte_ranges]
@@ -368,12 +383,15 @@ class CacheExecution:
         self._adopt_runtime(engine)
         complete = engine.future(name + ":complete")
 
-        def begin(_):
+        def resolve(_: Event) -> None:
+            engine.resolve(complete)
+
+        def begin(_: Event) -> None:
             plan = self.state.flush()
             done = plan.start(engine, name, _ready_task,
                               hbm_resource=self.hbm_resource, owner=owner)
             engine.submit(name + ":join", after=(done,),
-                          on_complete=lambda _: engine.resolve(complete),
+                          on_complete=resolve,
                           owner=owner)
 
         _ready_task = engine.submit(name + ":ready", after=(ready,),

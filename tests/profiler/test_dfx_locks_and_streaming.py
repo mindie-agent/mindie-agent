@@ -21,19 +21,21 @@
 from __future__ import annotations
 
 import ast
-import errno
 import importlib.util
 import io
 import json
+import math
 import os
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from mindie_agent.core.dfx_trace import parse_dfx_trace_sentinel
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.profiler.analyze import analyze_windows
 from mindie_agent.profiler.bench import (
     abi as bench_abi,
@@ -47,10 +49,15 @@ from mindie_agent.profiler.bench import (
     timing as bench_timing,
 )
 from mindie_agent.profiler.capture import cann_abi
+from mindie_agent.profiler.sources import _dfx_trace, sources_trace_stream, storage_locks
 from mindie_agent.profiler.sources import events as events_mod
-from mindie_agent.profiler.sources import sources_trace_stream, storage_locks
 from mindie_agent.profiler.sources import sql as sql_mod
-from mindie_agent.profiler.sources.events import ProfilerQueryError, ProfilerSchemaError, Window
+from mindie_agent.profiler.sources.events import (
+    ProfilerQueryError,
+    ProfilerSchemaError,
+    ProfilerUsageError,
+    Window,
+)
 from tests.profiler.test_profiler_core import RANK0_ID, build_run
 
 analyze_mod = importlib.import_module('mindie_agent.profiler.analyze.analyze')
@@ -64,7 +71,11 @@ import sys
 from pathlib import Path
 from mindie_agent.profiler.sources.storage_locks import exclusive_lock
 
-with exclusive_lock(Path(sys.argv[1]), blocking=True, require_os=True):
+path = Path(sys.argv[1])
+path.parent.mkdir(parents=True, exist_ok=True)
+with exclusive_lock(path, blocking=True, require_os=True) as acquired:
+    if not acquired:
+        raise RuntimeError(f"could not lock {path}")
     print("LOCKED", flush=True)
     sys.stdin.readline()
 """
@@ -270,26 +281,26 @@ def test_storage_locks_zero_raw_kill0_and_process_exited():
     assert storage_locks.process_exited(child.pid) is True
 
 
-def test_exclusive_lock_never_yields_true_on_os_error(tmp_path, monkeypatch):
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX flock on a closed descriptor")
+def test_exclusive_lock_never_yields_true_on_os_error(tmp_path):
     lock_file = tmp_path / ".test.lock"
+    lock_file.mkdir()
+    regular_file = tmp_path / "regular"
+    regular_file.touch()
 
-    def deny_open(*_args, **_kwargs):
-        raise PermissionError(errno.EACCES, "denied")
+    _dfx_trace.reset()
+    for path in (lock_file, regular_file / ".lock"):
+        for require_os in (False, True):
+            with storage_locks.exclusive_lock(path, blocking=True, require_os=require_os) as locked:
+                assert locked is False
 
-    monkeypatch.setattr(storage_locks.os, "open", deny_open)
-    for require_os in (False, True):
-        with storage_locks.exclusive_lock(lock_file, blocking=True, require_os=require_os) as locked:
-            assert locked is False, "exclusive_lock must NEVER yield True when os.open fails"
-
-    monkeypatch.undo()
-
-    def fail_os_lock(*_args, **_kwargs):
-        raise OSError(errno.ENOLCK, "no locks available")
-
-    monkeypatch.setattr(storage_locks, "_os_lock", fail_os_lock)
-    for require_os in (False, True):
-        with storage_locks.exclusive_lock(lock_file, blocking=True, require_os=require_os) as locked:
-            assert locked is False, "exclusive_lock must NEVER yield True when _os_lock fails"
+    fd = os.open(regular_file, os.O_RDWR)
+    os.close(fd)
+    assert storage_locks.try_lock_fd(fd) is False
+    reasons = _dfx_trace.get_state()["degraded_reasons"]
+    assert any("lock_open_failed" in reason and "IsADirectoryError" in reason for reason in reasons)
+    assert any("lock_open_failed" in reason and "NotADirectoryError" in reason for reason in reasons)
+    assert any("lock_fd_acquire_failed" in reason and "Bad file descriptor" in reason for reason in reasons)
 
 
 def test_exclusive_lock_bounded_timeout_and_nonblocking_contention(tmp_path, monkeypatch):
@@ -320,10 +331,9 @@ def test_exclusive_lock_bounded_timeout_and_nonblocking_contention(tmp_path, mon
         _stop_lock_holder(holder)
 
 
-def test_campaign_store_and_cann_abi_enforce_bounded_os_lock_and_host_exec(tmp_path, monkeypatch):
+@pytest.mark.skipif(sys.platform != "linux", reason="CANN shim compilation requires Linux")
+def test_campaign_store_and_cann_abi_enforce_bounded_os_lock_and_host_exec(tmp_path):
     from mindie_agent.profiler.sources.events import ProfilerLockTimeoutError
-
-    monkeypatch.setattr(sys, "platform", "linux")
 
     # Overlap O3: cann_abi must not invoke subprocess.run directly
     cann_src = (SRC_PROFILER / "capture" / "cann_abi.py").read_text(encoding="utf-8")
@@ -365,24 +375,24 @@ def test_campaign_store_and_cann_abi_enforce_bounded_os_lock_and_host_exec(tmp_p
     cache.mkdir()
     build_lock = cache / cann_abi._BUILD_LOCK_NAME
     install = cann_abi.Cann9Installation(
-        cann_root=Path("/opt/fake-cann"),
-        arch_dir=Path("/opt/fake-cann/aarch64-linux"),
+        cann_root=(tmp_path / "cann"),
+        arch_dir=(tmp_path / "cann/aarch64-linux"),
         arch="aarch64",
         version="9.0.0",
         major_version=9,
         minor_version=0,
-        innerversion="fake",
-        acl_include_dir=Path("/opt/fake-cann/aarch64-linux/include"),
-        mspti_include_dir=Path("/opt/fake-cann/tools/mspti/include"),
-        libascendcl_so=Path("/opt/fake-cann/aarch64-linux/lib64/libascendcl.so"),
-        libmsprofiler_so=Path("/opt/fake-cann/aarch64-linux/lib64/libmsprofiler.so"),
-        libmspti_so=Path("/opt/fake-cann/tools/mspti/lib64/libmspti.so"),
-        msprof_bin=Path("/opt/fake-cann/tools/profiler/bin/msprof"),
+        innerversion="test-sdk",
+        acl_include_dir=(tmp_path / "cann/aarch64-linux/include"),
+        mspti_include_dir=(tmp_path / "cann/tools/mspti/include"),
+        libascendcl_so=(tmp_path / "cann/aarch64-linux/lib64/libascendcl.so"),
+        libmsprofiler_so=(tmp_path / "cann/aarch64-linux/lib64/libmsprofiler.so"),
+        libmspti_so=(tmp_path / "cann/tools/mspti/lib64/libmspti.so"),
+        msprof_bin=(tmp_path / "cann/tools/profiler/bin/msprof"),
     )
     holder2 = _spawn_lock_holder(build_lock)
     try:
         with pytest.raises(ProfilerLockTimeoutError):
-            cann_abi.ensure_capture_shim_binary(install, cache_root=cache, timeout_s=0.08)
+            cann_abi.ensure_capture_shim_binary(install, cache_root=cache, timeout_s=2, lock_timeout_s=0.08, compiler=sys.executable)
     finally:
         _stop_lock_holder(holder2)
 
@@ -390,6 +400,21 @@ def test_campaign_store_and_cann_abi_enforce_bounded_os_lock_and_host_exec(tmp_p
 # ---------------------------------------------------------------------------
 # 3. PROF-P0-03: analyze Loud Fail, degraded fields, CLI exit split
 # ---------------------------------------------------------------------------
+
+
+def _rank0_database(root: Path) -> Path:
+    return root / RANK0_ID / "ASCEND_PROFILER_OUTPUT" / "ascend_pytorch_profiler_0.db"
+
+
+def _corrupt_btree_page(db: Path, page: int, page_size: int) -> None:
+    # A SQLite b-tree starts with a one-byte page type. Leave the rest of the
+    # database intact so failures occur only when the reader touches this tree.
+    with db.open("r+b") as stream:
+        stream.seek((page - 1) * page_size + (100 if page == 1 else 0))
+        page_type = stream.read(1)
+        assert page_type == b"\x0d"  # The fixture table fits on one leaf page.
+        stream.seek(-1, os.SEEK_CUR)
+        stream.write(b"\x00")
 
 
 def test_analyze_cli_loud_fail_empty_windows_timeout_and_sentinel(tmp_path, monkeypatch, capsys):
@@ -504,33 +529,59 @@ def test_analyze_cli_loud_fail_empty_windows_timeout_and_sentinel(tmp_path, monk
     assert partial_sentinel["degraded"] is True
     assert partial_sentinel["profiler_integrity"]["kernels_parsed"] > 0
 
-    # query_timeout limitation in report -> Loud Fail exit 1
-    fake_timeout_report = dict(ok_report)
-    fake_timeout_report["limitations"] = [
-        {"code": "query_timeout", "scope": "rank_0", "detail": "timed out", "severity": "high"}
-    ]
-    monkeypatch.setattr(analyze_mod, "analyze_profile", lambda *_a, **_kw: fake_timeout_report)
-    rc_to = cli_main.main(["analyze", "--root", str(root), "--full-range", "--full-report"])
-    cap_to = capsys.readouterr()
+# A bounded scan that exceeds the SQLite VM deadline must fail loudly.
+    timed = _rank0_database(root)
+    with closing(sqlite3.connect(timed)) as con, con:
+        con.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2000000) "
+            "INSERT INTO TASK (globalTaskId,startNs,endNs,deviceId) SELECT 100+i,1000,2000,0 FROM n"
+        )
+    monkeypatch.setenv("MINDIE_DFX_OP_ID", "op-analyze-timeout")
+    rc_to = cli_main.main([
+        "analyze", "--root", str(root), "--rank", RANK0_ID, "--window", "0:60",
+        "--query-timeout-s", "0.001", "--full-report",
+    ])
+    captured_to = capsys.readouterr()
     assert rc_to == 1
-    assert json.loads(cap_to.out)["schema_version"] == ok_report["schema_version"]
+    assert captured_to.out == ""
+    timeout_doc = json.loads(captured_to.err.splitlines()[0])
+    assert timeout_doc["schema"] == "mindie-child-error/1"
+    assert "query exceeded" in timeout_doc["message"]
+    timeout_trace = parse_dfx_trace_sentinel(captured_to.err)
+    assert timeout_trace["op_id"] == "op-analyze-timeout"
+    assert timeout_trace["exit_code"] == 1
+    assert timeout_trace["degraded"] is True
 
 
-def test_analyze_elevates_collective_readiness_failure_to_degraded(tmp_path, monkeypatch):
+def test_analyze_elevates_collective_readiness_failure_to_degraded(tmp_path):
     root = build_run(tmp_path)
-    from mindie_agent.profiler.analyze import collective_readiness
+    db = _rank0_database(root)
+    with closing(sqlite3.connect(db)) as con, con:
+        con.executescript(
+            "CREATE TABLE ENUM_HCCL_TRANSPORT_TYPE(id INTEGER PRIMARY KEY, name TEXT);"
+            "INSERT INTO ENUM_HCCL_TRANSPORT_TYPE VALUES(1, 'HCCS');"
+        )
+        page, = con.execute(
+            "SELECT rootpage FROM sqlite_master WHERE name='ENUM_HCCL_TRANSPORT_TYPE'"
+        ).fetchone()
+        size, = con.execute("PRAGMA page_size").fetchone()
+    _corrupt_btree_page(db, page, size)
 
-    def boom(*_args, **_kwargs):
-        raise ProfilerQueryError("readiness db locked")
-
-    monkeypatch.setattr(collective_readiness, "read_collective_readiness", boom)
     report = analyze_mod.analyze_profile(
         root,
         ranks=[RANK0_ID],
         windows=[Window(start_ns=0, end_ns=60_000, step=4, label="step_4")],
     )
+    window, = report["window_accounting"]
+    assert window["rank_id"] == RANK0_ID
+    assert window["observed_event_span_ms"] > 0
     assert report["degraded"] is True
     assert any(item["code"] == "collective_readiness_failed" for item in report["degraded_reasons"])
+    readiness = report["collective_readiness"]
+    assert readiness["status"] == "error"
+    assert readiness["error_type"] == "ProfilerQueryError"
+    assert "malformed" in readiness["error"]
+    assert readiness["calls"] == []
 
 
 def test_cli_exit_code_split_and_child_error_json(tmp_path, monkeypatch, capsys):
@@ -548,30 +599,33 @@ def test_cli_exit_code_split_and_child_error_json(tmp_path, monkeypatch, capsys)
     assert err_json["op_id"] == "op-err-split"
     assert "explicit" in err_json["message"]
 
-    # Query/Lock/Schema/OS errors -> exit 1 + mindie-child-error/1 JSON + sentinel
-    from mindie_agent.profiler.sources.events import ProfilerLockTimeoutError
-
-    for exc_factory in (
-        lambda: ProfilerQueryError("row limit exceeded"),
-        lambda: ProfilerSchemaError("corrupt schema"),
-        lambda: ProfilerLockTimeoutError("lock timeout"),
-        lambda: OSError(errno.EIO, "disk io error"),
-    ):
-        monkeypatch.setattr(
-            cli_main,
-            "_run_analyze",
-            lambda _rest, _make=exc_factory: (_ for _ in ()).throw(_make()),
-        )
-        rc_fail = cli_main.main(["analyze", "--root", str(tmp_path)])
+# Real query-budget, schema, filesystem and lock errors all use exit 1.
+    root = tmp_path / "run"
+    db = _rank0_database(root)
+    bad_root = tmp_path / "broken"
+    bad_db = _rank0_database(bad_root)
+    bad_db.parent.mkdir(parents=True)
+    bad_db.write_bytes(b"invalid SQLite file")
+    blocker = tmp_path / "not-a-directory"
+    blocker.touch()
+    cases = [
+        (["sql", "--db", str(db), "--query", "SELECT startNs FROM TASK", "--limit", "1"], "1-row limit"),
+        (["analyze", "--root", str(bad_root), "--full-range"], "not a database"),
+        (["analyze", "--root", str(root), "--rank", RANK0_ID, "--full-range",
+          "--output", str(blocker / "report.json")], "filesystem error"),
+    ]
+    for argv, message in cases:
+        rc_fail = cli_main.main(argv)
         err_fail = capsys.readouterr().err
-        assert rc_fail == 1
-        lines = [ln for ln in err_fail.splitlines() if ln.strip()]
-        doc = json.loads(lines[0])
+        assert rc_fail == 1, (argv, err_fail)
+        doc = json.loads(err_fail.splitlines()[0])
         assert doc["schema"] == "mindie-child-error/1"
         assert doc["exit_code"] == 1
         assert doc["op_id"] == "op-err-split"
+        assert message in doc["message"]
         sentinel = parse_dfx_trace_sentinel(err_fail)
-        assert sentinel is not None and sentinel["exit_code"] == 1
+        assert sentinel["exit_code"] == 1
+        assert sentinel["degraded"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -580,40 +634,44 @@ def test_cli_exit_code_split_and_child_error_json(tmp_path, monkeypatch, capsys)
 
 
 def test_bench_timing_stream_isolation_failure_raises_no_silent_fallback():
-    sentinel_stream = object()
-
-    class BrokenNpu:
-        def Event(self, enable_timing=False):
-            return SimpleNamespace()
-
-        def Stream(self):
-            raise RuntimeError("aclrtCreateStream failed")
-
-        def current_stream(self):
-            return sentinel_stream
-
-        def stream(self, _s):
-            raise RuntimeError("aclrtSetStream failed")
-
-    runtime = bench_timing.TorchTimingRuntime(SimpleNamespace(npu=BrokenNpu()))
-    with pytest.raises(ProfilerQueryError, match="npu_stream_isolation_failed"):
+    # With no runtime, stream operations must fail even for explicit CPU smoke.
+    runtime = bench_timing.TorchTimingRuntime(None)
+    assert runtime.available is False
+    assert runtime.current_stream() is None
+    with pytest.raises(ProfilerUsageError, match="bench_host_fallback_forbidden"):
+        runtime.require_device_timing()
+    with pytest.raises(ProfilerQueryError, match=r"npu_stream_isolation_failed: torch\.npu\.Stream"):
         runtime.new_stream()
+    with pytest.raises(ProfilerQueryError, match=r"npu_stream_isolation_failed: torch\.npu\.stream"):
+        runtime.stream_context("npu:0")
+
+    cpu_smoke = bench_timing.TorchTimingRuntime(None, allow_cpu_smoke=True)
+    assert cpu_smoke.require_device_timing() is None
+    assert cpu_smoke.source == "perf_counter_host_fallback"
     with pytest.raises(ProfilerQueryError, match="npu_stream_isolation_failed"):
-        runtime.stream_context(sentinel_stream)
+        cpu_smoke.new_stream()
 
-    # S2A P1-4: missing Stream or missing stream() context API MUST raise ProfilerQueryError (never fall back).
-    class EventOnlyNpu:
-        def Event(self, enable_timing=False):
-            return SimpleNamespace()
 
-        def current_stream(self):
-            return sentinel_stream
+@pytest.mark.live_npu
+def test_bench_timing_isolates_a_real_npu_stream():
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch_npu")
 
-    event_only_rt = bench_timing.TorchTimingRuntime(SimpleNamespace(npu=EventOnlyNpu()))
-    with pytest.raises(ProfilerQueryError, match="torch\\.npu\\.Stream"):
-        event_only_rt.new_stream()
-    with pytest.raises(ProfilerQueryError, match="torch\\.npu\\.stream"):
-        event_only_rt.stream_context(sentinel_stream)
+    torch.npu.set_device(int(os.environ.get("LOCAL_RANK", "0")))
+    runtime = bench_timing.TorchTimingRuntime(torch)
+    runtime.require_device_timing()
+    original = runtime.current_stream()
+    isolated = runtime.new_stream()
+    assert isolated != original
+    with runtime.stream_context(isolated):
+        assert runtime.current_stream() == isolated
+        start, end = runtime.new_event(), runtime.new_event()
+        runtime.record(start, isolated)
+        assert torch.add(torch.ones(1, device="npu"), 1).item() == 2
+        runtime.record(end, isolated)
+        runtime.synchronize_event(end)
+        assert start.elapsed_time(end) >= 0
+    assert runtime.current_stream() == original
 
 
 # ---------------------------------------------------------------------------
@@ -621,114 +679,121 @@ def test_bench_timing_stream_isolation_failure_raises_no_silent_fallback():
 # ---------------------------------------------------------------------------
 
 
-def test_bench_abi_records_import_and_schema_errors_and_never_hardcodes_ok(monkeypatch):
-    class FakeNpu:
-        def set_device(self, _ordinal):
-            return None
-
-        def get_device_properties(self, _ordinal):
-            return SimpleNamespace(
-                name="Ascend910B4",
-                cube_core_num=24,
-                vector_core_num=48,
-                clock_rate=1800,
-                total_memory=64 * bench_abi.GIB,
-                l2_cache_size=96 * bench_abi.MIB,
-            )
-
-        def mem_get_info(self):
-            return (24 * bench_abi.GIB, 64 * bench_abi.GIB)
-
-    class BrokenOverload:
-        @property
-        def _schema(self):
-            raise RuntimeError("C++ schema lookup segfault guard")
-
-    class BrokenPacket:
-        def overloads(self):
-            return ["default"]
-
-        default = BrokenOverload()
-
-    fake_npu = FakeNpu()
-    fake_torch = SimpleNamespace(
-        __version__="2.6.0",
-        npu=fake_npu,
-        ops=SimpleNamespace(npu=SimpleNamespace(npu_quant_matmul=BrokenPacket())),
+def test_bench_abi_records_import_and_schema_errors_and_never_hardcodes_ok(tmp_path):
+    # Python's real native loader rejects a malformed optional-runtime library.
+    library = tmp_path / "libascend_runtime.so"
+    library.write_bytes(b"invalid shared object")
+    (tmp_path / "torch.py").write_text(
+        "import ctypes\nfrom pathlib import Path\n"
+        "ctypes.CDLL(str(Path(__file__).with_name('libascend_runtime.so')))\n",
+        encoding="utf-8",
     )
+    cli = run_owned(ProcessSpec(
+        argv=(sys.executable, "-B", "-m", "mindie_agent.profiler.bench.abi"),
+        deadline=Deadline.from_timeout(5),
+        cwd=REPO_ROOT,
+        env_overrides=(("PYTHONPATH", os.pathsep.join((str(tmp_path), str(REPO_ROOT)))),),
+    ))
+    assert cli.exit_code == bench_abi._EXIT_UNAVAILABLE, cli
+    unavailable = json.loads(cli.stdout)
+    assert unavailable["schema"] == bench_abi.ABI_SCHEMA
+    assert unavailable["status"] == "torch_npu_unavailable"
+    assert library.name in unavailable["reason"]
 
-    real_import = bench_abi.importlib.import_module
+    operators = bench_abi.inspect_operator_schemas({})
+    assert operators["abi_errors"] == []
+    assert operators["available"] == []
+    assert "npu_quant_matmul" in operators["unavailable"]
+    mismatch = bench_abi.run_numeric_canary("vector_add_unit", lambda: math.fsum((1, 1)), 3)
+    assert mismatch["name"] == "vector_add_unit"
+    assert mismatch["status"] == "mismatch"
+    assert mismatch["actual"] == 2.0
+    assert mismatch["expected"] == 3
+    summary = bench_abi.collect_abi_summary(operators=operators, canaries=[mismatch])
+    assert summary["status"] == "degraded"
+    assert summary["degraded"] is True
+    assert summary["failed_canaries"] == 1
+    assert summary["abi_error_count"] == 0
 
-    def fake_import(name, *args, **kwargs):
-        if name == "vllm_ascend":
-            raise ImportError("libhccl.so: undefined symbol: foo")
-        if name in {"fla_npu", "flash_attn_npu", "vllm_ascend.platform"}:
-            raise ModuleNotFoundError(f"No module named {name!r}")
-        return real_import(name, *args, **kwargs)
 
-    monkeypatch.setattr(bench_abi.importlib, "import_module", fake_import)
-    receipt = bench_abi.build_abi_receipt(
-        environ={bench_abi.LOCAL_RANK_ENV: "0"},
-        torch=fake_torch,
-        torch_npu=fake_npu,
-        resolver=lambda _ord: 0,
+def test_bench_abi_handles_incomplete_and_unregistered_dispatcher_schemas(monkeypatch):
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    torch = pytest.importorskip("torch")
+
+    library = torch.library.Library("mindie_shard_abi", "DEF")
+    try:
+        library.define("npu_quant_matmul(Tensor x, Tensor w) -> Tensor")
+        namespace = torch.ops.mindie_shard_abi
+        operators = bench_abi.inspect_operator_schemas({"npu": namespace})
+    finally:
+        library._destroy()
+    target, = [row for row in operators["targets"] if row["key"] == "npu_quant_matmul"]
+    assert target["available"] is True
+    assert target["overloads"] == ["default"]
+    assert target["missing_arguments"] == ["per_token_scale"]
+    assert bench_abi.collect_abi_summary(operators=operators)["abi_error_count"] == 1
+
+    # Removing the native registration leaves an already resolved packet
+    # in the Python namespace until the library completes its cleanup.
+    library = torch.library.Library("mindie_shard_retired_abi", "DEF")
+    try:
+        library.define("npu_quant_matmul(Tensor x, Tensor w) -> Tensor")
+        retired = torch.ops.mindie_shard_retired_abi
+        assert retired.npu_quant_matmul.overloads() == ["default"]
+        library.m.reset()
+        unreadable = bench_abi.inspect_operator_schemas({"npu": retired})
+        error, = unreadable["abi_errors"]
+        assert error["target"] == "npu_quant_matmul.default"
+        assert error["stage"] == "schema"
+        assert "default" in error["reason"]
+        canaries = bench_abi._canaries(None, unreadable)
+        failed, = [row for row in canaries if row["name"] == "schema:npu_quant_matmul"]
+        assert failed == {
+            "name": "schema:npu_quant_matmul", "status": "failed", "reason": "schema_query_failed",
+        }
+        summary = bench_abi.collect_abi_summary(operators=unreadable, canaries=canaries)
+        assert summary["status"] == "degraded"
+        assert summary["failed_canaries"] == 1
+    finally:
+        library._destroy()
+
+    absent = bench_abi.inspect_operator_schemas({"npu": retired})
+    assert "npu_quant_matmul" in absent["unavailable"]
+    assert absent["abi_errors"] == []
+
+    # CUDA memory discovery really fails for the CPU test runtime.
+    memory = bench_abi.measure_memory(torch.cuda)
+    assert memory["measured"] is False
+    assert memory["free_bytes"] is None
+    assert memory["total_bytes"] is None
+    assert memory["missing"] == [memory["error"]]
+
+
+@pytest.mark.live_npu
+def test_bench_abi_inspects_real_npu_runtime_and_reports_a_broken_optional_import(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    torch_npu = pytest.importorskip("torch_npu")
+
+    optional = tmp_path / "flash_attn_npu.py"
+    optional.write_text(
+        "import ctypes\nfrom pathlib import Path\n"
+        "ctypes.CDLL(str(Path(__file__).with_name('libmissing_flash_attention.so')))\n",
+        encoding="utf-8",
     )
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    env = {**os.environ, "LOCAL_RANK": os.environ.get("LOCAL_RANK", "0")}
+    receipt = bench_abi.build_abi_receipt(environ=env, torch=torch, torch_npu=torch_npu)
     assert receipt["status"] == "degraded"
     assert receipt["degraded"] is True
-    targets = {item["target"] for item in receipt["abi_errors"]}
-    assert "vllm_ascend" in targets
-    assert "npu_quant_matmul.default" in targets
-
-    # S2A P1-5: mem_get_info failure and numerical canary mismatch MUST flip status='degraded' + abi_errors.
-    def fake_import_absent_opt(name, *args, **kwargs):
-        if name in {"vllm_ascend", "fla_npu", "flash_attn_npu", "vllm_ascend.platform"}:
-            raise ModuleNotFoundError(f"No module named {name!r}")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(bench_abi.importlib, "import_module", fake_import_absent_opt)
-
-    class FailingMemNpu(FakeNpu):
-        def mem_get_info(self):
-            raise RuntimeError("aclrtGetMemInfo error 507018")
-
-    fail_mem_npu = FailingMemNpu()
-    mem_receipt = bench_abi.build_abi_receipt(
-        environ={bench_abi.LOCAL_RANK_ENV: "0"},
-        torch=SimpleNamespace(__version__="2.6.0", npu=fail_mem_npu, ops=SimpleNamespace(npu=SimpleNamespace())),
-        torch_npu=fail_mem_npu,
-        resolver=lambda _ord: 0,
-    )
-    assert mem_receipt["status"] == "degraded"
-    assert mem_receipt["degraded"] is True
-    assert any(item["target"] == "mem_get_info" for item in mem_receipt["abi_errors"])
-
-    # Numerical canary mismatch also flips status='degraded' while absent optional ops stay non-errors.
-    class _Scalar:
-        def __init__(self, v):
-            self._v = v
-
-        def item(self):
-            return self._v
-
-    healthy_npu = FakeNpu()
-    mismatch_torch = SimpleNamespace(
-        __version__="2.6.0",
-        npu=healthy_npu,
-        float32="float32",
-        ones=lambda *_a, **_kw: _Scalar(1.0),
-        add=lambda _a, _b: _Scalar(99.0),
-        ops=SimpleNamespace(npu=SimpleNamespace()),
-    )
-    canary_receipt = bench_abi.build_abi_receipt(
-        environ={bench_abi.LOCAL_RANK_ENV: "0"},
-        torch=mismatch_torch,
-        torch_npu=healthy_npu,
-        resolver=lambda _ord: 0,
-    )
-    assert canary_receipt["status"] == "degraded"
-    assert canary_receipt["degraded"] is True
-    assert any(item["target"] == "canary:vector_add_unit" for item in canary_receipt["abi_errors"])
-    assert not any("schema:" in item["target"] for item in canary_receipt["abi_errors"])
+    assert receipt["optional_imports"]["flash_attn_npu"]["status"] == "error"
+    assert any(item["target"] == "flash_attn_npu" and item["stage"] == "import"
+               for item in receipt["abi_errors"])
+    assert receipt["device_facts"]["memory"]["measured"] is True
+    assert receipt["device_facts"]["memory"]["total_bytes"] > 0
+    vector_add, = [row for row in receipt["canaries"] if row["name"] == "vector_add_unit"]
+    assert vector_add["status"] == "ok"
+    assert vector_add["actual"] == vector_add["expected"] == 2.0
 
 
 # ---------------------------------------------------------------------------
@@ -784,83 +849,65 @@ def test_trace_stream_rejects_corruption_without_legacy_replay(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_sql_string_ids_map_loud_fails_on_corrupt_db_and_empty_when_absent():
-    # Absent STRING_IDS -> {}
-    con = sqlite3.connect(":memory:")
-    try:
+def test_sql_string_ids_map_loud_fails_on_corrupt_db_and_empty_when_absent(tmp_path):
+    db = tmp_path / "capture.db"
+    with closing(sqlite3.connect(db)) as con, con:
         con.execute("CREATE TABLE TASK (startNs INTEGER)")
         assert sql_mod.string_ids_map(con) == {}
-    finally:
-        con.close()
+        con.execute("CREATE TABLE STRING_IDS (id INTEGER PRIMARY KEY, value TEXT)")
+        con.execute("INSERT INTO STRING_IDS VALUES (25, 'MatMul')")
+        assert sql_mod.string_ids_map(con) == {25: "MatMul"}
+        page_size, = con.execute("PRAGMA page_size").fetchone()
+        page, = con.execute("SELECT rootpage FROM sqlite_master WHERE name='STRING_IDS'").fetchone()
 
-    # Corrupt DB / DatabaseError -> Loud Fail ProfilerQueryError (NOT {})
-    class CorruptConn:
-        def execute(self, _sql, *_args):
-            raise sqlite3.DatabaseError("database disk image is malformed")
+    _corrupt_btree_page(db, page, page_size)
+    with (
+        closing(sqlite3.connect(db)) as con,
+        pytest.raises(ProfilerQueryError, match="STRING_IDS query failed:.*malformed") as error,
+    ):
+        sql_mod.string_ids_map(con)
+    assert isinstance(error.value.__cause__, sqlite3.DatabaseError)
 
-    with pytest.raises(ProfilerQueryError, match="malformed"):
-        sql_mod.string_ids_map(CorruptConn())  # type: ignore[arg-type]
 
+def test_analyze_windows_corrupt_db_loud_fails_vs_missing_table(tmp_path):
+    root = build_run(tmp_path)
+    missing = analyze_windows.format_missing_window_error(root, [RANK0_ID])
+    assert "explicit" in missing
+    assert "No native STEP_TIME / ProfilerStep# markers were found" in missing
+    assert "--full-range" in missing
 
-def test_analyze_windows_corrupt_db_loud_fails_vs_missing_table(tmp_path, monkeypatch):
-    # Real corrupt DB file on disk -> Loud Fail ProfilerSchemaError
-    corrupt_dir = tmp_path / "rank_0" / "ASCEND_PROFILER_OUTPUT"
-    corrupt_dir.mkdir(parents=True)
-    (corrupt_dir / "ascend_pytorch_profiler_0.db").write_bytes(b"NOT A VALID SQLITE DATABASE!!!")
+    corrupt = _rank0_database(root)
+    corrupt.write_bytes(b"NOT A VALID SQLITE DATABASE!!!")
     with pytest.raises(ProfilerSchemaError, match="not a database"):
-        analyze_mod.analyze_profile(tmp_path, auto_step=True)
-
-    # Missing optional table ("no such table") -> degrades cleanly without crashing
-    monkeypatch.setattr(
-        analyze_windows,
-        "inventory_profile",
-        lambda *_a, **_kw: {"ranks": [{"native_step_windows": []}]},
-    )
-    msg = analyze_windows.format_missing_window_error(tmp_path)
-    assert "explicit" in msg
-
-    # A schema failure raised by inventory must propagate through the usage guidance path.
-    monkeypatch.setattr(
-        analyze_windows,
-        "inventory_profile",
-        lambda *_a, **_kw: (_ for _ in ()).throw(ProfilerSchemaError("database disk image is malformed")),
-    )
-    with pytest.raises(ProfilerSchemaError, match="malformed"):
-        analyze_windows.format_missing_window_error(tmp_path)
+        analyze_mod.analyze_profile(root, ranks=[RANK0_ID], auto_step=True)
+    with pytest.raises(ProfilerSchemaError, match="not a database"):
+        guidance = analyze_windows.format_missing_window_error(root, [RANK0_ID])
+        pytest.fail(f"Corrupt SQLite capture produced usage guidance: {guidance}")
 
 
-def test_subgraph_same_outputs_reraises_runtime_faults():
-    class Shaped:
-        def __init__(self, shape, dtype="bf16"):
-            self.shape = shape
-            self.dtype = dtype
+def test_subgraph_same_outputs_reraises_runtime_faults(tmp_path, monkeypatch):
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    torch = pytest.importorskip("torch")
+    cpu = torch.ones(2, dtype=torch.bfloat16)
+    without_storage = torch.empty(2, dtype=torch.bfloat16, device="meta")
+    with pytest.raises(RuntimeError, match="device"):
+        subgraph_runtime._same_outputs(cpu, without_storage, torch)
 
-    def crash(*_args, **_kwargs):
-        raise RuntimeError("ACL NPU device crash")
-
-    torch_crash = SimpleNamespace(allclose=crash)
-    with pytest.raises(RuntimeError, match="ACL NPU device crash"):
-        subgraph_runtime._same_outputs(Shaped((2,)), Shaped((2,)), torch_crash)
-
-    # Shape/dtype mismatch still returns False
-    assert subgraph_runtime._same_outputs(Shaped((2,)), Shaped((3,)), torch_crash) is False
-    assert subgraph_runtime._same_outputs(Shaped((2,), "bf16"), Shaped((2,), "fp16"), torch_crash) is False
+    assert subgraph_runtime._same_outputs(cpu, torch.ones(3, dtype=cpu.dtype), torch) is False
+    assert subgraph_runtime._same_outputs(cpu, torch.ones(2, dtype=torch.float16), torch) is False
+    assert subgraph_runtime._same_outputs(cpu, cpu.clone(), torch) is True
 
 
-def test_timing_ring_records_degraded_on_device_query_errors():
-    from mindie_agent.profiler.sources import _dfx_trace
-
+def test_timing_ring_records_degraded_on_device_query_errors(monkeypatch):
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    torch = pytest.importorskip("torch")
     _dfx_trace.reset()
 
-    class BrokenProps:
-        def get_device_properties(self, _ordinal):
-            raise RuntimeError("device query failed")
-
-        def npu_get_clock_rate(self):
-            raise RuntimeError("clock query failed")
-
-    assert timing_ring.resolve_l2_bytes(None, sku="DAV_2201", torch_npu=BrokenProps()) == 96 * timing_ring.MIB
-    assert timing_ring._observed_clock_mhz(BrokenProps()) is None
+    # torch.cuda is a real implementation of the device property protocol.
+    # This ordinal is invalid even on a host with accelerators.
+    assert timing_ring.resolve_l2_bytes(sku="DAV_2201", torch_npu=torch.cuda, ordinal=65535) == 96 * timing_ring.MIB
+    assert timing_ring._observed_clock_mhz(None) is None
     state = _dfx_trace.get_state()
     assert state["degraded"] is True
-    assert len(state["degraded_reasons"]) >= 2
+    assert any("timing_ring_device_properties_failed" in reason for reason in state["degraded_reasons"])

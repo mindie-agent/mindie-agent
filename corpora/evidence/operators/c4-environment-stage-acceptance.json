@@ -88,7 +88,7 @@
       "issues": [],
       "process_identity": {
         "exe": "/usr/local/python3.12.13/bin/python3.12",
-        "hostname": "b2bb20466bf7",
+        "hostname": "[REDACTED:HOSTNAME]",
         "pid": 7701,
         "startticks": "135854206"
       },
@@ -195,7 +195,7 @@
       "issues": [],
       "process_identity": {
         "exe": "/usr/local/python3.12.13/bin/python3.12",
-        "hostname": "b2bb20466bf7",
+        "hostname": "[REDACTED:HOSTNAME]",
         "pid": 8056,
         "startticks": "135873022"
       },
@@ -302,7 +302,7 @@
       "issues": [],
       "process_identity": {
         "exe": "/usr/local/python3.12.13/bin/python3.12",
-        "hostname": "b2bb20466bf7",
+        "hostname": "[REDACTED:HOSTNAME]",
         "pid": 7882,
         "startticks": "135860875"
       },
@@ -409,7 +409,7 @@
       "issues": [],
       "process_identity": {
         "exe": "/usr/local/python3.12.13/bin/python3.12",
-        "hostname": "b2bb20466bf7",
+        "hostname": "[REDACTED:HOSTNAME]",
         "pid": 7964,
         "startticks": "135866935"
       },
@@ -497,7 +497,7 @@
       "issues": [],
       "process_identity": {
         "exe": "/usr/local/python3.12.13/bin/python3.12",
-        "hostname": "b2bb20466bf7",
+        "hostname": "[REDACTED:HOSTNAME]",
         "pid": 7578,
         "startticks": "135844390"
       },

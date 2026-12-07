@@ -32,12 +32,15 @@
 
 from __future__ import annotations
 
-from .errors import ProfilerUsageError
-
-import math
 import json
+import math
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
+
+from mindie_agent.profiler.sources import _dfx_trace
+
+from .errors import ProfilerUsageError
 
 _METADATA_ROLES = {"seq_lens", "block_table", "group_list", "index"}
 _FLOAT_DTYPES = {
@@ -359,7 +362,7 @@ def binding_issues(binding):
 def load_cli_json(path):
     """Translate malformed, too-deep or oversized-decimal JSON at ingress."""
     try:
-        return decode_bounded_json(Path(path).read_text(encoding="utf-8"))
+        return decode_bounded_json(Path(path).read_text(encoding="utf-8-sig"))
     except ValueError as exc:
         raise ProfilerUsageError("invalid JSON input: " + bounded_summary(str(exc))) from exc
 
@@ -434,7 +437,8 @@ def jsonable(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         try:
             value = bounded_sequence(value, "attribute array", 65536)
-        except ProfilerUsageError:
+        except ProfilerUsageError as exc:
+            _dfx_trace.record_degraded("profiler_attribute_array_invalid", str(exc))
             return None
         out = []
         for item in value:
@@ -726,7 +730,12 @@ def fidelity(allocations: list[dict[str, Any]]) -> str:
     return "descriptor_synthetic"
 
 
+def is_finite_number(value: Any) -> bool:
+    """Return True when ``value`` is a non-boolean finite int or float."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
 __all__ = [
-    "fidelity", "flatten_values", "jsonable", "slot_allocations",
+    "fidelity", "flatten_values", "is_finite_number", "jsonable", "slot_allocations",
     "storage_record", "validate_captured_values",
 ]

@@ -56,17 +56,15 @@ static int32_t submit_rows_check(msim_ctx *c, const uint64_t *rows, size_t nrows
         double start = msim_from_bits(row[6]);
         double latency = msim_from_bits(row[7]);
         double release = msim_from_bits(row[8]);
-        if (row[1] > 63u) return submit_reject(st, nst, MSIM_E_RANGE, i, 6);
+        if (row[1] & ~(uint64_t)MSIM_TASK_FLAGS)
+            return submit_reject(st, nst, MSIM_E_RANGE, i, 6);
+        if ((row[1] & MSIM_F_FIRST_SERVICE) && isinf(msim_from_bits(row[5])))
+            return submit_reject(st, nst, MSIM_E_VALUE, i, 1);
         if (row[2] > (uint64_t)INT64_MAX) return reject(st, nst, MSIM_E_RANGE);
         if (row[3] < 1u || row[3] == UINT64_MAX)
             return reject(st, nst, MSIM_E_RANGE);
         if (waiting < 0) return reject(st, nst, MSIM_E_RANGE);
         if (nlink < 0 || lstart < 0) return reject(st, nst, MSIM_E_RANGE);
-        if (row[5] != 0u) {
-            if (row[3] <= 1u) return reject(st, nst, MSIM_E_RANGE);
-            if (nlink < 64 && (row[5] >> (unsigned)nlink) != 0u)
-                return reject(st, nst, MSIM_E_RANGE);
-        }
         if ((uint64_t)lstart > (uint64_t)nlinks
             || (uint64_t)nlink > (uint64_t)nlinks - (uint64_t)lstart)
             return reject(st, nst, MSIM_E_RANGE);
@@ -174,9 +172,12 @@ MSIM_EXPORT int32_t msim_ctx_submit(void *ctx, const uint64_t *rows, size_t nrow
     if (row_stride > SIZE_MAX / nrows) return reject(st, nst, MSIM_E_RANGE);
     if (nlinks > 0 && link_stride > SIZE_MAX / nlinks)
         return reject(st, nst, MSIM_E_RANGE);
-    if ((size_t)nrows > (size_t)c->free_n) return reject(st, nst, MSIM_E_FULL);
+    if (!msim_fits((size_t)c->live_n, nrows, MSIM_MAX_T))
+        return reject(st, nst, MSIM_E_FULL);
     if (nlinks > (size_t)MSIM_MAX_L) return reject(st, nst, MSIM_E_FULL);
     if (!msim_fits((size_t)c->nu, nplace, (size_t)INT32_MAX))
+        return reject(st, nst, MSIM_E_RANGE);
+    if (!msim_index_reserve(c, (int32_t)(nrows > nlinks ? nrows : nlinks)))
         return reject(st, nst, MSIM_E_RANGE);
     if (submit_rows_check(c, rows, nrows, row_stride, nlinks, &sum_nlink, st, nst))
         return -1;
@@ -185,13 +186,13 @@ MSIM_EXPORT int32_t msim_ctx_submit(void *ctx, const uint64_t *rows, size_t nrow
         return -1;
     for (i = 0; i < nrows; i++) {
         const uint64_t *row = rows + i * row_stride;
-        uint64_t wmask = row[5], cohort = row[3];
+        uint64_t cohort = row[3];
         int64_t k, nlink = (int64_t)row[9], lstart = (int64_t)row[10];
         for (k = 0; k < nlink; k++) {
             const uint64_t *lrow = links + (size_t)(lstart + k) * link_stride;
             uint64_t lw = (lrow[5] >> 32) & 1u;
-            uint64_t bw = (k < 64 && ((wmask >> (unsigned)k) & 1u)) ? 1u : 0u;
-            if (lw || bw) {
+            if (lrow[0] != i) return reject(st, nst, MSIM_E_RANGE);
+            if (lw) {
                 int64_t pl = (int64_t)(lrow[5] & 0xFFFFFFFFULL);
                 if (cohort <= 1u || pl <= 0 || (uint64_t)pl < cohort
                     || ((uint64_t)pl % cohort) != 0u)
@@ -201,6 +202,8 @@ MSIM_EXPORT int32_t msim_ctx_submit(void *ctx, const uint64_t *rows, size_t nrow
     }
     if (submit_deps_check(c, dep_task, dep_pred, ndeps, nrows, st, nst))
         return -1;
+    if (!msim_tasks_reserve(c, c->live_n + (int32_t)nrows))
+        return reject(st, nst, MSIM_E_RANGE);
     /* Reserve exact new link cells (accounting for reused slot blocks) before mutation. */
     {
         size_t new_l = 0;
@@ -214,7 +217,7 @@ MSIM_EXPORT int32_t msim_ctx_submit(void *ctx, const uint64_t *rows, size_t nrow
         if (!msim_fits((size_t)c->nl, new_l, (size_t)MSIM_MAX_L))
             return reject(st, nst, MSIM_E_FULL);
     }
-    if (!msim_grow((void **)&c->link, &c->link_cap, (int32_t)need_l,
+    if (!msim_grow(&c->link, &c->link_cap, (int32_t)need_l,
                    sizeof(msim_link)))
         return reject(st, nst, MSIM_E_RANGE);
     if (!msim_edge_reserve(c, ndeps))
@@ -222,11 +225,11 @@ MSIM_EXPORT int32_t msim_ctx_submit(void *ctx, const uint64_t *rows, size_t nrow
     for (i = 0; i < nrows; i++) {
         if ((int64_t)(rows + i * row_stride)[4] == 0) ready_cnt++;
     }
-    if (ready_cnt > 0 && !msim_grow((void **)&c->new_ready, &c->new_ready_cap,
+    if (ready_cnt > 0 && !msim_grow(&c->new_ready, &c->new_ready_cap,
                                     c->new_ready_n + (int32_t)ready_cnt,
                                     sizeof(int32_t)))
         return reject(st, nst, MSIM_E_RANGE);
-    if (nplace > 0 && !msim_grow((void **)&c->units, &c->units_cap,
+    if (nplace > 0 && !msim_grow(&c->units, &c->units_cap,
                                  (int32_t)(c->nu + nplace), sizeof(uint32_t)))
         return reject(st, nst, MSIM_E_RANGE);
     base = (size_t)c->nu;
@@ -244,10 +247,11 @@ MSIM_EXPORT int32_t msim_ctx_submit(void *ctx, const uint64_t *rows, size_t nrow
         }
         memset(t, 0, sizeof *t);
         t->seq = row[0];
-        t->flags = (int32_t)(row[1] & 63u);
+        t->flags = (int32_t)row[1];
         t->prio = (int64_t)row[2];
         t->cohort = row[3];
         t->waiting = (int64_t)row[4];
+        t->first_service = (t->flags & MSIM_F_FIRST_SERVICE) ? msim_from_bits(row[5]) : NAN;
         t->start = msim_from_bits(row[6]);
         t->latency = msim_from_bits(row[7]);
         t->release = msim_from_bits(row[8]);
@@ -271,7 +275,6 @@ MSIM_EXPORT int32_t msim_ctx_submit(void *ctx, const uint64_t *rows, size_t nrow
         int32_t slot = c->idx[i];
         msim_task *t = &c->task[slot];
         int64_t k, lstart = (int64_t)row[10];
-        uint64_t wmask = row[5];
         for (k = 0; k < t->nlink; k++) {
             const uint64_t *lrow = links + (size_t)(lstart + k) * link_stride;
             msim_link *l = &c->link[t->lstart + k];
@@ -283,8 +286,7 @@ MSIM_EXPORT int32_t msim_ctx_submit(void *ctx, const uint64_t *rows, size_t nrow
             l->pstart = (int32_t)(base + (size_t)lrow[4]);
             l->plen = (int32_t)(lrow[5] & 0xFFFFFFFFULL);
             l->mode = -1;
-            l->widened = (((lrow[5] >> 32) & 1u)
-                || (k < 64 && ((wmask >> (unsigned)k) & 1u))) ? 1u : 0u;
+            l->widened = (uint8_t)(lrow[5] >> 32);
         }
     }
     c->nu = (int32_t)(base + nplace);

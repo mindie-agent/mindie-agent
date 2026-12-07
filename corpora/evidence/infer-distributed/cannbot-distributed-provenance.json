@@ -208,7 +208,7 @@
       "source_locator": "docs/evidence/cannbot-distributed-provenance.json#unit-ascend-hccl-notify-wait-timeout-and-hccn-link-triage-sop",
       "execution": "not_performed",
       "claims": [
-        "EI0006 is Get_Socket_Timeout; EI0002 is a notify-wait timeout whose default collective timeout is 1800 s; HCCL_E_WAIT_TIMEOUT is the same wait-timeout family.",
+        "EI0006 is Get_Socket_Timeout; EI0002 is a notify-wait timeout whose default collective timeout is 1800 s; HCCL_E_TIMEOUT (HcclResult 9) is the corresponding generic HCCL API return code.",
         "A wait timeout is a secondary symptom until all-rank logs prove that every rank entered the collective.",
         "One rank that crashes, exits, skips a collective on an idle DP batch, or has a different collective ledger produces a timeout on the peers without a physical link fault.",
         "Physical degradation is separated with hccn_tool link, optical, stat, lldp and ping on the waiting peer's device.",

@@ -66,7 +66,7 @@ from .l0_presets import (
     uniform_counts,
     zipf_counts,
 )
-from .operators_common import A5_ONLY_FP8_DTYPES, validate_dtype_for_arch
+from .operators_common import A5_ONLY_FP8_DTYPES, matmul_flops, validate_dtype_for_arch
 from .profiles import profile_section
 
 _FABRIC_DEFAULTS = load_fabric_probe_presets()["defaults"]
@@ -458,6 +458,9 @@ def _make_v2_case(
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     ext = dict(extra or {})
+    dtypes = {"input": dtype, "output": dtype}
+    if builder == "quant_matmul" and dtype not in {"w4a8", "w4a16", "mxfp4", "mxfp8"}:
+        dtypes["weight_scale"] = "fp32"
     key = normalize_canonical_key(
         {
             "sig_version": _SIG_VER,
@@ -468,7 +471,7 @@ def _make_v2_case(
             "upstream_abi": upstream_abi,
             "bench_builder": builder,
             "canonical_shapes": dict(shape),
-            "dtypes": {"input": dtype, "output": dtype},
+            "dtypes": dtypes,
             "layouts": {"input": layout, "output": layout},
             "per_expert_token_counts": ext.get("group_list"),
             "capture_mode": mode,
@@ -551,7 +554,7 @@ def _family_specs(
                         {"m": m_i, "n": n_i, "k": k_i},
                         "KN",
                         split,
-                        {"work_flops": 2 * m_i * n_i * k_i},
+                        {"work_flops": matmul_flops(m_i, k_i, n_i)},
                     )
                 )
         return specs

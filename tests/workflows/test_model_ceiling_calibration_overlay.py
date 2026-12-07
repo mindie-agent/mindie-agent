@@ -20,12 +20,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from mindie_agent.contracts.calibration_custody import canonical_sha256
 from mindie_agent.core.outcome import ExitCode
 from mindie_agent.workflows.api import (
     CalibrationSkuMismatchError,
     CampaignState,
     WorkflowRunOptions,
 )
+from mindie_agent.workflows.calibrate_stack import CalibrationBundleIntegrityError
 from mindie_agent.workflows.model_ceiling import (
     CeilingUsageError,
     build_model_ceiling_campaign_spec,
@@ -88,7 +90,7 @@ def _write_calibration_bundle(
                     "status": "calibrated",
                     "env_fingerprint_id": f"env-{sku.lower()}-cann9.1-0123456789abcdef",
                     "usable_for_link_override": True,
-                    "tiers": {"intra_node": {"operations": {"allreduce": {
+                    "tiers": {"d2d_intra_node": {"operations": {"allreduce": {
                         "qualified": True, "timing_mode": "device_event", "beta_ns_per_byte": 1 / 152.0, "alpha_us": 6.5,
                     }}}},
                     "allreduce_effective_gbps": 152.0,
@@ -171,15 +173,17 @@ def test_no_bundle_stamps_sim_builtin_baseline_and_zero_data_mutation(tmp_path: 
 
     out_dir = tmp_path / "baseline_out"
     state_dir = tmp_path / "baseline_state"
+    # Keep the real two-phase solve within the test budget with a bounded batch.
     summary = run_model_ceiling(
         model=TINY_SYNTHETIC_MODEL,
         sku="Ascend910_9392",
         deployment_mode="colocated",
-        num_devices=2,
+        num_devices=1,
         contexts="256:32",
         mode="analytical",
         calibration_bundle=None,
         out_dir=out_dir,
+        solve_kwargs={"max_sequences_per_dp": 2},
         options=WorkflowRunOptions(state_dir=state_dir, campaign_id="ceil-cal-none"),
     )
     assert summary.state is CampaignState.SUCCEEDED
@@ -226,7 +230,8 @@ def test_matching_sku_bundle_read_only_overlay_and_family_transparency(tmp_path:
         max_sequences_per_dp=4, granted_workers=1, kv_pooling=False,
     )
     assert baseline["feasible"] is True
-    baseline_handoff = baseline["recommended_deployment"]["best_configuration"]["kv_transfer_ms_per_request"]
+    (baseline_handoff,) = baseline["recommended_deployment"]["best_configuration"]["pd_handoffs"]
+    baseline_transfer_ms = baseline_handoff["complete_ms"] - baseline_handoff["transfer_submitted_ms"]
 
     for deployment_mode in ("colocated", "pd_disaggregated"):
         cell = run_sim_model_ceiling(
@@ -234,7 +239,7 @@ def test_matching_sku_bundle_read_only_overlay_and_family_transparency(tmp_path:
             calibration_bundle=bundle_dir, include_efficiency_4d=False,
             mode="simulation", num_devices=2, prompt_tokens=128, output_tokens=16,
             ttft_slo_ms=2000.0, tpot_slo_ms=50.0,
-            max_sequences_per_dp=4, granted_workers=1, kv_pooling=False,
+            max_sequences_per_dp=4, granted_workers=1,
         )
         assert cell["provenance"] == "user-calibrated-bundle"
         assert "fabric.d2d_intra_node.bw_gbps" in cell["calibration_overlay"]["applied_overrides"]
@@ -245,7 +250,8 @@ def test_matching_sku_bundle_read_only_overlay_and_family_transparency(tmp_path:
         assert winner["e2e_tps_per_die"] > 0
         if deployment_mode == "pd_disaggregated":
             assert winner["prefill_used_dies"] == winner["decode_used_dies"] == 1
-            assert 0 < winner["kv_transfer_ms_per_request"] < baseline_handoff
+            (handoff,) = winner["pd_handoffs"]
+            assert 0 < baseline_transfer_ms < handoff["complete_ms"] - handoff["transfer_submitted_ms"]
 
     out_dir = tmp_path / "overlay_out"
     state_dir = tmp_path / "overlay_state"
@@ -253,7 +259,7 @@ def test_matching_sku_bundle_read_only_overlay_and_family_transparency(tmp_path:
         model=model,
         sku="Ascend910_9392",
         deployment_mode="colocated",
-        num_devices=2,
+        num_devices=1,
         contexts="128:16",
         ttft_sla_ms=2000.0,
         tpot_sla_ms=50.0,
@@ -262,6 +268,7 @@ def test_matching_sku_bundle_read_only_overlay_and_family_transparency(tmp_path:
         allow_cross_sku_overlay=False,
         force_local=True,
         out_dir=out_dir,
+        solve_kwargs={"max_sequences_per_dp": 2},
         options=WorkflowRunOptions(state_dir=state_dir, campaign_id="ceil-cal-match"),
     )
     assert summary.state is CampaignState.SUCCEEDED
@@ -344,8 +351,8 @@ def test_sku_mismatch_fails_closed_exit_2_with_zero_disk_writes(tmp_path: Path) 
 
 
 @pytest.mark.tier1
-def test_cross_sku_overlay_override_stamps_warning_provenance_and_warnings(tmp_path: Path) -> None:
-    """Explicit allow_cross_sku_overlay=True succeeds with warning provenance & non-empty warnings."""
+def test_cross_sku_bundle_is_admitted_for_diagnostics_with_warnings(tmp_path: Path) -> None:
+    """Explicit admission preserves the diagnostics while the solve uses baseline hardware."""
     sim_data_before = _snapshot_tree(SIM_DATA_DIR)
     bundle_dir = tmp_path / "bundle_b4_cross"
     manifest_path = _write_calibration_bundle(
@@ -362,24 +369,25 @@ def test_cross_sku_overlay_override_stamps_warning_provenance_and_warnings(tmp_p
         model=TINY_SYNTHETIC_MODEL,
         sku="Ascend950DT_9582",
         deployment_mode="colocated",
-        num_devices=2,
+        num_devices=1,
         contexts="256:32",
         mode="analytical",
         calibration_bundle=manifest_path,
         allow_cross_sku_overlay=True,
         out_dir=out_dir,
+        solve_kwargs={"max_sequences_per_dp": 2},
         options=WorkflowRunOptions(state_dir=state_dir, campaign_id="ceil-cal-cross"),
     )
     assert summary.state is CampaignState.SUCCEEDED
     assert summary.exit_code is ExitCode.OK
 
     report = json.loads((out_dir / "ceiling_report.v1.json").read_text(encoding="utf-8"))
-    assert report["provenance"] == "user-calibrated-bundle-cross-sku-warning"
-    assert report["points"][0]["provenance"] == "user-calibrated-bundle-cross-sku-warning"
+    assert report["provenance"] == "sim-builtin-baseline"
+    assert report["points"][0]["provenance"] == "sim-builtin-baseline"
 
     cal = report["calibration_overlay"]
-    assert cal["applied"] is True
-    assert cal["cross_sku_overlay"] is True
+    assert cal["admitted"] is True
+    assert cal["applied"] is False
     assert cal["warnings"], "Expected non-empty calibration_overlay.warnings on cross-SKU overlay"
     assert any("cross_sku" in w for w in cal["warnings"])
     assert report["warnings"], "Expected non-empty report.warnings on cross-SKU overlay"
@@ -387,7 +395,7 @@ def test_cross_sku_overlay_override_stamps_warning_provenance_and_warnings(tmp_p
     assert "hccl" in cal["baseline_fallback_families"]
 
     md = (out_dir / "ceiling_summary.md").read_text(encoding="utf-8")
-    assert "user-calibrated-bundle-cross-sku-warning" in md
+    assert "sim-builtin-baseline" in md
     assert "cross_sku" in md
     assert "matmul, norm" in md
     assert "mla, fia, hccl" in md
@@ -438,7 +446,7 @@ def test_phase_a_empirical_bundle_invalidation_and_malformed_bundle_fail_closed(
     # Corrupt JSON calibration bundle fails closed with exit 2 and 0 disk writes.
     bad_bundle = tmp_path / "corrupt_bundle.json"
     bad_bundle.write_text("{not valid json", encoding="utf-8")
-    with pytest.raises(CeilingUsageError) as bad_exc:
+    with pytest.raises(CalibrationBundleIntegrityError) as bad_exc:
         build_model_ceiling_campaign_spec(
             model=TINY_SYNTHETIC_MODEL,
             sku="Ascend910_9392",
@@ -479,14 +487,23 @@ def test_p1_5_remote_ceiling_stages_all_overlay_members_and_rejects_missing_or_e
     primitives = default_primitives_dir()
     primitive_doc = json.loads((primitives / "manifest.json").read_bytes())
     table = primitive_doc["tables"]["Ascend910_9382"]
+    doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+    name = table["file"]
+    table_doc = json.loads((primitives / name).read_bytes())
+    table_doc["cann_version"] = doc["target_stack"]["cann"]
+    table_doc["provenance"].update(
+        driver_version=doc["target_stack"]["driver_version"], env_fingerprint_id=doc["env_fingerprint_id"],
+    )
+    table_doc["envelope_sha256"] = canonical_sha256({k: v for k, v in table_doc.items() if k != "envelope_sha256"})
+    table_bytes = json.dumps(table_doc).encode("utf-8")
+    (prim_dir / name).write_bytes(table_bytes)
+    table.update(cann_version=table_doc["cann_version"], envelope_sha256=table_doc["envelope_sha256"],
+                 sha256=sha256(table_bytes).hexdigest())
     primitive_doc["tables"] = {"Ascend910_9382": table}
     (prim_dir / "manifest.json").write_text(json.dumps(primitive_doc), encoding="utf-8")
-    name = table["file"]
-    (prim_dir / name).write_bytes((primitives / name).read_bytes())
     (bundle_dir / "diff_report.md").write_text("Calibration run comparison", encoding="utf-8")
     (prim_dir / "cube_curve.json").write_text(json.dumps({"points": [1, 2]}, indent=2), encoding="utf-8")
 
-    doc = json.loads(manifest_path.read_text(encoding="utf-8"))
     doc["sim_alignment"]["overlay_refs"] = {
         "fabric_profile": "curves/hccl_profile.json",
         "primitives_overlay_dir": "sim_overlay/primitives_overlay",
@@ -519,7 +536,9 @@ def test_p1_5_remote_ceiling_stages_all_overlay_members_and_rejects_missing_or_e
         observed["worker_result"] = body["result"]
         return RemoteExecResult(True, 0, proc.stdout.decode(), proc.stderr.decode())
 
-    tier_b = RemoteHostCandidate("worker-a", "worker-a", cpu_cores=32, ram_gib=64.0, c11_accel_cached=True)
+    tier_b = RemoteHostCandidate(
+        "worker-a", "worker-a", cpu_cores=32, ram_gib=64.0, available_ram_gib=48.0, c11_accel_cached=True,
+    )
     small_local = LocalProbeSnapshot(
         cpu_count=8,
         total_ram_gib=16.0,
@@ -541,9 +560,10 @@ def test_p1_5_remote_ceiling_stages_all_overlay_members_and_rejects_missing_or_e
         offload_machines=(tier_b,),
         offload_remote_runner=_fake_remote_runner,
         out_dir=out_rem,
+        solve_kwargs={"max_sequences_per_dp": 2},
         options=WorkflowRunOptions(state_dir=tmp_path / "ceil_rem_st", campaign_id="ceil-p15-rem"),
     )
-    assert s_rem.state is CampaignState.FAILED
+    assert s_rem.state is CampaignState.SUCCEEDED, s_rem.message
     assert observed["wire_req"]["calibration_bundle"] is None
     assert set(observed["wire_req"]["calibration_bundle_stage"]["member_paths"]) == {
         "calibration_bundle.v1.json",
@@ -557,12 +577,15 @@ def test_p1_5_remote_ceiling_stages_all_overlay_members_and_rejects_missing_or_e
     assert report["offload"]["location"] == "remote"
     assert report["calibration_overlay"]["bundle_sha256"] == json.loads(manifest_path.read_bytes())["bundle_sha256"]
     assert observed["worker_result"]["calibration_overlay"]["bundle_sha256"] == report["calibration_overlay"]["bundle_sha256"]
-    assert report["points"] == []
+    (point,) = report["points"]
+    assert point["calibration_overlay"]["applied"] is True
     assert observed["worker_result"]["solve"]["recommended_deployment"]["best_configuration"]["feasible"] is True
 
     # Missing declared overlay fails closed with exit 2.
-    (bundle_dir / "curves" / "hccl_profile.json").unlink()
-    with pytest.raises(CeilingUsageError) as miss_exc:
+    profile_path = bundle_dir / "curves" / "hccl_profile.json"
+    profile_bytes = profile_path.read_bytes()
+    profile_path.unlink()
+    with pytest.raises(CalibrationBundleIntegrityError) as miss_exc:
         build_model_ceiling_campaign_spec(
             model=TINY_SYNTHETIC_MODEL,
             sku="Ascend910_9382",
@@ -572,11 +595,12 @@ def test_p1_5_remote_ceiling_stages_all_overlay_members_and_rejects_missing_or_e
     assert miss_exc.value.error_code == "CALIBRATION_BUNDLE_INVALID"
 
     # Escaped overlay path fails closed with exit 2.
+    profile_path.write_bytes(profile_bytes)
     outside = tmp_path / "outside_hccl.json"
     outside.write_text("{}", encoding="utf-8")
     doc["sim_alignment"]["overlay_refs"]["fabric_profile"] = "../outside_hccl.json"
-    manifest_path.write_text(json.dumps(doc), encoding="utf-8")
-    with pytest.raises(CeilingUsageError) as esc_exc:
+    _seal_test_manifest(manifest_path, doc)
+    with pytest.raises(CalibrationBundleIntegrityError) as esc_exc:
         build_model_ceiling_campaign_spec(
             model=TINY_SYNTHETIC_MODEL,
             sku="Ascend910_9382",
@@ -591,6 +615,7 @@ def test_p1_9_ceiling_persists_placement_and_restores_or_overrides_on_resume(
     tmp_path: Path,
 ) -> None:
     """P1-9: model-ceiling persists placement intent and restores it on resume unless explicitly overridden."""
+    from mindie_agent.integrations.sim_adapter import run_sim_model_ceiling
     from mindie_agent.offload.executor import RemoteExecResult
     from mindie_agent.offload.router import LocalProbeSnapshot, RemoteHostCandidate
     from mindie_agent.workflows.kernel import inspect_campaign
@@ -599,31 +624,23 @@ def test_p1_9_ceiling_persists_placement_and_restores_or_overrides_on_resume(
     state_dir = tmp_path / "ceil_place_st"
     out_dir = tmp_path / "ceil_place_out"
     remote_hosts_called: list[str] = []
+    solve_kwargs = {"max_sequences_per_dp": 2}
+    result = run_sim_model_ceiling(
+        TINY_SYNTHETIC_MODEL, sku="Ascend910_9392", num_devices=1, prompt_tokens=128, output_tokens=16,
+        tpot_slo_ms=50.0, mode="modeling", allow_unbound_formula=True, granted_workers=1, **solve_kwargs,
+    )
+    payload = json.dumps({"ok": True, "result": result})
 
     def _remote_runner(host: str, cmd: str, cwd: str | None, timeout_s: float) -> RemoteExecResult:
         remote_hosts_called.append(host)
-        payload = {
-            "ok": True,
-            "result": {
-                "provenance": "sim-builtin-baseline",
-                "solve": {
-                    "feasible": True,
-                    "recommended_deployment": {"best_configuration": {
-                        "ttft_ms": 110.0, "effective_tpot_ms": 19.0,
-                        "e2e_tps_per_die": 52.0, "prefill_rps_per_die": 8.59375,
-                        "b_feasible": 8,
-                    }},
-                    "memory_capacity_receipts": {"colocated": {
-                        "fits_hbm": True, "total_used_bytes": 24 * (1 << 30),
-                        "installed_hbm_bytes": 64 * (1 << 30), "usable_hbm_budget_bytes": 60 * (1 << 30),
-                    }},
-                },
-            },
-        }
-        return RemoteExecResult(True, 0, json.dumps(payload), "\n__MINDIE_SHM_CLEANED__=1\n")
+        return RemoteExecResult(True, 0, payload, "\n__MINDIE_SHM_CLEANED__=1\n")
 
-    tier_b = RemoteHostCandidate("worker-a", "worker-a", cpu_cores=32, ram_gib=64.0, c11_accel_cached=True)
-    tier_c = RemoteHostCandidate("worker-b", "worker-b", cpu_cores=32, ram_gib=64.0, c11_accel_cached=True)
+    tier_b = RemoteHostCandidate(
+        "worker-a", "worker-a", cpu_cores=32, ram_gib=64.0, available_ram_gib=48.0, c11_accel_cached=True,
+    )
+    tier_c = RemoteHostCandidate(
+        "worker-b", "worker-b", cpu_cores=32, ram_gib=64.0, available_ram_gib=48.0, c11_accel_cached=True,
+    )
     local_probe = LocalProbeSnapshot(
         cpu_count=16,
         total_ram_gib=64.0,
@@ -636,7 +653,7 @@ def test_p1_9_ceiling_persists_placement_and_restores_or_overrides_on_resume(
         model=TINY_SYNTHETIC_MODEL,
         sku="Ascend910_9392",
         deployment_mode="colocated",
-        num_devices=2,
+        num_devices=1,
         contexts="128:16",
         solve_mode="modeling",
         target="worker-a",
@@ -644,6 +661,7 @@ def test_p1_9_ceiling_persists_placement_and_restores_or_overrides_on_resume(
         offload_machines=(tier_b, tier_c),
         offload_remote_runner=_remote_runner,
         out_dir=out_dir,
+        solve_kwargs=solve_kwargs,
         options=WorkflowRunOptions(state_dir=state_dir, campaign_id="ceil-place-1"),
     )
     assert s1.state is CampaignState.SUCCEEDED

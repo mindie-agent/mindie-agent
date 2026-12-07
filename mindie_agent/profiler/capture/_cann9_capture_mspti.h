@@ -256,11 +256,15 @@ static uint32_t g_agg_overflow = 0;
 static uint64_t g_agg_dropped_records = 0ULL;
 static uint32_t g_mspti_activity_armed = 0;
 static msptiSubscriberHandle g_mspti_sub = NULL;
+static msptiActivityKind g_mspti_enabled_kinds[3];
+static uint32_t g_mspti_enabled_kind_count = 0U;
 static volatile uint64_t g_mspti_win_start_ts = UINT64_MAX;
 static volatile uint64_t g_mspti_win_end_ts = 1ULL;
 static fn_msptiSubscribe_t p_msptiSubscribe = NULL;
+static fn_msptiUnsubscribe_t p_msptiUnsubscribe = NULL;
 static fn_msptiActivityRegisterCallbacks_t p_msptiActivityRegisterCallbacks = NULL;
 static fn_msptiActivityEnable_t p_msptiActivityEnable = NULL;
+static fn_msptiActivityDisable_t p_msptiActivityDisable = NULL;
 static fn_msptiActivityGetNextRecord_t p_msptiActivityGetNextRecord = NULL;
 static fn_msptiActivityFlushAll_t p_msptiActivityFlushAll = NULL;
 static fn_msptiActivityGetNumDroppedRecords_t p_msptiActivityGetNumDroppedRecords = NULL;
@@ -609,6 +613,31 @@ static void mspti_buf_completed(uint8_t *buffer, size_t size, size_t valid_size)
     release_pool_buf(buffer);
 }
 
+static void disable_mspti_activities_keep_window_locked(void) {
+    while (g_mspti_enabled_kind_count > 0U) {
+        g_mspti_enabled_kind_count--;
+        if (p_msptiActivityDisable) {
+            (void)p_msptiActivityDisable(g_mspti_enabled_kinds[g_mspti_enabled_kind_count]);
+        }
+    }
+    if (p_msptiActivityFlushAll) {
+        (void)p_msptiActivityFlushAll(1U);
+    }
+}
+
+static void disarm_mspti_activities_locked(void) {
+    __atomic_store_n(&g_mspti_win_start_ts, UINT64_MAX, __ATOMIC_RELEASE);
+    if (!g_mspti_activity_armed && !g_mspti_sub && g_mspti_enabled_kind_count == 0U) {
+        return;
+    }
+    disable_mspti_activities_keep_window_locked();
+    if (g_mspti_sub && p_msptiUnsubscribe) {
+        (void)p_msptiUnsubscribe(g_mspti_sub);
+    }
+    g_mspti_sub = NULL;
+    g_mspti_activity_armed = 0U;
+}
+
 static int arm_mspti_activities_once(int *err_out, char *msg_buf, size_t msg_cap) {
     if (g_mspti_activity_armed) return 0;
     if (!g_shm || !is_mspti_gear(g_shm->header.gear)) return 0;
@@ -619,14 +648,17 @@ static int arm_mspti_activities_once(int *err_out, char *msg_buf, size_t msg_cap
             dlopen((mspti_so && mspti_so[0]) ? mspti_so : "libmspti.so", RTLD_NOW | RTLD_GLOBAL);
             p_msptiSubscribe = (fn_msptiSubscribe_t)dlsym(RTLD_DEFAULT, "msptiSubscribe");
         }
+        p_msptiUnsubscribe = (fn_msptiUnsubscribe_t)dlsym(RTLD_DEFAULT, "msptiUnsubscribe");
         p_msptiActivityRegisterCallbacks = (fn_msptiActivityRegisterCallbacks_t)dlsym(RTLD_DEFAULT, "msptiActivityRegisterCallbacks");
         p_msptiActivityEnable = (fn_msptiActivityEnable_t)dlsym(RTLD_DEFAULT, "msptiActivityEnable");
+        p_msptiActivityDisable = (fn_msptiActivityDisable_t)dlsym(RTLD_DEFAULT, "msptiActivityDisable");
         p_msptiActivityGetNextRecord = (fn_msptiActivityGetNextRecord_t)dlsym(RTLD_DEFAULT, "msptiActivityGetNextRecord");
         p_msptiActivityFlushAll = (fn_msptiActivityFlushAll_t)dlsym(RTLD_DEFAULT, "msptiActivityFlushAll");
         p_msptiActivityGetNumDroppedRecords = (fn_msptiActivityGetNumDroppedRecords_t)dlsym(RTLD_DEFAULT, "msptiActivityGetNumDroppedRecords");
         p_msptiGetTimestamp = (fn_msptiGetTimestamp_t)dlsym(RTLD_DEFAULT, "msptiGetTimestamp");
     }
-    if (!p_msptiSubscribe || !p_msptiActivityRegisterCallbacks || !p_msptiActivityEnable ||
+    if (!p_msptiSubscribe || !p_msptiUnsubscribe || !p_msptiActivityRegisterCallbacks ||
+        !p_msptiActivityEnable || !p_msptiActivityDisable ||
         !p_msptiActivityGetNextRecord || !p_msptiActivityFlushAll || !p_msptiGetTimestamp) {
         if (err_out) *err_out = -106;
         if (msg_buf && msg_cap > 0) snprintf(msg_buf, msg_cap, "cannot resolve MSPTI symbols from libmspti.so");
@@ -641,14 +673,17 @@ static int arm_mspti_activities_once(int *err_out, char *msg_buf, size_t msg_cap
         }
         memset(g_pool_in_use, 0, sizeof(g_pool_in_use));
     }
+    g_mspti_enabled_kind_count = 0U;
     msptiResult rc = p_msptiSubscribe(&g_mspti_sub, mspti_noop_cb, NULL);
     if (rc != MSPTI_SUCCESS) {
+        g_mspti_sub = NULL;
         if (err_out) *err_out = (int)rc;
         if (msg_buf && msg_cap > 0) snprintf(msg_buf, msg_cap, "msptiSubscribe failed rc=%d", (int)rc);
         return -1;
     }
     rc = p_msptiActivityRegisterCallbacks(mspti_buf_requested, mspti_buf_completed);
     if (rc != MSPTI_SUCCESS) {
+        disarm_mspti_activities_locked();
         if (err_out) *err_out = (int)rc;
         if (msg_buf && msg_cap > 0) snprintf(msg_buf, msg_cap, "msptiActivityRegisterCallbacks failed rc=%d", (int)rc);
         return -1;
@@ -656,14 +691,16 @@ static int arm_mspti_activities_once(int *err_out, char *msg_buf, size_t msg_cap
     const msptiActivityKind kinds[3] = {
         MSPTI_ACTIVITY_KIND_KERNEL, MSPTI_ACTIVITY_KIND_HCCL, MSPTI_ACTIVITY_KIND_COMMUNICATION
     };
-    int kind_count = g_shm->header.gear == GEAR_L0_MSPTI ? 1 : 3;
-    for (int i = 0; i < kind_count; ++i) {
+    uint32_t kind_count = g_shm->header.gear == GEAR_L0_MSPTI ? 1U : 3U;
+    for (uint32_t i = 0; i < kind_count; ++i) {
         rc = p_msptiActivityEnable(kinds[i]);
         if (rc != MSPTI_SUCCESS) {
+            disarm_mspti_activities_locked();
             if (err_out) *err_out = (int)rc;
             if (msg_buf && msg_cap > 0) snprintf(msg_buf, msg_cap, "msptiActivityEnable(%d) failed rc=%d", (int)kinds[i], (int)rc);
             return -1;
         }
+        g_mspti_enabled_kinds[g_mspti_enabled_kind_count++] = kinds[i];
     }
     g_mspti_activity_armed = 1U;
     return 0;

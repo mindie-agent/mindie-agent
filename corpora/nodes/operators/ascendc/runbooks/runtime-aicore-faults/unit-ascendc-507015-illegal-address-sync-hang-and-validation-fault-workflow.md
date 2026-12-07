@@ -39,7 +39,7 @@ provenance:
 related:
 - unit-ascendc-bisheng-ccec-and-161001-compilation-error-triage-workflow
 - unit-ascendc-fp16-bf16-accumulation-nan-padding-and-cast-precision-workflow
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 status: active
 summary: End-to-end diagnostic workflow for triaging Ascend C runtime AICore faults
@@ -70,7 +70,7 @@ triggers:
 ---
 ## Trigger Conditions & Symptoms
 
-Activate this workflow when an operator execution raises `507015` (`ACL_ERROR_RT_AICORE_OVER_FLOW` / illegal GM access), `507035` (`ACL_ERROR_RT_EXCEPTION` / AICore exception or task timeout), `561002` / `561103` (ACLNN host parameter validation error), or hangs until the CANN stream watchdog kills the task:
+Activate this workflow when an operator execution raises `507015` (`ACL_ERROR_RT_AICORE_EXCEPTION`), `507035` (`ACL_ERROR_RT_VECTOR_CORE_EXCEPTION`), `507014` (`ACL_ERROR_RT_AICORE_TIMEOUT`), `207003` (`ACL_ERROR_RT_AICORE_OVER_FLOW`), `561002` (`ACLNN_ERR_INNER_TILING_ERROR`), `561103` (`ACLNN_ERR_INNER_NULLPTR`), or hangs until the CANN stream watchdog kills the task:
 
 1. **First Action — Decode the `plog` Hardware Syndrome (`507035_plog_errcode_triage.md`)**:
    - Never treat `507035` as a single error! Grep `$ASCEND_PROCESS_LOG_PATH/debug/plog/plog-*.log` (or `ASCEND_PROCESS_LOG_PATH`) for `aicore exception`, `errcode`, `pc start`, and `Mte_err` / `Vec_err` / `Bi_err`:
@@ -114,11 +114,11 @@ flowchart TD
 2. **Intra-Core `SetFlag` / `WaitFlag` or `EnQue` / `DeQue` Imbalance**:
    - Check loops with `continue` or early exit where `AllocTensor` was called without `EnQue`/`DeQue`/`FreeTensor`, or where `WaitFlag` is called inside a loop whose matching `SetFlag` was gated by an `if` condition (`conditional_consumers_and_empty_publication.md`).
 
-### Branch 4: `561002` / `561103` Host ACLNN Parameter & Shape Validation Failures
+### Branch 4: `561002` / `561103` Host ACLNN Tiling & Null-Pointer Failures
 1. **Physical Storage Shape vs View Shape (`561103_storagedims_physical_not_view_shape.md`)**:
-   - When constructing `aclCreateTensor(viewDims, viewStrides, offset, dataType, format, storageDims, ...)`, `storageDims` must describe the underlying physical allocation (not the sliced/expanded view shape), or `561103` is raised.
+   - `561103` (`ACLNN_ERR_INNER_NULLPTR`) indicates an internal null-pointer failure; one common trigger when constructing `aclCreateTensor(viewDims, viewStrides, offset, dataType, format, storageDims, ...)` is passing sliced/expanded view dims instead of the underlying physical `storageDims` (or an uninitialized tensor handle).
 2. **Non-Scatter Dimension Shape Equality (`aclnn_561002_scatter_non_dim_shape_violation.md`)**:
-   - In `scatter` / `gather`, verify rank equality and `index.size(d) <= src.size(d)` (or `<= self.size(d)`) on all non-scatter dimensions before calling `aclnn*`.
+   - `561002` (`ACLNN_ERR_INNER_TILING_ERROR`) often surfaces when tiling preconditions fail (for example, in `scatter` / `gather`, verify rank equality and `index.size(d) <= src.size(d)` on all non-scatter dimensions before calling `aclnn*`).
 
 ## Verification Checklist
 

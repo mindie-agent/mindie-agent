@@ -1,82 +1,101 @@
-# Release Process, Packaging & CI Gates
+# 开源发布流程、打包规范与质量门禁
 
-MindIE-Agent ships as a compact, auditable pure-Python wheel (`mindie-agent`) backed by offline wheelhouses, `< 30`-line `release-channel.json` manifests, deterministic `SHA256SUMS`, automated consumer/smoke release gates (`R3`, `R7`), and static CI gates under `scripts/ci/`.
+**简体中文** | [English](./release-process.en.md) · [文档中心](./README.md) · [系统架构](./architecture.md) · [安装与升级](./install-and-update.md) · [验证方法论](./verification.md) · [参与贡献](../CONTRIBUTING.md)
 
-## 1. Packaging & Dependency Ceilings (`pyproject.toml`)
+> [!TIP]
+> **单包交付、离线自包含、全量门禁可复现**：MindIE-Agent 以纯标准 Python Wheel（`mindie-agent`）为核心，配套生成支持物理隔离网一键安装的五文件交付包、`< 30` 行的 `release-channel.json` 发布通道清单与确定性 `SHA256SUMS` 摘要，并通过消费端契约门禁、沙箱冷启动冒烟与静态安全红队门禁保障每次发布的可靠性。
 
-- **Build Backend**: `hatchling>=1.25.0` targeting `Python >=3.11` (`3.11`, `3.12`, `3.13`), exposing console scripts `mindie-agent`, `mindie`, and `mindie-askpass`.
-- **Wheel Size Ceiling (`<= 12 MiB` compressed / `<= 45 MiB` unpacked)**: Compressed `.whl` size is enforced `< 12 MiB` (`12,582,912 B`) and unpacked archive size `< 45 MiB` (`47,185,920 B`) in `scripts/release/build_release.py` and `scripts/verify_host_surface.py`.
-- **Strictly 2 Runtime Dependencies**:
-  - `PyYAML>=6.0,<7`
-  - `packaging>=24.0`
-  *(Optional extras `dev` (`pytest`, `ruff`) and `streaming` (`ijson`) are excluded from core runtime metadata.)*
-- **Bundled Static Assets (`force-include` into `mindie_agent/install/_bundled/`)**:
-  - `plugins/ssot.yaml` & `plugins/templates/SKILL.md.tmpl`
-  - `packages/mindie-host-js/{package.json,index.mjs,win_process.mjs,paths.mjs,index.d.ts}`
-  - `skills/mindie-optimize/SKILL.md` & `skills/mindie-workflows/SKILL.md`
-- **Forbidden Wheel Contents**: `build_release.py` rejects any wheel containing `tests/`, `docs/`, `scripts/`, `corpora/`, `AGENTS.md`, `__pycache__/`, `.pyc`, `.pyo`, `.DS_Store`, `test.mjs`, leaked local user home paths, or PEM private key blocks.
+---
 
-## 2. Release Artifact Build (`scripts/release/build_release.py`)
+## 发布制品体系与极简依赖边界
 
-`scripts/release/build_release.py` builds and audits release artifacts strictly inside `--output-dir` (never polluting repository `dist/` or `build/`, cleaning all staging directories in `finally`):
+MindIE-Agent 采用 `hatchling>=1.25.0` 构建跨平台 `py3-none-any` 纯 Python 包（兼容 `Python 3.11 / 3.12 / 3.13`），暴露命令行入口 `mindie-agent`、`mindie` 与 `mindie-askpass`：
 
-1. Builds the `mindie-agent` wheel and runs `validate_wheel()` (`< 12 MiB` compressed & `< 45 MiB` unpacked, exact 2 core deps, forbidden-file & secret/path scan).
-2. Packages the offline wheelhouse archive (`.tar.gz`) containing `mindie-agent`, `PyYAML`, and `packaging`.
-3. Emits deterministic `SHA256SUMS` covering all published release artifacts.
-4. Generates `< 30`-line `release-channel.json` (`mindie-release-channel/1`) with HTTPS-only URLs, forward SemVer compatibility ranges for all 8 hosts, and corpus metadata, validated directly through `mindie_agent.install.channel.parse_release_channel()`.
+| 制品与约束项 | 规范标准 | 工程价值 |
+| --- | --- | --- |
+| **运行时核心依赖** | 严格锁定 **`PyYAML>=6.0,<7`** 与 **`packaging>=24.0`** 两项 | 控制面零 `torch` / `torch_npu` 依赖，企业私有镜像白名单准入极简 |
+| **Wheel 体积上限** | 压缩态 `<= 12 MiB` / 解压态 `<= 45 MiB` | 秒级下载与双槽位切换，杜绝测试夹具或重型二进制意外混入 |
+| **内置宿主与技能资产** | `plugins/ssot.yaml`、`SKILL.md.tmpl`、零依赖 `@mindie-agent/host-js` 及按需技能 | 单 Wheel 自包含支持全部 8 大 AI 编程宿主编译与注册 |
+| **制品纯净度黑名单** | 严禁混入 `tests/`、`docs/`、`scripts/`、`corpora/`、`AGENTS.md`、`__pycache__`、本地绝对路径或私钥块 | 构建脚本自动逐文件扫描，命中任何违禁条目立即终止打包 |
+| **标准五文件离线发布包** | `install.py` + `SHA256SUMS` + `release-channel.json` + `*-wheelhouse.tar.gz` + `mindie-corpora-*.tar.gz` | 同时满足在线一键安装与物理隔离网（Air-Gap）零外网部署 |
 
-## 3. Release Gates (`R3` Consumer Gate & `R7` Isolated Wheel Smoke)
+---
 
-### `R3` Release Consumer Gate (`scripts/release/check_r3_consumer.py`)
-Calls the **real** `mindie_agent.install.channel` consumer code against `--release-dir` without mutating it:
-- Verifies `< 30`-line `release-channel.json`, exact 8-host forward SemVer ranges, HTTPS-only URLs, `<= 128 MiB` download cap, and streaming `SHA256SUMS` digest verification.
-- Executes 3 active negative self-checks confirming the real consumer rejects:
-  1. Tampered artifact bytes / mismatched `SHA256SUMS`,
-  2. `http://` downgrade URLs, and
-  3. Declared payloads exceeding `128 MiB`.
+## 语义化版本与八端宿主前向兼容策略
 
-### `R7` Isolated Wheel Smoke Gate (`scripts/release/check_r7_wheel_smoke.py`)
-Runs end-to-end verification inside a single isolated `TemporaryDirectory` (isolating `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, `XDG_*`, `MINDIE_*`, `REMOTE_DEV_AUTH_DIR`, `UV_CACHE_DIR`, `TMPDIR`/`TEMP`/`TMP`) cleaned up unconditionally:
-1. **Clean Venv Install & Import Purity**: Zero stdout bytes on import, zero `torch`/`torch_npu` in `sys.modules`, bundled `_bundled/` assets intact, zero leaked `AGENTS.md`, and zero-write `mindie-agent doctor`.
-2. **10x Cold-Start Benchmark**: `mindie-agent --version` median `< 25 ms` on POSIX (`< 50 ms` on Windows) with zero forbidden cold-import modules (`torch`, `torch_npu`, `sqlite3`, `yaml`, `packaging`, `json`, `argparse`).
-3. **Live MCP Stdio Handshake**: Clean first byte (`{` or `C`), `initialize`, `tools/list` strictly `<= 6,500 B` / `<= 1,800` tokens (KB SSOT `952 B`), and zero-`_meta` cold `kb_query`.
-4. **End-to-End `n -> n+1 -> n+2` CAS & GC**: Exercises the installed wheel's `mindie_agent.install.updater` through atomic CAS pointer switching, `.inuse`-protected `<= 2`-generation GC, stable shim launch, and `< 1 s` corrupt-candidate probe rejection preserving active pointers.
+- **语义化版本与单调通道修订号**：遵循语义化版本规范（SemVer），同时在 `release-channel.json` 中维护单调递增的整数 `revision`，客户端仅接受版本或修订号严格前向递增的升级，防止重放降级攻击。
+- **八端宿主兼容范围声明**：`release-channel.json`（严格限制在 `< 30` 行以内、仅允许 `https://` 发布地址）直接从 `plugins/ssot.yaml` 同步全部 8 大 AI 编程宿主（`codex`、`cc`、`agy`、`dsh`、`kimi`、`wb`、`oc`、`omp`）的兼容 SemVer 区间。
+- **语料与本地经验无损演进**：公开知识库归档包通过原子替换更新 `feeds/`，用户通过 `mindie kb distill` 在本地沉淀的 `local/` 私有知识单元在升级过程中完全保留。
 
-## 4. Static CI Gates, Linting & Four-Tier Testing
+---
 
-Every commit and pre-release check should pass the static CI gates in `scripts/ci/`, Ruff linting, JS host-library tests, and affected pytest tiers:
+## 标准离线与在线发布构建流程
+
+使用 `scripts/release/build_release.py` 可在任意干净工作站一键生成并审计全套发布制品。构建过程严格限定在 `--output-dir` 输出目录内执行，不会污染仓库根目录的 `dist/` 或 `build/`，并在退出时无条件清理临时目录：
 
 ```bash
-# Core static CI gates
-python3 scripts/ci/check_docs_and_agents.py         # AGENTS.md <=40L & <=800 tok, valid links, zero local paths
-python3 scripts/ci/check_lf_eol.py                  # Unix LF line endings (exempts *.cmd, *.bat, binaries)
-python3 scripts/ci/check_monorepo_isolation.py      # Acyclic layer graph & 100% production reachability
-python3 scripts/ci/check_data_sha256.py             # Immutable runtime JSON inventory integrity
-python3 scripts/ci/check_no_raw_kill0.py            # Zero raw os.kill(pid, 0) across mindie_agent/ & tests/
-python3 scripts/ci/check_win_no_window.py           # Subprocess ownership in core/process.py & zero Win popups
-python3 scripts/ci/check_timeout_before_oserror.py  # `except TimeoutError: raise` before `except OSError:`
-python3 scripts/ci/check_cross_platform_safety.py   # Cross-platform POSIX/Windows/WSL2 safety invariants
-python3 scripts/ci/check_dfx_no_silent_suppression.py
-python3 scripts/ci/check_enterprise_net_invariants.py
-python3 scripts/ci/check_license_headers.py
+# 构建并审计完整发布制品包（Wheel + 离线 Wheelhouse + 知识语料归档 + SHA256SUMS + release-channel.json）
+python3 scripts/release/build_release.py \
+  --output-dir /tmp/mindie-release-v0.2.0 \
+  --corpora-dir ./corpora \
+  --revision 1 \
+  --json
+```
 
-# Linter & JS host library tests
+构建脚本会依次自动完成四步校验：
+1. 构建 `mindie-agent` Wheel 并执行体积上限、双依赖白名单、违禁目录及本机路径/密钥残留扫描；
+2. 打包包含 `mindie-agent`、`PyYAML` 与 `packaging` 的离线 Wheelhouse 归档；
+3. 按固定时间戳确定性打包四级工程知识语料归档并生成文件名绑定的 `SHA256SUMS`；
+4. 生成 `release-channel.json`，并直接调用真实的客户端解析器 `mindie_agent.install.channel.parse_release_channel()` 反向核验。
+
+---
+
+## 发布前自动化质量与安全门禁
+
+每次正式打标（Tag）或发布候选包前，必须全部通过以下四组自动化门禁（详见[验证方法论](./verification.md)与[文档反漂移治理](./doc-governance.md)）：
+
+### 1. 发布消费端契约门禁与隔离沙箱冒烟门禁
+
+- **发布消费端契约门禁（`check_r3_consumer.py`）**：直接调用真实安装通道消费代码核验 `--release-dir`，并主动运行 3 项负向防篡改自检——验证篡改字节摘要、`http://` 降级链接与超限包体（`> 128 MiB`）均被确定性拦截。
+- **隔离沙箱安装与冷启动冒烟门禁（`check_r7_wheel_smoke.py`）**：在全环境变量隔离的临时目录内完成全新虚拟环境安装、`0` 标准输出污染校验、冷启动延迟基准测试（POSIX `< 25 ms` / Windows `< 50 ms`）、真实 MCP stdio 握手检索，以及端到端双槽位升级、损坏候选拒收与回滚测试。
+
+```bash
+# 运行发布消费端契约门禁与隔离沙箱 Wheel 冒烟门禁
+python3 scripts/release/check_r3_consumer.py --release-dir /tmp/mindie-release-v0.2.0
+python3 scripts/release/check_r7_wheel_smoke.py \
+  --wheel /tmp/mindie-release-v0.2.0/wheelhouse/mindie_agent-0.2.0-py3-none-any.whl
+
+# 按目标平台配置集运行跨平台宿主兼容沙箱验证（零宿主真实配置写入）
+python3 scripts/verify_host_surface.py \
+  --profile mac \
+  --wheel /tmp/mindie-release-v0.2.0/wheelhouse/mindie_agent-0.2.0-py3-none-any.whl \
+  --json
+```
+
+### 2. 静态架构、双语文档与开源安全红队门禁
+
+```bash
+# 一键综合预检门禁（含语法编译、LF 行尾、许可证头、双语 H2 对齐、文档链接、资产哈希与分层隔离）
+python3 scripts/ci/pre_gate_check.py
+
+# 核心专项静态门禁与开源发布红队扫描（零私网 IP、零本地路径、零凭据泄露、CANN 许可证防火墙）
+python3 scripts/ci/check_docs_and_agents.py && python3 scripts/ci/check_lf_eol.py
+python3 scripts/ci/check_monorepo_isolation.py && python3 scripts/ci/check_enterprise_net_invariants.py
+python3 scripts/ci/check_oss_release_redteam.py
+python3 scripts/ci/sim/check_arch_governance.py
+
+# 代码风格、零依赖 JS 宿主库测试与四级分层单元测试
 ruff check mindie_agent tests scripts
 node --test packages/mindie-host-js/test.mjs
-
-# Python test suite (isolated without creating uv.lock)
 pytest -q -m "not live_npu and not live_host"
 ```
 
-### Four-Tier Pytest Markers (`pyproject.toml`)
-- `tier0` (`< 5 s`): Pure in-memory unit tests and golden fixtures.
-- `tier1` (`< 15 s`): Local process, SQLite, and filesystem integration tests (all host/XDG/MindIE env vars isolated via `tests/conftest.py`).
-- `live_npu` (`< 25 s`): Live Ascend A2/A3/A5 hardware integration (skipped unless explicitly enabled).
-- `live_host` (`< 90 s`): Live 8-host CLI and canary smoke tests.
+> **四级测试标记（`pyproject.toml`）**：`tier0`（`< 5 s` 纯内存单测与黄金夹具）、`tier1`（`< 15 s` 本地进程/SQLite/文件系统集成测试）、`live_npu`（`< 25 s` 实机昇腾 A2/A3/A5 硬件验证）、`live_host`（`< 90 s` 实机 8 端宿主 CLI 冒烟验证）。
 
-## 5. Licensing, CLA & Fork Workflow Discipline
+---
 
-- **License & CLA**: Distributed under [MulanPSL-2.0](../LICENSE). Every commit MUST carry a signed Ascend CLA author identity, Unix LF line endings, and explicitly staged file paths (`git add <paths>`) with zero `uv.lock` or untracked scratch artifacts.
-- **Personal Fork Pull-Request Discipline**:
-  - Upstream organization remotes have push explicitly disabled (`git remote set-url --push origin DISABLED_NO_PUSH_TO_ASCEND_ORG`) so contributors and automated tools never push directly to `Ascend/MindIE-Agent`.
-  - Develop and verify on isolated feature branches (`feat/*`, `fix/*`) and submit Pull Requests from a personal fork for maintainer review and CI verification.
+## 开源许可证、CLA 签名与社区协作规范
+
+- **开源许可证**：本项目基于 [MulanPSL-2.0](../LICENSE) 宽松开源许可证发布，第三方开源组件声明详见 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md)。所有源码与脚本文件均由 `check_license_headers.py` 强制核验标准版权头。
+- **CLA 签名与洁净提交**：每一笔 Git Commit 必须使用已签署昇腾社区 CLA 的作者邮箱，保持纯 Unix LF 行尾，显式按路径暂存文件（`git add <paths>`），严禁提交 `uv.lock` 或临时调试文件。
+- **个人 Fork Pull Request 流程**：上游官方仓库（`https://gitcode.com/Ascend/MindIE-Agent`）默认禁用直接推送（`DISABLED_NO_PUSH_TO_ASCEND_ORG`）。请在个人 Fork 仓库的独立特性分支（`feat/*`、`fix/*`、`docs/*`）上完成开发与门禁自检后提交 Pull Request，详细协作流程请参阅[贡献者指南](../CONTRIBUTING.md)。

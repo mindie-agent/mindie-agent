@@ -12,17 +12,36 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from copy import deepcopy
-from typing import Any
+from typing import Literal, TypedDict
 
 from mindie_agent.sim.backends.ascend import (
     ASCEND_TOPOLOGY_PRESETS,
     DERIVED_ASCEND_SKUS,
     resolve_ascend_sku,
+    resolved_custom_sku_profile,
+    resolved_custom_sku_profiles,
 )
 from mindie_agent.sim.backends.ascend import profiles as ascend_profiles
+from mindie_agent.sim.compose.inputs import HARDWARE_ALIASES, HARDWARE_TOPOLOGY_ALIASES
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+from mindie_agent.sim.ir.algebraic_traits import AlgebraicOpTraits as AlgebraicOpTraits
+from mindie_agent.sim.ir.step_plan import StepPlan as StepPlan
+from mindie_agent.sim.ir.total_values import JsonObject, JsonValue, Slot
+from mindie_agent.sim.primitives import load_manifest
 from mindie_agent.sim.schema.common import CapabilityGap, ModelingError
+from mindie_agent.sim.schema.json_wire import PlainJsonValue, plain_json_value, wire_mapping
+from mindie_agent.sim.workload import (
+    load_builtin_workload_profile as load_builtin_workload_profile,
+)
+from mindie_agent.sim.workload import (
+    load_user_workload_dataset as load_user_workload_dataset,
+)
+from mindie_agent.sim.workload.prefix_cache import PrefixCacheModel as PrefixCacheModel
+from mindie_agent.sim.workload.viability import (
+    evaluate_feature_production_viability as evaluate_feature_production_viability,
+)
 
 from .version import __version__
 
@@ -47,23 +66,51 @@ WORKFLOW_FACADE_HOOKS: tuple[str, ...] = (
     "reconcile_service_observation",
 )
 
-def _compact_token(value: Any) -> str:
-    return _COMPACT_RE.sub("", str(value).casefold())
+class _ModelCatalog(TypedDict):
+    models: list[dict[str, JsonValue | Sequence[JsonValue]]]
+    catalog_keys: list[str]
+    preset_keys: list[str]
+    aliases: dict[str, str]
 
 
-def list_model_catalog() -> dict[str, Any]:
+class _HardwareProbe(TypedDict):
+    sku: str
+    arch: str
+    chip_family: str
+    topology_preset: str | None
+    dies_per_package: JsonValue
+    hbm_gib: float | None
+    warnings: list[str]
+
+
+class _UnsupportedHardware(_HardwareProbe):
+    supported: Literal[False]
+    capability_gap: dict[str, PlainJsonValue]
+
+
+class _SupportedHardware(_HardwareProbe):
+    supported: Literal[True]
+    capability_gap: None
+    die_count_per_node: int
+
+
+def _compact_token(value: str) -> str:
+    return _COMPACT_RE.sub("", value.casefold())
+
+
+def list_model_catalog() -> _ModelCatalog:
     """Return read-only catalog keys, preset keys, aliases, and model summaries."""
     from mindie_agent.sim.model_catalog import (
         ARCHITECTURE_PRESET_ALIASES,
         ARCHITECTURE_PRESET_CATALOG,
-        CATALOG,
+        CATALOG_MODEL_KEYS,
         MODEL_ALIASES,
         list_models,
     )
 
     return {
         "models": [deepcopy(row) for row in list_models()],
-        "catalog_keys": sorted(str(k) for k in CATALOG),
+        "catalog_keys": sorted(CATALOG_MODEL_KEYS),
         "preset_keys": sorted(str(k) for k in ARCHITECTURE_PRESET_CATALOG),
         "aliases": {
             **{str(k): str(v) for k, v in ARCHITECTURE_PRESET_ALIASES.items()},
@@ -86,12 +133,15 @@ def resolve_model_catalog_key(raw: str) -> str | None:
     return lookup.get(_compact_token(cleaned))
 
 
-def list_ascend_profiles() -> dict[str, dict[str, Any]]:
-    """Return a defensive deep copy of all 16 canonical Ascend SKU profiles."""
-    return deepcopy(dict(ascend_profiles()))
+def list_ascend_profiles() -> dict[str, dict[str, PlainJsonValue]]:
+    """Return copies of the registered Ascend SKU profiles."""
+    return {
+        sku: {key: plain_json_value(value) for key, value in profile.items()}
+        for sku, profile in ascend_profiles().items()
+    }
 
 
-def probe_public_capabilities() -> dict[str, Any]:
+def probe_public_capabilities() -> dict[str, PlainJsonValue]:
     """Return read-only public SDK capability flags for ``mindie_profiler`` and bridges."""
     return {
         "schema": PUBLIC_CAPABILITIES_SCHEMA,
@@ -106,7 +156,7 @@ def probe_public_capabilities() -> dict[str, Any]:
     }
 
 
-def list_catalog_models() -> list[dict[str, Any]]:
+def list_catalog_models() -> list[dict[str, JsonValue | Sequence[JsonValue]]]:
     """Return defensive copies of all registered model catalog entries."""
     from mindie_agent.sim.model_catalog import list_models
 
@@ -137,7 +187,12 @@ def _disambiguate_sku(
     hbm_per_die_mb: int | None,
     raw_lower: str,
 ) -> str:
-    if sku == "Ascend910B4" and hbm_per_die_mb is not None and hbm_per_die_mb >= 60_000:
+    if (
+        sku == "Ascend910B4"
+        and raw_lower in {"a2", "910b", "ascend910b", "910b4", "ascend910b4", "800i-a2", "a2-8p"}
+        and hbm_per_die_mb is not None
+        and hbm_per_die_mb >= 60_000
+    ):
         return "Ascend910B4-1"
     if (
         sku == "Ascend950DT_9582"
@@ -152,7 +207,7 @@ def _disambiguate_sku(
 
 def _hardware_identity(
     name: str, memory_mb: int | None = None,
-) -> tuple[str, str | None]:
+) -> tuple[str, Slot[str]]:
     sku, preset = resolve_ascend_sku(name)
     return _disambiguate_sku(sku, hbm_per_die_mb=memory_mb, raw_lower=name), preset
 
@@ -164,10 +219,14 @@ def normalize_hardware_probe(
     hbm_per_die_mb: int | None = None,
     die_count: int | None = None,
     topo_hint: str | None = None,
-) -> dict[str, Any]:
+    topology_observation: str | None = None,
+) -> _SupportedHardware | _UnsupportedHardware:
     """Resolve a hardware probe through the canonical Ascend resolver."""
     raw = soc_name.strip()
     name = re.sub(r"\s+", "", raw).lower()
+    hint = topo_hint.strip().lower() if topo_hint is not None else None
+    if hint is not None and hint not in ASCEND_TOPOLOGY_PRESETS:
+        raise ModelingError(f"unknown_ascend_topology_preset:{topo_hint}")
     family = _infer_family_from_token(name, chip_family)
     warnings = []
     try:
@@ -186,15 +245,24 @@ def normalize_hardware_probe(
                 "sku": sku, "arch": family or "unknown", "chip_family": family or "unknown",
                 "topology_preset": None, "dies_per_package": 1, "supported": False,
                 "hbm_gib": hbm_per_die_mb / 1024 if hbm_per_die_mb else None,
-                "capability_gap": gap.to_dict(), "warnings": [f"unknown_hardware_probe:{raw or 'empty'}"],
+                "capability_gap": {key: plain_json_value(value) for key, value in gap.to_dict().items()},
+                "warnings": [f"unknown_hardware_probe:{raw or 'empty'}"],
             }
-    hint = (topo_hint or "").strip().lower()
-    preset = hint if hint in ASCEND_TOPOLOGY_PRESETS else alias_preset
-    env = resolve_hardware_env(sku, topology_preset=preset, mode="disabled")
-    if preset is None:
-        preset = _default_probe_preset(env.soc_arch, env.die_count_per_node, sku, hint, die_count)
-        env = resolve_hardware_env(sku, topology_preset=preset, mode="disabled")
-    profile = ascend_profiles()[DERIVED_ASCEND_SKUS.get(sku, {}).get("base", sku)]
+    observation = (topology_observation or "").strip().lower()
+    resolved_observation = any(marker in observation for marker in ("superpod", "8p", "pcie", "server"))
+    if observation and not resolved_observation:
+        warnings.append(f"unresolved_topology_observation:{topology_observation}")
+    preset = hint or (alias_preset.value if alias_preset.present else None)
+    env = resolve_hardware_env(sku, topology_preset=preset or "", mode="disabled")
+    if preset is None and not resolved_custom_sku_profile(sku).present:
+        preset = _default_probe_preset(env.soc_arch, env.die_count_per_node, sku, observation, die_count)
+        env = resolve_hardware_env(sku, topology_preset=preset or "", mode="disabled")
+    derived = DERIVED_ASCEND_SKUS.get(sku)
+    profile = ascend_profiles()[derived["base"] if derived is not None else sku]
+    if name == sku.lower() and hbm_per_die_mb is not None:
+        installed_mb = env.installed_hbm_bytes / (BYTES_PER_GIB / 1024)
+        if abs(hbm_per_die_mb - installed_mb) / installed_mb > 0.1:
+            warnings.append(f"hardware_probe_hbm_conflict:{sku}:{hbm_per_die_mb}:{installed_mb:g}")
     return {
         "sku": env.canonical_sku, "arch": env.soc_arch, "chip_family": env.soc_arch,
         "topology_preset": preset, "dies_per_package": profile["dies_per_package"],
@@ -204,7 +272,7 @@ def normalize_hardware_probe(
     }
 
 
-def _default_probe_preset(arch, width, sku, hint, die_count):
+def _default_probe_preset(arch: str, width: int, sku: str, hint: str, die_count: int | None) -> str:
     if arch == "A2":
         return "a2_standard"
     if arch == "A3":
@@ -218,26 +286,74 @@ def _default_probe_preset(arch, width, sku, hint, die_count):
     return "a5_pod"
 
 
-def require_hardware(sku: str, entry: str) -> dict[str, Any]:
+def require_hardware(sku: str, entry: str) -> _SupportedHardware:
     hardware = normalize_hardware_probe(sku)
     if not hardware["supported"]:
         gap = hardware["capability_gap"]
         raise CapabilityGap(capability="hardware", entry=entry, kind="unmodeled_capability",
-                            code=gap["code"], message=gap["message"])
+                            code=str(gap["code"]), message=str(gap["message"]))
     return hardware
 
 
-def list_hardware_skus() -> list[dict[str, Any]]:
-    """Project the registered physical SKU inventory."""
-    return [
-        {
-            "sku": sku, "architecture": row["architecture"],
-            "dies_per_package": row["dies_per_package"], "memory_bytes": row["device"]["memory_bytes"],
-            "memory_gib": row["device"]["memory_bytes"] / BYTES_PER_GIB,
-            "hbm_bytes_per_s": row["device"]["rates"]["hbm"],
-            "compute_peaks": dict(row["device"]["compute_peaks"]),
-            "default_topology_preset": normalize_hardware_probe(sku)["topology_preset"],
-            **{name: row["device"].get(name) for name in ("aic_count", "aiv_count", "l2_bytes")},
+def list_hardware_skus(*, include_derived: bool = False) -> list[dict[str, JsonValue | list[str] | None]]:
+    """List registered physical SKUs and optionally include derived configurations."""
+    profiles = ascend_profiles()
+    calibrated = wire_mapping(load_manifest()["tables"], "hardware_catalog_tables_invalid")
+    aliases: dict[str, dict[str, str]] = {}
+    for alias, sku in sorted(HARDWARE_ALIASES.items()):
+        aliases.setdefault(sku, {})[alias.lower()] = alias
+    for alias, (sku, alias_preset) in sorted(HARDWARE_TOPOLOGY_ALIASES.items()):
+        label = f"{alias} ({alias_preset})"
+        aliases.setdefault(sku, {})[label.lower()] = label
+    for alias, profile in resolved_custom_sku_profiles().items():
+        if alias.lower() != profile.sku.lower():
+            aliases.setdefault(profile.sku, {}).setdefault(alias.lower(), alias)
+
+    result = []
+    skus = profiles.keys() | DERIVED_ASCEND_SKUS.keys() if include_derived else profiles.keys()
+    for sku in sorted(skus):
+        derived = DERIVED_ASCEND_SKUS.get(sku) if include_derived else None
+        base = derived["base"] if derived is not None else sku
+        row = profiles[base]
+        dev = wire_mapping(row["device"], "hardware_catalog_device_invalid")
+        preset = normalize_hardware_probe(sku)["topology_preset"]
+        env = resolve_hardware_env(sku, topology_preset=preset or "", mode="disabled")
+        arch = env.microarch.value
+        hbm_bw = (
+            wire_mapping(dev["rates"], "hardware_catalog_device_rates_invalid")["hbm"]
+            if derived is None else env.hbm_peak_gbps * 1e9
+        )
+        if not isinstance(hbm_bw, (int, float)):
+            raise ModelingError("hardware_catalog_hbm_rate_invalid")
+        source = wire_mapping(row["source"], "hardware_catalog_source_invalid")
+        calibration = source.get("calibration")
+        basis = "derived" if derived else "declared"
+        evidence_basis = (
+            wire_mapping(calibration, "hardware_catalog_calibration_invalid").get("rate_provenance", basis)
+            if calibration is not None else basis
+        )
+        compute_peaks: JsonObject = (
+            dict(wire_mapping(dev["compute_peaks"], "hardware_catalog_compute_peaks_invalid"))
+            if derived is None else {dtype: rate * 1e12 for dtype, rate in env.cube_peaks_tflops}
+        )
+        record: dict[str, JsonValue | list[str] | None] = {
+            "sku": sku, "architecture": env.soc_arch,
+            "aliases": sorted(aliases.get(sku, {}).values()),
+            "dies_per_package": row["dies_per_package"],
+            "memory_bytes": env.installed_hbm_bytes,
+            "memory_gib": env.installed_hbm_bytes / BYTES_PER_GIB,
+            "hbm_gib": env.installed_hbm_bytes / BYTES_PER_GIB,
+            "hbm_bytes_per_s": hbm_bw, "hbm_bw_tbps": hbm_bw / 1e12,
+            "compute_peaks": compute_peaks,
+            "matrix_peaks_tflops": {dtype: rate for dtype, rate in env.cube_peaks_tflops},
+            "vector_peaks_tops": {dtype: rate for dtype, rate in env.vector_peaks_tflops},
+            "default_topology_preset": preset, "num_nics": row["num_nics"],
+            "aicpu_count": dev["aicpu_count"], "aic_count": arch.aic_count,
+            "aiv_count": arch.aiv_count, "l2_bytes": wire_mapping(dev["buffers"], "hardware_catalog_buffers_invalid")["l2"],
+            "l0_calibrated": sku in calibrated,
+            "evidence_basis": evidence_basis,
         }
-        for sku, row in sorted(ascend_profiles().items())
-    ]
+        if derived is not None:
+            record["base_sku"] = base
+        result.append(record)
+    return result

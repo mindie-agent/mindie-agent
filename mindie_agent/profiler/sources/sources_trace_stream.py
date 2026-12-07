@@ -24,9 +24,10 @@ from __future__ import annotations
 import json
 import re
 import time
+from collections.abc import Iterator
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from . import _dfx_trace
 from .events import ProfilerQueryError, ProfilerSchemaError
@@ -68,7 +69,8 @@ def _ns_from_us(value: Any) -> int | None:
         if not number.is_finite():
             return None
         return int((number * Decimal(1000)).to_integral_value())
-    except (InvalidOperation, ValueError, OverflowError):
+    except (InvalidOperation, ValueError, OverflowError) as exc:
+        _dfx_trace.record_degraded("trace_timestamp_invalid", str(exc))
         return None
 
 
@@ -92,7 +94,7 @@ class _JsonStream:
         self.path = path
         self.chunk_bytes = min(_DEFAULT_CHUNK * 4, max(4096, int(chunk_bytes)))
         self.max_value_bytes = _MAX_VALUE_BYTES if max_value_bytes is None else max(1, int(max_value_bytes))
-        self._handle = path.open("r", encoding="utf-8", newline="")
+        self._handle = path.open("r", encoding="utf-8-sig", newline="")
         self._buffer = ""
         self._pos = 0
         self._eof = False
@@ -103,7 +105,7 @@ class _JsonStream:
     def close(self) -> None:
         self._handle.close()
 
-    def __enter__(self) -> "_JsonStream":
+    def __enter__(self) -> _JsonStream:
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -305,7 +307,7 @@ class _JsonStream:
 
 def iter_trace_events(
     trace_path: str | Path, *, chunk_bytes: int = _DEFAULT_CHUNK,
-    timeout_s: float | None = None, max_value_bytes: int | None = None,
+    timeout_s: float | None = None, max_value_bytes: int | None = None, max_rows: int | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Yield events from either supported root. Discard the prefix on failure."""
     path = Path(trace_path)
@@ -313,7 +315,7 @@ def iter_trace_events(
         raise ProfilerSchemaError(f"trace file not found: {path}")
     deadline = None if timeout_s is None else time.perf_counter() + max(0.1, float(timeout_s))
     try:
-        yield from _iter_document(path, chunk_bytes, deadline, max_value_bytes)
+        yield from _iter_document(path, chunk_bytes, deadline, max_value_bytes, max_rows)
     except (ProfilerSchemaError, ValueError, RecursionError, InvalidOperation) as exc:
         _dfx_trace.record_integrity(skipped_corrupt_lines=1)
         if isinstance(exc, ProfilerSchemaError):
@@ -322,13 +324,15 @@ def iter_trace_events(
 
 
 def _iter_document(
-    path: Path, chunk_bytes: int, deadline: float | None, max_value_bytes: int | None,
+    path: Path, chunk_bytes: int, deadline: float | None, max_value_bytes: int | None, max_rows: int | None,
 ) -> Iterator[dict[str, Any]]:
     with _JsonStream(
         path, chunk_bytes=chunk_bytes, deadline=deadline, max_value_bytes=max_value_bytes,
     ) as stream:
         def events() -> Iterator[dict[str, Any]]:
             for count, item in enumerate(stream.iter_array(), 1):
+                if max_rows is not None and count > max_rows:
+                    raise ProfilerQueryError(f"{path.name}: Chrome trace row budget {max_rows} exceeded")
                 if count % _DEADLINE_EVERY == 0:
                     _check_deadline(path, deadline)
                 if isinstance(item, dict):
@@ -365,6 +369,9 @@ def _iter_document(
                 if stream.peek() != "[":
                     raise stream._error("traceEvents must be an array")
                 yield from events()
+            elif key == "profilingType":
+                if stream.value() == "op":
+                    raise ProfilerSchemaError(f"{path.name}: pipe timeline; supply an exported native device trace")
             else:
                 stream.skip_value(deadline=deadline)
             char = stream.peek()

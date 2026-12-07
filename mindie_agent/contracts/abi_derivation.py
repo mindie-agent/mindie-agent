@@ -39,9 +39,9 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import Any, Literal
+from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Literal, TypeGuard, cast
 
 from .abi_invocation import (
     AbiAttrArg,
@@ -84,7 +84,7 @@ _PROV_RANK: dict[AbiValueProvenance, int] = {
 _ATTR_INPUT_ALIASES: dict[str, tuple[str, ...]] = {
     "num_heads": ("head_num", "num_query_heads"),
     "head_num": ("num_heads", "num_query_heads"),
-    "num_kv_heads": ("num_key_value_heads",),
+    "num_key_value_heads": ("num_kv_heads",),
     "scale_value": ("scale", "softmax_scale"),
     "scale": ("scale_value", "softmax_scale"),
     "softmax_scale": ("scale_value", "scale"),
@@ -114,7 +114,13 @@ _DTYPE_ELEMENT_BYTES: dict[str, int] = {
     "hif8": 1,
 }
 
-_NZ_LAYOUTS = frozenset({"FRACTAL_NZ", "FRACTAL_NZ_C0_16", "FRACTAL_NZ_C0_32"})
+_NZ_LAYOUTS = frozenset({
+    "FRACTAL_NZ", "FRACTAL_NZ_C0_16", "FRACTAL_NZ_C0_32", "FRACTAL_NZ_C0_64",
+})
+KERNEL_DEFINING_ATTRS = frozenset({
+    "m", "n", "k", "transpose_b", "comm_turn", "stream_mode", "reduce_op",
+    "gather_index", "actual_seq_lengths_kv", "inner_precise", "quant_mode", "group_list_type",
+})
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,7 +148,7 @@ class CaptureContext:
     @classmethod
     def from_model_config(
         cls,
-        model_config: Mapping[str, Any] | None = None,
+        model_config: Mapping[str, object] | None = None,
         *,
         world_size: int | None = None,
         tp_size: int | None = None,
@@ -191,13 +197,21 @@ class CaptureContext:
         )
 
 
-def _opt_pos_int(val: Any) -> int | None:
-    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+def _is_integer(value: object) -> TypeGuard[int]:
+    return not isinstance(value, bool) and isinstance(value, int)
+
+
+def _is_extent(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _opt_pos_int(val: object) -> int | None:
+    if not _is_integer(val) or val <= 0:
         return None
     return val
 
 
-def _opt_pos_float(val: Any) -> float | None:
+def _opt_pos_float(val: object) -> float | None:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
     f = float(val)
@@ -206,7 +220,7 @@ def _opt_pos_float(val: Any) -> float | None:
     return f
 
 
-def _split_column(value: Any) -> tuple[list[Any] | None, bool]:
+def _split_column(value: object) -> tuple[list[object] | None, bool]:
     """Split ``;``/``|`` capture columns without collapsing empty middle positions."""
     if value is None:
         return None, False
@@ -219,12 +233,13 @@ def _split_column(value: Any) -> tuple[list[Any] | None, bool]:
         if text.upper() in {"N/A", "NA"}:
             return None, False
         if ";" in text or "|" in text:
-            return [part.strip() for part in re.split(r"[;|]", text)], False
+            parts: list[str] = re.split(r"[;|]", text)
+            return [part.strip() for part in parts], False
         return [text], False
     if isinstance(value, Mapping):
         return [value], False
     if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
-        return list(value), False
+        return list(cast(Sequence[object], value)), False
     return [value], False
 
 
@@ -245,24 +260,25 @@ def _parse_int_dims(token: str) -> tuple[tuple[int, ...] | None, bool]:
 def _parse_slot(
     index: int,
     direction: Literal["input", "output"],
-    shape_tok: Any,
-    dtype_tok: Any,
-    fmt_tok: Any,
+    shape_tok: object,
+    dtype_tok: object,
+    fmt_tok: object,
     notes: list[str],
 ) -> AbiTensorArg:
     phys_shape: tuple[int, ...] | None = None
     if isinstance(shape_tok, Mapping):
-        raw_shape_val = shape_tok.get("shape")
-        if shape_tok.get("physical_shape") is not None:
-            raw_phys = shape_tok["physical_shape"]
+        descriptor = cast(Mapping[str, object], shape_tok)
+        raw_shape_val = descriptor.get("shape")
+        if descriptor.get("physical_shape") is not None:
+            raw_phys = descriptor["physical_shape"]
             if isinstance(raw_phys, (list, tuple)) and all(
-                isinstance(d, int) and not isinstance(d, bool) and d >= 0 for d in raw_phys
+                _is_extent(d) for d in cast(Sequence[object], raw_phys)
             ):
-                phys_shape = tuple(raw_phys)
-        if dtype_tok is None and "dtype" in shape_tok:
-            dtype_tok = shape_tok.get("dtype")
-        if fmt_tok is None and "format" in shape_tok:
-            fmt_tok = shape_tok.get("format")
+                phys_shape = tuple(cast(Sequence[int], raw_phys))
+        if dtype_tok is None and "dtype" in descriptor:
+            dtype_tok = descriptor.get("dtype")
+        if fmt_tok is None:
+            fmt_tok = descriptor.get("layout", descriptor.get("format"))
         shape_tok = raw_shape_val
 
     raw_dtype = "" if dtype_tok is None else str(dtype_tok).strip().strip('"')
@@ -275,12 +291,11 @@ def _parse_slot(
     shape: tuple[int, ...] | None = None
 
     if shape_tok is None:
-        if norm_dtype is None and norm_format is None:
-            state = "null"
-        else:
-            state = "missing"
+        state = "null" if norm_dtype is None and norm_format is None else "missing"
     elif isinstance(shape_tok, str):
         s_clean = shape_tok.strip().strip('"')
+        if s_clean.startswith("[") and s_clean.endswith("]"):
+            s_clean = s_clean[1:-1].strip()
         if s_clean == "":
             if norm_dtype is not None and fmt_upper != "NULL":
                 state = "scalar"
@@ -298,15 +313,16 @@ def _parse_slot(
                 state = "invalid"
                 notes.append(f"{direction}[{index}]_invalid_shape:{s_clean}")
     elif isinstance(shape_tok, (list, tuple)):
-        if len(shape_tok) == 0:
+        dims = cast(Sequence[object], shape_tok)
+        if len(dims) == 0:
             state = "scalar"
             shape = ()
-        elif any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape_tok):
+        elif any(not _is_integer(d) or d < 0 for d in dims):
             state = "invalid"
             notes.append(f"{direction}[{index}]_invalid_shape_sequence")
         else:
             state = "tensor"
-            shape = tuple(shape_tok)
+            shape = tuple(cast(Sequence[int], dims))
     else:
         state = "invalid"
         notes.append(f"{direction}[{index}]_unrecognized_shape_token")
@@ -314,7 +330,7 @@ def _parse_slot(
     if state == "tensor" and norm_dtype is None and raw_dtype:
         notes.append(f"{direction}[{index}]_unnormalized_dtype:{raw_dtype}")
 
-    return AbiTensorArg(
+    return canonicalize_matrix_storage(AbiTensorArg(
         abi_index=index,
         name=f"{direction}_{index}",
         direction=direction,
@@ -327,14 +343,14 @@ def _parse_slot(
         provenance="observed",
         raw_dtype=raw_dtype,
         raw_format=raw_format,
-    )
+    ))
 
 
 def _parse_direction_slots(
     direction: Literal["input", "output"],
-    shapes: Any,
-    dtypes: Any,
-    formats: Any,
+    shapes: object,
+    dtypes: object,
+    formats: object,
     notes: list[str],
 ) -> tuple[AbiTensorArg, ...]:
     s_list, s_empty = _split_column(shapes)
@@ -355,7 +371,7 @@ def _parse_direction_slots(
     if len(set(lengths)) > 1:
         notes.append(f"{direction}_descriptor_column_count_mismatch")
 
-    def _pad(lst: list[Any] | None) -> list[Any]:
+    def _pad(lst: list[object] | None) -> list[object]:
         if lst is None:
             return [None] * max_len
         if len(lst) < max_len:
@@ -396,140 +412,244 @@ def _rebind_arg(
     )
 
 
+_FIA_MASK_DTYPES = frozenset({"bool", "int8", "uint8", "fp16", "bf16"})
+_SCALE_DTYPES = frozenset({"fp16", "bf16", "fp32", "int64", "uint64", "fp8_e8m0", "uint8"})
+_FIA_OPTIONAL_SIGNATURES = {
+    "pse_shift": (frozenset({"fp16", "bf16", "fp32"}), {2, 3, 4}),
+    "atten_mask": (_FIA_MASK_DTYPES, {2, 3, 4}),
+    "attention_mask": (_FIA_MASK_DTYPES, {2, 3, 4}),
+    "block_table": (frozenset({"int32"}), {2}),
+    "query_padding_size": (frozenset({"int64"}), {1}),
+    "kv_padding_size": (frozenset({"int64"}), {1}),
+    "key_shared_prefix": (frozenset({"fp16", "bf16", "int8"}), {3, 4}),
+    "value_shared_prefix": (frozenset({"fp16", "bf16", "int8"}), {3, 4}),
+    "query_rope": (frozenset({"fp16", "bf16"}), {3, 4}),
+    "key_rope": (frozenset({"fp16", "bf16"}), {3, 4}),
+}
+
+
+def bind_sparse_optional_slots(
+    raw_args: Sequence[AbiTensorArg],
+    slots: Sequence[AbiSlotTemplate],
+    *,
+    symbol: str = "",
+    list_lengths: Mapping[str, int] | None = None,
+    names: Sequence[str] = (),
+    matrix_axes: tuple[int | None, int | None] = (None, None),
+) -> tuple[tuple[tuple[int, ...], ...], tuple[int, ...]]:
+    """Return capture ordinals per ABI slot and retain all unassigned ordinals."""
+    op = re.sub(r"[^a-z0-9]", "", symbol.lower()).removeprefix("aclnn")
+    fia = op == "fusedinferattentionscorev3"
+    quant = op in {
+        "quantbatchmatmulv3", "quantbatchmatmulv5", "quantmatmulv5",
+        "allgathermatmulv2", "matmulreducescatterv2", "matmulallreduce",
+    }
+    grouped = op in {"groupedmatmulv4", "groupedmatmulv5"}
+    experts = None
+    if grouped and len(raw_args) >= 2:
+        weight = raw_args[1].shape
+        if weight is not None and len(weight) == 3:
+            experts = weight[0]
+    m, n = matrix_axes
+    scale_axes = {"x1_scale": m, "pertoken_scale": m, "x2_scale": n, "scale": n}
+
+    def matches(slot: AbiSlotTemplate, arg: AbiTensorArg, *, sparse: bool) -> bool:
+        if arg.state in {"null", "absent"}:
+            return slot.optional or not sparse
+        rank = len(arg.shape) if arg.shape is not None else -1
+        if grouped and slot.name == "group_list":
+            return arg.dtype == "int64" and rank == 1 and (
+                experts is None or arg.shape == (experts,)
+            )
+        if quant and slot.name in scale_axes:
+            axis = scale_axes[slot.name]
+            shape = arg.shape
+            if shape is None or arg.dtype not in _SCALE_DTYPES or axis is None:
+                return False
+            if rank <= 1:
+                return shape == (axis,)
+            return (
+                rank == 2 and (shape[-1] == axis if slot.name in {"x2_scale", "scale"}
+                               else shape[0] == axis)
+                or rank == 3 and shape[0] == axis and shape[-1] == 2
+            )
+        if sparse and fia and slot.optional:
+            signature = _FIA_OPTIONAL_SIGNATURES.get(slot.name)
+            if signature is None and slot.role == "scale":
+                signature = (_SCALE_DTYPES, {0, 1, 2, 3, 4})
+            return signature is not None and arg.dtype in signature[0] and rank in signature[1]
+        return True
+
+    lengths = list_lengths or {}
+    spans = tuple(lengths.get(slot.name, 1) if slot.is_list else 1 for slot in slots)
+    if names:
+        by_name: dict[str, list[int]] = {}
+        for index, name in enumerate(names[:len(raw_args)]):
+            by_name.setdefault(name, []).append(index)
+        groups = tuple(
+            tuple(index for index in by_name.get(slot.name, ())
+                  if matches(slot, raw_args[index], sparse=False))[
+                      :None if slot.is_list else 1]
+            for slot in slots
+        )
+    elif len(raw_args) < sum(spans) and (fia or quant or grouped) and any(
+        slot.optional for slot in slots
+    ):
+        # Retain the assignments shared by all best ordered alignments.
+        # Required operands outrank optional matches. Decisive slot signatures
+        # outrank unconstrained candidates such as bias or an auxiliary tensor.
+        priority = 2 * len(raw_args) + 1
+        fixed_prefix = next(
+            i for i, slot in enumerate(slots)
+            if slot.optional or (quant and slot.name in scale_axes)
+        )
+        scores = [[0] * (len(raw_args) + 1) for _ in range(len(slots) + 1)]
+
+        def choices(position: int, cursor: int) -> Iterator[tuple[int, int, int]]:
+            slot, span = slots[position], spans[position]
+            end = cursor + span
+            next_row = scores[position + 1]
+            if position < fixed_prefix:
+                end = min(end, len(raw_args))
+                yield position + 1, end, next_row[end]
+                return
+            yield position + 1, cursor, next_row[cursor]
+            if cursor < len(raw_args):
+                yield position, cursor + 1, scores[position][cursor + 1]
+            if span and end <= len(raw_args) and all(
+                matches(slot, arg, sparse=True) for arg in raw_args[cursor:end]
+            ):
+                typed = (grouped and slot.name == "group_list") or (quant and slot.name in scale_axes)
+                yield position + 1, end, next_row[end] + span + typed + (
+                    0 if slot.optional else priority
+                )
+
+        for position in reversed(range(len(slots))):
+            for cursor in reversed(range(len(raw_args) + 1)):
+                scores[position][cursor] = max(value for _, _, value in choices(position, cursor))
+
+        assignments: list[set[tuple[int, ...]]] = [set() for _ in slots]
+        pending = [(0, 0)]
+        seen = set(pending)
+        while pending:
+            position, cursor = pending.pop()
+            if position == len(slots):
+                continue
+            best = scores[position][cursor]
+            for next_position, end, value in choices(position, cursor):
+                if value != best:
+                    continue
+                if next_position != position:
+                    assignments[position].add(tuple(range(cursor, end)))
+                state = (next_position, end)
+                if state not in seen:
+                    seen.add(state)
+                    pending.append(state)
+        groups = tuple(next(iter(options)) if len(options) == 1 else () for options in assignments)
+    else:
+        cursor = 0
+        positional = []
+        for slot, span in zip(slots, spans, strict=True):
+            end = min(cursor + span, len(raw_args))
+            indices = tuple(range(cursor, end))
+            positional.append(
+                indices if all(matches(slot, raw_args[index], sparse=False) for index in indices)
+                else ()
+            )
+            cursor = end
+        groups = tuple(positional)
+    used = {index for group in groups for index in group}
+    return groups, tuple(index for index in range(len(raw_args)) if index not in used)
+
+
 def _bind_direction_slots(
     raw_args: tuple[AbiTensorArg, ...],
     slots: tuple[AbiSlotTemplate, ...],
     direction: Literal["input", "output"],
     list_lengths: Mapping[str, int] | Sequence[int] | None,
+    *,
+    symbol: str,
+    names: Sequence[str] = (),
+    matrix_axes: tuple[int | None, int | None] = (None, None),
 ) -> tuple[tuple[AbiTensorArg, ...], tuple[str, ...], tuple[AbiTensorArg, ...]]:
+    lengths: Mapping[str, int]
+    if isinstance(list_lengths, Mapping):
+        lengths = list_lengths
+    else:
+        positional_lengths = list_lengths or ()
+        if len(positional_lengths) > len(slots):
+            raise ValueError("tensor list lengths exceed ABI slot count")
+        lengths = {
+            slots[index].name: length for index, length in enumerate(positional_lengths)
+            if slots[index].is_list
+        }
+    if any(length < 0 for length in lengths.values()):
+        raise ValueError("tensor list lengths must be non-negative")
+    list_slots = {slot.name for slot in slots if slot.is_list}
+    unknown = lengths.keys() - list_slots
+    if unknown:
+        raise ValueError(f"unknown tensor list slots: {', '.join(sorted(unknown))}")
+    groups, extra = bind_sparse_optional_slots(
+        raw_args, slots, symbol=symbol, list_lengths=lengths, names=names, matrix_axes=matrix_axes,
+    )
     bound: list[AbiTensorArg] = []
-    missing_req: list[str] = []
-    cursor = 0
-
-    for slot_idx, slot in enumerate(slots):
-        if slot.is_list:
-            span = 1
-            if isinstance(list_lengths, Mapping) and slot.name in list_lengths:
-                span = max(0, int(list_lengths[slot.name]))
-            elif isinstance(list_lengths, Sequence) and not isinstance(list_lengths, (str, bytes)):
-                if slot_idx < len(list_lengths):
-                    span = max(0, int(list_lengths[slot_idx]))
-            if cursor >= len(raw_args) or span == 0:
-                state: AbiTensorState = "absent" if cursor >= len(raw_args) else "null"
-                prov: AbiValueProvenance = "unobserved" if state == "absent" else "observed"
-                bound.append(
-                    AbiTensorArg(
-                        abi_index=slot_idx,
-                        name=slot.name,
-                        direction=direction,
-                        role=slot.role,
-                        state=state,
-                        c_name=slot.c_name,
-                        optional=slot.optional,
-                        provenance=prov,
-                    )
-                )
-                if not slot.optional:
-                    missing_req.append(slot.name)
-                continue
-
-            slice_items = raw_args[cursor : cursor + span]
-            cursor += len(slice_items)
-            non_null = [item for item in slice_items if item.state not in {"null", "absent"}]
-            if not non_null:
-                bound.append(
-                    AbiTensorArg(
-                        abi_index=slot_idx,
-                        name=slot.name,
-                        direction=direction,
-                        role=slot.role,
-                        state="null",
-                        c_name=slot.c_name,
-                        optional=slot.optional,
-                        provenance="observed",
-                    )
-                )
-                if not slot.optional:
-                    missing_req.append(slot.name)
+    missing: list[str] = []
+    unmatched = list(extra)
+    for index, (slot, group) in enumerate(zip(slots, groups, strict=True)):
+        members = tuple(raw_args[i] for i in group)
+        if slot.name in lengths and len(members) != lengths[slot.name]:
+            unmatched.extend(group)
+            raw = AbiTensorArg(index, slot.name, direction, slot.role, "missing")
+        elif not members:
+            raw = AbiTensorArg(index, slot.name, direction, slot.role, "absent")
+        elif slot.is_list:
+            if all(item.state == "null" for item in members):
+                raw = members[0]
             else:
-                reindexed = tuple(
-                    AbiTensorArg(
-                        abi_index=idx,
-                        name=f"{slot.name}[{idx}]",
-                        direction=direction,
-                        role=slot.role,
-                        state=item.state,
-                        c_name=slot.c_name,
-                        optional=slot.optional,
-                        shape=item.shape,
-                        physical_shape=item.physical_shape,
-                        dtype=item.dtype,
-                        storage_format=item.storage_format,
-                        provenance=item.provenance,
-                        raw_dtype=item.raw_dtype,
-                        raw_format=item.raw_format,
-                    )
-                    for idx, item in enumerate(slice_items)
+                raw = AbiTensorArg(
+                    index, slot.name, direction, slot.role, "tensor_list", provenance="observed",
+                    list_items=tuple(
+                        replace(_rebind_arg(item, abi_index=i, slot=slot), name=f"{slot.name}[{i}]")
+                        for i, item in enumerate(members)
+                    ),
                 )
-                bound.append(
-                    AbiTensorArg(
-                        abi_index=slot_idx,
-                        name=slot.name,
-                        direction=direction,
-                        role=slot.role,
-                        state="tensor_list",
-                        c_name=slot.c_name,
-                        optional=slot.optional,
-                        provenance="observed",
-                        list_items=reindexed,
-                    )
-                )
-                if not slot.optional and any(
-                    item.state in {"null", "absent", "missing", "invalid"} for item in slice_items
-                ):
-                    missing_req.append(slot.name)
-            continue
-
-        if cursor < len(raw_args):
-            arg = _rebind_arg(raw_args[cursor], abi_index=slot_idx, slot=slot)
-            cursor += 1
         else:
-            arg = AbiTensorArg(
-                abi_index=slot_idx,
-                name=slot.name,
-                direction=direction,
-                role=slot.role,
-                state="absent",
-                c_name=slot.c_name,
-                optional=slot.optional,
-                provenance="unobserved",
-            )
+            raw = members[0]
+        arg = _rebind_arg(raw, abi_index=index, slot=slot)
         bound.append(arg)
-        if not slot.optional and arg.state in {"null", "absent", "missing", "invalid"}:
-            missing_req.append(slot.name)
+        if not slot.optional and (
+            arg.state in {"null", "absent", "missing", "invalid"}
+            or any(item.state in {"null", "absent", "missing", "invalid"} for item in arg.list_items)
+        ):
+            missing.append(slot.name)
+    return tuple(bound), tuple(missing), tuple(
+        replace(raw_args[i], name=f"extra_{direction}_{i}") for i in sorted(unmatched)
+    )
 
-    extra: list[AbiTensorArg] = []
-    for raw_idx in range(cursor, len(raw_args)):
-        leftover = raw_args[raw_idx]
-        if leftover.state in {"null", "absent"}:
-            continue
-        extra.append(
-            AbiTensorArg(
-                abi_index=raw_idx,
-                name=f"extra_{direction}_{raw_idx}",
-                direction=direction,
-                role=leftover.role,
-                state=leftover.state,
-                shape=leftover.shape,
-                physical_shape=leftover.physical_shape,
-                dtype=leftover.dtype,
-                storage_format=leftover.storage_format,
-                provenance=leftover.provenance,
-                raw_dtype=leftover.raw_dtype,
-                raw_format=leftover.raw_format,
-            )
-        )
-    return tuple(bound), tuple(missing_req), tuple(extra)
+
+def canonicalize_matrix_storage(arg: AbiTensorArg) -> AbiTensorArg:
+    """Expose logical matrix axes and retain the observed NZ tile geometry."""
+    if arg.storage_format not in _NZ_LAYOUTS:
+        return arg
+    physical = arg.physical_shape if arg.physical_shape is not None else arg.shape
+    if physical is None or len(physical) != 4 or physical[-1] not in {16, 32, 64}:
+        return arg
+    n1, m1, m0, n0 = physical
+    logical = (m1 * m0, n1 * n0) if arg.shape == physical else arg.shape
+    return replace(
+        arg, shape=logical, physical_shape=physical,
+        storage_format=f"FRACTAL_NZ(C0={n0}, phys={list(physical)})",
+    )
+
+
+def matrix_binding_axes(
+    inputs: Sequence[AbiTensorArg], outputs: Sequence[AbiTensorArg],
+) -> tuple[int | None, int | None]:
+    x_shape = inputs[0].shape if inputs else None
+    y_shape = outputs[0].shape if outputs else None
+    return math.prod(x_shape[:-1]) if x_shape and len(x_shape) >= 2 else None, (
+        y_shape[-1] if y_shape and len(y_shape) >= 2 else None
+    )
 
 
 class _AttrResolver:
@@ -546,7 +666,7 @@ class _AttrResolver:
     def put(
         self,
         name: str,
-        value: AbiScalarValue,
+        value: object,
         provenance: AbiValueProvenance,
         rule: str = "",
         source_ref: str | None = None,
@@ -561,18 +681,20 @@ class _AttrResolver:
             else (value_kind if value_kind is not None else _infer_kind(value))
         )
         if isinstance(value, list):
-            value = tuple(value)  # type: ignore[assignment]
+            value = tuple(cast(list[object], value))
         if kind == "float" and isinstance(value, int) and not isinstance(value, bool):
             value = float(value)
+        # Validation handles raw capture values, including values outside the ABI union.
+        scalar = cast(AbiScalarValue, value)
         try:
-            validate_attr_value(name, kind, value)
+            validate_attr_value(name, kind, scalar)
         except ValueError as exc:
             self.notes.append(f"rejected_attr_{name}:{exc}")
             return
         existing = self._resolved.get(name)
         if existing is not None and _PROV_RANK[existing[1]] > _PROV_RANK[provenance]:
             return
-        self._resolved[name] = (value, provenance, rule, source_ref, kind)
+        self._resolved[name] = (scalar, provenance, rule, source_ref, kind)
 
     def has(self, name: str) -> bool:
         return name in self._resolved
@@ -629,7 +751,7 @@ class _AttrResolver:
         return tuple(result)
 
 
-def _infer_kind(value: Any) -> AbiAttrKind:
+def _infer_kind(value: object) -> AbiAttrKind:
     if isinstance(value, bool):
         return "bool"
     if isinstance(value, int):
@@ -639,9 +761,10 @@ def _infer_kind(value: Any) -> AbiAttrKind:
     if isinstance(value, str):
         return "str"
     if isinstance(value, (tuple, list)):
-        if all(isinstance(v, bool) is False and isinstance(v, int) for v in value):
+        items = cast(Sequence[object], value)
+        if all(_is_integer(v) for v in items):
             return "int_array"
-        if all(isinstance(v, bool) is False and isinstance(v, (int, float)) for v in value):
+        if all(not isinstance(v, bool) and isinstance(v, (int, float)) for v in items):
             return "float_array"
         return "str_array"
     return "str"
@@ -672,20 +795,21 @@ def _derive_transpose_b(
     shape = x2.shape
     phys = x2.physical_shape
     fmt = x2.storage_format or ""
-    if shape is not None and len(shape) == 2 and (phys is None or len(shape) == 2):
-        # If logical 2D shape is distinct from 4D physical_shape (e.g., [N, K|phys=...]),
-        # or if storage is un-tiled ND, shape directly gives (rows, cols).
-        if fmt not in _NZ_LAYOUTS or (phys is not None and len(phys) != len(shape)):
-            if shape == (k, n):
-                return False, "nd_weight_shape_k_n"
-            if shape == (n, k):
-                return True, "nd_weight_shape_n_k"
+    if shape is not None and len(shape) == 2 and (
+        fmt not in _NZ_LAYOUTS and not fmt.startswith("FRACTAL_NZ(")
+        or phys is not None and len(phys) == 2
+    ):
+        if shape == (k, n):
+            return False, "nd_weight_shape_k_n"
+        if shape == (n, k):
+            return True, "nd_weight_shape_n_k"
     if shape is not None and len(shape) == 3:
-        if shape[1:] == (k, n):
+        tail: tuple[int, ...] = shape[1:]
+        if tail == (k, n):
             return False, "batched_weight_shape_e_k_n"
-        if shape[1:] == (n, k):
+        if tail == (n, k):
             return True, "batched_weight_shape_e_n_k"
-    if fmt in _NZ_LAYOUTS or (shape is not None and len(shape) == 4):
+    if fmt in _NZ_LAYOUTS or (phys is not None and len(phys) == 4):
         nz = phys if phys is not None and len(phys) == 4 else shape
         if nz is not None and len(nz) == 4:
             d0, d1, d2, d3 = nz
@@ -713,7 +837,7 @@ def _derive_matrix_and_quant_attrs(
     res: _AttrResolver,
     notes: list[str],
 ) -> None:
-    x1 = _first_concrete(inputs.get("x1") or inputs.get("x"))
+    x1 = _first_concrete(inputs.get("x1") or inputs.get("x") or inputs.get("input"))
     x2 = _first_concrete(inputs.get("x2") or inputs.get("weight"))
     out = _first_concrete(outputs.get("out") or outputs.get("y") or outputs.get("output"))
 
@@ -764,8 +888,8 @@ def _derive_matrix_and_quant_attrs(
                 "derived_from_shapes",
                 "offset_slot_presence",
             )
-        scale_arg = _first_concrete(inputs.get("scale") or inputs.get("scale_b"))
-        pt_scale = _first_concrete(inputs.get("pertoken_scale"))
+        scale_arg = _first_concrete(inputs.get("scale") or inputs.get("scale_b") or inputs.get("x2_scale"))
+        pt_scale = _first_concrete(inputs.get("pertoken_scale") or inputs.get("x1_scale"))
         if scale_arg is not None and scale_arg.shape is not None:
             sc_shape = scale_arg.shape
             if pt_scale is not None and pt_scale.shape is not None and n_val is not None and sc_shape == (n_val,):
@@ -867,11 +991,10 @@ def _derive_moe_routing_attrs(
         res.put("tokens", math.prod(x.shape[:-1]), "derived_from_shapes", "x_leading_tokens")
         h_dim = x.shape[-1]
         res.put("hidden_dim", h_dim, "derived_from_shapes", "x_last_dim")
-        if scale is not None and scale.shape is not None and len(scale.shape) >= 1:
-            if scale.shape[-1] > 0 and h_dim % scale.shape[-1] == 0:
-                gs = h_dim // scale.shape[-1]
-                if gs == MOE_INIT_SCALE_GROUP or gs > 1:
-                    res.put("scale_group_size", gs, "derived_from_shapes", "hidden_div_scale_dim")
+        if scale is not None and scale.shape and scale.shape[-1] > 0 and h_dim % scale.shape[-1] == 0:
+            gs = h_dim // scale.shape[-1]
+            if gs == MOE_INIT_SCALE_GROUP or gs > 1:
+                res.put("scale_group_size", gs, "derived_from_shapes", "hidden_div_scale_dim")
     if idx is not None and idx.shape is not None and len(idx.shape) >= 2:
         res.put("top_k", idx.shape[-1], "derived_from_shapes", "expert_idx_topk")
     elif ctx is not None and ctx.num_experts_per_tok is not None:
@@ -881,6 +1004,22 @@ def _derive_moe_routing_attrs(
         res.put("num_experts", counts.shape[0], "derived_from_shapes", "counts_len")
     elif ctx is not None and ctx.num_routed_experts is not None:
         res.put("num_experts", ctx.num_routed_experts, "derived_from_context", "model_config_num_experts")
+
+
+def _infer_kv_heads_from_layout(
+    shape: tuple[int, ...], layout: AbiScalarValue, head_dim: AbiScalarValue,
+) -> int | None:
+    if len(shape) == 4:
+        if layout in {"BNSD", "PA_BNSD"}:
+            return shape[1]
+        if layout in {"BSND", "PA_BSND"}:
+            return shape[2]
+    if len(shape) == 3:
+        if layout == "TND":
+            return shape[1]
+        if layout == "BSH" and isinstance(head_dim, int) and head_dim > 0 and shape[2] % head_dim == 0:
+            return shape[2] // head_dim
+    return None
 
 
 def _derive_attention_attrs(
@@ -895,64 +1034,73 @@ def _derive_attention_attrs(
     idx = _first_concrete(inputs.get("sparse_indices") or inputs.get("topk_indices"))
 
     if q is not None and q.shape is not None:
-        q_fmt = q.storage_format or ""
-        if len(q.shape) == 3:
-            t_val, n_q, d_val = q.shape
-            res.put("input_layout", "TND", "derived_from_shapes", "3d_query_tnd")
-            res.put("tokens", t_val, "derived_from_shapes", "3d_query_tokens")
-            res.put("num_heads", n_q, "derived_from_shapes", "3d_query_heads")
-            res.put("head_dim", d_val, "derived_from_shapes", "3d_query_head_dim")
-        elif len(q.shape) == 4:
-            b_val, d1, d2, d_val = q.shape
-            res.put("batch_size", b_val, "derived_from_shapes", "4d_query_batch")
-            res.put("head_dim", d_val, "derived_from_shapes", "4d_query_head_dim")
-            if q_fmt in {"BSND", "BNSD"}:
-                res.put("input_layout", q_fmt, "observed", "query_storage_format")
-                if q_fmt == "BSND":
-                    res.put("num_heads", d2, "derived_from_shapes", "bsnd_d2_heads")
-                    res.put("tokens", b_val * d1, "derived_from_shapes", "bsnd_tokens")
-                else:
-                    res.put("num_heads", d1, "derived_from_shapes", "bnsd_d1_heads")
-                    res.put("tokens", b_val * d2, "derived_from_shapes", "bnsd_tokens")
-            elif d1 == 1 and d2 > 1 and (ctx is None or ctx.num_attention_heads is None):
-                notes.append("4d_qkv_layout_ambiguous_bsnd_vs_bnsd")
-            elif d1 != d2 and ctx is not None and ctx.num_attention_heads is not None:
-                if d2 == ctx.num_attention_heads:
-                    res.put("input_layout", "BSND", "derived_from_context", "4d_d2_matches_model_heads")
-                    res.put("num_heads", d2, "derived_from_context", "model_config_num_heads")
-                    res.put("tokens", b_val * d1, "derived_from_context", "bsnd_tokens")
-                elif d1 == ctx.num_attention_heads:
-                    res.put("input_layout", "BNSD", "derived_from_context", "4d_d1_matches_model_heads")
-                    res.put("num_heads", d1, "derived_from_context", "model_config_num_heads")
-                    res.put("tokens", b_val * d2, "derived_from_context", "bnsd_tokens")
-                else:
-                    notes.append("4d_qkv_layout_ambiguous_bsnd_vs_bnsd")
+        shape = q.shape
+        layout_entry = res.get_entry("input_layout")
+        layout = layout_entry[0] if layout_entry is not None else q.storage_format
+        provenance: AbiValueProvenance = "derived_from_shapes" if layout_entry is None else layout_entry[1]
+        if layout in {"TND", "BSH", "BSND", "BNSD"} and layout_entry is None:
+            res.put("input_layout", layout, "observed", "query_storage_format")
+        elif layout_entry is None and len(shape) == 3:
+            layout = "TND"
+            res.put("input_layout", layout, "derived_from_shapes", "3d_query_tnd")
+        elif layout_entry is None and len(shape) == 4:
+            heads = ctx.num_attention_heads if ctx is not None else None
+            if heads is not None and (shape[1] == heads) != (shape[2] == heads):
+                layout = "BNSD" if shape[1] == heads else "BSND"
+                provenance = "derived_from_context"
+                res.put("input_layout", layout, provenance, "model_config_query_heads")
             else:
                 notes.append("4d_qkv_layout_ambiguous_bsnd_vs_bnsd")
+        head_dim: int | None
+        if layout in {"TND", "BSH"} and len(shape) == 3:
+            if layout == "TND":
+                tokens, heads, head_dim = shape
+            else:
+                batch, length, hidden = shape
+                res.put("batch_size", batch, "derived_from_shapes", "bsh_batch")
+                tokens = batch * length
+                heads_entry = res.get_entry("num_heads")
+                heads = cast(int | None, heads_entry[0]) if heads_entry is not None else (
+                    ctx.num_attention_heads if ctx is not None else None
+                )
+                head_dim = hidden // heads if heads and hidden % heads == 0 else None
+                if heads_entry is None:
+                    res.put("num_heads", heads, "derived_from_context", "model_config_query_heads")
+            if layout == "TND":
+                res.put("num_heads", heads, provenance, "tnd_heads")
+            res.put("tokens", tokens, "derived_from_shapes", "query_tokens")
+            res.put("head_dim", head_dim, provenance, "query_head_dim")
+        elif len(shape) == 4:
+            batch, d1, d2, head_dim = shape
+            res.put("batch_size", batch, "derived_from_shapes", "4d_query_batch")
+            res.put("head_dim", head_dim, "derived_from_shapes", "4d_query_head_dim")
+            if layout in {"BSND", "BNSD"}:
+                heads, length = (d1, d2) if layout == "BNSD" else (d2, d1)
+                res.put("num_heads", heads, provenance, "query_head_axis")
+                res.put("tokens", batch * length, provenance, "query_tokens")
 
     if k is not None and k.shape is not None:
-        if len(k.shape) == 4:
-            is_paged = bt is not None or k.name == "key_cache"
-            if is_paged:
-                # Paged KV cache layout (num_blocks, block_size, num_kv_heads, head_dim)
-                _, blk_sz, n_kv, _ = k.shape
-                res.put("block_size", blk_sz, "derived_from_shapes", "paged_key_4d_block_size")
-                res.put("num_kv_heads", n_kv, "derived_from_shapes", "paged_key_4d_kv_heads")
-            else:
-                layout_entry = res.get_entry("input_layout")
-                if layout_entry is not None:
-                    layout_val, layout_prov = layout_entry
-                    kv_prov: AbiValueProvenance = (
-                        "derived_from_context"
-                        if layout_prov == "derived_from_context"
-                        else "derived_from_shapes"
-                    )
-                    if layout_val == "BSND":
-                        res.put("num_kv_heads", k.shape[2], kv_prov, "non_paged_4d_bsnd_kv_heads")
-                    elif layout_val == "BNSD":
-                        res.put("num_kv_heads", k.shape[1], kv_prov, "non_paged_4d_bnsd_kv_heads")
-        elif len(k.shape) == 3:
-            res.put("num_kv_heads", k.shape[1], "derived_from_shapes", "3d_key_kv_heads")
+        layout_entry = res.get_entry("input_layout")
+        key_layout = res.get_entry("layout_key")
+        head_dim_entry = res.get_entry("head_dim")
+        key_head_dim = head_dim_entry[0] if head_dim_entry is not None else None
+        layout = key_layout[0] if key_layout is not None else k.storage_format
+        if layout not in {"TND", "BSH", "BSND", "BNSD", "PA_BSND", "PA_BNSD"}:
+            if len(k.shape) == 4 and (bt is not None or k.name.startswith("key_cache")):
+                layout = "PA_BSND"
+            elif layout_entry is not None:
+                layout = layout_entry[0]
+        if layout in {"PA_BSND", "PA_BNSD"} and len(k.shape) == 4:
+            block_axis = 1 if layout == "PA_BSND" else 2
+            res.put("block_size", k.shape[block_axis], "derived_from_shapes", "paged_key_block_axis")
+        kv_heads = _infer_kv_heads_from_layout(k.shape, layout, key_head_dim)
+        if kv_heads is not None:
+            kv_prov: AbiValueProvenance = "derived_from_context" if (
+                layout_entry is not None and layout_entry[1] == "derived_from_context"
+                or layout == "BSH" and head_dim_entry is not None
+                and head_dim_entry[1] == "derived_from_context"
+            ) else "derived_from_shapes"
+            res.put("num_kv_heads", kv_heads, kv_prov, "key_layout_head_axis")
 
     if bt is not None and bt.shape is not None and len(bt.shape) >= 2:
         res.put("batch_size", bt.shape[0], "derived_from_shapes", "block_table_batch")
@@ -984,14 +1132,16 @@ def _derive_mla_and_indexer_attrs(
             res.put("hidden_dim", tx.shape[-1], "derived_from_shapes", "token_x_hidden")
         if wdq is not None and wdq.shape is not None and len(wdq.shape) == 2:
             res.put("q_lora_rank", wdq.shape[-1], "derived_from_shapes", "weight_dq_out")
-        if wdkv is not None and wdkv.shape is not None and len(wdkv.shape) == 2 and ctx is not None:
-            if ctx.qk_rope_head_dim is not None and wdkv.shape[-1] > ctx.qk_rope_head_dim:
-                res.put(
-                    "kv_lora_rank",
-                    wdkv.shape[-1] - ctx.qk_rope_head_dim,
-                    "derived_from_context",
-                    "weight_dkv_minus_rope",
-                )
+        if (
+            wdkv is not None and wdkv.shape is not None and len(wdkv.shape) == 2
+            and ctx is not None and ctx.qk_rope_head_dim is not None and wdkv.shape[-1] > ctx.qk_rope_head_dim
+        ):
+            res.put(
+                "kv_lora_rank",
+                wdkv.shape[-1] - ctx.qk_rope_head_dim,
+                "derived_from_context",
+                "weight_dkv_minus_rope",
+            )
         if ctx is not None:
             if ctx.kv_lora_rank is not None:
                 res.put("kv_lora_rank", ctx.kv_lora_rank, "derived_from_context", "model_config_kv_lora_rank")
@@ -1132,7 +1282,13 @@ def _derive_collective_attrs(
             if x.dtype in {"int8", "fp8_e4m3", "fp8_e5m2", "hif8"}:
                 res.put("comm_quant_mode", x.dtype, "derived_from_shapes", "mc2_quant_dtype")
             elif x.dtype is not None:
-                res.put("comm_quant_mode", "none", "derived_from_shapes", "mc2_unquantized_dtype")
+                expanded = _first_concrete(outputs.get("expand_x_out"))
+                scales = _first_concrete(outputs.get("dynamic_scales_out"))
+                if x.dtype == "bf16" and expanded is not None and expanded.dtype == "int8" and scales is not None:
+                    res.put("quant_mode", 2, "derived_from_shapes", "mc2_dispatch_dynamic_scales")
+                    res.put("comm_quant_mode", "int8", "derived_from_shapes", "mc2_dispatch_output_dtype")
+                elif expanded is not None and expanded.dtype == x.dtype:
+                    res.put("comm_quant_mode", "none", "derived_from_shapes", "mc2_unquantized_dtype")
         if eids is not None and eids.shape is not None and len(eids.shape) >= 2:
             res.put("top_k", eids.shape[-1], "derived_from_shapes", "expert_ids_topk")
         if ctx is not None:
@@ -1142,7 +1298,11 @@ def _derive_collective_attrs(
         return
 
     res.put("comm_op", tmpl.abi_id, "derived_from_shapes", "hccl_comm_op")
+    if tmpl.abi_id in {"HcclSend", "HcclRecv"}:
+        res.put("transport", "pp_p2p", "derived_from_shapes", "hccl_point_to_point")
     inp = _first_concrete(inputs.get("input") or inputs.get("tensor"))
+    if tmpl.abi_id == "HcclRecv":
+        inp = _first_concrete(outputs.get("output"))
     out = _first_concrete(outputs.get("output"))
     if inp is not None and inp.shape is not None:
         in_numel = math.prod(inp.shape)
@@ -1168,7 +1328,7 @@ def _derive_collective_attrs(
 
 
 def _ingest_explicit_attrs(
-    explicit_attrs: Mapping[str, Any] | None,
+    explicit_attrs: Mapping[str, object] | None,
     tmpl: AbiSignatureTemplate | None,
     res: _AttrResolver,
 ) -> None:
@@ -1176,7 +1336,7 @@ def _ingest_explicit_attrs(
         return
     declared_names = set(res.declared_map) if tmpl is not None else set()
     for raw_key, raw_val in explicit_attrs.items():
-        if raw_val is None:
+        if raw_val is None or raw_val == "?[unobserved]":
             continue
         target_key = raw_key
         if target_key not in declared_names:
@@ -1184,6 +1344,8 @@ def _ingest_explicit_attrs(
                 if cand in declared_names:
                     target_key = cand
                     break
+        if target_key != raw_key and explicit_attrs.get(target_key) is not None:
+            continue
         res.put(target_key, raw_val, "observed", "explicit_captured_attr")
 
 
@@ -1192,29 +1354,36 @@ def derive_captured_abi_invocation(
     op_type: str | None = None,
     name: str | None = None,
     task_type: str | None = None,
-    input_shapes: Any = None,
-    input_dtypes: Any = None,
-    input_formats: Any = None,
-    output_shapes: Any = None,
-    output_dtypes: Any = None,
-    output_formats: Any = None,
+    input_shapes: object = None,
+    input_dtypes: object = None,
+    input_formats: object = None,
+    output_shapes: object = None,
+    output_dtypes: object = None,
+    output_formats: object = None,
     source_origin: AbiSourceOrigin = "captured_csv",
-    explicit_attrs: Mapping[str, Any] | None = None,
+    explicit_attrs: Mapping[str, object] | None = None,
     context: CaptureContext | None = None,
     input_tensor_list_lengths: Mapping[str, int] | Sequence[int] | None = None,
+    output_tensor_list_lengths: Mapping[str, int] | None = None,
+    input_names: Sequence[str] = (),
+    output_names: Sequence[str] = (),
     registry: AbiSignatureRegistry | None = None,
     framework: str | None = None,
 ) -> AbiInvocationSpec:
     """Run Stage 1 slot binding and Stage 2 algebraic/context/callsite derivation."""
+    from .abi_registry import resolve_captured_signature
+
     notes: list[str] = []
     reg = DEFAULT_ABI_REGISTRY if registry is None else registry
     raw_inputs = _parse_direction_slots("input", input_shapes, input_dtypes, input_formats, notes)
     raw_outputs = _parse_direction_slots("output", output_shapes, output_dtypes, output_formats, notes)
 
-    tmpl = reg.resolve(op_type=op_type, name=name, task_type=task_type)
+    tmpl = resolve_captured_signature(reg, op_type=op_type, name=name, task_type=task_type)
     symbol_display = (name or op_type or task_type or "").strip()
+    if symbol_display.lower() in {"aivkernel", "aiv_kernel"} and op_type:
+        symbol_display = op_type.strip()
 
-    if tmpl is None:
+    if tmpl is None or tmpl.family == "super_kernel":
         unk_resolver = _AttrResolver((), notes)
         _ingest_explicit_attrs(explicit_attrs, None, unk_resolver)
         unk_missing = tuple(
@@ -1223,36 +1392,54 @@ def derive_captured_abi_invocation(
             if not arg.optional and arg.state in {"null", "absent", "missing", "invalid"}
         )
         return AbiInvocationSpec(
-            abi_id="",
+            abi_id=tmpl.abi_id if tmpl else "",
             symbol=symbol_display,
-            ecosystem="unknown",
-            family="unknown",
+            ecosystem=tmpl.ecosystem if tmpl else "unknown",
+            family=tmpl.family if tmpl else "unknown",
             source_origin=source_origin,
             status="unknown_abi",
             inputs=raw_inputs,
             outputs=raw_outputs,
             attrs=unk_resolver.build_attrs(),
             missing_required_inputs=unk_missing,
-            notes=tuple(dict.fromkeys(notes)),
+            notes=tuple(cast(dict[str, None], dict.fromkeys((*notes, tmpl.notes) if tmpl else notes))),
         )
 
     in_slots = tmpl.input_slots_for_arity(len(raw_inputs), len(raw_outputs))
+    mc2_matrix = tmpl.family == "collectives" and any(slot.name == "weight" for slot in tmpl.inputs)
+    mc2 = tmpl.family == "moe_transport" or mc2_matrix
+    if mc2_matrix and any(
+        arg.dtype in {"int8", "fp8_e4m3", "fp8_e5m2", "hif8"} for arg in raw_inputs[:2]
+    ):
+        in_slots = tuple(
+            replace(slot, optional=False) if slot.name in {"x1_scale", "x2_scale"} else slot
+            for slot in tmpl.inputs
+        )
     out_slots = tmpl.output_slots_for_arity(len(raw_inputs), len(raw_outputs))
     bound_inputs, missing_in, extra_in = _bind_direction_slots(
-        raw_inputs, in_slots, "input", input_tensor_list_lengths
+        raw_inputs, in_slots, "input", input_tensor_list_lengths,
+        symbol=tmpl.abi_id, names=input_names, matrix_axes=matrix_binding_axes(raw_inputs, raw_outputs),
     )
     bound_outputs, missing_out, extra_out = _bind_direction_slots(
-        raw_outputs, out_slots, "output", None
+        raw_outputs, out_slots, "output", output_tensor_list_lengths, symbol=tmpl.abi_id, names=output_names,
     )
     missing_req_inputs = tuple((*missing_in, *missing_out))
 
     in_map = {arg.name: arg for arg in bound_inputs}
     out_map = {arg.name: arg for arg in bound_outputs}
 
-    resolver = _AttrResolver(tmpl.attrs, notes)
+    declared = tmpl.attrs
+    if any(attr.name == "num_kv_heads" for attr in declared):
+        declared = tuple(attr for attr in declared if attr.name != "num_key_value_heads")
+    resolver = _AttrResolver(declared, notes)
     _ingest_explicit_attrs(explicit_attrs, tmpl, resolver)
 
-    if tmpl.family == "matrix":
+    if tmpl.ecosystem == "catlass" and "<" in symbol_display and symbol_display.endswith(">"):
+        resolver.put("template_params", symbol_display.partition("<")[2][:-1],
+                     "observed", "catlass_template_symbol")
+    if mc2:
+        resolver.put("abi_backend", "hccl_mc2", "derived_from_shapes", "registered_mc2_abi")
+    if tmpl.family == "matrix" or mc2_matrix:
         _derive_matrix_and_quant_attrs(tmpl, in_map, out_map, resolver, notes)
     elif tmpl.family == "grouped_moe":
         _derive_grouped_moe_attrs(in_map, out_map, resolver, context, notes)
@@ -1266,7 +1453,7 @@ def derive_captured_abi_invocation(
         _derive_linear_and_recurrent_attrs(tmpl, in_map, resolver, notes)
     elif tmpl.family in {"norm", "quant", "vector", "rotary"}:
         _derive_norm_quant_vector_rotary_attrs(tmpl, in_map, out_map, resolver, context, notes)
-    elif tmpl.family in {"collectives", "moe_transport"}:
+    if tmpl.family in {"collectives", "moe_transport"}:
         _derive_collective_attrs(tmpl, in_map, out_map, resolver, context, notes)
 
     eff_framework = framework if framework is not None else (context.framework if context is not None else None)
@@ -1285,11 +1472,18 @@ def derive_captured_abi_invocation(
         sorted(a.name for a in attrs if a.required and a.provenance == "unobserved")
     )
 
-    if missing_req_inputs:
+    descriptors_invalid = any(
+        arg.state in {"missing", "invalid"}
+        or any(item.state in {"missing", "invalid"} for item in arg.list_items)
+        for arg in (*bound_inputs, *bound_outputs)
+    )
+    if missing_req_inputs or extra_in or extra_out or descriptors_invalid:
         status: Literal[
             "complete", "partial_missing_attrs", "partial_missing_shapes"
         ] = "partial_missing_shapes"
-    elif missing_req_attrs:
+    elif missing_req_attrs or any(
+        attr.name in KERNEL_DEFINING_ATTRS and attr.provenance == "unobserved" for attr in attrs
+    ):
         status = "partial_missing_attrs"
     else:
         status = "complete"
@@ -1308,11 +1502,12 @@ def derive_captured_abi_invocation(
         missing_required_attrs=missing_req_attrs,
         extra_unmatched_inputs=extra_in,
         extra_unmatched_outputs=extra_out,
-        notes=tuple(dict.fromkeys(notes)),
+        notes=tuple(cast(dict[str, None], dict.fromkeys(notes))),
     )
 
 
 __all__ = [
     "CaptureContext",
+    "bind_sparse_optional_slots",
     "derive_captured_abi_invocation",
 ]

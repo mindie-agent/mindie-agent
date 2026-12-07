@@ -52,7 +52,55 @@ else:
 """
 
 _REMOTE_STAGE3_SCRIPT = """
-import base64, importlib, importlib.util, json, os, shutil, socket, subprocess, sys, tempfile
+import base64, ctypes, importlib, importlib.util, json, os, shutil, signal, socket, subprocess, sys, tempfile
+def _run_isolated_pgroup(cmd, timeout_s):
+    preexec = None
+    new_session = True
+    if sys.platform.startswith('linux'):
+        parent_pid = os.getpid()
+        libc = ctypes.CDLL(None, use_errno=True)
+        prctl_fn = getattr(libc, 'prctl', None)
+        if prctl_fn is not None:
+            def _linux_preexec():
+                os.setsid()
+                prctl_fn(1, int(signal.SIGKILL), 0, 0, 0)
+                if os.getppid() != parent_pid:
+                    os._exit(137)
+            preexec = _linux_preexec
+            new_session = False
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=new_session,
+        preexec_fn=preexec,
+        close_fds=True,
+    )
+    def _kill_group():
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(proc.pid, sig)
+            except TimeoutError:
+                raise
+            except OSError:
+                return
+            try:
+                proc.wait(timeout=2.0 if sig == signal.SIGTERM else 1.0)
+                return
+            except subprocess.TimeoutExpired:
+                continue
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+    except BaseException:
+        _kill_group()
+        try:
+            proc.communicate(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 from pathlib import Path
 p = json.loads(base64.b64decode(os.environ['MINDIE_CAL_PAYLOAD_B64']).decode('utf-8'))
 hostname = socket.gethostname()
@@ -114,9 +162,9 @@ else:
                     str(sp), '--output', str(prefix), '--abort-file', str(abort_f),
                     '--nnodes', str(nnodes), '--node-rank', str(node_rank),
                 ]
-                proc = subprocess.run(
+                proc = _run_isolated_pgroup(
                     launch_cmd,
-                    capture_output=True, text=True, timeout=max(30.0, float(p['budget_s']) + 15.0),
+                    timeout_s=max(30.0, float(p['budget_s']) + 15.0),
                 )
                 local_ranks = list(range(node_rank * rpn, (node_rank + 1) * rpn))
                 rows = []
@@ -166,11 +214,11 @@ else:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                 s.bind(('127.0.0.1', 0))
                 port = int(s.getsockname()[1])
-            proc = subprocess.run(
+            proc = _run_isolated_pgroup(
                 [sys.executable, '-m', 'torch.distributed.run', '--standalone',
                  f'--nproc_per_node={ws}', '--master_addr=127.0.0.1', f'--master_port={port}',
                  str(sp), '--output', str(prefix), '--abort-file', str(abort_f)],
-                capture_output=True, text=True, timeout=max(30.0, float(p['budget_s']) + 15.0),
+                timeout_s=max(30.0, float(p['budget_s']) + 15.0),
             )
             rows = []
             for jf in sorted(tmp.glob('samples*.jsonl')):

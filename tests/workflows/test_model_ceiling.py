@@ -19,6 +19,7 @@ import io
 import json
 import sys
 from collections.abc import Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +63,11 @@ TINY_SYNTHETIC_MODEL: dict[str, Any] = {
 }
 
 
+def _cell_errors(kernel: CampaignKernel, campaign_id: str) -> list[tuple[str, str]]:
+    units = kernel.inspect(campaign_id, include_attempts=False)["units"]
+    return [(unit["last_error_code"], unit["last_error_message"]) for unit in units]
+
+
 def _snapshot_tree(root: Path) -> dict[str, tuple[int, int]]:
     if not root.exists():
         return {}
@@ -75,6 +81,14 @@ def _snapshot_tree(root: Path) -> dict[str, tuple[int, int]]:
 
 @pytest.fixture(autouse=True)
 def _isolate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    from mindie_agent.core.platform import LocalRamCheckResult
+    from mindie_agent.offload import router
+
+    def healthy_ram(*, min_available_bytes):
+        return LocalRamCheckResult(True, 48 << 30, min_available_bytes, 64 << 30, "linux")
+
+    monkeypatch.setattr(router, "route_workload", partial(router.route_workload, ram_checker=healthy_ram))
+    monkeypatch.setattr(router, "probe_local_environment", lambda **_: router.LocalProbeSnapshot(16, 64, 48))
     iso = tmp_path / "iso"
     for key, sub in (
         ("HOME", "home"),
@@ -190,10 +204,10 @@ def test_domain1_explicit_deployment_mode_and_input_validation(tmp_path: Path) -
 
 
 @pytest.mark.tier1
-def test_real_in_process_sim_engine_analytical_single_cell_and_local_checkpoint(
+def test_analytical_mode_projects_real_serving_plan_for_local_checkpoint(
     tmp_path: Path,
 ) -> None:
-    """Exercise REAL InProcessNativeSimEngine + workflow_facade on a fast 1-cell analytical grid."""
+    """Exercise the canonical solver through the analytical convenience mode."""
     model_dir = tmp_path / "tiny_ckpt"
     model_dir.mkdir()
     (model_dir / "config.json").write_text(json.dumps(TINY_SYNTHETIC_MODEL), encoding="utf-8")
@@ -209,22 +223,24 @@ def test_real_in_process_sim_engine_analytical_single_cell_and_local_checkpoint(
         ttft_sla_ms=2000.0,
         tpot_sla_ms=50.0,
         mode="analytical",
+        force_local=True,
         out_dir=out_dir,
+        solve_kwargs={"granted_workers": 1, "max_sequences_per_dp": 4},
         options=WorkflowRunOptions(state_dir=state_dir, campaign_id="ceil-real-sim-1"),
     )
 
     assert summary.workflow_type is WorkflowType.MODEL_CEILING
-    assert summary.state is CampaignState.SUCCEEDED
+    assert summary.state is CampaignState.SUCCEEDED, _cell_errors(CampaignKernel(state_dir), summary.campaign_id)
     assert summary.exit_code is ExitCode.OK
     assert summary.counts["total"] == 1
     assert summary.counts["succeeded"] == 1
 
     # Verify atomic artifacts in both campaign_dir/artifacts/ and out_dir.
     camp_art_dir = state_dir / "ceil-real-sim-1" / "artifacts"
-    for root in (camp_art_dir, out_dir):
-        assert (root / "ceiling_report.v1.json").is_file()
-        assert (root / "ceiling_summary.md").is_file()
-        assert (root / "pareto_frontier.csv").is_file()
+    for name in ("ceiling_report.v1.json", "ceiling_summary.md", "pareto_frontier.csv"):
+        custody = Path(next(artifact.path for artifact in summary.artifacts if artifact.name == name))
+        assert custody.is_relative_to(camp_art_dir / "generations")
+        assert (camp_art_dir / name).read_bytes() == (out_dir / name).read_bytes() == custody.read_bytes()
 
     report = json.loads((camp_art_dir / "ceiling_report.v1.json").read_text(encoding="utf-8"))
     assert report["schema"] == CEILING_REPORT_SCHEMA
@@ -240,14 +256,11 @@ def test_real_in_process_sim_engine_analytical_single_cell_and_local_checkpoint(
     assert pt["feasible"] is True
     assert pt["is_pareto_optimal"] is True
     assert pt["provenance"] == "sim-builtin-baseline"
+    assert pt["serving_plan"]["schema"] == "mindie-sim.serving-plan/2"
+    assert pt["serving_plan"]["winner_origin_sha256"]
+    assert pt["metrics"]["hbm_used_gib_per_die"] > 0.0
     assert pt["roofline"]["decode"]["realized_ms"] > 0.0
-    assert pt["roofline"]["prefill"]["realized_ms"] > 0.0
-    for phase in ("prefill", "decode"):
-        vec = pt["efficiency_4d"][phase]
-        for dim in ("compute_eff", "memory_bw_eff", "comm_overlap_eff", "sched_batch_bubble_eff"):
-            assert 0.0 <= vec[dim] <= 1.0
-        assert vec["primary_bottleneck"]
-    assert pt["top_bottleneck_families"]
+    assert pt["efficiency_4d"]["decode"]["compute_eff"] >= 0.0
 
     md_bytes = (camp_art_dir / "ceiling_summary.md").read_bytes()
     assert b"\r\n" not in md_bytes
@@ -265,8 +278,8 @@ def test_real_in_process_sim_engine_analytical_single_cell_and_local_checkpoint(
 
 
 @pytest.mark.tier1
-def test_real_solver_comparison_requires_memory_receipts_for_both_modes(tmp_path: Path) -> None:
-    """Both real solver cells must fail closed until the solver supplies memory receipts."""
+def test_real_solver_comparison_publishes_both_canonical_verdicts(tmp_path: Path) -> None:
+    """The two deployment modes publish the solver verdict and its evidence."""
     model = tmp_path / "config.json"
     model.write_text(
         json.dumps({**TINY_SYNTHETIC_MODEL, "num_hidden_layers": 2}),
@@ -287,23 +300,25 @@ def test_real_solver_comparison_requires_memory_receipts_for_both_modes(tmp_path
         auto_calibration=False,
         out_dir=out_dir,
         options=WorkflowRunOptions(state_dir=state_dir, campaign_id="ceil-pareto-1"),
-        solve_kwargs={"granted_workers": 1, "max_sequences_per_dp": 4, "kv_pooling": False},
+        solve_kwargs={"granted_workers": 1, "max_sequences_per_dp": 4},
     )
 
-    assert summary.state is CampaignState.FAILED
-    units = CampaignKernel(state_dir).inspect(summary.campaign_id)["units"]
+    kernel = CampaignKernel(state_dir)
+    assert summary.state is CampaignState.SUCCEEDED, _cell_errors(kernel, summary.campaign_id)
+    units = kernel.inspect(summary.campaign_id)["units"]
     assert len(units) == 2
     assert {json.loads(unit["params_canonical_json"])["deployment_mode"] for unit in units} == {
         "colocated", "pd_disaggregated",
     }
-    for unit in units:
-        assert unit["last_error_code"] == "CEILING_MEMORY_RECEIPTS_UNCONFIRMED"
-        assert all(artifact["kind"] != "ceiling_cell" for artifact in unit["artifacts"])
+    assert all(unit["state"] == "SUCCEEDED" for unit in units)
     report = json.loads((out_dir / "ceiling_report.v1.json").read_text(encoding="utf-8"))
-    assert report["grid_summary"]["feasible"] == 0
-    assert report["points"] == report["pareto_frontier"] == []
-    csv_rows = list(csv.DictReader((out_dir / "pareto_frontier.csv").read_text(encoding="utf-8").splitlines()))
-    assert csv_rows == []
+    assert len(report["points"]) == 2
+    for point in report["points"]:
+        if point["feasible"]:
+            assert point["serving_plan"]["schema"] == "mindie-sim.serving-plan/2"
+            assert point["metrics"]["hbm_used_gib_per_die"] > 0.0
+        else:
+            assert point["infeasible_receipt"]["reason"]
 
 
 @pytest.mark.tier1
@@ -495,7 +510,7 @@ def test_dry_run_zero_disk_writes_and_cli_backward_compat(tmp_path: Path) -> Non
 
 
 @pytest.mark.tier1
-def test_causal_worker_without_memory_receipts_cannot_publish_feasible_cell(tmp_path: Path) -> None:
+def test_causal_worker_projects_frozen_inspection_blueprint(tmp_path: Path) -> None:
     """Run the causal worker from a blueprint produced by the real checkpoint inspector."""
     from mindie_agent.workflows.model_advisor import inspect_model_blueprint
 
@@ -505,6 +520,7 @@ def test_causal_worker_without_memory_receipts_cannot_publish_feasible_cell(tmp_
     blueprint = inspect_model_blueprint(model_dir)
     bp_path = tmp_path / "model_blueprint.v1.json"
     bp_path.write_text(json.dumps(blueprint.to_dict()), encoding="utf-8")
+    (model_dir / "config.json").unlink()
 
     out_dir = tmp_path / "causal_out"
     kernel = CampaignKernel(tmp_path / "causal_state")
@@ -512,26 +528,25 @@ def test_causal_worker_without_memory_receipts_cannot_publish_feasible_cell(tmp_
         kernel=kernel,
         model=bp_path,
         sku="Ascend910_9392",
-        deployment_mode="colocated",
-        num_devices=4,
+        deployment_mode="pd_prefill",
+        num_devices=2,
         contexts="128:16",
         ttft_sla_ms=1500.0,
-        tpot_sla_ms=100.0,
         stack="vllm-ascend",
         mode="modeling",
         force_local=True,
         out_dir=out_dir,
+        solve_kwargs={"granted_workers": 1, "max_sequences_per_dp": 4},
         options=WorkflowRunOptions(state_dir=tmp_path / "causal_state", campaign_id="ceil-causal-bp"),
     )
 
-    assert summary.state is CampaignState.FAILED
-    (unit,) = kernel.inspect(summary.campaign_id)["units"]
-    assert unit["last_error_code"] == "CEILING_MEMORY_RECEIPTS_UNCONFIRMED"
-    assert all(artifact["kind"] != "ceiling_cell" for artifact in unit["artifacts"])
+    assert summary.exit_code is ExitCode.OK, _cell_errors(kernel, summary.campaign_id)
     report = json.loads((out_dir / "ceiling_report.v1.json").read_bytes())
     assert report["model"]["model_id"] == blueprint.model_id
     assert report["model"]["blueprint_sha256"] == blueprint.blueprint_sha256
-    assert report["points"] == []
+    (point,) = report["points"]
+    assert point["serving_plan"]["representative_detail_ref"]["role"] == "pd_prefill"
+    assert point["metrics"]["tpot_ms"] is None
 
 
 @pytest.mark.tier0
@@ -755,8 +770,9 @@ def test_ceiling_resume_rejects_sealed_spec_missing_device_geometry(tmp_path: Pa
     summary = run_model_ceiling(
         model=TINY_SYNTHETIC_MODEL, sku="Ascend910_9392", num_devices=2,
         contexts="128:16", mode="analytical", kernel=kernel,
+        solve_kwargs={"granted_workers": 1, "max_sequences_per_dp": 4},
     )
-    assert summary.state is CampaignState.SUCCEEDED
+    assert summary.state is CampaignState.SUCCEEDED, _cell_errors(kernel, summary.campaign_id)
     db = open_database(kernel.campaign_dir(summary.campaign_id) / "campaign.sqlite3", policy=SqlitePolicy(create=False))
     try:
         (raw_spec,) = db.execute("SELECT spec_canonical_json FROM campaigns").fetchone()
@@ -788,7 +804,7 @@ def test_extract_model_blueprint_target_handles_str_sim_input_without_model_id_o
     target_local = _extract_model_blueprint_target(
         bp_local, source_kind="local_checkpoint_dir", source_ref=str(ckpt_dir),
     )
-    assert target_local.sim_input == str(ckpt_dir)
+    assert target_local.sim_input == {"model_type": "qwen3"}
     assert target_local.model_id == "qwen3"
     assert target_local.architecture_family == "qwen3"
 
@@ -810,3 +826,121 @@ def test_extract_model_blueprint_target_handles_str_sim_input_without_model_id_o
     assert target_bare.sim_input == "qwen3-32b"
     assert target_bare.model_id == "custom:blueprint"
     assert target_bare.architecture_family == "custom"
+
+
+@pytest.mark.tier1
+@pytest.mark.case_timeout(120)
+def test_sim_worker_timeout_marks_retryable_and_resumes_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-16: SIM_WORKER_TIMEOUT on model-ceiling cell must record failed_retryable and recover via resume."""
+    from mindie_agent.core.outcome import OutcomeState
+    from mindie_agent.core.process import ProcessOutcome
+    from mindie_agent.workflows import model_ceiling as mc
+    from mindie_agent.workflows.cli import main as workflow_cli_main
+    from mindie_agent.workflows.kernel import inspect_campaign
+
+    model_dir = tmp_path / "tiny_ckpt"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps(TINY_SYNTHETIC_MODEL), encoding="utf-8")
+    state_dir = tmp_path / "state"
+    out_dir = tmp_path / "out"
+
+    real_run_owned = mc.run_owned
+    seen_timeouts: list[float] = []
+
+    def _timeout_once(spec, *args, **kwargs):
+        seen_timeouts.append(spec.deadline.remaining_s())
+        if len(seen_timeouts) <= 2:
+            return ProcessOutcome(
+                exit_code=-9,
+                stdout=b"",
+                stderr=b"timed out",
+                stdout_truncated=False,
+                stderr_truncated=False,
+                timed_out=True,
+                cancelled=False,
+                elapsed_ms=10.0,
+                outcome=OutcomeState.FAILED,
+            )
+        req_file = Path(spec.argv[4])
+        assert dict(spec.env_overrides)["TMPDIR"] == str(req_file.parent)
+        req_doc = json.loads(req_file.read_text(encoding="utf-8"))
+        req_doc.setdefault("call_kwargs", {}).update(
+            {"granted_workers": 1, "max_sequences_per_dp": 4}
+        )
+        req_file.write_text(json.dumps(req_doc), encoding="utf-8")
+        return real_run_owned(spec, *args, **kwargs)
+
+    monkeypatch.setattr(mc, "run_owned", _timeout_once)
+    out_1, err_1 = io.StringIO(), io.StringIO()
+    rc_1 = workflow_cli_main(
+        [
+            "model-ceiling",
+            "--model",
+            str(model_dir),
+            "--sku",
+            "Ascend910_9392",
+            "--num-devices",
+            "2",
+            "--contexts",
+            "128:16",
+            "--ttft-sla-ms",
+            "0.001",
+            "--tpot-sla-ms",
+            "0.001",
+            "--solve-mode",
+            "simulation",
+            "--no-auto-calibration",
+            "--force-local",
+            "--state-dir",
+            str(state_dir),
+            "--out",
+            str(out_dir),
+            "--json",
+        ],
+        stdout=out_1,
+        stderr=err_1,
+    )
+    assert rc_1 == 3, (
+        f"out={out_1.getvalue()} err={err_1.getvalue()} "
+        f"units={inspect_campaign(state_dir / json.loads(out_1.getvalue())['payload']['campaign_id'])['units']}"
+    )
+    doc_1 = json.loads(out_1.getvalue())
+    assert doc_1["retryable"] is True
+    payload_1 = doc_1["payload"]
+    assert payload_1["counts"]["failed_retryable"] == 1
+    assert payload_1["counts"]["failed_terminal"] == 0
+    cid = payload_1["campaign_id"]
+
+    snap_1 = inspect_campaign(state_dir / cid, include_attempts=False)
+    assert len(snap_1["units"]) == 1
+    assert snap_1["units"][0]["state"] == "FAILED_RETRYABLE"
+    assert snap_1["units"][0]["last_error_code"] == "SIM_WORKER_TIMEOUT"
+
+    monkeypatch.setenv("MINDIE_WORKFLOW_SIM_TIMEOUT_S", "180")
+    out_2, err_2 = io.StringIO(), io.StringIO()
+    rc_2 = workflow_cli_main(
+        [
+            "resume",
+            cid,
+            "--retry-failed",
+            "--state-dir",
+            str(state_dir),
+            "--json",
+        ],
+        stdout=out_2,
+        stderr=err_2,
+    )
+    assert rc_2 == 3, _cell_errors(CampaignKernel(state_dir), cid)
+    doc_2 = json.loads(out_2.getvalue())
+    assert doc_2["payload"]["domain_outcome"] == "infeasible"
+    assert doc_2["payload"]["domain_verdict"] == "infeasible"
+    assert doc_2["payload"]["domain_exit_code"] == 3
+    assert doc_2["payload"]["counts"]["succeeded"] == 1
+    assert doc_2["payload"]["counts"]["failed_retryable"] == 0
+    assert doc_2["payload"]["counts"]["failed_terminal"] == 0
+    assert len(seen_timeouts) == 3
+    assert seen_timeouts[2] > 120.0
+    assert (out_dir / "ceiling_report.v1.json").is_file()

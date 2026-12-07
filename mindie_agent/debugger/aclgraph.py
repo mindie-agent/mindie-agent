@@ -27,21 +27,31 @@ and HBM-budgeted single-step `index_copy_` `ACLGraphDumper` returning frozen `AC
 
 from __future__ import annotations
 
+import csv
 import fnmatch
 import importlib
 import inspect
+import io
+import json
+import math
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal
 
+from mindie_agent.core.io import safe_read_bounded
 from mindie_agent.core.observability import record_degraded
 from mindie_agent.debugger.api import ACLGraphLayerDiff, ACLGraphReport, ACLGraphViolation
 from mindie_agent.debugger.storage_graph import (
+    StorageEvidence,
+    compare_storage_evidence,
     compare_tensors,
     flatten_tree_with_paths,
     is_tensor_like,
     lazy_import_torch,
+    parse_storage_evidence,
 )
 
 __all__ = (
@@ -808,3 +818,221 @@ class ACLGraphDumper:
             error_code="missing_eager_layers" if missing_layers else None,
             error_message=f"Missing eager layers: {', '.join(missing_layers)}" if missing_layers else None,
         )
+
+@dataclass(frozen=True, slots=True)
+class GraphLaunchEvidence:
+    graph_mode: str | None
+    capture_sizes: tuple[int, ...] | None
+    launch_blocking: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class ArchivedCaptureGuardReport:
+    status: Literal["clean", "capture_hazard", "insufficient_evidence"]
+    operations_checked: int
+    unevaluated_transfers: int
+    violations: tuple[ACLGraphViolation, ...]
+    launch: GraphLaunchEvidence | None
+
+
+@dataclass(frozen=True, slots=True)
+class GraphReplayEvent:
+    sequence: int
+    operation: str
+    phase: Literal["capture", "replay"]
+    graph_id: str | None
+    timestamp: int | float | None
+    pointer_stable: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class ArchivedReplayReport:
+    status: Literal["observed", "insufficient_evidence"]
+    source_kind: Literal["event_trace", "kernel_csv"]
+    records_scanned: int
+    captures_observed: int
+    replays_observed: int
+    replays_with_pointer_evidence: int
+    pointer_stable: bool | None
+    sequence: tuple[GraphReplayEvent, ...]
+    launch: GraphLaunchEvidence | None
+
+
+_GRAPH_CAPTURE_APIS = {"capture", "aclmdlricaptureend", "rtstreamendcapture"}
+_GRAPH_REPLAY_APIS = {"replay", "aclmdlriexecuteasync", "aclmdlriexecute", "aclrtlaunchgraph", "npugraph::replay"}
+
+
+def _archived_records(payload: object, *, operations: bool = False) -> list[Mapping[str, Any]]:
+    if isinstance(payload, Mapping):
+        keys = ("operations", "events", "traceEvents") if operations else ("events", "traceEvents")
+        for key in keys:
+            if key in payload:
+                payload = payload[key]
+                break
+    if not isinstance(payload, list) or any(not isinstance(item, Mapping) for item in payload):
+        raise ValueError("Graph evidence requires an array of operation or trace event objects.")
+    return payload
+
+
+def _graph_launch_evidence(payload: object) -> GraphLaunchEvidence | None:
+    if not isinstance(payload, Mapping):
+        return None
+    env = payload.get("env", {})
+    if not isinstance(env, Mapping):
+        raise ValueError("Graph launch env must be a JSON object.")
+    blocking_value = env.get("ASCEND_LAUNCH_BLOCKING")
+    blocking = None
+    if blocking_value is not None:
+        if type(blocking_value) not in (str, int, bool) or str(blocking_value).lower() not in {"0", "1", "false", "true"}:
+            raise ValueError("ASCEND_LAUNCH_BLOCKING evidence must be 0, 1, false or true.")
+        blocking = str(blocking_value).lower() in {"1", "true"}
+
+    config = payload
+    if "serve_argv" in payload:
+        argv = payload["serve_argv"]
+        if type(argv) is not list or any(type(arg) is not str for arg in argv):
+            raise ValueError("Graph launch serve_argv must be an array of command arguments.")
+        if "--compilation-config" in argv:
+            i = argv.index("--compilation-config") + 1
+            if i == len(argv):
+                raise ValueError("The recorded --compilation-config argument has no value.")
+            config = json.loads(argv[i])
+            if not isinstance(config, Mapping):
+                raise ValueError("The recorded --compilation-config must be a JSON object.")
+
+    mode, sizes = config.get("cudagraph_mode"), config.get("cudagraph_capture_sizes")
+    if mode is not None and (type(mode) is not str or not mode):
+        raise ValueError("Graph launch cudagraph_mode must be a nonempty string.")
+    if sizes is not None and (type(sizes) is not list or any(type(x) is not int or x <= 0 for x in sizes)):
+        raise ValueError("Graph launch capture sizes must be an array of positive integers.")
+    if mode is None and sizes is None and blocking is None:
+        return None
+    return GraphLaunchEvidence(mode.upper() if mode is not None else None, tuple(sizes) if sizes is not None else None, blocking)
+
+
+def inspect_capture_operations(payload: object) -> ArchivedCaptureGuardReport:
+    """Evaluate recorded capture operations using the live guard's restriction checks."""
+    launch = _graph_launch_evidence(payload)
+    declared = isinstance(payload, Mapping) and "operations" in payload
+    has_trace = not isinstance(payload, Mapping) or any(key in payload for key in ("operations", "events", "traceEvents"))
+    operations = _archived_records(payload, operations=True) if has_trace else ()
+    guard = ACLGraphCaptureGuard()
+    checked = unevaluated = 0
+    if launch is not None and launch.launch_blocking and launch.graph_mode not in (None, "NONE"):
+        guard.record_violation(
+            "launch_blocking", "ASCEND_LAUNCH_BLOCKING was enabled in the recorded graph launch configuration.",
+            hint="Set ASCEND_LAUNCH_BLOCKING=0 for graph capture.",
+        )
+    for event in operations:
+        if event.get("capture", declared) is not True:
+            continue
+        op = event.get("op", event.get("name"))
+        if type(op) is not str or not op:
+            raise ValueError("A captured operation must supply an operation name.")
+        op = op.removeprefix("Tensor.")
+        args = ()
+        kwargs = {}
+        if op in {"to", "cpu"}:
+            source = event.get("source_device")
+            target = "cpu" if op == "cpu" else event.get("target_device")
+            if type(source) is not str or type(target) is not str:
+                unevaluated += 1
+                continue
+            args = (SimpleNamespace(device=source),)
+            kwargs["device"] = target
+        if event.get("as_tuple") is True:
+            kwargs["as_tuple"] = True
+        guard.check_op(op, args, kwargs)
+        checked += 1
+    report = guard.report()
+    status: Literal["clean", "capture_hazard", "insufficient_evidence"] = "clean"
+    if report.violations:
+        status = "capture_hazard"
+    elif not checked or unevaluated:
+        status = "insufficient_evidence"
+    return ArchivedCaptureGuardReport(
+        status, checked, unevaluated,
+        tuple(replace(item, call_site=None) for item in report.violations), launch,
+    )
+
+
+def inspect_graph_replay(payload: object, *, configuration: object = None) -> ArchivedReplayReport:
+    """Report graph events observed in an archive and check recorded input addresses when paired."""
+    records = _archived_records(payload)
+    observed = []
+    for event in records:
+        if event.get("ph") not in (None, "X", "B", "i", "I"):
+            continue
+        op = event.get("op", event.get("name"))
+        if type(op) is not str:
+            continue
+        api = op.casefold()
+        phase: Literal["capture", "replay"]
+        if api in _GRAPH_CAPTURE_APIS:
+            phase = "capture"
+        elif api in _GRAPH_REPLAY_APIS:
+            phase = "replay"
+        else:
+            continue
+        args = event.get("args", {})
+        if not isinstance(args, Mapping):
+            raise ValueError("Archived graph event args must be an object.")
+        identity = event.get("graph_id", args.get("graph_id"))
+        if identity is not None and type(identity) not in (str, int):
+            raise ValueError("Recorded graph IDs must be strings or integers.")
+        timestamp = event.get("ts")
+        if timestamp is not None and (type(timestamp) not in (int, float) or not math.isfinite(timestamp)):
+            raise ValueError("Recorded graph timestamps must be finite numbers.")
+        raw_storage = event.get("storage", args.get("storage"))
+        snapshot = parse_storage_evidence(raw_storage) if raw_storage is not None else None
+        graph_id = str(identity) if identity is not None else None
+        observed.append((op, phase, graph_id, timestamp, snapshot))
+
+    if observed and all(row[3] is not None for row in observed):
+        observed.sort(key=lambda row: row[3])
+    captures: dict[tuple[str, str], StorageEvidence] = {}
+    events = []
+    for op, phase, graph_id, timestamp, snapshot in observed:
+        stable = None
+        if graph_id is not None and snapshot is not None:
+            key = (snapshot.scope, graph_id)
+            if phase == "capture":
+                captures[key] = snapshot
+            elif key in captures:
+                changes = compare_storage_evidence(captures[key], snapshot)
+                if any(change.identity == "rebound" for change in changes):
+                    stable = False
+                elif all(change.identity in {"same_allocation", "same_address"} for change in changes):
+                    stable = True
+        events.append(GraphReplayEvent(len(events), op, phase, graph_id, timestamp, stable))
+
+    replays = [event for event in events if event.phase == "replay"]
+    checked = [event.pointer_stable for event in replays if event.pointer_stable is not None]
+    stable = False if False in checked else (True if replays and len(checked) == len(replays) else None)
+    return ArchivedReplayReport(
+        "observed" if replays else "insufficient_evidence", "event_trace", len(records),
+        len(events) - len(replays), len(replays), len(checked), stable, tuple(events),
+        _graph_launch_evidence(configuration),
+    )
+
+
+def inspect_kernel_replay_csv(path: Path, *, configuration: object = None) -> ArchivedReplayReport:
+    """Count captured kernel rows, which do not establish graph replay or pointer identity."""
+    artifact = safe_read_bounded(path, root=path.resolve().parent, max_bytes=50 * 1024 * 1024)
+    if artifact.truncated:
+        raise ValueError("Graph kernel CSV exceeds the 50 MiB input limit.")
+    reader = csv.DictReader(io.StringIO(artifact.data.decode("utf-8-sig")), strict=True)
+    required_fields = {"Name", "Task ID", "Stream ID"}
+    try:
+        if reader.fieldnames is None or not required_fields.issubset(reader.fieldnames):
+            raise ValueError("Expected a profiler kernel CSV with Name, Task ID and Stream ID fields.")
+        count = 0
+        for row in reader:
+            if any(not row[key] for key in required_fields):
+                raise ValueError(f"Missing kernel evidence in CSV row {reader.line_num}.")
+            count += 1
+    except csv.Error as exc:
+        raise ValueError(f"Invalid profiler kernel CSV: {exc}") from exc
+    return ArchivedReplayReport(
+        "insufficient_evidence", "kernel_csv", count, 0, 0, 0, None, (), _graph_launch_evidence(configuration),
+    )

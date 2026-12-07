@@ -18,14 +18,14 @@ from mindie_agent.sim.catalog.ops import packed_weight_bytes
 from mindie_agent.sim.compose import resolve_case_contracts
 from mindie_agent.sim.optimization.dual_bound import compute_global_compulsory_lower_bound_ns
 from mindie_agent.sim.prediction.capacity import Memory
-from mindie_agent.sim.prediction.network.capacity_window import capacity_window
-from mindie_agent.sim.prediction.network.peaks import _resolve_speculative_tokens
-from mindie_agent.sim.prediction.operators.moe_transport.moe_transport import _transport_format
-from mindie_agent.sim.prediction.operators.paged_mla.mqsmla import (
+from mindie_agent.sim.prediction.frontend.moe_transport_config import _transport_format
+from mindie_agent.sim.prediction.frontend.mqsmla_abi_declaration import (
     KV_QUANT_FP8,
     KV_QUANT_MXFP8,
-    quant_row_bytes,
+    KV_QUANT_ROW_BYTES,
 )
+from mindie_agent.sim.prediction.network.capacity_window import capacity_window
+from mindie_agent.sim.prediction.network.peaks import _resolve_speculative_tokens
 from mindie_agent.sim.primitives import load_primitives, load_tilelang_calibration
 from mindie_agent.sim.rewrite.apply import resolve_scenario
 from mindie_agent.sim.schema.scenario import resolve_layer_geometry
@@ -68,14 +68,14 @@ def test_a6_curated_checkpoints_and_skus():
         ops = sim.target_operators(case, phase="decode", tokens=1, context=1024,
                                    sequences=2, scope="model", layer_limit=4)
         experts = [op for op in ops if op.op_id.endswith(".expert_up")]
-        assert experts and {op.precision_abi.linear_method for op in experts} == {method}, checkpoint
+        assert experts and {op.precision_abi.value.linear_method for op in experts} == {method}, checkpoint
         if checkpoint in {K3_W4, K31_W4}:
             latent = [op for op in ops if op.recipe == "latent_projection"]
-            assert latent and {op.precision_abi.linear_method for op in latent} == {"w8a8"}, checkpoint
+            assert latent and {op.precision_abi.value.linear_method for op in latent} == {"w8a8"}, checkpoint
         if method == "w8a8":
-            abi = experts[0].precision_abi
-            assert (abi.weight_metadata[0], abi.weight_scale_dtype, abi.weight_scale_bytes) == (
-                ("storage_scale_format", "fp32"), "bf16", 2,
+            abi = experts[0].precision_abi.value
+            assert (abi.weight_quant.storage_scale_format.value, abi.weight_scale_dtype, abi.weight_scale_bytes) == (
+                "fp32", "bf16", 2,
             ), checkpoint
         if hardware in ARCH22:
             assert not any(op.dtype in {"fp8_e4m3", "fp8_e5m2", "mxfp4", "mxfp8"} for op in ops), hardware
@@ -118,23 +118,23 @@ def test_a6_forced_eplb_topologies():
             attention = [op for op in ops if op.op_id.endswith((".linear_reduce", ".output_reduce"))]
             assert bool(attention) == (tp > 1), label
             for op in attention:
-                assert dict(op.metadata)["comm_axis"] == "tp", label
+                assert op.sharding.comm_axis.value.value == "tp", label
                 assert isclose(op.link_bytes, 2 * (tp - 1) / tp * (batch // dp) * 7168 * 2), label
             if tp == 1:
                 assert not any(op.family == "allreduce" for op in ops), label
             up = next(op for op in ops if op.op_id == "s0.l1.expert_up")
-            routing = dict(up.metadata)["routing_realization"]
-            assert routing["basis"] == "forced_balanced_integer_counts", label
-            rows = routing["global_expert_rows"]
+            routing = up.execution.moe.assignment_ledger.value
+            assert routing.basis == "forced_balanced_integer_counts", label
+            rows = routing.global_expert_rows
             assert len(rows) == experts and sum(rows) == batch * top_k, label
             assert max(rows) - min(rows) <= 1 and all(type(row) is int for row in rows), label
-            assert tuple(routing["rank_assignment_rows"]) == (batch * top_k // ep,) * ep, label
-            dispatch = dict(next(op for op in ops if op.op_id == "s0.l1.dispatch").metadata)
-            assert (dispatch["comm_axis"], dispatch["comm_group_size"]) == ("ep", ep), label
+            assert tuple(routing.rank_assignment_rows) == (batch * top_k // ep,) * ep, label
+            dispatch = next(op for op in ops if op.op_id == "s0.l1.dispatch")
+            assert (dispatch.sharding.comm_axis.value.value, dispatch.sharding.comm_group_size.value) == ("ep", ep), label
             combine = next(op for op in ops if op.op_id in {"s0.l1.combine", "s0.l1.unpack"}
-                           and dict(op.metadata).get("comm_axis") == "ep")
-            assert dict(combine.metadata)["comm_group_size"] == ep, label
-            assert routing["communication_assumption"] == "uniform_peer_payload", label
+                           and (op.sharding.comm_axis.value.value if op.sharding.comm_axis.present else None) == "ep")
+            assert combine.sharding.comm_group_size.value == ep, label
+            assert routing.communication_assumption == "uniform_peer_payload", label
 
 
 def test_a6_kda_speculation_and_dspark_companions():
@@ -166,16 +166,15 @@ def test_a6_kda_speculation_and_dspark_companions():
             scan = ops["s0.l0.recurrent_scan0"]
             assert scan.recipe == "vllm_ascend_recurrent_kda_arch35", label
             assert scan.local_shape == (4 * width, 12, 128, 128), label
-            scan_meta = dict(scan.metadata)
-            assert scan_meta["sequence_tokens"] == (width,) * 4 and scan_meta["recover_ssm"], label
-            assert scan_meta["kda_recurrent_params"]["record_stride"] == width, label
+            assert scan.execution.attention.sequence_tokens == (width,) * 4 and scan.execution.recurrent.recover_ssm.value, label
+            assert scan.execution.recurrent.history_shape.value[1] == width, label
             assert ops["s0.l0.short_convolution"].local_shape[0] == 4 * width * 3 * 12 * 128, label
-            commit_meta = dict(ops["s0.recover_ssm_commit"].metadata)
-            assert (commit_meta["active_sequences"], commit_meta["state_slots"]) == (4, 4), label
-            assert tuple(commit_meta["accepted_per_request"]) == (accepted,) * 4, label
+            commit = ops["s0.recover_ssm_commit"]
+            assert (commit.execution.kernels.value.active_sequences.value, commit.execution.recurrent.state_rows.value) == (4, 4), label
+            assert tuple(row.tokens for row in commit.execution.token_work.selected_tokens_by_request) == (accepted,) * 4, label
             assert ops["s0.l3.kv_store"].local_shape[0] == 4 * width, label
-            draft_ops = [op for op in ops.values() if "draft_step" in dict(op.metadata)]
-            assert {dict(op.metadata)["draft_step"] for op in draft_ops} == {0}, label
+            draft_ops = [op for op in ops.values() if (op.capture.present and op.capture.value.draft_step.present)]
+            assert {op.capture.value.draft_step.value for op in draft_ops} == {0}, label
             assert len({op.layer for op in draft_ops if op.family == "attention"}) == 5, label
             active = Memory(parsed).cache_pool_breakdown(1024, padded=True)
             assert active["query_tokens"] == width, label
@@ -238,7 +237,7 @@ def test_a6_kda_pcp_and_mla_dcp_collectives():
         gather = [op for op in ops if op.recipe == "dcp_query_allgather"]
         assert len(gather) == degree - 1, f"DCP{degree} query gather count"
         if degree == 2:
-            assert gather[0].local_shape == (2, 96, 576) and dict(gather[0].metadata)["comm_group_size"] == 2
+            assert gather[0].local_shape == (2, 96, 576) and gather[0].sharding.comm_group_size.value == 2
             pack = next(op for op in ops if op.recipe == "dcp_query_pack")
             assert pack.local_shape == (2, 48, 576) and pack.op_id in gather[0].deps
         scan = next(op for op in ops if op.op_id == "s0.l0.recurrent_scan0")
@@ -263,14 +262,13 @@ def test_a6_mxfp_precision_and_shared_expert_overlap():
         ), track
         qkv, gate = ops["s0.l0.linear_qkv"], ops["s0.l0.linear_bfg"]
         assert qkv.local_shape == (4, 3 * 12 * 128, 7168), track
-        assert (qkv.precision_abi.linear_method, gate.precision_abi.weight_dtype) == ("mx_fp8", "bf16"), track
+        assert (qkv.precision_abi.value.linear_method, gate.precision_abi.value.weight_dtype) == ("mx_fp8", "bf16"), track
         for suffix in ("latent_down", "latent_up"):
-            assert ops[f"s0.l1.{suffix}"].precision_abi.linear_method == "mx_fp8", track
-        abi = ops["s0.l1.expert_up"].precision_abi
+            assert ops[f"s0.l1.{suffix}"].precision_abi.value.linear_method == "mx_fp8", track
+        abi = ops["s0.l1.expert_up"].precision_abi.value
         assert (abi.linear_method, abi.weight_dtype, abi.act_group_size) == ("mx_fp4", "mxfp4", 32), track
         assert (abi.weight_scale_dtype, abi.weight_scale_bytes) == ("fp8_e8m0", 1), track
-        weight = dict(ops["s0.l1.expert_up"].metadata)
-        assert weight["packed_weight_bytes"] == weight["weight_payload_bytes"] * (1 + 2 / 32), track
+        assert ops['s0.l1.expert_up'].quant.packed_weight_bytes.value == ops["s0.l1.expert_up"].quant.weight_payload_bytes.value * (1 + 2 / 32), track
         assert case["runtime"]["metadata"]["moe_route"]["effective_multistream_overlap_shared_expert"], track
         assert ops["s0.l1.shared.gate_up"].stream, f"{track} shared expert lost its stream"
 
@@ -281,11 +279,11 @@ def test_a6_aclgraph_sequence_parallel_and_mc2():
                                 graph_capture_mode=mode, enable_fused_mc2=mc2)
         ops = sim.target_operators(case, phase="decode", tokens=1, context=1024,
                                    sequences=2, scope="model", layer_limit=2)
-        assert any(dict(op.metadata).get("graph_captured") for op in ops) == (mode == "full"), mode
+        assert any((op.capture.value.graph_captured.value_or(None) if op.capture.present else None) for op in ops) == (mode == "full"), mode
         assert any(op.op_id.endswith(".attention.sp_gather") for op in ops) == sp, mode
         if sp:
             gather = next(op for op in ops if op.op_id == "s0.l0.attention.sp_gather")
-            assert dict(gather.metadata)["comm_group_size"] == 2 and gather.local_shape == (2, 7168)
+            assert gather.sharding.comm_group_size.value == 2 and gather.local_shape == (2, 7168)
         route = case["runtime"]["metadata"]["moe_route"]
         assert route["effective_enable_fused_mc2"] == mc2, mode
         assert route["effective_multistream_overlap_shared_expert"] == (mc2 == 0), mode
@@ -306,7 +304,7 @@ def test_a6_mxfp4_megamoe_batch_12_cost():
             fused, = route
             assert fused.recipe == "megamoe_arch35", track
         else:
-            native = {dict(op.metadata).get("native_kind") for op in route}
+            native = {op.execution.lowering.native_kind.value.value if op.execution.lowering.native_kind.present else None for op in route}
             assert {"MoeDistributeDispatchV3", "MoeDistributeCombineV3"} <= native, track
             assert {op.family for op in route} >= {"grouped_gemm", "mc2_protocol"}, track
         costs[track] = sim.operator_costs(case, route)["operator_sum_ms"]
@@ -350,8 +348,8 @@ def test_a6_tilelang_and_native_fp8():
         case = sim.compose_case("kimi-k2", hardware, tp=2, dp=4, ep=8, graph_capture_mode="none")
         ops = sim.target_operators(case, phase="decode", tokens=1, context=1024,
                                    sequences=2, scope="model", layer_limit=2)
-        assert any(op.precision_abi and op.precision_abi.linear_method == "fp8"
-                   and op.precision_abi.compute_dtype == "fp8_e4m3" for op in ops), hardware
+        assert any(op.precision_abi and op.precision_abi.value.linear_method == "fp8"
+                   and op.precision_abi.value.compute_dtype == "fp8_e4m3" for op in ops), hardware
         matrix = next(op for op in ops if op.op_id == "s0.l1.expert_up")
         assert isclose(matrix.flops, 2 * matrix.local_shape[0] * matrix.local_shape[1] * matrix.local_shape[2])
 
@@ -360,8 +358,8 @@ def test_a6_tilelang_and_native_fp8():
     case["runtime"]["kernels"]["lowerings"]["kda"] = {"implementation": "vllm_ascend_kda_chunk_prepare_state"}
     ops = sim.target_operators(case, phase="prefill", tokens=128, scope="model", layer_limit=1)
     assert any(op.recipe == "vllm_ascend_kda_fwd_h" for op in ops), "native chunk KDA prefill"
-    assert quant_row_bytes(KV_QUANT_MXFP8) == 576 + 8
-    assert quant_row_bytes(KV_QUANT_FP8) == 576 + 32
+    assert KV_QUANT_ROW_BYTES[KV_QUANT_MXFP8] == 576 + 8
+    assert KV_QUANT_ROW_BYTES[KV_QUANT_FP8] == 576 + 32
 
 
 def test_a6_tilelang_flash_kda_template():

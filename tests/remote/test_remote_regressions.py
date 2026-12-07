@@ -323,7 +323,7 @@ def test_proc_scan_rejects_missing_or_corrupt_live_identity(tmp_path):
 @pytest.mark.skipif(sys.platform == "win32", reason="subreaper_daemon is POSIX-only")
 def test_subreaper_escaped_grandchild_drain_on_normal_exit(tmp_path: Path) -> None:
     """Regression for #5 Bug #3: escaped setsid() grandchild carrying job token is killed on main exit."""
-    short_run = Path(tempfile.mkdtemp(prefix="msr-reg-", dir="/tmp"))
+    short_run = Path(tempfile.mkdtemp(prefix="msr-reg-", dir=None if sys.platform == "win32" else "/tmp"))
     sock_path = short_run / "daemon.sock"
     jobs_dir = tmp_path / "jobs"
     pid_file = tmp_path / "grandchild.pid"
@@ -490,3 +490,81 @@ def test_run_remote_python_json_export_and_live_rpc_worker_roundtrip() -> None:
         assert res["env_truncated"] is False
     finally:
         pool.close_all()
+
+
+@pytest.mark.tier1
+@pytest.mark.skipif(sys.platform == "win32", reason="Subreaper helper split streams use POSIX pipes")
+def test_bug44_hostqueue_release_hook_ignores_stderr_warnings_and_preserves_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-44: stderr warnings (e.g. Python 3.14 SyntaxWarning) never break release hook JSON parsing."""
+    ss = tmp_path / "ss"
+    ss.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    ss.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=":")
+    sdir = tmp_path / "hq"
+    db = sdir / "queue.sqlite3"
+    acq = _acquire_compile_lease(sdir, "L-bug44", now=time.time())
+    ep = acq["coordination_epoch"]
+    ft = int(acq["lease"]["fence_token"])
+    daemon = sr.SubreaperDaemon(run_dir=tmp_path / "run", jobs_dir=tmp_path / "jobs")
+    try:
+        # 1. Helper emits Python 3.14 SyntaxWarning + >70 KiB noise on stderr while returning valid JSON on stdout.
+        hq_real = tmp_path / "_hq_zipapp" / "hq.py"
+        hq_real.parent.mkdir(parents=True, exist_ok=True)
+        hq_real.write_bytes(_load_hq_payload().source_bytes)
+        hq_real.chmod(0o700)
+        noisy_wrapper = tmp_path / "noisy_hq_wrapper.py"
+        noisy_wrapper.write_text(
+            "import subprocess, sys\n"
+            "sys.stderr.write(\"/tmp/hq.py:723: SyntaxWarning: 'return' in a 'finally' block\\n\")\n"
+            "sys.stderr.write('W' * 70000 + '\\n')\n"
+            "sys.stderr.flush()\n"
+            f"proc = subprocess.run([sys.executable, '-I', {str(hq_real)!r}], input=sys.stdin.buffer.read())\n"
+            "raise SystemExit(proc.returncode)\n",
+            encoding="utf-8",
+        )
+        noisy_wrapper.chmod(0o700)
+        status, detail = daemon._run_hostqueue_release_hook(
+            {
+                "db_path": str(db),
+                "host_state_dir": str(sdir),
+                "lease_id": "L-bug44",
+                "coordination_epoch": ep,
+                "fence_token": ft,
+                "host_queue_script": str(noisy_wrapper),
+            },
+            effective_quiet=True,
+            timeout_s=5.0,
+        )
+        assert status == "ok", f"Expected release ok despite stderr warning, got {status}: {detail}"
+        assert "SyntaxWarning" not in (detail or "")
+        st = hqr.handle_request({"protocol_version": 2, "action": "status", "db_path": str(db), "lease_id": "L-bug44"})
+        assert st["leases"][0]["state"] == "released"
+
+        # 2. Invalid stdout still fails closed AND preserves stderr diagnostic context.
+        bad_helper = tmp_path / "bad_hq_helper.py"
+        bad_helper.write_text(
+            "import sys\n"
+            "sys.stderr.write('boom-diagnostic-on-stderr\\n')\n"
+            "sys.stdout.write('not-json\\n')\n",
+            encoding="utf-8",
+        )
+        bad_helper.chmod(0o700)
+        err_status, err_detail = daemon._run_hostqueue_release_hook(
+            {
+                "db_path": str(db),
+                "host_state_dir": str(sdir),
+                "lease_id": "L-bug44",
+                "coordination_epoch": ep,
+                "fence_token": ft,
+                "host_queue_script": str(bad_helper),
+            },
+            effective_quiet=True,
+            timeout_s=5.0,
+        )
+        assert err_status == "error"
+        assert err_detail is not None and err_detail.startswith("missing_release_ack:")
+        assert "boom-diagnostic-on-stderr" in err_detail
+    finally:
+        daemon._sel.close()

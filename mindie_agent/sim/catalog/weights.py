@@ -35,20 +35,27 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
-from typing import Any
 
+from mindie_agent.sim.catalog.expert_slots import ExpertSlotPlan
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.catalog.config import _int, _required_int, entry_value
+from mindie_agent.sim.schema.json_wire import JsonNull
+from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.catalog.draft_weights import (
     draft_terms,
     draft_weight_summary,
     require_model_quant,
 )
+from mindie_agent.sim.catalog.engram import engram_table_parameter_id
 from mindie_agent.sim.catalog.ownership import (
     external_shared_weight_bytes,
     external_shared_weight_terms,
 )
+from mindie_agent.sim.catalog.projection_placement import parameter_placement_table
+from mindie_agent.sim.catalog.projection_roles import ROLE_ATTENTION_OUTPUT, _term_role, role_width
 from mindie_agent.sim.catalog.weight_layer_terms import (
     _attention_terms,
     _compressor_terms,
@@ -70,12 +77,19 @@ from mindie_agent.sim.catalog.weight_terms import (
     _local_groups,
     _sharded_shape,
     _t,
+    place_weight_term,
     term_bytes,
     term_payload_bytes,
 )
+from mindie_agent.sim.ir.linear_sharding import (
+    ParameterBackingAlloc, ParameterPlacementEntry,
+    ParameterPlacementTable,
+    PerLinearShardingPolicy,
+    QuantFormatSpec,
+)
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.model import ModelSpec
-from mindie_agent.sim.schema.model_types import QuantSpec
+from mindie_agent.sim.schema.model import ModelSpec, LayerPlan
+from mindie_agent.sim.schema.model_types import QuantSpec, DraftSpec, VisionSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 
 from .qwen4_components import (
@@ -130,12 +144,13 @@ def _resident_parallel(
             and int(placed.dcp_pcp_factor) == 1
             and int(placed.dcp_dp_width) == 1):
         eff_tp = max(1, int(placed.tp) // int(placed.dcp_tp_gather))
-        placed = replace(placed, tp=eff_tp, q_proj_tp=1, dcp_linear_tp=1)
+        placed = replace(placed, tp=eff_tp, linear_sharding=placed.linear_sharding.with_width("attention_input", 1))
     if (pcp_o_proj_weight_sharding and int(placed.pcp) > 1
-            and term.placement_role == "attention_output"):
-        base_width = max(int(placed.tp), int(placed.effective_o_proj_tp))
-        placed = replace(placed, dcp_linear_tp=1,
-                         o_proj_tp=base_width * int(placed.pcp))
+            and _term_role(term) == ROLE_ATTENTION_OUTPUT):
+        base_width = max(int(placed.tp), role_width(ROLE_ATTENTION_OUTPUT, placed))
+        placed = replace(placed, linear_sharding=placed.linear_sharding.with_width(
+            "attention_output", base_width * int(placed.pcp),
+        ))
     return placed
 
 
@@ -143,7 +158,7 @@ def _expand_resident_terms(
     term: WeightTerm, parallel: ParallelSpec, shared_expert_dp: bool,
     *, pcp_o_proj_weight_sharding: bool = False,
     dcp_q_replicate: bool = False,
-    model: ModelSpec | None = None,
+    model: Slot[ModelSpec] = EMPTY_SLOT,
 ) -> tuple[tuple[WeightTerm, ParallelSpec], ...]:
     """Return placed ``(term, parallel)`` pairs, splitting ``W_UK_T`` when replicated under DCP."""
     placed = _resident_parallel(
@@ -159,22 +174,22 @@ def _expand_resident_terms(
             uk_rows = int(term.units) * int(term.unit_width)
         else:
             uk_rows = term.rows // 2
-            if model is not None:
+            if model.present:
                 mla_plan = next(
                     (
-                        lp for lp in model.layer_plans
+                        lp for lp in model.value.layer_plans
                         if lp.attention == "mla"
                         and (lp.qk_nope_head_dim + lp.v_head_dim) > 0
                         and int(lp.num_heads) * (int(lp.qk_nope_head_dim) + int(lp.v_head_dim)) == term.rows
                     ),
                     None,
-                ) or next((lp for lp in model.layer_plans if lp.attention == "mla"), None)
+                ) or next((lp for lp in model.value.layer_plans if lp.attention == "mla"), None)
                 if mla_plan is not None and (mla_plan.qk_nope_head_dim + mla_plan.v_head_dim) > 0:
                     uk_rows = int(mla_plan.num_heads) * int(mla_plan.qk_nope_head_dim)
         uv_rows = max(0, term.rows - uk_rows)
         if uk_rows > 0 and uv_rows > 0:
             eff_tp = max(1, int(placed.tp) // int(parallel.dcp_tp_gather))
-            placed_uk = replace(placed, tp=eff_tp, q_proj_tp=1, dcp_linear_tp=1)
+            placed_uk = replace(placed, tp=eff_tp, linear_sharding=placed.linear_sharding.with_width("attention_input", 1))
             return (
                 (replace(term, name="w_uk_t", rows=uk_rows, units=0, unit_width=0), placed_uk),
                 (replace(term, name="w_uv", rows=uv_rows, units=0, unit_width=0), placed),
@@ -183,13 +198,12 @@ def _expand_resident_terms(
 
 
 def _special_layer_keys(model: ModelSpec) -> tuple[set[str], set[str]]:
-    meta = dict(model.metadata)
     by_index: set[str] = set()
     by_native: set[str] = set()
     for name in ("prepared_mx32_matrix", "mla_head_padding",
                  "kda_input_projection", "causal_conv_update",
                  "layer_quant_overrides"):
-        block = meta.get(name)
+        block = entry_value(model.metadata, name).value_or(JsonNull.NULL)
         if isinstance(block, Mapping):
             layers = block.get("layers")
             if isinstance(layers, Mapping):
@@ -199,8 +213,8 @@ def _special_layer_keys(model: ModelSpec) -> tuple[set[str], set[str]]:
             native_layers = block.get("native_layers")
             if isinstance(native_layers, Mapping):
                 by_native.update(str(k) for k in native_layers)
-    quant = getattr(model, "quant", None)
-    if quant is not None and getattr(quant, "layer_quant_overrides", ()):
+    quant = model.quant.value if model.quant.present else None
+    if quant is not None and quant.layer_quant_overrides:
         q_block = quant.layer_quant_overrides_dict()
         q_layers = q_block.get("layers")
         if isinstance(q_layers, Mapping):
@@ -213,19 +227,11 @@ def _special_layer_keys(model: ModelSpec) -> tuple[set[str], set[str]]:
     return by_index, by_native
 
 
-def _cache_key(obj: Any) -> Any:
-    try:
-        hash(obj)
-        return obj
-    except TypeError:
-        return None
-
-
-def _tag_mla_kv_b_terms(plan: Any, terms: Sequence[WeightTerm]) -> tuple[WeightTerm, ...]:
+def _tag_mla_kv_b_terms(plan: LayerPlan, terms: Sequence[WeightTerm]) -> tuple[WeightTerm, ...]:
     """Attach per-layer ``(num_heads, qk_nope_head_dim)`` to MLA ``kv_b`` terms for DCP split."""
-    if getattr(plan, "attention", "") != "mla":
+    if plan.attention != "mla":
         return tuple(terms)
-    if int(getattr(plan, "qk_nope_head_dim", 0) or 0) + int(getattr(plan, "v_head_dim", 0) or 0) <= 0:
+    if int(plan.qk_nope_head_dim or 0) + int(plan.v_head_dim or 0) <= 0:
         return tuple(terms)
     num_heads = int(plan.num_heads)
     nope_dim = int(plan.qk_nope_head_dim)
@@ -238,44 +244,43 @@ def _tag_mla_kv_b_terms(plan: Any, terms: Sequence[WeightTerm]) -> tuple[WeightT
     return tuple(out)
 
 
-def _iter_model_layer_terms(model: ModelSpec):
-    if "dit_config" in dict(model.metadata):
+def _iter_model_layer_terms(model: ModelSpec) -> Iterator[tuple[int, list[WeightTerm] | tuple[WeightTerm, ...]]]:
+    if entry_value(model.metadata, "dit_config").present:
         for plan in model.layer_plans:
             yield plan.index, layer_weight_terms(plan, model)
         return
     special_idx, special_native = _special_layer_keys(model)
-    memo: dict[Any, tuple[WeightTerm, ...]] = {}
+    memo: dict[tuple[LayerPlan, bool, QuantSpec], tuple[WeightTerm, ...]] = {}
     for plan in model.layer_plans:
-        native_id = int(getattr(plan, "native_layer_id", -1))
+        native_id = int(plan.native_layer_id)
         if str(plan.index) in special_idx or (native_id >= 0 and str(native_id) in special_native):
             yield plan.index, _tag_mla_kv_b_terms(plan, layer_weight_terms(plan, model))
             continue
         shares_kv = 0 <= plan.kv_owner_layer_id < plan.index
         layer_quant = _layer_resolved_quant(model, plan)
-        ck = _cache_key((replace(plan, index=0, native_layer_id=0), shares_kv, layer_quant))
-        cached = memo.get(ck) if ck is not None else None
+        ck = (replace(plan, index=0, native_layer_id=0), shares_kv, layer_quant)
+        cached = memo.get(ck)
         if cached is None:
             cached = _tag_mla_kv_b_terms(plan, layer_weight_terms(plan, model))
-            if ck is not None:
-                memo[ck] = cached
+            memo[ck] = cached
         yield plan.index, cached
 
 
 def stage_weight_decomposition(
     model: ModelSpec, parallel: ParallelSpec, node_ranks: int = 1, *,
     include_draft: bool = False, include_engram: bool = True,
-    include_engram_tables: bool | None = None,
-    include_vision: bool | None = None,
-    layer_partition: Sequence[int] | None = None,
+    include_engram_tables: Slot[bool] = EMPTY_SLOT,
+    include_vision: Slot[bool] = EMPTY_SLOT,
+    layer_partition: Slot[Sequence[int]] = EMPTY_SLOT,
     enable_shared_expert_dp: bool = False,
     enable_pcp_o_proj_weight_sharding: bool = False,
     dcp_q_replicate: bool = False,
-    runtime: Any = None,
+    runtime: Slot[Software] = EMPTY_SLOT,
 ) -> list[dict[str, float]]:
     """Per-PP-stage weight bytes split into payload and quant metadata."""
     quant = _require_model_quant(model)
     stages: list[dict[str, float]] = []
-    pair_memo: dict[Any, tuple[float, float]] = {}
+    pair_memo: dict[WeightTerm, tuple[float, float]] = {}
     for terms in stage_weight_terms(
         model, parallel, include_draft=include_draft, include_engram=include_engram,
         include_engram_tables=include_engram_tables, include_vision=include_vision,
@@ -284,20 +289,18 @@ def stage_weight_decomposition(
         total = 0.0
         payload = 0.0
         for term in terms:
-            ck = _cache_key(term)
-            pair = pair_memo.get(ck) if ck is not None else None
+            pair = pair_memo.get(term)
             if pair is None:
                 expanded = _expand_resident_terms(
                     term, parallel, enable_shared_expert_dp,
                     pcp_o_proj_weight_sharding=enable_pcp_o_proj_weight_sharding,
-                    dcp_q_replicate=dcp_q_replicate, model=model,
+                    dcp_q_replicate=dcp_q_replicate, model=Slot.of(model),
                 )
                 pair = (
                     sum(term_bytes(t_sub, quant, p_sub, node_ranks) for t_sub, p_sub in expanded),
                     sum(term_payload_bytes(t_sub, quant, p_sub, node_ranks) for t_sub, p_sub in expanded),
                 )
-                if ck is not None:
-                    pair_memo[ck] = pair
+                pair_memo[term] = pair
             total += pair[0]
             payload += pair[1]
         stages.append({"total_bytes": float(total), "payload_bytes": float(payload),
@@ -306,25 +309,25 @@ def stage_weight_decomposition(
 
 
 def _vision_tp(
-    vision: Any,
-    parallel: ParallelSpec | None,
-    runtime: Any = None,
+    vision: VisionSpec,
+    parallel: Slot[ParallelSpec],
+    runtime: Slot[Software] = EMPTY_SLOT,
 ) -> int:
     """Resolve effective vision encoder TP width matching ``catalog/media.py``."""
     if runtime is not None:
-        meta = dict(getattr(runtime, "metadata", ()) or ())
-        if str(meta.get("mm_encoder_tp_mode", "") or "").strip().lower() == "data":
+        fields = runtime.value.metadata if runtime.present else ()
+        if str(entry_value(fields, "mm_encoder_tp_mode").value_or("") or "").strip().lower() == "data":
             return 1
-    if parallel is None:
+    if not parallel.present:
         return 1
-    tp = max(1, int(getattr(parallel, "tp", 1) or 1))
+    tp = max(1, (parallel.value.tp if parallel.present else 1))
     if tp > 1 and int(vision.num_heads) % tp != 0:
         return 1
     return tp
 
 
 def _vision_projector_terms(
-    vision: Any,
+    vision: VisionSpec,
     *,
     aligner_sharded: bool,
     merger_sharded: bool,
@@ -335,7 +338,7 @@ def _vision_projector_terms(
     aligner_in_shard = "in_tp" if aligner_sharded else "replicated"
     merger_out = "out_tp" if merger_sharded else "replicated"
     merger_in_shard = "in_tp" if merger_sharded else "replicated"
-    deepstack_taps = len(getattr(vision, "deepstack_visual_indexes", ()) or ())
+    deepstack_taps = len(vision.deepstack_visual_indexes or ())
     terms: list[WeightTerm] = []
     if vision.aligner_hidden_size > 0 and vision.bias:
         terms.extend([
@@ -409,20 +412,20 @@ def _vision_projector_terms(
 def vision_weight_terms(
     model: ModelSpec,
     *,
-    include_vision: bool | None = None,
-    parallel: ParallelSpec | None = None,
-    runtime: Any = None,
+    include_vision: Slot[bool] = EMPTY_SLOT,
+    parallel: Slot[ParallelSpec] = EMPTY_SLOT,
+    runtime: Slot[Software] = EMPTY_SLOT,
 ) -> list[WeightTerm]:
-    vision = model.vision
-    if vision is None:
+    if not model.vision.present:
         return []
-    if include_vision is False:
+    vision = model.vision.value
+    if include_vision.present and not include_vision.value:
         return []
-    if include_vision is None and (model.auxiliary is not None and not model.auxiliary.include_vision_weights):
+    if not include_vision.present and (model.auxiliary.present and not model.auxiliary.value.include_vision_weights):
         return []
-    if parallel is None:
-        meta = dict(getattr(runtime, "metadata", ()) or ()) if runtime is not None else {}
-        data_parallel = str(meta.get("mm_encoder_tp_mode", "") or "").strip().lower() == "data"
+    if not parallel.present:
+        fields = runtime.value.metadata if runtime.present else ()
+        data_parallel = str(entry_value(fields, "mm_encoder_tp_mode").value_or("") or "").strip().lower() == "data"
         attn_sharded = mlp_sharded = aligner_sharded = merger_sharded = not data_parallel
     else:
         v_tp = _vision_tp(vision, parallel, runtime)
@@ -462,9 +465,8 @@ def vision_weight_terms(
             _t("vision_norm1_bias", vision.hidden_size, 1, "norm"),
             _t("vision_norm2_bias", vision.hidden_size, 1, "norm"),
         ])
-    for term in per:
-        terms.append(WeightTerm(term.name, term.rows, term.cols, term.category,
-                                term.shard, count=vision.layers))
+    terms.extend(replace(term, parameter_instance=f"l{layer}", parameter_block="encoder")
+                 for layer in range(vision.layers) for term in per)
     terms.append(_t("vision_final_norm", vision.hidden_size, 1, "norm"))
     if vision.norm_type == "layernorm":
         terms.append(_t("vision_final_norm_bias", vision.hidden_size, 1, "norm"))
@@ -486,17 +488,18 @@ def _output_res_quant(model: ModelSpec) -> QuantSpec:
         "weight_format": base.native_format,
         "activation_format": base.native_format,
     }
-    return replace(base, category_overrides=merged)
+    return replace(base, category_overrides=tuple((key, tuple(sorted(value.items())))
+                                                  for key, value in sorted(merged.items())))
 
 
 def _ngram_embedding_terms(model: ModelSpec) -> list[WeightTerm]:
     """LongCat-Flash-Lite packed N-gram embedding tables and replicated post-projection."""
-    cfg = dict(getattr(model, "metadata", ()) or ()).get("ngram_embedding")
-    if not isinstance(cfg, Mapping):
+    cfg = entry_value(model.metadata, "ngram_embedding").value_or(JsonNull.NULL)
+    if not isinstance(cfg, dict):
         return []
-    ratio = int(cfg.get("ngram_vocab_size_ratio") or 0)
-    neighbors = int(cfg.get("emb_neighbor_num") or 0)
-    splits = int(cfg.get("emb_split_num") or 0)
+    ratio = _int(cfg, "ngram_vocab_size_ratio")
+    neighbors = _int(cfg, "emb_neighbor_num")
+    splits = _int(cfg, "emb_split_num")
     if ratio <= 0 or neighbors <= 1 or splits <= 0:
         return []
     num_tables = splits * (neighbors - 1)
@@ -510,7 +513,7 @@ def _ngram_embedding_terms(model: ModelSpec) -> list[WeightTerm]:
 
 
 def body_head_terms(model: ModelSpec) -> list[WeightTerm]:
-    if "dit_config" in dict(model.metadata):
+    if entry_value(model.metadata, "dit_config").present:
         return list(dit_output_terms(model))
     h = model.hidden_size
     lowrank_hc = any(plan.hc_lowrank > 0 for plan in model.layer_plans)
@@ -524,7 +527,7 @@ def body_head_terms(model: ModelSpec) -> list[WeightTerm]:
         res_quant = _output_res_quant(model)
         terms.extend([
             _t("output_attn_res_norm", h, 1, "norm"),
-            replace(_t("output_attn_res_proj", 1, h, "attn_res_proj"), quant=res_quant),
+            replace(_t("output_attn_res_proj", 1, h, "attn_res_proj"), quant=Slot.of(res_quant)),
         ])
     if lowrank_hc:
         terms.extend(lowrank_hc_head_terms(model))
@@ -546,21 +549,22 @@ def body_head_terms(model: ModelSpec) -> list[WeightTerm]:
 
 
 def engram_table_terms(model: ModelSpec) -> list[WeightTerm]:
-    engram = model.engram
-    if engram is None:
+    if not model.engram.present:
         return []
+    engram = model.engram.value
     if is_ple_engram(engram):
         return ple_table_terms(model)
     return [
-        WeightTerm(f"engram_table_{table.table_id}", table.rows, table.width, "engram_table", "node", 1)
+        WeightTerm(f"engram_table_{table.table_id}", table.rows, table.width, "engram_table", "node", 1,
+                   backing_alloc_id=engram_table_parameter_id(table.table_id))
         for table in engram.tables
     ]
 
 
 def engram_gate_terms_by_layer(model: ModelSpec) -> dict[int, list[WeightTerm]]:
-    engram = model.engram
-    if engram is None:
+    if not model.engram.present:
         return {}
+    engram = model.engram.value
     if is_ple_engram(engram):
         raw_ple = ple_gate_terms_by_layer(model)
         plans_by_idx = {int(p.index): p for p in model.layer_plans}
@@ -570,10 +574,10 @@ def engram_gate_terms_by_layer(model: ModelSpec) -> dict[int, list[WeightTerm]]:
             plan = plans_by_idx.get(int(layer_id))
             lquant = _layer_resolved_quant(model, plan) if plan is not None else base_quant
             resolved_ple[int(layer_id)] = [
-                replace(term, quant=term.quant or lquant) for term in layer_terms
+                replace(term, quant=term.quant if term.quant.present else Slot.of(lquant)) for term in layer_terms
             ]
         return resolved_ple
-    hc = max((p.hc_mult for p in model.layer_plans), default=0)
+    hc = max(1, *(p.hc_mult for p in model.layer_plans))
     columns = engram.columns_per_table
     by_layer: dict[int, list[WeightTerm]] = {}
     for table in engram.tables:
@@ -605,7 +609,7 @@ def _body_terms(model: ModelSpec, *, include_engram: bool = True) -> list[Weight
     if model.is_standalone_draft:
         terms.extend(
             term for term in draft_terms(
-                model.auxiliary.dspark, model, standalone_heads_only=True,
+                model.auxiliary.value.dspark.value, model, standalone_heads_only=True,
             ) if term.source_owned
         )
     return terms
@@ -615,7 +619,7 @@ def _stage_of(layer_id: int, pp: int, layers: int) -> int:
     return min(max(1, pp) - 1, int(layer_id) * max(1, pp) // max(1, layers))
 
 
-def _partition_stage_of(partition: tuple[int, ...]) -> Any:
+def _partition_stage_of(partition: tuple[int, ...]) -> Callable[[int], int]:
     bounds: list[int] = []
     running = 0
     for count in partition:
@@ -632,41 +636,38 @@ def _partition_stage_of(partition: tuple[int, ...]) -> Any:
 
 
 def _draft_routed_terms_for_rank(
-    draft: Any,
+    draft: DraftSpec,
     model: ModelSpec,
     parallel: ParallelSpec,
     *,
-    slot_plans: Mapping[Any, Any] | None,
-    ep_rank: int | None,
+    slot_plans: Slot[Mapping[int | str, ExpertSlotPlan]],
+    ep_rank: Slot[int],
 ) -> list[WeightTerm]:
     """Resolve draft terms with per-EP-rank expert IDs when mixed-quant or sharded unevenly."""
-    if parallel.pp > 1 and dict(draft.source).get("embedding_owned_on_pp") == "true":
+    if parallel.pp > 1 and entry_value(draft.source, "embedding_owned_on_pp").value_or("") == "true":
         draft = replace(draft, embedding_owned=True, embedding_count=1, target_shared_embedding=False)
     raw_terms = [
         term for term in draft_terms(draft, model, ep=parallel.ep)
         if term.category not in TARGET_ALIAS_CATEGORIES
     ]
-    num_experts = int(getattr(draft, "num_experts", 0) or 0)
+    num_experts = int(draft.num_experts or 0)
     if num_experts <= 0:
         return raw_terms
     from mindie_agent.sim.catalog.expert_slots import ROUTED_TERMS, routed_expert_weight_terms
     if not any(term.name in ROUTED_TERMS for term in raw_terms):
         return raw_terms
-    target_ep = 0 if ep_rank is None else int(ep_rank)
-    if slot_plans:
-        for key in (f"draft:{getattr(draft, 'kind', '')}", getattr(draft, "kind", ""), "draft"):
-            slots = slot_plans.get(key)
-            if slots is not None and int(getattr(slots, "logical_experts", 0) or 0) == num_experts:
+    target_ep = ep_rank.value_or(0)
+    if slot_plans.present:
+        for key in (f"draft:{draft.kind}", draft.kind, "draft"):
+            slots = slot_plans.value.get(key)
+            if slots is not None and int(slots.logical_experts or 0) == num_experts:
                 return list(routed_expert_weight_terms(raw_terms, slots, ep_rank=target_ep))
     ep = max(1, int(parallel.ep))
     base_quant = _require_model_quant(model)
     has_mixed = any(
         term.name in ROUTED_TERMS
-        and bool(getattr(
-            (term.runtime_quant or term.quant or base_quant).for_category(term.category),
-            "expert_quant_overrides",
-            (),
-        ))
+        and bool(term.runtime_quant.value_or(term.quant.value_or(base_quant))
+                 .for_category(term.category).expert_quant_overrides)
         for term in raw_terms
     )
     non_divisible = ep > 1 and num_experts > ep and num_experts % ep != 0
@@ -682,7 +683,7 @@ def _draft_routed_terms_for_rank(
     else:
         draft_ids = (target_ep % num_experts,)
     return [
-        replace(term, resident_count=len(draft_ids), expert_ids=draft_ids)
+        replace(term, resident_count=Slot.of(len(draft_ids)), expert_ids=draft_ids)
         if term.name in ROUTED_TERMS else term
         for term in raw_terms
     ]
@@ -691,21 +692,22 @@ def _draft_routed_terms_for_rank(
 def stage_weight_terms(
     model: ModelSpec, parallel: ParallelSpec, *,
     include_draft: bool = False, include_engram: bool = True,
-    include_engram_tables: bool | None = None,
-    include_vision: bool | None = None,
-    layer_partition: Sequence[int] | None = None,
-    draft_kind: str | None = None,
-    slot_plans: Mapping[int, Any] | None = None,
-    ep_rank: int | None = None,
-    runtime: Any = None,
+    include_engram_tables: Slot[bool] = EMPTY_SLOT,
+    include_vision: Slot[bool] = EMPTY_SLOT,
+    layer_partition: Slot[Sequence[int]] = EMPTY_SLOT,
+    draft_kind: str = "",
+    slot_plans: Slot[Mapping[int | str, ExpertSlotPlan]] = EMPTY_SLOT,
+    ep_rank: Slot[int] = EMPTY_SLOT,
+    runtime: Slot[Software] = EMPTY_SLOT,
 ) -> list[list[WeightTerm]]:
     pp = max(1, parallel.pp)
-    if layer_partition is None:
+    stage_of: Callable[[int], int]
+    if not layer_partition.present:
         if model.layers % pp != 0:
             raise ModelingError(f"layers_not_divisible_by_pp:{model.layers}%{pp}")
         stage_of = partial(_stage_of, pp=pp, layers=model.layers)
     else:
-        partition = tuple(int(value) for value in layer_partition)
+        partition = tuple(int(value) for value in layer_partition.value)
         if len(partition) != pp:
             raise ModelingError(f"pp_partition_count:{len(partition)}!={pp}")
         if sum(partition) != model.layers:
@@ -714,18 +716,30 @@ def stage_weight_terms(
             )
         stage_of = _partition_stage_of(partition)
     stages: list[list[WeightTerm]] = [[] for _ in range(pp)]
+    dit_config = entry_value(model.metadata, "dit_config").value_or(JsonNull.NULL)
     for layer_idx, layer_terms in _iter_model_layer_terms(model):
         terms: Sequence[WeightTerm] = layer_terms
-        slots = (slot_plans or {}).get(layer_idx)
+        slots = slot_plans.value_or({}).get(layer_idx)
         if slots is not None:
             from mindie_agent.sim.catalog.expert_slots import routed_expert_weight_terms
             terms = routed_expert_weight_terms(
-                layer_terms, slots, ep_rank=0 if ep_rank is None else int(ep_rank))
-        stages[stage_of(layer_idx)].extend(terms)
+                layer_terms, slots, ep_rank=ep_rank.value_or(0))
+        plan = model.layer_plans[layer_idx]
+        if isinstance(dit_config, dict) and layer_idx < _required_int(dit_config, "double_stream_layers"):
+            image, text = terms[:len(terms) // 2], terms[len(terms) // 2:]
+            stages[stage_of(layer_idx)].extend(
+                replace(term, parameter_instance=f"l{layer_idx}.{stream}", parameter_block=stream)
+                for stream, stream_terms in (("img", image), ("txt", text)) for term in stream_terms
+            )
+            continue
+        stages[stage_of(layer_idx)].extend(
+            replace(term, parameter_instance=f"l{layer_idx}", parameter_block=plan.attention)
+            for term in terms
+        )
     for term in body_head_terms(model):
         stages[0 if term.name in _STAGE0_BODY_HEAD_TERMS else pp - 1].append(term)
     if (pp > 1 and model.tie_word_embeddings and not model.is_standalone_draft
-            and "dit_config" not in dict(model.metadata)):
+            and not entry_value(model.metadata, "dit_config").present):
         stages[pp - 1].append(
             replace(_t("lm_head", model.vocab_size, model.hidden_size, "lm_head", "out_tp"),
                     placement_role="logits")
@@ -740,65 +754,136 @@ def stage_weight_terms(
                 stage.append(term)
         else:
             stages[0].append(term)
-    if model.vision is not None:
+    if model.vision.present:
         stages[0].extend(
             vision_weight_terms(
-                model, include_vision=include_vision, parallel=parallel, runtime=runtime,
+                model, include_vision=include_vision, parallel=Slot.of(parallel), runtime=runtime,
             )
         )
-    tables_in_hbm = include_engram if include_engram_tables is None else include_engram_tables
+    tables_in_hbm = include_engram_tables.value_or(include_engram)
     if include_engram:
         if tables_in_hbm:
-            engram = model.engram
-            if engram is not None and is_ple_engram(engram):
-                for table, term in zip(engram.tables, ple_table_terms(model), strict=False):
+            if model.engram.present and is_ple_engram(model.engram.value):
+                engram = model.engram.value
+                for table, term in zip(engram.tables, ple_table_terms(model), strict=True):
                     stages[stage_of(table.layer_id)].append(term)
             else:
                 tables = engram_table_terms(model)
                 for stage in stages:
                     stage.extend(tables)
         for layer_id, gate_terms in engram_gate_terms_by_layer(model).items():
-            stages[stage_of(layer_id)].extend(gate_terms)
+            stages[stage_of(layer_id)].extend(
+                replace(term, parameter_instance=f"l{layer_id}") for term in gate_terms
+            )
     if model.is_standalone_draft:
         stages[pp - 1].extend(
             term for term in draft_terms(
-                model.auxiliary.dspark, model, standalone_heads_only=True,
+                model.auxiliary.value.dspark.value, model, standalone_heads_only=True,
             ) if term.source_owned
         )
-    if include_draft and model.auxiliary is not None and not model.auxiliary.standalone_draft:
+    if include_draft and model.auxiliary.present and not model.auxiliary.value.standalone_draft:
         from mindie_agent.sim.catalog.draft import optional_draft_spec
         raw_selected = (
             (optional_draft_spec(model, draft_kind),)
-            if draft_kind else (model.auxiliary.mtp, model.auxiliary.dspark)
+            if draft_kind else (*model.auxiliary.value.mtp.entries, *model.auxiliary.value.dspark.entries)
         )
-        seen_drafts: list[Any] = []
+        seen_drafts: list[DraftSpec] = []
         for draft in raw_selected:
-            if draft is None or any(draft is prev or draft == prev for prev in seen_drafts):
+            if any(draft is prev or draft == prev for prev in seen_drafts):
                 continue
             seen_drafts.append(draft)
             stages[pp - 1].extend(
-                _draft_routed_terms_for_rank(
+                replace(term, placement_scope=draft.kind, parameter_instance=f"{draft.kind}.{index}")
+                for index, term in enumerate(_draft_routed_terms_for_rank(
                     draft, model, parallel, slot_plans=slot_plans, ep_rank=ep_rank,
-                )
+                ))
             )
     return stages
+
+
+def stage_parameter_placement_table(
+    model: ModelSpec, parallel: ParallelSpec, node_ranks: int = 1, *,
+    include_draft: bool = False, include_engram: bool = True,
+    include_engram_tables: Slot[bool] = EMPTY_SLOT, include_vision: Slot[bool] = EMPTY_SLOT,
+    layer_partition: Slot[Sequence[int]] = EMPTY_SLOT, draft_kind: str = "",
+    enable_shared_expert_dp: bool = False, enable_pcp_o_proj_weight_sharding: bool = False,
+    dcp_q_replicate: bool = False, slot_plans: Slot[Mapping[int | str, ExpertSlotPlan]] = EMPTY_SLOT,
+    ep_rank: Slot[int] = EMPTY_SLOT, runtime: Slot[Software] = EMPTY_SLOT, ranks: Slot[Sequence[int]] = EMPTY_SLOT,
+    host_numa_owners: Sequence[int] = (), policy: Slot[PerLinearShardingPolicy] = EMPTY_SLOT,
+    quant_formats: Slot[dict[str, QuantFormatSpec]] = EMPTY_SLOT,
+) -> ParameterPlacementTable:
+    """Place model weights on physical ranks, including shared offloaded tables."""
+    quant = _require_model_quant(model)
+    host_tables = include_engram and (
+        (include_engram_tables.present and not include_engram_tables.value) or (not include_engram_tables.present
+                                           and runtime.present and runtime.value.engram_cpu_offload)
+    )
+    stages = stage_weight_terms(
+        model, parallel, include_draft=include_draft, draft_kind=draft_kind,
+        include_engram=include_engram, include_engram_tables=Slot.of(False) if host_tables else include_engram_tables,
+        include_vision=include_vision, layer_partition=layer_partition,
+        slot_plans=slot_plans, ep_rank=ep_rank, runtime=runtime,
+    )
+    stage_width = parallel.tp * parallel.pcp
+    host_terms = engram_table_terms(model) if host_tables else ()
+    expanded = [tuple(
+        (subterm, placed)
+        for term in terms
+        for subterm, placed in _expand_resident_terms(
+            term, parallel, enable_shared_expert_dp,
+            pcp_o_proj_weight_sharding=enable_pcp_o_proj_weight_sharding,
+            dcp_q_replicate=dcp_q_replicate, model=Slot.of(model),
+        )
+    ) for terms in stages]
+
+    def placements() -> Iterator[tuple[ParameterBackingAlloc, ParameterPlacementEntry]]:
+        for rank in (range(parallel.world_size) if not ranks.present else ranks.value):
+            stage = (rank // stage_width) % parallel.pp
+            for term, placed in expanded[stage]:
+                yield from place_weight_term(
+                    term, quant, (parallel if policy.present and policy.value.resolve_rule(term.parameter_selector).found else placed),
+                    node_ranks, rank=rank, pp_stage=stage,
+                    policy=policy, quant_formats=quant_formats,
+                ).entries
+            for term in host_terms:
+                owner = host_numa_owners[rank] if host_numa_owners else rank // node_ranks
+                yield from place_weight_term(
+                    replace(term, shard="replicated"), quant, parallel, node_ranks,
+                    rank=rank, pp_stage=stage, tier="host_ddr", host_numa_owner=Slot.of(owner),
+                    policy=policy, quant_formats=quant_formats,
+                ).entries
+
+    return parameter_placement_table(placements())
 
 
 def stage_weight_bytes(
     model: ModelSpec, parallel: ParallelSpec, node_ranks: int = 1, *,
     include_draft: bool = False, include_engram: bool = True,
-    include_engram_tables: bool | None = None,
-    include_vision: bool | None = None,
-    source: bool = False, layer_partition: Sequence[int] | None = None,
-    draft_kind: str | None = None, enable_shared_expert_dp: bool = False,
+    include_engram_tables: Slot[bool] = EMPTY_SLOT,
+    include_vision: Slot[bool] = EMPTY_SLOT,
+    source: bool = False, layer_partition: Slot[Sequence[int]] = EMPTY_SLOT,
+    draft_kind: str = "", enable_shared_expert_dp: bool = False,
     enable_pcp_o_proj_weight_sharding: bool = False,
     dcp_q_replicate: bool = False,
-    slot_plans: Mapping[int, Any] | None = None, ep_rank: int | None = None,
-    runtime: Any = None,
+    slot_plans: Slot[Mapping[int | str, ExpertSlotPlan]] = EMPTY_SLOT, ep_rank: Slot[int] = EMPTY_SLOT,
+    runtime: Slot[Software] = EMPTY_SLOT, policy: Slot[PerLinearShardingPolicy] = EMPTY_SLOT,
+    quant_formats: Slot[dict[str, QuantFormatSpec]] = EMPTY_SLOT,
 ) -> list[float]:
+    if not source:
+        ranks = tuple(stage * parallel.tp * parallel.pcp for stage in range(parallel.pp))
+        table = stage_parameter_placement_table(
+            model, parallel, node_ranks, include_draft=include_draft,
+            include_engram=include_engram, include_engram_tables=include_engram_tables,
+            include_vision=include_vision, layer_partition=layer_partition, draft_kind=draft_kind,
+            enable_shared_expert_dp=enable_shared_expert_dp,
+            enable_pcp_o_proj_weight_sharding=enable_pcp_o_proj_weight_sharding,
+            dcp_q_replicate=dcp_q_replicate, slot_plans=slot_plans, ep_rank=ep_rank,
+            runtime=runtime, ranks=Slot.of(ranks), policy=policy, quant_formats=quant_formats,
+        )
+        return [float(table.hbm_bytes_on_rank(rank)) for rank in ranks]
     quant = _require_model_quant(model)
     result: list[float] = []
-    byte_memo: dict[Any, float] = {}
+    byte_memo: dict[WeightTerm, float] = {}
     for terms in stage_weight_terms(
         model, parallel, include_draft=include_draft, draft_kind=draft_kind,
         include_engram=include_engram, include_engram_tables=include_engram_tables,
@@ -807,18 +892,16 @@ def stage_weight_bytes(
     ):
         stage_total = 0.0
         for term in terms:
-            ck = _cache_key(term)
-            val = byte_memo.get(ck) if ck is not None else None
+            val = byte_memo.get(term)
             if val is None:
                 expanded = _expand_resident_terms(
                     term, parallel, enable_shared_expert_dp,
                     pcp_o_proj_weight_sharding=enable_pcp_o_proj_weight_sharding,
-                    dcp_q_replicate=dcp_q_replicate, model=model,
+                    dcp_q_replicate=dcp_q_replicate, model=Slot.of(model),
                 )
                 val = sum(term_bytes(t_sub, quant, p_sub, node_ranks, source=source)
                           for t_sub, p_sub in expanded)
-                if ck is not None:
-                    byte_memo[ck] = val
+                byte_memo[term] = val
             stage_total += val
         result.append(float(stage_total))
     return result
@@ -832,51 +915,51 @@ def _has_expert_quant_overrides(model: ModelSpec) -> bool:
         if (resolved.expert_quant_overrides
                 or resolved.for_category("routed_expert").expert_quant_overrides):
             return True
-    quant = model.quant
+    quant = model.quant.value if model.quant.present else None
     return quant is not None and bool(
         quant.expert_quant_overrides or quant.for_category("routed_expert").expert_quant_overrides
     )
 
 
 def _default_slot_plans(
-    model: ModelSpec, parallel: ParallelSpec, *, ep_rank: int | None = None,
-) -> dict[int, Any] | None:
+    model: ModelSpec, parallel: ParallelSpec, *, ep_rank: Slot[int] = EMPTY_SLOT,
+) -> Slot[Mapping[int | str, ExpertSlotPlan]]:
     """Build per-layer expert slot plans when redundancy or rank-sensitive EP placement applies."""
-    redundant = int(getattr(parallel, "redundant_experts_per_rank", 0) or 0)
-    ep = max(1, int(getattr(parallel, "ep", 1) or 1))
+    redundant = int(parallel.redundant_experts_per_rank or 0)
+    ep = max(1, int(parallel.ep or 1))
     need_slots = redundant > 0 or (
-        ep > 1 and (ep_rank is not None or _has_expert_quant_overrides(model))
+        ep > 1 and (ep_rank.present or _has_expert_quant_overrides(model))
     )
     if not need_slots:
-        return None
+        return EMPTY_SLOT
     moe_plans = [
         plan for plan in model.layer_plans
         if plan.ffn == "moe" and int(plan.num_experts) > 0
     ]
     if not moe_plans:
-        return None
+        return EMPTY_SLOT
     from mindie_agent.sim.catalog.expert_slots import expert_slot_plan
-    return {plan.index: expert_slot_plan(model, plan, parallel) for plan in moe_plans}
+    return Slot.of({plan.index: expert_slot_plan(plan, parallel) for plan in moe_plans})
 
 
 def sharded_weight_bytes(
     model: ModelSpec, parallel: ParallelSpec, node_ranks: int = 1, *,
     include_draft: bool = False, include_engram: bool = True,
-    include_engram_tables: bool = True, include_vision: bool | None = None,
+    include_engram_tables: bool = True, include_vision: Slot[bool] = EMPTY_SLOT,
     enable_shared_expert_dp: bool = False,
     enable_pcp_o_proj_weight_sharding: bool = False,
     dcp_q_replicate: bool = False,
-    slot_plans: Mapping[int, Any] | None = None,
-    ep_rank: int | None = None,
-    runtime: Any = None,
+    slot_plans: Slot[Mapping[int | str, ExpertSlotPlan]] = EMPTY_SLOT,
+    ep_rank: Slot[int] = EMPTY_SLOT,
+    runtime: Slot[Software] = EMPTY_SLOT,
 ) -> float:
     resolved_slots = (
-        slot_plans if slot_plans is not None
+        slot_plans if slot_plans.present
         else _default_slot_plans(model, parallel, ep_rank=ep_rank)
     )
-    ep = max(1, int(getattr(parallel, "ep", 1) or 1))
-    if resolved_slots and ep_rank is None and ep > 1 and _has_expert_quant_overrides(model):
-        ranks = range(ep)
+    ep = max(1, int(parallel.ep or 1))
+    if resolved_slots.value_or({}) and not ep_rank.present and ep > 1 and _has_expert_quant_overrides(model):
+        ranks = tuple(Slot.of(rank) for rank in range(ep))
     else:
         ranks = (ep_rank,)
     peak = 0.0
@@ -884,7 +967,7 @@ def sharded_weight_bytes(
         stage_peak = max(stage_weight_bytes(
             model, parallel, node_ranks, include_draft=include_draft,
             include_engram=include_engram,
-            include_engram_tables=include_engram_tables,
+            include_engram_tables=Slot.of(include_engram_tables),
             include_vision=include_vision,
             enable_shared_expert_dp=enable_shared_expert_dp,
             enable_pcp_o_proj_weight_sharding=enable_pcp_o_proj_weight_sharding,
@@ -907,7 +990,7 @@ def cache_row_bytes_by_layer(model: ModelSpec) -> tuple[tuple[int, int], ...]:
     for plan in model.layer_plans:
         if (plan.attention in {"gqa", "projection_only"} and plan.cache_kind == "dense"
                 and not 0 <= plan.kv_owner_layer_id < plan.index):
-            key_fmt, val_fmt, is_shared = gqa_kv_formats(model, plan=plan)
+            key_fmt, val_fmt, is_shared = gqa_kv_formats(model, plan=Slot.of(plan))
             if is_shared:
                 row = key_fmt.row_bytes(plan.cache_row_elements)
             else:
@@ -918,11 +1001,11 @@ def cache_row_bytes_by_layer(model: ModelSpec) -> tuple[tuple[int, int], ...]:
                 row = _packed_mla_row_bytes(model, plan)
             elif plan.window > 0:
                 row = packed_region_row_bytes(
-                    model, "window", plan.cache_row_elements, plan=plan,
+                    model, "window", plan.cache_row_elements, plan=Slot.of(plan),
                 )
             elif plan.owns_long_kv:
                 row = packed_region_row_bytes(
-                    model, "compressed_kv", plan.cache_row_elements, plan=plan,
+                    model, "compressed_kv", plan.cache_row_elements, plan=Slot.of(plan),
                 )
             else:
                 row = 0
@@ -934,37 +1017,35 @@ def cache_row_bytes_by_layer(model: ModelSpec) -> tuple[tuple[int, int], ...]:
 
 def weight_breakdown(
     model: ModelSpec, parallel: ParallelSpec, node_ranks: int = 1, *,
-    include_engram_tables: bool | None = None,
-    layer_partition: Sequence[int] | None = None,
+    include_engram_tables: Slot[bool] = EMPTY_SLOT,
+    layer_partition: Slot[Sequence[int]] = EMPTY_SLOT,
     enable_shared_expert_dp: bool = False,
-    slot_plans: Mapping[int, Any] | None = None,
-    ep_rank: int | None = None,
+    slot_plans: Slot[Mapping[int | str, ExpertSlotPlan]] = EMPTY_SLOT,
+    ep_rank: Slot[int] = EMPTY_SLOT,
 ) -> dict[str, float]:
     quant = _require_model_quant(model)
     resolved_slots = (
-        slot_plans if slot_plans is not None
+        slot_plans if slot_plans.present
         else _default_slot_plans(model, parallel, ep_rank=ep_rank)
     )
     groups: dict[str, float] = {}
-    byte_memo: dict[Any, float] = {}
+    byte_memo: dict[WeightTerm, float] = {}
     for terms in stage_weight_terms(
         model, parallel, include_engram=True,
         include_engram_tables=include_engram_tables, layer_partition=layer_partition,
         slot_plans=resolved_slots, ep_rank=ep_rank,
     ):
         for term in terms:
-            ck = _cache_key(term)
-            val = byte_memo.get(ck) if ck is not None else None
+            val = byte_memo.get(term)
             if val is None:
                 placed = _resident_parallel(term, parallel, enable_shared_expert_dp)
                 val = term_bytes(term, quant, placed, node_ranks)
-                if ck is not None:
-                    byte_memo[ck] = val
+                byte_memo[term] = val
             groups[term.category] = groups.get(term.category, 0.0) + val
     return groups
 
 
-def body_parameter_count(model: Any) -> float:
+def body_parameter_count(model: ModelSpec) -> float:
 
     return float(sum(
         term.logical_parameters for term in _body_terms(model)
@@ -972,15 +1053,48 @@ def body_parameter_count(model: Any) -> float:
     ))
 
 
-def body_weight_bytes(
-    model: Any, parallel: ParallelSpec | None = None, node_ranks: int = 1,
-) -> float:
-    from mindie_agent.sim.schema.model_types import QuantSpec
+def active_body_parameter_count(model: ModelSpec, total_params: int) -> int:
+    """Subtract inactive routed experts using the checkpoint's weight geometry."""
+    from mindie_agent.sim.catalog.expert_slots import ROUTED_TERMS
 
-    quant = model.quant or QuantSpec("bf16")
-    parallel = parallel or ParallelSpec()
+    routed_layers = {plan.index: plan for plan in model.layer_plans if plan.num_experts > plan.top_k}
+    inactive = 0
+    for index, terms in _iter_model_layer_terms(model):
+        if (plan := routed_layers.get(index)) is not None:
+            routed_params = sum(term.logical_parameters for term in terms
+                                if term.source_owned and term.name in ROUTED_TERMS)
+            inactive += routed_params * (plan.num_experts - plan.top_k) // plan.num_experts
+    return total_params - inactive
+
+
+def mandatory_checkpoint_hbm_bytes(model: ModelSpec, *, expert_offload_ratio: float, engram_offloaded: bool) -> tuple[int, str]:
+    """Conservative single-copy payload, before placement replication and workspace."""
+    from mindie_agent.sim.catalog.expert_slots import ROUTED_TERMS
+
+    quant = _require_model_quant(model)
+    unsharded = ParallelSpec()
+    terms = tuple(
+        term for term in _body_terms(model, include_engram=not engram_offloaded)
+        if term.source_owned and term.runtime_owned
+    )
+    routed = tuple(term for term in terms if term.name in ROUTED_TERMS)
+    # The routed checkpoint subset alone can prove large MoE deployments impossible.
+    # Its basis stays independent of shared/draft/vision execution policy.
+    if routed:
+        required = sum(term_bytes(term, quant, unsharded) for term in routed)
+        return int(required * (1.0 - expert_offload_ratio)), "distinct_routed_experts_with_quant_metadata"
+    required = sum(min(term_bytes(term, quant, unsharded),
+                       term_bytes(term, quant, unsharded, source=True)) for term in terms)
+    return int(required), "distinct_checkpoint_weights_with_quant_metadata"
+
+
+def body_weight_bytes(
+    model: ModelSpec, parallel: Slot[ParallelSpec] = EMPTY_SLOT, node_ranks: int = 1,
+) -> float:
+    quant = model.quant.value_or(QuantSpec("bf16"))
+    placement = parallel.value_or(ParallelSpec())
     return float(sum(
-        term_bytes(term, quant, parallel, node_ranks)
+        term_bytes(term, quant, placement, node_ranks)
         for term in _body_terms(model)
     ))
 

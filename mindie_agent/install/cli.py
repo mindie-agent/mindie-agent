@@ -56,7 +56,6 @@ __all__ = (
     "run_update",
 )
 
-_ALL_HOST_IDS: tuple[str, ...] = ("codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp")
 _CONSENT_TIERS: tuple[str, ...] = (
     "local-only",
     "local-assist",
@@ -89,28 +88,6 @@ def _parse_surface_cli(raw: str) -> str:
             f"invalid --surface choice: {raw!r} (choose from all, remote, kb, workflow or CSV)"
         )
     return norm
-
-
-def _expand_host_tokens(raw_hosts: Sequence[str]) -> tuple[str, ...]:
-    """Expand `--host all` into all 8 hosts while preserving `auto` and explicit host IDs."""
-    if not raw_hosts:
-        return ("auto",)
-    expanded: list[str] = []
-    seen: set[str] = set()
-    for raw in raw_hosts:
-        for piece in raw.split(","):
-            tok = piece.strip().lower()
-            if not tok:
-                continue
-            if tok == "all":
-                for hid in _ALL_HOST_IDS:
-                    if hid not in seen:
-                        seen.add(hid)
-                        expanded.append(hid)
-            elif tok not in seen:
-                seen.add(tok)
-                expanded.append(tok)
-    return tuple(expanded) if expanded else ("auto",)
 
 
 def _apply_insecure_tls_opt_in(enabled: bool) -> None:
@@ -166,13 +143,19 @@ def run_install(argv: Sequence[str] | None = None) -> int:
 
     from mindie_agent.core.consent import ConsentTier
     from mindie_agent.core.outcome import MindieCoreError
-    from mindie_agent.install.installer import InstallOptions, install_mindie_agent
+    from mindie_agent.install.installer import (
+        InstallOptions,
+        install_mindie_agent,
+        parse_host_selection,
+    )
 
     parser = _build_install_parser()
     args = parser.parse_args(raw_argv)
+    if args.dry_run:
+        from mindie_agent.diagnostics.ring import uninstall_observability_sink
+
+        uninstall_observability_sink()
     as_json = scan_cli_modes(raw_argv)[0]
-    _apply_insecure_tls_opt_in(bool(args.insecure))
-    hosts = _expand_host_tokens(args.host)
     privacy_tier = ConsentTier(args.privacy) if args.privacy is not None else None
     bundle_dir = args.bundle_dir
     if bundle_dir is None:
@@ -181,7 +164,7 @@ def run_install(argv: Sequence[str] | None = None) -> int:
             bundle_dir = Path(env_bundle)
 
     options = InstallOptions(
-        hosts=hosts,
+        hosts=tuple(args.host),
         dry_run=bool(args.dry_run),
         wheelhouse_dir=args.wheelhouse_dir,
         channel_url=args.channel_url,
@@ -201,9 +184,11 @@ def run_install(argv: Sequence[str] | None = None) -> int:
         upgrade=bool(args.upgrade),
     )
     try:
+        parse_host_selection(options.hosts)
+        _apply_insecure_tls_opt_in(bool(args.insecure))
         receipt = install_mindie_agent(options)
     except MindieCoreError as exc:
-        return emit_error_result(exc, as_json=as_json)
+        return emit_error_result(exc, as_json=as_json, read_only=options.dry_run)
 
     if as_json:
         emit_raw_json(receipt.to_dict())
@@ -236,7 +221,8 @@ def run_install(argv: Sequence[str] | None = None) -> int:
             next_cmd = "mindie doctor" if on_path else f"{cli_alias} doctor"
             sys.stdout.write(f"  next: {next_cmd}\n")
         for hr in receipt.host_receipts:
-            sys.stdout.write(f"  host[{hr.host_id}]: {hr.outcome.value} - {hr.message}\n")
+            status = "skipped" if hr.skipped else hr.outcome.value
+            sys.stdout.write(f"  host[{hr.host_id}]: {status} - {hr.message}\n")
         if receipt.receipt_unconfirmed and receipt.receipt_warning:
             sys.stderr.write(f"warning (receipt_unconfirmed): {receipt.receipt_warning}\n")
     return int(receipt.exit_code)
@@ -262,8 +248,8 @@ def _build_update_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="Read-only runtime slot and update cache status.")
     p_status.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-    p_status.add_argument("--data-home", type=Path, default=None)
-    p_status.add_argument("--cache-home", type=Path, default=None)
+    p_status.add_argument("--data-home", type=Path, default=argparse.SUPPRESS)
+    p_status.add_argument("--cache-home", type=Path, default=argparse.SUPPRESS)
 
     p_check = sub.add_parser("check", help="Check release channel for monotonic upgrades.")
     p_check.add_argument("--channel-url", default=None, help="Release channel JSON URL.")
@@ -274,8 +260,8 @@ def _build_update_parser() -> argparse.ArgumentParser:
     p_check.add_argument("--force", action="store_true", help="Ignore 24h interval and 6h cache.")
     p_check.add_argument("--quiet", action="store_true", help="Suppress non-JSON stdout output.")
     p_check.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-    p_check.add_argument("--data-home", type=Path, default=None)
-    p_check.add_argument("--cache-home", type=Path, default=None)
+    p_check.add_argument("--data-home", type=Path, default=argparse.SUPPRESS)
+    p_check.add_argument("--cache-home", type=Path, default=argparse.SUPPRESS)
 
     p_apply = sub.add_parser("apply", help="Build, probe (<1s), CAS-switch, and GC <=2 runtime slots.")
     p_apply.add_argument(
@@ -300,23 +286,32 @@ def _build_update_parser() -> argparse.ArgumentParser:
     p_apply.add_argument("--repair", action="store_true", help="Repair shims and host integrations even on same version.")
     p_apply.add_argument("--force", action="store_true", help="Force rebuild/repair on current version.")
     p_apply.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-    p_apply.add_argument("--data-home", type=Path, default=None)
-    p_apply.add_argument("--cache-home", type=Path, default=None)
+    p_apply.add_argument("--data-home", type=Path, default=argparse.SUPPRESS)
+    p_apply.add_argument("--cache-home", type=Path, default=argparse.SUPPRESS)
 
     p_rb = sub.add_parser("rollback", help="Explicitly roll active runtime pointer back to previous slot.")
     p_rb.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
-    p_rb.add_argument("--data-home", type=Path, default=None)
+    p_rb.add_argument("--data-home", type=Path, default=argparse.SUPPRESS)
     return parser
 
 
 def _handle_update_status(data_home: Path | None, cache_home: Path | None, *, as_json: bool) -> int:
     import dataclasses
 
+    from mindie_agent.core.observability import get_active_trace, register_trace_sink
     from mindie_agent.core.outcome import ExitCode
     from mindie_agent.core.platform import resolve_data_home, resolve_effective_cache_home
     from mindie_agent.core.runtime import runtime_version_info
-    from mindie_agent.install.updater import read_pointers, read_update_state
+    from mindie_agent.install.channel import normalize_channel_url
+    from mindie_agent.install.updater import (
+        read_pending_host_refresh,
+        read_pointers,
+        read_update_state,
+    )
 
+    trace = get_active_trace()
+    if trace is not None and trace.surface == "cli" and trace.command_or_tool == "update":
+        register_trace_sink(None)
     base_data = resolve_data_home() if data_home is None else data_home
     base_cache = resolve_effective_cache_home(data_home, cache_home=cache_home, prefer_explicit_data_home=True)
     ptrs = read_pointers(base_data)
@@ -324,6 +319,7 @@ def _handle_update_status(data_home: Path | None, cache_home: Path | None, *, as
     state = read_update_state(cache_home=base_cache)
     status = state.status if state is not None else "unchecked"
     last_success = state.last_successful_check if state is not None else None
+    pending = read_pending_host_refresh(base_data, ptrs)
     payload: dict[str, Any] = {
         "schema": "mindie-update-status/1",
         "status": status,
@@ -335,7 +331,19 @@ def _handle_update_status(data_home: Path | None, cache_home: Path | None, *, as
         "restart_required": info.restart_required,
         "platform_abi_key": info.platform_abi_key,
         "channel_revision": ptrs.channel_revision if ptrs is not None else None,
-        "update_state": dataclasses.asdict(state) if state is not None else None,
+        "pending_host_refresh": dataclasses.asdict(pending) if pending is not None else None,
+        "update_state": (
+            {
+                **dataclasses.asdict(state),
+                **(
+                    {"channel_url": normalize_channel_url(state.channel_url)}
+                    if state.channel_url is not None
+                    else {}
+                ),
+            }
+            if state is not None
+            else None
+        ),
     }
     if as_json:
         emit_raw_json(payload)
@@ -349,18 +357,25 @@ def _handle_update_status(data_home: Path | None, cache_home: Path | None, *, as
             f"previous_slot={info.previous_slot_id or 'none'}, revision={revision}, "
             f"status={status}, last_successful_check_epoch={checked}{available}\n"
         )
+        if pending is not None:
+            sys.stdout.write("Pending host refresh: " + ", ".join(t.host_id for t in pending.targets) + "\n")
     return int(ExitCode.OK)
 
 
 def run_update(argv: Sequence[str] | None = None) -> int:
     """CLI handler for `mindie-agent update [status|check|apply|rollback]`."""
     from mindie_agent.core.outcome import ExitCode, MindieCoreError, OutcomeState
-    from mindie_agent.install.updater import apply_update, check_for_update, rollback_pointers
-
     parser = _build_update_parser()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     args = parser.parse_args(raw_argv)
     _apply_insecure_tls_opt_in(bool(getattr(args, "insecure", False)))
+    from mindie_agent.install.updater import (
+        UpdateLockDeferred,
+        apply_update,
+        check_for_update,
+        rollback_pointers,
+    )
+
     action = args.action or "status"
     as_json = scan_cli_modes(raw_argv)[0]
     data_home: Path | None = getattr(args, "data_home", None)
@@ -437,6 +452,7 @@ def run_update(argv: Sequence[str] | None = None) -> int:
                             "host_id": receipt.host_id,
                             "outcome": receipt.outcome.value,
                             "verified": receipt.verified,
+                            "native_discovery": receipt.native_discovery,
                             "message": receipt.message,
                             "receipt_unconfirmed": receipt.receipt_unconfirmed,
                             "receipt_warning": receipt.receipt_warning,
@@ -477,6 +493,17 @@ def run_update(argv: Sequence[str] | None = None) -> int:
                 stream = sys.stdout if res.outcome is OutcomeState.SUCCEEDED else sys.stderr
                 stream.write(f"mindie-agent update rollback [{res.outcome.value}]: {res.message}\n")
             return int(res.exit_code)
+    except UpdateLockDeferred as exc:
+        if not as_json:
+            return emit_error_result(exc, as_json=False)
+        from mindie_agent.core.cli_kit import _serialize_tool_result
+        from mindie_agent.core.observability import generate_op_id
+        from mindie_agent.core.result import build_error_result
+
+        payload = _serialize_tool_result(build_error_result(exc, op_id=generate_op_id()))
+        payload["outcome"] = exc.outcome
+        emit_raw_json(payload)
+        return int(exc.exit_code)
     except MindieCoreError as exc:
         return emit_error_result(exc, as_json=as_json)
 
@@ -502,7 +529,7 @@ def _build_sharing_parser() -> argparse.ArgumentParser:
 
     p_status = sub.add_parser("status", help="Read-only inspection of current privacy consent.")
     p_status.add_argument("--project", type=Path, default=None, help="Optional project path to evaluate.")
-    p_status.add_argument("--config-home", type=Path, default=None)
+    p_status.add_argument("--config-home", type=Path, default=argparse.SUPPRESS)
     p_status.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     p_set = sub.add_parser("set", help="Set sharing consent tier and optional authorized project roots.")
@@ -515,23 +542,23 @@ def _build_sharing_parser() -> argparse.ArgumentParser:
         default=None,
         help="Authorized project root path(s) for outbound publishing (repeatable).",
     )
-    p_set.add_argument("--clear-roots", action="store_true", help="Clear authorized project_roots list.")
+    p_set.add_argument("--clear-roots", action="store_true", help="Clear project roots and explicitly select global scope.")
     p_set.add_argument("--updated-by", default="cli", help="Audit actor recorded in privacy.json.")
-    p_set.add_argument("--config-home", type=Path, default=None)
+    p_set.add_argument("--config-home", type=Path, default=argparse.SUPPRESS)
     p_set.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     p_allow = sub.add_parser("allow-root", help="Authorize an additional project root path.")
-    p_allow.add_argument("root_path", type=Path, help="Project directory path to authorize.")
-    p_allow.add_argument("--config-home", type=Path, default=None)
+    p_allow.add_argument("root_path", type=str, help="Project directory path to authorize.")
+    p_allow.add_argument("--config-home", type=Path, default=argparse.SUPPRESS)
     p_allow.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     p_revoke_root = sub.add_parser("revoke-root", help="Remove a project root from authorized list.")
-    p_revoke_root.add_argument("root_path", type=Path, help="Project directory path to remove.")
-    p_revoke_root.add_argument("--config-home", type=Path, default=None)
+    p_revoke_root.add_argument("root_path", type=str, help="Project directory path to remove.")
+    p_revoke_root.add_argument("--config-home", type=Path, default=argparse.SUPPRESS)
     p_revoke_root.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
 
     p_revoke = sub.add_parser("revoke", help="Immediately downgrade sharing consent to local-only.")
-    p_revoke.add_argument("--config-home", type=Path, default=None)
+    p_revoke.add_argument("--config-home", type=Path, default=argparse.SUPPRESS)
     p_revoke.add_argument("--json", action="store_true", dest="as_json", default=argparse.SUPPRESS)
     return parser
 
@@ -585,7 +612,8 @@ def run_sharing(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(raw_argv)
     action = args.action or "status"
     as_json = scan_cli_modes(raw_argv)[0]
-    cfg_home = resolve_config_home() if args.config_home is None else Path(args.config_home)
+    raw_cfg_home = getattr(args, "config_home", None)
+    cfg_home = resolve_config_home() if raw_cfg_home is None else Path(raw_cfg_home)
 
     try:
         if action == "status":
@@ -602,16 +630,26 @@ def run_sharing(argv: Sequence[str] | None = None) -> int:
             return int(exit_code)
 
         if action == "set":
-            roots: list[str] | None
-            if args.clear_roots:
-                roots = []
-            elif args.project_root is not None:
+            if args.clear_roots and args.project_root is not None:
+                raise PreconditionError(
+                    "CONFLICTING_FLAGS",
+                    "--clear-roots cannot be combined with --project-root.",
+                    "Pass either --project-root <path> or --clear-roots, not both.",
+                )
+            roots = None
+            if args.project_root is not None:
+                if any(not str(p).strip() for p in args.project_root):
+                    raise PreconditionError(
+                        "INVALID_PROJECT_ROOT",
+                        "Project root path must not be empty.",
+                        "Provide a non-empty directory path for --project-root.",
+                    )
                 roots = [str(Path(p).expanduser()) for p in args.project_root]
-            else:
-                roots = None
             rec = write_consent(
                 tier=ConsentTier(args.tier),
                 project_roots=roots,
+                clear_project_roots=args.clear_roots,
+                require_explicit_scope=True,
                 updated_by=args.updated_by,
                 config_home=cfg_home,
             )
@@ -639,28 +677,51 @@ def run_sharing(argv: Sequence[str] | None = None) -> int:
                     "Reset explicitly via `mindie-agent sharing set local-only`.",
                 )
             cur_tier = current.record.tier if current.record is not None else ConsentTier.LOCAL_ONLY
-            existing_roots = list(current.record.project_roots) if current.record is not None else []
+            prior_roots = current.record.project_roots if current.record is not None else ()
+            if not str(args.root_path).strip():
+                raise PreconditionError(
+                    "INVALID_PROJECT_ROOT",
+                    "Project root path must not be empty.",
+                    "Provide a non-empty directory path.",
+                )
             target_root = str(Path(args.root_path).expanduser())
-            target_id = path_identity(target_root)
+            revision = current.record.choice_revision if current.record is not None else 0
+            last_root_revoked = False
             if action == "allow-root":
-                if all(path_identity(r) != target_id for r in existing_roots):
-                    existing_roots.append(target_root)
+                rec = write_consent(
+                    tier=cur_tier,
+                    grant_project_roots=[target_root],
+                    require_explicit_scope=True,
+                    expected_revision=revision,
+                    updated_by="cli",
+                    config_home=cfg_home,
+                )
             else:
-                existing_roots = [r for r in existing_roots if path_identity(r) != target_id]
-            rec = write_consent(
-                tier=cur_tier,
-                project_roots=existing_roots,
-                updated_by="cli",
-                config_home=cfg_home,
-            )
+                target_id = path_identity(target_root)
+                remaining = [r for r in prior_roots if path_identity(r) != target_id]
+                last_root_revoked = bool(prior_roots) and not remaining
+                rec = write_consent(
+                    tier=ConsentTier.LOCAL_ONLY if last_root_revoked else cur_tier,
+                    project_roots=remaining if remaining or last_root_revoked or current.record is None else None,
+                    expected_revision=revision,
+                    updated_by="cli",
+                    config_home=cfg_home,
+                )
             payload = {
                 "schema": "mindie-sharing-update/1",
                 "outcome": "succeeded",
                 "privacy_path": str(cfg_home / "privacy.json"),
                 "record": _consent_record_dict(rec),
             }
+            if last_root_revoked:
+                payload["reason"] = "last_project_root_revoked"
             if as_json:
                 emit_raw_json(payload)
+            elif last_root_revoked:
+                sys.stdout.write(
+                    "Revoked outbound sharing consent because no authorized project roots remain "
+                    f"(tier=local-only, rev={rec.choice_revision}).\n"
+                )
             else:
                 sys.stdout.write(
                     f"Updated authorized project_roots (count={len(rec.project_roots)}, "
@@ -707,7 +768,7 @@ def _build_uninstall_parser() -> argparse.ArgumentParser:
         prog="mindie-agent uninstall",
         description="Cleanly unregister MindIE-Agent from hosts and remove shims/inactive slots.",
     )
-    parser.add_argument("--host", action="append", default=[], help="all|CSV host IDs (default: all).")
+    parser.add_argument("--host", action="append", default=[], help="auto|all|CSV host IDs (default: all).")
     parser.add_argument(
         "--purge-data",
         action="store_true",
@@ -752,4 +813,9 @@ def run_uninstall_cli(argv: Sequence[str] | None = None) -> int:
             sys.stdout.write(f"  host[{hr.host_id}]: {hr.outcome.value} - {hr.message}\n")
         if receipt.skipped_in_use:
             sys.stdout.write(f"  skipped_in_use: {', '.join(receipt.skipped_in_use)}\n")
+        if receipt.deferred_cleanup_command:
+            sys.stdout.write(
+                "  Wait for all processes using the deferred slots to exit, then run this command before reinstalling.\n"
+                f"  {receipt.deferred_cleanup_command}\n"
+            )
     return int(receipt.exit_code)

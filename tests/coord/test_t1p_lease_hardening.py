@@ -15,21 +15,19 @@ from __future__ import annotations
 import json
 import os
 import shlex
-import struct
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 from mindie_agent.coord import host_queue_remote as hqr
 from mindie_agent.coord.api import ContainerBinding, LeaseRequest, MachineRecord
 from mindie_agent.coord.host_queue_client import (
-    _CACHE_MISS_EXIT_CODE,
     HostQueueClient,
     HostQueueError,
     LocalHostQueueTransport,
@@ -37,6 +35,7 @@ from mindie_agent.coord.host_queue_client import (
     load_host_queue_payload,
 )
 from mindie_agent.coord.lease_manager import (
+    ManagedJobObservation,
     ManagedLeaseReleaseError,
     RemoteManagedJobBridge,
     run_with_managed_lease,
@@ -53,12 +52,6 @@ from mindie_agent.remote.api import (
 )
 from mindie_agent.remote.ops_exec import go_gated_job, prepare_gated_job
 from mindie_agent.remote.target import machines_json_path, resolve_target
-from tests.remote.test_remote_ops import (
-    isolated_env as isolated_env,
-)
-from tests.remote.test_remote_ops import (
-    loopback_ssh as loopback_ssh,
-)
 
 _ONE_CARD_A2_SMI = """\
 +------------------------------------------------------------------------------------------------+
@@ -435,12 +428,15 @@ def test_t1p_p1_3_foreground_lease_run_refuses_quiet_release_when_unclean_drain(
     upsert_machine(MachineRecord(alias="a3-unclean", ssh_host="203.0.113.1", machine_type="A3"), path=mpath)
     hq = _make_local_hq(tmp_path, mpath, data, hq_dir)
 
-    release_calls: list[Any] = []
-    orig_release = hq.release
-
-    def _spy_release(*a: Any, **kw: Any) -> Any:
-        release_calls.append((a, kw))
-        return orig_release(*a, **kw)
+    def retained_lease() -> dict[str, Any]:
+        (lease,) = [item for item in hq.status("a3-unclean")["leases"] if item["state"] == "active"]
+        db = open_database(hq_dir / "queue.sqlite3", policy=SqlitePolicy(create=False, readonly=True))
+        assert db is not None
+        with closing(db):
+            assert db.execute(
+                "SELECT action FROM events WHERE lease_id = ? AND action = 'released'", (lease["lease_id"],),
+            ).fetchall() == []
+        return lease
 
     class _UncleanWaitBridge:
         def prepare(self, target: Any, spec: Any) -> RemoteJobState:
@@ -449,23 +445,10 @@ def test_t1p_p1_3_foreground_lease_run_refuses_quiet_release_when_unclean_drain(
         def go(self, target: Any, job_id: str, env_inject: Any, la: Any, hooks: Any) -> None:
             del target, job_id, env_inject, la, hooks
 
-        def wait_with_receipt(
-            self, target: Any, job_id: str, *, timeout_s: float
-        ) -> tuple[int, str, str, str, bool | None, dict[str, Any] | None]:
-            del target, job_id, timeout_s
-            return (
-                -9,
-                "",
-                "descendant survived",
-                "killed",
-                False,
-                {"drained_clean": False, "hooks": [{"hook_id": "h1", "status": "orphaned_busy"}]},
-            )
+        def wait_with_receipt(self, target: Any, job_id: str, *, timeout_s: float) -> ManagedJobObservation:
+            return ManagedJobObservation(job_id, "completed", 0, False, {"hooks": [{"status": "orphaned_busy"}]})
 
-    with (
-        patch.object(hq, "release", side_effect=_spy_release),
-        pytest.raises(ManagedLeaseReleaseError) as exc_unclean,
-    ):
+    with pytest.raises(ManagedLeaseReleaseError) as exc_unclean:
         run_with_managed_lease(
             "a3-unclean",
             ["python3", "train.py"],
@@ -477,16 +460,13 @@ def test_t1p_p1_3_foreground_lease_run_refuses_quiet_release_when_unclean_drain(
     assert exc_unclean.value.outcome is OutcomeState.UNKNOWN
     assert int(exc_unclean.value.exit_code) == int(ExitCode.UNCERTAIN)
     assert exc_unclean.value.allow_blind_resubmit is False
-    assert not release_calls, f"Quiet release was issued despite drained_clean=False: {release_calls}"
+    lease = retained_lease()
 
     # Clean up active lease before testing unclean stop on interrupt
-    st = hq.status("a3-unclean")
-    for item in st.get("leases", []):
-        if item["state"] == "active":
-            orig_release(
-                "a3-unclean", lease_id=item["lease_id"], coordination_epoch=st["coordination_epoch"],
-                fence_token=item["fence_token"], quiet=True,
-            )
+    hq.release(
+        "a3-unclean", lease_id=lease["lease_id"], coordination_epoch=hq.status("a3-unclean")["coordination_epoch"],
+        fence_token=lease["fence_token"], quiet=True,
+    )
 
     class _UncleanStopBridge:
         def prepare(self, target: Any, spec: Any) -> RemoteJobState:
@@ -509,11 +489,10 @@ def test_t1p_p1_3_foreground_lease_run_refuses_quiet_release_when_unclean_drain(
                 exit_hooks_receipt={"drained_clean": False, "hooks": [{"status": "orphaned_busy"}]},
             )
 
-    release_calls.clear()
-    with (
-        patch.object(hq, "release", side_effect=_spy_release),
-        pytest.raises(ManagedLeaseReleaseError) as exc_stop,
-    ):
+        def observe(self, target: Any, job_id: str) -> ManagedJobObservation:
+            return ManagedJobObservation(job_id, "killed", 143, False, None)
+
+    with pytest.raises(ManagedLeaseReleaseError) as exc_stop:
         run_with_managed_lease(
             "a3-unclean",
             ["python3", "train.py"],
@@ -523,7 +502,7 @@ def test_t1p_p1_3_foreground_lease_run_refuses_quiet_release_when_unclean_drain(
             data_home=data,
         )
     assert int(exc_stop.value.exit_code) == int(ExitCode.UNCERTAIN)
-    assert not release_calls, "Quiet release was issued after unclean stop (drained_clean=False)!"
+    assert retained_lease()["lease_id"] != lease["lease_id"]
 
 
 # ---------------------------------------------------------------------------
@@ -563,15 +542,22 @@ def test_t1p_p1_4_docker_bound_lease_run_anchors_on_host_and_dispatches_into_con
             return RemoteJobState(spec.job_id, target.host, JobLifecycleState.PREPARED)
 
         def go(self, target: TargetSpec, job_id: str, env_inject: Any, la: Any, hooks: Any) -> None:
-            del job_id, env_inject, la, hooks
             assert target.container_mode is ContainerMode.NONE
+            self.attachment = la
+            self.hook = hooks[0]
 
         def wait_with_receipt(
             self, target: TargetSpec, job_id: str, *, timeout_s: float
-        ) -> tuple[int, str, str, str, bool | None, dict[str, Any] | None]:
-            del job_id, timeout_s
+        ) -> ManagedJobObservation:
             assert target.container_mode is ContainerMode.NONE
-            return (0, "ok\n", "", "completed", True, {"drained_clean": True, "hooks": [{"status": "ok"}]})
+            hq.release(
+                "a3-dock", lease_id=self.attachment.lease_id,
+                coordination_epoch=self.attachment.coordination_epoch, fence_token=self.attachment.fence_token,
+            )
+            return ManagedJobObservation(job_id, "completed", 0, True, {
+                "job_id": job_id, "drained_clean": True,
+                "hooks": [{"hook_id": self.hook.hook_id, "kind": self.hook.kind, "status": "ok"}],
+            }, stdout="ok\n")
 
     res_fg = run_with_managed_lease(
         "a3-dock",
@@ -591,13 +577,15 @@ def test_t1p_p1_4_docker_bound_lease_run_anchors_on_host_and_dispatches_into_con
     assert fg_spec.container_cwd == "/workspace/model"
 
     seen_prep.clear()
+    bg_bridge = _CaptureBridge()
     res_bg = run_with_managed_lease(
         "a3-dock",
         ["python3", "serve.py"],
         cwd="/workspace/serve",
         background=True,
         client=hq,
-        subreaper_bridge=_CaptureBridge(),  # type: ignore[arg-type]
+        subreaper_bridge=bg_bridge,  # type: ignore[arg-type]
+        heartbeat_interval_s=0.375, timeout_s=1.75,
         data_home=data,
     )
     assert res_bg.ok is True and res_bg.background is True
@@ -606,6 +594,7 @@ def test_t1p_p1_4_docker_bound_lease_run_anchors_on_host_and_dispatches_into_con
     assert bg_spec.container_name == "mindie-alice"
     assert bg_spec.container_id == cid_64
     assert bg_spec.container_cwd == "/workspace/serve"
+    assert bg_spec.timeout_ms == 1750 and bg_bridge.attachment.heartbeat_interval_s == 0.375
 
 
 # ---------------------------------------------------------------------------
@@ -637,136 +626,637 @@ def test_t1p_p2_3_wait_reuses_launch_target_spec_separate_stderr_cursor_and_drai
 
     upsert_machine(alias="build", patch={"ssh_port": 2223}, path=registry_path)
     assert resolve_target("build").port == 2223
-    rc, out, err, state, drained_clean, hooks = RemoteManagedJobBridge().wait_with_receipt(
+    observation = RemoteManagedJobBridge().wait_with_receipt(
         launch_target, "job-stream-1", timeout_s=10.0,
     )
-    assert (rc, state, drained_clean) == (0, "completed", True)
-    assert out == "o" * 350_000 + "stdout-tail\n"
-    assert err == "e" * 80_000 + "stderr-tail\n"
-    assert hooks is None
+    assert (observation.exit_code, observation.state, observation.drained_clean) == (0, "completed", True)
+    assert observation.stdout == "o" * 350_000 + "stdout-tail\n"
+    assert observation.stderr == "e" * 80_000 + "stderr-tail\n"
+    assert observation.exit_hooks_receipt is None
 
 
 # ---------------------------------------------------------------------------
 # H1H2 P2-4: Sub-second wait budgets never inflated to 1s & cold retry recomputes wire budget
 # ---------------------------------------------------------------------------
 @pytest.mark.tier1
-def test_t1p_p2_4_ssh_transport_preserves_subsecond_budget_and_recomputes_cold_wire_budget() -> None:
-    """H1H2 P2-4: 150ms budget MUST NOT inflate to 1s; cold upload retry MUST recompute budget_s."""
+def test_t1p_p2_4_ssh_transport_preserves_subsecond_budget_and_recomputes_cold_wire_budget(
+    tmp_path: Path, loopback_ssh: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upsert_machine(MachineRecord(alias="a2-budget", ssh_host="198.51.100.1", machine_type="A2"))
+    machine = load_machines().machines["a2-budget"]
     transport = SshHostQueueTransport()
-    machine = MachineRecord(alias="a2-budget", ssh_host="198.51.100.1", machine_type="A2")
     payload = load_host_queue_payload()
-
-    seen_calls: list[tuple[float, dict[str, Any]]] = []
-
-    def _fake_run_ssh(
-        m: MachineRecord,
-        remote_cmd: str,
-        stdin_bytes: bytes,
-        timeout_s: float,
-    ) -> tuple[int, str, str, bool]:
-        del m
-        if f"exit {_CACHE_MISS_EXIT_CODE}" in remote_cmd:
-            req_obj = json.loads(stdin_bytes.decode("utf-8"))
-            seen_calls.append((timeout_s, req_obj))
-            time.sleep(0.06)
-            return (_CACHE_MISS_EXIT_CODE, "", "", False)
-        # Cold upload stdin: [4B big-endian script len][script bytes][request json bytes]
-        (slen,) = struct.unpack(">I", stdin_bytes[:4])
-        req_obj = json.loads(stdin_bytes[4 + slen :].decode("utf-8"))
-        seen_calls.append((timeout_s, req_obj))
-        return (0, json.dumps({"ok": True, "leases": []}), "", False)
-
-    with patch.object(transport, "_run_ssh", side_effect=_fake_run_ssh):
-        res = transport.invoke(
-            machine,
-            payload=payload,
-            host_state_dir="/var/tmp/mindie-coord/v2",
-            request={"protocol_version": 2, "action": "housekeep", "budget_s": 0.15},
-            timeout_s=0.15,
-        )
-    assert res["ok"] is True
-    assert len(seen_calls) == 2
-    hot_timeout, hot_req = seen_calls[0]
-    cold_timeout, cold_req = seen_calls[1]
-    assert hot_timeout <= 0.16, f"Hot sub-second budget was inflated: {hot_timeout}"
-    assert hot_req["budget_s"] <= 0.15
-    assert cold_timeout < hot_timeout, f"Cold retry did not tighten timeout: hot={hot_timeout} cold={cold_timeout}"
-    assert cold_req["budget_s"] < hot_req["budget_s"], (
-        f"Cold retry reused stale wire budget_s: hot={hot_req['budget_s']} cold={cold_req['budget_s']}"
+    state_dir = tmp_path / "hq"
+    wire_dir = tmp_path / "wire"
+    wire_dir.mkdir()
+    monkeypatch.setenv("TEST_HQ_WIRE_DIR", str(wire_dir))
+    loopback_ssh.write_text(
+        """#!/bin/sh
+for arg do command=$arg; done
+if [ "$TEST_HQ_BLOCK_SSH" = 1 ]; then
+    cat > "$TEST_HQ_WIRE_DIR/short"
+    exec sleep 2
+fi
+case "$command" in
+    'if [ -r '*) round=hot; sleep 0.06 ;;
+    *) round=cold ;;
+esac
+stdin="$TEST_HQ_WIRE_DIR/$round"
+cat > "$stdin"
+exec /bin/sh -c "$command" < "$stdin"
+""",
+        encoding="utf-8",
     )
-    assert cold_req["budget_s"] <= 0.11
+    request = {"protocol_version": 2, "action": "status", "host_state_dir": str(state_dir)}
+    initialized = hqr.handle_request({**request, "action": "housekeep"}, npu_smi_text="", listening_ports=[])
+    assert initialized["ok"] is True, initialized
+    invoke_args = {"payload": payload, "host_state_dir": str(state_dir), "request": request}
+    status = transport.invoke(machine, timeout_s=1.5, **invoke_args)
+    assert status["ok"] is True and status["coordination_epoch"] == initialized["coordination_epoch"]
+    assert transport.upload_count == 1
+    assert (state_dir / "queue.sqlite3").is_file()
+    hot_req = json.loads((wire_dir / "hot").read_bytes())
+    cold_input = (wire_dir / "cold").read_bytes()
+    payload_end = 4 + int.from_bytes(cold_input[:4], "big")
+    assert cold_input[4:payload_end] == payload.source_bytes
+    cold_req = json.loads(cold_input[payload_end:])
+    assert 0 < cold_req["budget_s"] <= hot_req["budget_s"] - 0.05
+    assert hot_req["budget_s"] <= 1.5
+
+    monkeypatch.setenv("TEST_HQ_BLOCK_SSH", "1")
+    started = time.monotonic()
+    with pytest.raises(TimeoutError, match="HostQueue RPC timed out"):
+        transport.invoke(machine, timeout_s=0.15, **invoke_args)
+    assert time.monotonic() - started < 0.8
+    short_req = json.loads((wire_dir / "short").read_bytes())
+    assert 0 < short_req["budget_s"] <= 0.15
+    assert transport.upload_count == 1
 
 
 @pytest.mark.tier1
 def test_t1p_p2_4_queued_acquire_with_150ms_remaining_does_not_inflate_transport_budget(
     tmp_path: Path,
 ) -> None:
-    """H1H2 P2-4: Queued acquire polling with 150ms remaining passes <=0.15s end-to-end."""
+    upsert_machine(MachineRecord(alias="a2-q", ssh_host="198.51.100.2", machine_type="A2"))
+    state_dir = tmp_path / "hq"
+    calls: list[tuple[str, float, float]] = []
+
+    class ObservedQueueTransport(LocalHostQueueTransport):
+        def invoke(self, machine: MachineRecord, *, payload, host_state_dir, request, timeout_s):
+            action = request["action"]
+            calls.append((action, timeout_s, request["budget_s"]))
+            response = super().invoke(
+                machine, payload=payload, host_state_dir=host_state_dir, request=request, timeout_s=timeout_s,
+            )
+            if action == "housekeep":
+                # Model a late reply after the real queue has processed the request.
+                time.sleep(timeout_s)
+            return response
+
+    transport = ObservedQueueTransport(
+        test_hooks={"_test_npu_smi_text": _ONE_CARD_A2_SMI, "_test_listening_ports": []},
+        python_executable=sys.executable,
+    )
+    client = HostQueueClient(transport=transport, host_state_dir=str(state_dir))
+    request = LeaseRequest(host_alias="a2-q", owner="holder", requested_count=1)
+    holder = client.submit_acquire(request)
+    assert holder.state == "active"
+    calls.clear()
+
+    # The first 250ms backoff leaves at most 150ms for the housekeep RPC.
+    waiter = client.submit_acquire(replace(request, owner="alice", wait_s=0.40), timeout_s=30.0)
+    assert waiter.state == "released"
+    assert [action for action, _, _ in calls] == ["submit-acquire", "housekeep", "release"]
+    _, timeout_s, budget_s = calls[1]
+    assert 0 < timeout_s <= 0.15
+    assert budget_s == pytest.approx(timeout_s, abs=0.001)
+    leases = {lease["lease_id"]: lease for lease in client.status("a2-q")["leases"]}
+    assert leases[waiter.lease_id]["state"] == "released"
+    assert leases[holder.lease_id]["state"] == "active"
+
+
+@pytest.mark.tier1
+def test_bug19_wait_timeout_cancels_queued_lease_and_leaves_zero_ghost_rows(
+    tmp_path: Path,
+) -> None:
+    """BUG-19: acquire --wait timeout MUST cancel the queued lease (zero ghost rows in queue.sqlite3)."""
+    import sqlite3
+
     cfg = tmp_path / "cfg"
     data = tmp_path / "data"
+    hstate = tmp_path / "hq_state"
     mpath = cfg / "machines.json"
-    upsert_machine(MachineRecord(alias="a2-q", ssh_host="198.51.100.2", machine_type="A2"), path=mpath)
-    reg = load_machines(path=mpath)
+    upsert_machine(MachineRecord(alias="a2-busy", ssh_host="198.51.100.9", machine_type="A2"), path=mpath)
 
-    captured: list[tuple[str, float, float | None]] = []
+    smi = (
+        "+------------------------------------------------------------------------------------------------+\n"
+        "| NPU   Name                | Health        | Power(W)    Temp(C)           Hugepages-Usage(page)|\n"
+        "| Chip                      | Bus-Id        | AICore(%)   Memory-Usage(MB)  HBM-Usage(MB)        |\n"
+        "+===========================+===============+====================================================+\n"
+        "| 0     910B2               | OK            | 75.0        40                0    / 0             |\n"
+        "| 0                         | 0000:C1:00.0  | 0           100 / 32768       100  / 65536         |\n"
+        "+===========================+===============+====================================================+\n"
+        "| No running processes found in NPU 0                                                            |\n"
+        "+===========================+===============+====================================================+\n"
+    )
+    transport = LocalHostQueueTransport(
+        test_hooks={"_test_npu_smi_text": smi, "_test_listening_ports": []},
+        python_executable=sys.executable,
+    )
+    client = HostQueueClient(
+        registry=load_machines(path=mpath),
+        transport=transport,
+        host_state_dir=str(hstate),
+        data_home=data,
+    )
+    occupied = client.submit_acquire(
+        LeaseRequest(host_alias="a2-busy", owner="holder", requested_count=1),
+    )
+    assert occupied.state == "active"
 
-    class _SpyTransport:
-        def invoke(
-            self,
-            machine: MachineRecord,
-            *,
-            payload: Any,
-            host_state_dir: str,
-            request: dict[str, Any],
-            timeout_s: float,
-        ) -> dict[str, Any]:
-            del machine, payload, host_state_dir
-            act = str(request["action"])
-            captured.append((act, timeout_s, request.get("budget_s")))
-            if act == "submit-acquire":
-                return {
-                    "ok": True,
-                    "coordination_epoch": "ep-q",
-                    "lease": {
-                        "lease_id": "lease-q-150",
-                        "owner": "alice",
-                        "mode": "exclusive",
-                        "state": "queued",
-                        "priority": 0,
-                        "fence_token": 0,
-                        "queued_at": 100.0,
-                        "activated_at": None,
-                        "expires_at": 3700.0,
-                        "released_at": None,
-                        "container_name": None,
-                        "gang_id": None,
-                        "reason": None,
-                        "allowed_phy_ids": [],
-                        "service_ports": [],
-                        "compile_budget": None,
-                    },
-                }
-            clock[0] += 0.16  # Consume remaining 150ms during housekeep
-            return {"ok": True, "coordination_epoch": "ep-q", "activated_leases": [], "leases": []}
+    timed_out = client.submit_acquire(
+        LeaseRequest(host_alias="a2-busy", owner="waiter", requested_count=1, wait_s=0.35),
+    )
+    assert timed_out.state == "released"
 
-    clock = [5000.0]
+    db_path = hstate / "queue.sqlite3"
+    conn = sqlite3.connect(db_path)
+    try:
+        waiter_rows = conn.execute(
+            "SELECT state, reason FROM leases WHERE lease_id = ?",
+            (timed_out.lease_id,),
+        ).fetchall()
+        assert waiter_rows == [("released", "cancelled_queued")]
+        ghost_queued = conn.execute("SELECT lease_id FROM leases WHERE state = 'queued'").fetchall()
+        assert ghost_queued == []
+    finally:
+        conn.close()
 
-    def _fake_sleep(secs: float) -> None:
-        clock[0] += secs
+    client.release(
+        "a2-busy",
+        lease_id=occupied.lease_id,
+        coordination_epoch=occupied.coordination_epoch,
+        fence_token=occupied.fence_token,
+    )
+    conn = sqlite3.connect(db_path)
+    try:
+        still_live = conn.execute(
+            "SELECT lease_id, state FROM leases WHERE state IN ('queued', 'active')"
+        ).fetchall()
+        assert still_live == []
+    finally:
+        conn.close()
 
-    client = HostQueueClient(registry=reg, transport=_SpyTransport(), data_home=data)  # type: ignore[arg-type]
-    with (
-        patch("mindie_agent.coord.host_queue_client.time.monotonic", side_effect=lambda: clock[0]),
-        patch("mindie_agent.coord.host_queue_client.time.sleep", side_effect=_fake_sleep),
-    ):
-        # wait_s=0.40 -> first sleep consumes 0.25s, leaving exactly 0.15s for housekeep!
-        client.submit_acquire(
-            LeaseRequest(host_alias="a2-q", owner="alice", requested_count=1, wait_s=0.40),
-            timeout_s=30.0,
+
+@pytest.mark.tier1
+def test_bug23_unsatisfiable_hbm_and_device_count_rejected_before_sqlite_insert(
+    tmp_path: Path,
+) -> None:
+    """BUG-23a: physically impossible HBM/count/device requests MUST fail before inserting any SQLite row."""
+    import io
+
+    from mindie_agent.coord.cli import CoordCliDeps
+    from mindie_agent.coord.cli import main as coord_main
+
+    cfg, data, hstate = tmp_path / "cfg", tmp_path / "data", tmp_path / "hq_unsat"
+    mpath = cfg / "machines.json"
+    upsert_machine(MachineRecord(alias="a2-1die", ssh_host="198.51.100.11", machine_type="A2"), path=mpath)
+    transport = LocalHostQueueTransport(
+        test_hooks={"_test_npu_smi_text": _ONE_CARD_A2_SMI, "_test_listening_ports": []},
+        python_executable=sys.executable,
+    )
+    client = HostQueueClient(
+        registry=load_machines(path=mpath),
+        transport=transport,
+        host_state_dir=str(hstate),
+        data_home=data,
+    )
+
+    def _run_cli(argv: list[str]) -> tuple[int, dict[str, Any]]:
+        out, err = io.StringIO(), io.StringIO()
+        deps = CoordCliDeps(
+            config_home=cfg,
+            data_home=data,
+            machines_path=mpath,
+            host_queue_client=client,
+            stdout=out,
+            stderr=err,
         )
-    hk = [item for item in captured if item[0] == "housekeep"]
-    assert len(hk) == 1
-    assert hk[0][1] == pytest.approx(0.15, abs=0.01)
-    assert hk[0][2] == pytest.approx(0.15, abs=0.01)
-    # After housekeep consumed remaining budget, status MUST NOT be called!
-    assert not [item for item in captured if item[0] == "status"]
+        rc = coord_main(argv, deps=deps)
+        return rc, json.loads(out.getvalue())
+
+    # 1. Impossible HBM (999999 MB > 65536 MB) fails instantly even with --wait 30, creating zero DB rows!
+    t0 = time.monotonic()
+    rc_hbm, doc_hbm = _run_cli(
+        ["lease", "acquire", "a2-1die", "--count", "1", "--per-die-hbm-mb", "999999", "--wait", "30", "--json"]
+    )
+    assert time.monotonic() - t0 < 5.0
+    assert rc_hbm == 1 and doc_hbm["ok"] is False and doc_hbm["error_code"] == "lease_hbm_unsatisfiable"
+    assert not (hstate / "queue.sqlite3").exists()
+
+    # 2. Impossible explicit device HBM
+    rc_dhbm, doc_dhbm = _run_cli(
+        ["lease", "acquire", "a2-1die", "--devices", "0", "--per-die-hbm-mb", "999999", "--json"]
+    )
+    assert rc_dhbm == 1 and doc_dhbm["error_code"] == "lease_hbm_unsatisfiable"
+    assert not (hstate / "queue.sqlite3").exists()
+
+    # 3. Impossible die count (2 dies on 1-die host)
+    rc_cnt, doc_cnt = _run_cli(["lease", "acquire", "a2-1die", "--count", "2", "--json"])
+    assert rc_cnt == 1 and doc_cnt["error_code"] == "lease_device_count_unsatisfiable"
+    assert not (hstate / "queue.sqlite3").exists()
+
+    # 4. Non-existent phy_id (99 on {0})
+    rc_dev, doc_dev = _run_cli(["lease", "acquire", "a2-1die", "--devices", "99", "--json"])
+    assert rc_dev == 1 and doc_dev["error_code"] == "lease_devices_unsatisfiable"
+    assert not (hstate / "queue.sqlite3").exists()
+
+    # 5. Duplicate phy_ids rejected cleanly
+    dup = hqr.handle_request(
+        {
+            "protocol_version": 2,
+            "action": "submit-acquire",
+            "host_state_dir": str(hstate),
+            "mode": "exclusive",
+            "requested_devices": [0, 0],
+        },
+        now=1000.0,
+        npu_smi_text=_ONE_CARD_A2_SMI,
+        listening_ports=[],
+    )
+    assert dup["ok"] is False and dup["error_code"] == "lease_device_count_invalid"
+    assert not (hstate / "queue.sqlite3").exists()
+
+
+@pytest.mark.tier1
+def test_bug23_cli_wait0_acquire_leaves_zero_ghost_queued_rows_and_never_steals_die(
+    tmp_path: Path,
+) -> None:
+    """BUG-23b: CLI `lease acquire` with default wait_s=0 MUST leave zero queued ghost rows on failure."""
+    import io
+    import sqlite3
+
+    from mindie_agent.coord.cli import CoordCliDeps
+    from mindie_agent.coord.cli import main as coord_main
+    from mindie_agent.coord.lease_index import lookup_lease_entry
+
+    cfg, data, hstate = tmp_path / "cfg", tmp_path / "data", tmp_path / "hq_nowait"
+    mpath = cfg / "machines.json"
+    upsert_machine(MachineRecord(alias="a2-busy", ssh_host="198.51.100.12", machine_type="A2"), path=mpath)
+    transport = LocalHostQueueTransport(
+        test_hooks={"_test_npu_smi_text": _ONE_CARD_A2_SMI, "_test_listening_ports": []},
+        python_executable=sys.executable,
+    )
+    client = HostQueueClient(
+        registry=load_machines(path=mpath),
+        transport=transport,
+        host_state_dir=str(hstate),
+        data_home=data,
+    )
+
+    # Occupy the sole die with an active holder lease.
+    holder = client.submit_acquire(LeaseRequest(host_alias="a2-busy", owner="holder", requested_count=1))
+    assert holder.state == "active"
+
+    # CLI `lease acquire` with default wait_s=0 fails cleanly with ZERO ghost queued rows!
+    out, err = io.StringIO(), io.StringIO()
+    deps = CoordCliDeps(
+        config_home=cfg,
+        data_home=data,
+        machines_path=mpath,
+        host_queue_client=client,
+        stdout=out,
+        stderr=err,
+    )
+    rc = coord_main(["lease", "acquire", "a2-busy", "--count", "1", "--json"], deps=deps)
+    doc = json.loads(out.getvalue())
+    assert rc == 1
+    assert doc["ok"] is False and doc["error_code"] == "resource_unavailable"
+    assert doc["receipt"]["state"] == "released"
+    assert doc["receipt"]["resources_released"] is True
+    rejected_lid = doc["receipt"]["lease_id"]
+    assert lookup_lease_entry(rejected_lid, data_home=data) is None
+
+    db_path = hstate / "queue.sqlite3"
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM leases WHERE state = 'queued'").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM leases WHERE lease_id = ?", (rejected_lid,)).fetchone()[0] == 0
+
+    # Release holder -> die MUST stay free (zero ghost promotion / zero stolen die!).
+    client.release(
+        "a2-busy",
+        lease_id=holder.lease_id,
+        coordination_epoch=holder.coordination_epoch,
+        fence_token=holder.fence_token,
+    )
+    with closing(sqlite3.connect(db_path)) as conn:
+        live = conn.execute("SELECT lease_id, state FROM leases WHERE state IN ('queued', 'active')").fetchall()
+        assert live == []
+
+    # Cold uninitialized DB + externally busy die: SAVEPOINT rollback preserves user_version=1 & status works!
+    hstate_cold = tmp_path / "hq_cold"
+    busy_smi = _ONE_CARD_A2_SMI.replace("100  / 65536", "48000/ 65536").replace("| 0           100", "| 85          100")
+    cold_client = HostQueueClient(
+        registry=load_machines(path=mpath),
+        transport=LocalHostQueueTransport(
+            test_hooks={"_test_npu_smi_text": busy_smi, "_test_listening_ports": []},
+            python_executable=sys.executable,
+        ),
+        host_state_dir=str(hstate_cold),
+        data_home=data,
+    )
+    out2, err2 = io.StringIO(), io.StringIO()
+    rc2 = coord_main(
+        ["lease", "acquire", "a2-busy", "--count", "1", "--json"],
+        deps=CoordCliDeps(
+            config_home=cfg,
+            data_home=data,
+            machines_path=mpath,
+            host_queue_client=cold_client,
+            stdout=out2,
+            stderr=err2,
+        ),
+    )
+    assert rc2 == 1
+    st = cold_client.status("a2-busy")
+    assert st["ok"] is True and st["leases"] == []
+
+
+@pytest.mark.tier1
+def test_bug23_allow_queue_false_defense_in_depth_cancels_legacy_server_queued_response(
+    tmp_path: Path,
+) -> None:
+    """BUG-23c: if a legacy remote server ignores allow_queue=False and returns queued, client cancels it."""
+    import sqlite3
+
+    cfg, data, hstate = tmp_path / "cfg", tmp_path / "data", tmp_path / "hq_legacy"
+    mpath = cfg / "machines.json"
+    upsert_machine(MachineRecord(alias="a2-leg", ssh_host="198.51.100.13", machine_type="A2"), path=mpath)
+    inner = LocalHostQueueTransport(
+        test_hooks={"_test_npu_smi_text": _ONE_CARD_A2_SMI, "_test_listening_ports": []},
+        python_executable=sys.executable,
+    )
+
+    class _LegacyStripAllowQueueTransport:
+        def invoke(self, machine, *, payload, host_state_dir, request, timeout_s):
+            stripped = {k: v for k, v in request.items() if k != "allow_queue"}
+            return inner.invoke(
+                machine, payload=payload, host_state_dir=host_state_dir, request=stripped, timeout_s=timeout_s
+            )
+
+    client = HostQueueClient(
+        registry=load_machines(path=mpath),
+        transport=_LegacyStripAllowQueueTransport(),
+        host_state_dir=str(hstate),
+        data_home=data,
+    )
+    holder = client.submit_acquire(LeaseRequest(host_alias="a2-leg", owner="holder", requested_count=1))
+    assert holder.state == "active"
+
+    res = client.submit_acquire(
+        LeaseRequest(host_alias="a2-leg", owner="immediate", requested_count=1, wait_s=0.0, allow_queue=False)
+    )
+    assert res.state == "released" and res.resources_released is True
+    with closing(sqlite3.connect(hstate / "queue.sqlite3")) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM leases WHERE state = 'queued'").fetchone()[0] == 0
+
+
+@pytest.mark.tier1
+def test_bug23_cli_compile_wait0_leaves_zero_ghost_queued_rows(tmp_path: Path) -> None:
+    """BUG-23d: CLI `lease compile` with wait_s=0 MUST leave zero ghost queued compile slots."""
+    import io
+    import sqlite3
+
+    from mindie_agent.coord.cli import CoordCliDeps
+    from mindie_agent.coord.cli import main as coord_main
+
+    cfg, data, hstate = tmp_path / "cfg", tmp_path / "data", tmp_path / "hq_comp"
+    mpath = cfg / "machines.json"
+    upsert_machine(MachineRecord(alias="build-0", ssh_host="198.51.100.14", machine_type="A2"), path=mpath)
+    transport = LocalHostQueueTransport(
+        test_hooks={
+            "_test_listening_ports": [],
+            "_test_compile_budget": {
+                "memory_limit_mb": 32768,
+                "total_workers": 16,
+                "jobs_per_slot": 4,
+                "cpu_quota_cores": 16.0,
+            },
+        },
+        python_executable=sys.executable,
+    )
+    client = HostQueueClient(
+        registry=load_machines(path=mpath),
+        transport=transport,
+        host_state_dir=str(hstate),
+        data_home=data,
+    )
+    full = client.submit_acquire(
+        LeaseRequest(host_alias="build-0", owner="holder", mode="compile", requested_count=0, compile_slots=4)
+    )
+    assert full.state == "active"
+
+    out, err = io.StringIO(), io.StringIO()
+    rc = coord_main(
+        ["lease", "compile", "build-0", "--slots", "1", "--json"],
+        deps=CoordCliDeps(
+            config_home=cfg,
+            data_home=data,
+            machines_path=mpath,
+            host_queue_client=client,
+            stdout=out,
+            stderr=err,
+        ),
+    )
+    doc = json.loads(out.getvalue())
+    assert rc == 1
+    assert doc["ok"] is False and doc["error_code"] == "compile_budget_insufficient"
+    assert doc["receipt"]["state"] == "released"
+    with closing(sqlite3.connect(hstate / "queue.sqlite3")) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM leases WHERE state = 'queued'").fetchone()[0] == 0
+
+
+_A5_8DIE_THREE_TIER_HEALTH_SMI = """+------------------------------------------------------------------------------------------------+
+| npu-smi 26.2.0                 Version: 26.2.0                                                 |
++---------------------------+---------------+----------------------------------------------------+
+| NPU   Name                | Health        | Power(W)    Temp(C)           Hugepages-Usage(page)|
+| Chip                      | Bus-Id        | AICore(%)   Memory-Usage(MB)  HBM-Usage(MB)        |
++===========================+===============+====================================================+
+| 0     Ascend950PR         | OK            | 92.0        38                0    / 0             |
+| 0                         | 0000:C1:00.0  | 0           0    / 0          4700 / 131072        |
++---------------------------+---------------+----------------------------------------------------+
+| 1     Ascend950PR         | OK            | 92.0        38                0    / 0             |
+| 0                         | 0000:C2:00.0  | 0           0    / 0          4700 / 131072        |
++---------------------------+---------------+----------------------------------------------------+
+| 2     Ascend950PR         | OK            | 92.0        39                0    / 0             |
+| 0                         | 0000:C3:00.0  | 0           0    / 0          4700 / 131072        |
++---------------------------+---------------+----------------------------------------------------+
+| 3     Ascend950PR         | OK            | 92.0        39                0    / 0             |
+| 0                         | 0000:C4:00.0  | 0           0    / 0          4700 / 131072        |
++---------------------------+---------------+----------------------------------------------------+
+| 4     Ascend950PR         | Alarm         | 92.0        40                0    / 0             |
+| 0                         | 0000:C5:00.0  | 0           0    / 0          4700 / 131072        |
++---------------------------+---------------+----------------------------------------------------+
+| 5     Ascend950PR         | OK            | 92.0        38                0    / 0             |
+| 0                         | 0000:C6:00.0  | 0           0    / 0          4700 / 131072        |
++---------------------------+---------------+----------------------------------------------------+
+| 6     Ascend950PR         | Critical      | 92.0        40                0    / 0             |
+| 0                         | 0000:C7:00.0  | 0           0    / 0          4700 / 131072        |
++---------------------------+---------------+----------------------------------------------------+
+| 7     Ascend950PR         | Warning       | 92.0        38                0    / 0             |
+| 0                         | 0000:C8:00.0  | 0           0    / 0          4700 / 131072        |
++===========================+===============+====================================================+
+| No running processes found in NPU 0                                                            |
++===========================+===============+====================================================+
+"""
+
+
+@pytest.mark.tier1
+def test_bug40_three_tier_health_policy_alarm_admissible_critical_rejected(tmp_path: Path) -> None:
+    """BUG-40 (amended): OK > Warning > Alarm (admissible with health_warnings); Critical/Fault/Error/Offline hard-rejected."""
+    import io
+
+    from mindie_agent.coord.api import FleetProbeSnapshot, HardwareSummary, HostProbeResult
+    from mindie_agent.coord.cli import CoordCliDeps
+    from mindie_agent.coord.cli import main as coord_main
+    from mindie_agent.coord.fleet_probe import recommend_capacity
+    from mindie_agent.coord.npu_smi_parser import parse_npu_smi
+    from mindie_agent.coord.topology_planner import select_devices_for_host
+
+    devs = {d.phy_id: d for d in parse_npu_smi(_A5_8DIE_THREE_TIER_HEALTH_SMI)}
+    assert devs[0].is_healthy is True and devs[0].health_tier == 0 and devs[0].health_warning is None
+    assert devs[7].is_healthy is True and devs[7].health_tier == 1 and devs[7].health_warning is not None
+    assert devs[4].is_healthy is True and devs[4].health_tier == 2 and devs[4].can_admit_shared(1024) is True
+    assert "Health=Alarm" in (devs[4].health_warning or "")
+    assert devs[6].is_healthy is False and devs[6].health_tier == 3 and devs[6].can_admit_shared(0) is False
+    for hard_bad in ("Critical", "Fault", "Error", "Offline", "Fail"):
+        assert replace(devs[0], health=hard_bad).is_healthy is False
+    for non_fatal in ("Unknown", ""):
+        assert replace(devs[0], health=non_fatal).is_healthy is True
+
+    admissible = [d for d in devs.values() if d.is_healthy]
+    tp5 = select_devices_for_host(admissible, 5, "A5")
+    assert tp5 is not None and [d.phy_id for d in tp5] == [0, 1, 2, 3, 5]
+    tp6 = select_devices_for_host(admissible, 6, "A5")
+    assert tp6 is not None and [d.phy_id for d in tp6] == [0, 1, 2, 3, 5, 7]
+    tp7 = select_devices_for_host(admissible, 7, "A5")
+    assert tp7 is not None and [d.phy_id for d in tp7] == [0, 1, 2, 3, 4, 5, 7]
+
+    snap = FleetProbeSnapshot(
+        probed_at="2026-12-02T00:00:00Z", from_cache=False, cache_age_s=0.0, deadline_exceeded=False,
+        hosts=(
+            HostProbeResult(
+                alias="a5-tier", canonical_host_id="alias:a5-tier:22", reachable=True,
+                probed_at="2026-12-02T00:00:00Z", latency_ms=5,
+                hardware=HardwareSummary("A5", "Ascend950PR", 8, 8, 131072),
+                devices=tuple(devs.values()),
+            ),
+        ),
+    )
+    assert recommend_capacity(snap, count=5)[0].recommended_phy_ids == (0, 1, 2, 3, 5)
+    assert recommend_capacity(snap, count=6)[0].recommended_phy_ids == (0, 1, 2, 3, 5, 7)
+    assert recommend_capacity(snap, count=7)[0].recommended_phy_ids == (0, 1, 2, 3, 4, 5, 7)
+    assert recommend_capacity(snap, count=8)[0].recommended_phy_ids == ()
+
+    cfg, data = tmp_path / "cfg", tmp_path / "data"
+    mpath = cfg / "machines.json"
+    upsert_machine(MachineRecord(alias="a5-tier", ssh_host="198.51.100.18", machine_type="A5"), path=mpath)
+
+    def _run_cli(argv: list[str], hstate: Path) -> tuple[int, dict[str, Any]]:
+        transport = LocalHostQueueTransport(
+            test_hooks={"_test_npu_smi_text": _A5_8DIE_THREE_TIER_HEALTH_SMI, "_test_listening_ports": []},
+            python_executable=sys.executable,
+        )
+        client = HostQueueClient(
+            registry=load_machines(path=mpath), transport=transport, host_state_dir=str(hstate), data_home=data,
+        )
+        out, err = io.StringIO(), io.StringIO()
+        deps = CoordCliDeps(
+            config_home=cfg, data_home=data, machines_path=mpath,
+            host_queue_client=client, stdout=out, stderr=err,
+        )
+        rc = coord_main(argv, deps=deps)
+        return rc, json.loads(out.getvalue())
+
+    h_crit = tmp_path / "hq_crit"
+    rc6, doc6 = _run_cli(["lease", "acquire", "a5-tier", "--devices", "6", "--ttl", "30", "--wait", "0", "--json"], h_crit)
+    assert rc6 == 1 and doc6["ok"] is False and doc6["error_code"] == "lease_devices_unhealthy"
+    assert "6:Critical" in doc6["message"] and "[0, 1, 2, 3, 4, 5, 7]" in doc6["message"]
+    assert not (h_crit / "queue.sqlite3").exists()
+
+    rc6s, doc6s = _run_cli(["lease", "acquire", "a5-tier", "--devices", "6", "--shared", "--wait", "0", "--json"], h_crit)
+    assert rc6s == 1 and doc6s["error_code"] == "lease_devices_unhealthy"
+
+    rc8, doc8 = _run_cli(["lease", "acquire", "a5-tier", "--count", "8", "--wait", "0", "--json"], h_crit)
+    assert rc8 == 1 and doc8["error_code"] == "lease_device_count_unsatisfiable"
+    assert "7/8" in doc8["message"] and "[6]" in doc8["message"]
+    assert not (h_crit / "queue.sqlite3").exists()
+
+    rc4, doc4 = _run_cli(["lease", "acquire", "a5-tier", "--devices", "4", "--ttl", "30", "--wait", "0", "--json"], tmp_path / "hq_alarm4")
+    assert rc4 == 0 and doc4["ok"] is True
+    assert doc4["receipt"]["allowed_phy_ids"] == [4]
+    assert len(doc4["health_warnings"]) == 1 and "device 4 reports Health=Alarm" in doc4["health_warnings"][0]
+    assert doc4["receipt"]["health_warnings"] == doc4["health_warnings"]
+
+    rc5, doc5 = _run_cli(["lease", "acquire", "a5-tier", "--count", "5", "--ttl", "30", "--wait", "0", "--json"], tmp_path / "hq_cnt5")
+    assert rc5 == 0 and doc5["receipt"]["allowed_phy_ids"] == [0, 1, 2, 3, 5]
+    assert "health_warnings" not in doc5 and doc5["receipt"]["health_warnings"] == []
+
+    rc_w, doc_w = _run_cli(["lease", "acquire", "a5-tier", "--count", "6", "--ttl", "30", "--wait", "0", "--json"], tmp_path / "hq_cnt6")
+    assert rc_w == 0 and doc_w["receipt"]["allowed_phy_ids"] == [0, 1, 2, 3, 5, 7]
+    assert any("device 7 reports Health=Warning" in w for w in doc_w["health_warnings"])
+
+    rc7, doc7 = _run_cli(["lease", "acquire", "a5-tier", "--count", "7", "--ttl", "30", "--wait", "0", "--json"], tmp_path / "hq_cnt7")
+    assert rc7 == 0 and doc7["ok"] is True
+    assert doc7["receipt"]["allowed_phy_ids"] == [0, 1, 2, 3, 4, 5, 7]
+    assert any("device 4 reports Health=Alarm" in w for w in doc7["health_warnings"])
+
+
+@pytest.mark.tier1
+@pytest.mark.parametrize("bad_ttl", ["0", "-5", "nan", "inf", "-inf"])
+def test_bug41_lease_cli_rejects_nonpositive_and_nonfinite_ttl(tmp_path: Path, bad_ttl: str) -> None:
+    """BUG-41: CLI lease commands reject --ttl <= 0 or non-finite with USAGE_ERROR (rc=2) before RPC."""
+    import io
+
+    from mindie_agent.coord.cli import CoordCliDeps
+    from mindie_agent.coord.cli import main as coord_main
+
+    cfg, data, hstate = tmp_path / "cfg", tmp_path / "data", tmp_path / "hq_ttl"
+    mpath = cfg / "machines.json"
+    upsert_machine(MachineRecord(alias="a2-0", ssh_host="198.51.100.19", machine_type="A2"), path=mpath)
+    out, err = io.StringIO(), io.StringIO()
+    deps = CoordCliDeps(config_home=cfg, data_home=data, machines_path=mpath, stdout=out, stderr=err)
+    rc = coord_main(["lease", "acquire", "a2-0", "--devices", "0", "--ttl", bad_ttl, "--wait", "0", "--json"], deps=deps)
+    doc = json.loads(out.getvalue())
+    assert rc == 2 and doc["ok"] is False
+    assert "--ttl" in doc["message"]
+    assert not (hstate / "queue.sqlite3").exists()
+
+
+@pytest.mark.tier1
+@pytest.mark.parametrize("bad_val", [0, 0.0, -5.0, float("nan"), float("inf"), float("-inf"), True, "bad"])
+def test_bug41_host_queue_remote_and_contracts_reject_invalid_ttl(tmp_path: Path, bad_val: Any) -> None:
+    """BUG-41: HostQueue remote RPC and LeaseRequest/GangLeaseSpec reject <=0 / non-finite / bool TTLs."""
+    from mindie_agent.coord.api import GangLeaseSpec
+
+    hstate = tmp_path / "hq_rpc_ttl"
+    res = hqr.handle_request(
+        {
+            "protocol_version": 2,
+            "action": "submit-acquire",
+            "host_state_dir": str(hstate),
+            "mode": "exclusive",
+            "requested_devices": [0],
+            "heartbeat_ttl_s": bad_val,
+        },
+        now=1000.0,
+        npu_smi_text=_ONE_CARD_A2_SMI,
+        listening_ports=[],
+    )
+    assert res["ok"] is False and res["error_code"] == "lease_ttl_invalid"
+    assert not (hstate / "queue.sqlite3").exists()
+
+    with pytest.raises(ValueError, match="heartbeat_ttl_s"):
+        LeaseRequest(host_alias="a2-0", owner="tester", requested_count=1, heartbeat_ttl_s=bad_val)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="reservation_ttl_s"):
+        GangLeaseSpec(hosts=("a2-0",), total_count=1, reservation_ttl_s=bad_val)  # type: ignore[arg-type]

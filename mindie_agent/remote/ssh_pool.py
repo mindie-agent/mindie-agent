@@ -36,19 +36,16 @@ import base64
 import contextlib
 import hashlib
 import json
-import math
 import os
 import re
 import shlex
-import stat
 import struct
 import sys
-import tempfile
 import threading
 import time
 import zlib
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -66,18 +63,12 @@ from mindie_agent.core.api import (
     SpawnSpec,
     SubmissionState,
     current_platform,
-    is_pe_binary,
-    is_wsl_drvfs,
     record_degraded,
     redact_local,
     resolve_config_home,
-    resolve_git,
     run_owned,
     spawn_owned,
-    strip_extended_path_prefix,
-    which_native,
 )
-from mindie_agent.core.platform import is_pe_binary_header
 from mindie_agent.core.process import BoundedPipeCapture, finalize_pipe_capture
 from mindie_agent.remote.api import (
     CONTAINER_ID_CACHE_TTL_S,
@@ -95,6 +86,7 @@ from mindie_agent.remote.api import (
     RemoteError,
     RpcFrame,
     RpcFrameFlags,
+    RpcPoolKey,
     RpcProtocolError,
     RpcResponse,
     RpcStreamType,
@@ -114,22 +106,15 @@ from mindie_agent.remote.auth import (
 )
 from mindie_agent.remote.target import (
     TRIPLET_NO_MUX_OPTS,
-    _NO_MUX_OPTS,
-    _SSH_DISCOVERY_CACHE,
-    _SSH_DISCOVERY_LOCK,
-    _is_full_pe_binary,
-    _mountinfo_fingerprint,
     _validate_ssh_arg_token,
-    _win_git_ssh_dirs,
     build_ssh_argv,
     clear_ssh_discovery_cache,
     discover_ssh_binary,
-    effective_ssh_config_opts,
     endpoint_key_for_target,
     is_valid_container_id_64,
-    parse_ssh_config,
-    ssh_destination,
+    resolve_ssh_route,
     target_from_machine_entry,
+    with_ssh_route,
 )
 
 __all__ = (
@@ -186,14 +171,17 @@ _CONTAINER_VANISHED_NEEDLES: tuple[str, ...] = (
 )
 
 _PUBKEY_DENIED_NEEDLE = "Permission denied (publickey"
-_PRECONNECT_REFUSED_NEEDLES: tuple[str, ...] = (
-    "connection refused",
-    "no route to host",
-    "could not resolve hostname",
-    "name or service not known",
-    "network is unreachable",
-    "host key verification failed",
+SshPreconnectCause = Literal[
+    "ssh_name_resolution_failed", "ssh_connect_refused", "tcp_unreachable", "ssh_host_key_verification_failed",
+]
+_PRECONNECT_FAILURES: tuple[tuple[SshPreconnectCause, tuple[str, ...]], ...] = (
+    ("ssh_name_resolution_failed", ("could not resolve hostname", "name or service not known",
+                                    "temporary failure in name resolution", "nodename nor servname provided")),
+    ("ssh_connect_refused", ("connection refused",)),
+    ("tcp_unreachable", ("no route to host", "network is unreachable", "connection timed out", "operation timed out")),
+    ("ssh_host_key_verification_failed", ("host key verification failed",)),
 )
+
 
 _READ_ONLY_CTX: ContextVar[bool] = ContextVar("mindie_remote_read_only", default=False)
 
@@ -331,8 +319,8 @@ def decode_frame_from_stream(stream: BinaryIO) -> RpcFrame:
                 sample += extra
         except TimeoutError:
             raise
-        except OSError:
-            pass
+        except OSError as exc:
+            record_degraded("rpc_frame_fd_probe_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         raise RpcProtocolError(
             "bad_magic",
             f"MDRP v2 bad magic {magic!r}; remote shell banner or non-protocol noise detected",
@@ -479,6 +467,7 @@ def resolve_ssh_command_for_machine(
     use_mux: bool = False,
     ssh_bin: str | None = None,
     platform_override: PlatformKind | None = None,
+    deadline: Deadline | None = None,
 ) -> tuple[str, ...]:
     """Single auth-aware SSH argv builder for MachineRecord or mapping across coord/doctor/remote."""
     raw_host = _extract_machine_field(record, "ssh_host")
@@ -496,16 +485,9 @@ def resolve_ssh_command_for_machine(
     if isinstance(raw_identity, str) and raw_identity.strip():
         _validate_ssh_arg_token(raw_identity.strip(), "identity_file", allow_spaces=True)
 
-    raw_proxy_jump = _extract_machine_field(record, "proxy_jump", None)
-    if raw_proxy_jump is None and not isinstance(record, Mapping):
-        extra_fields = getattr(record, "extra_fields", None)
-        if isinstance(extra_fields, Mapping):
-            raw_proxy_jump = extra_fields.get("proxy_jump")
-        elif isinstance(extra_fields, (tuple, list)):
-            for pair in extra_fields:
-                if isinstance(pair, (tuple, list)) and len(pair) == 2 and pair[0] == "proxy_jump":
-                    raw_proxy_jump = pair[1]
-                    break
+    raw_proxy_jump = _extract_machine_field(record, "proxy_jump")
+    if raw_proxy_jump is None:
+        raw_proxy_jump = dict(_extract_machine_field(record, "extra_fields", ())).get("proxy_jump")
     spec = target_from_machine_entry(
         str(alias or ssh_host),
         {
@@ -518,6 +500,9 @@ def resolve_ssh_command_for_machine(
         },
         force_mode="host",
         default_user="root",
+    )
+    spec, config_supplies_identity_or_proxy = resolve_ssh_route(
+        spec, extra_ssh_opts=extra_ssh_opts, ssh_bin=ssh_bin, deadline=deadline,
     )
     if spec.identity_file and (
         not Path(spec.identity_file).is_file() or not os.access(spec.identity_file, os.R_OK)
@@ -532,6 +517,7 @@ def resolve_ssh_command_for_machine(
     # Explicit key, stored profile, then the default key if SSH config does not supply routing/auth.
     resolved_identity = spec.identity_file
     id_hash: str | None = None
+    using_fallback_key = False
     if resolved_identity is None:
         auth_target = replace(spec, auth_ref=None) if spec.auth_ref == "ssh-key:default" else spec
         profile = load_auth_profile_for_target(auth_target)
@@ -540,24 +526,15 @@ def resolve_ssh_command_for_machine(
             if p_path.is_file() and os.access(p_path, os.R_OK):
                 resolved_identity = str(p_path)
                 id_hash = profile.identity_sha256
-    if resolved_identity is None:
-        ssh_cfg_entry = parse_ssh_config().get(ssh_host)
-        uses_ssh_config_auth = bool(
-            ssh_cfg_entry
-            and (
-                ssh_cfg_entry.get("identityfile")
-                or ssh_cfg_entry.get("proxyjump")
-                or ssh_cfg_entry.get("proxycommand")
-            )
-        )
-        if not uses_ssh_config_auth:
-            for fallback_key in (
-                auth_dir() / "keys" / "id_ed25519",
-                resolve_config_home() / "ssh" / "id_ed25519",
-            ):
-                if fallback_key.is_file() and os.access(fallback_key, os.R_OK):
-                    resolved_identity = str(fallback_key)
-                    break
+    if resolved_identity is None and not config_supplies_identity_or_proxy:
+        for fallback_key in (
+            auth_dir() / "keys" / "id_ed25519",
+            resolve_config_home() / "ssh" / "id_ed25519",
+        ):
+            if fallback_key.is_file() and os.access(fallback_key, os.R_OK):
+                resolved_identity = str(fallback_key)
+                using_fallback_key = True
+                break
     if resolved_identity is not None and id_hash is None:
         id_hash = compute_identity_sha256(resolved_identity)
 
@@ -569,6 +546,7 @@ def resolve_ssh_command_for_machine(
         ssh_bin=ssh_bin,
         identity_file=resolved_identity,
         identity_sha256=id_hash,
+        identities_only=False if using_fallback_key else None,
         use_mux=effective_mux,
         disable_mux=not effective_mux,
         connect_timeout_s=connect_timeout_s,
@@ -594,7 +572,7 @@ def run_machine_ssh_command(
         return run_owned(ProcessSpec(argv=(ssh_bin or "ssh",), deadline=deadline, cancel_token=cancel_token))
     argv = resolve_ssh_command_for_machine(
         record, remote_cmd, connect_timeout_s=connect_timeout_s, ssh_bin=ssh_bin,
-        extra_ssh_opts=extra_ssh_opts,
+        extra_ssh_opts=extra_ssh_opts, deadline=deadline,
     )
     return run_owned(ProcessSpec(
         argv=argv, deadline=deadline, stdin_bytes=stdin_bytes,
@@ -635,6 +613,7 @@ class ConnectFailureDecision:
     should_repair: bool
     is_auth_failure: bool
     reason: str
+    error_code: SshPreconnectCause | None = None
 
 
 def classify_connect_failure(
@@ -681,13 +660,15 @@ def classify_connect_failure(
 
     if rc_is_255:
         lowered = stderr_text.lower()
-        if any(needle in lowered for needle in _PRECONNECT_REFUSED_NEEDLES):
-            return ConnectFailureDecision(
-                submission_state=SubmissionState.NOT_SENT,
-                should_repair=False,
-                is_auth_failure=False,
-                reason="ssh_255_preconnect_refused_not_sent",
-            )
+        for code, needles in _PRECONNECT_FAILURES:
+            if any(needle in lowered for needle in needles):
+                return ConnectFailureDecision(
+                    submission_state=SubmissionState.NOT_SENT,
+                    should_repair=False,
+                    is_auth_failure=False,
+                    reason=f"{code}_not_sent",
+                    error_code=code,
+                )
         return ConnectFailureDecision(
             submission_state=SubmissionState.UNCERTAIN,
             should_repair=False,
@@ -731,12 +712,15 @@ class ContainerIdCache:
             raise ValueError(f"Container ID cache TTL must be within [10.0, 15.0]s, got {ttl_s}")
         self._ttl_s = ttl_s
         self._lock = threading.Lock()
-        self._entries: dict[tuple[str, int, str, str, str], tuple[str, float]] = {}
-        self._inflight: dict[tuple[str, int, str, str, str], _InflightContainerResolve] = {}
+        self._entries: dict[RpcPoolKey, tuple[str, float]] = {}
+        self._inflight: dict[RpcPoolKey, _InflightContainerResolve] = {}
 
-    def _key(self, target: TargetSpec, auth_identity_hash: str) -> tuple[str, int, str, str, str]:
+    def _key(self, target: TargetSpec, auth_identity_hash: str) -> RpcPoolKey:
         assert target.container_name is not None
-        return (target.host, target.port, target.user, auth_identity_hash, target.container_name)
+        return (
+            target.host, target.port, target.user, auth_identity_hash, target.container_name,
+            target.route_key, target.ssh_token, target.ssh_config_file,
+        )
 
     def get(
         self,
@@ -976,7 +960,8 @@ class MacOSProcessGuardian:
                 return True
             except TimeoutError:
                 raise
-            except OSError:
+            except OSError as exc:
+                record_degraded("guardian_register_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
                 return False
 
     def unregister_pgid(self, pgid: int) -> bool:
@@ -991,7 +976,8 @@ class MacOSProcessGuardian:
                 return True
             except TimeoutError:
                 raise
-            except OSError:
+            except OSError as exc:
+                record_degraded("guardian_unregister_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
                 return False
 
     def _shutdown_locked(self) -> None:
@@ -1000,8 +986,8 @@ class MacOSProcessGuardian:
                 os.close(self._ctrl_w)
             except TimeoutError:
                 raise
-            except OSError:
-                pass
+            except OSError as exc:
+                record_degraded("guardian_quit_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             self._ctrl_w = None
         if self._proc is not None:
             proc = self._proc
@@ -1010,8 +996,8 @@ class MacOSProcessGuardian:
                 proc.wait(timeout=2.0)
             except TimeoutError as exc:
                 record_degraded("macos_guardian_wait_timeout", f"{exc}")
-            except OSError:
-                pass
+            except OSError as exc:
+                record_degraded("guardian_wait_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             if proc.poll() is None:
                 with contextlib.suppress(OSError):
                     proc.terminate_tree(grace_s=0.3)
@@ -1087,7 +1073,7 @@ class RpcConnection:
     def __init__(
         self,
         *,
-        pool_key: tuple[str, int, str, str, str | None],
+        pool_key: RpcPoolKey,
         stdin: BinaryIO,
         stdout: BinaryIO,
         stderr: BinaryIO | None = None,
@@ -1150,7 +1136,8 @@ class RpcConnection:
                             self._stdin.flush()
                 except TimeoutError:
                     raise
-                except (OSError, ValueError):
+                except (OSError, ValueError) as exc:
+                    record_degraded("rpc_bootstrap_write_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
                     return
 
             self._bootstrap_thread = threading.Thread(
@@ -1288,8 +1275,8 @@ class RpcConnection:
                 self._process.wait(timeout=min(1.0, max(0.05, deadline.remaining_s())))
             except TimeoutError as exc:
                 record_degraded("rpc_worker_exit_wait_timeout", f"{exc}")
-            except OSError:
-                pass
+            except OSError as exc:
+                record_degraded("rpc_worker_exit_wait_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         if self._stderr_thread is not None:
             self._stderr_thread.join(timeout=0.5)
         if self._connect_error is not None:
@@ -1311,8 +1298,8 @@ class RpcConnection:
                     self._stdin.flush()
                 except TimeoutError as exc:
                     record_degraded("rpc_send_cancel_timeout", f"req_id={req_id}: {exc}")
-                except OSError:
-                    pass
+                except OSError as exc:
+                    record_degraded("rpc_send_cancel_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
 
     def call(
         self,
@@ -1488,7 +1475,7 @@ class RpcConnectionPool:
         self.container_cache = ContainerIdCache(ttl_s=CONTAINER_ID_CACHE_TTL_S)
 
         self._cond = threading.Condition(threading.Lock())
-        self._conns: dict[tuple[str, int, str, str, str | None], RpcConnection] = {}
+        self._conns: dict[RpcPoolKey, RpcConnection] = {}
         self._connecting_slots = 0
         self._use_seq = 0
 
@@ -1582,7 +1569,6 @@ class RpcConnectionPool:
                 stderr_text=stderr_s,
                 repair_allowed_flag=(
                     repair_allowed() and not out.timed_out and not out.cancelled
-                    and not any(needle in stderr_s.lower() for needle in _PRECONNECT_REFUSED_NEEDLES)
                 ),
                 has_fallback_cred=resolve_fallback_secret(profile) is not None,
                 repair_attempt=repair_attempt,
@@ -1763,10 +1749,10 @@ class RpcConnectionPool:
 
                 if isinstance(exc, RpcProtocolError):
                     raise
-                if decision.submission_state is SubmissionState.NOT_SENT:
+                if decision.error_code is not None:
                     raise RemoteError(
-                        "ssh_connect_refused",
-                        f"SSH worker connect refused before execution ({decision.reason}): {exc}",
+                        decision.error_code,
+                        f"SSH worker connection failed before execution ({decision.reason}): {exc}",
                         submission_state=SubmissionState.NOT_SENT,
                         details={"exit_code": exit_code, "reason": decision.reason},
                     ) from exc
@@ -1784,6 +1770,8 @@ class RpcConnectionPool:
     ) -> RpcConnection:
         """Acquire or open a pooled RpcConnection using pure pool_key (excluding repair_allowed)."""
         budget = deadline if deadline is not None else Deadline.from_timeout(30.0)
+        if target.source != "ssh_config":
+            target = with_ssh_route(target, deadline=budget)
         profile, auth_identity_hash = self._resolve_auth_and_hash(target)
 
         effective_target = target
@@ -1872,6 +1860,8 @@ class RpcConnectionPool:
 
     def evict_target(self, target: TargetSpec, auth_identity_hash: str | None = None) -> None:
         """Evict pooled connection and container cache entry for target (closing outside lock)."""
+        if target.source != "ssh_config":
+            target = with_ssh_route(target)
         if auth_identity_hash is None:
             _, auth_identity_hash = self._resolve_auth_and_hash(target)
         self.container_cache.evict(target, auth_identity_hash)
@@ -2090,7 +2080,8 @@ def run_stream(
                 emit_line(bytes(line_buf))
         except TimeoutError as exc:
             record_degraded("ssh_stream_drain_timeout", f"{exc}")
-        except OSError:
+        except OSError as exc:
+            record_degraded("ssh_stream_drain_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             return
 
     def _waiter() -> None:
@@ -2098,8 +2089,8 @@ def run_stream(
             proc.wait()
         except TimeoutError as exc:
             record_degraded("ssh_stream_wait_timeout", f"{exc}")
-        except OSError:
-            pass
+        except OSError as exc:
+            record_degraded("ssh_stream_wait_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         done_event.set()
 
     t_out = threading.Thread(target=_drain, args=(proc.stdout, True), daemon=True)
@@ -2162,6 +2153,13 @@ def _analyze_ssh_verbose(stderr_text: str) -> tuple[bool, bool, tuple[str, ...]]
     )
     lines = [redact_local(ln)[0].redacted_text for ln in stderr_text.splitlines()[-20:]]
     return (tcp_connected, authenticated, tuple(lines))
+
+
+def _diagnose_preconnect_cause(outcome: ProcessOutcome, stderr: str) -> SshPreconnectCause | None:
+    return classify_connect_failure(
+        exit_code=outcome.exit_code, stdout_bytes=len(outcome.stdout), ready_received=False,
+        stderr_text=stderr, repair_allowed_flag=False, has_fallback_cred=False,
+    ).error_code
 
 
 def diagnose_connection(
@@ -2250,12 +2248,21 @@ def diagnose_connection(
     tcp2, auth2, tail2 = _analyze_ssh_verbose(stderr2)
     total_ms = (time.monotonic() - t_total) * 1000.0
 
+    cause = _diagnose_preconnect_cause(out2, stderr2)
+    if cause is None and not tcp2:
+        cause = _diagnose_preconnect_cause(out1, stderr1)
     if stage2_ok:
         diagnosis = "mux_stale_or_blocked_direct_ok"
         action = "Clean stale ~/.ssh/remote-dev-mux sockets or use direct triple-no-mux channel"
+    elif cause == "ssh_name_resolution_failed":
+        diagnosis = cause
+        action = "Verify name resolution for the SSH destination and jump hosts"
+    elif cause is not None:
+        diagnosis = cause
+        action = "Verify the SSH route and host key"
     elif not tcp2:
         diagnosis = "tcp_unreachable"
-        action = f"Verify network/firewall reachability to {target.host}:{target.port}"
+        action = "Verify the SSH route"
     elif not auth2:
         diagnosis = "ssh_auth_failed"
         action = f"Run `mindie-agent remote auth setup {target.user}@{target.host}:{target.port} --prompt`"
@@ -2271,7 +2278,7 @@ def diagnose_connection(
         authenticated=auth2 or auth1,
         total_ms=round(total_ms, 2),
         unattributed_ssh_ms=round(total_ms, 2),
-        redacted_verbose_tail=tail2 or tail1,
+        redacted_verbose_tail=() if diagnosis == "ssh_name_resolution_failed" else (tail2 or tail1),
         diagnosis=diagnosis,
         recommended_action=action,
     )

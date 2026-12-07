@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import math
 import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
@@ -51,6 +52,7 @@ from mindie_agent.coord.api import (
     CompileLeaseSpec,
     ContainerMode,
     ContainerProvisionSpec,
+    FleetProbeSnapshot,
     FrameworkName,
     GangLeaseSpec,
     HostQueueLeaseMode,
@@ -69,6 +71,7 @@ from mindie_agent.coord.container_provision import (
     ContainerProvisionError,
     bind_container,
     inspect_container,
+    list_containers,
     provision_container,
     remove_container,
     setup_host_mesh,
@@ -84,7 +87,6 @@ from mindie_agent.coord.gang_lease import GangLeaseError, acquire_gang_lease
 from mindie_agent.coord.host_queue_client import (
     HostQueueClient,
     HostQueueError,
-    SubreaperBridge,
 )
 from mindie_agent.coord.identity import resolve_owner
 from mindie_agent.coord.image_resolver import ImageResolutionError
@@ -93,6 +95,7 @@ from mindie_agent.coord.lease_index import (
     lookup_lease_entry,
 )
 from mindie_agent.coord.lease_manager import (
+    ManagedJobBridge,
     ManagedLeaseReleaseError,
     RemoteManagedJobBridge,
     resolve_lease_target,
@@ -140,8 +143,9 @@ from mindie_agent.core.cli_kit import (
 )
 from mindie_agent.core.outcome import normalize_exit_code
 from mindie_agent.core.result import build_error_result
+from mindie_agent.remote.api import RemoteError
 from mindie_agent.remote.auth import setup_access
-from mindie_agent.remote.target import parse_ssh_config
+from mindie_agent.remote.target import resolve_ssh_config, validate_proxy_jump
 
 __all__ = (
     "ALLOWED_COORD_EXIT_CODES",
@@ -235,7 +239,7 @@ class CoordCliDeps:
     probe_runner: ProbeRunner | None = None
     command_runner: CommandRunner | None = None
     host_queue_client: HostQueueClient | None = None
-    subreaper_bridge: SubreaperBridge | None = field(default_factory=RemoteManagedJobBridge)
+    subreaper_bridge: ManagedJobBridge | None = field(default_factory=RemoteManagedJobBridge)
     auth_setup_fn: Callable[..., Any] | None = None
     stdout: TextIO | None = None
     stderr: TextIO | None = None
@@ -318,6 +322,10 @@ def _project_bounded_snapshot(raw_snapshot: Mapping[str, Any]) -> dict[str, Any]
             host_item: dict[str, Any] = {
                 "alias": h.get("alias"),
                 "reachable": bool(h.get("reachable", False)),
+                "error_code": h.get("error_code"),
+                "docker_error_code": h.get("docker_error_code"),
+                "scoped_phy_ids": h.get("scoped_phy_ids"),
+                "hardware": h.get("hardware"),
                 "chip_family": chip,
                 "devices": devs_proj,
             }
@@ -354,14 +362,30 @@ def _build_spill_summary(
     selected = {key: payload_obj[key] for key in (
         "command",
         "lease_id",
+        "exit_code",
         "state",
         "error_code",
         "host_alias",
         "count",
+        "registered",
+        "probe",
+        "job_id",
+        "job_state",
+        "workload_exit_code",
+        "released",
+        "drained_clean",
+        "allow_blind_resubmit",
+        "submission_state",
         *_DFX_PRESERVED_KEYS,
     ) if key in payload_obj}
     fields, _ = generic_summarize_payload(selected, max_bytes=4096)
     summary.update(fields)
+    for key in ("receipt", "release_receipt", "exit_hooks_receipt"):
+        if key in payload_obj:
+            evidence = payload_obj[key]
+            if isinstance(evidence, dict):
+                evidence, _ = generic_summarize_payload(evidence, max_bytes=8192)
+            summary[key] = evidence
     if isinstance(payload_obj.get("snapshot"), Mapping):
         summary["snapshot"] = _project_bounded_snapshot(payload_obj["snapshot"])
     return summary
@@ -440,7 +464,7 @@ def _read_default_alias(machines_path: Path) -> str | None:
     if not machines_path.exists():
         return None
     try:
-        doc = json.loads(machines_path.read_text(encoding="utf-8"))
+        doc = json.loads(machines_path.read_text(encoding="utf-8-sig"))
         if isinstance(doc, dict) and isinstance(doc.get("default_alias"), str):
             return doc["default_alias"]
     except TimeoutError:
@@ -461,7 +485,7 @@ def _set_default_alias(machines_path: Path, alias: str | None) -> str | None:
                 f"Add host first with `mindie-agent host add {alias} --host <ip>`.",
                 exit_code=ExitCode.USAGE_ERROR,
             )
-        raw = machines_path.read_text(encoding="utf-8")
+        raw = machines_path.read_text(encoding="utf-8-sig")
         try:
             doc = json.loads(raw)
         except json.JSONDecodeError as exc:
@@ -536,6 +560,16 @@ def _add_lease_common_flags(parser: argparse.ArgumentParser) -> None:
     _add_common_flags(parser)
 
 
+def _add_lease_heartbeat_args(parser: argparse.ArgumentParser) -> None:
+    parser.set_defaults(action="heartbeat")
+    parser.add_argument("lease_id", help="Lease ID")
+    parser.add_argument("--target", default=None, help="Host alias override")
+    parser.add_argument("--fence-token", type=int, default=None, help="Lease monotonic fence token")
+    parser.add_argument("--epoch", default=None, help="HostQueue coordination epoch UUID")
+    parser.add_argument("--ttl", type=float, help="New heartbeat TTL in seconds")
+    _add_lease_common_flags(parser)
+
+
 def _resolve_host_state_dir(explicit: str | None = None) -> str:
     if explicit is not None and str(explicit).strip():
         return str(explicit).strip()
@@ -545,13 +579,31 @@ def _resolve_host_state_dir(explicit: str | None = None) -> str:
     return DEFAULT_HOST_STATE_DIR
 
 
-def _add_common_flags(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
-    parser.add_argument(
-        "--input-file",
-        default=None,
-        help="Read JSON parameter overrides from file path or '-' (stdin)",
-    )
+def _add_common_flags(
+    parser: argparse.ArgumentParser,
+    *,
+    suppress_defaults: bool = False,
+) -> None:
+    if suppress_defaults:
+        parser.add_argument(
+            "--json",
+            action="store_true",
+            dest="as_json",
+            default=argparse.SUPPRESS,
+            help="Emit JSON output",
+        )
+        parser.add_argument(
+            "--input-file",
+            default=argparse.SUPPRESS,
+            help="Read JSON parameter overrides from file path or '-' (stdin)",
+        )
+    else:
+        parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+        parser.add_argument(
+            "--input-file",
+            default=None,
+            help="Read JSON parameter overrides from file path or '-' (stdin)",
+        )
 
 
 def build_coord_parser(
@@ -702,6 +754,7 @@ def build_coord_parser(
     # ---- probe ----
     p_probe = sub.add_parser("probe", help="Probe Ascend fleet capacity, HBM, and host hardware")
     p_probe.add_argument("--all", action="store_true", dest="scan_all", help="Probe all registered hosts")
+    p_probe.add_argument("--devices", metavar="PHY_ID[,PHY_ID...]", help="Probe only the specified physical NPU IDs")
     p_probe.add_argument("--refresh", action="store_true", help="Bypass 30s probe cache and run fresh SSH probe")
     p_probe.add_argument(
         "--timeout",
@@ -734,14 +787,19 @@ def build_coord_parser(
     p_p_cap.add_argument("--prefill-count", type=int, default=0, help="Prefill die count for PD planning")
     p_p_cap.add_argument("--decode-count", type=int, default=0, help="Decode die count for PD planning")
     p_p_cap.add_argument("--hosts", default=None, help="Comma-separated host aliases to include")
-    p_p_cap.add_argument("--refresh", action="store_true", help="Bypass 30s probe cache before planning")
+    p_p_cap.add_argument(
+        "--refresh",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Bypass 30s probe cache before planning",
+    )
     p_p_cap.add_argument(
         "--timeout",
         type=float,
-        default=PROBE_GLOBAL_DEADLINE_S,
+        default=argparse.SUPPRESS,
         help="Global fleet probe deadline in seconds",
     )
-    _add_common_flags(p_p_cap)
+    _add_common_flags(p_p_cap, suppress_defaults=True)
 
     # ---- container ----
     p_cont = sub.add_parser("container", help="Provision, reuse, inspect, bind, or remove containers")
@@ -803,6 +861,10 @@ def build_coord_parser(
     )
     _add_common_flags(p_c_bind)
 
+    p_c_list = cont_sub.add_parser("list", help="List running Docker containers on a host")
+    p_c_list.add_argument("alias", nargs="?", default="default", help="Registered host alias or 'default'")
+    _add_common_flags(p_c_list)
+
     p_c_insp = cont_sub.add_parser("inspect", help="Read-only 1-RTT container inspect")
     p_c_insp.add_argument("alias", help="Target registered host alias or 'default'")
     p_c_insp.add_argument("--name", default=None, help="Container name override (defaults to bound container)")
@@ -823,6 +885,7 @@ def build_coord_parser(
             f"(default: $MINDIE_COORD_HOST_STATE_DIR or {DEFAULT_HOST_STATE_DIR})"
         ),
     )
+    p_lease.set_defaults(host_state_dir=None)
     lease_sub = p_lease.add_subparsers(dest="action")
 
     p_l_acq = lease_sub.add_parser("acquire", help="Acquire a 1-RTT single-host NPU lease")
@@ -857,13 +920,8 @@ def build_coord_parser(
     p_l_list.add_argument("--active-only", action="store_true", help="Show only non-expired active leases")
     _add_lease_common_flags(p_l_list)
 
-    p_l_hb = lease_sub.add_parser("heartbeat", help="Renew lease heartbeat TTL")
-    p_l_hb.add_argument("lease_id", help="Lease ID")
-    p_l_hb.add_argument("--target", default=None, help="Host alias override")
-    p_l_hb.add_argument("--fence-token", type=int, default=None, help="Lease monotonic fence token")
-    p_l_hb.add_argument("--epoch", default=None, help="HostQueue coordination epoch UUID")
-    p_l_hb.add_argument("--ttl", type=float, default=DEFAULT_HEARTBEAT_TTL_S, help="New heartbeat TTL in seconds")
-    _add_lease_common_flags(p_l_hb)
+    _add_lease_heartbeat_args(lease_sub.add_parser("heartbeat", help="Renew lease heartbeat TTL"))
+    _add_lease_heartbeat_args(lease_sub.add_parser("renew", help="Renew lease heartbeat TTL"))
 
     p_l_rel = lease_sub.add_parser("release", help="Release an active or queued lease")
     p_l_rel.add_argument("lease_id", help="Lease ID")
@@ -879,17 +937,18 @@ def build_coord_parser(
         help="Run a command under a managed NPU lease (`lease run <target> --count N [--background] -- <cmd>`)",
     )
     p_l_run.add_argument("alias", help="Target registered host alias or 'default'")
-    p_l_run.add_argument("--count", type=int, default=1, help="Number of NPU dies to allocate")
+    p_l_run.add_argument("--lease-id", help="Adopt an existing active NPU lease")
+    p_l_run.add_argument("--count", type=int, help="Number of NPU dies to allocate")
     p_l_run.add_argument("--devices", default=None, help="Explicit comma-separated physical NPU IDs")
-    p_l_run.add_argument("--per-die-hbm-mb", type=int, default=0, help="Required free HBM per die in MiB")
-    p_l_run.add_argument("--shared", action="store_true", help="Acquire a shared (non-exclusive) NPU lease")
+    p_l_run.add_argument("--per-die-hbm-mb", type=int, help="Required free HBM per die in MiB")
+    p_l_run.add_argument("--shared", action="store_true", default=None, help="Acquire a shared (non-exclusive) NPU lease")
     p_l_run.add_argument(
         "--background",
         action="store_true",
         help="Start command in background with automatic lease heartbeat",
     )
     p_l_run.add_argument("--cwd", default=None, help="Remote working directory")
-    p_l_run.add_argument("--ttl", type=float, default=DEFAULT_HEARTBEAT_TTL_S, help="Lease heartbeat TTL in seconds")
+    p_l_run.add_argument("--ttl", type=float, help="Lease heartbeat TTL in seconds")
     p_l_run.add_argument(
         "--heartbeat-interval",
         type=float,
@@ -953,6 +1012,7 @@ def _build_probe_scan_parser(
     p = _NoExitArgumentParser(prog="mindie-agent probe", stdout=stdout, stderr=stderr)
     p.add_argument("alias", nargs="?", default=None, help="Optional registered host alias or 'default'")
     p.add_argument("--all", action="store_true", dest="scan_all", help="Probe all registered hosts")
+    p.add_argument("--devices", metavar="PHY_ID[,PHY_ID...]", help="Probe only the specified physical NPU IDs")
     p.add_argument("--refresh", action="store_true", help="Bypass 30s probe cache and run fresh SSH probe")
     p.add_argument(
         "--timeout",
@@ -964,43 +1024,24 @@ def _build_probe_scan_parser(
     return p
 
 
-def _build_probe_capacity_parser(
-    *,
-    stdout: TextIO | None = None,
-    stderr: TextIO | None = None,
-) -> argparse.ArgumentParser:
-    p = _NoExitArgumentParser(prog="mindie-agent probe capacity", stdout=stdout, stderr=stderr)
-    p.add_argument("--count", type=int, default=None, help="Number of NPU dies required")
-    p.add_argument(
-        "--chip",
-        choices=("A2", "A3", "A5", "310P"),
-        default=None,
-        help="Restrict placement to chip family",
-    )
-    p.add_argument("--min-hbm-mb", type=int, default=0, help="Minimum free HBM per die in MiB")
-    p.add_argument(
-        "--topology",
-        choices=(
-            "same_npu_dual_die",
-            "intra_node_hccs",
-            "disaggregated_pd_pair",
-            "multi_node_roce",
-        ),
-        default=None,
-        help="Topology placement constraint strategy",
-    )
-    p.add_argument("--prefill-count", type=int, default=0, help="Prefill die count for PD planning")
-    p.add_argument("--decode-count", type=int, default=0, help="Decode die count for PD planning")
-    p.add_argument("--hosts", default=None, help="Comma-separated host aliases to include")
-    p.add_argument("--refresh", action="store_true", help="Bypass 30s probe cache before planning")
-    p.add_argument(
-        "--timeout",
-        type=float,
-        default=PROBE_GLOBAL_DEADLINE_S,
-        help="Global fleet probe deadline in seconds",
-    )
-    _add_common_flags(p)
-    return p
+def _is_probe_capacity_invocation(sub_argv: Sequence[str]) -> bool:
+    """Return True when the first positional token after parent `probe` flags is `capacity`."""
+    i = 0
+    total = len(sub_argv)
+    while i < total:
+        tok = sub_argv[i]
+        if tok == "--":
+            return False
+        if tok in ("--timeout", "--input-file"):
+            i += 2
+            continue
+        if tok.startswith(("--timeout=", "--input-file=")) or tok in ("--all", "--refresh", "--json"):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            return False
+        return tok == "capacity"
+    return False
 
 
 def _merge_input_overrides(ns: argparse.Namespace, stdin: TextIO) -> None:
@@ -1069,16 +1110,38 @@ def _attach_receipt_honesty(payload: dict[str, Any], receipt: LeaseReceipt) -> N
         payload["receipt_unconfirmed"] = True
         if receipt.receipt_warning:
             payload["receipt_warning"] = receipt.receipt_warning
+    if receipt.health_warnings:
+        payload["health_warnings"] = list(receipt.health_warnings)
 
 
 # ---------------------------------------------------------------------------
 # Pure Optional-MCP Facade Functions (0 MCP tools by default; §6.3)
 # ---------------------------------------------------------------------------
+def _probe_device_ids(selection: str | Sequence[int] | None) -> tuple[int, ...]:
+    devices = _requested_device_ids(selection, flag_name="--devices")
+    if selection is not None and not devices:
+        raise _CliArgumentError("--devices requires at least one physical NPU ID.")
+    return devices
+
+
+def _probe_error(snapshot: FleetProbeSnapshot) -> str | None:
+    if not snapshot.hosts:
+        return "no_hosts_probed"
+    if snapshot.deadline_exceeded:
+        return "probe_deadline_exceeded"
+    return next(
+        (host.error_code or "npu_smi_invalid_response" for host in snapshot.hosts
+         if not host.reachable or host.hardware is None or host.error_code is not None),
+        None,
+    )
+
+
 def probe_fleet(
     hosts: str | Sequence[str] | None = None,
     *,
     refresh: bool = False,
     timeout_s: float = PROBE_GLOBAL_DEADLINE_S,
+    devices: str | Sequence[int] | None = None,
     deps: CoordCliDeps | None = None,
 ) -> dict[str, Any]:
     """Pure facade for `mindie_probe` (usable by CLI or explicit opt-in MCP wrapper)."""
@@ -1097,8 +1160,13 @@ def probe_fleet(
         refresh=refresh,
         timeout_s=timeout_s,
         cache_path=cache_path,
+        devices=_probe_device_ids(devices),
     )
-    return cast(dict[str, Any], _redact_host_ids(to_json_compatible(snap)))
+    error = _probe_error(snap)
+    return {
+        **cast(dict[str, Any], _redact_host_ids(to_json_compatible(snap))),
+        "ok": error is None, "error_code": error,
+    }
 
 
 def acquire_or_manage_lease(
@@ -1179,49 +1247,22 @@ def _handle_host(
         was_empty = len(existing_reg.machines) == 0
         existing_default = _read_default_alias(mpath)
 
-        ssh_cfg_map = parse_ssh_config()
-        ssh_cfg_entry = ssh_cfg_map.get(ns.alias)
-        if ssh_cfg_entry is None and ns.ssh_host:
-            ssh_cfg_entry = ssh_cfg_map.get(str(ns.ssh_host))
-
-        if ns.ssh_host:
-            resolved_ssh_host = str(ns.ssh_host)
-        elif ssh_cfg_entry is not None:
-            # Preserve ~/.ssh/config alias so ProxyJump / ProxyCommand / Include work natively.
-            resolved_ssh_host = ns.alias
-        else:
-            raise _CliArgumentError(
-                "host add requires `--host <ip/dns>` (or an alias defined in ~/.ssh/config)."
-            )
-
-        if ns.ssh_port is not None:
-            resolved_ssh_port = int(ns.ssh_port)
-        elif ssh_cfg_entry and str(ssh_cfg_entry.get("port", "")).isdigit():
-            resolved_ssh_port = int(ssh_cfg_entry["port"])
-        else:
-            resolved_ssh_port = 22
-
-        if ns.ssh_user:
-            resolved_ssh_user = str(ns.ssh_user)
-        elif ssh_cfg_entry and ssh_cfg_entry.get("user"):
-            resolved_ssh_user = str(ssh_cfg_entry["user"])
-        else:
-            resolved_ssh_user = getpass.getuser()
-
-        raw_id = getattr(ns, "identity_file", None)
-        if raw_id:
-            resolved_identity: str | None = str(raw_id)
-        elif ssh_cfg_entry and ssh_cfg_entry.get("identityfile"):
-            resolved_identity = str(Path(ssh_cfg_entry["identityfile"]).expanduser())
-        else:
-            resolved_identity = None
-
-        raw_proxy_jump = getattr(ns, "proxy_jump", None)
-        extra_fields: tuple[tuple[str, Any], ...] = (
-            (("proxy_jump", str(raw_proxy_jump).strip()),)
-            if isinstance(raw_proxy_jump, str) and raw_proxy_jump.strip()
-            else ()
+        resolved_ssh_host = ns.ssh_host or ns.alias
+        if ns.proxy_jump is not None:
+            try:
+                validate_proxy_jump(ns.proxy_jump)
+            except RemoteError as exc:
+                raise _CliArgumentError(str(exc)) from exc
+        ssh_config, configured, _ = resolve_ssh_config(
+            resolved_ssh_host, port=ns.ssh_port, user=ns.ssh_user, proxy_jump=ns.proxy_jump,
         )
+        if not ns.ssh_host and not configured:
+            raise _CliArgumentError(
+                "host add requires `--host <ip/dns>` or a destination matched by SSH configuration."
+            )
+        resolved_ssh_port = ns.ssh_port if ns.ssh_port is not None else int(ssh_config.get("port", "22"))
+        resolved_ssh_user = ns.ssh_user or ssh_config.get("user") or getpass.getuser()
+        extra_fields = (("proxy_jump", ns.proxy_jump),) if ns.proxy_jump is not None else ()
 
         rec = MachineRecord(
             alias=ns.alias,
@@ -1229,7 +1270,7 @@ def _handle_host(
             ssh_port=resolved_ssh_port,
             ssh_user=resolved_ssh_user,
             auth_ref=str(ns.auth_ref) if ns.auth_ref else None,
-            identity_file=resolved_identity,
+            identity_file=ns.identity_file,
             machine_type=cast(ChipFamily, ns.machine_type),
             tags=tuple(str(t) for t in (ns.tags or ())),
             extra_fields=extra_fields,
@@ -1239,67 +1280,50 @@ def _handle_host(
         if promoted_default:
             _set_default_alias(mpath, saved.alias)
 
-        probe_summary: dict[str, Any] = {"attempted": False, "skipped": True}
-        if not bool(getattr(ns, "no_probe", False)):
-            probe_cache = (
-                default_probe_cache_path(data_home=deps.data_home)
-                if deps.data_home is not None
-                else None
-            )
+        probe_summary: dict[str, Any] = {"attempted": False, "skipped": True, "reachable": None}
+        error = None
+        if not ns.no_probe:
             try:
                 reg_after = load_machines(path=mpath, config_home=deps.config_home)
                 snap = probe_hosts(
-                    [saved.alias],
-                    registry=reg_after,
-                    runner=deps.probe_runner,
-                    refresh=True,
+                    [saved.alias], registry=reg_after, runner=deps.probe_runner, refresh=True,
                     timeout_s=10.0 if ns.timeout is None else float(ns.timeout),
-                    cache_path=probe_cache,
+                    cache_path=default_probe_cache_path(data_home=deps.data_home),
                 )
-                host_res = snap.hosts[0] if snap.hosts else None
-                if host_res is not None:
-                    reloaded = load_machines(path=mpath, config_home=deps.config_home).get(saved.alias)
-                    if reloaded is not None:
-                        saved = reloaded
-                    probe_summary = {
-                        "attempted": True,
-                        "reachable": host_res.reachable,
-                        "latency_ms": host_res.latency_ms,
-                        "error_code": host_res.error_code,
-                        "npu_count": host_res.hardware.npu_count if host_res.hardware else 0,
-                        "machine_type": (
-                            host_res.hardware.machine_type if host_res.hardware else saved.machine_type
-                        ),
-                        "os_family": dict(saved.extra_fields).get("os_family"),
-                    }
-                else:
-                    probe_summary = {"attempted": True, "reachable": False, "error_code": "empty_probe"}
-            except TimeoutError:
-                raise
+                error = _probe_error(snap)
+                probe_summary = {"attempted": True, "reachable": None, "error_code": error}
+                if snap.hosts:
+                    (observed,) = snap.hosts
+                    saved = load_machines(path=mpath, config_home=deps.config_home).machines[saved.alias]
+                    probe_summary.update(
+                        reachable=observed.reachable, latency_ms=observed.latency_ms,
+                        error_message=observed.error_message,
+                        npu_count=observed.hardware.npu_count if observed.hardware else None,
+                        machine_type=observed.hardware.machine_type if observed.hardware else saved.machine_type,
+                        os_family=dict(saved.extra_fields).get("os_family"),
+                    )
+            except TimeoutError as exc:
+                error = "probe_deadline_exceeded"
+                probe_summary = {"attempted": True, "reachable": None, "error_code": error, "error_message": str(exc)}
             except (OSError, MindieCoreError, ValueError) as exc:
-                probe_summary = {
-                    "attempted": True,
-                    "reachable": False,
-                    "error_code": "probe_failed",
-                    "error_message": str(exc),
-                }
+                error = "probe_failed"
+                probe_summary = {"attempted": True, "reachable": None, "error_code": error, "error_message": str(exc)}
 
         payload = {
-            "ok": True,
+            "ok": error is None,
             "command": "host add",
+            "registered": True,
             "alias": saved.alias,
             "default": promoted_default,
             "probe": probe_summary,
             "machine": machine_to_dict(saved),
         }
-        _emit_result(
-            payload,
-            as_json=ns.as_json,
-            human_text=f"Registered host {saved.alias} ({saved.ssh_user}@{saved.ssh_host}:{saved.ssh_port})",
-            stdout=stdout,
-            data_home=deps.data_home,
-        )
-        return int(ExitCode.OK)
+        message = f"Registered host {saved.alias} ({saved.ssh_user}@{saved.ssh_host}:{saved.ssh_port})"
+        if error is not None:
+            payload["error_code"] = error
+            message += f"; probe failed [{error}] {probe_summary.get('error_message') or ''}"
+        _emit_result(payload, as_json=ns.as_json, human_text=message, stdout=stdout, data_home=deps.data_home)
+        return int(ExitCode.OK if error is None else ExitCode.RUNTIME_ERROR)
 
     if action == "list":
         reg = load_machines(path=mpath, config_home=deps.config_home)
@@ -1400,16 +1424,6 @@ def _handle_host(
                 f"Host alias {ns.alias!r} not found in {mpath}.",
                 exit_code=ExitCode.USAGE_ERROR,
             )
-        if _read_default_alias(mpath) == ns.alias:
-            try:
-                _set_default_alias(mpath, None)
-            except TimeoutError:
-                raise
-            except Exception as exc:
-                record_degraded(
-                    "coord_clear_default_alias_failed",
-                    f"alias={ns.alias}: {type(exc).__name__}: {exc}",
-                )
         payload = {"ok": True, "command": "host remove", "alias": ns.alias, "removed": True}
         _emit_result(
             payload,
@@ -1553,9 +1567,9 @@ def _handle_probe(
         else None
     )
 
-    if sub_argv and sub_argv[0] == "capacity":
-        parser = _build_probe_capacity_parser(stdout=stdout, stderr=deps.stderr)
-        ns = parser.parse_args(list(sub_argv[1:]))
+    if _is_probe_capacity_invocation(sub_argv):
+        parser = build_coord_parser(stdout=stdout, stderr=deps.stderr)
+        ns = parser.parse_args(["probe", *sub_argv])
         _merge_input_overrides(ns, stdin)
         if ns.count is None and not (ns.topology == "disaggregated_pd_pair" and ns.prefill_count and ns.decode_count):
             raise _CliArgumentError("probe capacity requires `--count <N>` (or `--prefill-count` + `--decode-count`).")
@@ -1637,6 +1651,8 @@ def _handle_probe(
     parser = _build_probe_scan_parser(stdout=stdout, stderr=deps.stderr)
     ns = parser.parse_args(list(sub_argv))
     _merge_input_overrides(ns, stdin)
+    if ns.alias and ns.scan_all:
+        raise _CliArgumentError("Specify a probe alias or --all.")
     reg = load_machines(path=mpath, config_home=deps.config_home)
     target: str | None = None
     if not ns.scan_all and ns.alias:
@@ -1648,21 +1664,23 @@ def _handle_probe(
         refresh=bool(ns.refresh),
         timeout_s=float(ns.timeout),
         cache_path=cache_path,
+        devices=_probe_device_ids(ns.devices),
     )
-    any_reachable = any(h.reachable for h in snap.hosts) if snap.hosts else True
-    payload = {"ok": any_reachable, "command": "probe", "snapshot": snap}
+    error = _probe_error(snap)
+    payload = {"ok": error is None, "command": "probe", "snapshot": snap, "error_code": error}
     lines = [
-        f"{h.alias}: {'OK' if h.reachable else 'UNREACHABLE'} ({len(h.devices)} dies)"
+        f"{h.alias}: {h.error_code or 'OK'} ({len(h.devices)} dies)"
+        + (f" Docker [{h.docker_error_code}]" if h.docker_error_code else "")
         for h in snap.hosts
     ]
     _emit_result(
         payload,
         as_json=ns.as_json,
-        human_text="\n".join(lines) if lines else "No hosts probed.",
+        human_text="\n".join(lines) if lines else "No hosts probed [no_hosts_probed].",
         stdout=stdout,
         data_home=deps.data_home,
     )
-    return int(ExitCode.OK if any_reachable else ExitCode.RUNTIME_ERROR)
+    return int(ExitCode.OK if error is None else ExitCode.RUNTIME_ERROR)
 
 
 def _handle_container(
@@ -1673,6 +1691,17 @@ def _handle_container(
     mpath = _machines_file_path(deps)
     reg = load_machines(path=mpath, config_home=deps.config_home)
     action = ns.action
+
+    if action == "list":
+        alias = _resolve_alias_or_default(ns.alias, mpath)
+        containers = list_containers(alias, registry=reg, runner=deps.command_runner)
+        _emit_result(
+            {"ok": True, "command": "container list", "host_alias": alias, "containers": containers},
+            as_json=ns.as_json, stdout=stdout, data_home=deps.data_home,
+            human_text="\n".join(f"{row.container_id}  {row.name}  {row.image}  {row.status}" for row in containers)
+            or f"No running containers on {alias}.",
+        )
+        return int(ExitCode.OK)
 
     if action == "create":
         if not ns.image:
@@ -1777,7 +1806,19 @@ def _handle_container(
         )
         return int(ExitCode.OK)
 
-    raise _CliArgumentError("Missing `container` subcommand (create|bind|inspect|remove).")
+    raise _CliArgumentError("Missing `container` subcommand (create|bind|list|inspect|remove).")
+
+
+def _require_positive_finite(value: float, *, flag: str) -> float:
+    if isinstance(value, bool) or not math.isfinite(value) or value <= 0.0:
+        raise _CliArgumentError(f"{flag} must be a finite number > 0 (got {value!r}).")
+    return float(value)
+
+
+def _require_nonnegative_finite(value: float, *, flag: str) -> float:
+    if isinstance(value, bool) or not math.isfinite(value) or value < 0.0:
+        raise _CliArgumentError(f"{flag} must be a finite number >= 0 (got {value!r}).")
+    return float(value)
 
 
 def _handle_lease(
@@ -1788,7 +1829,10 @@ def _handle_lease(
     """[Cohesive-Pipeline] Dispatch `lease {acquire,status,heartbeat,release,compile,gang,reclaim}`."""
     mpath = _machines_file_path(deps)
     reg = load_machines(path=mpath, config_home=deps.config_home)
-    client = _get_hq_client(deps, reg, host_state_dir=getattr(ns, "host_state_dir", None))
+    explicit_state_dir = ns.host_state_dir
+    client = _get_hq_client(deps, reg, host_state_dir=explicit_state_dir)
+    if explicit_state_dir is not None:
+        client = _rebind_hq_client_if_needed(client, deps, reg, explicit_state_dir)
     action = ns.action
 
     if action == "acquire":
@@ -1813,6 +1857,9 @@ def _handle_lease(
             else:
                 raise _CliArgumentError(f"Invalid --service-port {ns.service_port!r}; use `auto` or port number.")
 
+        ttl_s = _require_positive_finite(float(ns.ttl), flag="--ttl")
+        est_s = _require_positive_finite(float(ns.estimated_duration), flag="--estimated-duration")
+        wait_s = _require_nonnegative_finite(float(ns.wait), flag="--wait")
         mode: HostQueueLeaseMode = "shared" if ns.shared else "exclusive"
         req = LeaseRequest(
             host_alias=resolved_a,
@@ -1824,10 +1871,11 @@ def _handle_lease(
             service_port_count=service_port_count,
             requested_ports=requested_ports,
             allow_external_busy=bool(ns.shared),
-            heartbeat_ttl_s=float(ns.ttl),
-            estimated_duration_s=float(ns.estimated_duration),
+            heartbeat_ttl_s=ttl_s,
+            estimated_duration_s=est_s,
             expected_epoch="auto",
-            wait_s=float(ns.wait),
+            wait_s=wait_s,
+            allow_queue=wait_s > 0.0,
         )
         receipt = client.submit_acquire(req)
         code = _exit_code_for_receipt(receipt)
@@ -1874,7 +1922,7 @@ def _handle_lease(
         raw_arg = str(ns.alias_or_lease_id)
         explicit_target = getattr(ns, "target", None)
         explicit_lid = ns.lease_id
-        explicit_dir = getattr(ns, "host_state_dir", None)
+        explicit_dir = ns.host_state_dir
         if explicit_dir is not None:
             client = _rebind_hq_client_if_needed(client, deps, reg, explicit_dir)
         # 1-arg `lease status <lease_id>` when arg is not a known machine alias and no --lease-id given.
@@ -1908,6 +1956,8 @@ def _handle_lease(
         leases = st.get("leases")
         if st["ok"] and not isinstance(leases, list):
             raise HostQueueError("host_queue_invalid_response", "Successful lease status requires a lease list")
+        if st["ok"]:
+            client.project_status(resolved_a, st)
         payload = {"command": "lease status", **st}
         _emit_result(
             payload,
@@ -1922,13 +1972,14 @@ def _handle_lease(
         return int(ExitCode.OK if st["ok"] else ExitCode.RUNTIME_ERROR)
 
     if action == "heartbeat":
+        ttl = _require_positive_finite(float(ns.ttl), flag="--ttl") if ns.ttl is not None else None
         alias_in = _resolve_alias_or_default(ns.target, mpath) if ns.target else None
         resolved = resolve_lease_target(
             ns.lease_id,
             host_alias=alias_in,
             coordination_epoch=ns.epoch,
             fence_token=ns.fence_token,
-            host_state_dir=getattr(ns, "host_state_dir", None),
+            host_state_dir=ns.host_state_dir,
             client=client,
             registry=reg,
             purpose="heartbeat",
@@ -1946,6 +1997,7 @@ def _handle_lease(
             lease_id=resolved.lease_id,
             coordination_epoch=str(eff_epoch),
             fence_token=int(eff_fence),
+            ttl_s=ttl,
         )
         payload = {"ok": True, "command": "lease heartbeat", "receipt": receipt.to_receipt_dict()}
         _attach_receipt_honesty(payload, receipt)
@@ -1965,7 +2017,7 @@ def _handle_lease(
             host_alias=alias_in,
             coordination_epoch=ns.epoch,
             fence_token=ns.fence_token,
-            host_state_dir=getattr(ns, "host_state_dir", None),
+            host_state_dir=ns.host_state_dir,
             client=client,
             registry=reg,
             purpose="release",
@@ -1984,40 +2036,53 @@ def _handle_lease(
             quiet=bool(ns.quiet),
             settle=bool(ns.settle),
         )
-        payload = {"ok": True, "command": "lease release", "receipt": receipt.to_receipt_dict()}
+        payload = {"ok": receipt.resources_released, "command": "lease release", "receipt": receipt.to_receipt_dict()}
         _attach_receipt_honesty(payload, receipt)
+        if not receipt.resources_released:
+            payload["error_code"] = receipt.state
         _emit_result(
-            payload,
-            as_json=ns.as_json,
-            human_text=f"Released lease {receipt.lease_id} (state={receipt.state})",
-            stdout=stdout,
-            data_home=deps.data_home,
+            payload, as_json=ns.as_json,
+            human_text=f"Lease {receipt.lease_id} state={receipt.state}",
+            stdout=stdout, data_home=deps.data_home,
         )
-        return int(ExitCode.OK)
+        return int(ExitCode.OK if receipt.resources_released else ExitCode.RUNTIME_ERROR)
 
     if action == "run":
         resolved_a = _resolve_alias_or_default(ns.alias, mpath)
+        if ns.lease_id is not None:
+            if any(value is not None for value in (ns.count, ns.devices, ns.per_die_hbm_mb, ns.shared, ns.ttl)):
+                raise _CliArgumentError("--lease-id cannot be combined with --count, --devices, --per-die-hbm-mb, --shared, or --ttl.")
+            indexed = lookup_lease_entry(ns.lease_id, data_home=deps.data_home)
+            if indexed is not None and explicit_state_dir is None:
+                client = _rebind_hq_client_if_needed(client, deps, reg, indexed.host_state_dir)
         devices = _requested_device_ids(ns.devices, flag_name="--devices")
         cmd_tokens = list(ns.command or [])
         if cmd_tokens and cmd_tokens[0] == "--":
             cmd_tokens = cmd_tokens[1:]
+        ttl_s = (
+            DEFAULT_HEARTBEAT_TTL_S if ns.ttl is None
+            else _require_positive_finite(float(ns.ttl), flag="--ttl")
+        )
+        hb_interval_s = _require_positive_finite(float(ns.heartbeat_interval), flag="--heartbeat-interval")
+        timeout_s = _require_positive_finite(float(ns.timeout), flag="--timeout")
         run_res = run_with_managed_lease(
             resolved_a,
             cmd_tokens,
-            count=int(ns.count),
+            lease_id=ns.lease_id,
+            count=1 if ns.count is None else int(ns.count),
             devices=devices,
-            per_die_hbm_mb=int(ns.per_die_hbm_mb),
+            per_die_hbm_mb=int(ns.per_die_hbm_mb or 0),
             shared=bool(ns.shared),
             background=bool(ns.background),
             cwd=ns.cwd,
-            timeout_s=float(ns.timeout),
-            heartbeat_ttl_s=float(ns.ttl),
-            heartbeat_interval_s=float(ns.heartbeat_interval),
-            owner=ns.owner or None,
+            timeout_s=timeout_s,
+            heartbeat_ttl_s=ttl_s,
+            heartbeat_interval_s=hb_interval_s,
+            owner=resolve_owner(ns.owner or None, config_home=deps.config_home),
             client=client,
             registry=reg,
             subreaper_bridge=deps.subreaper_bridge,
-            host_state_dir=getattr(ns, "host_state_dir", None),
+            host_state_dir=ns.host_state_dir,
             data_home=deps.data_home,
         )
         payload = {
@@ -2027,6 +2092,11 @@ def _handle_lease(
             "background": run_res.background,
             "released": run_res.released,
             "job_id": run_res.job_id,
+            "submission_state": "confirmed",
+            "drained_clean": run_res.drained_clean,
+            "exit_hooks_receipt": run_res.exit_hooks_receipt,
+            "release_receipt": run_res.release_receipt.to_receipt_dict() if run_res.release_receipt else None,
+            "allow_blind_resubmit": run_res.released,
             "stdout": run_res.stdout,
             "stderr": run_res.stderr,
             "receipt": run_res.lease.to_receipt_dict(),
@@ -2034,6 +2104,8 @@ def _handle_lease(
         if run_res.receipt_warning:
             payload["receipt_warning"] = run_res.receipt_warning
             payload["receipt_unconfirmed"] = True
+        if run_res.lease.health_warnings:
+            payload["health_warnings"] = list(run_res.lease.health_warnings)
         _emit_result(
             payload,
             as_json=ns.as_json,
@@ -2048,6 +2120,7 @@ def _handle_lease(
         cmd_tokens = list(ns.command or [])
         if cmd_tokens and cmd_tokens[0] == "--":
             cmd_tokens = cmd_tokens[1:]
+        comp_wait_s = _require_nonnegative_finite(float(ns.wait), flag="--wait")
         spec = CompileLeaseSpec(
             host_alias=resolved_a,
             command=tuple(cmd_tokens),
@@ -2055,7 +2128,8 @@ def _handle_lease(
             owner=str(ns.owner or ""),
             cwd=ns.cwd,
             user_max_jobs=ns.max_jobs,
-            wait_s=float(ns.wait),
+            wait_s=comp_wait_s,
+            allow_queue=comp_wait_s > 0.0,
         )
         if cmd_tokens:
             if deps.subreaper_bridge is None:
@@ -2074,6 +2148,8 @@ def _handle_lease(
                 "ok": True,
                 "command": "lease compile",
                 "job_id": dispatched.job_id,
+                "submission_state": "confirmed",
+                "released": False,
                 "clamped_jobs": dispatched.clamped_jobs,
                 "compile_env": dict(dispatched.compile_env),
                 "receipt": dispatched.receipt.to_receipt_dict(),
@@ -2129,6 +2205,7 @@ def _handle_lease(
         else:
             raise _CliArgumentError(f"Invalid --service-port {ns.service_port!r} for lease gang.")
 
+        gang_ttl_s = _require_positive_finite(float(ns.ttl), flag="--ttl")
         spec = GangLeaseSpec(
             hosts=hosts_tuple,
             total_count=int(ns.count),
@@ -2138,7 +2215,7 @@ def _handle_lease(
             per_die_hbm_mb=int(ns.per_die_hbm_mb),
             service_port_per_node=sp_per_node,
             owner=str(ns.owner or ""),
-            reservation_ttl_s=float(ns.ttl),
+            reservation_ttl_s=gang_ttl_s,
         )
         receipt = acquire_gang_lease(
             spec,
@@ -2153,6 +2230,7 @@ def _handle_lease(
             "command": "lease gang",
             "receipt": receipt.to_receipt_dict(),
         }
+        _attach_receipt_honesty(payload, receipt)
         if code != int(ExitCode.OK):
             payload["error_code"] = (
                 "gang_rollback_incomplete"
@@ -2178,7 +2256,7 @@ def _handle_lease(
             ns.lease_id,
             host_alias=alias_in,
             coordination_epoch=ns.epoch,
-            host_state_dir=getattr(ns, "host_state_dir", None),
+            host_state_dir=ns.host_state_dir,
             client=client,
             registry=reg,
             purpose="reclaim",
@@ -2207,7 +2285,7 @@ def _handle_lease(
         return int(ExitCode.OK)
 
     raise _CliArgumentError(
-        "Missing `lease` subcommand (acquire|status|list|heartbeat|release|run|compile|gang|reclaim)."
+        "Missing `lease` subcommand (acquire|status|list|heartbeat|renew|release|run|compile|gang|reclaim)."
     )
 
 
@@ -2228,23 +2306,37 @@ def _emit_coord_failure(
     exit_code: int,
     stdout: TextIO,
     stderr: TextIO,
+    data_home: Path | None,
 ) -> None:
     result = build_error_result(exc, op_id=generate_op_id())
-    error_code = (
-        getattr(exc, "error_code", None)
-        or ("invalid_argument" if exit_code == ExitCode.USAGE_ERROR else "runtime_error")
-    )
+    match exc:
+        case RemoteError():
+            error_code = exc.code
+        case MindieCoreError():
+            error_code = result.error_code
+        case _:
+            error_code = "invalid_argument" if exit_code == ExitCode.USAGE_ERROR else "runtime_error"
     payload: dict[str, Any] = {
         "ok": False, "error_code": error_code, "message": result.message, "exit_code": exit_code,
     }
-    remediation = result.remediation or getattr(exc, "remediation", "")
+    remediation = result.remediation
     if remediation:
         payload["remediation"] = remediation
-    shortfalls = getattr(exc, "shortfalls", ())
-    if shortfalls:
-        payload["shortfalls"] = _redact_host_ids(to_json_compatible(shortfalls))
+    match exc:
+        case GangLeaseError() if exc.shortfalls:
+            payload["shortfalls"] = to_json_compatible(exc.shortfalls)
+        case ManagedLeaseReleaseError():
+            payload.update(exc.evidence())
+        case HostQueueError():
+            payload.update({key: exc.details[key] for key in (
+                "receipt", "release_receipt", "job_id", "released", "submission_state", "allow_blind_resubmit", "next",
+            ) if key in exc.details})
+            if "submission_state" in exc.details:
+                payload["submission"] = exc.details["submission_state"]
+        case ContainerProvisionError() if exc.error_code == "container_list_failed":
+            payload.update(exc.details)
     if as_json:
-        emit_raw_json(payload, stdout=stdout, indent=2)
+        _emit_result(payload, as_json=True, human_text="", stdout=stdout, data_home=data_home)
     else:
         stderr.write(f"error[{error_code}]: {exc}\n")
         if remediation:
@@ -2327,10 +2419,11 @@ def main(
         MachinesRegistryError,
         PreconditionError,
         MindieCoreError,
+        RemoteError,
         OSError,
     ) as exc:
         code = normalize_coord_exit_code(_exit_code_for_error(exc))
-        _emit_coord_failure(exc, as_json=wants_json, exit_code=code, stdout=stdout, stderr=stderr)
+        _emit_coord_failure(exc, as_json=wants_json, exit_code=code, stdout=stdout, stderr=stderr, data_home=d.data_home)
         return code
     finally:
         try:
@@ -2338,5 +2431,5 @@ def main(
             lazy_cleanup_stale_files(state_dir=state_dir)
         except TimeoutError:
             raise
-        except Exception as exc:
+        except OSError as exc:
             record_degraded("coord_lazy_cleanup_failed", f"{type(exc).__name__}: {exc}")

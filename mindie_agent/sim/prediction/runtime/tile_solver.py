@@ -28,11 +28,98 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import Literal, Protocol, TypedDict, Unpack, runtime_checkable
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.datapath import datapath_for_die
+from mindie_agent.sim.schema.datapath import (
+    DatapathCapabilitySpec,
+    KernelBufferUse,
+    datapath_for_die,
+)
+from mindie_agent.sim.schema.device_input import SubtileWaveSpec as HardwareSubtileWaveSpec
 from mindie_agent.sim.schema.hardware import Device
+from mindie_agent.sim.schema.json_wire import WireEncoder
+from mindie_agent.sim.schema.operators import OpSpec
+
+_EmptyPoolMap: Mapping[str, int] = MappingProxyType({})
+_PoolEntries = Mapping[str, int] | Sequence[tuple[str, int]]
+
+
+@runtime_checkable
+class _BufferCapacities(Protocol):
+    @property
+    def buffers(self) -> _PoolEntries: ...
+
+
+@runtime_checkable
+class _PoolCapacities(Protocol):
+    @property
+    def pool_capacities(self) -> Mapping[str, float] | Sequence[tuple[str, float]]: ...
+
+
+@runtime_checkable
+class _DatapathView(Protocol):
+    @property
+    def datapath(self) -> DatapathCapabilitySpec: ...
+
+
+@runtime_checkable
+class _BufferUnits(Protocol):
+    @property
+    def buffer_units(self) -> _PoolEntries: ...
+
+
+@runtime_checkable
+class _ComputeUnits(Protocol):
+    @property
+    def compute_units(self) -> int: ...
+
+
+@runtime_checkable
+class _CoreCount(Protocol):
+    @property
+    def core_count(self) -> int: ...
+
+
+@runtime_checkable
+class _ResourceUnits(Protocol):
+    @property
+    def resource_units(self) -> _PoolEntries: ...
+
+
+@runtime_checkable
+class _SimtCarveout(Protocol):
+    @property
+    def simt_ub_carveout_bytes(self) -> int: ...
+
+
+@runtime_checkable
+class _StreamLimits(Protocol):
+    @property
+    def aic_limit(self) -> int: ...
+    @property
+    def aiv_limit(self) -> int: ...
+
+
+@runtime_checkable
+class _PairedOwners(Protocol):
+    def paired_owners(self, datapath: DatapathCapabilitySpec) -> tuple[tuple[int, tuple[int, ...]], ...]: ...
+
+
+@runtime_checkable
+class _StreamPartition(Protocol):
+    @property
+    def stream_owners(self) -> _StreamLimits: ...
+
+
+_TileHardware = Device | DatapathCapabilitySpec | _BufferCapacities | _PoolCapacities
+_ProblemGeometry = tuple[int, int, int, tuple[int, ...], str]
+
+
+class _BufferCheckOptions(TypedDict, total=False):
+    l2_granule_bytes: int
 
 AlgorithmKind = Literal[
     "resident_1pass",
@@ -40,18 +127,18 @@ AlgorithmKind = Literal[
     "chunk_recurrence",
     "row_split_2pass",
 ]
-ALGORITHM_LADDER_RANK: Mapping[str, int] = {
+ALGORITHM_LADDER_RANK: Mapping[str, int] = MappingProxyType({
     "resident_1pass": 0,
     "online_reduce": 1,
     "chunk_recurrence": 2,
     "row_split_2pass": 3,
-}
+})
 DEFAULT_POOL_GRANULE_BYTES = 32
 DEFAULT_INST_BLOCK_DIM = 16
 DEFAULT_L2_GRANULE_BYTES = 128
 AIV_UPCAST_BYTES_PER_ELEM = 4
 CHECKED_POOLS = ("ub", "l1", "l0a", "l0b", "l0c", "l2", "bt", "fb", "ssbuffer")
-_POOL_ALIASES = {"bias_table": "bt", "fixpipe_buffer": "fb"}
+_POOL_ALIASES = MappingProxyType({"bias_table": "bt", "fixpipe_buffer": "fb"})
 _FIXPIPE_BUFFER_ALIGNMENT_BYTES = 64
 AIC_POOLS = frozenset({"l1", "l0a", "l0b", "l0c", "bt", "fb", *_POOL_ALIASES})
 AIV_POOLS = frozenset({"ub"})
@@ -128,7 +215,7 @@ class LiveBufferSpec:
     live_start: int
     live_end: int
     owner_kind: Literal["aic", "aiv", "die"] = "aiv"
-    alias_group: str | None = None
+    alias_group: str = ""
     alignment_bytes: int = DEFAULT_POOL_GRANULE_BYTES
     scale_bytes: int = 0
     slots: int = 1
@@ -172,7 +259,7 @@ class LiveBufferSpec:
 
     def check_capacity(
         self,
-        hw: Any,
+        hw: _TileHardware,
         *,
         uses_simt: bool = False,
         fused: bool = False,
@@ -194,8 +281,7 @@ class LiveBufferSpec:
         norm_pool = _POOL_ALIASES.get(self.pool, self.pool)
         datapath = _resolve_datapath(hw)
         buffers = _resolve_hw_buffers(hw, datapath)
-        memory = getattr(datapath, "memory_access", None)
-        l2_granule = getattr(memory, "l2_sector_bytes", DEFAULT_L2_GRANULE_BYTES)
+        l2_granule = _l2_granule(datapath)
         cap = _available_pool_capacity(
             norm_pool,
             hw,
@@ -229,7 +315,7 @@ class TileCandidate:
     tiles_per_owner: int
     buffers: tuple[LiveBufferSpec, ...]
     logical_flops: int = 0
-    issued_flops: int | None = None
+    issued_flops: int | Literal[False] = False
     instruction_block: tuple[int, int, int] = (
         DEFAULT_INST_BLOCK_DIM, DEFAULT_INST_BLOCK_DIM, DEFAULT_INST_BLOCK_DIM,
     )
@@ -242,7 +328,7 @@ class TileCandidate:
     source_guard: str = ""
     fused: bool = False
     kernel_abi: str = ""
-    problem_shape: TileShape | None = None
+    problem_shape: TileShape | Literal[False] = False
     problem_groups: tuple[int, ...] = ()
     problem_group_axis: str = "m"
 
@@ -270,7 +356,7 @@ class TilePipelineSpec:
     pool_granules: Mapping[str, int] = field(default_factory=dict)
     active_l2_streams: int = 1
     l2_reserved_bytes: int = 0
-    l2_granule_bytes: int | None = None
+    l2_granule_bytes: int | Literal[False] = False
     fused: bool = False
     kernel_abi: str = ""
 
@@ -284,6 +370,20 @@ class TilePipelineSpec:
             if sw.native_mode in seen_modes:
                 raise ModelingError(f"subtile_wave_duplicate_mode:{sw.native_mode}")
             seen_modes.add(sw.native_mode)
+
+    def wire_fields(self, encode: WireEncoder) -> JsonObject:
+        return {
+            "family": encode(self.family),
+            "candidates": encode(self.candidates),
+            "simt_ub_carveout_bytes": encode(self.simt_ub_carveout_bytes),
+            "subtile_waves": encode(self.subtile_waves),
+            "pool_granules": encode(self.pool_granules),
+            "active_l2_streams": encode(self.active_l2_streams),
+            "l2_reserved_bytes": encode(self.l2_reserved_bytes),
+            "l2_granule_bytes": encode(self.l2_granule_bytes),
+            "fused": encode(self.fused),
+            "kernel_abi": encode(self.kernel_abi),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,7 +451,7 @@ def pool_peak_bytes(
     pool: str,
     granule: int = DEFAULT_POOL_GRANULE_BYTES,
     *,
-    active_by_kind: Mapping[str, int] | None = None,
+    active_by_kind: Mapping[str, int] = _EmptyPoolMap,
 ) -> int:
     """Compute exact ``max_t sum_{live at t} align(bytes, g_p)`` with alias folding."""
     norm_pool = _POOL_ALIASES.get(pool, pool)
@@ -386,7 +486,7 @@ def pool_peak_bytes(
             if norm_pool == "l2":
                 kind_scale = int(scales.get(buf.owner_kind, 1))
                 total_b *= max(0, kind_scale)
-            if buf.alias_group is not None:
+            if buf.alias_group:
                 prev = alias_peaks.get(buf.alias_group, 0)
                 if total_b > prev:
                     alias_peaks[buf.alias_group] = total_b
@@ -401,31 +501,41 @@ def pool_peak_bytes(
 _pool_peak_bytes = pool_peak_bytes
 
 
-def _resolve_datapath(hw: Any) -> Any:
-    dp = getattr(hw, "datapath", None)
-    if dp is not None:
-        return dp
+def _resolve_datapath(hw: _TileHardware) -> Slot[DatapathCapabilitySpec]:
+    if isinstance(hw, DatapathCapabilitySpec):
+        return Slot.of(hw)
+    if isinstance(hw, _DatapathView) and hw.datapath is not None:
+        return Slot.of(hw.datapath)
     if isinstance(hw, Device):
-        return datapath_for_die(hw)
-    return hw
+        return Slot.of(datapath_for_die(hw))
+    return EMPTY_SLOT
 
 
-def _resolve_hw_buffers(hw: Any, datapath: Any) -> dict[str, int]:
+def _l2_granule(datapath: Slot[DatapathCapabilitySpec]) -> int:
+    if datapath.present and datapath.value.memory_access.present:
+        return datapath.value.memory_access.value.l2_sector_bytes
+    return DEFAULT_L2_GRANULE_BYTES
+
+
+def _resolve_hw_buffers(hw: _TileHardware, datapath: Slot[DatapathCapabilitySpec]) -> dict[str, int]:
     buffers: dict[str, int] = {}
-    for source in (datapath, hw):
-        raw = getattr(source, "buffers", None)
-        if not raw:
-            raw = getattr(source, "pool_capacities", None)
-        for pool, size in dict(raw or {}).items():
-            buffers[_POOL_ALIASES.get(pool, pool)] = int(size)
+    if datapath.present:
+        buffers.update((_POOL_ALIASES.get(pool, pool), size) for pool, size in datapath.value.buffers)
+    capacities: Mapping[str, float] | Sequence[tuple[str, float]] = (
+        hw.buffers if isinstance(hw, _BufferCapacities) else ()
+    )
+    if not capacities and isinstance(hw, _PoolCapacities):
+        capacities = hw.pool_capacities
+    for pool, size in dict(capacities).items():
+        buffers[_POOL_ALIASES.get(pool, pool)] = int(size)
     return buffers
 
 
 def _available_pool_capacity(
     pool: str,
-    hw: Any,
+    hw: _TileHardware,
     *,
-    datapath: Any = None,
+    datapath: Slot[DatapathCapabilitySpec],
     simt_ub_carveout_bytes: int,
     uses_simt: bool,
     fused: bool,
@@ -439,53 +549,62 @@ def _available_pool_capacity(
         return 0
     raw_cap = int(buffers[pool])
     if pool == "l2":
-        buf_units = dict(getattr(hw, "buffer_units", {}) or {})
+        buf_units = dict(hw.buffer_units) if isinstance(hw, _BufferUnits) else {}
         if buf_units.get("l2", 1) != 1:
             raise ModelingError("shared_l2_buffer_requires_one_die_owner")
         avail = max(0, raw_cap - l2_reserved_bytes)
         g = max(1, l2_granule)
         return g * (avail // (g * max(1, active_l2_streams)))
-    dp = datapath if datapath is not None else _resolve_datapath(hw)
-    if dp is not None and hasattr(dp, "usable_bytes"):
+    if datapath.present:
+        dp = datapath.value
         dp_raw_map = {
             _POOL_ALIASES.get(k, k): (k, int(v))
-            for k, v in dict(getattr(dp, "buffers", {}) or {}).items()
+            for k, v in dp.buffers
         }
         if pool in dp_raw_map:
             dp_key, dp_raw = dp_raw_map[pool]
-            kernel_meta = {"simt": bool(uses_simt), "fused": bool(fused), "abi": str(kernel_abi or "")}
-            dp_usable = int(dp.usable_bytes(dp_key, kernel=kernel_meta))
+            abi = str(kernel_abi or "").lower()
+            kernel_use = KernelBufferUse(simt=bool(uses_simt or "simt" in abi),
+                                         fused=bool(fused or "fused" in abi))
+            dp_usable = int(dp.usable_bytes(dp_key, kernel=kernel_use))
             dp_reserve = max(0, dp_raw - dp_usable)
             base_usable = min(dp_usable, max(0, raw_cap - dp_reserve))
             if pool == "ub" and uses_simt:
-                hw_carveout = int(getattr(hw, "simt_ub_carveout_bytes", 0) or 0)
+                hw_carveout = hw.simt_ub_carveout_bytes if isinstance(hw, _SimtCarveout) else 0
                 extra_carveout = max(0, max(int(simt_ub_carveout_bytes), hw_carveout) - dp_reserve)
                 return max(0, base_usable - extra_carveout)
             return max(0, base_usable)
     if pool == "ub" and uses_simt:
-        hw_carveout = int(getattr(hw, "simt_ub_carveout_bytes", 0) or 0)
+        hw_carveout = hw.simt_ub_carveout_bytes if isinstance(hw, _SimtCarveout) else 0
         carveout = max(int(simt_ub_carveout_bytes), hw_carveout)
         return max(0, raw_cap - carveout)
     return max(0, raw_cap)
 
 
-def _effective_owners(hw: Any, axis: Literal["aic", "aiv"], *, datapath: Any = None) -> int:
-    stream_owners = getattr(hw, "stream_owners", None)
-    if stream_owners is not None:
-        return int(stream_owners.aic_limit if axis == "aic" else stream_owners.aiv_limit)
-    dp = datapath if datapath is not None else _resolve_datapath(hw)
-    declared = getattr(dp, f"{axis}_count", None)
-    if declared is not None:
-        return int(declared)
-    if axis == "aic":
-        return int(getattr(hw, "compute_units", getattr(hw, "core_count", 0)))
-    res_units = dict(getattr(hw, "resource_units", {}) or {})
-    return int(res_units.get("vector", getattr(hw, "compute_units", getattr(hw, "core_count", 0))))
+def _stream_limits(hw: _TileHardware) -> Slot[_StreamLimits]:
+    if isinstance(hw, _StreamPartition) and isinstance(hw.stream_owners, _StreamLimits):
+        return Slot.of(hw.stream_owners)
+    return EMPTY_SLOT
+
+
+def _effective_owners(
+    hw: _TileHardware, axis: Literal["aic", "aiv"], *, datapath: Slot[DatapathCapabilitySpec],
+) -> int:
+    limits = _stream_limits(hw)
+    if limits.present:
+        return limits.value.aic_limit if axis == "aic" else limits.value.aiv_limit
+    if datapath.present:
+        return datapath.value.aic_count if axis == "aic" else datapath.value.aiv_count
+    count = hw.compute_units if isinstance(hw, _ComputeUnits) else hw.core_count if isinstance(hw, _CoreCount) else 0
+    if axis == "aiv" and isinstance(hw, _ResourceUnits):
+        units = dict(hw.resource_units)
+        return units.get("vector", count)
+    return count
 
 
 def _active_paired_aivs(
-    datapath: Any,
-    stream_owners: Any,
+    datapath: Slot[DatapathCapabilitySpec],
+    stream_owners: Slot[_StreamLimits],
     active_aic: int,
     total_aic: int,
     total_aiv: int,
@@ -493,10 +612,10 @@ def _active_paired_aivs(
 ) -> int:
     if active_aic <= 0 or total_aiv <= 0:
         return 0
-    pairs = getattr(datapath, "aic_aiv_pairs", ())
+    pairs = datapath.value.aic_aiv_pairs if datapath.present else ()
     if pairs:
-        if stream_owners is not None and hasattr(stream_owners, "paired_owners"):
-            resolved = stream_owners.paired_owners(datapath)
+        if stream_owners.present and isinstance(stream_owners.value, _PairedOwners):
+            resolved = stream_owners.value.paired_owners(datapath.value)
             if resolved:
                 return min(total_aiv, sum(len(aivs) for _, aivs in resolved[:active_aic]))
             max_partners = sorted((len(aivs) for _, aivs in pairs), reverse=True)
@@ -509,9 +628,9 @@ def _active_paired_aivs(
 
 def _evaluate_buffer_peaks(
     buffers_spec: Sequence[LiveBufferSpec],
-    hw: Any,
+    hw: _TileHardware,
     *,
-    datapath: Any,
+    datapath: Slot[DatapathCapabilitySpec],
     algorithm: str,
     buffers: Mapping[str, int],
     pool_granules: Mapping[str, int],
@@ -526,14 +645,14 @@ def _evaluate_buffer_peaks(
     avail_aic: int,
     avail_aiv: int,
     source_guard: str,
-) -> tuple[list[OwnerPoolPeak], TileRejection | None]:
+) -> tuple[list[OwnerPoolPeak], Slot[TileRejection]]:
     peaks: list[OwnerPoolPeak] = []
     pool_owners = [
         (pool, "die" if pool == "l2" else "aiv" if pool in AIV_POOLS else "aic")
         for pool in CHECKED_POOLS if pool != "ssbuffer"
     ]
     pool_owners.extend(("ssbuffer", kind) for kind in dict.fromkeys(
-        buf.owner_kind for buf in buffers_spec if buf.pool == "ssbuffer"
+        (buf.owner_kind for buf in buffers_spec if buf.pool == "ssbuffer"), False,
     ))
     for pool, owner_kind in pool_owners:
         default_granule = _FIXPIPE_BUFFER_ALIGNMENT_BYTES if pool == "fb" else DEFAULT_POOL_GRANULE_BYTES
@@ -548,14 +667,14 @@ def _evaluate_buffer_peaks(
         if peak <= 0:
             continue
         if (owner_kind == "aic" and avail_aic <= 0) or (owner_kind == "aiv" and avail_aiv <= 0):
-            return peaks, TileRejection(
+            return peaks, Slot.of(TileRejection(
                 algorithm=algorithm,
                 pool=pool,
                 owner_kind=owner_kind,
                 required_bytes=peak,
                 available_bytes=0,
                 source_guard=source_guard or "zero_stream_owners",
-            )
+            ))
         cap = _available_pool_capacity(
             pool,
             hw,
@@ -576,7 +695,7 @@ def _evaluate_buffer_peaks(
             capacity_bytes=cap,
         ))
         if peak > cap:
-            return peaks, TileRejection(
+            return peaks, Slot.of(TileRejection(
                 algorithm=algorithm,
                 pool=pool,
                 owner_kind=owner_kind,
@@ -584,13 +703,13 @@ def _evaluate_buffer_peaks(
                 available_bytes=cap,
                 source_guard=("ssbuffer_capacity_open_limit" if pool == "ssbuffer" and pool not in buffers
                               else source_guard),
-            )
-    return peaks, None
+            ))
+    return peaks, EMPTY_SLOT
 
 
 def check_live_buffers(
     buffers: Sequence[LiveBufferSpec],
-    hw: Any,
+    hw: _TileHardware,
     *,
     family: str = "buffers",
     algorithm: AlgorithmKind = "resident_1pass",
@@ -598,22 +717,19 @@ def check_live_buffers(
     fused: bool = False,
     kernel_abi: str = "",
     simt_ub_carveout_bytes: int = 0,
-    pool_granules: Mapping[str, int] = (),  # type: ignore[assignment]
+    pool_granules: Mapping[str, int] = _EmptyPoolMap,
     active_l2_streams: int = 1,
     l2_reserved_bytes: int = 0,
-    l2_granule_bytes: int | None = None,
-    active_by_kind: Mapping[str, int] | None = None,
+    active_by_kind: Mapping[str, int] = _EmptyPoolMap,
     source_guard: str = "",
+    **options: Unpack[_BufferCheckOptions],
 ) -> tuple[OwnerPoolPeak, ...]:
     """Validate a set of ``LiveBufferSpec`` allocations against ``hw`` usable pool capacities."""
     datapath = _resolve_datapath(hw)
     hw_buffers = _resolve_hw_buffers(hw, datapath)
-    memory = getattr(datapath, "memory_access", None)
     granules = {_POOL_ALIASES.get(k, k): int(v) for k, v in dict(pool_granules or {}).items()}
-    l2_granule = (
-        l2_granule_bytes if l2_granule_bytes is not None
-        else getattr(memory, "l2_sector_bytes", DEFAULT_L2_GRANULE_BYTES)
-    )
+    override = options.get("l2_granule_bytes")
+    l2_granule = _l2_granule(datapath) if override is None else override
     avail_aic = _effective_owners(hw, "aic", datapath=datapath)
     avail_aiv = _effective_owners(hw, "aiv", datapath=datapath)
     scales = active_by_kind or {"aic": 1, "aiv": 1, "die": 1}
@@ -636,12 +752,11 @@ def check_live_buffers(
         avail_aiv=avail_aiv,
         source_guard=source_guard,
     )
-    if overflow is not None:
-        raise TileInfeasibleError(family, (overflow,))
+    if overflow.present:
+        raise TileInfeasibleError(family, (overflow.value,))
     return tuple(peaks)
 
 
-_GROUP_TYPE_K = 2
 
 
 def _padded_axis_extent(extent: int, tile: int, block: int) -> int:
@@ -686,59 +801,52 @@ def matrix_tail_issued_flops(
     return 2 * pad_m * pad_n * pad_k
 
 
-def _op_problem_groups(op: Any, m: int, k: int) -> tuple[tuple[int, ...], str]:
-    meta = dict(getattr(op, "metadata", ()) or ())
-    axis = "k" if meta.get("group_type") == _GROUP_TYPE_K else "m"
+def _op_problem_groups(op: OpSpec, m: int, k: int) -> tuple[tuple[int, ...], str]:
+    lowering = op.execution.lowering
+    axis = "k" if lowering.matrix_mapping_domain.text_or("") == "k" else "m"
     axis_total = k if axis == "k" else m
-    for key in ("matrix_group_rows", "aclnn_group_list"):
-        raw = meta.get(key)
-        if isinstance(raw, (tuple, list)) and raw and sum(int(g) for g in raw) == axis_total:
-            return tuple(int(g) for g in raw), axis
-    if getattr(op, "family", "") != "grouped_gemm":
-        geom = meta.get("aclnn_geometry")
-        raw_bg = meta.get("matrix_groups") or (
-            geom.get("matrix_groups") if isinstance(geom, dict) else None
-        )
-        batch_groups = int(raw_bg) if raw_bg is not None else 1
+    for groups in (lowering.matrix_group_rows, op.sharding.group_rows):
+        if groups and sum(groups) == axis_total:
+            return groups, axis
+    if op.family != "grouped_gemm":
+        batch_groups = lowering.matrix_groups.value_or(1)
         if batch_groups > 1 and m > 0 and m % batch_groups == 0:
             return (m // batch_groups,) * batch_groups, "m"
     return (), "m"
 
-
 def _resolve_problem_geometry(
-    candidate: TileCandidate,
-    op: Any,
-) -> tuple[int, int, int, tuple[int, ...], str] | None:
-    if candidate.problem_shape is not None:
+    candidate: TileCandidate, op: Slot[OpSpec],
+) -> Slot[_ProblemGeometry]:
+    if candidate.problem_shape is not False and candidate.problem_shape is not None:
         ps = candidate.problem_shape
-        return ps.m, ps.n, ps.k, candidate.problem_groups, candidate.problem_group_axis
-    local_shape = getattr(op, "local_shape", None) if op is not None else None
-    if local_shape is not None and len(local_shape) == 3:
+        return Slot.of((ps.m, ps.n, ps.k, candidate.problem_groups, candidate.problem_group_axis))
+    local_shape = op.value.local_shape if op.present else ()
+    if len(local_shape) == 3:
         m, n, k = (int(dim) for dim in local_shape)
         expected_logical = 2 * m * n * k
-        op_flops = int(getattr(op, "flops", 0) or 0)
+        op_flops = int(op.value.flops)
         if m >= 0 and n >= 0 and k >= 0 and expected_logical > 0 and (
             candidate.logical_flops == expected_logical
             or (candidate.logical_flops == 0 and op_flops == expected_logical)
         ):
-            groups, axis = _op_problem_groups(op, m, k)
-            return m, n, k, groups, axis
-    return None
+            groups, axis = _op_problem_groups(op.value, m, k)
+            return Slot.of((m, n, k, groups, axis))
+    return EMPTY_SLOT
 
 
 def _issued_flops_for(
     candidate: TileCandidate,
-    subtile_spec: SubtileWaveSpec | None,
+    subtile_spec: Slot[SubtileWaveSpec | HardwareSubtileWaveSpec],
     *,
-    op: Any = None,
+    op: Slot[OpSpec] = EMPTY_SLOT,
 ) -> tuple[int, int, int]:
     """Return ``(issued_flops, independently_issuable_m, subtile_wave_count)``."""
     shape = candidate.tile_shape
-    if subtile_spec is not None:
-        bm = subtile_spec.independently_issuable_m
-        bn = subtile_spec.tile_n
-        bk = subtile_spec.tile_k
-        issuable_m = subtile_spec.independently_issuable_m
+    if subtile_spec.present:
+        bm = subtile_spec.value.independently_issuable_m
+        bn = subtile_spec.value.tile_n
+        bk = subtile_spec.value.tile_k
+        issuable_m = subtile_spec.value.independently_issuable_m
         subtile_waves = (
             _ceil_div(shape.m, issuable_m) if shape.m > 0 else 0
         )
@@ -747,15 +855,15 @@ def _issued_flops_for(
         issuable_m = bm
         subtile_waves = _ceil_div(shape.m, bm) if shape.m > 0 else 0
 
-    if candidate.issued_flops is not None:
+    if candidate.issued_flops is not False and candidate.issued_flops is not None:
         return int(candidate.issued_flops), issuable_m, subtile_waves
     if candidate.work_items == 0 and candidate.logical_flops == 0:
         return 0, issuable_m, 0
     if shape.m == 0 or shape.n == 0 or shape.k == 0:
         return int(candidate.logical_flops), issuable_m, subtile_waves
     problem = _resolve_problem_geometry(candidate, op)
-    if problem is not None:
-        prob_m, prob_n, prob_k, prob_groups, prob_axis = problem
+    if problem.present:
+        prob_m, prob_n, prob_k, prob_groups, prob_axis = problem.value
         issued = matrix_tail_issued_flops(
             prob_m, prob_n, prob_k, shape, (bm, bn, bk),
             groups=prob_groups, group_axis=prob_axis,
@@ -774,24 +882,29 @@ def _issued_flops_for(
     return max(int(candidate.logical_flops), issued), issuable_m, subtile_waves
 
 
-def solve(spec: TilePipelineSpec, op: Any, hw: Any) -> TileSolution:
+def solve(spec: TilePipelineSpec, op: Slot[OpSpec], hw: _TileHardware) -> TileSolution:
     """Select the first source-declared candidate fitting every on-chip and L2 pool."""
     if not spec.candidates:
         raise TileInfeasibleError(spec.family, ())
 
     datapath = _resolve_datapath(hw)
-    stream_owners = getattr(hw, "stream_owners", None)
+    stream_owners = _stream_limits(hw)
     buffers = _resolve_hw_buffers(hw, datapath)
-    memory = getattr(datapath, "memory_access", None)
     pool_granules = {_POOL_ALIASES.get(pool, pool): size for pool, size in spec.pool_granules.items()}
-    l2_granule = (spec.l2_granule_bytes if spec.l2_granule_bytes is not None
-                  else getattr(memory, "l2_sector_bytes", DEFAULT_L2_GRANULE_BYTES))
-    subtile_by_mode = {sw.native_mode: sw for sw in getattr(datapath, "subtile_wave", ())}
+    configured_granule = spec.l2_granule_bytes
+    l2_granule = (
+        configured_granule if configured_granule is not False and configured_granule is not None
+        else _l2_granule(datapath)
+    )
+    subtile_by_mode: dict[str, SubtileWaveSpec | HardwareSubtileWaveSpec] = {}
+    if datapath.present:
+        subtile_by_mode.update((sw.native_mode, sw) for sw in datapath.value.subtile_wave)
     subtile_by_mode.update((sw.native_mode, sw) for sw in spec.subtile_waves)
     rejections: list[TileRejection] = []
-    ordered_candidates = sorted(
-        spec.candidates, key=lambda c: ALGORITHM_LADDER_RANK[c.algorithm],
-    )
+    def candidate_rank(candidate: TileCandidate) -> int:
+        return ALGORITHM_LADDER_RANK[candidate.algorithm]
+
+    ordered_candidates = sorted(spec.candidates, key=candidate_rank)
 
     for candidate in ordered_candidates:
         avail_aic = _effective_owners(hw, "aic", datapath=datapath)
@@ -848,12 +961,15 @@ def solve(spec: TilePipelineSpec, op: Any, hw: Any) -> TileSolution:
             avail_aiv=avail_aiv,
             source_guard=candidate.source_guard,
         )
-        if overflow is not None:
-            rejections.append(overflow)
+        if overflow.present:
+            rejections.append(overflow.value)
             continue
 
         sw = subtile_by_mode.get(candidate.native_mode) if candidate.native_mode else None
-        issued_flops, issuable_m, subtile_waves = _issued_flops_for(candidate, sw, op=op)
+        issued_flops, issuable_m, subtile_waves = _issued_flops_for(
+            candidate, Slot.of(sw) if sw is not None else EMPTY_SLOT,
+            op=op,
+        )
         return TileSolution(
             algorithm=candidate.algorithm,
             tile_shape=candidate.tile_shape,
@@ -878,7 +994,7 @@ def solve(spec: TilePipelineSpec, op: Any, hw: Any) -> TileSolution:
     raise TileInfeasibleError(spec.family, tuple(rejections))
 
 
-__all__ = [
+__all__ = (
     "AIV_UPCAST_BYTES_PER_ELEM",
     "ALGORITHM_LADDER_RANK",
     "AlgorithmKind",
@@ -899,4 +1015,4 @@ __all__ = [
     "pool_peak_bytes",
     "solve",
     "ub_working_bytes",
-]
+)

@@ -17,7 +17,7 @@
   and unreachable operator modules while exempting model catalog JSON configs,
   legal ``service_rate`` lookups, and ``None`` optional overrides.
 [Invariants] Real repository has zero non-allowlisted violations and zero
-  violations under ``mindie_sim/prediction/operators/<family>/**``. Multiset
+  violations under ``mindie_agent/sim/prediction/operators/<family>/**``. Multiset
   differential subtraction never waives governed operator packages.
 [Timeouts & Locks] Local Tier-0 AST scans and bounded physical probes.
 [Side-Effect Policy] Writes synthetic fixtures only inside pytest ``tmp_path``.
@@ -29,19 +29,21 @@ from functools import wraps
 from pathlib import Path, PurePosixPath
 
 import pytest
-
-from _support.linear_cases import gdn_decode_source_case
-from mindie_agent.sim.prediction.program import implementation_registry
-from mindie_agent.sim.prediction.mechanism import Geometry, PlannedRecipe
-from mindie_agent.sim.prediction.operators import builtin_family_registry
-from mindie_agent.sim.prediction.operators import recipe_book as recipe_book_mod
-from mindie_agent.sim.prediction.operators.linear_attention import gdn_decode, gdn_recurrent
-from mindie_agent.sim.prediction.operators.recipe_book import recipe_book_from_mapping
-from mindie_agent.sim.prediction.operators.sparse_indexer import bf16_lightning
-from mindie_agent.sim.prediction.program import RecipeBook
+import scripts.ci.sim.check_arch_governance as arch_gov
+from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT
+from mindie_agent.sim.prediction.frontend.gdn_call_builders import make_call
+from mindie_agent.sim.prediction.frontend.recurrent_linear_geometry import (
+    CONV,
+    GATING,
+    GDN_RECURRENT_RECIPE,
+)
+from mindie_agent.sim.prediction.frontend.sparse_builders import BF16_V2_RECIPE
+from mindie_agent.sim.prediction.operators.linear_attention.leaf import LINEAR_ATTENTION_DESCRIPTOR
+from mindie_agent.sim.prediction.operators.sparse_indexer import leaf as indexer_leaf
 from mindie_agent.sim.schema.common import ModelingError
 from scripts.ci.sim import _arch_governance_runtime as runtime_checks
-import scripts.ci.sim.check_arch_governance as arch_gov
+from scripts.ci.sim import check_template_provenance
 
 pytestmark = pytest.mark.tier0
 
@@ -52,11 +54,12 @@ INDEXER_HEAD_DIM = 128
 INDEXER_COMPRESSION = 4
 
 
+@pytest.mark.case_timeout(45)
 def test_real_repository_passes_arch_governance_gate():
     real_all = arch_gov.scan_repository(REPO_ROOT)
     assert arch_gov.filter_allowlisted(real_all) == ()
     assert not any(
-        len(v.path.parts) == 5 and v.path.parts[:3] == ("mindie_sim", "prediction", "operators")
+        len(v.path.parts) == 6 and v.path.parts[:4] == ("mindie_agent", "sim", "prediction", "operators")
         for v in real_all
     )
 
@@ -65,7 +68,7 @@ def test_arch_governance_rules_ag001_through_ag005_and_differential_mode(tmp_pat
     (tmp_path / "configs" / "models").mkdir(parents=True)
     (tmp_path / "configs" / "models" / "qwen3.5-35b-a3b.json").write_text("{}", encoding="utf-8")
 
-    pkg = tmp_path / "mindie_sim" / "prediction"
+    pkg = tmp_path / "mindie_agent" / "sim" / "prediction"
     fam = pkg / "operators" / "demo"
     fam.mkdir(parents=True)
     (pkg / "bad_arch22.py").write_text("X = 1\n", encoding="utf-8")
@@ -75,12 +78,12 @@ def test_arch_governance_rules_ag001_through_ag005_and_differential_mode(tmp_pat
     (fam / "arch22.py").write_text('"""Missing abi and sources."""\nVAL = 1\n', encoding="utf-8")
     (pkg / "bad_caller.py").write_text(
         "import importlib\n"
-        "from mindie_sim.prediction.operators.demo import arch22\n"
-        "from mindie_sim.prediction.operators import demo as d\n"
+        "from mindie_agent.sim.prediction.operators.demo import arch22\n"
+        "from mindie_agent.sim.prediction.operators import demo as d\n"
         "def f(ctx):\n"
         "    _ = d.arch22\n"
         "    _ = getattr(d, 'arch35')\n"
-        "    importlib.import_module('mindie_sim.prediction.operators.demo.arch22')\n"
+        "    importlib.import_module('mindie_agent.sim.prediction.operators.demo.arch22')\n"
         "    if 'mte2_aic_dram' in ctx.service_modes:\n"
         "        return 1\n"
         "    if ctx.service_modes.get('mte2_aiv_dram'):\n"
@@ -104,34 +107,34 @@ def test_arch_governance_rules_ag001_through_ag005_and_differential_mode(tmp_pat
         rules_by_file.setdefault(item.path.as_posix(), set()).add(item.rule)
 
     assert "configs/models/qwen3.5-35b-a3b.json" not in rules_by_file
-    assert "mindie_sim/prediction/good_caller.py" not in rules_by_file
-    assert "AG001" in rules_by_file["mindie_sim/prediction/bad_arch22.py"]
-    assert "AG002" in rules_by_file["mindie_sim/prediction/operators/demo/__init__.py"]
-    assert "AG005" in rules_by_file["mindie_sim/prediction/operators/demo/arch22.py"]
-    assert {"AG002", "AG003", "AG004"} <= rules_by_file["mindie_sim/prediction/bad_caller.py"]
+    assert "mindie_agent/sim/prediction/good_caller.py" not in rules_by_file
+    assert "AG001" in rules_by_file["mindie_agent/sim/prediction/bad_arch22.py"]
+    assert "AG002" in rules_by_file["mindie_agent/sim/prediction/operators/demo/__init__.py"]
+    assert "AG005" in rules_by_file["mindie_agent/sim/prediction/operators/demo/arch22.py"]
+    assert {"AG002", "AG003", "AG004"} <= rules_by_file["mindie_agent/sim/prediction/bad_caller.py"]
 
     delta = arch_gov.new_violations(found, found)
     assert len(delta) > 0
     assert all(
-        v.path.as_posix().startswith("mindie_sim/prediction/operators/demo/")
+        v.path.as_posix().startswith("mindie_agent/sim/prediction/operators/demo/")
         for v in delta
     )
 
 
 def test_arch_governance_tightened_loopholes(tmp_path):
-    pkg = tmp_path / "mindie_sim" / "prediction"
+    pkg = tmp_path / "mindie_agent" / "sim" / "prediction"
     fam = pkg / "operators" / "demo"
     fam.mkdir(parents=True)
     # Owning family __init__.py static absolute import is allowed; aliased __all__ re-export is rejected.
     (fam / "__init__.py").write_text(
-        "import mindie_sim.prediction.operators.demo.arch22 as engine\n"
+        "import mindie_agent.sim.prediction.operators.demo.arch22 as engine\n"
         "__all__ = ['engine']\n",
         encoding="utf-8",
     )
     # AG005 loopholes: comment (not docstring) Upstream-ABI, bare AnnAssign STRATEGY, 7-char SHA.
     (fam / "arch22.py").write_text(
         "# Upstream-ABI: fake_comment_abi\n"
-        "from mindie_sim.schema.datapath import SourceRef\n"
+        "from mindie_agent.sim.schema.datapath import SourceRef\n"
         "STRATEGY: object\n"
         "SOURCES = (\n"
         "    SourceRef('cann/ops-transformer', '2d3f4f6', 'a/b.cpp', '0' * 64),\n"
@@ -161,19 +164,19 @@ def test_arch_governance_tightened_loopholes(tmp_path):
     for item in found:
         by_file.setdefault(item.path.as_posix(), []).append(item)
 
-    init_msgs = [v.message for v in by_file.get("mindie_sim/prediction/operators/demo/__init__.py", ())]
+    init_msgs = [v.message for v in by_file.get("mindie_agent/sim/prediction/operators/demo/__init__.py", ())]
     assert any("must not re-export leaf 'engine'" in m for m in init_msgs)
     assert not any("forbidden leaf access" in m for m in init_msgs)
 
-    leaf_msgs = [v.message for v in by_file.get("mindie_sim/prediction/operators/demo/arch22.py", ())]
+    leaf_msgs = [v.message for v in by_file.get("mindie_agent/sim/prediction/operators/demo/arch22.py", ())]
     assert any("module docstring" in m for m in leaf_msgs)
     assert any("STRATEGY" in m for m in leaf_msgs)
     assert any("malformed SourceRef" in m or "SourceRef must statically" in m for m in leaf_msgs)
 
-    kw_rules = {v.rule for v in by_file.get("mindie_sim/prediction/operators/class/arch22.py", ())}
+    kw_rules = {v.rule for v in by_file.get("mindie_agent/sim/prediction/operators/class/arch22.py", ())}
     assert "AG001" in kw_rules
 
-    sniff_rules = {v.rule for v in by_file.get("mindie_sim/prediction/subscript_sniff.py", ())}
+    sniff_rules = {v.rule for v in by_file.get("mindie_agent/sim/prediction/subscript_sniff.py", ())}
     assert {"AG003", "AG004"} <= sniff_rules
 
     # Valid leaf scanned with --refs-root pointing at a directory lacking the repo must emit AG005.
@@ -181,7 +184,7 @@ def test_arch_governance_tightened_loopholes(tmp_path):
     valid_rev = "b" * 40
     (fam / "arch22.py").write_text(
         '"""Valid leaf.\n\nUpstream-ABI: aclnnDemo\n"""\n'
-        "from mindie_sim.schema.datapath import SourceRef\n"
+        "from mindie_agent.sim.schema.datapath import SourceRef\n"
         "STRATEGY = object()\n"
         f"SOURCES = (SourceRef('cann/missing-repo', '{valid_rev}', 'src/a.cpp', '{valid_sha}'),)\n",
         encoding="utf-8",
@@ -228,11 +231,11 @@ def test_arch_governance_repo_map_overrides_refs_root_and_validates_sha(tmp_path
     monkeypatch.setattr(arch_gov.subprocess, "run", fake_run)
 
     proj = tmp_path / "proj"
-    fam = proj / "mindie_sim" / "prediction" / "operators" / "demo"
+    fam = proj / "mindie_agent" / "sim" / "prediction" / "operators" / "demo"
     fam.mkdir(parents=True)
     (fam / "arch35.py").write_text(
         '"""Demo leaf.\n\nUpstream-ABI: aclnnDemo\n"""\n'
-        "from mindie_sim.schema.datapath import SourceRef\n"
+        "from mindie_agent.sim.schema.datapath import SourceRef\n"
         "STRATEGY = object()\n"
         f"SOURCES = (SourceRef('org/custom-sibling', '{rev}', 'pkg/kernel.py', '{sha}'),)\n",
         encoding="utf-8",
@@ -254,7 +257,7 @@ def test_arch_governance_repo_map_overrides_refs_root_and_validates_sha(tmp_path
     bad_sha = "d" * 64
     (fam / "arch35.py").write_text(
         '"""Demo leaf.\n\nUpstream-ABI: aclnnDemo\n"""\n'
-        "from mindie_sim.schema.datapath import SourceRef\n"
+        "from mindie_agent.sim.schema.datapath import SourceRef\n"
         "STRATEGY = object()\n"
         f"SOURCES = (SourceRef('org/custom-sibling', '{rev}', 'pkg/kernel.py', '{bad_sha}'),)\n",
         encoding="utf-8",
@@ -267,7 +270,7 @@ def test_arch_governance_repo_map_overrides_refs_root_and_validates_sha(tmp_path
     tree_rev = "e" * 40
     (fam / "arch35.py").write_text(
         '"""Demo leaf.\n\nUpstream-ABI: aclnnDemo\n"""\n'
-        "from mindie_sim.schema.datapath import SourceRef\n"
+        "from mindie_agent.sim.schema.datapath import SourceRef\n"
         "STRATEGY = object()\n"
         f"SOURCES = (SourceRef('org/custom-sibling', '{tree_rev}', 'pkg/kernel.py', '{sha}'),"
         f" SourceRef('org/custom-sibling', '{rev}', 'pkg', '{sha}'))\n",
@@ -280,87 +283,110 @@ def test_arch_governance_repo_map_overrides_refs_root_and_validates_sha(tmp_path
     assert any(v.rule == "AG005" and "not a git blob" in v.message for v in bad_types)
 
 
-def test_governance_checks_live_recipe_and_implementation_ownership(monkeypatch):
+def test_governance_checks_live_recipe_and_implementation_ownership():
     assert runtime_checks.verify_ag006_ownership() == ()
-    book = recipe_book_from_mapping({})
-    book.recipes[bf16_lightning.RECIPE] = PlannedRecipe(lambda op, geometry: None)
-    monkeypatch.setattr(recipe_book_mod, "recipe_book_from_mapping", lambda raw, **kw: book)
 
-    name = bf16_lightning.IMPLEMENTATION
-    entry = implementation_registry.IMPLEMENTATIONS[name]
-    monkeypatch.setitem(implementation_registry.IMPLEMENTATIONS, name, replace(
-        entry, module='mindie_agent.sim.prediction.family_causal_conv',
-    ))
-    decode_recipes = gdn_decode.recipes()
-    monkeypatch.setattr(gdn_decode, "recipes", lambda: {
-        **decode_recipes, "unowned_decode_recipe": decode_recipes[gdn_decode.CONV],
-    })
 
-    findings = runtime_checks.verify_ag006_ownership()
+def test_template_provenance_resolves_declared_cann_symbols_statically(tmp_path):
+    symbols = tmp_path / "mindie_agent/contracts/abi_registry/symbols.py"
+    symbols.parent.mkdir(parents=True)
+    symbols.write_text('MlaProlog: Final = "aclnnMlaProlog"\nraise RuntimeError("do not import")\n', encoding="utf-8")
+    catalog = tmp_path / "mindie_agent/sim/templates/catalog.py"
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text(
+        "from mindie_agent.contracts.abi_registry import symbols as cann_symbols\n"
+        "TemplateSourceRef('repo', 'revision', 'file', 'digest', cann_symbols.MlaProlog, (1, 1))\n"
+        "TemplateSourceRef('repo', 'revision', 'file', 'digest', cann_symbols.Unknown, (1, 1))\n",
+        encoding="utf-8",
+    )
+    refs, violations = check_template_provenance._ast_references(tmp_path)
+    assert [ref["symbol"] for _, ref in refs] == ["aclnnMlaProlog"]
+    assert violations == [
+        check_template_provenance.Violation(
+            "mindie_agent/sim/templates/catalog.py:3", "invalid_static_source_ref:unknown_cann_symbol:Unknown",
+        ),
+    ]
+
+
+def test_governance_checks_registered_implementation_ids_and_kernel_family():
+    registry = DefaultLeafFamilyRegistry()
+    indexer = registry.descriptor_for_family("sparse_indexer").value
+    wrong_owner = registry.descriptor_for_family("linear_attention").value.kernel
+    bad_id = " bad_implementation_id "
+    invalid = replace(indexer, kernel=wrong_owner, owned_implementation_ids=frozenset({bad_id}))
+    findings = runtime_checks._check_leaf_ownership(DefaultLeafFamilyRegistry((invalid,)))
     assert {item.fingerprint for item in findings} == {
-        f"AG006:recipe:{bf16_lightning.RECIPE}",
-        f"AG006:implementation:{name}",
-        "AG006:implementation:vllm_ascend_gdn_decode:unowned_decode_recipe",
+        "AG006:family:sparse_indexer:builder",
+        f"AG006:implementation:{bad_id}",
     }
 
 
 def test_composed_decode_dispatches_recurrence_inside_linear_attention():
-    book, graph, geometry = runtime_checks._gdn_decode_probe()
-    op, = (op for op in graph if op.recipe == gdn_recurrent.IMPLEMENTATION)
-    modules = runtime_checks._dispatched_builder_modules(book, op, geometry, gdn_decode.build)
-    assert len(modules) == 1
-    assert modules[0].startswith('mindie_agent.sim.prediction.operators.linear_attention.')
+    registry = DefaultLeafFamilyRegistry()
+    spine, environment, kernels = runtime_checks._gdn_decode_probe(registry)
+    op, = (op for recipe, op in kernels if recipe == GDN_RECURRENT_RECIPE)
+    program, modules = runtime_checks._observe_leaf_program(spine, op, environment.hardware)
+    assert op.validate_executable_abi().abi_available is True
+    assert program.family == "linear_attention"
+    assert program.implementation_id == "ascend_gdn_decode"
+    assert len(modules) >= 2
+    assert all(module == "mindie_agent.sim.prediction.operators.linear_attention.leaf" for module in modules)
 
 
-def test_governance_rejects_external_gdn_dispatch_callback(monkeypatch):
-    book, graph, geometry = runtime_checks._gdn_decode_probe()
-    op, = (op for op in graph if op.recipe == gdn_decode.GATING)
-    original = gdn_decode._BUILDERS[op.recipe]
-    calls = []
+def test_governance_rejects_external_gdn_dispatch_callback():
+    class ExternalGdnKernel:
+        def build_program(self, op, hw):
+            return LINEAR_ATTENTION_DESCRIPTOR.kernel.build_program(op, hw)
 
-    @wraps(original)
-    def external_builder(op, geometry):
-        calls.append(op.op_id)
-        return original(op, geometry)
-
-    monkeypatch.setitem(gdn_decode._BUILDERS, op.recipe, external_builder)
-    book.prepare(op, geometry)
-    assert calls == [op.op_id]
-    findings = runtime_checks.verify_ag006_ownership()
+    descriptor = replace(LINEAR_ATTENTION_DESCRIPTOR, kernel=ExternalGdnKernel())
+    findings = runtime_checks._check_leaf_ownership(DefaultLeafFamilyRegistry((descriptor,)))
     assert any(
-        item.rule == "AG006" and item.fingerprint == f"AG006:dispatcher:gdn_decode:{op.recipe}"
+        item.rule == "AG006" and item.fingerprint == "AG006:family:linear_attention:builder"
         and __name__ in item.message
         for item in findings
     )
 
 
-def test_governance_rejects_external_implementation_recipe_builder(monkeypatch):
-    def external_builder(op, geometry):
-        return bf16_lightning._build(op, geometry)
+def test_governance_rejects_unowned_gdn_recipe():
+    registry = DefaultLeafFamilyRegistry()
+    _, _, kernels = runtime_checks._gdn_decode_probe(registry)
+    op, = (op for recipe, op in kernels if recipe == GDN_RECURRENT_RECIPE)
+    descriptor = replace(LINEAR_ATTENTION_DESCRIPTOR, owned_implementation_ids=frozenset({"gdn_prefill_arch35"}))
+    incomplete = DefaultLeafFamilyRegistry((descriptor,))
+    assert op.abi_binding.implementation_id not in incomplete.owned_implementation_ids
+    with pytest.raises(ValueError, match="ascend_gdn_decode"):
+        incomplete.lookup(op)
 
-    monkeypatch.setattr(bf16_lightning, "recipes", lambda: {
-        bf16_lightning.RECIPE: PlannedRecipe(external_builder),
-    })
-    findings = runtime_checks.verify_ag006_ownership()
+
+def test_governance_rejects_external_implementation_recipe_builder(monkeypatch):
+    original = indexer_leaf.SparseIndexerLeaf.build_program
+
+    @wraps(original)
+    def external_builder(self, op, hw):
+        return original(self, op, hw)
+
+    monkeypatch.setattr(indexer_leaf.SparseIndexerLeaf, "build_program", external_builder)
+    registry = DefaultLeafFamilyRegistry((indexer_leaf.SPARSE_INDEXER_LEAF,))
+    findings = runtime_checks._check_leaf_ownership(registry)
     assert any(
-        item.rule == "AG006" and item.fingerprint ==
-        f"AG006:implementation:{bf16_lightning.IMPLEMENTATION}:{bf16_lightning.RECIPE}:builder"
+        item.rule == "AG006" and item.fingerprint == "AG006:family:sparse_indexer:builder"
+        and __name__ in item.message
         for item in findings
     )
 
 
 def test_governance_observes_indexer_builder_used_by_dispatch(monkeypatch):
-    published = bf16_lightning.recipes()
-    original = bf16_lightning._build
+    original = indexer_leaf._program
 
-    def external_builder(op, geometry):
-        return original(op, geometry)
+    @wraps(original)
+    def external_builder(*args, **kwargs):
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(bf16_lightning, "recipes", lambda: published)
-    monkeypatch.setattr(bf16_lightning, "_build", external_builder)
-    findings = runtime_checks.verify_ag006_ownership()
+    monkeypatch.setattr(indexer_leaf, "_program", external_builder)
+    registry = DefaultLeafFamilyRegistry()
+    findings = runtime_checks._verify_live_dispatch(registry)
     assert any(
-        item.rule == "AG006" and item.fingerprint == f"AG006:dispatch:{bf16_lightning.RECIPE}"
+        item.rule == "AG006" and item.fingerprint == f"AG006:dispatch:{BF16_V2_RECIPE}"
         and __name__ in item.message
         for item in findings
     )
@@ -368,6 +394,9 @@ def test_governance_observes_indexer_builder_used_by_dispatch(monkeypatch):
 
 def test_strict_gate_checks_runtime_with_and_without_differential_base(monkeypatch):
     monkeypatch.setattr(arch_gov, "scan_repository", lambda *args, **kwargs: ())
+    # The synthetic runtime violation must be the sole cause of a strict failure.
+    monkeypatch.setattr(arch_gov, "check_ag012", lambda root: ())
+    monkeypatch.setattr(arch_gov, "audit_ag021", lambda root: ())
     monkeypatch.setattr(arch_gov, "scan_runtime", lambda root: (
         arch_gov.Violation("AG006", PurePosixPath("recipes.py"), 1, "AG006:recipe:test", "invalid owner"),
     ))
@@ -377,7 +406,7 @@ def test_strict_gate_checks_runtime_with_and_without_differential_base(monkeypat
 
 
 def test_governance_rejects_heuristic_identifiers_in_nested_operator_modules(tmp_path):
-    operators = tmp_path / "mindie_sim" / "prediction" / "operators"
+    operators = tmp_path / "mindie_agent" / "sim" / "prediction" / "operators"
     family = operators / "demo"
     nested = family / "planner"
     nested.mkdir(parents=True)
@@ -434,57 +463,61 @@ def test_discrimination_checks_fixed_context_and_real_cache_byte_ledgers(monkeyp
     )
 
 
+@pytest.mark.case_timeout(45)
 def test_discrimination_rejects_uniform_indexer_qk_flop_discount(monkeypatch):
-    original = bf16_lightning.make_op
+    original = indexer_leaf._score
 
-    def discounted_op(**kwargs):
-        op = original(**kwargs)
-        flops = 0.5 * op.flops
-        return replace(op, flops=flops, matrix_flops=(("bf16", flops),))
+    def discounted_work(*args):
+        stages, memory, useful_flops = original(*args)
+        return stages, memory, tuple((dtype, 0.5 * flops) for dtype, flops in useful_flops)
 
-    monkeypatch.setattr(bf16_lightning, "make_op", discounted_op)
-    assert arch_gov.verify_ag007_discrimination() == (
+    monkeypatch.setattr(indexer_leaf, "_score", discounted_work)
+    expected = (
         "BF16 indexer QK FLOPs for q=1, context=1024 must be 262144, got 131072",
         "BF16 indexer QK FLOPs for q=2, context=1024 must be 524288, got 262144",
     )
+    assert arch_gov.verify_ag007_discrimination() == expected
     findings = runtime_checks.scan_runtime(REPO_ROOT)
-    assert [item.rule for item in findings] == ["AG007", "AG007"]
+    assert tuple(item.fingerprint for item in findings if item.rule == "AG007") == tuple(
+        f"AG007:{message}" for message in expected
+    )
 
 
 def test_lightning_defaults_execute_through_the_sparse_indexer_owner():
     query_tokens, context_tokens = 2, 1024
-    op = bf16_lightning.make_op(
-        query_rows=query_tokens, context=context_tokens, heads=INDEXER_HEADS,
-        head_dim=INDEXER_HEAD_DIM, compression=INDEXER_COMPRESSION, phase="decode",
-    )
-    assert builtin_family_registry().lookup(op).name == "sparse_indexer"
-    prepared, plan = recipe_book_from_mapping({}).prepare(op, Geometry(1, {"vector": 2}))
+    registry = DefaultLeafFamilyRegistry()
+    assert runtime_checks._verify_live_dispatch(registry) == []
     pairs = sum((context_tokens + row + 1) // INDEXER_COMPRESSION for row in range(query_tokens))
-    assert prepared.flops == plan.work.matrix["bf16"] == 2 * pairs * INDEXER_HEADS * INDEXER_HEAD_DIM
+    assert runtime_checks._indexer_query_probe()(query_tokens, context_tokens) == (
+        2 * pairs * INDEXER_HEADS * INDEXER_HEAD_DIM
+    )
 
 
-@pytest.mark.parametrize("recipe_id", (gdn_decode.CONV, gdn_decode.GATING))
-def test_decode_kernel_requires_explicit_binding_then_uses_the_linear_attention_owner(recipe_id):
-    parsed, _, ops = gdn_decode_source_case((1,))
-    op = next(op for op in ops if op.recipe == recipe_id)
-    assert op.plan_required
-    assert builtin_family_registry().lookup(op).name == "linear_attention"
+@pytest.mark.parametrize(("recipe_id", "family", "implementation"), (
+    (CONV, "causal_conv", CONV),
+    (GATING, "vector", "fused_gdn_gating_kernel"),
+))
+def test_decode_kernel_requires_executable_abi_and_uses_registered_leaf(recipe_id, family, implementation):
+    registry = DefaultLeafFamilyRegistry()
+    spine, environment, kernels = runtime_checks._gdn_decode_probe(registry)
+    op, = (op for recipe, op in kernels if recipe == recipe_id)
+    abi = op.validate_executable_abi()
+    assert abi.abi_available is True
+    assert abi.implementation_id == implementation
+    unbound = replace(op, abi_binding=replace(abi, abi_available=False))
+    with pytest.raises(ValueError, match=f"^executable_abi_unavailable:{implementation}$"):
+        spine.lower_kernel(unbound, environment.hardware)
 
-    unbound = recipe_book_from_mapping({})
-    with pytest.raises(ModelingError, match=f"^source_plan_binding_required:{recipe_id}$"):
-        unbound.select(op)
-
-    geometry = Geometry.from_devices(parsed.machine.dies)
-    _, plan = recipe_book_from_mapping(parsed.runtime.kernels).prepare(op, geometry)
-    expected = gdn_decode.build(op, geometry)
-    assert plan.work == expected.work
-    assert plan.metadata == expected.metadata
-    assert plan.work.resources["hbm"] > 0
+    program = spine.lower_kernel(op, environment.hardware).source
+    assert program.family == family
+    assert program.implementation_id == implementation
+    assert program.lineage.aclnn_symbol == abi.aclnn_symbol
+    assert program.total_work.hbm_read_bytes + program.total_work.hbm_write_bytes > 0
 
 
 def test_ag006_and_ag008_block_flat_builders_parallel_concepts_shards_and_bypass_kwargs(tmp_path):
     proj = tmp_path / "repo"
-    pred = proj / "mindie_sim" / "prediction"
+    pred = proj / "mindie_agent" / "sim" / "prediction"
     ops = pred / "operators" / "demo"
     ops.mkdir(parents=True)
     (pred / "__init__.py").write_text("", encoding="utf-8")
@@ -511,7 +544,7 @@ def test_ag006_and_ag008_block_flat_builders_parallel_concepts_shards_and_bypass
 
 def test_ag008_flat_prediction_ratchet_and_operator_package_fanout(tmp_path):
     proj = tmp_path / "repo"
-    pred = proj / "mindie_sim" / "prediction"
+    pred = proj / "mindie_agent" / "sim" / "prediction"
     ops = pred / "operators" / "bloated"
     ops.mkdir(parents=True)
     for idx in range(arch_gov.MAX_FLAT_PREDICTION_MODULES + 1):
@@ -526,7 +559,7 @@ def test_ag008_flat_prediction_ratchet_and_operator_package_fanout(tmp_path):
 
 def test_ag009_blocks_silent_physical_defaults_and_allows_none_overrides_and_custom_hw(tmp_path):
     proj = tmp_path / "repo"
-    pred = proj / "mindie_sim" / "prediction"
+    pred = proj / "mindie_agent" / "sim" / "prediction"
     pred.mkdir(parents=True)
     (pred / "bad_defaults.py").write_text(
         "DEFAULT_AIC_CORES = 32\n"
@@ -543,18 +576,18 @@ def test_ag009_blocks_silent_physical_defaults_and_allows_none_overrides_and_cus
         "    return (cores or 0, clock_hz or 0.0, aiv)\n",
         encoding="utf-8",
     )
-    (proj / "mindie_sim" / "custom_hardware_custom.py").write_text(
+    (proj / "mindie_agent" / "sim" / "custom_hardware_custom.py").write_text(
         "DEFAULT_AIC_CORES = 32\ndef derive(aic_count: int = 36):\n    return aic_count\n",
         encoding="utf-8",
     )
-    (proj / "mindie_sim" / "hardware_derivation.py").write_text(
+    (proj / "mindie_agent" / "sim" / "hardware_derivation.py").write_text(
         "def derive(clock_hz: float = 1.65e9):\n    return clock_hz\n",
         encoding="utf-8",
     )
     findings = [v for v in arch_gov.scan_repository(proj) if v.rule == "AG009"]
     files = {v.path.as_posix() for v in findings}
     fps = {v.fingerprint for v in findings}
-    assert files == {"mindie_sim/prediction/bad_defaults.py"}
+    assert files == {"mindie_agent/sim/prediction/bad_defaults.py"}
     assert any("fallback_const" in fp and "DEFAULT_AIC_CORES" in fp for fp in fps)
     assert any("fallback_const" in fp and "_DEFAULT_VECTOR_CLOCK_HZ" in fp for fp in fps)
     assert any("fallback_fn" in fp and "default_hierarchy" in fp for fp in fps)
@@ -567,41 +600,41 @@ def test_ag009_blocks_silent_physical_defaults_and_allows_none_overrides_and_cus
 def test_ag010_enforces_unidirectional_layer_dag_and_ignores_type_checking(tmp_path):
     proj = tmp_path / "repo"
     for rel, code in (
-        ("mindie_sim/schema/bad_l0.py", 'from mindie_agent.sim.backends import ascend\n'),
-        ("mindie_sim/primitives/bad_l1.py", 'from mindie_agent.sim.prediction.runtime import engine\n'),
-        ("mindie_sim/prediction/runtime/bad_l2.py", 'from mindie_agent.sim.prediction.operators import attention\n'),
-        ("mindie_sim/prediction/operators/demo/bad_l3.py", "from mindie_sim import compose\n"),
+        ("mindie_agent/sim/schema/bad_l0.py", 'from mindie_agent.sim.backends import ascend\n'),
+        ("mindie_agent/sim/primitives/bad_l1.py", 'from mindie_agent.sim.prediction.runtime import engine\n'),
+        ("mindie_agent/sim/prediction/runtime/bad_l2.py", 'from mindie_agent.sim.prediction.operators import attention\n'),
+        ("mindie_agent/sim/prediction/operators/demo/bad_l3.py", "from mindie_agent.sim import compose\n"),
         (
-            "mindie_sim/prediction/runtime/clean_l2.py",
+            "mindie_agent/sim/prediction/runtime/clean_l2.py",
             "from typing import TYPE_CHECKING\n"
-            "from mindie_sim.schema import hardware\n"
-            "if TYPE_CHECKING:\n    from mindie_sim import compose\n",
+            "from mindie_agent.sim.schema import hardware\n"
+            "if TYPE_CHECKING:\n    from mindie_agent.sim import compose\n",
         ),
-        ("mindie_sim/compose.py", 'from mindie_agent.sim.prediction.operators import demo\n'),
+        ("mindie_agent/sim/compose.py", 'from mindie_agent.sim.prediction.operators import demo\n'),
     ):
         target = proj / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(code, encoding="utf-8")
     ag010 = [v for v in arch_gov.scan_repository(proj) if v.rule == "AG010"]
     assert {v.path.as_posix() for v in ag010} == {
-        "mindie_sim/schema/bad_l0.py",
-        "mindie_sim/primitives/bad_l1.py",
-        "mindie_sim/prediction/runtime/bad_l2.py",
-        "mindie_sim/prediction/operators/demo/bad_l3.py",
+        "mindie_agent/sim/schema/bad_l0.py",
+        "mindie_agent/sim/primitives/bad_l1.py",
+        "mindie_agent/sim/prediction/runtime/bad_l2.py",
+        "mindie_agent/sim/prediction/operators/demo/bad_l3.py",
     }
 
 
 def test_ag008_blocks_expanded_shards_private_overflow_singletons_and_allows_arch40(tmp_path):
     proj = tmp_path / "repo"
-    pred = proj / "mindie_sim" / "prediction"
+    pred = proj / "mindie_agent" / "sim" / "prediction"
     ops = pred / "operators" / "demo"
-    onb = proj / "mindie_sim" / "onboarding"
+    onb = proj / "mindie_agent" / "sim" / "onboarding"
     ops.mkdir(parents=True)
     onb.mkdir(parents=True)
     valid_rev, valid_sha = "a" * 40, "b" * 64
     (ops / "arch40.py").write_text(
         '"""Future ISA leaf.\n\nUpstream-ABI: aclnnDemoV40\n"""\n'
-        "from mindie_sim.schema.datapath import SourceRef\n"
+        "from mindie_agent.sim.schema.datapath import SourceRef\n"
         "STRATEGY = object()\n"
         f"SOURCES = (SourceRef('cann/ops', '{valid_rev}', 'src/v40.cpp', '{valid_sha}'),)\n",
         encoding="utf-8",
@@ -618,48 +651,61 @@ def test_ag008_blocks_expanded_shards_private_overflow_singletons_and_allows_arc
     fps = {v.fingerprint for v in findings}
     assert any(v.rule == "AG001" and v.path.as_posix().endswith("bad_arch40.py") for v in findings)
     assert any(v.rule == "AG002" and v.path.as_posix().endswith("leaf_sneak.py") for v in findings)
-    assert "AG008:shard_file:mindie_sim/prediction/x_shard.py" in fps
-    assert "AG008:shard_file:mindie_sim/prediction/x_copy.py" in fps
-    assert "AG008:private_shard_file:mindie_sim/prediction/_overflow.py" in fps
-    assert "AG008:duplicate_concept:mindie_sim/prediction/dup_singletons.py:Engine" in fps
-    assert "AG008:duplicate_concept:mindie_sim/prediction/dup_singletons.py:ParallelSpec" in fps
+    assert "AG008:shard_file:mindie_agent/sim/prediction/x_shard.py" in fps
+    assert "AG008:shard_file:mindie_agent/sim/prediction/x_copy.py" in fps
+    assert "AG008:private_shard_file:mindie_agent/sim/prediction/_overflow.py" in fps
+    assert "AG008:duplicate_concept:mindie_agent/sim/prediction/dup_singletons.py:Engine" in fps
+    assert "AG008:duplicate_concept:mindie_agent/sim/prediction/dup_singletons.py:ParallelSpec" in fps
     assert "AG008:onboarding_file_ceiling" in fps
 
 
 def test_ag011_catches_unreachable_operator_modules_and_verifies_live_engine_reachability(tmp_path):
     proj = tmp_path / "repo"
-    ops = proj / "mindie_sim" / "prediction" / "operators"
+    ops = proj / "mindie_agent" / "sim" / "prediction" / "operators"
     fam = ops / "demo"
     fam.mkdir(parents=True)
-    (ops / "registry.py").write_text('from mindie_agent.sim.prediction.operators.demo import wired\n', encoding="utf-8")
+    hub = proj / "mindie_agent" / "sim" / "hub"
+    hub.mkdir()
+    (hub / "leaf_registry.py").write_text(
+        'from mindie_agent.sim.prediction.operators.demo import wired\n', encoding="utf-8",
+    )
     (fam / "__init__.py").write_text("", encoding="utf-8")
     (fam / "wired.py").write_text("VALUE = 1\n", encoding="utf-8")
     (fam / "orphan.py").write_text("VALUE = 2\n", encoding="utf-8")
     ag011 = [v for v in arch_gov.scan_repository(proj) if v.rule == "AG011"]
-    assert [v.path.as_posix() for v in ag011] == ["mindie_sim/prediction/operators/demo/orphan.py"]
+    assert [v.path.as_posix() for v in ag011] == ["mindie_agent/sim/prediction/operators/demo/orphan.py"]
     assert runtime_checks.verify_ag011_engine_reachability() == ()
 
 
 def test_fail_closed_physical_defaults_across_geometry_memory_binding_loader_and_sealer(monkeypatch):
-    from types import SimpleNamespace
+
+    from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+    from mindie_agent.sim.ir.total_values import Slot
     from mindie_agent.sim.prediction import memory_traffic
-    from mindie_agent.sim.prediction.operators.causal_conv import native_causal_conv_spec as cc_spec
-    from mindie_agent.sim.prediction.operators.mx_quant_matrix import mxfp4_geometry
-    from mindie_agent.sim.prediction.program import RecipeContext
-    from mindie_agent.sim.primitives import loader as prim_loader, sealer as prim_sealer
+    from mindie_agent.sim.prediction.operators.matrix.dense_leaf import matrix_critical_tile_area
+    from mindie_agent.sim.prediction.program.binding import RecipeContext
+    from mindie_agent.sim.primitives import loader as prim_loader
+    from mindie_agent.sim.primitives import sealer as prim_sealer
     from mindie_agent.sim.schema.datapath import datapath_for_die
     from mindie_agent.sim.schema.hardware import Device
 
-    cfg = SimpleNamespace(rows=(128,), k=1024, n=4096)
-    with pytest.raises(ModelingError, match="mx_quant_requires_positive_cores"):
-        mxfp4_geometry.columns(cfg, 0)
-    assert mxfp4_geometry.owner_panel_bytes(cfg, 28) != mxfp4_geometry.owner_panel_bytes(cfg, 32)
-    assert mxfp4_geometry.owner_panel_bytes(cfg, 32) != mxfp4_geometry.owner_panel_bytes(cfg, 36)
+    arch = resolve_hardware_env("Ascend950DT_9582").microarch.value
+    with pytest.raises(ValueError, match="active_pipe_units_must_be_positive_int"):
+        arch.resolve_chip_rate(1.0, "per_aic", active_units=Slot.of(0))
 
-    op = cc_spec.make_op({"lengths": [8], "dim": 128, "width": 4, "dtype": "bf16"})
-    assert dict(op.metadata)["host_tiling"] is None
-    with pytest.raises(ModelingError):
-        cc_spec.host_tiling(op, Geometry(1, {"vector": 4}))
+    # The owner count changes the critical tile area without changing the matrix.
+    assert matrix_critical_tile_area(128, 4096, 128, 128, 28) > matrix_critical_tile_area(
+        128, 4096, 128, 128, 32,
+    )
+    assert matrix_critical_tile_area(128, 4096, 128, 128, 32) == matrix_critical_tile_area(
+        128, 4096, 128, 128, 36,
+    )
+
+    (op,) = make_call("conv_prefill", {"lengths": [8], "conv_width": 128, "kernel": 4, "input_dtype": "bf16"}).ops
+    spine, env, kernels = runtime_checks._gdn_decode_probe(DefaultLeafFamilyRegistry())
+    (conv,) = (kernel for recipe, kernel in kernels if recipe == CONV)
+    with pytest.raises(ValueError, match="causal_conv_requires_die_microarch"):
+        spine.lower_kernel(conv, replace(env.hardware, microarch=EMPTY_SLOT))
 
     with pytest.raises(ModelingError, match="machine_memory_hierarchy_missing"):
         memory_traffic.require_machine_memory_hierarchy(None)
@@ -689,14 +735,14 @@ def test_fail_closed_physical_defaults_across_geometry_memory_binding_loader_and
     base_spec = prim_sealer.load_sku_hardware_spec("Ascend950DT_9582")
     undeclared_spec = {
         **base_spec,
-        "link_bytes_per_s": None, "host_h2d_bytes_per_s": None,
-        "host_d2h_bytes_per_s": None, "host_rc_h2d_bytes_per_s": None,
-        "host_rc_d2h_bytes_per_s": None,
+        "link_bytes_per_s": EMPTY_SLOT, "host_h2d_bytes_per_s": EMPTY_SLOT,
+        "host_d2h_bytes_per_s": EMPTY_SLOT, "host_rc_h2d_bytes_per_s": EMPTY_SLOT,
+        "host_rc_d2h_bytes_per_s": EMPTY_SLOT,
     }
-    monkeypatch.setattr(prim_sealer, "load_sku_hardware_spec", lambda _sku: undeclared_spec)
+    monkeypatch.setattr(prim_sealer, "load_sku_hardware_spec", lambda _sku, *, profile=EMPTY_SLOT: undeclared_spec)
     sealed = prim_sealer.build_primitive_table_payload(
         sku="Ascend950DT_9582", cann_version="9.3.0",
-        endpoint_alias="ep-test", campaign_id="camp-test", raw_measurements=None,
+        endpoint_alias="ep-test", campaign_id="camp-test", raw_measurements={},
     )
     assert sealed["provenance"]["calibrated"] is False
     assert sealed["primitives"]["P20_host_dma_sync"]["status"] == "unmeasured"
@@ -710,7 +756,7 @@ def test_fail_closed_physical_defaults_across_geometry_memory_binding_loader_and
 
 def test_ag013_export_receipts_blocks_canned_prose_paths_targets_and_hybrid_labels(tmp_path):
     proj = tmp_path / "repo"
-    exp = proj / "mindie_sim" / "export"
+    exp = proj / "mindie_agent" / "sim" / "export"
     exp.mkdir(parents=True)
 
     # Failing fixtures covering all 4 new AG013 export receipt rules (including split strings & renamed tables).
@@ -741,7 +787,7 @@ def test_ag013_export_receipts_blocks_canned_prose_paths_targets_and_hybrid_labe
     # Clean passing fixture: factual measurements, verified SourceRef, token-alias table, arch-isolated labels.
     valid_rev, valid_sha = "a" * 40, "b" * 64
     (exp / "clean_receipts.py").write_text(
-        'from mindie_sim.schema.datapath import SourceRef\n'
+        'from mindie_agent.sim.schema.datapath import SourceRef\n'
         '_TOKEN_ALIASES = {"gemm": ("matmul", "mm")}\n'
         f'REF = SourceRef(repository="vllm-ascend", revision="{valid_rev}", '
         f'relative_path="vllm_ascend/ops/linear.py", source_sha256="{valid_sha}")\n'
@@ -755,7 +801,7 @@ def test_ag013_export_receipts_blocks_canned_prose_paths_targets_and_hybrid_labe
     )
 
     findings = [v for v in arch_gov.scan_repository(proj) if v.rule == "AG013"]
-    assert {v.path.as_posix() for v in findings} == {"mindie_sim/export/bad_prose.py"}
+    assert {v.path.as_posix() for v in findings} == {"mindie_agent/sim/export/bad_prose.py"}
     fps = {v.fingerprint for v in findings}
     assert any("export_percent_target" in fp for fp in fps)
     assert any("export_source_path_guess" in fp for fp in fps)
@@ -768,7 +814,7 @@ def test_ag014_default_on_strict_catches_model_branches_and_allows_non_model_loc
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
     proj = tmp_path / "repo"
-    pred = proj / "mindie_sim" / "prediction"
+    pred = proj / "mindie_agent" / "sim" / "prediction"
     pred.mkdir(parents=True)
 
     # Positive cases: real model-name tokens and model identity comparisons MUST fail by default.
@@ -786,7 +832,12 @@ def test_ag014_default_on_strict_catches_model_branches_and_allows_non_model_loc
         '        return 5\n'
         '    if model.name == "deepseek_mtp":\n'
         '        return 6\n'
-        '    return 0\n',
+        '    return 0\n'
+        'class Planner:\n'
+        '    async def select(self, model_name: str) -> bool:\n'
+        '        def nested() -> bool:\n'
+        '            return model_name == "lumen-dense"\n'
+        '        return nested()\n',
         encoding="utf-8",
     )
 
@@ -811,11 +862,11 @@ def test_ag014_default_on_strict_catches_model_branches_and_allows_non_model_loc
 
     # Default scan_repository() enforces AG014 unconditionally (include_ag014=True by default).
     findings = [v for v in arch_gov.scan_repository(proj) if v.rule == "AG014"]
-    assert {v.path.as_posix() for v in findings} == {"mindie_sim/prediction/bad_model_branches.py"}
+    assert {v.path.as_posix() for v in findings} == {"mindie_agent/sim/prediction/bad_model_branches.py"}
     fps = {v.fingerprint for v in findings}
     for expected_tok in (
         "aurora-dense-gqa", "zephyr-moe", "nova-hybrid", "unseen-v1",
-        "deepseek", "qwen", "gemma4", "minimax_m3", "step5", "deepseek_mtp",
+        "deepseek", "qwen", "gemma4", "minimax_m3", "step5", "deepseek_mtp", "lumen-dense",
     ):
         assert any(expected_tok in fp for fp in fps), f"missing AG014 catch for {expected_tok!r}: {fps}"
 
@@ -849,12 +900,12 @@ def test_ag014_hardened_ast_edges_base_non_waiver_and_manifest_top_level(
     import json
 
     proj = tmp_path / "repo"
-    pred = proj / "mindie_sim" / "prediction"
+    pred = proj / "mindie_agent" / "sim" / "prediction"
     pred.mkdir(parents=True)
 
     (pred / "tricky_evasions.py").write_text(
         'import re\n'
-        'from mindie_sim.schema.model import ModelSpec as MS\n'
+        'from mindie_agent.sim.schema.model import ModelSpec as MS\n'
         'T = {"qwen": 1}\n'
         'D = T\n'
         'R_KNOWN = re.compile("qwen")\n'
@@ -882,10 +933,12 @@ def test_ag014_hardened_ast_edges_base_non_waiver_and_manifest_top_level(
         'def check_path(parent: "ModelSpec", p: Path) -> bool:\n'
         '    reg = dict(_SEED)\n'
         '    reg["other"] = 2\n'
-        '    return parent.layers > 0 and p.parent.name == "configs" and bool(reg)\n',
+        '    return parent.layers > 0 and p.parent.name == "configs" and bool(reg)\n'
+        'def provenance(model_name: str):\n'
+        '    return schema.TemplateSourceRef(path=paths[model_name == "qwen"])\n',
         encoding="utf-8",
     )
-    manifest = proj / "mindie_sim" / "stacks" / "vllm_ascend" / "manifest.json"
+    manifest = proj / "mindie_agent" / "sim" / "_data" / "stacks" / "vllm_ascend.json"
     manifest.parent.mkdir(parents=True)
     manifest.write_text(
         json.dumps(
@@ -904,15 +957,15 @@ def test_ag014_hardened_ast_edges_base_non_waiver_and_manifest_top_level(
     for item in findings:
         by_file.setdefault(item.path.as_posix(), set()).add(item.fingerprint)
 
-    assert "mindie_sim/prediction/clean_edges.py" not in by_file
-    py_fps = by_file["mindie_sim/prediction/tricky_evasions.py"]
+    assert "mindie_agent/sim/prediction/clean_edges.py" not in by_file
+    py_fps = by_file["mindie_agent/sim/prediction/tricky_evasions.py"]
     for expected in (
         "falconforcausallm", "orcaforcausallm", "deepseek_mtp",
         "d:qwen", "qwen", "aurora", "zephyr",
     ):
         assert any(expected in fp for fp in py_fps), f"missing {expected!r}: {py_fps}"
 
-    manifest_fps = by_file["mindie_sim/stacks/vllm_ascend/manifest.json"]
+    manifest_fps = by_file["mindie_agent/sim/_data/stacks/vllm_ascend.json"]
     assert manifest_fps == {
         "AG014:manifest_top_models:supported_models",
         "AG014:manifest_top_models:unmerged_pr_models",
@@ -924,7 +977,7 @@ def test_ag014_hardened_ast_edges_base_non_waiver_and_manifest_top_level(
 
 def test_ag008_cohesive_pipeline_allows_long_shallow_function_but_blocks_unmarked_or_deep(tmp_path):
     proj = tmp_path / "repo"
-    pred = proj / "mindie_sim" / "prediction"
+    pred = proj / "mindie_agent" / "sim" / "prediction"
     pred.mkdir(parents=True)
     padding = "\n".join(f"x_{idx} = {idx}" for idx in range(1810))
     body = "\n".join(f"    v = v + {idx}" for idx in range(155))
@@ -956,18 +1009,18 @@ def test_ag008_cohesive_pipeline_allows_long_shallow_function_but_blocks_unmarke
     )
     findings = arch_gov.scan_repository(proj)
     fps = {item.fingerprint for item in findings if item.rule == "AG008"}
-    assert "AG008:fn_lines:mindie_sim/prediction/cohesive_mod.py:unmarked_long" in fps
-    assert "AG008:fn_lines:mindie_sim/prediction/cohesive_mod.py:marked_long" not in fps
-    assert "AG008:fn_depth:mindie_sim/prediction/cohesive_mod.py:marked_but_deep" in fps
+    assert "AG008:fn_lines:mindie_agent/sim/prediction/cohesive_mod.py:unmarked_long" in fps
+    assert "AG008:fn_lines:mindie_agent/sim/prediction/cohesive_mod.py:marked_long" not in fps
+    assert "AG008:fn_depth:mindie_agent/sim/prediction/cohesive_mod.py:marked_but_deep" in fps
 
 
 def test_ag018_export_import_firewall_blocks_static_lazy_relative_and_dynamic_imports(tmp_path):
     proj = tmp_path / "repo"
-    exp = proj / "mindie_sim" / "export"
+    exp = proj / "mindie_agent" / "sim" / "export"
     exp.mkdir(parents=True)
     (exp / "clean_view.py").write_text(
         '"""[Role] Pure read-only export view."""\n'
-        "from mindie_sim.prediction.results import StepEvaluation\n"
+        "from mindie_agent.sim.prediction.results import StepEvaluation\n"
         "def render(step_eval: StepEvaluation) -> str:\n"
         "    return step_eval.graph_id\n",
         encoding="utf-8",
@@ -975,23 +1028,23 @@ def test_ag018_export_import_firewall_blocks_static_lazy_relative_and_dynamic_im
     (exp / "bad_export.py").write_text(
         '"""[Role] Violates AG018 across all import forms."""\n'
         "import importlib\n"
-        "import mindie_sim.optimization.ladder\n"
+        "import mindie_agent.sim.optimization.ladder\n"
         "from ..prediction.spine import default_spine\n"
         "from ..sweep import pd\n"
         "def lazy_leak(mod_name: str):\n"
-        "    from mindie_sim.stacks.vllm_ascend.speculative import build_va_serving_rules\n"
-        "    from mindie_sim.rewrite import schema\n"
-        "    from mindie_sim.api import evaluate_step\n"
-        "    from mindie_sim.reporting import build_export_bundle\n"
-        '    importlib.import_module("mindie_sim.prediction." + "spine")\n'
-        '    __import__("mindie_sim.optimization.codesign")\n'
+        "    from mindie_agent.sim.stacks.vllm_ascend.speculative import build_va_serving_rules\n"
+        "    from mindie_agent.sim.rewrite import schema\n"
+        "    from mindie_agent.sim.api import evaluate_step\n"
+        "    from mindie_agent.sim.reporting import build_export_bundle\n"
+        '    importlib.import_module("mindie_agent.sim.prediction." + "spine")\n'
+        '    __import__("mindie_agent.sim.optimization.codesign")\n'
         "    importlib.import_module(mod_name)\n"
         "    return build_va_serving_rules, schema, default_spine, pd, evaluate_step, build_export_bundle\n",
         encoding="utf-8",
     )
     findings = [v for v in arch_gov.scan_repository(proj) if v.rule == "AG018"]
     paths = {v.path.as_posix() for v in findings}
-    assert paths == {"mindie_sim/export/bad_export.py"}
+    assert paths == {"mindie_agent/sim/export/bad_export.py"}
     msgs = "\n".join(v.message for v in findings)
     for token in (
         'mindie_agent.sim.optimization.ladder',
@@ -1011,14 +1064,14 @@ def test_ag018_export_import_firewall_blocks_static_lazy_relative_and_dynamic_im
 
 def test_ag019_single_primitive_table_owner_blocks_parallel_capacity_structs(tmp_path):
     proj = tmp_path / "repo"
-    prim = proj / "mindie_sim" / "primitives"
-    opt = proj / "mindie_sim" / "optimization"
-    rew = proj / "mindie_sim" / "rewrite"
+    prim = proj / "mindie_agent" / "sim" / "primitives"
+    opt = proj / "mindie_agent" / "sim" / "optimization"
+    rew = proj / "mindie_agent" / "sim" / "rewrite"
     prim.mkdir(parents=True)
     opt.mkdir(parents=True)
     rew.mkdir(parents=True)
 
-    # Canonical owner mindie_sim/primitives/schema.py is permitted to define PrimitiveTable & UncertaintyBand.
+    # Canonical owner mindie_agent/sim/primitives/schema.py is permitted to define PrimitiveTable & UncertaintyBand.
     (prim / "schema.py").write_text(
         '"""[Role] Canonical PrimitiveTable SSOT."""\n'
         "class UncertaintyBand:\n"
@@ -1067,8 +1120,8 @@ def test_ag019_single_primitive_table_owner_blocks_parallel_capacity_structs(tmp
     findings = [v for v in arch_gov.scan_repository(proj) if v.rule == "AG019"]
     paths = {v.path.as_posix() for v in findings}
     assert paths == {
-        "mindie_sim/optimization/bad_capacity.py",
-        "mindie_sim/rewrite/shadow_rates.py",
+        "mindie_agent/sim/optimization/bad_capacity.py",
+        "mindie_agent/sim/rewrite/shadow_rates.py",
     }
     msgs = "\n".join(v.message for v in findings)
     for token in (
@@ -1087,22 +1140,22 @@ def test_ag019_single_primitive_table_owner_blocks_parallel_capacity_structs(tmp
 
 
 def test_ag010_zero_upward_import_waivers_hard_locked(tmp_path, monkeypatch):
-    assert runtime_checks._LEGACY_UPWARD_IMPORTS == frozenset()
+    assert frozenset() == runtime_checks._LEGACY_UPWARD_IMPORTS
     assert len(runtime_checks._LEGACY_UPWARD_IMPORTS) == 0
 
     proj = tmp_path / "repo"
     for rel, code in (
         (
-            "mindie_sim/templates/clean_l3.py",
-            "from mindie_sim.prediction.program import stages\n"
-            "from mindie_sim.prediction.runtime import engine\n",
+            "mindie_agent/sim/templates/clean_l3.py",
+            "from mindie_agent.sim.prediction.program import stages\n"
+            "from mindie_agent.sim.prediction.runtime import engine\n",
         ),
         (
-            "mindie_sim/templates/bad_l3_up.py",
+            "mindie_agent/sim/templates/bad_l3_up.py",
             'from mindie_agent.sim.stacks import registry\n',
         ),
         (
-            "mindie_sim/prediction/runtime/bad_l2_to_templates.py",
+            "mindie_agent/sim/prediction/runtime/bad_l2_to_templates.py",
             'from mindie_agent.sim.templates import contracts\n',
         ),
     ):
@@ -1112,15 +1165,15 @@ def test_ag010_zero_upward_import_waivers_hard_locked(tmp_path, monkeypatch):
 
     ag010 = [v for v in arch_gov.scan_repository(proj) if v.rule == "AG010"]
     assert {v.path.as_posix() for v in ag010} == {
-        "mindie_sim/templates/bad_l3_up.py",
-        "mindie_sim/prediction/runtime/bad_l2_to_templates.py",
+        "mindie_agent/sim/templates/bad_l3_up.py",
+        "mindie_agent/sim/prediction/runtime/bad_l2_to_templates.py",
     }
 
     # Verify {templates, prediction.operators} cycle is rejected as an illegal package SCC.
     cyc = tmp_path / "cycle_repo"
     for rel, code in (
-        ("mindie_sim/templates/reg.py", 'from mindie_agent.sim.prediction.operators import demo\n'),
-        ("mindie_sim/prediction/operators/demo/__init__.py", 'from mindie_agent.sim.templates import reg\n'),
+        ("mindie_agent/sim/templates/reg.py", 'from mindie_agent.sim.prediction.operators import demo\n'),
+        ("mindie_agent/sim/prediction/operators/demo/__init__.py", 'from mindie_agent.sim.templates import reg\n'),
     ):
         target = cyc / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1132,7 +1185,7 @@ def test_ag010_zero_upward_import_waivers_hard_locked(tmp_path, monkeypatch):
     monkeypatch.setattr(
         runtime_checks,
         "_LEGACY_UPWARD_IMPORTS",
-        frozenset({("mindie_sim/schema/x.py", 'mindie_agent.sim.backends')}),
+        frozenset({("mindie_agent/sim/schema/x.py", 'mindie_agent.sim.backends')}),
     )
     with pytest.raises(AssertionError, match="_LEGACY_UPWARD_IMPORTS is hard-locked empty"):
         arch_gov.scan_repository(proj)
@@ -1142,16 +1195,17 @@ MAX_LEGACY_PRIVATE_SHARDS = 13
 _FORBIDDEN_REWRITE_ABI_SYMBOLS = frozenset({"ProbedAbiRegistry", "default_abi_registry"})
 
 
+@pytest.mark.case_timeout(45)
 def test_rewrite_shard_retirement_and_abi_import_firewall() -> None:
     import ast
 
-    retired_shard = "mindie_sim/rewrite/_oracle_prefetch.py"
+    retired_shard = "mindie_agent/sim/rewrite/_oracle_prefetch.py"
     assert not (SIM_SRC_ROOT / retired_shard).exists()
-    assert not (SIM_SRC_ROOT / "mindie_sim/rewrite/algebra.py").exists()
+    assert not (SIM_SRC_ROOT / "mindie_agent/sim/rewrite/algebra.py").exists()
     assert retired_shard not in runtime_checks._LEGACY_PRIVATE_SHARD_FILES
     assert len(runtime_checks._LEGACY_PRIVATE_SHARD_FILES) <= MAX_LEGACY_PRIVATE_SHARDS
 
-    rewrite_dir = SIM_SRC_ROOT / "mindie_sim" / "rewrite"
+    rewrite_dir = SIM_SRC_ROOT / "mindie_agent" / "sim" / "rewrite"
     for py_path in sorted(rewrite_dir.glob("*.py")):
         tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
         rel = py_path.relative_to(SIM_SRC_ROOT).as_posix()
@@ -1188,7 +1242,7 @@ def test_rewrite_shard_retirement_and_abi_import_firewall() -> None:
                     if py_path.name == "oracle.py":
                         assert "catalog_replay" not in target, f"{rel} dynamically imports catalog_replay"
 
-    for py_path in sorted((SIM_SRC_ROOT / "mindie_sim").rglob("*.py")):
+    for py_path in sorted((SIM_SRC_ROOT / "mindie_agent" / "sim").rglob("*.py")):
         tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
         rel = py_path.relative_to(SIM_SRC_ROOT).as_posix()
         in_rewrite = py_path.parent == rewrite_dir
@@ -1226,7 +1280,7 @@ def test_zero_lazy_none_contract_signatures_ast_ratchet() -> None:
     def _param_info(fn: ast.FunctionDef, param: str) -> tuple[str, ast.expr | None]:
         pos_args = list(fn.args.args)
         pos_defs = [None] * (len(pos_args) - len(fn.args.defaults)) + list(fn.args.defaults)
-        for arg, default in zip(pos_args + list(fn.args.kwonlyargs), pos_defs + list(fn.args.kw_defaults)):
+        for arg, default in zip(pos_args + list(fn.args.kwonlyargs), pos_defs + list(fn.args.kw_defaults), strict=True):
             if arg.arg == param:
                 ann = ast.unparse(arg.annotation) if arg.annotation is not None else ""
                 return ann, default
@@ -1239,7 +1293,7 @@ def test_zero_lazy_none_contract_signatures_ast_ratchet() -> None:
         assert default is None, f"{fn.name}.{param} must be strictly required (found default {ast.unparse(default)!r})"
 
     # 1. FiveLevelReport required non-Optional dual-track fields.
-    ladder_tree = _parse("mindie_sim/optimization/ladder.py")
+    ladder_tree = _parse("mindie_agent/sim/optimization/ladder.py")
     report_cls = next(n for n in ladder_tree.body if isinstance(n, ast.ClassDef) and n.name == "FiveLevelReport")
     fields = {
         stmt.target.id: (ast.unparse(stmt.annotation), stmt.value)
@@ -1256,7 +1310,7 @@ def test_zero_lazy_none_contract_signatures_ast_ratchet() -> None:
         assert val is None, f"FiveLevelReport.{fname} must have no default value"
 
     # 2. frontend/ports.py mandatory RuntimeQuantPlan & deleted quant_plan is None branch.
-    ports_tree = _parse("mindie_sim/prediction/frontend/ports.py")
+    ports_tree = _parse("mindie_agent/sim/prediction/frontend/ports.py")
     for fn_name in ("build_semantic_regions", "_attach_state_slots", "_layer_context_maps"):
         _assert_strict_param(_find_func(ports_tree, fn_name), "quant_plan", "RuntimeQuantPlan")
     for node in ast.walk(ports_tree):
@@ -1266,18 +1320,18 @@ def test_zero_lazy_none_contract_signatures_ast_ratchet() -> None:
             )
 
     # 3. dual_cert.py & dual_bound.py mandatory PrimitiveTable.
-    dual_cert_tree = _parse("mindie_sim/rewrite/dual_cert.py")
+    dual_cert_tree = _parse("mindie_agent/sim/rewrite/dual_cert.py")
     for fn_name in (
         "build_global_pre_lowering_inputs",
         "solve_global_pre_lowering_bound",
         "compute_global_compulsory_lower_bound_ns",
     ):
         _assert_strict_param(_find_func(dual_cert_tree, fn_name), "primitive_table", "PrimitiveTable")
-    dual_bound_tree = _parse("mindie_sim/optimization/dual_bound.py")
+    dual_bound_tree = _parse("mindie_agent/sim/optimization/dual_bound.py")
     _assert_strict_param(_find_func(dual_bound_tree, "certify_global_pre_lowering_bound"), "primitive_table", "PrimitiveTable")
 
     # 4. fusion_witness.py strict PrimitiveTable, datapath, budgets, and scenario_context (zero _resolve_datapath).
-    fw_tree = _parse("mindie_sim/optimization/fusion_witness.py")
+    fw_tree = _parse("mindie_agent/sim/optimization/fusion_witness.py")
     assert not any(isinstance(n, ast.FunctionDef) and n.name == "_resolve_datapath" for n in fw_tree.body)
     gen_fn = _find_func(fw_tree, "generate_forward_witness_candidates")
     _assert_strict_param(gen_fn, "datapath", "DatapathCapabilitySpec")
@@ -1287,13 +1341,14 @@ def test_zero_lazy_none_contract_signatures_ast_ratchet() -> None:
     mm_fn = _find_func(fw_tree, "validate_megamoe_hardware_contract")
     _assert_strict_param(mm_fn, "aic_budget", "int")
     _assert_strict_param(mm_fn, "aiv_budget", "int")
-    for fn_name in (
-        "_generate_sibling_projection_candidates",
-        "_generate_moe_block_candidates",
-        "_generate_attention_mla_sparse_candidates",
-        "_generate_linear_attn_recover_ssm_candidates",
-    ):
-        _assert_strict_param(_find_func(fw_tree, fn_name), "scenario_context", "_WitnessScenarioContext")
+    discovery = _find_func(fw_tree, "_discover_executable_witnesses")
+    _assert_strict_param(discovery, "context", "_WitnessScenarioContext")
+    _assert_strict_param(_find_func(fw_tree, "_sibling_merge_candidates"), "scenario_context", "_WitnessScenarioContext")
+    assert any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == discovery.name and any(isinstance(arg, ast.Name) and arg.id == "scen_ctx" for arg in node.args)
+        for node in ast.walk(gen_fn)
+    )
 
 
 _FORBIDDEN_FRAMEWORK_SOLVER_MODS = frozenset({
@@ -1314,6 +1369,7 @@ _FORBIDDEN_FRAMEWORK_SOLVER_SYMBOLS = frozenset({
     "pending_verdicts",
     "register_verdict",
     "_bind_verified_plan",
+    "classify_abi_query",
 })
 
 
@@ -1321,7 +1377,7 @@ def test_framework_solver_rewrite_algebra_and_recipe_ast_firewall() -> None:
     """Pass 4.2b-2b: framework_solver has zero algebra/catalog_replay imports, zero .recipe matching, zero direct ABI verify."""
     import ast
 
-    solver_path = SIM_SRC_ROOT / "mindie_sim" / "optimization" / "framework_solver.py"
+    solver_path = SIM_SRC_ROOT / "mindie_agent" / "sim" / "optimization" / "framework_solver.py"
     tree = ast.parse(solver_path.read_text(encoding="utf-8"), filename=str(solver_path))
     imported_names: set[str] = set()
     for node in ast.walk(tree):
@@ -1348,15 +1404,33 @@ def test_framework_solver_rewrite_algebra_and_recipe_ast_firewall() -> None:
                 target = str(node.args[0].value)
                 assert not any(tok in target for tok in _FORBIDDEN_FRAMEWORK_SOLVER_MODS), target
     assert "generate_forward_witness_candidates" in imported_names
-    assert "classify_abi_query" in imported_names
+    assert any(
+        isinstance(node, ast.ImportFrom) and node.module == "abi_attribution" and node.level == 1
+        and any(alias.name == "tag_discovered_fusions" for alias in node.names)
+        for node in ast.walk(tree)
+    )
+
+    attribution_path = solver_path.with_name("abi_attribution.py")
+    attribution = ast.parse(attribution_path.read_text(encoding="utf-8"), filename=str(attribution_path))
+    assert any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "tag_discovered_fusions"
+        for node in ast.walk(tree)
+    )
+    for caller, callee in (("tag_discovered_fusions", "tag_framework_fusion"),
+                           ("tag_framework_fusion", "classify_abi_query")):
+        function = next(node for node in attribution.body if isinstance(node, ast.FunctionDef) and node.name == caller)
+        assert any(
+            isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == callee
+            for node in ast.walk(function)
+        ), (caller, callee)
 
 
 def test_ag020_reverse_pattern_guessing_recipe_and_abi_firewall(tmp_path) -> None:
     """Pass 4.2b-3b: AG020-A/B/C permanent zero-allowlist AST & import firewall and monotonic concept owners."""
     proj = tmp_path / "repo"
-    rew = proj / "mindie_sim" / "rewrite"
-    opt = proj / "mindie_sim" / "optimization"
-    pred = proj / "mindie_sim" / "prediction"
+    rew = proj / "mindie_agent" / "sim" / "rewrite"
+    opt = proj / "mindie_agent" / "sim" / "optimization"
+    pred = proj / "mindie_agent" / "sim" / "prediction"
     for directory in (rew, opt, pred):
         directory.mkdir(parents=True)
 
@@ -1364,7 +1438,7 @@ def test_ag020_reverse_pattern_guessing_recipe_and_abi_firewall(tmp_path) -> Non
     # abi_attribution.py (.recipe + abi_registry both allowed), non-semantic .recipe checks, and prediction/.
     (rew / "verify.py").write_text(
         '"""[Role] Structural commutativity helper."""\n'
-        "from mindie_sim.rewrite.catalog_replay import (\n"
+        "from mindie_agent.sim.rewrite.catalog_replay import (\n"
         "    bind_catalog_recipe, replay_catalog_binding, streamk_crossing_partials,\n"
         ")\n"
         "def classify_op_traits(op):\n"
@@ -1380,7 +1454,7 @@ def test_ag020_reverse_pattern_guessing_recipe_and_abi_firewall(tmp_path) -> Non
     )
     (opt / "abi_attribution.py").write_text(
         '"""[Role] One-way read-only ABI attribution."""\n'
-        "from mindie_sim.backends.abi_registry import ProbedAbiRegistry, default_abi_registry\n"
+        "from mindie_agent.sim.backends.abi_registry import ProbedAbiRegistry, default_abi_registry\n"
         "def classify(op):\n"
         '    return "swiglu" in op.recipe and op.recipe.startswith("flash_mla")\n',
         encoding="utf-8",
@@ -1395,9 +1469,9 @@ def test_ag020_reverse_pattern_guessing_recipe_and_abi_firewall(tmp_path) -> Non
     (pred / "bad_ag020_a.py").write_text(
         '"""[Role] Violates AG020-A."""\n'
         "import importlib\n"
-        "import mindie_sim.rewrite.algebra\n"
-        "from mindie_sim.rewrite import _oracle_prefetch\n"
-        "from mindie_sim.rewrite.catalog_replay import select_catlass_candidates, _infer_dsl_problem\n"
+        "import mindie_agent.sim.rewrite.algebra\n"
+        "from mindie_agent.sim.rewrite import _oracle_prefetch\n"
+        "from mindie_agent.sim.rewrite.catalog_replay import select_catlass_candidates, _infer_dsl_problem\n"
         "_NONLINEAR_RECIPE_TOKENS = frozenset({'swiglu'})\n"
         "_SEMANTIC_ATTN_FLOPS = 1\n"
         "_DSL_RECIPE_ALIAS = {}\n"
@@ -1408,7 +1482,7 @@ def test_ag020_reverse_pattern_guessing_recipe_and_abi_firewall(tmp_path) -> Non
         "def rerun_canonical_law_abi_query():\n    return None\n"
         "def _catlass_proposals():\n    return ()\n"
         "def dyn():\n"
-        '    return importlib.import_module("mindie_sim.rewrite." + "algebra")\n',
+        '    return importlib.import_module("mindie_agent.sim.rewrite." + "algebra")\n',
         encoding="utf-8",
     )
     # AG020-B + AG020-C violations in rewrite/ and optimization/fusion_witness.py.
@@ -1416,7 +1490,7 @@ def test_ag020_reverse_pattern_guessing_recipe_and_abi_firewall(tmp_path) -> Non
         '"""[Role] Violates AG020-B and AG020-C."""\n'
         "import importlib, re\n"
         "from ..backends import abi_registry\n"
-        "from mindie_sim.backends.abi_registry import ProbedAbiRegistry\n"
+        "from mindie_agent.sim.backends.abi_registry import ProbedAbiRegistry\n"
         "def guess(op):\n"
         "    r = (op.recipe or '').lower()\n"
         '    a = "swiglu" in op.recipe\n'
@@ -1424,14 +1498,14 @@ def test_ag020_reverse_pattern_guessing_recipe_and_abi_firewall(tmp_path) -> Non
         '    c = op.recipe in {"rmsnorm", "qkv"}\n'
         '    d = op.recipe.startswith("flash_mla") or r.endswith("gmm")\n'
         '    e = re.search(r"mla_prolog|mc2", op.recipe) or re.match("dispatch_ffn_combine", r)\n'
-        '    importlib.import_module("mindie_sim.backends." + "abi_registry")\n'
+        '    importlib.import_module("mindie_agent.sim.backends." + "abi_registry")\n'
         "    return (abi_registry, ProbedAbiRegistry, a, b, c, d, e)\n",
         encoding="utf-8",
     )
     (opt / "fusion_witness.py").write_text(
         '"""[Role] Violates AG020-B and AG020-C in fusion_witness."""\n'
-        "import mindie_sim.backends.abi_registry\n"
-        "from mindie_sim.backends.abi_registry import default_abi_registry\n"
+        "import mindie_agent.sim.backends.abi_registry\n"
+        "from mindie_agent.sim.backends.abi_registry import default_abi_registry\n"
         "def bad(op):\n"
         '    return "flash_kda" in op.recipe and default_abi_registry()\n',
         encoding="utf-8",
@@ -1439,9 +1513,9 @@ def test_ag020_reverse_pattern_guessing_recipe_and_abi_firewall(tmp_path) -> Non
 
     findings = [v for v in arch_gov.scan_repository(proj) if v.rule == "AG020"]
     assert {v.path.as_posix() for v in findings} == {
-        "mindie_sim/prediction/bad_ag020_a.py",
-        "mindie_sim/rewrite/bad_ag020_bc.py",
-        "mindie_sim/optimization/fusion_witness.py",
+        "mindie_agent/sim/prediction/bad_ag020_a.py",
+        "mindie_agent/sim/rewrite/bad_ag020_bc.py",
+        "mindie_agent/sim/optimization/fusion_witness.py",
     }
     msgs = "\n".join(v.message for v in findings)
     for token in (
@@ -1477,18 +1551,18 @@ def test_ag020_reverse_pattern_guessing_recipe_and_abi_firewall(tmp_path) -> Non
     assert arch_gov.new_violations(findings, findings) == tuple(findings)
     # Monotonic Pass 4 CANONICAL_CONCEPT_OWNERS lock.
     for sym, owner in (
-        ("SemanticRegion", "mindie_sim/schema/subgraphs.py"),
-        ("SemanticRegionGraph", "mindie_sim/schema/subgraphs.py"),
-        ("StateSlotRef", "mindie_sim/schema/subgraphs.py"),
-        ("TensorShardingSpec", "mindie_sim/schema/parallel.py"),
-        ("ReshardAction", "mindie_sim/schema/parallel.py"),
-        ("derive_reshard", "mindie_sim/schema/parallel.py"),
-        ("DualTrackBoundSummary", "mindie_sim/schema/scenario.py"),
-        ("EngineeringAttributionRecord", "mindie_sim/schema/scenario.py"),
-        ("PhysicalFeasibilityVerdict", "mindie_sim/schema/scenario.py"),
-        ("ResolvedLayerGeometry", "mindie_sim/schema/scenario.py"),
-        ("resolve_layer_geometry", "mindie_sim/schema/scenario.py"),
-        ("OperatorAbiValidator", "mindie_sim/backends/abi_registry.py"),
-        ("certify_global_pre_lowering_bound", "mindie_sim/optimization/dual_bound.py"),
+        ("SemanticRegion", "mindie_agent/sim/schema/subgraphs.py"),
+        ("SemanticRegionGraph", "mindie_agent/sim/schema/subgraphs.py"),
+        ("StateSlotRef", "mindie_agent/sim/schema/subgraphs.py"),
+        ("TensorShardingSpec", "mindie_agent/sim/ir/linear_sharding.py"),
+        ("ReshardAction", "mindie_agent/sim/ir/linear_sharding.py"),
+        ("derive_reshard", "mindie_agent/sim/ir/linear_sharding.py"),
+        ("DualTrackBoundSummary", "mindie_agent/sim/schema/scenario.py"),
+        ("EngineeringAttributionRecord", "mindie_agent/sim/schema/scenario.py"),
+        ("PhysicalFeasibilityVerdict", "mindie_agent/sim/schema/scenario.py"),
+        ("ResolvedLayerGeometry", "mindie_agent/sim/schema/scenario.py"),
+        ("resolve_layer_geometry", "mindie_agent/sim/schema/scenario.py"),
+        ("OperatorAbiValidator", "mindie_agent/sim/backends/abi_registry.py"),
+        ("certify_global_pre_lowering_bound", "mindie_agent/sim/optimization/dual_bound.py"),
     ):
         assert arch_gov.CANONICAL_CONCEPT_OWNERS[sym] == (owner,)

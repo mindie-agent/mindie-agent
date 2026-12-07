@@ -24,38 +24,89 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable, Collection, Sequence
 from collections.abc import Set as AbstractSet
+from contextlib import suppress
 from dataclasses import dataclass, replace
+from functools import partial
+from typing import TYPE_CHECKING, Protocol, TypeGuard, overload, runtime_checkable
+
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.runtime.stage import ProgramRuntime
 
 from ..engine import Allocation, Engine, Event
 from .lowering import coalesce_programs
 from .pipeline import PIPELINE_COHORT_WINDOW, PipelineProgram
 from .stages import (
+    _COMPILED_CACHE_LIMIT,
     PIPELINE_UNROLL_LIMIT,
     KernelProgram,
+    NativeProgram,
     ParallelProgram,
     Program,
     Stage,
-    _COMPILED_CACHE_LIMIT,
     _compile_leaf_kernel_ops,
+    _compiled_cache,
+    _CompiledOp,
     _declares_no_work,
     _is_pure_root_delay,
     _run_compiled_ops,
 )
 
+if TYPE_CHECKING:
+    from .invocation import _FloorJoinProgram
+    from .lowering import _SignatureMemo
+
 _EXACT_INT_SUM_LIMIT = 4e15
 
 
-def _is_empty_queued_store(program) -> bool:
-    return (
-        type(program).__name__ == "QueuedStore"
-        and int(getattr(program, "outstanding", 0)) >= 1
-        and int(getattr(program, "granule_bytes", 0)) >= 1
-        and int(getattr(program, "rows", 1)) * int(getattr(program, "cols", 1)) == 0
-    )
+class _MergePrograms(Protocol):
+    def __call__(
+        self, programs: Sequence[Program], *, widen_pipelines: bool, _sig_memo: _SignatureMemo,
+    ) -> tuple[Program, ...]: ...
 
 
-def _inline_wrapper_stages(stages, *, protected_names=()):
+_merge_programs: _MergePrograms = coalesce_programs
+
+
+@runtime_checkable
+class _QueuedStore(Protocol):
+    outstanding: int
+    granule_bytes: int
+    rows: int
+    cols: int
+
+
+def _is_empty_queued_store(program: Program) -> bool:
+    if type(program).__name__ != "QueuedStore":
+        return False
+    # The queued-store declaration publishes these four counters. The defaults
+    # also preserve the call boundary for legacy partial declarations.
+    if TYPE_CHECKING:
+        assert isinstance(program, _QueuedStore)
+    outstanding = 0
+    with suppress(AttributeError):
+        outstanding = program.outstanding
+    if int(outstanding) < 1:
+        return False
+    granule_bytes = 0
+    with suppress(AttributeError):
+        granule_bytes = program.granule_bytes
+    if int(granule_bytes) < 1:
+        return False
+    rows = 1
+    with suppress(AttributeError):
+        rows = program.rows
+    rows = int(rows)
+    cols = 1
+    with suppress(AttributeError):
+        cols = program.cols
+    return rows * int(cols) == 0
+
+
+def _inline_wrapper_stages(
+    stages: Sequence[Stage], *, protected_names: Collection[str] = (),
+) -> tuple[Stage, ...]:
     sink_alias: dict[str, str] = {}
     out: list[Stage] = []
     for stage in stages:
@@ -66,15 +117,15 @@ def _inline_wrapper_stages(stages, *, protected_names=()):
                 stage = replace(stage, after=after, previous=prev)
         if (
             stage.name not in protected_names
-            and isinstance(stage.program, KernelProgram)
-            and stage.program.minimum_ms == 0.0
+            and stage.program.present and isinstance(stage.program.value, KernelProgram)
+            and stage.program.value.minimum_ms == 0.0
             and not stage.work and not stage.caps and not stage.acquire and not stage.free
             and stage.latency <= 0.0 and not stage.placement
-            and not stage.previous and not stage.keep_empty and stage.fragment is None
+            and not stage.previous and not stage.keep_empty and not stage.fragment.present
         ):
-            inner = stage.program.stages
+            inner = stage.program.value.stages
             if inner and not any(
-                s.acquire or s.free or s.previous or s.keep_empty or s.fragment is not None
+                s.acquire or s.free or s.previous or s.keep_empty or s.fragment.present
                 for s in inner
             ):
                 consumed = {d for s in inner for d in s.after}
@@ -103,20 +154,26 @@ class _FloorParallelProgram:
     minimum_ms: float
     single_body: bool = False
 
-    def start(self, engine: Engine, name: str, ready: Event, *, owner: str = "") -> Event:
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event:
+        if TYPE_CHECKING:
+            assert isinstance(engine, Engine)
         if ready.time is None:
-            from ..program.invocation import InvocationProgram, InvocationTiming
+            from mindie_agent.sim.schema.invocation import InvocationTiming
+
+            from .invocation import InvocationProgram
             return InvocationProgram(
                 self.programs[0] if self.single_body else ParallelProgram(self.programs),
                 InvocationTiming(minimum_ms=self.minimum_ms),
             ).start(engine, name, ready, owner=owner)
-        comp_cache = getattr(engine, "_compiled_programs", None)
+        comp_cache = _compiled_cache(engine)
         if comp_cache is not None:
             hit = comp_cache.get(id(self))
             if hit is not None and hit[0] is self:
                 plan = hit[1]
             else:
-                all_ops, branch_sinks, next_slot, ok, any_root_delay = [], [], 1, True, False
+                all_ops: list[_CompiledOp] = []
+                branch_sinks: list[int] = []
+                next_slot, ok, any_root_delay = 1, True, False
                 for index, program in enumerate(self.programs):
                     if not isinstance(program, KernelProgram):
                         ok = False
@@ -136,13 +193,16 @@ class _FloorParallelProgram:
                     comp_cache.clear()
                 comp_cache[id(self)] = (self, plan)
             if plan is not False:
+                if TYPE_CHECKING:
+                    assert len(plan) == 3 and isinstance(plan[1], tuple)
                 plan_ops, sink_slots, any_root_delay = plan
                 if not any_root_delay or (
-                    (not engine._trace_maxlen or getattr(engine, "_compact_step", False))
+                    (not engine._trace_maxlen or engine._compact_step)
                     and not engine._periodic_runs and not engine.occurrence_metrics
                 ):
                     ev = _run_compiled_ops(engine, name, ready, owner, plan_ops) if plan_ops else [ready]
                     n_sinks = len(sink_slots)
+                    after_events: Event | tuple[Event, ...]
                     if n_sinks == 1:
                         after_events = ev[sink_slots[0]]
                     elif n_sinks == 2:
@@ -178,20 +238,20 @@ def _fold_kernel_stages(
     fair_resources: AbstractSet[str] | None = None,
 ) -> tuple[Stage, ...]:
     """Fold zero-work acquire/free wrappers and verified-fair serial integer compute chains in O(S)."""
-    if len(stages) < 2 or any(s.previous or s.previous_lags or s.keep_empty or s.fragment is not None for s in stages):
+    if len(stages) < 2 or any(s.previous or s.previous_lags or s.keep_empty or s.fragment.present for s in stages):
         return stages
     if fair_resources is None and not any(s.acquire or s.free for s in stages):
         return stages
     cur: list[Stage | None] = list(stages)
     consumers: dict[str, list[int]] = {}
     by_name: dict[str, int] = {}
-    for idx, s in enumerate(stages):
-        if s.name in by_name:
+    for idx, stage in enumerate(stages):
+        if stage.name in by_name:
             return stages
-        by_name[s.name] = idx
-        consumers[s.name] = []
-    for idx, s in enumerate(stages):
-        for dep in s.after:
+        by_name[stage.name] = idx
+        consumers[stage.name] = []
+    for idx, stage in enumerate(stages):
+        for dep in stage.after:
             if dep in consumers:
                 consumers[dep].append(idx)
     worklist: deque[int] = deque(range(len(cur)))
@@ -209,7 +269,7 @@ def _fold_kernel_stages(
         if s is None:
             continue
         empty_ctrl = (
-            s.program is None and not any(s.work.values()) and not any(s.caps.values())
+            not s.program.present and not any(s.work.values()) and not any(s.caps.values())
             and s.latency <= 0.0 and not s.coupled and s.priority == 0
             and not s.metadata and not s.deliveries
         )
@@ -220,7 +280,7 @@ def _fold_kernel_stages(
         ):
             succ_idx = s_cons[0]
             succ = cur[succ_idx]
-            if succ is not None and succ.program is None and succ.after == (s.name,) and not succ.acquire:
+            if succ is not None and not succ.program.present and succ.after == (s.name,) and not succ.acquire:
                 cur[succ_idx] = replace(succ, after=s.after, acquire=s.acquire)
                 cur[idx] = None
                 for dep in s.after:
@@ -238,7 +298,7 @@ def _fold_kernel_stages(
             pred_idx = by_name[s.after[0]]
             pred = cur[pred_idx]
             if (
-                pred is not None and pred.program is None
+                pred is not None and not pred.program.present
                 and consumers[pred.name] == [idx]
                 and not any(x.name in {y.name for y in pred.free} for x in s.free)
             ):
@@ -250,7 +310,7 @@ def _fold_kernel_stages(
                 continue
         if (
             fair_resources is not None
-            and s.program is None and not s.coupled and s.latency <= 0.0
+            and not s.program.present and not s.coupled and s.latency <= 0.0
             and not s.acquire and not s.free and len(s.work) == 1
             and len(s_cons) == 1
         ):
@@ -261,7 +321,7 @@ def _fold_kernel_stages(
                 succ is not None
                 and rname in fair_resources
                 and succ.name not in protected_names
-                and succ.program is None and not succ.coupled and succ.latency <= 0.0
+                and not succ.program.present and not succ.coupled and succ.latency <= 0.0
                 and not succ.acquire and not succ.free and succ.after == (s.name,)
                 and len(succ.work) == 1 and s.work.keys() == succ.work.keys()
                 and s.caps == succ.caps and s.placement == succ.placement
@@ -296,11 +356,11 @@ def _fold_kernel_stages(
     return tuple(s for s in cur if s is not None)
 
 
-def is_pure_static_program(program) -> bool:
+def is_pure_static_program(program: Program) -> bool:
     """True for a callback-free finite DAG of plain kernel stages."""
     if isinstance(program, KernelProgram):
         return not any(
-            stage.program is not None or stage.acquire or stage.free
+            stage.program.present or stage.acquire or stage.free
             for stage in program.stages
         )
     if isinstance(program, (ParallelProgram, _FloorParallelProgram)):
@@ -310,23 +370,46 @@ def is_pure_static_program(program) -> bool:
     return False
 
 
+def _is_floor_join(program: Program | NativeProgram) -> TypeGuard[_FloorJoinProgram]:
+    return type(program).__name__ == "_FloorJoinProgram"
+
+
+def _is_native_program(program: Program | NativeProgram) -> TypeGuard[NativeProgram]:
+    return type(program).__name__ == "NativeProgram"
+
+
+@overload
 def coalesce_execution_program(
-    program,
+    program: Program, *, unroll_limit: int = PIPELINE_UNROLL_LIMIT,
+    fair_resources: AbstractSet[str] | None = None, _sig_memo: _SignatureMemo | None = None,
+) -> Program: ...
+
+
+@overload
+def coalesce_execution_program(
+    program: NativeProgram, *, unroll_limit: int = PIPELINE_UNROLL_LIMIT,
+    fair_resources: AbstractSet[str] | None = None, _sig_memo: _SignatureMemo | None = None,
+) -> NativeProgram: ...
+
+
+def coalesce_execution_program(
+    program: Program | NativeProgram,
     *,
     unroll_limit: int = PIPELINE_UNROLL_LIMIT,
     fair_resources: AbstractSet[str] | None = None,
-    _sig_memo: dict | None = None,
-):
+    _sig_memo: _SignatureMemo | None = None,
+) -> Program | NativeProgram:
     """Unwrap single-tile pipelines and coalesce symmetric cohorts for Execution."""
     sig_memo = {} if _sig_memo is None else _sig_memo
-    if type(program).__name__ == "_FloorJoinProgram":
+    if _is_floor_join(program):
         body = coalesce_execution_program(
             program.body, unroll_limit=unroll_limit, fair_resources=fair_resources, _sig_memo=sig_memo,
         )
-        eff_min = (
-            program.effective_minimum()
-            if hasattr(program, "effective_minimum") else program.minimum_ms
-        )
+        minimum: tuple[Callable[[], float], ...] = ()
+        with suppress(AttributeError):
+            effective_minimum: Callable[[], float] = program.effective_minimum
+            minimum = (effective_minimum,)
+        eff_min = minimum[0]() if minimum else program.minimum_ms
         if eff_min <= 0.0:
             return body
         if isinstance(body, ParallelProgram):
@@ -337,14 +420,14 @@ def coalesce_execution_program(
         if isinstance(body, KernelProgram) and body.minimum_ms == 0.0:
             real_stages = [
                 s for s in body.stages
-                if not (s.program is None and _declares_no_work(s) and len(s.after) <= 1)
+                if not (not s.program.present and _declares_no_work(s) and len(s.after) <= 1)
             ]
             if len(real_stages) == 1:
                 s0 = real_stages[0]
                 if (
-                    not s0.acquire and not s0.free and s0.program is None
+                    not s0.acquire and not s0.free and not s0.program.present
                     and s0.latency == 0.0 and not s0.previous
-                    and not s0.keep_empty and s0.fragment is None
+                    and not s0.keep_empty and not s0.fragment.present
                     and not s0.latency_from_first_service
                 ):
                     return KernelProgram((replace(s0, after=(), latency=eff_min),))
@@ -353,13 +436,13 @@ def coalesce_execution_program(
                 if (
                     _is_pure_root_delay(s0, {s0.name}, body.stages)
                     and s0.latency >= eff_min and s1.after == (s0.name,)
-                    and s1.program is None and s1.fragment is None
+                    and not s1.program.present and not s1.fragment.present
                 ):
                     return body
             return _FloorParallelProgram((body,), eff_min, single_body=True)
         return program if body is program.body else replace(program, body=body)
 
-    if type(program).__name__ == "NativeProgram":
+    if _is_native_program(program):
         inner = coalesce_execution_program(
             program.program, unroll_limit=unroll_limit, fair_resources=fair_resources, _sig_memo=sig_memo,
         )
@@ -376,18 +459,19 @@ def coalesce_execution_program(
         if program.minimum_ms == 0.0 and len(inlined) == 1:
             s0 = inlined[0]
             if (
-                s0.program is not None and not s0.work and not s0.caps
+                s0.program.present and not s0.work and not s0.caps
                 and not s0.acquire and not s0.free and s0.latency <= 0.0
                 and not s0.placement and not s0.after and not s0.previous
-                and not s0.keep_empty and s0.fragment is None
+                and not s0.keep_empty and not s0.fragment.present
             ):
-                return s0.program
+                return s0.program.value
         return program if inlined == program.stages else KernelProgram(inlined, program.minimum_ms)
 
-    if isinstance(program, PipelineProgram):
-        return _coalesce_pipeline(
-            program, unroll_limit=unroll_limit, fair_resources=fair_resources, _sig_memo=sig_memo,
-        )
+    match program:
+        case PipelineProgram():
+            return _coalesce_pipeline(
+                program, unroll_limit=unroll_limit, fair_resources=fair_resources, _sig_memo=sig_memo,
+            )
 
     if isinstance(program, ParallelProgram):
         children = tuple(
@@ -396,7 +480,7 @@ def coalesce_execution_program(
             )
             for child in program.programs
         )
-        merged = coalesce_programs(children, widen_pipelines=True, _sig_memo=sig_memo)
+        merged = _merge_programs(children, widen_pipelines=True, _sig_memo=sig_memo)
         reverted_unplaced = (
             len(merged) < len(children) and any(
                 isinstance(m, KernelProgram)
@@ -412,7 +496,7 @@ def coalesce_execution_program(
         if (
             unroll_limit > 0
             and len(merged) > 1
-            and sum(len(m.stages) for m in merged if isinstance(m, KernelProgram)) > unroll_limit
+            and sum((len(m.stages) for m in merged if isinstance(m, KernelProgram)), 0) > unroll_limit
         ):
             child_limit = unroll_limit // max(1, len(program.programs))
             if child_limit < unroll_limit:
@@ -424,7 +508,7 @@ def coalesce_execution_program(
                 )
                 merged = (
                     children if reverted_unplaced
-                    else coalesce_programs(children, widen_pipelines=True, _sig_memo=sig_memo)
+                    else _merge_programs(children, widen_pipelines=True, _sig_memo=sig_memo)
                 )
         if (
             len(merged) == 1 and isinstance(merged[0], KernelProgram)
@@ -441,20 +525,20 @@ def _unwrap_stage(
     *,
     unroll_limit: int,
     fair_resources: AbstractSet[str] | None = None,
-    _sig_memo: dict | None = None,
+    _sig_memo: _SignatureMemo | None = None,
 ) -> Stage:
-    if stage.program is None:
+    if not stage.program.present:
         return stage
     if (
-        _is_empty_queued_store(stage.program) and not stage.work and not stage.caps
+        _is_empty_queued_store(stage.program.value) and not stage.work and not stage.caps
         and not stage.acquire and not stage.free and stage.latency <= 0.0
-        and not stage.placement and stage.fragment is None
+        and not stage.placement and not stage.fragment.present
     ):
-        return replace(stage, program=None)
+        return replace(stage, program=EMPTY_SLOT)
     nested = coalesce_execution_program(
-        stage.program, unroll_limit=unroll_limit, fair_resources=fair_resources, _sig_memo=_sig_memo,
+        stage.program.value, unroll_limit=unroll_limit, fair_resources=fair_resources, _sig_memo=_sig_memo,
     )
-    return stage if nested is stage.program else replace(stage, program=nested)
+    return stage if nested is stage.program.value else replace(stage, program=Slot.of(nested) if nested is not None else EMPTY_SLOT)
 
 
 def _coalesce_pipeline(
@@ -462,8 +546,8 @@ def _coalesce_pipeline(
     *,
     unroll_limit: int,
     fair_resources: AbstractSet[str] | None = None,
-    _sig_memo: dict | None = None,
-):
+    _sig_memo: _SignatureMemo | None = None,
+) -> Program:
     if (
         program.homogeneous or program.setup_ms or program.minimum_ms
         or program.producer_bindings is not None
@@ -574,9 +658,13 @@ def _coalesce_pipeline(
             )
             deduped_tiles.append(prev_folded)
         new_tiles = tuple(deduped_tiles)
-        return PipelineProgram(
-            program.count, program.slots, lambda idx, tiles=new_tiles: tiles[idx],
-            program.minimum_ms, program.setup_ms,
-            producer_bindings=program.producer_bindings,
+        def tile_at(idx: int, tiles: tuple[tuple[Stage, ...], ...] = new_tiles) -> tuple[Stage, ...]:
+            return tiles[idx]
+
+        # The legacy rebuild writes its zero setup value into minimum provenance.
+        pipeline_constructor: type[PipelineProgram] = PipelineProgram
+        rebuild: Callable[[int, int, Callable[[int], Sequence[Stage]], float, float], PipelineProgram] = partial(
+            pipeline_constructor, producer_bindings=program.producer_bindings,
         )
+        return rebuild(program.count, program.slots, tile_at, program.minimum_ms, program.setup_ms)
     return program

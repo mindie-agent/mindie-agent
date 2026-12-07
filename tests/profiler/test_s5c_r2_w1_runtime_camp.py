@@ -8,60 +8,179 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Stage 5C R2 W1 regression tests for runtime collectives, receipts, and campaign store.
-
-[Role]
-  Verify all Stage 5C R2 W1 Bucket A fixes (A1, A2, A3, A6, A7, A10-norm,
-  A12-runtime, A13-camp, A17-camp, A18, A20-runtime) and Bucket B trims
-  (B1 TypeError retry deletion, B2 dead skipped-record ordering removal)
-  against exact review counterexamples.
-
-[Invariants]
-  * Pure CPU (DEV-ZERO-CTX); zero torch_npu imports or live NPU allocations.
-  * Every test writes only inside pytest tmp_path.
-
-[Timeouts & Locks]
-  Deterministic in-memory and bounded multi-thread sync (<3s total).
-
-[Side-Effect Policy]
-  Writes only under pytest tmp_path.
-"""
+"""Stage 5C runtime, receipt, and campaign store regressions."""
 
 from __future__ import annotations
 
 import json
-import threading
-from types import SimpleNamespace
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from typing import Any
 
 import pytest
+from mindie_agent.contracts.codec import CODEC
 from mindie_agent.profiler.bench import (
     campaign_runner,
     campaign_store,
     env_fingerprint,
     subgraph_runtime,
+    timing,
 )
-from mindie_agent.profiler.bench.observations import ObservationJournal, completion_key
-from mindie_agent.profiler.bench.planner import timed_leaf_for_rank
+from mindie_agent.profiler.bench.observations import (
+    ObservationJournal,
+    _emit_case_observations,
+    completion_key,
+)
+from mindie_agent.profiler.bench.operators_moe_comm import _case_dtypes_map
+from mindie_agent.profiler.bench.planner import node_group_for_rank, timed_leaf_for_rank
 from mindie_agent.profiler.bench.timing import (
     COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE,
     MIB,
     ColdRing,
     cold_ring_plan,
+    estimate_working_set_bytes,
 )
 from mindie_agent.profiler.sources.events import ProfilerUsageError
-from tests.profiler.test_bench_builder_silicon_fixes import (
-    _DT_BF16,
-    _DT_FP32,
-    _DT_INT8,
-    _make_context,
-    _StubTorch,
+from tests.profiler.live_npu_bench_support import (
+    live_env_fingerprint,
+    live_operator_executor,
+    seal_raw_bench_plan,
 )
-from tests.profiler.test_bench_campaign_spine import (
-    _CampaignProtocol, _compile_case, _group_handles, _make_v2_case, _make_v2_plan,
-)
-from tests.profiler.test_bench_operators import FakeBackend
-from tests.profiler.test_subgraph_runtime_s5c import _MultiRankBroker
+
+
+@pytest.fixture
+def cpu_dist(monkeypatch):
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    return pytest.importorskip("torch.distributed")
+
+
+@pytest.fixture
+def live(monkeypatch, tmp_path_factory):
+    monkeypatch.setenv(
+        "TORCHINDUCTOR_CACHE_DIR", str(tmp_path_factory.getbasetemp() / "torchinductor")
+    )
+    torch, ctx, executor = live_operator_executor(allocate=False, allowed_phy_ids=(5,))
+    protocol = timing.MeasurementProtocol(ctx["runtime"], warmups=0, trials=1, repeats=2)
+    runtime = subgraph_runtime.TorchJointRuntime(torch)
+    try:
+        yield torch, ctx, executor, protocol, runtime
+    finally:
+        executor.reset()
+        runtime.close()
+        timing.close_context(ctx)
+
+
+def _make_v2_case(
+    *,
+    acq: str,
+    builder: str = "rms_norm",
+    shape: dict | None = None,
+    dtype: str = "bf16",
+    capture_mode: str = "eager",
+    residency: str = "cold_hbm",
+    split: str = "train",
+    strides: dict | None = None,
+    storage_offsets: dict | None = None,
+    kind: str = "operator",
+    ordered_rank_placement: list[int] | None = None,
+    link_tiers: list[str] | None = None,
+    upstream_abi: str = "aclnnRmsNorm",
+    abi_backend: str = "cann_aclnn",
+) -> dict:
+    shp = dict(shape or {"tokens": 16, "width": 64})
+    raw_key = {
+        "sig_version": 2,
+        "kind": kind,
+        "sku": "Ascend950DT_9582",
+        "soc_arch": "A5",
+        "abi_backend": abi_backend,
+        "upstream_abi": upstream_abi,
+        "bench_builder": builder,
+        "canonical_shapes": shp,
+        "strides": strides if strides is not None else {},
+        "storage_offsets": storage_offsets if storage_offsets is not None else {},
+        "dtypes": {"input": dtype, "output": dtype},
+        "layouts": {"input": "ND", "output": "ND"},
+        "kv_allocator_block_size": None,
+        "kv_kernel_block_size": None,
+        "cp_kv_cache_interleave_size": None,
+        "page_geometry": None,
+        "per_expert_token_counts": None,
+        "per_rank_token_counts": None,
+        "capture_mode": capture_mode,
+        "aclgraph_padded_bucket": None,
+        "workspace_policy": "default",
+        "stream_dependencies": [],
+        "residency": residency,
+        "quant_meta": {},
+        "op_attrs": {},
+        "ordered_rank_placement": ordered_rank_placement,
+        "link_tiers": link_tiers,
+        "collective_algorithm": "ring" if kind == "collective" else None,
+        "split_sizes": None,
+        "timed_nodes": None,
+        "edges": None,
+    }
+    key = campaign_store.normalize_canonical_key(raw_key)
+    digest = campaign_store.canonical_key_digest(key)
+    return {
+        "acquisition_uid": acq,
+        "case_id": f"k2-{digest}",
+        "canonical_key_digest": digest,
+        "canonical_key": key,
+        "kind": kind,
+        "level": "L1",
+        "boundary": "device_kernel",
+        "split": split,
+        "phase": "decode",
+        "stage": "s0_local",
+        "capture_mode": capture_mode,
+        "residency": residency,
+        "clock_operator": "elapsed_span",
+        "work_flops": 0,
+        "work_bytes": 4096,
+        "nodes": [
+            {
+                "node_id": "n0",
+                "kind": kind,
+                "builder": builder,
+                "op": builder,
+                "dtype": dtype,
+                "shape": shp,
+                "upstream_abi": upstream_abi,
+                "abi_backend": abi_backend,
+            }
+        ],
+        "edges": [],
+        "timed_boundary": {"include": ["n0"]},
+        "identities": {},
+    }
+
+
+def _make_v2_plan(
+    cases: list[dict], *, plan_id: str = "plan-test", reverse_index: dict | None = None
+) -> dict:
+    return seal_raw_bench_plan(
+        {
+            "schema": campaign_store.PLAN_V2_SCHEMA,
+            "plan_id": plan_id,
+            "plan_kind": "model_matrix",
+            "sku": "Ascend950DT_9582",
+            "soc_arch": "A5",
+            "stage": "s0_local",
+            "cache_partition": "shared",
+            "world_size": 1,
+            "training_manifest_sha256": None,
+            "cases": cases,
+            "reverse_index": reverse_index or {},
+        }
+    )
+
+
+def _compile_case(case, world_size, *, stage="s1_joint"):
+    from mindie_agent.profiler.bench.planner import BackendCapabilities, compile_wire_case
+
+    return compile_wire_case(case, world_size, stage=stage, caps=BackendCapabilities())
 
 
 def _make_comm_v2_case(
@@ -137,21 +256,13 @@ def test_a1_mixed_rank_groups_fail_closed_before_dispatch(tmp_path) -> None:
     with pytest.raises(ProfilerUsageError, match="bench_mixed_collective_rank_groups"):
         _compile_case(mixed_case, 4)
 
-    # Direct execute_joint_case fails closed BEFORE dispatching any collective on every rank.
-    for rk in range(4):
-        be = FakeBackend()
-        dispatched: list[str] = []
-        fd = SimpleNamespace(
-            is_initialized=lambda: True,
-            all_reduce=lambda tensor, op=None, group=None, calls=dispatched: calls.append("all_reduce"),
-            ReduceOp=SimpleNamespace(MAX="MAX"),
-        )
-        ctx = be.context(dist=fd, dist_initialized=True, rank=rk, world_size=4, groups={})
-        ex = subgraph_runtime.OperatorExecutor(be.torch, ctx)
-        rt = SimpleNamespace(dist=fd, initialized=True, rank=rk, world_size=4, groups={}, synchronize=lambda: None)
+    for rank in range(4):
+        executor = subgraph_runtime.OperatorExecutor(None, {"rank": rank, "world_size": 4})
+        runtime = subgraph_runtime.TorchJointRuntime(None, rank=rank, world_size=4)
         with pytest.raises(ProfilerUsageError, match="bench_mixed_collective_rank_groups"):
-            subgraph_runtime.execute_joint_case(ex, mixed_case, _CampaignProtocol(), rt)
-        assert dispatched == []
+            subgraph_runtime.execute_joint_case(executor, mixed_case, None, runtime)
+        assert executor.outputs == {}
+        assert executor.built == {}
 
     # The campaign compiler rejects the same cut before dispatch or publication.
     v1_plan = {
@@ -164,8 +275,13 @@ def test_a1_mixed_rank_groups_fail_closed_before_dispatch(tmp_path) -> None:
         "cases": [mixed_case],
     }
     with pytest.raises(ProfilerUsageError, match="bench_mixed_collective_rank_groups"):
-        campaign_runner.run_campaign(v1_plan, campaign_dir=tmp_path / "a1-camp",
-                                     env_fingerprint={}, world_size=4, stage="s1_joint")
+        campaign_runner.run_campaign(
+            seal_raw_bench_plan(v1_plan),
+            campaign_dir=tmp_path / "a1-camp",
+            env_fingerprint={},
+            world_size=4,
+            stage="s1_joint",
+        )
     assert not list((tmp_path / "a1-camp").rglob("campaign_manifest.json"))
 
 
@@ -203,40 +319,23 @@ def test_a2_rendezvous_synchronizes_timed_collective_peers_not_pre_node() -> Non
     }
     compiled = _compile_case(case, 4)
     for rk in range(4):
-        groups = _group_handles([compiled], rk)
         leaf = timed_leaf_for_rank(compiled, rk)
-        assert leaf is not None
         assert leaf.member_ranks == (0, 1, 2, 3)
-        world_grp = groups[leaf.group_id]
-        rdzv_groups: list[Any] = []
-        be = FakeBackend()
-
-        def _all_reduce(tensor: Any, op: Any = None, group: Any = None, _rg=rdzv_groups) -> Any:
-            if op is None and getattr(tensor, "numel", lambda: 0)() == 1:
-                _rg.append(group)
-            return tensor
-
-        fd = SimpleNamespace(
-            is_initialized=lambda: True,
-            get_world_size=lambda g=None: len(g) if isinstance(g, tuple) else 4,
-            all_reduce=_all_reduce,
-            ReduceOp=SimpleNamespace(MAX="MAX"),
-        )
-        ctx = be.context(dist=fd, dist_initialized=True, groups=groups, rank=rk, world_size=4)
-        ex = subgraph_runtime.OperatorExecutor(be.torch, ctx)
-        rt = SimpleNamespace(dist=fd, initialized=True, rank=rk, world_size=4, groups=groups, synchronize=lambda: None)
-
-        rec = subgraph_runtime.execute_joint_case(ex, case, _CampaignProtocol(), rt, execution_modes=["eager"])
-        assert rec["status"] == "ok"
-        assert rec["collective_rendezvous"] == COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE
-        assert rdzv_groups == [world_grp]
+        assert leaf.group_id == "hccl@0,1,2,3"
+        assert leaf.rendezvous == "same_stream_all_reduce"
+        assert leaf.timed_op_ids == ("timed_world",)
+        assert node_group_for_rank(compiled, "pre_tp", rk) != leaf.group_id
 
     implicit_world_case = {
         **case,
-        "nodes": [case["nodes"][0], {
-            key: value for key, value in case["nodes"][1].items()
-            if key not in {"group", "group_ranks"}
-        }],
+        "nodes": [
+            case["nodes"][0],
+            {
+                key: value
+                for key, value in case["nodes"][1].items()
+                if key not in {"group", "group_ranks"}
+            },
+        ],
     }
     implicit = _compile_case(implicit_world_case, 4)
     assert implicit.timed_leaves == compiled.timed_leaves
@@ -246,7 +345,7 @@ def test_a2_rendezvous_synchronizes_timed_collective_peers_not_pre_node() -> Non
         _compile_case(both_timed, 4)
 
 
-def test_a3_complete_subgroup_without_canonical_placement_qualifies(tmp_path) -> None:
+def test_a3_complete_subgroup_without_canonical_placement_qualifies(cpu_dist) -> None:
     """A3: V2 world_size=4 named EP AllReduce with node group_ranks=[2,3] and no ordered_rank_placement qualifies."""
     ep_case = _make_comm_v2_case(
         acq="acq-a3-ep23",
@@ -258,69 +357,43 @@ def test_a3_complete_subgroup_without_canonical_placement_qualifies(tmp_path) ->
         node_group_ranks=[2, 3],
     )
     assert ep_case["canonical_key"]["ordered_rank_placement"] is None
-    plan = campaign_store.seal_payload(
-        {**_make_v2_plan([ep_case], plan_id="a3-w4-ep23"), "stage": "s1_joint", "world_size": 4},
-        "plan_sha256",
+    raw = seal_raw_bench_plan(
+        {**_make_v2_plan([ep_case], plan_id="a3-w4-ep23"), "stage": "s1_joint", "world_size": 4}
     )
-    env_fp = env_fingerprint.probe_env_fingerprint(
-        sku="Ascend910_9362", soc_arch="A3", observed_clock_mhz=1650.0, clock_source="test", environ={},
-    )
-    broker = _MultiRankBroker(world_size=4)
-    results: dict[int, dict[str, Any]] = {}
-    errors: list[BaseException] = []
-    camp_dir = tmp_path / "a3-camp"
-    compiled = _compile_case(ep_case, 4)
+    compiled = campaign_runner._compile_campaign(
+        campaign_runner.normalize_plan(raw), "s1_joint", 4
+    ).case_plans[0]
+    assert compiled.case_ranks == (2, 3)
+    assert timed_leaf_for_rank(compiled, 0) is None
+    assert timed_leaf_for_rank(compiled, 1) is None
+    leaf = timed_leaf_for_rank(compiled, 2)
+    assert leaf.member_ranks == (2, 3)
+    assert timed_leaf_for_rank(compiled, 3) == leaf
+    shared = cpu_dist.HashStore()
 
-    def _worker(rk: int) -> None:
-        try:
-            be = FakeBackend()
-            fd = SimpleNamespace(
-                is_initialized=lambda: True,
-                get_world_size=lambda g=None: len(g) if isinstance(g, tuple) else 4,
-                all_reduce=lambda tensor, op=None, group=None: tensor,
-                all_gather_object=broker.all_gather_object,
-                ReduceOp=SimpleNamespace(MAX="MAX"),
-            )
-            groups = _group_handles([compiled], rk)
-            rt = SimpleNamespace(
-                dist=fd, initialized=True, rank=rk, world_size=4, groups=groups, synchronize=lambda: None,
-            )
-            ctx = be.context(dist=fd, dist_initialized=True, groups=groups, rank=rk, world_size=4)
-            results[rk] = campaign_runner.run_campaign(
-                plan,
-                campaign_dir=camp_dir,
-                env_fingerprint=env_fp,
-                executor=subgraph_runtime.OperatorExecutor(be.torch, ctx),
-                protocol=_CampaignProtocol(repeat_us=30.0 + rk),
-                runtime=rt,
-                stage="s1_joint",
-                rank=rk,
-                world_size=4,
-                l2_bytes=1024,
-                nominal_clock_mhz=1650.0,
-                run_id="run-a3-ep23",
-            )
-        except BaseException as exc:
-            errors.append(exc)
+    def reduce(rank):
+        runtime = subgraph_runtime.TorchJointRuntime(None, rank=rank, world_size=4)
+        runtime.control = subgraph_runtime.ControlChannel(shared, rank, 2.0)
+        repeats = [("eager", True, 0, i, us) for i, us in enumerate((31.0 + rank, 33.0 + rank))]
+        return campaign_runner._reduce_collective_repeats(
+            repeats,
+            rank=rank,
+            part_ranks=leaf.member_ranks,
+            world_size=4,
+            runtime=runtime,
+            case_group=None,
+            group_id=leaf.group_id,
+        )
 
-    threads = [threading.Thread(target=_worker, args=(r,), name=f"rank-{r}") for r in range(4)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=10.0)
-    assert not errors, errors
-    manifest = results[0]
-    assert manifest["blocked_cases"] == []
-    assert len(manifest["cases"]) == 1
-    entry = manifest["cases"][0]
-    assert entry["status"] == "ok"
-    assert entry["qualified"] is True
-    assert "incomplete_rank_set" not in entry["unqualified_reasons"]
-    assert entry["participating_ranks"] == [2, 3]
-    assert entry["rank"] == 2
-    assert set(entry["rank_latencies_us"].keys()) == {"2", "3"}
-    assert entry["min_us"] == pytest.approx(33.0)
-    assert entry["p50_us"] == pytest.approx(34.0)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reduced = list(pool.map(reduce, leaf.member_ranks))
+    assert reduced[0] == reduced[1]
+    rows, medians, incomplete = reduced[0]
+    assert incomplete is False
+    assert medians == {"2": 34.0, "3": 35.0}
+    assert all(row[1] is True for row in rows)
+    assert [row[4] for row in rows] == [34.0, 36.0]
+    assert rows[0][5] == {"2": 33.0, "3": 34.0}
 
 
 def test_a6_campaign_cache_rejects_pre_rendezvous_entries_and_bumps_protocol_id(tmp_path) -> None:
@@ -349,16 +422,17 @@ def test_a6_campaign_cache_rejects_pre_rendezvous_entries_and_bumps_protocol_id(
         environ={},
     )
     current_env_fp = env_fingerprint.probe_env_fingerprint(
-        sku="Ascend910_9362", soc_arch="A3", observed_clock_mhz=1650.0,
-        clock_source="test", environ={},
+        sku="Ascend910_9362",
+        soc_arch="A3",
+        observed_clock_mhz=1650.0,
+        clock_source="test",
+        environ={},
     )
     assert current_env_fp["env_fingerprint_id"] != old_env_fp["env_fingerprint_id"]
     normalized = campaign_runner.normalize_plan(plan)
     compiled = campaign_runner._compile_campaign(normalized, "s1_joint", 2).case_plans[0]
     leaf = timed_leaf_for_rank(compiled, 0)
     assert leaf is not None
-    from mindie_agent.contracts.codec import CODEC
-
     camp_dir = tmp_path / "a6-camp"
     store = campaign_store.CampaignStore(camp_dir)
     stale_entry = {
@@ -392,15 +466,23 @@ def test_a6_campaign_cache_rejects_pre_rendezvous_entries_and_bumps_protocol_id(
         "leaf_id": leaf.id,
         "participating_ranks": list(leaf.member_ranks),
     }
-    store.commit_run(current_env_fp, run_id="run-missing-rendezvous", observation_rows=[],
-                     case_entries=[current_entry], nominal_clock_mhz=1650.0)
+    store.commit_run(
+        current_env_fp,
+        run_id="run-missing-rendezvous",
+        observation_rows=[],
+        case_entries=[current_entry],
+        nominal_clock_mhz=1650.0,
+    )
     env_id = current_env_fp["env_fingerprint_id"]
     lookup_options = {
         "execution_sha256": current_entry["execution_sha256"],
         "leaf_id": leaf.id,
         "participating_ranks": leaf.member_ranks,
     }
-    assert store.lookup(env_id, ar_case["canonical_key_digest"], "eager", "cold_hbm", **lookup_options) is not None
+    assert (
+        store.lookup(env_id, ar_case["canonical_key_digest"], "eager", "cold_hbm", **lookup_options)
+        is not None
+    )
     assert (
         store.lookup(
             env_id,
@@ -413,83 +495,78 @@ def test_a6_campaign_cache_rejects_pre_rendezvous_entries_and_bumps_protocol_id(
         is None
     )
 
-    def _run_two_rank(run_id: str, lat: float) -> tuple[dict[str, Any], dict[int, _CampaignProtocol]]:
-        broker = _MultiRankBroker(world_size=2)
-        out: dict[int, dict[str, Any]] = {}
-        protos: dict[int, _CampaignProtocol] = {}
-        errs: list[BaseException] = []
-
-        def _w(rk: int) -> None:
-            try:
-                be = FakeBackend()
-                fd = SimpleNamespace(
-                    is_initialized=lambda: True,
-                    get_world_size=lambda g=None: 2,
-                    all_reduce=lambda tensor, op=None, group=None: tensor,
-                    all_gather_object=broker.all_gather_object,
-                    ReduceOp=SimpleNamespace(MAX="MAX"),
-                )
-                groups = _group_handles([compiled], rk)
-                rt = SimpleNamespace(
-                    dist=fd, initialized=True, rank=rk, world_size=2, groups=groups, synchronize=lambda: None,
-                )
-                ctx = be.context(dist=fd, dist_initialized=True, groups=groups, rank=rk, world_size=2)
-                p = _CampaignProtocol(repeat_us=lat)
-                protos[rk] = p
-                out[rk] = campaign_runner.run_campaign(
-                    plan,
-                    campaign_dir=camp_dir,
-                    env_fingerprint=current_env_fp,
-                    executor=subgraph_runtime.OperatorExecutor(be.torch, ctx),
-                    protocol=p,
-                    runtime=rt,
-                    stage="s1_joint",
-                    rank=rk,
-                    world_size=2,
-                    l2_bytes=1024,
-                    nominal_clock_mhz=1650.0,
-                    run_id=run_id,
-                )
-            except BaseException as exc:
-                errs.append(exc)
-
-        ts = [threading.Thread(target=_w, args=(r,), name=f"rank-{r}") for r in (0, 1)]
-        for t in ts:
-            t.start()
-        for t in ts:
-            t.join(timeout=10.0)
-        assert not errs, errs
-        return out[0], protos
-
-    # First run at Stage 5C MUST miss the pre-rendezvous cache and re-measure with rendezvous provenance.
-    m1, p1 = _run_two_rank("run-s5c-1", 18.0)
-    assert m1["cache_hit_count"] == 0 and m1["executed_case_count"] == 1
-    assert len(p1[0].calls) == 1 and len(p1[1].calls) == 1
-    assert m1["cases"][0]["collective_rendezvous"] == COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE
-    assert m1["cases"][0]["min_us"] == pytest.approx(18.0)
-
-    # Second run with the upgraded entry hits the cache cleanly on both ranks!
-    m2, p2 = _run_two_rank("run-s5c-2", 99.0)
-    assert m2["cache_hit_count"] == 1 and m2["executed_case_count"] == 0
-    assert p2[0].calls == [] and p2[1].calls == []
-    assert m2["cases"][0]["collective_rendezvous"] == COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE
+    upgraded = {
+        **current_entry,
+        "collective_rendezvous": COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE,
+        "measured_in_run_id": "run-s5c-1",
+        "p50_us": 18.0,
+        "min_us": 18.0,
+    }
+    store.commit_run(
+        current_env_fp,
+        run_id="run-s5c-1",
+        observation_rows=[],
+        case_entries=[upgraded],
+        nominal_clock_mhz=1650.0,
+    )
+    for _ in range(2):
+        hit = store.lookup(
+            env_id,
+            ar_case["canonical_key_digest"],
+            "eager",
+            "cold_hbm",
+            required_collective_rendezvous=COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE,
+            **lookup_options,
+        )
+        assert hit["cache_status"] == "hit"
+        assert hit["collective_rendezvous"] == COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE
+        assert hit["p50_us"] == pytest.approx(18.0)
+        assert hit["min_us"] == pytest.approx(18.0)
+        assert hit["measured_in_run_id"] == "run-s5c-1"
+        assert hit["participating_ranks"] == [0, 1]
+        assert campaign_store.verify_case_raw_sha256(hit)
+        assert hit["execution_sha256"] == lookup_options["execution_sha256"]
+        assert hit["leaf_id"] == lookup_options["leaf_id"]
+    old_id = old_env_fp["env_fingerprint_id"]
+    original = store.lookup(old_id, ar_case["canonical_key_digest"], "eager", "cold_hbm")
+    assert original["measured_in_run_id"] == "run-origin-main"
+    assert original["p50_us"] == pytest.approx(199.0)
+    assert "collective_rendezvous" not in original
+    assert store.load_env(old_id)["timing_protocol_id"] == old_env_fp["timing_protocol_id"]
+    assert (
+        store.load_env(env_id)["timing_protocol_id"] == env_fingerprint.DEFAULT_TIMING_PROTOCOL_ID
+    )
+    assert store.load_index(old_id)["run_shards"] != store.load_index(env_id)["run_shards"]
+    assert (
+        store.lookup(
+            env_id,
+            ar_case["canonical_key_digest"],
+            "eager",
+            "cold_hbm",
+            **{**lookup_options, "participating_ranks": (0, 2)},
+        )
+        is None
+    )
+    assert (
+        store.lookup(
+            env_id,
+            ar_case["canonical_key_digest"],
+            "eager",
+            "cold_hbm",
+            **{**lookup_options, "leaf_id": "hccl@2,3"},
+        )
+        is None
+    )
+    assert (
+        store.lookup(
+            env_id, ar_case["canonical_key_digest"], "aclgraph", "cold_hbm", **lookup_options
+        )
+        is None
+    )
 
 
 def test_a7_standalone_subgraph_journal_preserves_rendezvous_provenance(tmp_path) -> None:
     """A7: Standalone bench subgraph --observations rows retain collective_rendezvous top-level & in identity.execution."""
-    be = FakeBackend()
-    fd = SimpleNamespace(
-        is_initialized=lambda: True,
-        get_world_size=lambda _g=None: 2,
-        all_reduce=lambda tensor, op=None, group=None: tensor,
-        ReduceOp=SimpleNamespace(MAX="MAX"),
-    )
-    groups = {"hccl@0,1": (0, 1)}
-    ctx = be.context(dist=fd, dist_initialized=True, groups=groups, rank=0, world_size=2)
-    ex = subgraph_runtime.OperatorExecutor(be.torch, ctx)
-    rt = SimpleNamespace(
-        dist=fd, initialized=True, rank=0, world_size=2, groups=groups, synchronize=lambda: None,
-    )
     case = {
         "case_id": "v1-ar-2r",
         "phase": "prefill",
@@ -508,17 +585,19 @@ def test_a7_standalone_subgraph_journal_preserves_rendezvous_provenance(tmp_path
                 "execution": {"mode": "eager", "stage": "s1_joint"},
             }
         },
-        "nodes": [{
-            "node_id": "n0",
-            "kind": "collective",
-            "op": "all_reduce",
-            "builder": "all_reduce",
-            "group": "tp",
-            "group_ranks": [0, 1],
-            "dtype": "bf16",
-            "nbytes": 4096,
-            "shape": {"bytes": 4096, "group_size": 2},
-        }],
+        "nodes": [
+            {
+                "node_id": "n0",
+                "kind": "collective",
+                "op": "all_reduce",
+                "builder": "all_reduce",
+                "group": "tp",
+                "group_ranks": [0, 1],
+                "dtype": "bf16",
+                "nbytes": 4096,
+                "shape": {"bytes": 4096, "group_size": 2},
+            }
+        ],
         "edges": [],
         "timed_boundary": {"include": ["n0"]},
     }
@@ -531,20 +610,44 @@ def test_a7_standalone_subgraph_journal_preserves_rendezvous_provenance(tmp_path
         "cases": [case],
     }
     obs_path = tmp_path / "rows.jsonl"
-    res = campaign_runner.run_subgraph_plan(
-        plan, runtime=rt, protocol=_CampaignProtocol(repeat_us=15.0), executor=ex, observations=obs_path,
-    )
-    assert res["status"] == "ok"
-    assert res["records"][0]["collective_rendezvous"] == COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE
+    execution = _compile_case(case, 2)
+    assert execution.timed_leaves[0].rendezvous == "same_stream_all_reduce"
+    journal = ObservationJournal(obs_path)
+    receipt = {
+        "status": "ok",
+        "qualified": True,
+        "validated": True,
+        "timed_nodes": ["n0"],
+        "collective_rendezvous": COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE,
+        "eager": {
+            "timer_source": "torch.npu.Event(enable_timing=True)",
+            "collective_rendezvous": COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE,
+            "modes": {
+                "eager": {"qualified": True, "trials": [{"trial": 0, "repeats_us": [15.0, 16.0]}]}
+            },
+        },
+    }
+    _emit_case_observations(journal, plan, case, receipt, "a7", "s1_joint", rank=0)
+    assert obs_path.is_file()
 
-    rows = [json.loads(line) for line in obs_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    rows = [
+        json.loads(line)
+        for line in obs_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
     obs_rows = [r for r in rows if r["record_type"] == "observation"]
     done_rows = [r for r in rows if r["record_type"] == "case_complete"]
     assert len(obs_rows) == 2
     for row in obs_rows:
         assert row["collective_rendezvous"] == COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE
-        assert row["identity"]["execution"]["collective_rendezvous"] == COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE
-    assert done_rows[0]["summary"]["collective_rendezvous"] == COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE
+        assert (
+            row["identity"]["execution"]["collective_rendezvous"]
+            == COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE
+        )
+    assert (
+        done_rows[0]["summary"]["collective_rendezvous"]
+        == COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE
+    )
 
     # A marker written before physical completion keys can be recovered from
     # its same-plan arm observations.
@@ -560,26 +663,28 @@ def test_a7_standalone_subgraph_journal_preserves_rendezvous_provenance(tmp_path
 
 def test_a10_norm_preserves_quant_matmul_operand_dtypes_and_layouts() -> None:
     """A10-norm: Node-less & single-node v2 quant_matmul preserve full dtypes/layouts through normalize_plan & begin_case."""
-    raw_key = campaign_store.normalize_canonical_key({
-        "sig_version": 2,
-        "kind": "operator",
-        "sku": "Ascend910_9362",
-        "soc_arch": "A3",
-        "abi_backend": "cann_aclnn",
-        "upstream_abi": "aclnnQuantMatmulWeightNz",
-        "bench_builder": "quant_matmul",
-        "canonical_shapes": {"m": 12, "k": 1536, "n": 65536},
-        "dtypes": {
-            "input": "int8",
-            "weight": "int8",
-            "act_scale": "fp32",
-            "weight_scale": "bf16",
-            "output": "bf16",
-        },
-        "layouts": {"input": "ND", "weight": "FRACTAL_NZ", "output": "ND"},
-        "capture_mode": "eager",
-        "residency": "cold_hbm",
-    })
+    raw_key = campaign_store.normalize_canonical_key(
+        {
+            "sig_version": 2,
+            "kind": "operator",
+            "sku": "Ascend910_9362",
+            "soc_arch": "A3",
+            "abi_backend": "cann_aclnn",
+            "upstream_abi": "aclnnQuantMatmulWeightNz",
+            "bench_builder": "quant_matmul",
+            "canonical_shapes": {"m": 12, "k": 1536, "n": 65536},
+            "dtypes": {
+                "input": "int8",
+                "weight": "int8",
+                "act_scale": "fp32",
+                "weight_scale": "bf16",
+                "output": "bf16",
+            },
+            "layouts": {"input": "ND", "weight": "FRACTAL_NZ", "output": "ND"},
+            "capture_mode": "eager",
+            "residency": "cold_hbm",
+        }
+    )
     digest = campaign_store.canonical_key_digest(raw_key)
     nodeless_case = {
         "acquisition_uid": "acq-a10-nodeless",
@@ -592,11 +697,19 @@ def test_a10_norm_preserves_quant_matmul_operand_dtypes_and_layouts() -> None:
         "case_id": f"k2-{digest}",
         "canonical_key_digest": digest,
         "canonical_key": raw_key,
-        "nodes": [{"node_id": "n0", "dtypes": {"weight_scale": "bf16"}, "layouts": {"input": "ND"}}],
+        "nodes": [
+            {"node_id": "n0", "dtypes": {"weight_scale": "bf16"}, "layouts": {"input": "ND"}}
+        ],
     }
-    mismatched_case = {**single_override_case, "nodes": [{
-        **single_override_case["nodes"][0], "dtypes": {"weight_scale": "fp16"},
-    }]}
+    mismatched_case = {
+        **single_override_case,
+        "nodes": [
+            {
+                **single_override_case["nodes"][0],
+                "dtypes": {"weight_scale": "fp16"},
+            }
+        ],
+    }
     with pytest.raises(ProfilerUsageError, match="bench_effective_key_mismatch: dtypes"):
         campaign_runner.normalize_plan(_make_v2_plan([mismatched_case]))
     plan = _make_v2_plan([nodeless_case, single_override_case], plan_id="a10-plan")
@@ -614,26 +727,19 @@ def test_a10_norm_preserves_quant_matmul_operand_dtypes_and_layouts() -> None:
     assert n1["dtypes"]["weight"] == "int8"
     assert n1["layouts"] == raw_key["layouts"]
 
-    # OperatorExecutor.begin_case populates _case_meta["dtypes"] on single-node cases and passes real quant_matmul args.
-    torch = _StubTorch()
-    ctx = _make_context(torch, arch="A3")
-    ctx["allow_cpu_smoke"] = True
-    ex = subgraph_runtime.OperatorExecutor(torch, ctx)
-    ex.begin_case(norm["cases"][0])
+    ctx = {}
+    executor = subgraph_runtime.OperatorExecutor(None, ctx)
+    executor.begin_case(norm["cases"][0])
     assert ctx["_case_meta"]["dtypes"] == raw_key["dtypes"]
-
-    ex.launch(n0)
-    qmm_calls = [c for c in torch.calls if c[0] == "npu_quant_matmul"]
-    assert len(qmm_calls) == 1
-    _name, args, kw = qmm_calls[0]
-    assert args[0].dtype == _DT_INT8
-    assert args[1].dtype == _DT_INT8
-    assert args[2].dtype == _DT_BF16  # BF16 weight_scale preserved!
-    assert "pertoken_scale" in kw and kw["pertoken_scale"].dtype == _DT_FP32
+    forwarded = _case_dtypes_map(n0, ctx)
+    assert forwarded["input"] == "int8"
+    assert forwarded["weight"] == "int8"
+    assert forwarded["weight_scale"] == "bf16"
+    assert forwarded["act_scale"] == "fp32"
 
     # Multi-node case must NOT leak case-level dtypes into _case_meta.
     multi_case = {**norm["cases"][0], "nodes": [n0, {**n0, "node_id": "n1"}]}
-    ex.begin_case(multi_case)
+    executor.begin_case(multi_case)
     assert "dtypes" not in ctx["_case_meta"]
 
 
@@ -695,59 +801,77 @@ def test_a13_fabric_payload_bytes_uses_actual_bytes_and_disqualifies_mismatch(
     )
 
     compiled = _compile_case(case, 8)
-    groups = _group_handles([compiled], 0)
+    node = case["nodes"][0]
+    assert compiled.timed_leaves[0].member_ranks == tuple(range(8))
+    assert campaign_runner._link_payload_bytes(case, node) == req_bytes
+    assert actual_shape_override["actual_bytes"] == expected_bytes
+    assert subgraph_runtime._node_shape_problem(node, actual_shape_override) == "mismatch"
+    matched = {**actual_shape_override, "actual_bytes": req_bytes}
+    assert subgraph_runtime._node_shape_problem(node, matched) is None
 
-    class _StubExec:
-        def __init__(self) -> None:
-            self.torch = FakeBackend().torch
-            self.context: dict[str, Any] = {
-                "rank": 0,
-                "world_size": 8,
-                "groups": groups,
-                "device": {"ordinal": 0},
-                "_actual_shape": {},
-            }
-            self.outputs: dict[str, Any] = {}
 
-        def begin_case(self, _c: Any) -> None:
-            self.context["_actual_shape"] = {}
-
-        def launch(self, node: Any, _up: Any = (), *, hot: bool = False) -> Any:
-            del hot
-            nid = str(node.get("node_id") or "n0")
-            self.context["_actual_shape"] = {
-                **actual_shape_override,
-                "node_shapes": {nid: dict(actual_shape_override)},
-            }
-            return None
-
-        def reset(self) -> None:
-            return None
-
-    entry, rows, dest = campaign_runner._execute_measured_case(
-        case,
-        execution_plan=compiled,
-        executor=_StubExec(),
-        protocol=_CampaignProtocol(repeat_us=25.0),
-        runtime=SimpleNamespace(rank=0, world_size=8, synchronize=lambda: None, groups=groups),
-        stage="s1_joint",
-        soc_arch="A3",
+@pytest.mark.live_npu
+def test_single_die_fabric_receipt_reports_executed_payload_bytes(live, tmp_path):
+    torch, context, executor, protocol, runtime = live
+    dist = torch.distributed
+    dist.init_process_group(
+        "hccl",
+        init_method=(tmp_path / "hccl-rendezvous").as_uri(),
         rank=0,
-        world_size=8,
-        campaign_id="camp-a13",
-        run_id="run-a13",
-        env_id="env-a13",
-        observed_clock_mhz=1650.0,
-        clock_source="test",
-        nominal_clock_mhz=1650.0,
-        baseline_clock_mhz=1650.0,
-        l2_bytes=1024,
+        world_size=1,
+        timeout=timedelta(seconds=4),
     )
-    assert dest == "cases"
+    runtime.dist = dist
+    runtime.initialized = True
+    runtime.groups["hccl@0"] = dist.group.WORLD
+    context.update(dist=dist, dist_initialized=True, groups=runtime.groups, world_size=1, rank=0)
+    case = _make_comm_v2_case(
+        acq="measured-byte-mismatch",
+        group_size=1,
+        ordered_rank_placement=[0],
+        node_group="world",
+        node_group_ranks=[0],
+    )
+    case["link_payload_bytes"] = 2048
+    case["residency"] = case["canonical_key"]["residency"] = "warm_l2"
+    key = case["canonical_key"]
+    case.update(
+        canonical_key_digest=campaign_store.canonical_key_digest(key),
+        case_id=campaign_store.canonical_case_id(key),
+    )
+    raw = seal_raw_bench_plan(
+        {
+            **_make_v2_plan([case]),
+            "stage": "s1_joint",
+            "timing_protocol": {
+                "warmups": 0,
+                "trials": 1,
+                "repeats_per_trial": 2,
+                "timing_modes": ["eager"],
+            },
+        }
+    )
+    env = live_env_fingerprint()
+    directory = tmp_path / "campaign"
+    manifest = campaign_runner.run_campaign(
+        raw,
+        campaign_dir=directory,
+        env_fingerprint=env,
+        executor=executor,
+        protocol=protocol,
+        runtime=runtime,
+    )
+    assert manifest["blocked_cases"] == []
+    [entry] = manifest["cases"]
     assert entry["qualified"] is False
     assert "payload_bytes_mismatch" in entry["unqualified_reasons"]
-    assert rows and all(r["bytes"] == expected_bytes for r in rows)
-    assert all(r["qualified"] is False for r in rows)
+    assert entry["link_payload_bytes"] == 4096
+    path = directory / "buckets" / env["env_fingerprint_id"] / manifest["observations_jsonl"]
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    samples = [row for row in rows if row["record_type"] == "observation"]
+    assert len(samples) == 2
+    assert {sample["bytes"] for sample in samples} == {4096}
+    assert all(sample["qualified"] is False for sample in samples)
 
 
 def test_a17_v1_normalization_preserves_resident_hbm_bytes() -> None:
@@ -758,337 +882,204 @@ def test_a17_v1_normalization_preserves_resident_hbm_bytes() -> None:
         "plan_id": "a17-v1-logits",
         "sku": "Ascend910_9362",
         "execution_modes": ["eager"],
-        "cases": [{
-            "case_id": "bf16.logits",
-            "builder": "matmul",
-            "op": "matmul",
-            "dtype": "bf16",
-            "hbm_bytes": declared,
-            "shape": {"m": 8, "n": 18992, "k": 5120},
-            "nodes": [{
-                "node_id": "n0",
-                "kind": "operator",
+        "cases": [
+            {
+                "case_id": "bf16.logits",
                 "builder": "matmul",
                 "op": "matmul",
                 "dtype": "bf16",
+                "hbm_bytes": declared,
                 "shape": {"m": 8, "n": 18992, "k": 5120},
-            }],
-            "edges": [],
-        }],
+                "nodes": [
+                    {
+                        "node_id": "n0",
+                        "kind": "operator",
+                        "builder": "matmul",
+                        "op": "matmul",
+                        "dtype": "bf16",
+                        "shape": {"m": 8, "n": 18992, "k": 5120},
+                    }
+                ],
+                "edges": [],
+            }
+        ],
     }
-    norm_v1 = campaign_runner.normalize_plan(v1_plan)
+    norm_v1 = campaign_runner.normalize_plan(seal_raw_bench_plan(v1_plan))
     c1 = norm_v1["cases"][0]
     assert c1["resident_hbm_bytes"] == declared
     assert "hbm_bytes" not in c1
 
     # V2 plans carrying work_bytes (traffic) must NOT get resident_hbm_bytes fabricated.
-    v2_case = _make_v2_case(acq="acq-a17-v2", builder="matmul", shape={"m": 8, "n": 18992, "k": 5120})
+    v2_case = _make_v2_case(
+        acq="acq-a17-v2", builder="matmul", shape={"m": 8, "n": 18992, "k": 5120}
+    )
     norm_v2 = campaign_runner.normalize_plan(_make_v2_plan([v2_case], plan_id="a17-v2"))
     assert "resident_hbm_bytes" not in norm_v2["cases"][0]
 
 
-def test_a18_graph_capture_oom_classified_as_over_budget() -> None:
-    """A18: ACLGraph capture OOM preserves OOM classification and becomes status='over_budget', not 'failed'."""
-    torch = _StubTorch()
+@pytest.mark.live_npu
+def test_a18_graph_capture_oom_classified_as_over_budget(live):
+    torch, ctx, executor, protocol, runtime = live
+    device = ctx["device"]["ordinal"]
+    source = torch.ones((1, 128), device="npu")
+    node = {"node_id": "large", "builder": "rms_norm"}
+    allocation_limit = torch.npu.memory_reserved(device) + 32 * MIB
+    total = torch.npu.get_device_properties(device).total_memory
 
-    class _FakeGraph:
-        def reset(self) -> None:
-            return None
+    def launch():
+        if torch.npu.is_current_stream_capturing():
+            return [torch.empty(allocation_limit + MIB, dtype=torch.uint8, device=f"npu:{device}")]
+        return [source + 1]
 
-    class _OomGraphCtx:
-        def __init__(self, _graph: Any, pool: Any = None) -> None:
-            del pool
-
-        def __enter__(self) -> None:
-            raise RuntimeError("NPU out of memory allocating ACLGraph memory pool")
-
-        def __exit__(self, *_exc: Any) -> bool:
-            return False
-
-    torch.npu.NPUGraph = _FakeGraph
-    torch.npu.graph = _OomGraphCtx
-    torch.npu.graph_pool_handle = lambda: (0, 1)
-    torch.npu.empty_cache = lambda: None
-    torch.npu.empty_virt_addr_cache = lambda: None
-
-    rt = subgraph_runtime.TorchJointRuntime(torch)
-    cap, receipt = rt.capture(lambda: None, "c-oom.aclgraph")
-    assert cap is None
+    old_fraction = torch.npu.get_per_process_memory_fraction(device)
+    torch.npu.set_per_process_memory_fraction(allocation_limit / total, device)
+    try:
+        graph, receipt, agree, qualified = subgraph_runtime._capture_and_time_graph(
+            executor,
+            runtime,
+            protocol,
+            {"case_id": "a18"},
+            [node],
+            launch,
+            {},
+        )
+    finally:
+        torch.npu.set_per_process_memory_fraction(old_fraction, device)
+    assert graph is None
     assert receipt["status"] == "capture_failed"
     assert receipt["over_budget"] is True
     assert receipt["capture_oom"] is True
     assert receipt["status_hint"] == "over_budget"
     assert "out of memory" in receipt["reason"].lower()
-
-    # End-to-end through _execute_measured_case: ACLGraph-only decode OOM -> status="over_budget".
-    case = _make_v2_case(
-        acq="acq-a18-oom",
-        builder="rms_norm",
-        shape={"tokens": 16, "width": 64},
-        capture_mode="aclgraph",
-    )
-    ctx = _make_context(torch, arch="A3")
-    ex = subgraph_runtime.OperatorExecutor(torch, ctx)
-    entry, rows, dest = campaign_runner._execute_measured_case(
-        case,
-        execution_plan=_compile_case(case, 1, stage="s0_local"),
-        executor=ex,
-        protocol=_CampaignProtocol(),
-        runtime=rt,
-        stage="s0_local",
-        soc_arch="A3",
-        rank=0,
-        world_size=1,
-        campaign_id="camp-a18",
-        run_id="run-a18",
-        env_id="env-a18",
-        observed_clock_mhz=1650.0,
-        clock_source="test",
-        nominal_clock_mhz=1650.0,
-        baseline_clock_mhz=1650.0,
-        l2_bytes=1024,
-    )
-    assert dest == "blocked"
-    assert entry["status"] == "over_budget"
-    assert "out of memory" in str(entry["reason"]).lower()
-    assert rows and rows[0]["status"] == "over_budget"
+    assert agree is False
+    assert qualified is False
+    assert torch.npu.get_per_process_memory_fraction(device) == old_fraction
 
 
-def test_a20_single_slot_and_dynamic_disallow_omit_fake_hot_control() -> None:
-    """A20-runtime: Single-slot fallback omits hot_enqueue/hot_control_allowed; dynamic disallow skips hot_control."""
-    be = FakeBackend()
-    # Exact counterexample: L2=128 MiB, slot=320 MiB, cap=600 MiB -> ring falls back to 1 slot.
-    plan_single = cold_ring_plan(128 * MIB, slot_bytes=320 * MIB, cap_bytes=600 * MIB)
-    assert plan_single["single_slot_fallback"] is True
-    ring_single = ColdRing(be.torch, plan_single, ordinal=0).allocate()
-    ctx_single = be.context(
-        ring=ring_single,
-        ring_plan=plan_single,
-        budget={"cap_bytes": 600 * MIB},
-        l2_bytes=128 * MIB,
-    )
-    ex_single = subgraph_runtime.OperatorExecutor(be.torch, ctx_single)
-    hot_launches: list[bool] = []
-    orig_launch = ex_single.launch
-
-    def _rec_launch(node: Any, up: Any = (), *, hot: bool = False) -> Any:
-        hot_launches.append(bool(hot))
-        return orig_launch(node, up, hot=hot)
-
-    ex_single.launch = _rec_launch  # type: ignore[method-assign]
-    seen_kw: dict[str, Any] = {}
-
-    class _W2ContractProtocol:
-        def run(self, enqueue: Any, **kwargs: Any) -> dict[str, Any]:
-            seen_kw.clear()
-            seen_kw.update(kwargs)
-            enqueue()
-            hot_fn = kwargs.get("hot_enqueue")
-            hot_allow = kwargs.get("hot_control_allowed")
-            payload: dict[str, Any] = {
-                "minimum_ms": 0.02,
-                "qualified": True,
-                "timer_source": "torch.npu.Event(enable_timing=True)",
-                "modes": {"eager": {"qualified": True, "p50_us": 20.0}},
-            }
-            if callable(hot_fn) and (hot_allow is None or hot_allow()):
-                hot_fn()
-                payload["hot_control"] = {"kind": "hot_control", "offset_bytes": 0, "median_us": 10.0}
-            return payload
-
-    small_case = {
+@pytest.mark.live_npu
+def test_a20_single_slot_and_dynamic_disallow_omit_fake_hot_control(live):
+    torch, ctx, executor, protocol, _ = live
+    single = cold_ring_plan(1024, slot_bytes=2560, cap_bytes=4800)
+    multi = cold_ring_plan(1024, slot_bytes=1024, cap_bytes=32768)
+    assert single["single_slot_fallback"] is True
+    assert multi["single_slot_fallback"] is False
+    case = {
         "case_id": "a20-vadd",
         "phase": "prefill",
-        "execution_modes": ["eager"],
-        "nodes": [{
-            "node_id": "n0",
-            "kind": "operator",
-            "builder": "vector_add",
-            "op": "vector_add",
-            "dtype": "bf16",
-            "shape": {"tokens": 1, "width": 128},
-        }],
+        "nodes": [
+            {
+                "node_id": "n0",
+                "kind": "operator",
+                "builder": "vector_add",
+                "dtype": "bf16",
+                "shape": {"tokens": 1, "width": 128},
+            }
+        ],
         "edges": [],
         "timed_boundary": {"include": ["n0"]},
     }
-    rec = subgraph_runtime.execute_local_case(
-        ex_single, small_case, _W2ContractProtocol(), execution_modes=["eager"]
-    )
-    assert rec["status"] == "ok"
-    assert "hot_enqueue" not in seen_kw
-    assert "hot_control_allowed" not in seen_kw
-    assert "hot_control" not in rec["timing"]
-    assert hot_launches == [False]
-    ring_single.close()
-
-    # Dynamic disallow: allow_hot() True pre-call, but cold pass sets _single_slot_l2_flush_required=True.
-    plan_multi = cold_ring_plan(1024, slot_bytes=1024, cap_bytes=64 * MIB)
-    assert plan_multi["single_slot_fallback"] is False
-    ring_multi = ColdRing(be.torch, plan_multi, ordinal=0).allocate()
-    ctx_dyn = be.context(
-        ring=ring_multi,
-        ring_plan=plan_multi,
-        budget={"cap_bytes": 64 * MIB},
-        l2_bytes=1024,
-    )
-    ex_dyn = subgraph_runtime.OperatorExecutor(be.torch, ctx_dyn)
-    dyn_launches: list[bool] = []
-    orig_dyn_launch = ex_dyn.launch
-
-    def _flip_during_cold(node: Any, up: Any = (), *, hot: bool = False) -> Any:
-        dyn_launches.append(bool(hot))
-        out = orig_dyn_launch(node, up, hot=hot)
-        ctx_dyn["_single_slot_l2_flush_required"] = True
-        return out
-
-    ex_dyn.launch = _flip_during_cold  # type: ignore[method-assign]
-    rec_dyn = subgraph_runtime.execute_local_case(
-        ex_dyn, small_case, _W2ContractProtocol(), execution_modes=["eager"]
-    )
-    assert callable(seen_kw.get("hot_enqueue"))
-    assert callable(seen_kw.get("hot_control_allowed"))
-    assert seen_kw["hot_control_allowed"]() is False
-    assert "hot_control" not in rec_dyn["timing"]
-    assert dyn_launches == [False]
-
-    # When allow_hot() stays True, hot_enqueue strictly launches with hot=True!
-    ctx_ok = be.context(
-        ring=ring_multi,
-        ring_plan=plan_multi,
-        budget={"cap_bytes": 64 * MIB},
-        l2_bytes=1024,
-    )
-    ex_ok = subgraph_runtime.OperatorExecutor(be.torch, ctx_ok)
-    ok_launches: list[bool] = []
-    orig_ok_launch = ex_ok.launch
-
-    def _track_ok(node: Any, up: Any = (), *, hot: bool = False) -> Any:
-        ok_launches.append(bool(hot))
-        return orig_ok_launch(node, up, hot=hot)
-
-    ex_ok.launch = _track_ok  # type: ignore[method-assign]
-    rec_ok = subgraph_runtime.execute_local_case(
-        ex_ok, small_case, _W2ContractProtocol(), execution_modes=["eager"]
-    )
-    assert seen_kw["hot_control_allowed"]() is True
-    assert "hot_control" in rec_ok["timing"]
-    assert ok_launches == [False, True]
-    ring_multi.close()
+    ws_bytes = estimate_working_set_bytes(case)
+    for plan, expected in ((single, False), (multi, True)):
+        ring = ColdRing(torch, plan, ordinal=ctx["device"]["ordinal"]).allocate()
+        try:
+            ctx.update(ring=ring, ring_plan=plan, l2_bytes=1024, budget={"cap_bytes": 64 * MIB})
+            assert (
+                subgraph_runtime._allow_hot_control(
+                    ctx, 64 * MIB, ws_bytes, plan["single_slot_fallback"]
+                )
+                is expected
+            )
+            receipt = subgraph_runtime.execute_local_case(
+                executor, case, protocol, execution_modes=["eager"]
+            )
+            assert receipt["status"] == "ok"
+            assert ("hot_control" in receipt["timing"]) is expected
+            assert (("n0", True) in executor.built) is expected
+            assert ("n0", False) in executor.built
+        finally:
+            executor.reset()
+            ring.close()
+    ctx["_single_slot_l2_flush_required"] = True
+    assert subgraph_runtime._allow_hot_control(ctx, 64 * MIB, ws_bytes, False) is False
+    ctx["_single_slot_l2_flush_required"] = False
+    assert subgraph_runtime._allow_hot_control(ctx, 64 * MIB, ws_bytes, False) is True
+    assert subgraph_runtime._allow_hot_control(ctx, ws_bytes - 1, ws_bytes, False) is False
 
 
-def test_b1_typeerror_inside_timed_op_never_strips_sync_and_replays() -> None:
-    """Bucket B1: Genuine TypeError inside timed op propagates once without stripping rendezvous or pre_repeat."""
-    # 1. execute_joint_case: TypeError inside collective op propagates immediately (1 protocol.run call).
-    be = FakeBackend()
-    fd = SimpleNamespace(
-        is_initialized=lambda: True,
-        get_world_size=lambda _g=None: 2,
-        all_reduce=lambda tensor, op=None, group=None: (
-            tensor if (op == "MAX" or getattr(tensor, "numel", lambda: 0)() == 1)
-            else (_ for _ in ()).throw(TypeError("real_op_type_error"))
-        ),
-        ReduceOp=SimpleNamespace(MAX="MAX"),
-    )
-    groups = {"hccl@0,1": (0, 1)}
-    ctx = be.context(dist=fd, dist_initialized=True, groups=groups, rank=0, world_size=2)
-    ex = subgraph_runtime.OperatorExecutor(be.torch, ctx)
-    rt = SimpleNamespace(dist=fd, initialized=True, rank=0, world_size=2, groups=groups, synchronize=lambda: None)
-    coll_case = {
-        "case_id": "b1-joint-typeerror",
-        "phase": "prefill",
-        "nodes": [{
-            "node_id": "n0",
-            "kind": "collective",
-            "op": "all_reduce",
-            "builder": "all_reduce",
-            "group": "tp",
-            "group_ranks": [0, 1],
-            "dtype": "bf16",
-            "nbytes": 4096,
-            "shape": {"bytes": 4096, "group_size": 2},
-        }],
-        "edges": [],
-        "timed_boundary": {"include": ["n0"]},
-    }
-    proto = _CampaignProtocol()
-    with pytest.raises(TypeError, match="real_op_type_error"):
-        subgraph_runtime.execute_joint_case(ex, coll_case, proto, rt, execution_modes=["eager"])
-    assert len(proto.calls) == 1
+@pytest.mark.live_npu
+def test_b1_typeerror_inside_timed_op_never_strips_sync_and_replays(live):
+    torch, ctx, _, protocol, _ = live
+    source = torch.ones(128, device="npu")
+    destination = torch.zeros_like(source)
+    adapter = campaign_runner._ProtocolAdapter(protocol, warmups=0, trials=1, repeats=2)
 
-    # 2. _execute_measured_case single-node collective path: TypeError never strips rendezvous and replays.
-    v2_coll = _make_comm_v2_case(
-        acq="acq-b1-single",
-        builder="all_reduce",
-        bytes_val=4096,
-        group_size=2,
-        ordered_rank_placement=[0, 1],
-        node_group="tp",
-        node_group_ranks=[0, 1],
-    )
-    proto2 = _CampaignProtocol()
-    entry, _rows, dest = campaign_runner._execute_measured_case(
-        v2_coll,
-        execution_plan=_compile_case(v2_coll, 2),
-        executor=subgraph_runtime.OperatorExecutor(be.torch, ctx),
-        protocol=proto2,
-        runtime=rt,
-        stage="s1_joint",
-        soc_arch="A3",
-        rank=0,
-        world_size=2,
-        campaign_id="camp-b1",
-        run_id="run-b1",
-        env_id="env-b1",
-        observed_clock_mhz=1650.0,
-        clock_source="test",
-        nominal_clock_mhz=1650.0,
-        baseline_clock_mhz=1650.0,
-        l2_bytes=None,
-    )
-    assert dest == "blocked"
-    assert entry["status"] == "failed"
-    assert "real_op_type_error" in str(entry["reason"])
-    assert len(proto2.calls) == 1
+    def enqueue():
+        destination.add_(source)
+        return torch.add(source, "invalid operand")
 
-    # 3. execute_local_case with local_flush_op: TypeError never strips pre_repeat and replays.
-    be_loc = FakeBackend()
-    plan_s = cold_ring_plan(1024, slot_bytes=2560, cap_bytes=4800)
-    ring_s = ColdRing(be_loc.torch, plan_s, ordinal=0).allocate()
-    ctx_loc = be_loc.context(
-        ring=ring_s,
-        ring_plan=plan_s,
-        budget={"cap_bytes": 64 * MIB},
-        l2_bytes=1024,
-        op_overrides={"rms_norm": lambda *_a, **_k: (_ for _ in ()).throw(TypeError("local_op_type_error"))},
-    )
-    ex_loc = subgraph_runtime.OperatorExecutor(be_loc.torch, ctx_loc)
-    loc_case = _make_v2_case(acq="acq-b1-loc", builder="rms_norm", shape={"tokens": 16, "width": 64})
-    proto3 = _CampaignProtocol()
-    with pytest.raises(TypeError, match="local_op_type_error"):
-        subgraph_runtime.execute_local_case(ex_loc, loc_case, proto3, execution_modes=["eager"])
-    assert len(proto3.calls) == 1
-    assert proto3.pre_repeat_calls == 1
-    ring_s.close()
+    def rendezvous():
+        destination.add_(2)
+
+    def flush():
+        destination.add_(4)
+
+    with pytest.raises(TypeError, match="add"):
+        subgraph_runtime._run_protocol(
+            adapter,
+            enqueue,
+            case_id="bad-kernel",
+            run_kwargs={
+                "kind": "collective",
+                "nbytes": 4096,
+                "pre_repeat": flush,
+                "collective_rendezvous": rendezvous,
+                "collective_rendezvous_kind": COLLECTIVE_RENDEZVOUS_SAME_STREAM_ALL_REDUCE,
+                "timing_modes": ("eager",),
+            },
+        )
+    torch.npu.synchronize()
+    assert torch.equal(destination, torch.full_like(source, 7))
+    assert ctx["timer_source"] == "torch.npu.Event(enable_timing=True)"
+    assert protocol.repeats == 2
 
 
-def test_b2_merge_world_case_records_selects_lowest_participating_rank() -> None:
-    """Bucket B2: _merge_world_case_records directly selects the lowest participating rank."""
-    gathered_payloads = [
-        (0, {}),
-        (1, {}),
-        (3, {0: {"dest": "cases", "entry": {"rank": 3}, "rows": [{"rank": 3}], "index_entry": {"rank": 3}, "hit": False, "executed": True}}),
-        (2, {0: {"dest": "cases", "entry": {"rank": 2}, "rows": [{"rank": 2}], "index_entry": {"rank": 2}, "hit": False, "executed": True}}),
-    ]
-    fake_dist = SimpleNamespace(
-        all_gather_object=lambda out, _obj, group=None: out.__setitem__(slice(None), gathered_payloads)
-    )
-    rt = SimpleNamespace(dist=fake_dist)
-    cases_out, blocked, diag, obs, idx_entries, hits, executed, is_writer = (
-        campaign_runner._merge_world_case_records({}, plan_case_count=1, rank=0, world_size=4, runtime=rt)
-    )
+def test_b2_merge_world_case_records_selects_lowest_participating_rank(cpu_dist):
+    shared = cpu_dist.HashStore()
+
+    def merge(rank):
+        runtime = subgraph_runtime.TorchJointRuntime(None, rank=rank, world_size=4)
+        runtime.dist = cpu_dist
+        runtime.control = subgraph_runtime.ControlChannel(shared, rank, 2.0)
+        row = {"rank": rank}
+        records = (
+            {
+                0: {
+                    "dest": "cases",
+                    "entry": row,
+                    "rows": [row],
+                    "index_entry": row,
+                    "hit": False,
+                    "executed": True,
+                }
+            }
+            if rank in {2, 3}
+            else {}
+        )
+        return campaign_runner._merge_world_case_records(
+            records,
+            plan_case_count=1,
+            rank=rank,
+            world_size=4,
+            runtime=runtime,
+        )
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(merge, range(4)))
+    cases, blocked, diag, obs, indexes, hits, executed, is_writer = results[0]
     assert is_writer is True
+    assert all(item[-1] is False for item in results[1:])
     assert blocked == [] and diag == []
     assert hits == 0 and executed == 1
-    assert cases_out == [{"rank": 2}]
+    assert cases == [{"rank": 2}]
     assert obs == [{"rank": 2}]
-    assert idx_entries == [{"rank": 2}]
+    assert indexes == [{"rank": 2}]

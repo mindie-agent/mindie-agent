@@ -29,15 +29,25 @@ Read-only model; no capture, replay, or filesystem effect.
 
 from __future__ import annotations
 
-import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from enum import Enum
-from typing import Any, Mapping
+from typing import Any
 
-from .aclgraph_schema import (ACLGraphModelError, GraphMode, HcclExpansion,
-                              StreamInterval, ParallelRegion, _int, _num)
-from mindie_agent.profiler.sources.profiler_configs import (ACLGraphLaunchConfig, DEFAULT_ACLGRAPH_LAUNCH_CONFIG,
-                               DEFAULT_MEMORY_FORENSICS_CONFIG)
+from mindie_agent.profiler.sources.profiler_configs import (
+    DEFAULT_ACLGRAPH_LAUNCH_CONFIG,
+    DEFAULT_MEMORY_FORENSICS_CONFIG,
+    ACLGraphLaunchConfig,
+)
+
+from .aclgraph_schema import (
+    ACLGraphModelError,
+    GraphMode,
+    HcclExpansion,
+    ParallelRegion,
+    StreamInterval,
+    _int,
+    _num,
+)
 
 MIB = DEFAULT_MEMORY_FORENSICS_CONFIG.min_leak_bytes
 SQ_CQ_DEFAULT_CAPACITY = DEFAULT_ACLGRAPH_LAUNCH_CONFIG.sq_cq_stream_capacity
@@ -119,7 +129,7 @@ def diagnose_region(
     dag = region.dag
     intervals = [node.interval for node in dag.nodes]
     streams = {x.stream_id for x in intervals}
-    overlap, pct, span = dag.overlap_us, dag.overlap_pct, dag.critical_path_us
+    pct, span = dag.overlap_pct, dag.critical_path_us
     # Only observed DAG wall time and overlap are reported here.  A modeled
     # memory service would add an unobserved duration to the measured span.
     wall = dag.event_wall_us
@@ -232,6 +242,8 @@ class SQBudget:
 
     @property
     def required(self) -> int:
+        if self.mode in (GraphMode.NONE, GraphMode.EAGER):
+            return 0
         return self.captured_batch_sizes * self.subgraphs_per_step * self.active_streams_per_graph
 
     @property
@@ -270,18 +282,19 @@ class SuperKernelEligibility:
     static_decode: bool
     capturable_ops: bool
     dynamic_tiling_host_sync: bool
-    dcci_after_kernel_end: bool = True
+    dcci_after_kernel_end: bool | None = True
     reason: str = ""
 
     def __post_init__(self) -> None:
-        for name in ("eligible", "static_decode", "capturable_ops",
-                     "dynamic_tiling_host_sync", "dcci_after_kernel_end"):
+        for name in ("eligible", "static_decode", "capturable_ops", "dynamic_tiling_host_sync"):
             if not isinstance(getattr(self, name), bool):
                 raise ACLGraphModelError(f"{name} must be bool")
+        if self.dcci_after_kernel_end is not None and type(self.dcci_after_kernel_end) is not bool:
+            raise ACLGraphModelError("dcci_after_kernel_end must be bool or unavailable")
 
     @property
     def optimize_options(self) -> Mapping[str, list[str]]:
-        return {"dcci_after_kernel_end": [DCCI_AFTER_KERNEL_END]} if self.eligible else {}
+        return {"dcci_after_kernel_end": [DCCI_AFTER_KERNEL_END]} if self.dcci_after_kernel_end else {}
 
 
 def check_superkernel_eligibility(static_decode: bool, capturable_ops: bool = True,
@@ -297,9 +310,9 @@ def check_superkernel_eligibility(static_decode: bool, capturable_ops: bool = Tr
     elif dynamic_tiling_host_sync:
         reason = "dynamic tiling host sync is forbidden inside replay"
     else:
-        reason = "static decode + capturable ops; dcci_after_kernel_end applies"
+        reason = "static decode and capturable operators"
     return SuperKernelEligibility(static_decode and capturable_ops and not dynamic_tiling_host_sync,
-                                  static_decode, capturable_ops, dynamic_tiling_host_sync, True, reason)
+                                  static_decode, capturable_ops, dynamic_tiling_host_sync, reason=reason)
 
 
 def effective_launch_floor_us(
@@ -311,7 +324,8 @@ def effective_launch_floor_us(
     key = str(mode).strip().lower()
     if not isinstance(superkernel, bool):
         raise ACLGraphModelError("superkernel must be bool")
-    aliases = {"aclgraph_full": "full", "aclgraph_piecewise": "piecewise", "aclgraph_superkernel": "superkernel"}
+    aliases = {"aclgraph_full": "full", "aclgraph_piecewise": "piecewise",
+               "aclgraph_superkernel": "superkernel", "full_decode": "full_decode_only"}
     key = aliases.get(key, key)
     mode_table = {
         "superkernel": config.superkernel_us,
@@ -320,6 +334,7 @@ def effective_launch_floor_us(
         "piecewise": config.piecewise_graph_us,
         "full_and_piecewise": config.piecewise_graph_us,
         "none": config.eager_us,
+        "eager": config.eager_us,
     }
     if key != "superkernel" and key not in {item.value for item in GraphMode}:
         raise ACLGraphModelError(f"unknown graph mode: {mode!r}")
@@ -327,7 +342,7 @@ def effective_launch_floor_us(
         if key not in ("full", "full_decode_only", "superkernel"):
             raise ACLGraphModelError(f"superkernel requires a full-graph mode, got {mode!r}")
         return config.superkernel_us
-    return mode_table.get(key, config.full_graph_us)
+    return mode_table[key]
 
 
 @dataclass(frozen=True, slots=True)

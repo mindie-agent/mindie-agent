@@ -33,15 +33,18 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import replace
 from math import prod
-from typing import Any
 
+from mindie_agent.sim.catalog.config import _int, _required_int, config_mapping, entry_value
 from mindie_agent.sim.catalog.quant import (
     lookup_layer_quant_override,
     merge_layer_quant_override,
     projection_quant,
 )
 from mindie_agent.sim.catalog.weight_terms import WeightTerm, _t
+from mindie_agent.sim.ir.bindings import canonical_sha256
+from mindie_agent.sim.ir.total_values import LookupResult, Slot
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import JsonNull, JsonValue, wire_array, wire_integer
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import QuantSpec
 
@@ -52,27 +55,26 @@ LINEAR_KDA_FAMILY_KINDS = frozenset({
 })
 
 
-def _merge_layer_quant_override(base: QuantSpec, raw: Any) -> QuantSpec:
+def _merge_layer_quant_override(base: QuantSpec, raw: JsonValue | QuantSpec) -> QuantSpec:
     """Apply one per-layer quant override (``QuantSpec`` or mapping) onto ``base``."""
     return merge_layer_quant_override(base, raw)
 
 
-def _lookup_layer_quant_override(model: ModelSpec, plan: LayerPlan) -> Any | None:
-    meta = dict(getattr(model, "metadata", ()) or ())
-    sources: list[Mapping[str, Any]] = []
-    meta_ov = meta.get("layer_quant_overrides")
-    if isinstance(meta_ov, Mapping):
+def _lookup_layer_quant_override(model: ModelSpec, plan: LayerPlan) -> LookupResult[JsonValue]:
+    sources: list[Mapping[str, JsonValue]] = []
+    meta_ov = entry_value(model.metadata, "layer_quant_overrides").value_or(JsonNull.NULL)
+    if isinstance(meta_ov, dict):
         sources.append(meta_ov)
-    quant = getattr(model, "quant", None)
-    if quant is not None and getattr(quant, "layer_quant_overrides", ()):
+    quant = model.quant.value if model.quant.present else None
+    if quant is not None and quant.layer_quant_overrides:
         quant_ov = quant.layer_quant_overrides_dict()
         if quant_ov:
             sources.append(quant_ov)
     for overrides in sources:
         matched = lookup_layer_quant_override(overrides, plan)
-        if matched is not None:
+        if matched.found:
             return matched
-    return None
+    return LookupResult.miss()
 
 
 def _layer_resolved_quant(model: ModelSpec, plan: LayerPlan) -> QuantSpec:
@@ -83,10 +85,10 @@ def _layer_resolved_quant(model: ModelSpec, plan: LayerPlan) -> QuantSpec:
     ``ple`` exclusions), and fallback propagation from generic ``indexer_fp8``
     to ``indexer.wk`` / ``indexer.wq`` for unscanned models.
     """
-    base = model.quant or QuantSpec("bf16")
+    base = model.quant.value_or(QuantSpec("bf16"))
     layer_override = _lookup_layer_quant_override(model, plan)
-    if layer_override is not None:
-        base = _merge_layer_quant_override(base, layer_override)
+    if layer_override.found:
+        base = _merge_layer_quant_override(base, layer_override.value)
     resolved = projection_quant(base, plan)
     explicit = {key: dict(value) for key, value in base.category_overrides}
     merged = {key: dict(value) for key, value in resolved.category_overrides}
@@ -109,7 +111,8 @@ def _layer_resolved_quant(model: ModelSpec, plan: LayerPlan) -> QuantSpec:
             elif "indexer_fp8" in merged:
                 merged[role] = dict(merged["indexer_fp8"])
                 changed = True
-    return replace(resolved, category_overrides=merged) if changed else resolved
+    return replace(resolved, category_overrides=tuple((key, tuple(sorted(value.items())))
+                                                 for key, value in sorted(merged.items()))) if changed else resolved
 
 
 def _gemma4_norm_terms(plan: LayerPlan, model: ModelSpec) -> list[WeightTerm]:
@@ -130,13 +133,13 @@ _SANDWICH_NORM_MIN_COUNT = 4
 
 
 def _has_sandwich_norm(plan: LayerPlan, model: ModelSpec) -> bool:
-    if bool(getattr(plan, "has_sandwich_norm", False)):
+    if bool(plan.has_sandwich_norm):
         return True
-    facts = dict(getattr(model, "catalog_facts", ()) or ())
+    facts = dict(model.catalog_facts or ())
     norm_cfg = facts.get("normalization")
     return (
-        isinstance(norm_cfg, Mapping)
-        and int(norm_cfg.get("norms_per_layer", 0) or 0) >= _SANDWICH_NORM_MIN_COUNT
+        isinstance(norm_cfg, dict)
+        and _int(norm_cfg, "norms_per_layer") >= _SANDWICH_NORM_MIN_COUNT
     )
 
 
@@ -170,11 +173,11 @@ def _norm_terms(plan: LayerPlan, model: ModelSpec) -> list[WeightTerm]:
 def gemma4_ple_terms(model: ModelSpec) -> list[WeightTerm]:
     """Nonzero per-layer-embedding tables and their projection/norm."""
     facts = dict(model.catalog_facts)
-    width = int(facts.get("gemma4_ple_width", 0) or 0)
+    width = _int(facts, "gemma4_ple_width")
     if not facts.get("gemma4_ple") or width <= 0:
         return []
     layers = max(1, int(model.layers))
-    vocab = int(facts.get("gemma4_ple_vocab", model.vocab_size) or model.vocab_size)
+    vocab = _int(facts, "gemma4_ple_vocab", model.vocab_size) or model.vocab_size
     h = model.hidden_size
     return [_t("ple_embedding", vocab, layers * width, "ple_table", "embedding"),
             _t("ple_model_projection", layers * width, h, "ple_projection"),
@@ -184,7 +187,7 @@ def gemma4_ple_terms(model: ModelSpec) -> list[WeightTerm]:
 def gemma4_ple_layer_terms(plan: LayerPlan, model: ModelSpec) -> list[WeightTerm]:
     del plan
     facts = dict(model.catalog_facts)
-    width = int(facts.get("gemma4_ple_width", 0) or 0)
+    width = _int(facts, "gemma4_ple_width")
     if not facts.get("gemma4_ple") or width <= 0:
         return []
     h = model.hidden_size
@@ -232,7 +235,7 @@ def _indexer_terms(plan: LayerPlan, model: ModelSpec) -> list[WeightTerm]:
     if plan.index_heads <= 0 or plan.index_dim <= 0:
         raise ModelingError(f"indexer_dimensions_missing:{plan.index}")
     if plan.attention == "gqa" and plan.index_kpool > 1:
-        kind = str(getattr(plan, "indexer_kind", "") or "").strip().lower()
+        kind = str(plan.indexer_kind or "").strip().lower()
         if kind == "region_csa":
             return _step5_csa_indexer_terms(plan, model)
         from mindie_agent.sim.catalog.qwen4_components import qsa_indexer_terms
@@ -279,14 +282,14 @@ def _indexer_terms(plan: LayerPlan, model: ModelSpec) -> list[WeightTerm]:
                "linear_param_bf16" if plan.index_kpool > 1 else "indexer.weights"),
         ])
     if plan.index_kpool > 1:
-        quant = projection_quant(model.quant or QuantSpec("bf16"), plan)
+        quant = projection_quant(model.quant.value_or(QuantSpec("bf16")), plan)
         roles = {"indexer_wk": "indexer.pool_projection", "indexer_weights": "indexer.weights",
                  "indexer_pool_gate": "indexer.pool_gate"}
-        if "native_keypool_caller" in dict(model.metadata):
+        if entry_value(model.metadata, "native_keypool_caller").present:
             roles = {"indexer_weights": "indexer.weights"}
         copies = [
             replace(term, name=term.name + "_prepared_" + quant.format_for(roles[term.name]),
-                    category=roles[term.name], source_owned=False, runtime_quant=quant)
+                    category=roles[term.name], source_owned=False, runtime_quant=Slot.of(quant))
             for term in terms
             if term.name in roles and quant.format_for(roles[term.name]) != "bf16"
         ]
@@ -307,6 +310,12 @@ def _compressor_terms(plan: LayerPlan, model: ModelSpec) -> list[WeightTerm]:
     terms.append(_t("compressor_norm", plan.head_dim, 1,
                     "compressor_fp32_runtime" if plan.compressor_norm_dtype == "fp32" else "norm"))
     return terms
+
+
+def _layer_declaration(model: ModelSpec, name: str, index: int) -> JsonValue:
+    declaration = config_mapping(entry_value(model.metadata, name).value_or(JsonNull.NULL))
+    layers = config_mapping(declaration.get("layers", JsonNull.NULL))
+    return layers.get(str(index), JsonNull.NULL)
 
 
 def _attention_terms(plan: LayerPlan, model: ModelSpec) -> list[WeightTerm]:
@@ -362,9 +371,9 @@ def _attention_terms(plan: LayerPlan, model: ModelSpec) -> list[WeightTerm]:
                 ])
             else:
                 terms.append(_t("o_proj", h, heads * plan.v_head_dim, "mla.o", "in_tp"))
-        prepared = dict(model.metadata).get("mla_head_padding", {}).get("layers", {}).get(str(plan.index))
-        if prepared:
-            physical = prepared["physical_heads"] * prepared["tp"]
+        prepared = _layer_declaration(model, "mla_head_padding", plan.index)
+        if isinstance(prepared, dict) and prepared:
+            physical = _required_int(prepared, "physical_heads") * _required_int(prepared, "tp")
             copies = [
                 _t("mlapo_prepared_q_a", plan.q_lora_rank, h, "mla.q_a"),
                 _t("mlapo_prepared_kv_a", plan.kv_lora_rank + plan.qk_rope_head_dim, h, "mla.kv_a"),
@@ -386,7 +395,7 @@ def _attention_terms(plan: LayerPlan, model: ModelSpec) -> list[WeightTerm]:
     if plan.attention in {"gqa", "projection_only"}:
         gate_separate = plan.q_gate_separate
         q_width = plan.q_projection_width(heads, plan.head_dim)
-        v_dim = int(getattr(plan, "v_head_dim", 0) or plan.head_dim)
+        v_dim = int(plan.v_head_dim or plan.head_dim)
         kv_width = plan.num_kv_heads * plan.head_dim
         v_width = plan.num_kv_heads * v_dim
         terms.extend([
@@ -429,16 +438,16 @@ def _attention_terms(plan: LayerPlan, model: ModelSpec) -> list[WeightTerm]:
                           _t("kda_g_b", d, plan.gate_rank, "kda.g_b", "out_tp")])
         else:
             terms.append(_t("kda_g", d, h, "kda.g", "out_tp"))
-        prepared_projection = dict(model.metadata).get("kda_input_projection", {}).get("layers", {}).get(str(plan.index))
-        if prepared_projection:
+        prepared_projection = _layer_declaration(model, "kda_input_projection", plan.index)
+        if isinstance(prepared_projection, dict) and prepared_projection:
             terms.append(replace(
                 _t("kda_composed_f", decay_dim, h, "kda.f", "out_tp"),
-                source_owned=False, runtime_dtype=prepared_projection["dtype"]))
-        prepared_conv = dict(model.metadata).get("causal_conv_update", {}).get("layers", {}).get(str(plan.index))
-        if prepared_conv:
+                source_owned=False, runtime_dtype=str(prepared_projection["dtype"])))
+        prepared_conv = _layer_declaration(model, "causal_conv_update", plan.index)
+        if isinstance(prepared_conv, dict) and prepared_conv:
             terms.append(replace(
                 _t("kda_prepared_conv", 2 * k_dim + d, plan.conv_kernel, "conv_weight_bf16", "out_tp"),
-                source_owned=False, runtime_dtype=prepared_conv["dtype"]))
+                source_owned=False, runtime_dtype=str(prepared_conv["dtype"])))
         return terms
     if plan.attention == "gdn":
         key_w = plan.linear_key_heads * plan.linear_key_head_dim
@@ -471,7 +480,7 @@ def _ffn_terms(plan: LayerPlan, model: ModelSpec) -> list[WeightTerm]:
         raise ModelingError(f"catalog_moe_dims_missing:layer{plan.index}")
     expert_input = plan.expert_latent_size or h
     expert_output = plan.expert_latent_size or h
-    router_rows = int(plan.num_experts) + int(getattr(plan, "zero_expert_num", 0) or 0)
+    router_rows = int(plan.num_experts) + int(plan.zero_expert_num or 0)
     terms.extend([
         replace(_t("router", router_rows, plan.router_input_size or h, "router"),
                 runtime_dtype="" if plan.router_precast_weight_copy else plan.router_dtype),
@@ -513,16 +522,16 @@ def _tag_projection_roles(terms: list[WeightTerm], plan: LayerPlan,
                           *, scope: str = "target") -> list[WeightTerm]:
     from mindie_agent.sim.catalog.projection_roles import projection_role
     return [replace(term, placement_role=projection_role(
-        plan, term.name, scope=scope)) for term in terms]
+        Slot.of(plan), term.name, scope=scope)) for term in terms]
 
 
 def _dit_runtime_terms(model: ModelSpec, terms: tuple[WeightTerm, ...]) -> tuple[WeightTerm, ...]:
-    quant = model.quant
+    quant = model.quant.value if model.quant.present else None
     if quant is None or quant.weight_format != "int8":
         return terms
     # DiT QuantMatmul consumes FP32 per-channel scales.
     runtime_quant = replace(quant, runtime_weight_scale_format="fp32", runtime_weight_scale_bytes=4)
-    return tuple(replace(term, runtime_quant=runtime_quant) for term in terms)
+    return tuple(replace(term, runtime_quant=Slot.of(runtime_quant)) for term in terms)
 
 
 def dit_dual_stream_terms(model: ModelSpec) -> tuple[WeightTerm, ...]:
@@ -546,13 +555,15 @@ def dit_single_stream_terms(model: ModelSpec) -> tuple[WeightTerm, ...]:
     ))
 
 
-def dit_latent_width(config: Mapping[str, Any]) -> int:
-    return config["latent_channels"] * prod(config["patch_size"])
+def dit_latent_width(config: Mapping[str, JsonValue]) -> int:
+    return _required_int(config, "latent_channels") * prod(
+        wire_integer(value, "patch_size") for value in wire_array(config["patch_size"], "patch_size")
+    )
 
 
 def dit_output_terms(model: ModelSpec) -> tuple[WeightTerm, ...]:
     h = model.hidden_size
-    config = dict(model.metadata)["dit_config"]
+    config = config_mapping(entry_value(model.metadata, "dit_config").value)
     return _dit_runtime_terms(model, (
         _t("adaln_projection", 2 * h, h, "dit"),
         _t("noise_prediction", dit_latent_width(config), h, "dit"),
@@ -561,24 +572,25 @@ def dit_output_terms(model: ModelSpec) -> tuple[WeightTerm, ...]:
 
 def layer_weight_terms(plan: LayerPlan, model: ModelSpec) -> list[WeightTerm]:
     """Build all tagged weight terms for one model layer with layer-resolved quant."""
-    dit_config = dict(model.metadata).get("dit_config")
-    if dit_config is not None:
-        if plan.index < dit_config["double_stream_layers"]:
+    dit_config = entry_value(model.metadata, "dit_config").value_or(JsonNull.NULL)
+    if isinstance(dit_config, dict):
+        if plan.index < _required_int(dit_config, "double_stream_layers"):
             return list(dit_dual_stream_terms(model) * 2)
         return list(dit_single_stream_terms(model))
-    has_layer_override = _lookup_layer_quant_override(model, plan) is not None
+    has_layer_override = _lookup_layer_quant_override(model, plan).found
     quant = _layer_resolved_quant(model, plan)
-    attention = [replace(term, quant=quant) for term in _attention_terms(plan, model)]
-    prepared = dict(model.metadata).get("prepared_mx32_matrix", {}).get("layers", {}).get(str(plan.index), ())
-    if prepared:
+    attention = [replace(term, quant=Slot.of(quant)) for term in _attention_terms(plan, model)]
+    prepared = _layer_declaration(model, "prepared_mx32_matrix", plan.index)
+    if isinstance(prepared, (list, tuple)) and prepared:
+        names = wire_array(prepared, "prepared_mx32_matrix")
         attention = [
-            replace(term, runtime_quant=replace(
+            replace(term, runtime_quant=Slot.of(replace(
                 quant.for_category("mla.q_b" if term.name == "q_b" else term.category),
-                weight_block=MX32_WEIGHT_BLOCK, scale_format="fp8_e8m0", scale_bytes=1))
-            if term.name in prepared else term
+                weight_block=MX32_WEIGHT_BLOCK, scale_format="fp8_e8m0", scale_bytes=1)))
+            if term.name in names else term
             for term in attention
         ]
-    indexer = [replace(term, quant=term.quant or quant) for term in _indexer_terms(plan, model)]
+    indexer = [replace(term, quant=term.quant if term.quant.present else Slot.of(quant)) for term in _indexer_terms(plan, model)]
     extra_terms = (
         _norm_terms(plan, model)
         + gemma4_ple_layer_terms(plan, model)
@@ -587,12 +599,24 @@ def layer_weight_terms(plan: LayerPlan, model: ModelSpec) -> list[WeightTerm]:
         + _ffn_terms(plan, model)
     )
     other = [
-        replace(term, quant=term.quant or quant)
+        replace(term, quant=term.quant if term.quant.present else Slot.of(quant))
         if (has_layer_override or term.category in {"attn_res_proj", "ple_proj"})
         else term
         for term in extra_terms
     ]
     return _tag_projection_roles(attention + indexer + other, plan)
+
+
+def catalog_layer_weight_digest(plan: LayerPlan, model: ModelSpec) -> str:
+    """Seal source and runtime parameter geometry against the original layer."""
+    return canonical_sha256(tuple(
+        (term.name, term.rows, term.cols, term.category, term.shard, term.count, term.groups,
+         term.units, term.unit_width, term.shared_owner, term.source_owned, term.quant, term.runtime_dtype,
+         term.runtime_quant, term.placement_role, term.placement_scope, term.resident_count,
+         term.runtime_owned, term.expert_ids, term.parameter_instance, term.parameter_block,
+         term.quant_format, term.backing_alloc_id, term.backing_offset_bytes)
+        for term in layer_weight_terms(plan, model)
+    ))
 
 
 __all__ = [

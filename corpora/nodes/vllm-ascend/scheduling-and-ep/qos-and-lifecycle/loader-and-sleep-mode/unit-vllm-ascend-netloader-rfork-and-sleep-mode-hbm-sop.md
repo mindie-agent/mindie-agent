@@ -21,7 +21,7 @@ provenance:
   source_locator: vllm-project/vllm-ascend@175ef4d49c2072f9233619636f0309f4f88b4e2c:vllm_ascend/device_allocator/sleep_mem_optimized.py
   source_type: architecture_and_runtime_guide
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L2
 title: Elastic P2P weight loading (Netloader, RFork) and RL Sleep Mode (Level 1/2
@@ -53,14 +53,14 @@ Use this SOP when accelerating elastic instance startup via P2P NPU weight trans
 ## Procedure
 
 1. **Configure `Netloader` HCCL P2P weight streaming (`vllm_ascend/model_loader/netloader/`, `netloader.md`):**
-   - Pass `--load-format netloader` with `VLLM_SLEEP_WHEN_IDLE=1`. Reserve ~200 MB HBM for `HCCL_BUFFERSIZE`.
+   - Pass `--load-format netloader` with `VLLM_SLEEP_WHEN_IDLE=1`. Account for `HCCL_BUFFSIZE` (default 200 MB per send/receive buffer, ~400 MB total per communicator).
    - Each rank listens on `LISTEN_PORT + RANK`; for MTP/draft models, the draft server listens on `LISTEN_PORT + RANK + 10000`, so keep `LISTEN_PORT < 55535` to avoid port overflow above `65535`.
    - For quantized models with int8 weights, set `"INT8_CACHE": "dram"` (or `"hbm"`) in `--model-loader-extra-config` so pre-processed int8 buffers are cached for P2P send.
 2. **Configure `RFork` planner-coordinated warm start (`vllm_ascend/model_loader/rfork/`, `rfork.md`):**
    - Requires `openyuanrong-transfer-engine` and an RFork planner (`rfork_scheduler_url`).
    - RFork builds a topology-aware seed key (`model_url`, `model_deploy_strategy_name`, `kv_role`, `node_rank`, `pp_rank`, `tp_rank`, `ep_rank`, `draft`). For quantized models, RFork transfers live NPU tensors **after** Ascend post-processing (`NZ` format, transposed/packed weights, `W_UV`/`W_UK_T`). Always bump `model_deploy_strategy_name` after changing model flags, and note that `dynamic_eplb` automatically bypasses RFork.
 3. **Operate RL Sleep Mode (`level=1` vs `level=2`) and `rl_config.sleep_mode_extra_cleanup` (`sleep_mode.md`):**
-   - Set `VLLM_WORKER_MULTIPROC_METHOD=spawn` and `VLLM_ASCEND_ENABLE_NZ=0` when using `camem` / `sleep_mem_optimized` allocators.
+   - Set `VLLM_WORKER_MULTIPROC_METHOD=spawn` and `--additional-config '{"weight_nz_mode":0}'` (or `additional_config={"weight_nz_mode": 0}` in Python) when using `camem` / `sleep_mem_optimized` allocators.
    - **Level 1 (`llm.sleep(level=1)`):** Offloads `"weights"` to CPU DRAM and discards `"kv_cache"`.
    - **Level 2 (`llm.sleep(level=2)`):** Discards both `"weights"` and `"kv_cache"`. Wake up in two phases: `llm.wake_up(tags=["weights"])` -> `reload_weights` -> `llm.wake_up(tags=["kv_cache"])`.
    - **Extra cleanup (`"rl_config": {"enabled": true, "sleep_mode_extra_cleanup": true}`):** Also clears ACLGraph workspaces, resets the graph manager, and destroys HCCL process groups on `sleep()`, then restores HCCL groups, refreshes MoE dispatcher metadata, and recaptures ACLGraphs on `wake_up(tags=["kv_cache"])`.

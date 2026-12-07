@@ -20,22 +20,6 @@
 """
 from __future__ import annotations
 
-import importlib
-from typing import Any
+from . import context_parallel, ffn_rules, local_tp, routing, sequence_parallel
 
-_SUBMODULES = frozenset({
-    "context_parallel",
-    "ffn_rules",
-    "local_tp",
-    "routing",
-    "sequence_parallel",
-})
-__all__ = sorted(_SUBMODULES)
-
-
-def __getattr__(name: str) -> Any:
-    if name in _SUBMODULES:
-        mod = importlib.import_module(f"{__name__}.{name}")
-        globals()[name] = mod
-        return mod
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+__all__ = ["context_parallel", "ffn_rules", "local_tp", "routing", "sequence_parallel"]

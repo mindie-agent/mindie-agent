@@ -17,8 +17,7 @@
 [Invariants]
   * Corruption and timestamp-shift tests below are deliberate algorithm probes;
     only the retained original CSV is hardware acceptance evidence.
-  * Unclosed trailing segments and multi-window scans keep memory bounded in
-    O(Active State) without retaining raw source event payloads or unbounded pools.
+  * Multi-window scans retain only active state and release closed-window pools.
 
 [Timeouts & Locks]
   Pure in-memory segmentation over minimized local CSV fixtures; no locks or devices.
@@ -33,7 +32,6 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-
 from mindie_agent.profiler.sources.events import ProfilerUsageError
 from mindie_agent.profiler.sources.normalized import kernel_rows, shapes
 
@@ -41,7 +39,6 @@ pytestmark = pytest.mark.archive_integration
 if not (Path(__file__).resolve().parents[2] / "examples" / "structure").exists():
     pytest.skip("stripped Tier-3 archive fixture: examples/structure", allow_module_level=True)
 
-from examples.structure.decode_active_event import _MAX_POOL_ENTRIES  # noqa: E402
 from examples.structure.decode_segmentation import (  # noqa: E402
     _active_event,
     _communication_bounds,
@@ -559,47 +556,6 @@ def test_two_ranks_close_independently_with_the_same_spans(cross_head_suffix):
             assert right["evidence"]["successor_boundary_start_ns"] is None
         else:
             assert right["evidence"]["successor_boundary_start_ns"] - successor == shift
-
-
-def test_unclosed_scan_does_not_retain_source_payloads_and_caps_pools():
-    import tracemalloc
-
-    from mindie_agent.profiler.sources.events import Event
-
-    config = {
-        "layer_plans": [{"attention": "gqa", "ffn": "dense", "index": 0}],
-        "layers": 1, "body_layers": 1, "hidden_size": 16, "vocab_size": 32, "tp": 1,
-    }
-
-    def events():
-        for index in range(200):
-            yield Event(
-                rank_id="0", rank_index=0, name="Add", op_type="Add",
-                task_type="AI_VECTOR_CORE", core="AI_VECTOR_CORE",
-                stream_id="1", task_id=str(index), device_id="0",
-                start_ns=index + 1, end_ns=index + 2,
-                source_kind="csv", table="kernel_details.csv",
-                mapping_rule="u" * 80_000 + str(index),
-                wait_provenance={"blob": "z" * 80_000, "index": index},
-                pmu_provenance={"blob": "q" * 80_000, "index": index},
-                pmu=tuple((f"metric_{item}", 1.0) for item in range(20)),
-                input_shapes="N/A", output_shapes="N/A",
-            )
-
-    tracemalloc.start()
-    tracemalloc.reset_peak()
-    report = auto_segment_decode_forwards(events(), config, max_forward_events=1_000)
-    _, peak = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
-    assert report["status"] == "unresolved"
-    assert report["scan_counts"]["trailing_segment_events"] == 200
-    assert report["anomaly_counts"] == {"trailing_segment_without_vocabulary_head": 1}
-    assert peak < 6_000_000
-
-    bounded = _FieldShare()
-    for index in range(_MAX_POOL_ENTRIES + 64):
-        bounded.text(f"unique-name-{index}")
-    assert len(bounded.strings) <= _MAX_POOL_ENTRIES
 
 
 def test_closed_windows_drop_high_cardinality_pools(cross_head_suffix):

@@ -13,7 +13,7 @@
 [Role] Define immutable L0 ABI query, probed-entry, support-verdict, and sealed
   catalog-snapshot contracts covering every Ascend hardware-usable operator
   backend: CANN packages (``cann_aclnn``, ``hccl_mc2``) AND non-CANN packages
-  (``vllm_ascend_csrc``, ``triton``, ``torch_npu``, ``catlass``,
+  (``ascend_custom_ops``, ``triton``, ``torch_npu``, ``catlass``,
   ``third_party_wheel``), plus open target-synthesis backends (``tilelang``,
   ``ascendc``, ``catlass``).
 [Invariants] Zero default-admit or empty-set wildcards. Every on-device entry
@@ -28,14 +28,16 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import re
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import Any, Literal, TypeAlias
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
+from typing import Literal, TypeAlias
 
 from mindie_agent.contracts.cann_abi import CannVersionSpec, cann_version_in_window
+from mindie_agent.sim.ir.bindings import CanonicalValueEncoder, SocArchId
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
+from mindie_agent.sim.schema.json_wire import encode_json, slot_wire_value
 
 from .common import ModelingError
 from .datapath import SourceRef
@@ -46,12 +48,22 @@ ABI_MATRIX_SCHEMA = "mindie-sim.abi-catalog/2"
 SHA256_HEX_LENGTH = 64
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
-SocArch: TypeAlias = Literal["A2", "A3", "A5"]
-SOC_ARCHS: frozenset[str] = frozenset({"A2", "A3", "A5"})
+# Keep wire labels as strings for durable ABI records and legacy callers.
+SocArch: TypeAlias = str
+SOC_ARCHS: frozenset[SocArch] = frozenset({"A2", "A3", "A5"})
+
+
+def validate_soc_arch(value: SocArch, code: str) -> SocArch:
+    """Validate a wire architecture label independently of the live registry."""
+    try:
+        return SocArchId(value).value
+    except ModelingError as exc:
+        raise ModelingError(f"{code}:{value!r}") from exc
+
 
 AbiBackendKind: TypeAlias = Literal[
     "cann_aclnn",
-    "vllm_ascend_csrc",
+    "ascend_custom_ops",
     "triton",
     "torch_npu",
     "catlass",
@@ -61,32 +73,32 @@ AbiBackendKind: TypeAlias = Literal[
     "ascendc",
     "logical",
 ]
-CANN_PACKAGE_ABI_BACKENDS: frozenset[str] = frozenset({
+CANN_PACKAGE_ABI_BACKENDS: frozenset[AbiBackendKind] = frozenset({
     "cann_aclnn",
     "hccl_mc2",
 })
-NON_CANN_ABI_BACKENDS: frozenset[str] = frozenset({
-    "vllm_ascend_csrc",
+NON_CANN_ABI_BACKENDS: frozenset[AbiBackendKind] = frozenset({
+    "ascend_custom_ops",
     "triton",
     "torch_npu",
     "catlass",
     "third_party_wheel",
 })
-HARDWARE_USABLE_ABI_BACKENDS: frozenset[str] = (
+HARDWARE_USABLE_ABI_BACKENDS: frozenset[AbiBackendKind] = (
     CANN_PACKAGE_ABI_BACKENDS | NON_CANN_ABI_BACKENDS
 )
-OPEN_SYNTHESIS_ABI_BACKENDS: frozenset[str] = frozenset({
+OPEN_SYNTHESIS_ABI_BACKENDS: frozenset[AbiBackendKind] = frozenset({
     "tilelang",
     "ascendc",
     "catlass",
 })
-ABI_BACKEND_KINDS: frozenset[str] = (
+ABI_BACKEND_KINDS: frozenset[AbiBackendKind] = (
     HARDWARE_USABLE_ABI_BACKENDS | OPEN_SYNTHESIS_ABI_BACKENDS | frozenset({"logical"})
 )
 
 RegionBackendTarget: TypeAlias = Literal[
     "cann_aclnn",
-    "vllm_ascend_csrc",
+    "ascend_custom_ops",
     "triton",
     "torch_npu",
     "catlass",
@@ -123,7 +135,7 @@ RankPlacement: TypeAlias = Literal[
     "layered_ub_roce",
     "roce_flat_cross_node",
 ]
-RANK_PLACEMENTS: frozenset[str] = frozenset({
+RANK_PLACEMENTS: frozenset[RankPlacement] = frozenset({
     "local",
     "hccs_single_node",
     "hccs_supernode_a3",
@@ -149,7 +161,7 @@ ABI_VERDICT_STATUSES: frozenset[str] = frozenset({
 })
 
 ModelScope: TypeAlias = Literal["target", "draft"]
-MODEL_SCOPES: frozenset[str] = frozenset({"target", "draft"})
+MODEL_SCOPES: frozenset[ModelScope] = frozenset({"target", "draft"})
 
 OperandLayout: TypeAlias = Literal[
     "ND",
@@ -180,19 +192,19 @@ MlaVariantKind: TypeAlias = Literal["none", "latent_mla", "latent_mqa"]
 MLA_VARIANT_KINDS: frozenset[str] = frozenset({"none", "latent_mla", "latent_mqa"})
 
 ManifestEntryTrack: TypeAlias = Literal["merged", "unmerged_pr"]
-MANIFEST_ENTRY_TRACKS: frozenset[str] = frozenset({"merged", "unmerged_pr"})
+MANIFEST_ENTRY_TRACKS: frozenset[ManifestEntryTrack] = frozenset({"merged", "unmerged_pr"})
 
 
-def _req_str(value: Any, code: str) -> str:
+def _req_str(value: JsonValue, code: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ModelingError(code)
     return value.strip()
 
 
-def _int_val(value: Any, code: str, *, minimum: int | None = None) -> int:
+def _int_val(value: JsonValue, code: str, *, minimum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ModelingError(f"{code}:{value!r}")
-    if minimum is not None and value < minimum:
+    if value < minimum:
         raise ModelingError(f"{code}:{value!r}")
     return int(value)
 
@@ -215,8 +227,8 @@ def _str_tuples(
     return tuple(out)
 
 
-def _sha256_canonical(payload: Mapping[str, Any]) -> str:
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+def _sha256_canonical(payload: JsonObject) -> str:
+    encoded = encode_json(payload, ensure_ascii=True)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
@@ -229,8 +241,12 @@ def _validate_sha256(value: str, code: str) -> str:
 def _validate_nonempty_source_ref(ref: SourceRef, code: str) -> None:
     if not isinstance(ref, SourceRef):
         raise ModelingError(code)
-    for field_name in ("repository", "revision", "relative_path", "source_sha256"):
-        val = getattr(ref, field_name, "")
+    for field_name, val in (
+        ("repository", ref.repository),
+        ("revision", ref.revision),
+        ("relative_path", ref.relative_path),
+        ("source_sha256", ref.source_sha256),
+    ):
         if not isinstance(val, str) or not val.strip():
             raise ModelingError(f"{code}:{field_name}_required")
     _validate_sha256(ref.source_sha256, f"{code}:source_sha256_invalid")
@@ -257,20 +273,43 @@ class OperandPortSig:
     scale_dtype: str
     scale_shape: tuple[int, ...]
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "role", _req_str(self.role, "operand_port_role_required"))
-        object.__setattr__(self, "dtype", _req_str(self.dtype, "operand_port_dtype_required").lower())
-        if self.layout not in OPERAND_LAYOUTS:
-            raise ModelingError(f"operand_port_layout_invalid:{self.layout!r}")
-        if not isinstance(self.transposed, bool):
+    @classmethod
+    def create(
+        cls,
+        role: str,
+        dtype: str,
+        layout: OperandLayout,
+        transposed: bool,
+        shape: tuple[int, ...],
+        quant_mode: str,
+        group_shape: tuple[int, ...],
+        scale_dtype: str,
+        scale_shape: tuple[int, ...],
+    ) -> OperandPortSig:
+        role = _req_str(role, "operand_port_role_required")
+        dtype = _req_str(dtype, "operand_port_dtype_required").lower()
+        if layout not in OPERAND_LAYOUTS:
+            raise ModelingError(f"operand_port_layout_invalid:{layout!r}")
+        if not isinstance(transposed, bool):
             raise ModelingError("operand_port_transposed_invalid")
-        object.__setattr__(self, "shape", _int_tuple(self.shape, "operand_port_shape_invalid", minimum=0))
-        object.__setattr__(self, "quant_mode", _req_str(self.quant_mode, "operand_port_quant_mode_required").lower())
-        object.__setattr__(self, "group_shape", _int_tuple(self.group_shape, "operand_port_group_shape_invalid", minimum=1))
-        object.__setattr__(self, "scale_dtype", _req_str(self.scale_dtype, "operand_port_scale_dtype_required").lower())
-        object.__setattr__(self, "scale_shape", _int_tuple(self.scale_shape, "operand_port_scale_shape_invalid", minimum=0))
+        shape = _int_tuple(shape, "operand_port_shape_invalid", minimum=0)
+        quant_mode = _req_str(quant_mode, "operand_port_quant_mode_required").lower()
+        group_shape = _int_tuple(group_shape, "operand_port_group_shape_invalid", minimum=1)
+        scale_dtype = _req_str(scale_dtype, "operand_port_scale_dtype_required").lower()
+        scale_shape = _int_tuple(scale_shape, "operand_port_scale_shape_invalid", minimum=0)
+        return cls(
+            role=role,
+            dtype=dtype,
+            layout=layout,
+            transposed=transposed,
+            shape=shape,
+            quant_mode=quant_mode,
+            group_shape=group_shape,
+            scale_dtype=scale_dtype,
+            scale_shape=scale_shape,
+        )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "role": self.role,
             "dtype": self.dtype,
@@ -313,87 +352,116 @@ class AbiShapeConstraints:
     last_axis_divisibility: int = 0
     rank_range: tuple[int, int] = (0, 0)
 
-    def __post_init__(self) -> None:
-        for flag_name in (
-            "require_even_n",
-            "require_even_k_for_fp4",
-            "require_even_n_for_fp4_transb",
-            "require_m_divisible_by_ws",
-            "allow_ungated_activation",
+    @classmethod
+    def create(
+        cls,
+        k_min: int = 0,
+        k_max_exclusive: int = 0,
+        n_max_inclusive: int = 0,
+        require_even_n: bool = False,
+        require_even_k_for_fp4: bool = False,
+        require_even_n_for_fp4_transb: bool = False,
+        require_m_divisible_by_ws: bool = False,
+        max_comm_bytes_formula: str = 'none',
+        hidden_allowed_set: frozenset[int] = frozenset(),
+        hidden_range: tuple[int, int] = (0, 0),
+        hidden_divisibility: int = 0,
+        inter_min: int = 0,
+        inter_max: int = 0,
+        inter_divisibility: int = 0,
+        topk_range: tuple[int, int] = (0, 0),
+        max_shared_experts_per_rank: int = -1,
+        head_dim_allowed_set: frozenset[int] = frozenset(),
+        rope_dim_allowed_set: frozenset[int] = frozenset(),
+        kv_heads_allowed_set: frozenset[int] = frozenset(),
+        max_experts: int = 0,
+        required_layout_b: str = '',
+        allow_ungated_activation: bool = True,
+        last_axis_divisibility: int = 0,
+        rank_range: tuple[int, int] = (0, 0),
+    ) -> AbiShapeConstraints:
+        for flag_name, flag in (
+            ("require_even_n", require_even_n),
+            ("require_even_k_for_fp4", require_even_k_for_fp4),
+            ("require_even_n_for_fp4_transb", require_even_n_for_fp4_transb),
+            ("require_m_divisible_by_ws", require_m_divisible_by_ws),
+            ("allow_ungated_activation", allow_ungated_activation),
         ):
-            if not isinstance(getattr(self, flag_name), bool):
+            if not isinstance(flag, bool):
                 raise ModelingError(f"abi_shape_{flag_name}_invalid")
-        k_min = _int_val(self.k_min, "abi_shape_k_min_invalid", minimum=0)
-        k_max = _int_val(self.k_max_exclusive, "abi_shape_k_max_invalid", minimum=0)
+        k_min = _int_val(k_min, "abi_shape_k_min_invalid", minimum=0)
+        k_max = _int_val(k_max_exclusive, "abi_shape_k_max_invalid", minimum=0)
         if k_max > 0 and k_max <= k_min:
             raise ModelingError(f"abi_shape_k_bounds_invalid:{k_min}>={k_max}")
-        n_max = _int_val(self.n_max_inclusive, "abi_shape_n_max_invalid", minimum=0)
-        inter_min = _int_val(self.inter_min, "abi_shape_inter_min_invalid", minimum=0)
-        inter_max = _int_val(self.inter_max, "abi_shape_inter_max_invalid", minimum=0)
+        n_max = _int_val(n_max_inclusive, "abi_shape_n_max_invalid", minimum=0)
+        inter_min = _int_val(inter_min, "abi_shape_inter_min_invalid", minimum=0)
+        inter_max = _int_val(inter_max, "abi_shape_inter_max_invalid", minimum=0)
         if inter_max > 0 and inter_max < inter_min:
             raise ModelingError(f"abi_shape_inter_bounds_invalid:{inter_min}>{inter_max}")
         hidden_allowed = frozenset(
             _int_val(v, "abi_shape_hidden_allowed_invalid", minimum=1)
-            for v in self.hidden_allowed_set
+            for v in hidden_allowed_set
         )
         head_dim_allowed = frozenset(
             _int_val(v, "abi_shape_head_dim_allowed_invalid", minimum=1)
-            for v in self.head_dim_allowed_set
+            for v in head_dim_allowed_set
         )
         rope_dim_allowed = frozenset(
             _int_val(v, "abi_shape_rope_dim_allowed_invalid", minimum=1)
-            for v in self.rope_dim_allowed_set
+            for v in rope_dim_allowed_set
         )
         kv_heads_allowed = frozenset(
             _int_val(v, "abi_shape_kv_heads_allowed_invalid", minimum=1)
-            for v in self.kv_heads_allowed_set
+            for v in kv_heads_allowed_set
         )
-        hidden_range = _validate_bounds_pair(self.hidden_range, "abi_shape_hidden_range_invalid")
-        topk_range = _validate_bounds_pair(self.topk_range, "abi_shape_topk_range_invalid")
-        rank_range = _validate_bounds_pair(self.rank_range, "abi_shape_rank_range_invalid")
-        if not isinstance(self.required_layout_b, str) or (
-            self.required_layout_b and self.required_layout_b not in OPERAND_LAYOUTS
+        hidden_range = _validate_bounds_pair(hidden_range, "abi_shape_hidden_range_invalid")
+        topk_range = _validate_bounds_pair(topk_range, "abi_shape_topk_range_invalid")
+        rank_range = _validate_bounds_pair(rank_range, "abi_shape_rank_range_invalid")
+        if not isinstance(required_layout_b, str) or (
+            required_layout_b and required_layout_b not in OPERAND_LAYOUTS
         ):
-            raise ModelingError(f"abi_shape_required_layout_b_invalid:{self.required_layout_b!r}")
-        object.__setattr__(self, "k_min", k_min)
-        object.__setattr__(self, "k_max_exclusive", k_max)
-        object.__setattr__(self, "n_max_inclusive", n_max)
-        object.__setattr__(self, "inter_min", inter_min)
-        object.__setattr__(self, "inter_max", inter_max)
-        object.__setattr__(
-            self, "hidden_divisibility",
-            _int_val(self.hidden_divisibility, "abi_shape_hidden_div_invalid", minimum=0),
-        )
-        object.__setattr__(
-            self, "inter_divisibility",
-            _int_val(self.inter_divisibility, "abi_shape_inter_div_invalid", minimum=0),
-        )
-        object.__setattr__(
-            self, "max_shared_experts_per_rank",
-            _int_val(self.max_shared_experts_per_rank, "abi_shape_max_shared_invalid", minimum=-1),
-        )
-        object.__setattr__(
-            self, "max_experts",
-            _int_val(self.max_experts, "abi_shape_max_experts_invalid", minimum=0),
-        )
-        object.__setattr__(
-            self, "last_axis_divisibility",
-            _int_val(self.last_axis_divisibility, "abi_shape_last_axis_div_invalid", minimum=0),
-        )
-        object.__setattr__(self, "hidden_allowed_set", hidden_allowed)
-        object.__setattr__(self, "head_dim_allowed_set", head_dim_allowed)
-        object.__setattr__(self, "rope_dim_allowed_set", rope_dim_allowed)
-        object.__setattr__(self, "kv_heads_allowed_set", kv_heads_allowed)
-        object.__setattr__(self, "hidden_range", hidden_range)
-        object.__setattr__(self, "topk_range", topk_range)
-        object.__setattr__(self, "rank_range", rank_range)
-        object.__setattr__(
-            self, "max_comm_bytes_formula",
-            _req_str(self.max_comm_bytes_formula, "abi_shape_comm_formula_required"),
+            raise ModelingError(f"abi_shape_required_layout_b_invalid:{required_layout_b!r}")
+        k_max_exclusive = k_max
+        n_max_inclusive = n_max
+        hidden_divisibility = _int_val(hidden_divisibility, "abi_shape_hidden_div_invalid", minimum=0)
+        inter_divisibility = _int_val(inter_divisibility, "abi_shape_inter_div_invalid", minimum=0)
+        max_shared_experts_per_rank = _int_val(max_shared_experts_per_rank, "abi_shape_max_shared_invalid", minimum=-1)
+        max_experts = _int_val(max_experts, "abi_shape_max_experts_invalid", minimum=0)
+        last_axis_divisibility = _int_val(last_axis_divisibility, "abi_shape_last_axis_div_invalid", minimum=0)
+        hidden_allowed_set = hidden_allowed
+        head_dim_allowed_set = head_dim_allowed
+        rope_dim_allowed_set = rope_dim_allowed
+        kv_heads_allowed_set = kv_heads_allowed
+        max_comm_bytes_formula = _req_str(max_comm_bytes_formula, "abi_shape_comm_formula_required")
+        return cls(
+            k_min=k_min,
+            k_max_exclusive=k_max_exclusive,
+            n_max_inclusive=n_max_inclusive,
+            require_even_n=require_even_n,
+            require_even_k_for_fp4=require_even_k_for_fp4,
+            require_even_n_for_fp4_transb=require_even_n_for_fp4_transb,
+            require_m_divisible_by_ws=require_m_divisible_by_ws,
+            max_comm_bytes_formula=max_comm_bytes_formula,
+            hidden_allowed_set=hidden_allowed_set,
+            hidden_range=hidden_range,
+            hidden_divisibility=hidden_divisibility,
+            inter_min=inter_min,
+            inter_max=inter_max,
+            inter_divisibility=inter_divisibility,
+            topk_range=topk_range,
+            max_shared_experts_per_rank=max_shared_experts_per_rank,
+            head_dim_allowed_set=head_dim_allowed_set,
+            rope_dim_allowed_set=rope_dim_allowed_set,
+            kv_heads_allowed_set=kv_heads_allowed_set,
+            max_experts=max_experts,
+            required_layout_b=required_layout_b,
+            allow_ungated_activation=allow_ungated_activation,
+            last_axis_divisibility=last_axis_divisibility,
+            rank_range=rank_range,
         )
 
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
+    def to_dict(self) -> JsonObject:
+        out: JsonObject = {
             "k_min": self.k_min,
             "k_max_exclusive": self.k_max_exclusive,
             "n_max_inclusive": self.n_max_inclusive,
@@ -402,7 +470,7 @@ class AbiShapeConstraints:
             "require_even_n_for_fp4_transb": self.require_even_n_for_fp4_transb,
             "require_m_divisible_by_ws": self.require_m_divisible_by_ws,
             "max_comm_bytes_formula": self.max_comm_bytes_formula,
-            "hidden_allowed_set": sorted(self.hidden_allowed_set),
+            "hidden_allowed_set": [item for item in sorted(self.hidden_allowed_set)],
             "hidden_range": list(self.hidden_range),
             "hidden_divisibility": self.hidden_divisibility,
             "inter_min": self.inter_min,
@@ -412,11 +480,11 @@ class AbiShapeConstraints:
             "max_shared_experts_per_rank": self.max_shared_experts_per_rank,
         }
         if self.head_dim_allowed_set:
-            out["head_dim_allowed_set"] = sorted(self.head_dim_allowed_set)
+            out["head_dim_allowed_set"] = [item for item in sorted(self.head_dim_allowed_set)]
         if self.rope_dim_allowed_set:
-            out["rope_dim_allowed_set"] = sorted(self.rope_dim_allowed_set)
+            out["rope_dim_allowed_set"] = [item for item in sorted(self.rope_dim_allowed_set)]
         if self.kv_heads_allowed_set:
-            out["kv_heads_allowed_set"] = sorted(self.kv_heads_allowed_set)
+            out["kv_heads_allowed_set"] = [item for item in sorted(self.kv_heads_allowed_set)]
         if self.max_experts:
             out["max_experts"] = self.max_experts
         if self.required_layout_b:
@@ -428,6 +496,34 @@ class AbiShapeConstraints:
         if self.rank_range != (0, 0):
             out["rank_range"] = list(self.rank_range)
         return out
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "allow_ungated_activation": encode(self.allow_ungated_activation),
+            "head_dim_allowed_set": encode(self.head_dim_allowed_set),
+            "hidden_allowed_set": encode(self.hidden_allowed_set),
+            "hidden_divisibility": encode(self.hidden_divisibility),
+            "hidden_range": encode(self.hidden_range),
+            "inter_divisibility": encode(self.inter_divisibility),
+            "inter_max": encode(self.inter_max),
+            "inter_min": encode(self.inter_min),
+            "k_max_exclusive": encode(self.k_max_exclusive),
+            "k_min": encode(self.k_min),
+            "kv_heads_allowed_set": encode(self.kv_heads_allowed_set),
+            "last_axis_divisibility": encode(self.last_axis_divisibility),
+            "max_comm_bytes_formula": encode(self.max_comm_bytes_formula),
+            "max_experts": encode(self.max_experts),
+            "max_shared_experts_per_rank": encode(self.max_shared_experts_per_rank),
+            "n_max_inclusive": encode(self.n_max_inclusive),
+            "rank_range": encode(self.rank_range),
+            "require_even_k_for_fp4": encode(self.require_even_k_for_fp4),
+            "require_even_n": encode(self.require_even_n),
+            "require_even_n_for_fp4_transb": encode(self.require_even_n_for_fp4_transb),
+            "require_m_divisible_by_ws": encode(self.require_m_divisible_by_ws),
+            "required_layout_b": encode(self.required_layout_b),
+            "rope_dim_allowed_set": encode(self.rope_dim_allowed_set),
+            "topk_range": encode(self.topk_range),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -468,63 +564,128 @@ class AbiQueryKey:
     enabled_stack_passes: frozenset[str]
     stack_or_cann_version: str
 
-    def __post_init__(self) -> None:
-        if self.soc_arch not in SOC_ARCHS:
-            raise ModelingError(f"abi_query_invalid_soc_arch:{self.soc_arch!r}")
-        object.__setattr__(self, "sku_id", _req_str(self.sku_id, "abi_query_empty_sku_id").lower())
-        object.__setattr__(self, "abi_id", _req_str(self.abi_id, "abi_query_empty_abi_id"))
-        object.__setattr__(self, "graph_motif", _req_str(self.graph_motif, "abi_query_empty_motif"))
-        object.__setattr__(
-            self, "stack_or_cann_version",
-            _req_str(self.stack_or_cann_version, "abi_query_version_required"),
-        )
-        if self.model_scope not in MODEL_SCOPES:
-            raise ModelingError(f"abi_query_invalid_model_scope:{self.model_scope!r}")
-        if self.pr_track not in STACK_TRACKS:
-            raise ModelingError(f"abi_query_invalid_pr_track:{self.pr_track!r}")
-        if self.rank_placement not in RANK_PLACEMENTS:
-            raise ModelingError(f"abi_query_invalid_rank_placement:{self.rank_placement!r}")
-        if self.mla_variant not in MLA_VARIANT_KINDS:
-            raise ModelingError(f"abi_query_invalid_mla_variant:{self.mla_variant!r}")
-        ws = _int_val(self.world_size, "abi_query_invalid_world_size", minimum=1)
-        dom_w = _int_val(self.comm_domain_width, "abi_query_invalid_domain_width", minimum=1)
-        if ws == 1 and self.rank_placement != "local":
-            raise ModelingError(f"abi_query_local_placement_mismatch:{self.rank_placement}")
-        if ws > 1 and self.rank_placement == "local":
+    @classmethod
+    def create(
+        cls,
+        soc_arch: SocArch,
+        sku_id: str,
+        abi_id: str,
+        graph_motif: str,
+        model_scope: ModelScope,
+        draft_quant_mode: str,
+        pr_track: StackTrack,
+        operands: tuple[OperandPortSig, ...],
+        outputs: tuple[OperandPortSig, ...],
+        rank_placement: RankPlacement,
+        world_size: int,
+        comm_group_id: str,
+        comm_domain_width: int,
+        comm_dtype: str,
+        reduction_kind: str,
+        activation_kind: str,
+        activation_params: tuple[tuple[str, float], ...],
+        has_bias: bool,
+        has_active_mask: bool,
+        dispatch_quant_mode: int,
+        shared_experts_per_rank: int,
+        top_k: int,
+        moe_expert_num: int,
+        qk_rope_head_dim: int,
+        mla_variant: MlaVariantKind,
+        sfa_dcp_active: bool,
+        pcp_size: int,
+        kv_cache_dtype: str,
+        has_kpool_indexer: bool,
+        dcp_size: int,
+        is_act_and_mul: bool,
+        enabled_stack_passes: frozenset[str],
+        stack_or_cann_version: str,
+    ) -> AbiQueryKey:
+        soc_arch = validate_soc_arch(soc_arch, "abi_query_invalid_soc_arch")
+        sku_id = _req_str(sku_id, "abi_query_empty_sku_id").lower()
+        abi_id = _req_str(abi_id, "abi_query_empty_abi_id")
+        graph_motif = _req_str(graph_motif, "abi_query_empty_motif")
+        stack_or_cann_version = _req_str(stack_or_cann_version, "abi_query_version_required")
+        if model_scope not in MODEL_SCOPES:
+            raise ModelingError(f"abi_query_invalid_model_scope:{model_scope!r}")
+        if pr_track not in STACK_TRACKS:
+            raise ModelingError(f"abi_query_invalid_pr_track:{pr_track!r}")
+        if rank_placement not in RANK_PLACEMENTS:
+            raise ModelingError(f"abi_query_invalid_rank_placement:{rank_placement!r}")
+        if mla_variant not in MLA_VARIANT_KINDS:
+            raise ModelingError(f"abi_query_invalid_mla_variant:{mla_variant!r}")
+        ws = _int_val(world_size, "abi_query_invalid_world_size", minimum=1)
+        dom_w = _int_val(comm_domain_width, "abi_query_invalid_domain_width", minimum=1)
+        if ws == 1 and rank_placement != "local":
+            raise ModelingError(f"abi_query_local_placement_mismatch:{rank_placement}")
+        if ws > 1 and rank_placement == "local":
             raise ModelingError(f"abi_query_remote_placement_required:world_size={ws}")
-        operands = tuple(self.operands)
-        outputs = tuple(self.outputs)
+        operands = tuple(operands)
+        outputs = tuple(outputs)
         if not operands or not all(isinstance(o, OperandPortSig) for o in operands):
-            raise ModelingError(f"abi_query_invalid_operands:{self.abi_id}")
+            raise ModelingError(f"abi_query_invalid_operands:{abi_id}")
         if not outputs or not all(isinstance(o, OperandPortSig) for o in outputs):
-            raise ModelingError(f"abi_query_invalid_outputs:{self.abi_id}")
+            raise ModelingError(f"abi_query_invalid_outputs:{abi_id}")
         act_params = []
-        for k, v in self.activation_params:
+        for k, v in activation_params:
             num = float(v)
             if isinstance(v, bool) or not math.isfinite(num):
                 raise ModelingError(f"abi_query_invalid_activation_param:{k}")
             act_params.append((_req_str(k, "abi_query_invalid_activation_param_key"), num))
-        object.__setattr__(self, "operands", operands)
-        object.__setattr__(self, "outputs", outputs)
-        object.__setattr__(self, "world_size", ws)
-        object.__setattr__(self, "comm_domain_width", dom_w)
-        object.__setattr__(self, "comm_group_id", _req_str(self.comm_group_id, "abi_query_comm_group_required"))
-        object.__setattr__(self, "comm_dtype", _req_str(self.comm_dtype, "abi_query_comm_dtype_required").lower())
-        object.__setattr__(self, "draft_quant_mode", _req_str(self.draft_quant_mode, "abi_query_draft_quant_required").lower())
-        object.__setattr__(self, "reduction_kind", _req_str(self.reduction_kind, "abi_query_reduction_required").lower())
-        object.__setattr__(self, "activation_kind", _req_str(self.activation_kind, "abi_query_activation_required").lower())
-        object.__setattr__(self, "kv_cache_dtype", _req_str(self.kv_cache_dtype, "abi_query_kv_dtype_required").lower())
-        object.__setattr__(self, "activation_params", tuple(act_params))
-        object.__setattr__(self, "dispatch_quant_mode", _int_val(self.dispatch_quant_mode, "abi_query_dispatch_quant_invalid", minimum=-1))
-        object.__setattr__(self, "shared_experts_per_rank", _int_val(self.shared_experts_per_rank, "abi_query_shared_experts_invalid", minimum=0))
-        object.__setattr__(self, "top_k", _int_val(self.top_k, "abi_query_topk_invalid", minimum=0))
-        object.__setattr__(self, "moe_expert_num", _int_val(self.moe_expert_num, "abi_query_experts_invalid", minimum=0))
-        object.__setattr__(self, "qk_rope_head_dim", _int_val(self.qk_rope_head_dim, "abi_query_rope_dim_invalid", minimum=0))
-        object.__setattr__(self, "pcp_size", _int_val(self.pcp_size, "abi_query_pcp_invalid", minimum=1))
-        object.__setattr__(self, "dcp_size", _int_val(self.dcp_size, "abi_query_dcp_invalid", minimum=1))
-        object.__setattr__(self, "enabled_stack_passes", frozenset(str(p) for p in self.enabled_stack_passes))
+        world_size = ws
+        comm_domain_width = dom_w
+        comm_group_id = _req_str(comm_group_id, "abi_query_comm_group_required")
+        comm_dtype = _req_str(comm_dtype, "abi_query_comm_dtype_required").lower()
+        draft_quant_mode = _req_str(draft_quant_mode, "abi_query_draft_quant_required").lower()
+        reduction_kind = _req_str(reduction_kind, "abi_query_reduction_required").lower()
+        activation_kind = _req_str(activation_kind, "abi_query_activation_required").lower()
+        kv_cache_dtype = _req_str(kv_cache_dtype, "abi_query_kv_dtype_required").lower()
+        activation_params = tuple(act_params)
+        dispatch_quant_mode = _int_val(dispatch_quant_mode, "abi_query_dispatch_quant_invalid", minimum=-1)
+        shared_experts_per_rank = _int_val(shared_experts_per_rank, "abi_query_shared_experts_invalid", minimum=0)
+        top_k = _int_val(top_k, "abi_query_topk_invalid", minimum=0)
+        moe_expert_num = _int_val(moe_expert_num, "abi_query_experts_invalid", minimum=0)
+        qk_rope_head_dim = _int_val(qk_rope_head_dim, "abi_query_rope_dim_invalid", minimum=0)
+        pcp_size = _int_val(pcp_size, "abi_query_pcp_invalid", minimum=1)
+        dcp_size = _int_val(dcp_size, "abi_query_dcp_invalid", minimum=1)
+        enabled_stack_passes = frozenset(str(p) for p in enabled_stack_passes)
+        return cls(
+            soc_arch=soc_arch,
+            sku_id=sku_id,
+            abi_id=abi_id,
+            graph_motif=graph_motif,
+            model_scope=model_scope,
+            draft_quant_mode=draft_quant_mode,
+            pr_track=pr_track,
+            operands=operands,
+            outputs=outputs,
+            rank_placement=rank_placement,
+            world_size=world_size,
+            comm_group_id=comm_group_id,
+            comm_domain_width=comm_domain_width,
+            comm_dtype=comm_dtype,
+            reduction_kind=reduction_kind,
+            activation_kind=activation_kind,
+            activation_params=activation_params,
+            has_bias=has_bias,
+            has_active_mask=has_active_mask,
+            dispatch_quant_mode=dispatch_quant_mode,
+            shared_experts_per_rank=shared_experts_per_rank,
+            top_k=top_k,
+            moe_expert_num=moe_expert_num,
+            qk_rope_head_dim=qk_rope_head_dim,
+            mla_variant=mla_variant,
+            sfa_dcp_active=sfa_dcp_active,
+            pcp_size=pcp_size,
+            kv_cache_dtype=kv_cache_dtype,
+            has_kpool_indexer=has_kpool_indexer,
+            dcp_size=dcp_size,
+            is_act_and_mul=is_act_and_mul,
+            enabled_stack_passes=enabled_stack_passes,
+            stack_or_cann_version=stack_or_cann_version,
+        )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "soc_arch": self.soc_arch,
             "sku_id": self.sku_id,
@@ -557,7 +718,7 @@ class AbiQueryKey:
             "has_kpool_indexer": self.has_kpool_indexer,
             "dcp_size": self.dcp_size,
             "is_act_and_mul": self.is_act_and_mul,
-            "enabled_stack_passes": sorted(self.enabled_stack_passes),
+            "enabled_stack_passes": [item for item in sorted(self.enabled_stack_passes)],
             "stack_or_cann_version": self.stack_or_cann_version,
         }
 
@@ -582,13 +743,13 @@ class ProbedAbiEntry:
     shape_constraints: AbiShapeConstraints
     source_ref: SourceRef
     graph_motif: str = ""
-    vllm_ascend_track: ManifestEntryTrack = "merged"
+    upstream_track: ManifestEntryTrack = "merged"
     required_stack_pass_id: str = ""
     required_mechanism_id: str = ""
-    vllm_ascend_ref: str = ""
+    upstream_ref: str = ""
     op_plugin_ref: str = ""
     cann_check_params_ref: str = ""
-    device_kernel_expansion: tuple[str, ...] = ()
+    device_kernel_expansion: tuple[str, ...] = field(default_factory=tuple)
     allowed_output_tuples: tuple[tuple[str, ...], ...] = ()
     allowed_rank_placements: frozenset[RankPlacement] = frozenset({"local"})
     allowed_world_sizes: frozenset[int] = frozenset({1})
@@ -599,99 +760,168 @@ class ProbedAbiEntry:
     require_bias: bool = False
     probe_signature_sha256: str = ""
     probe_domain_note: str = ""
-    min_cann_version: CannVersionSpec | None = None
-    max_cann_version: CannVersionSpec | None = None
+    min_cann_version: Slot[CannVersionSpec] = EMPTY_SLOT
+    max_cann_version: Slot[CannVersionSpec] = EMPTY_SLOT
     verified_cann_versions: tuple[CannVersionSpec, ...] = ()
-    optional_provider_pkg: str | None = None
+    optional_provider_pkg: Slot[str] = EMPTY_SLOT
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "entry_id", _req_str(self.entry_id, "abi_entry_id_required"))
-        object.__setattr__(self, "abi_id", _req_str(self.abi_id, "abi_entry_abi_id_required"))
-        if not isinstance(self.available_on_device, bool):
+    @classmethod
+    def create(
+        cls,
+        entry_id: str,
+        abi_id: str,
+        available_on_device: bool,
+        backend_kind: AbiBackendKind,
+        symbol_or_kernel: str,
+        device_arch: SocArch,
+        stack_or_cann_version: str,
+        role: str,
+        dtype_tuple: tuple[tuple[str, ...], ...],
+        shape_constraints: AbiShapeConstraints,
+        source_ref: SourceRef,
+        graph_motif: str = '',
+        upstream_track: ManifestEntryTrack = 'merged',
+        required_stack_pass_id: str = '',
+        required_mechanism_id: str = '',
+        upstream_ref: str = '',
+        op_plugin_ref: str = '',
+        cann_check_params_ref: str = '',
+        device_kernel_expansion: Sequence[str] = (),
+        allowed_output_tuples: tuple[tuple[str, ...], ...] = (),
+        allowed_rank_placements: frozenset[RankPlacement] = frozenset({'local'}),
+        allowed_world_sizes: frozenset[int] = frozenset({1}),
+        allowed_activations: frozenset[str] = frozenset({'none'}),
+        allowed_model_scopes: frozenset[ModelScope] = frozenset({'target', 'draft'}),
+        allow_bias: bool = True,
+        require_no_bias: bool = False,
+        require_bias: bool = False,
+        probe_signature_sha256: str = '',
+        probe_domain_note: str = '',
+        min_cann_version: Slot[CannVersionSpec] = EMPTY_SLOT,
+        max_cann_version: Slot[CannVersionSpec] = EMPTY_SLOT,
+        verified_cann_versions: tuple[CannVersionSpec, ...] = (),
+        optional_provider_pkg: Slot[str] = EMPTY_SLOT,
+    ) -> ProbedAbiEntry:
+        entry_id = _req_str(entry_id, "abi_entry_id_required")
+        abi_id = _req_str(abi_id, "abi_entry_abi_id_required")
+        if not isinstance(available_on_device, bool):
             raise ModelingError("abi_entry_available_flag_invalid")
-        if self.backend_kind not in ABI_BACKEND_KINDS:
-            raise ModelingError(f"abi_entry_backend_invalid:{self.backend_kind!r}")
-        object.__setattr__(
-            self, "symbol_or_kernel",
-            _req_str(self.symbol_or_kernel, "abi_entry_symbol_required"),
-        )
-        if self.device_arch not in SOC_ARCHS:
-            raise ModelingError(f"abi_entry_arch_invalid:{self.device_arch!r}")
-        object.__setattr__(
-            self, "stack_or_cann_version",
-            _req_str(self.stack_or_cann_version, "abi_entry_version_required"),
-        )
-        object.__setattr__(self, "role", _req_str(self.role, "abi_entry_role_required"))
-        if not isinstance(self.shape_constraints, AbiShapeConstraints):
+        if backend_kind not in ABI_BACKEND_KINDS:
+            raise ModelingError(f"abi_entry_backend_invalid:{backend_kind!r}")
+        symbol_or_kernel = _req_str(symbol_or_kernel, "abi_entry_symbol_required")
+        device_arch = validate_soc_arch(device_arch, "abi_entry_arch_invalid")
+        stack_or_cann_version = _req_str(stack_or_cann_version, "abi_entry_version_required")
+        role = _req_str(role, "abi_entry_role_required")
+        if not isinstance(shape_constraints, AbiShapeConstraints):
             raise ModelingError("abi_entry_shape_constraints_invalid")
-        if not isinstance(self.source_ref, SourceRef):
+        if not isinstance(source_ref, SourceRef):
             raise ModelingError("abi_entry_source_ref_invalid")
-        if self.vllm_ascend_track not in MANIFEST_ENTRY_TRACKS:
-            raise ModelingError(f"abi_entry_track_invalid:{self.vllm_ascend_track!r}")
-        if not (isinstance(self.allow_bias, bool) and isinstance(self.require_no_bias, bool) and isinstance(self.require_bias, bool)):
-            raise ModelingError(f"abi_entry_bias_flag_invalid:{self.entry_id}")
-        if self.allow_bias and self.require_no_bias:
-            raise ModelingError(f"abi_entry_bias_contradiction:{self.entry_id}")
-        if self.require_bias and (self.require_no_bias or not self.allow_bias):
-            raise ModelingError(f"abi_entry_bias_contradiction:{self.entry_id}")
-        dtypes = _str_tuples(self.dtype_tuple, f"abi_entry_dtype_tuple_invalid:{self.entry_id}")
+        if upstream_track not in MANIFEST_ENTRY_TRACKS:
+            raise ModelingError(f"abi_entry_track_invalid:{upstream_track!r}")
+        if not (isinstance(allow_bias, bool) and isinstance(require_no_bias, bool) and isinstance(require_bias, bool)):
+            raise ModelingError(f"abi_entry_bias_flag_invalid:{entry_id}")
+        if allow_bias and require_no_bias:
+            raise ModelingError(f"abi_entry_bias_contradiction:{entry_id}")
+        if require_bias and (require_no_bias or not allow_bias):
+            raise ModelingError(f"abi_entry_bias_contradiction:{entry_id}")
+        dtypes = _str_tuples(dtype_tuple, f"abi_entry_dtype_tuple_invalid:{entry_id}")
         if not dtypes:
-            raise ModelingError(f"abi_entry_empty_dtype_tuple:{self.entry_id}")
+            raise ModelingError(f"abi_entry_empty_dtype_tuple:{entry_id}")
         outputs = (
-            _str_tuples(self.allowed_output_tuples, f"abi_entry_output_tuple_invalid:{self.entry_id}")
-            if self.allowed_output_tuples else ()
+            _str_tuples(allowed_output_tuples, f"abi_entry_output_tuple_invalid:{entry_id}")
+            if allowed_output_tuples else ()
         )
-        placements = frozenset(self.allowed_rank_placements)
+        placements = frozenset(allowed_rank_placements)
         if not placements or any(p not in RANK_PLACEMENTS for p in placements):
-            raise ModelingError(f"abi_entry_rank_placements_invalid:{self.entry_id}")
+            raise ModelingError(f"abi_entry_rank_placements_invalid:{entry_id}")
         world_sizes = frozenset(
-            _int_val(ws, f"abi_entry_world_size_invalid:{self.entry_id}", minimum=1)
-            for ws in self.allowed_world_sizes
+            _int_val(ws, f"abi_entry_world_size_invalid:{entry_id}", minimum=1)
+            for ws in allowed_world_sizes
         )
         if not world_sizes:
-            raise ModelingError(f"abi_entry_empty_world_sizes:{self.entry_id}")
-        activations = frozenset(_req_str(a, "abi_entry_activation_invalid").lower() for a in self.allowed_activations)
+            raise ModelingError(f"abi_entry_empty_world_sizes:{entry_id}")
+        activations = frozenset(_req_str(a, "abi_entry_activation_invalid").lower() for a in allowed_activations)
         if not activations:
-            raise ModelingError(f"abi_entry_empty_activations:{self.entry_id}")
-        scopes = frozenset(self.allowed_model_scopes)
+            raise ModelingError(f"abi_entry_empty_activations:{entry_id}")
+        scopes = frozenset(allowed_model_scopes)
         if not scopes or any(s not in MODEL_SCOPES for s in scopes):
-            raise ModelingError(f"abi_entry_model_scopes_invalid:{self.entry_id}")
-        expansion = tuple(_req_str(k, "abi_entry_kernel_expansion_invalid") for k in self.device_kernel_expansion)
-        object.__setattr__(self, "dtype_tuple", dtypes)
-        object.__setattr__(self, "allowed_output_tuples", outputs)
-        object.__setattr__(self, "allowed_rank_placements", placements)
-        object.__setattr__(self, "allowed_world_sizes", world_sizes)
-        object.__setattr__(self, "allowed_activations", activations)
-        object.__setattr__(self, "allowed_model_scopes", scopes)
-        object.__setattr__(self, "device_kernel_expansion", expansion)
+            raise ModelingError(f"abi_entry_model_scopes_invalid:{entry_id}")
+        expansion = tuple(_req_str(k, "abi_entry_kernel_expansion_invalid") for k in device_kernel_expansion)
+        dtype_tuple = dtypes
+        allowed_output_tuples = outputs
+        allowed_rank_placements = placements
+        allowed_world_sizes = world_sizes
+        allowed_activations = activations
+        allowed_model_scopes = scopes
+        device_kernel_expansion = expansion
+        result = cls(
+            entry_id=entry_id,
+            abi_id=abi_id,
+            available_on_device=available_on_device,
+            backend_kind=backend_kind,
+            symbol_or_kernel=symbol_or_kernel,
+            device_arch=device_arch,
+            stack_or_cann_version=stack_or_cann_version,
+            role=role,
+            dtype_tuple=dtype_tuple,
+            shape_constraints=shape_constraints,
+            source_ref=source_ref,
+            graph_motif=graph_motif,
+            upstream_track=upstream_track,
+            required_stack_pass_id=required_stack_pass_id,
+            required_mechanism_id=required_mechanism_id,
+            upstream_ref=upstream_ref,
+            op_plugin_ref=op_plugin_ref,
+            cann_check_params_ref=cann_check_params_ref,
+            device_kernel_expansion=device_kernel_expansion,
+            allowed_output_tuples=allowed_output_tuples,
+            allowed_rank_placements=allowed_rank_placements,
+            allowed_world_sizes=allowed_world_sizes,
+            allowed_activations=allowed_activations,
+            allowed_model_scopes=allowed_model_scopes,
+            allow_bias=allow_bias,
+            require_no_bias=require_no_bias,
+            require_bias=require_bias,
+            probe_signature_sha256=probe_signature_sha256,
+            probe_domain_note=probe_domain_note,
+            min_cann_version=min_cann_version,
+            max_cann_version=max_cann_version,
+            verified_cann_versions=verified_cann_versions,
+            optional_provider_pkg=optional_provider_pkg,
+        )
+        return result
+
+    def __post_init__(self) -> None:
         self._validate_device_evidence()
         self._validate_cann_window()
 
     def _validate_cann_window(self) -> None:
         minimum, maximum = self.min_cann_version, self.max_cann_version
-        if minimum is None and (maximum is not None or self.verified_cann_versions or self.optional_provider_pkg is not None):
+        if not minimum.present and (maximum.present or self.verified_cann_versions or self.optional_provider_pkg.present):
             raise ModelingError(f"abi_entry_min_cann_version_required:{self.entry_id}")
-        if minimum is not None and maximum is not None and maximum < minimum:
+        if minimum.present and maximum.present and maximum.value < minimum.value:
             raise ModelingError(f"abi_entry_cann_window_inverted:{self.entry_id}")
         if any(not self.supports_cann_version(version) for version in self.verified_cann_versions):
             raise ModelingError(f"abi_entry_verified_version_outside_window:{self.entry_id}")
-        if self.optional_provider_pkg is not None and not self.optional_provider_pkg.strip():
+        if self.optional_provider_pkg.present and not self.optional_provider_pkg.value.strip():
             raise ModelingError(f"abi_entry_empty_provider:{self.entry_id}")
 
     def supports_cann_version(self, version: CannVersionSpec) -> bool:
-        return self.min_cann_version is not None and cann_version_in_window(
-            version, self.min_cann_version, self.max_cann_version,
+        return self.min_cann_version.present and cann_version_in_window(
+            version, self.min_cann_version.value, self.max_cann_version.value if self.max_cann_version.present else None,
         )
 
     def verification_basis(
         self, version: CannVersionSpec,
-    ) -> Literal["verified_shipping", "range_inferred_shipping"] | None:
-        if not self.available_on_device or self.vllm_ascend_track != "merged" or not self.supports_cann_version(version):
-            return None
-        return "verified_shipping" if version in self.verified_cann_versions else "range_inferred_shipping"
+    ) -> Slot[Literal["verified_shipping", "range_inferred_shipping"]]:
+        if not self.available_on_device or self.upstream_track != "merged" or not self.supports_cann_version(version):
+            return EMPTY_SLOT
+        if version in self.verified_cann_versions:
+            return Slot.of("verified_shipping")
+        return Slot.of("range_inferred_shipping")
 
     def _validate_device_evidence(self) -> None:
-        if self.vllm_ascend_track == "unmerged_pr" and not self.required_mechanism_id.strip():
+        if self.upstream_track == "unmerged_pr" and not self.required_mechanism_id.strip():
             raise ModelingError(f"abi_entry_proposed_missing_mechanism_id:{self.entry_id}")
         if not self.available_on_device:
             return
@@ -714,8 +944,8 @@ class ProbedAbiEntry:
     def is_non_cann_package(self) -> bool:
         return self.backend_kind in NON_CANN_ABI_BACKENDS
 
-    def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {
+    def to_dict(self) -> JsonObject:
+        out: JsonObject = {
             "entry_id": self.entry_id,
             "abi_id": self.abi_id,
             "available_on_device": self.available_on_device,
@@ -726,20 +956,20 @@ class ProbedAbiEntry:
             "role": self.role,
             "dtype_tuple": [list(t) for t in self.dtype_tuple],
             "shape_constraints": self.shape_constraints.to_dict(),
-            "source_ref": self.source_ref.to_dict(),
+            "source_ref": {**self.source_ref.to_dict()},
             "graph_motif": self.graph_motif,
-            "vllm_ascend_track": self.vllm_ascend_track,
+            "upstream_track": self.upstream_track,
             "required_stack_pass_id": self.required_stack_pass_id,
             "required_mechanism_id": self.required_mechanism_id,
-            "vllm_ascend_ref": self.vllm_ascend_ref,
+            "upstream_ref": self.upstream_ref,
             "op_plugin_ref": self.op_plugin_ref,
             "cann_check_params_ref": self.cann_check_params_ref,
             "device_kernel_expansion": list(self.device_kernel_expansion),
             "allowed_output_tuples": [list(t) for t in self.allowed_output_tuples],
-            "allowed_rank_placements": sorted(self.allowed_rank_placements),
-            "allowed_world_sizes": sorted(self.allowed_world_sizes),
-            "allowed_activations": sorted(self.allowed_activations),
-            "allowed_model_scopes": sorted(self.allowed_model_scopes),
+            "allowed_rank_placements": [item for item in sorted(self.allowed_rank_placements)],
+            "allowed_world_sizes": [item for item in sorted(self.allowed_world_sizes)],
+            "allowed_activations": [item for item in sorted(self.allowed_activations)],
+            "allowed_model_scopes": [item for item in sorted(self.allowed_model_scopes)],
             "allow_bias": self.allow_bias,
             "require_no_bias": self.require_no_bias,
             "probe_signature_sha256": self.probe_signature_sha256,
@@ -747,14 +977,53 @@ class ProbedAbiEntry:
         }
         if self.require_bias:
             out["require_bias"] = self.require_bias
-        if self.min_cann_version is not None:
+        if self.min_cann_version.present:
             out.update(
-                min_cann_version=self.min_cann_version.raw_version,
-                max_cann_version=self.max_cann_version.raw_version if self.max_cann_version is not None else None,
+                min_cann_version=self.min_cann_version.value.raw_version,
+                max_cann_version=self.max_cann_version.value.raw_version if self.max_cann_version.present else JsonNull.NULL,
                 verified_cann_versions=[version.raw_version for version in self.verified_cann_versions],
-                optional_provider_pkg=self.optional_provider_pkg,
+                optional_provider_pkg=slot_wire_value(self.optional_provider_pkg),
             )
-        return out
+        from mindie_agent.sim.ir.stack_protocol import stack_wire_codec
+
+        return stack_wire_codec().encode_abi_wire(out)
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "abi_id": encode(self.abi_id),
+            "allow_bias": encode(self.allow_bias),
+            "allowed_activations": encode(self.allowed_activations),
+            "allowed_model_scopes": encode(self.allowed_model_scopes),
+            "allowed_output_tuples": encode(self.allowed_output_tuples),
+            "allowed_rank_placements": encode(self.allowed_rank_placements),
+            "allowed_world_sizes": encode(self.allowed_world_sizes),
+            "available_on_device": encode(self.available_on_device),
+            "backend_kind": encode(self.backend_kind),
+            "cann_check_params_ref": encode(self.cann_check_params_ref),
+            "device_arch": encode(self.device_arch),
+            "device_kernel_expansion": encode(self.device_kernel_expansion),
+            "dtype_tuple": encode(self.dtype_tuple),
+            "entry_id": encode(self.entry_id),
+            "graph_motif": encode(self.graph_motif),
+            "max_cann_version": encode(Slot.value_or(self.max_cann_version, JsonNull.NULL)),
+            "min_cann_version": encode(Slot.value_or(self.min_cann_version, JsonNull.NULL)),
+            "op_plugin_ref": encode(self.op_plugin_ref),
+            "optional_provider_pkg": encode(Slot.value_or(self.optional_provider_pkg, JsonNull.NULL)),
+            "probe_domain_note": encode(self.probe_domain_note),
+            "probe_signature_sha256": encode(self.probe_signature_sha256),
+            "require_bias": encode(self.require_bias),
+            "require_no_bias": encode(self.require_no_bias),
+            "required_mechanism_id": encode(self.required_mechanism_id),
+            "required_stack_pass_id": encode(self.required_stack_pass_id),
+            "role": encode(self.role),
+            "shape_constraints": encode(self.shape_constraints),
+            "source_ref": encode(self.source_ref),
+            "stack_or_cann_version": encode(self.stack_or_cann_version),
+            "symbol_or_kernel": encode(self.symbol_or_kernel),
+            "upstream_ref": encode(self.upstream_ref),
+            "upstream_track": encode(self.upstream_track),
+            "verified_cann_versions": encode(self.verified_cann_versions),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -780,42 +1049,89 @@ class AbiSupportVerdict:
     pr_track: StackTrack = "shipping"
     proposed_pr_ref: str = ""
     rejection_reason: str = ""
-    source_ref: SourceRef | None = None
-    vllm_ascend_ref: str = ""
+    source_ref: Slot[SourceRef] = EMPTY_SLOT
+    upstream_ref: str = ""
     op_plugin_ref: str = ""
     cann_check_params_ref: str = ""
-    device_kernel_expansion: tuple[str, ...] = ()
+    device_kernel_expansion: tuple[str, ...] = field(default_factory=tuple)
+
+    @classmethod
+    def create(
+        cls,
+        abi_id: str,
+        status: AbiVerdictStatus,
+        available_on_device: bool,
+        backend_kind: AbiBackendKind,
+        device_arch: SocArch,
+        stack_or_cann_version: str,
+        act_dtype: str,
+        weight_dtype: str,
+        quant_mode: str,
+        probe_manifest_sha256: str,
+        engine_speedup_verified: bool,
+        query_digest: str,
+        matched_entry_id: str = '',
+        symbol_or_kernel: str = '',
+        matched_lowering_id: str = '',
+        matched_lowering_sha256: str = '',
+        pr_track: StackTrack = 'shipping',
+        proposed_pr_ref: str = '',
+        rejection_reason: str = '',
+        source_ref: Slot[SourceRef] = EMPTY_SLOT,
+        upstream_ref: str = '',
+        op_plugin_ref: str = '',
+        cann_check_params_ref: str = '',
+        device_kernel_expansion: Sequence[str] = (),
+    ) -> AbiSupportVerdict:
+        abi_id = _req_str(abi_id, "abi_verdict_abi_id_required")
+        if status not in ABI_VERDICT_STATUSES:
+            raise ModelingError(f"abi_verdict_status_invalid:{status!r}")
+        if not isinstance(available_on_device, bool):
+            raise ModelingError("abi_verdict_available_flag_invalid")
+        if backend_kind not in ABI_BACKEND_KINDS:
+            raise ModelingError(f"abi_verdict_backend_invalid:{backend_kind!r}")
+        device_arch = validate_soc_arch(device_arch, "abi_verdict_arch_invalid")
+        if pr_track not in STACK_TRACKS:
+            raise ModelingError(f"abi_verdict_track_invalid:{pr_track!r}")
+        if not isinstance(engine_speedup_verified, bool):
+            raise ModelingError("abi_verdict_speedup_flag_invalid")
+        query_digest = _validate_sha256(query_digest, "abi_verdict_query_digest_invalid")
+        if matched_lowering_sha256:
+            _validate_sha256(matched_lowering_sha256, "abi_verdict_lowering_sha256_invalid")
+        stack_or_cann_version = _req_str(stack_or_cann_version, "abi_verdict_version_required")
+        if source_ref.present and not isinstance(source_ref.value, SourceRef):
+            raise ModelingError("abi_verdict_source_ref_invalid")
+        expansion = tuple(_req_str(k, "abi_verdict_kernel_expansion_invalid") for k in device_kernel_expansion)
+        device_kernel_expansion = expansion
+        result = cls(
+            abi_id=abi_id,
+            status=status,
+            available_on_device=available_on_device,
+            backend_kind=backend_kind,
+            device_arch=device_arch,
+            stack_or_cann_version=stack_or_cann_version,
+            act_dtype=act_dtype,
+            weight_dtype=weight_dtype,
+            quant_mode=quant_mode,
+            probe_manifest_sha256=probe_manifest_sha256,
+            engine_speedup_verified=engine_speedup_verified,
+            query_digest=query_digest,
+            matched_entry_id=matched_entry_id,
+            symbol_or_kernel=symbol_or_kernel,
+            matched_lowering_id=matched_lowering_id,
+            matched_lowering_sha256=matched_lowering_sha256,
+            pr_track=pr_track,
+            proposed_pr_ref=proposed_pr_ref,
+            rejection_reason=rejection_reason,
+            source_ref=source_ref,
+            upstream_ref=upstream_ref,
+            op_plugin_ref=op_plugin_ref,
+            cann_check_params_ref=cann_check_params_ref,
+            device_kernel_expansion=device_kernel_expansion,
+        )
+        return result
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "abi_id", _req_str(self.abi_id, "abi_verdict_abi_id_required"))
-        if self.status not in ABI_VERDICT_STATUSES:
-            raise ModelingError(f"abi_verdict_status_invalid:{self.status!r}")
-        if not isinstance(self.available_on_device, bool):
-            raise ModelingError("abi_verdict_available_flag_invalid")
-        if self.backend_kind not in ABI_BACKEND_KINDS:
-            raise ModelingError(f"abi_verdict_backend_invalid:{self.backend_kind!r}")
-        if self.device_arch not in SOC_ARCHS:
-            raise ModelingError(f"abi_verdict_arch_invalid:{self.device_arch!r}")
-        if self.pr_track not in STACK_TRACKS:
-            raise ModelingError(f"abi_verdict_track_invalid:{self.pr_track!r}")
-        if not isinstance(self.engine_speedup_verified, bool):
-            raise ModelingError("abi_verdict_speedup_flag_invalid")
-        object.__setattr__(
-            self, "query_digest", _validate_sha256(self.query_digest, "abi_verdict_query_digest_invalid"),
-        )
-        if self.matched_lowering_sha256:
-            _validate_sha256(self.matched_lowering_sha256, "abi_verdict_lowering_sha256_invalid")
-        object.__setattr__(
-            self, "stack_or_cann_version",
-            _req_str(self.stack_or_cann_version, "abi_verdict_version_required"),
-        )
-        if self.source_ref is not None and not isinstance(self.source_ref, SourceRef):
-            raise ModelingError("abi_verdict_source_ref_invalid")
-        expansion = tuple(_req_str(k, "abi_verdict_kernel_expansion_invalid") for k in self.device_kernel_expansion)
-        object.__setattr__(self, "device_kernel_expansion", expansion)
-        self._validate_status_invariants()
-
-    def _validate_status_invariants(self) -> None:
         if self.status in {"admitted_shipping", "admitted_proposed_pr"}:
             if not self.available_on_device:
                 raise ModelingError(f"abi_verdict_admitted_requires_available_on_device:{self.abi_id}")
@@ -826,9 +1142,9 @@ class AbiSupportVerdict:
                 raise ModelingError(f"abi_verdict_incomplete_admission_evidence:{self.abi_id}:{self.status}")
             if not (self.act_dtype.strip() and self.weight_dtype.strip() and self.quant_mode.strip()):
                 raise ModelingError(f"abi_verdict_admitted_missing_dtype_evidence:{self.abi_id}")
-            if self.source_ref is None:
+            if not self.source_ref.present:
                 raise ModelingError(f"abi_verdict_admitted_missing_source_ref:{self.abi_id}")
-            _validate_nonempty_source_ref(self.source_ref, f"abi_verdict_source_ref_incomplete:{self.abi_id}")
+            _validate_nonempty_source_ref(self.source_ref.value, f"abi_verdict_source_ref_incomplete:{self.abi_id}")
             if self.backend_kind in CANN_PACKAGE_ABI_BACKENDS and not self.cann_check_params_ref.strip():
                 raise ModelingError(f"abi_verdict_cann_missing_check_params_ref:{self.abi_id}")
         if self.status == "admitted_shipping" and self.pr_track == "eager":
@@ -843,8 +1159,10 @@ class AbiSupportVerdict:
         if self.status == "custom_synthesis" and self.pr_track != "target":
             raise ModelingError(f"abi_verdict_custom_synthesis_requires_target_track:{self.pr_track}")
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
+    def to_dict(self) -> JsonObject:
+        from mindie_agent.sim.ir.stack_protocol import stack_wire_codec
+
+        payload: JsonObject = {
             "abi_id": self.abi_id,
             "status": self.status,
             "available_on_device": self.available_on_device,
@@ -864,12 +1182,17 @@ class AbiSupportVerdict:
             "pr_track": self.pr_track,
             "proposed_pr_ref": self.proposed_pr_ref,
             "rejection_reason": self.rejection_reason,
-            "source_ref": self.source_ref.to_dict() if self.source_ref is not None else None,
-            "vllm_ascend_ref": self.vllm_ascend_ref,
+            "source_ref": {**self.source_ref.value.to_dict()} if self.source_ref.present else JsonNull.NULL,
+            "upstream_ref": self.upstream_ref,
             "op_plugin_ref": self.op_plugin_ref,
             "cann_check_params_ref": self.cann_check_params_ref,
             "device_kernel_expansion": list(self.device_kernel_expansion),
         }
+        return stack_wire_codec().encode_abi_wire(payload)
+
+
+def _entry_id(entry: ProbedAbiEntry) -> str:
+    return entry.entry_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -883,48 +1206,60 @@ class AbiCatalogSnapshot:
     schema_version: str = ABI_CATALOG_SCHEMA
     payload_sha256: str = ""
 
-    def __post_init__(self) -> None:
-        if self.device_arch not in SOC_ARCHS:
-            raise ModelingError(f"abi_catalog_arch_invalid:{self.device_arch!r}")
-        object.__setattr__(self, "sku_id", _req_str(self.sku_id, "abi_catalog_sku_required").lower())
-        object.__setattr__(
-            self, "stack_or_cann_version",
-            _req_str(self.stack_or_cann_version, "abi_catalog_version_required"),
-        )
-        if self.schema_version not in {ABI_CATALOG_SCHEMA, ABI_MATRIX_SCHEMA}:
-            raise ModelingError(f"abi_catalog_schema_invalid:{self.schema_version!r}")
-        entries = tuple(self.entries)
+    @classmethod
+    def create(
+        cls,
+        device_arch: SocArch,
+        sku_id: str,
+        stack_or_cann_version: str,
+        entries: tuple[ProbedAbiEntry, ...],
+        schema_version: str = ABI_CATALOG_SCHEMA,
+        payload_sha256: str = '',
+    ) -> AbiCatalogSnapshot:
+        device_arch = validate_soc_arch(device_arch, "abi_catalog_arch_invalid")
+        sku_id = _req_str(sku_id, "abi_catalog_sku_required").lower()
+        stack_or_cann_version = _req_str(stack_or_cann_version, "abi_catalog_version_required")
+        if schema_version not in {ABI_CATALOG_SCHEMA, ABI_MATRIX_SCHEMA}:
+            raise ModelingError(f"abi_catalog_schema_invalid:{schema_version!r}")
+        entries = tuple(entries)
         if not entries or not all(isinstance(e, ProbedAbiEntry) for e in entries):
             raise ModelingError("abi_catalog_entries_invalid")
         seen_ids: set[str] = set()
         for entry in entries:
-            if (entry.min_cann_version is not None) != (self.schema_version == ABI_MATRIX_SCHEMA):
-                raise ModelingError(f"abi_catalog_entry_schema_mismatch:{entry.entry_id}:{self.schema_version}")
-            if entry.device_arch != self.device_arch:
+            if (entry.min_cann_version.present) != (schema_version == ABI_MATRIX_SCHEMA):
+                raise ModelingError(f"abi_catalog_entry_schema_mismatch:{entry.entry_id}:{schema_version}")
+            if entry.device_arch != device_arch:
                 raise ModelingError(
-                    f"abi_catalog_arch_mismatch:{entry.entry_id}:{entry.device_arch}!={self.device_arch}"
+                    f"abi_catalog_arch_mismatch:{entry.entry_id}:{entry.device_arch}!={device_arch}"
                 )
             if entry.entry_id in seen_ids:
                 raise ModelingError(f"abi_catalog_duplicate_entry_id:{entry.entry_id}")
             seen_ids.add(entry.entry_id)
-        object.__setattr__(self, "entries", entries)
-        computed = self._compute_payload_sha256()
-        if not self.payload_sha256:
-            object.__setattr__(self, "payload_sha256", computed)
-        else:
-            _validate_sha256(self.payload_sha256, "abi_catalog_sha256_invalid")
-            if self.payload_sha256 != computed:
-                raise ModelingError(
-                    f"abi_catalog_sha256_mismatch:declared={self.payload_sha256}:computed={computed}"
-                )
+        result = cls(
+            device_arch=device_arch,
+            sku_id=sku_id,
+            stack_or_cann_version=stack_or_cann_version,
+            entries=entries,
+            schema_version=schema_version,
+            payload_sha256=payload_sha256,
+        )
+        computed = result._compute_payload_sha256()
+        if not payload_sha256:
+            return replace(result, payload_sha256=computed)
+        _validate_sha256(payload_sha256, "abi_catalog_sha256_invalid")
+        if payload_sha256 != computed:
+            raise ModelingError(
+                f"abi_catalog_sha256_mismatch:declared={payload_sha256}:computed={computed}"
+            )
+        return result
 
     def _compute_payload_sha256(self) -> str:
-        canonical = {
+        canonical: JsonObject = {
             "schema_version": self.schema_version,
             "device_arch": self.device_arch,
             "sku_id": self.sku_id,
             "stack_or_cann_version": self.stack_or_cann_version,
-            "entries": [e.to_dict() for e in sorted(self.entries, key=lambda item: item.entry_id)],
+            "entries": [e.to_dict() for e in sorted(self.entries, key=_entry_id)],
         }
         return _sha256_canonical(canonical)
 
@@ -944,7 +1279,7 @@ class AbiCatalogSnapshot:
                 f"abi_catalog_seal_mismatch:actual={self.payload_sha256}:expected={expected_sha256}"
             )
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "schema_version": self.schema_version,
             "device_arch": self.device_arch,
@@ -952,6 +1287,16 @@ class AbiCatalogSnapshot:
             "stack_or_cann_version": self.stack_or_cann_version,
             "payload_sha256": self.payload_sha256,
             "entries": [e.to_dict() for e in self.entries],
+        }
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "device_arch": encode(self.device_arch),
+            "entries": encode(self.entries),
+            "payload_sha256": encode(self.payload_sha256),
+            "schema_version": encode(self.schema_version),
+            "sku_id": encode(self.sku_id),
+            "stack_or_cann_version": encode(self.stack_or_cann_version),
         }
 
 
@@ -1023,5 +1368,6 @@ __all__ = [
     "ShippingAbiVariant",
     "ShippingAbiVerdict",
     "SocArch",
+    "validate_soc_arch",
     "validate_fusion_tier_verdict",
 ]

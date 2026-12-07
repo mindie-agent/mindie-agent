@@ -14,14 +14,16 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 import yaml
-from mindie_agent.core.outcome import Deadline, OutcomeState, PreconditionError
+from mindie_agent.core.outcome import Deadline, ExitCode, OutcomeState, PreconditionError
+from mindie_agent.core.platform import PlatformKind
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.install import doctor, hosts, plugins_gen, shim
 from mindie_agent.install.api import HostDetection
 
@@ -530,6 +532,9 @@ if args[:2] == ["plugin", "link"] and len(args) == 3:
     nm.symlink_to(Path(args[2]).resolve())
     pkg = Path(os.environ["OMP_HOME"]) / "plugins" / "package.json"
     pkg.write_text(json.dumps({{"dependencies": {{"@mindie-agent/omp-plugin": "file:" + args[2]}}}}))
+    pkg.with_name("omp-plugins.lock.json").write_text(json.dumps({{"plugins": {{
+        "@mindie-agent/omp-plugin": {{"version": "0.2.0", "enabledFeatures": None, "enabled": True}}
+    }}}}))
 
     sys.exit(0)
 sys.exit(2)
@@ -548,7 +553,7 @@ sys.exit(2)
     nm_link = omp_home / "plugins" / "node_modules" / "@mindie-agent" / "omp-plugin"
     assert nm_link.is_symlink()
 
-    # 1. Dangling symlink (with NO lockfile / plugins.json) must NOT be skipped by has_any_registry!
+    # A genuine native lock row cannot mask a broken node_modules link.
     nm_link.unlink()
     nm_link.symlink_to(tmp_path / "deleted_target_dir")
     ok_dang, _p, det_dang = hosts._verify_omp_link_state(omp_home, plugin_dir)
@@ -556,14 +561,8 @@ sys.exit(2)
     health_dang = drv.verify_readonly(det)
     assert health_dang.status == "misconfigured", f"Dangling OMP link falsely passed: {health_dang}"
 
-    # 2. Dangling symlink even when omp-plugins.lock.json claims linked -> still misconfigured!
     lock_path = omp_home / "plugins" / "omp-plugins.lock.json"
-    lock_path.write_text(
-        json.dumps({"plugins": {"@mindie-agent/omp-plugin": {"source": str(plugin_dir.resolve())}}}),
-        encoding="utf-8",
-    )
-    assert drv.verify_readonly(det).status == "misconfigured"
-    lock_path.unlink()
+    valid_lock = lock_path.read_bytes()
 
     # 3. Symlink pointing to a DIFFERENT directory (wrong target) -> misconfigured!
     wrong_dir = tmp_path / "wrong_plugin_dir"
@@ -601,27 +600,24 @@ sys.exit(2)
     # Restore valid state -> healthy again!
     assert drv.verify_readonly(det).status == "healthy"
 
-    # Broken package readback cannot be rescued by a matching node_modules link or lockfile.
     pkg_path = omp_home / "plugins" / "package.json"
-    confirmed = pkg_path.read_bytes()
-    pkg_path.write_text('{"dependencies":{}}', encoding="utf-8")
-    lock_path.write_text(
-        json.dumps({"plugins": {"@mindie-agent/omp-plugin": {"path": str(plugin_dir)}}}), encoding="utf-8",
-    )
+    pkg_path.write_text(json.dumps({"dependencies": {"@mindie-agent/omp-plugin": "file:" + str(wrong_dir)}}))
     assert drv.verify_readonly(det).status == "misconfigured"
-    pkg_path.write_bytes(confirmed)
-    assert drv.verify_readonly(det).status == "healthy"
-    lock_path.unlink()
-
-    # A bundle or a historical registry alone does not prove native activation.
-    nm_link.unlink()
     pkg_path.unlink()
+    assert drv.verify_readonly(det).status == "healthy"
+
+    for overrides in ({"version": "9.9.9"}, {"enabled": False}, {"source": str(wrong_dir)}):
+        lock = json.loads(valid_lock)
+        lock["plugins"]["@mindie-agent/omp-plugin"].update(overrides)
+        lock_path.write_text(json.dumps(lock), encoding="utf-8")
+        assert drv.verify_readonly(det).status == "misconfigured"
+    lock_path.unlink()
     assert drv.verify_readonly(det).status == "misconfigured"
-    legacy = omp_home / "plugins.json"
-    legacy.write_text(json.dumps({"plugins": {"mindie-agent": {"path": str(plugin_dir)}}}), encoding="utf-8")
+    lock_path.write_bytes(valid_lock)
+    nm_link.unlink()
+    nm_link.mkdir()
     assert drv.verify_readonly(det).status == "misconfigured"
-    pkg_path.write_bytes(confirmed)
-    assert drv.verify_readonly(det).status == "misconfigured"
+    nm_link.rmdir()
     nm_link.symlink_to(plugin_dir)
     assert drv.verify_readonly(det).status == "healthy"
 
@@ -631,35 +627,35 @@ sys.exit(2)
 def test_p1_10_dsh_deployed_index_mjs_propagates_errors_and_returns_void(tmp_path: Path) -> None:
     """Smoke-check deployed DSH index.mjs: returns undefined on success and throws on import/attach error."""
     node_bin = shutil.which("node")
-    assert node_bin and Path(node_bin).is_file(), "node is required to run the host plugin"
+    if node_bin is None:
+        node_bin = shutil.which("nodejs")
+    if node_bin is None:
+        pytest.skip("Node.js is required for the DSH JavaScript runtime contract")
     bundle = plugins_gen.compile_host_plugin("dsh")
     entry = tmp_path / "index.mjs"
     entry.write_text(bundle["index.mjs"], encoding="utf-8")
+    client = tmp_path / "client.mjs"
+    client.write_text("export function apply() {}\n", encoding="utf-8")
     probe = (
         f"const mod = await import({json.dumps(entry.resolve().as_uri())});\n"
+        f"const clientUrl = {json.dumps(client.resolve().as_uri())};\n"
         "let importThrew = false;\n"
         "try {\n"
-        "  await mod.apply({ logger: { error: () => {} } }, { mcpPluginUrl: 'file:///nonexistent-mindie-dsh-mod.mjs' });\n"
+        f"  await mod.apply({{ logger: console }}, {{ mcpPluginUrl: {json.dumps((tmp_path / 'missing.mjs').as_uri())} }});\n"
         "} catch { importThrew = true; }\n"
         "let attachThrew = false;\n"
-        "const stubUrl = 'data:text/javascript,export function apply() {}';\n"
         "try {\n"
         "  await mod.apply({\n"
-        "    logger: { error: () => {} },\n"
+        "    logger: console,\n"
         "    agents: { list: () => [{ session: { id: 's1' }, ctx: { plugin: async () => { throw new Error('boom'); } } }] },\n"
-        "  }, { mcpPluginUrl: stubUrl });\n"
+        "  }, { mcpPluginUrl: clientUrl });\n"
         "} catch { attachThrew = true; }\n"
-        "console.log(JSON.stringify({ importThrew, attachThrew }));\n"
+        "const result = await mod.apply({}, { mcpPluginUrl: clientUrl });\n"
+        "console.log(JSON.stringify({ importThrew, attachThrew, returnedVoid: result === undefined }));\n"
     )
-    proc = subprocess.run(
-        [node_bin, "--input-type=module", "-e", probe],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=True,
-    )
-    res = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert res == {"importThrew": True, "attachThrew": True}
+    proc = run_owned(ProcessSpec((node_bin, "--input-type=module", "-e", probe), Deadline.from_timeout(10)))
+    assert proc.exit_code == ExitCode.OK, proc.stderr
+    assert json.loads(proc.stdout) == {"importThrew": True, "attachThrew": True, "returnedVoid": True}
 
 
 @pytest.mark.tier1
@@ -700,3 +696,107 @@ def test_kimi_native_health_requires_launcher_and_registration(tmp_path: Path, m
     with pytest.raises(PreconditionError) as exc:
         hosts.read_registered_surface(kimi.detect(), data_home=data)
     assert exc.value.error_code == "HOST_REGISTRATION_UNVERIFIED"
+
+@pytest.mark.tier1
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable fixture")
+def test_claude_reconciles_loose_registration_through_native_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = tmp_path / "claude"
+    data = tmp_path / "data"
+    binary = _make_exec(tmp_path / "bin" / "claude", f"""#!{sys.executable}
+import json, os, shutil, sys
+from pathlib import Path
+
+cfg = Path(os.environ["CLAUDE_CONFIG_DIR"])
+registry = cfg / "plugins"
+known = registry / "known_marketplaces.json"
+installed = registry / "installed_plugins.json"
+settings = cfg / "settings.json"
+cache = registry / "cache/mindie-agent-marketplace/mindie-agent/0.2.0"
+name = "mindie-agent-marketplace"
+identity = "mindie-agent@" + name
+args = sys.argv[1:]
+with (cfg / "operations").open("a") as log:
+    print(" ".join(args), file=log)
+if args[:2] == ["plugin", "validate"]:
+    bundle = Path(args[2])
+    assert json.loads((bundle / ".claude-plugin/marketplace.json").read_text())["owner"]["name"] == "Ascend MindIE"
+elif args[:3] == ["plugin", "marketplace", "add"]:
+    known.write_text(json.dumps({{name: {{"source": {{"source": "directory", "path": args[3]}}}}}}))
+elif args == ["plugin", "install", "--scope", "user", identity]:
+    source = Path(json.loads(known.read_text())[name]["source"]["path"])
+    shutil.copytree(source, cache, dirs_exist_ok=True)
+    installed.write_text(json.dumps({{"version": 2, "plugins": {{identity: [
+        {{"scope": "user", "version": "0.2.0", "installPath": str(cache)}}
+    ]}}}}))
+    settings.write_text(json.dumps({{"enabledPlugins": {{identity: True}}}}))
+elif args == ["plugin", "list", "--json"]:
+    print(json.dumps([{{"id": identity, "version": "0.2.0", "scope": "user", "enabled": True}}]))
+elif args == ["plugin", "uninstall", "--scope", "user", identity]:
+    installed.write_text('{{"version": 2, "plugins": {{}}}}')
+    settings.write_text('{{"enabledPlugins": {{}}}}')
+elif args == ["plugin", "marketplace", "remove", name]:
+    known.unlink()
+else:
+    sys.exit(2)
+""")
+    monkeypatch.setenv("PATH", str(binary.parent))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfg))
+    monkeypatch.setenv("MINDIE_DATA_HOME", str(data))
+    for name in ("mindie-agent", "mindie-optimize", "mindie-workflows", "unrelated"):
+        skill = cfg / "skills" / name / "SKILL.md"
+        skill.parent.mkdir(parents=True)
+        skill.write_text(name, encoding="utf-8")
+    loose_mcp = cfg / ".claude.json"
+    loose_mcp.write_text('{"mcpServers":{"mindie-agent":{},"unrelated":{}}}', encoding="utf-8")
+
+    driver = hosts.ClaudeCodeHostInstaller()
+    launcher = shim.write_shim_and_wrapper(data_home=data)
+    detection = driver.detect()
+    plan = driver.plan(detection, shim_path=launcher.shim_path, signed_python=launcher.signed_python)
+    for _ in range(2):
+        receipt = driver.apply(plan, deadline=Deadline.from_timeout(10))
+        assert receipt.verified and receipt.native_discovery == "verified", receipt.message
+    operations = (cfg / "operations").read_text().splitlines()
+    assert sum(line.startswith("plugin validate ") for line in operations) == 2
+    assert sum(line.startswith("plugin marketplace add ") for line in operations) == 1
+    assert sum(line.startswith("plugin install --scope user ") for line in operations) == 1
+    assert list((cfg / "skills").iterdir()) == [cfg / "skills" / "unrelated"]
+    assert json.loads(loose_mcp.read_text())["mcpServers"] == {"unrelated": {}}
+    assert hosts.read_registered_surface(detection, data_home=data) == "all"
+    cache = cfg / "plugins/cache/mindie-agent-marketplace/mindie-agent/0.2.0/.mcp.json"
+    tampered = json.loads(cache.read_text())
+    tampered["mcpServers"]["mindie-agent"]["command"] = "/opt/mindie/runtime/runtimes/slot-1/python"
+    cache.write_text(json.dumps(tampered), encoding="utf-8")
+    assert driver.verify_readonly(detection).status == "stale_pointer"
+
+    unrelated_cache = cfg / "plugins/cache/another-marketplace/other-plugin/1/.mcp.json"
+    unrelated_cache.parent.mkdir(parents=True)
+    unrelated_cache.write_text("{}", encoding="utf-8")
+    assert driver.uninstall(detection).outcome is OutcomeState.SUCCEEDED
+    assert not cache.parent.parent.exists()
+    assert not (cfg / "plugins/known_marketplaces.json").exists()
+    assert json.loads((cfg / "plugins/installed_plugins.json").read_text())["plugins"] == {}
+    assert json.loads((cfg / "settings.json").read_text())["enabledPlugins"] == {}
+    assert unrelated_cache.read_text(encoding="utf-8") == "{}"
+    assert driver.verify_readonly(detection).status == "not_installed"
+    assert json.loads(loose_mcp.read_text())["mcpServers"] == {"unrelated": {}}
+    assert (cfg / "skills/unrelated/SKILL.md").is_file()
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize(("host_id", "app"), [("agy", "Antigravity.app"), ("wb", "WorkBuddy.app")])
+def test_macos_host_discovery_uses_info_plist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host_id: str, app: str,
+) -> None:
+    home = tmp_path / "home"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("PATH", str(bin_dir))
+    contents = home / "Applications" / app / "Contents"
+    executable = _make_exec(contents / "MacOS" / "Native App", "#!/bin/sh\nexit 0\n")
+    (contents / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": executable.name}))
+    assert hosts.get_host_installer(host_id, platform_kind=PlatformKind.DARWIN).detect().binary_path == executable

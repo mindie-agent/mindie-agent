@@ -12,11 +12,13 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
-from typing import Any
 
-from mindie_agent.sim.backends.ascend import DERIVED_ASCEND_SKUS
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
+from mindie_agent.sim.schema.json_wire import is_wire_null, normalize_json, wire_number
+from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.backends.ascend import ascend_base_sku, profile_spec as ascend_profile_spec
 from mindie_agent.sim.schema.common import ModelingError
 
 _SUPPORTED_HW_FAMILIES = frozenset({"a2", "a3", "a5"})
@@ -61,56 +63,39 @@ HOST_BF16_BYTES = 2.0
 P20_CACHE_MAXSIZE = 64
 
 
-@lru_cache(maxsize=P20_CACHE_MAXSIZE)
-def _cached_p20_metrics(sku: str) -> dict[str, float | None]:
+def _read_p20_metrics(sku: str) -> dict[str, float]:
     """Read calibrated L0 ``P20_host_dma_sync`` rates for one SKU if registered."""
     if not sku:
         return {}
+    from mindie_agent.sim.primitives.loader import _manifest_entries, _sku_entries, load_manifest, load_primitives
+
+    primitive_id = "P20_host_dma_sync"
     try:
-        from mindie_agent.sim.primitives.loader import load_primitives
+        if not _sku_entries(_manifest_entries(load_manifest()), sku):
+            return {}
         table = load_primitives(sku)
-        cell = table.cell("P20_host_dma_sync")
+        cell = table.cell(primitive_id)
+        out: dict[str, float] = {}
+        for direction in ("h2d", "d2h"):
+            channel = cell.band(f"host_{direction}_bytes_per_s")
+            root = cell.band(f"host_rc_{direction}_bytes_per_s")
+            startup = cell.band(f"pinned_{direction}_startup_ns")
+            if channel.p50.present:
+                out[f"{direction}_bps"] = channel.p50.value
+            out[f"{direction}_physical_ceiling_bps"] = channel.certified_upper_capacity
+            ceiling = root.certified_upper_capacity
+            out[f"host_rc_{direction}_bps"] = root.p50.value_or(ceiling) or ceiling
+            out[f"host_rc_{direction}_physical_ceiling_bps"] = root.certified_upper_capacity
+            if startup.p50.present:
+                out[f"{direction}_startup_ns"] = startup.p50.value
+        return out
     except TimeoutError:
         raise
-    except (ModelingError, OSError, KeyError, ValueError):
-        return {}
-    out: dict[str, float | None] = {}
-    for metric, key, phys_key in (
-        ("host_h2d_bytes_per_s", "h2d_bps", "h2d_physical_ceiling_bps"),
-        ("host_d2h_bytes_per_s", "d2h_bps", "d2h_physical_ceiling_bps"),
-    ):
-        try:
-            band = cell.band(metric)
-            if band.p50 is not None and float(band.p50) > 0.0:
-                out[key] = float(band.p50)
-            if band.certified_upper_capacity is not None and float(band.certified_upper_capacity) > 0.0:
-                out[phys_key] = float(band.certified_upper_capacity)
-        except ModelingError:
-            continue
-    for metric, key in (
-        ("pinned_h2d_startup_ns", "h2d_startup_ns"),
-        ("pinned_d2h_startup_ns", "d2h_startup_ns"),
-    ):
-        try:
-            band = cell.band(metric)
-            if band.p50 is not None and float(band.p50) > 0.0:
-                out[key] = float(band.p50)
-        except ModelingError:
-            continue
-    for metric, key, phys_key in (
-        ("host_rc_h2d_bytes_per_s", "host_rc_h2d_bps", "host_rc_h2d_physical_ceiling_bps"),
-        ("host_rc_d2h_bytes_per_s", "host_rc_d2h_bps", "host_rc_d2h_physical_ceiling_bps"),
-    ):
-        try:
-            band = cell.band(metric)
-            val = band.p50 if (band.p50 is not None and float(band.p50) > 0.0) else band.certified_upper_capacity
-            if val is not None and float(val) > 0.0:
-                out[key] = float(val)
-            if band.certified_upper_capacity is not None and float(band.certified_upper_capacity) > 0.0:
-                out[phys_key] = float(band.certified_upper_capacity)
-        except ModelingError:
-            continue
-    return out
+    except (ModelingError, OSError, KeyError, ValueError) as exc:
+        raise ModelingError(f"host_dma_calibration_invalid:{sku}:{primitive_id}:{exc}") from exc
+
+
+_cached_p20_metrics: Callable[[str], dict[str, float]] = lru_cache(P20_CACHE_MAXSIZE)(_read_p20_metrics)
 
 
 _HOST_CHANNEL_BW_KEYS = (
@@ -123,197 +108,181 @@ _HOST_CHANNEL_BW_KEYS = (
 )
 
 
-def _pos_bw_gbps(value: Any) -> float | None:
-    if value is None or isinstance(value, bool):
-        return None
-    parsed = float(value)
-    return parsed if parsed > 0.0 else None
+def _pos_bw_gbps(value: JsonValue) -> Slot[float]:
+    if is_wire_null(value) or isinstance(value, bool):
+        return EMPTY_SLOT
+    parsed = wire_number(value, "invalid_hardware_bandwidth")
+    return Slot.of(parsed) if parsed > 0.0 else EMPTY_SLOT
 
 
-def _channel_bw_gbps(channel: Mapping[str, Any] | None) -> tuple[float | None, bool]:
+def _channel_bw_gbps(channel: Mapping[str, JsonValue]) -> tuple[Slot[float], bool]:
     """Extract (bandwidth_gbps, is_effective) matching Hardware.host_solo_bw_gbps."""
-    if not isinstance(channel, Mapping):
-        return None, False
-    if "effective_uni_bw_gbps" in channel and channel["effective_uni_bw_gbps"] is None:
-        return None, False
+    if not channel:
+        return EMPTY_SLOT, False
+    if "effective_uni_bw_gbps" in channel and is_wire_null(channel["effective_uni_bw_gbps"]):
+        return EMPTY_SLOT, False
     limits = [
-        val for key in ("solo_uni_bw_gbps", "solo_effective_uni_bw_gbps")
-        if (val := _pos_bw_gbps(channel.get(key))) is not None
+        val.value for key in ("solo_uni_bw_gbps", "solo_effective_uni_bw_gbps")
+        if (val := _pos_bw_gbps(channel.get(key, JsonNull.NULL))).present
     ]
-    channel_eff = None
+    channel_eff: Slot[float] = EMPTY_SLOT
     for key in ("effective_uni_bw_gbps", "calibrated_uni_bw_gbps", "derived_uni_bw_gbps"):
-        channel_eff = _pos_bw_gbps(channel.get(key))
-        if channel_eff is not None:
+        channel_eff = _pos_bw_gbps(channel.get(key, JsonNull.NULL))
+        if channel_eff.present:
             break
-    if channel_eff is not None:
-        limits.append(channel_eff)
+    if channel_eff.present:
+        limits.append(channel_eff.value)
     if limits:
-        return min(limits), True
-    peak = _pos_bw_gbps(channel.get("uni_peak_bw_gbps"))
-    if peak is not None:
+        return Slot.of(min(limits)), True
+    peak = _pos_bw_gbps(channel.get("uni_peak_bw_gbps", JsonNull.NULL))
+    if peak.present:
         return peak, False
-    return None, False
+    return EMPTY_SLOT, False
 
 
-def _profile_channel(sku: str, channel_name: str) -> Mapping[str, Any] | None:
+def _profile_channel(sku: str, channel_name: str) -> Mapping[str, JsonValue]:
     """Return the registered Ascend profile's baseline transfer-channel mapping."""
     if not sku:
-        return None
-    try:
-        from mindie_agent.sim.backends.ascend import profiles as ascend_profiles
-        prof = ascend_profiles().get(sku)
-    except TimeoutError:
-        raise
-    except (ImportError, OSError, KeyError, ValueError):
-        return None
-    if not isinstance(prof, Mapping):
-        return None
-    ch = (prof.get("transfer_channels") or {}).get(channel_name)
-    return ch if isinstance(ch, Mapping) else None
+        return {}
+    profile = ascend_profile_spec(sku)
+    if not profile.present:
+        return {}
+    channels = normalize_json(profile.value.get("transfer_channels", JsonNull.NULL))
+    channel = channels.get(channel_name) if isinstance(channels, dict) else None
+    return channel if isinstance(channel, dict) else {}
 
-
-def _as_channel_dict(raw: Any) -> dict[str, Any] | None:
-    if isinstance(raw, Mapping):
-        return {str(k): v for k, v in raw.items()}
-    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
-        try:
-            return {str(k): v for k, v in dict(raw).items()}
-        except (TypeError, ValueError):
-            return None
-    return None
+def _as_channel_dict(raw: JsonValue) -> dict[str, JsonValue]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, list):
+        channel: dict[str, JsonValue] = {}
+        for entry in raw:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                raise ModelingError("hardware_transfer_channel_entries_invalid")
+            key, value = entry
+            channel[str(key)] = normalize_json(value)
+        return channel
+    return {}
 
 
 def _extract_machine_host_fields(
-    machine: Any,
-) -> tuple[str, dict[str, float], dict[str, dict[str, Any]]]:
+    machine: Hardware | Mapping[str, JsonValue],
+) -> tuple[str, dict[str, float], dict[str, dict[str, JsonValue]]]:
     """Extract ``(sku, device_rates, transfer_channels)`` from Hardware or dict."""
-    if isinstance(machine, Mapping):
-        sku = str(machine.get("sku") or "")
-        dev = machine.get("device") if isinstance(machine.get("device"), Mapping) else {}
-        if not dev and isinstance(machine.get("devices"), Sequence) and machine["devices"]:
-            first = machine["devices"][0]
-            dev = first if isinstance(first, Mapping) else {}
-        rates = {
-            str(k): float(v)
-            for k, v in dict(dev.get("rates") or {}).items()
-            if v is not None and not isinstance(v, bool)
-        }
-        raw_tc = machine.get("transfer_channels") or {}
-        tc: dict[str, dict[str, Any]] = {}
-        for k, v in dict(raw_tc).items():
-            parsed = _as_channel_dict(v)
-            if parsed is not None:
-                tc[str(k)] = parsed
-        return sku, rates, tc
-    sku = str(getattr(machine, "sku", "") or "")
-    dies = tuple(getattr(machine, "dies", ()) or ())
+    if isinstance(machine, Hardware):
+        channels = {key: dict(value) for key, value in machine.transfer_channels}
+        return machine.sku, dict(machine.dies[0].rates) if machine.dies else {}, channels
+    sku = str(machine.get("sku") or "")
+    dev = machine.get("device")
+    devices = machine.get("devices")
+    if not isinstance(dev, dict) and isinstance(devices, list) and devices:
+        dev = devices[0]
+    raw_rates = dev.get("rates") if isinstance(dev, dict) else None
     rates = {
-        str(k): float(v)
-        for k, v in dict(getattr(dies[0], "rates", ()) or ()).items()
-        if v is not None and not isinstance(v, bool)
-    } if dies else {}
-    raw_tc = getattr(machine, "transfer_channels", ()) or ()
-    tc = {}
-    for k, v in dict(raw_tc).items():
-        parsed = _as_channel_dict(v)
-        if parsed is not None:
-            tc[str(k)] = parsed
-    return sku, rates, tc
+        key: wire_number(value, f"invalid_hardware_rate:{key}")
+        for key, value in raw_rates.items()
+        if not is_wire_null(value) and not isinstance(value, bool)
+    } if isinstance(raw_rates, dict) else {}
+    raw_channels = machine.get("transfer_channels")
+    channels = {
+        key: _as_channel_dict(value) for key, value in raw_channels.items()
+    } if isinstance(raw_channels, dict) else {}
+    return sku, rates, channels
 
 
-def _channel_is_caller_override(sku: str, ch_name: str, ch: Mapping[str, Any] | None) -> bool:
+def _channel_is_caller_override(sku: str, ch_name: str, ch: Mapping[str, JsonValue]) -> bool:
     """True when the machine's transfer channel differs from the registered profile default."""
-    if not isinstance(ch, Mapping) or _channel_bw_gbps(ch)[0] is None:
+    if not ch or not _channel_bw_gbps(ch)[0].present:
         return False
     prof_ch = _profile_channel(sku, ch_name)
-    if prof_ch is None:
+    if not prof_ch:
         return True
     for key, _is_eff in _HOST_CHANNEL_BW_KEYS:
-        val = _pos_bw_gbps(ch.get(key))
-        if val is None:
+        val = _pos_bw_gbps(ch.get(key, JsonNull.NULL))
+        if not val.present:
             continue
-        default_val = _pos_bw_gbps(prof_ch.get(key))
-        if default_val is None or not math.isclose(val, default_val, rel_tol=1e-6, abs_tol=1e-6):
+        default_val = _pos_bw_gbps(prof_ch.get(key, JsonNull.NULL))
+        if not default_val.present or not math.isclose(val.value, default_val.value, rel_tol=1e-6, abs_tol=1e-6):
             return True
     return False
 
 
 def _channel_key_is_caller_override(
-    sku: str, ch_name: str, ch: Mapping[str, Any] | None, key: str,
+    sku: str, ch_name: str, ch: Mapping[str, JsonValue], key: str,
 ) -> bool:
     """True when ``ch[key]`` is a positive bandwidth overriding the registered SKU default."""
-    if not isinstance(ch, Mapping):
+    if not ch:
         return False
-    val = _pos_bw_gbps(ch.get(key))
-    if val is None:
+    val = _pos_bw_gbps(ch.get(key, JsonNull.NULL))
+    if not val.present:
         return False
     prof_ch = _profile_channel(sku, ch_name)
-    if prof_ch is None:
+    if not prof_ch:
         return True
-    default_val = _pos_bw_gbps(prof_ch.get(key))
-    return default_val is None or not math.isclose(val, default_val, rel_tol=1e-6, abs_tol=1e-6)
+    default_val = _pos_bw_gbps(prof_ch.get(key, JsonNull.NULL))
+    return not default_val.present or not math.isclose(val.value, default_val.value, rel_tol=1e-6, abs_tol=1e-6)
 
 
 def _resolve_directional_host_rates(
     direction: str,
     channel_sku: str,
     dev_rates: Mapping[str, float],
-    ch: Mapping[str, Any] | None,
-    p20: Mapping[str, float | None],
-) -> tuple[float | None, str, bool, float | None, str, float | None, str]:
+    ch: Mapping[str, JsonValue],
+    p20: Mapping[str, float],
+) -> tuple[Slot[float], str, bool, Slot[float], str, Slot[float], str]:
     """Resolve ``(service_bps, service_source, is_eff, phys_bps, phys_source, rc_phys_bps, rc_phys_source)``."""
     p20_svc = p20.get(f"{direction}_bps")
     p20_phys = p20.get(f"{direction}_physical_ceiling_bps")
     p20_rc_phys = p20.get(f"host_rc_{direction}_physical_ceiling_bps")
     dev_val = float(dev_rates.get(direction, 0.0) or 0.0)
 
-    service_bps: float | None = None
+    service_bps: Slot[float] = EMPTY_SLOT
     service_source = "missing"
     service_eff = False
     if dev_val > 0.0:
         if p20_svc and math.isclose(dev_val, float(p20_svc), rel_tol=1e-6, abs_tol=1e-6):
-            service_bps, service_source, service_eff = float(p20_svc), "l0_p20_calibrated", True
+            service_bps, service_source, service_eff = Slot.of(float(p20_svc)), "l0_p20_calibrated", True
         else:
-            service_bps, service_source, service_eff = dev_val, "explicit_device", True
+            service_bps, service_source, service_eff = Slot.of(dev_val), "explicit_device", True
     elif _channel_is_caller_override(channel_sku, direction, ch):
         bw, eff = _channel_bw_gbps(ch)
-        if bw is not None:
-            service_bps, service_source, service_eff = bw * BYTES_PER_GB, "explicit_transfer_channel", eff
+        if bw.present:
+            service_bps, service_source, service_eff = Slot.of(bw.value * BYTES_PER_GB), "explicit_transfer_channel", eff
     elif p20_svc:
-        service_bps, service_source, service_eff = float(p20_svc), "l0_p20_calibrated", True
+        service_bps, service_source, service_eff = Slot.of(float(p20_svc)), "l0_p20_calibrated", True
     else:
         bw, eff = _channel_bw_gbps(ch)
-        if bw is not None:
-            service_bps, service_source, service_eff = bw * BYTES_PER_GB, "sku_transfer_channel", eff
+        if bw.present:
+            service_bps, service_source, service_eff = Slot.of(bw.value * BYTES_PER_GB), "sku_transfer_channel", eff
 
-    ch_peak = _pos_bw_gbps((ch or {}).get("uni_peak_bw_gbps")) if isinstance(ch, Mapping) else None
-    phys_bps: float | None = None
+    ch_peak = _pos_bw_gbps((ch or {}).get("uni_peak_bw_gbps", JsonNull.NULL)) if isinstance(ch, Mapping) else EMPTY_SLOT
+    phys_bps: Slot[float] = EMPTY_SLOT
     phys_source = "missing"
-    if _channel_key_is_caller_override(channel_sku, direction, ch, "uni_peak_bw_gbps") and ch_peak is not None:
-        phys_bps, phys_source = ch_peak * BYTES_PER_GB, "explicit_transfer_channel_peak"
+    if _channel_key_is_caller_override(channel_sku, direction, ch, "uni_peak_bw_gbps") and ch_peak.present:
+        phys_bps, phys_source = Slot.of(ch_peak.value * BYTES_PER_GB), "explicit_transfer_channel_peak"
     elif p20_phys:
-        phys_bps, phys_source = float(p20_phys), "l0_p20_certified_upper"
-    elif ch_peak is not None:
-        phys_bps, phys_source = ch_peak * BYTES_PER_GB, "sku_transfer_channel_peak"
-    elif service_bps is not None:
+        phys_bps, phys_source = Slot.of(float(p20_phys)), "l0_p20_certified_upper"
+    elif ch_peak.present:
+        phys_bps, phys_source = Slot.of(ch_peak.value * BYTES_PER_GB), "sku_transfer_channel_peak"
+    elif service_bps.present:
         phys_bps, phys_source = service_bps, service_source
-    if service_bps is not None and (phys_bps is None or service_bps > phys_bps):
+    if service_bps.present and (not phys_bps.present or service_bps.value > phys_bps.value):
         phys_bps, phys_source = service_bps, service_source
 
-    ch_node_peak = _pos_bw_gbps((ch or {}).get("node_peak_bw_gbps")) if isinstance(ch, Mapping) else None
-    rc_phys_bps: float | None = None
+    ch_node_peak = _pos_bw_gbps((ch or {}).get("node_peak_bw_gbps", JsonNull.NULL)) if isinstance(ch, Mapping) else EMPTY_SLOT
+    rc_phys_bps: Slot[float] = EMPTY_SLOT
     rc_phys_source = "missing"
-    if _channel_key_is_caller_override(channel_sku, direction, ch, "node_peak_bw_gbps") and ch_node_peak is not None:
-        rc_phys_bps, rc_phys_source = ch_node_peak * BYTES_PER_GB, "explicit_transfer_channel_node_peak"
+    if _channel_key_is_caller_override(channel_sku, direction, ch, "node_peak_bw_gbps") and ch_node_peak.present:
+        rc_phys_bps, rc_phys_source = Slot.of(ch_node_peak.value * BYTES_PER_GB), "explicit_transfer_channel_node_peak"
     elif p20_rc_phys:
-        rc_phys_bps, rc_phys_source = float(p20_rc_phys), "l0_p20_rc_certified_upper"
-    elif ch_node_peak is not None:
-        rc_phys_bps, rc_phys_source = ch_node_peak * BYTES_PER_GB, "sku_transfer_channel_node_peak"
+        rc_phys_bps, rc_phys_source = Slot.of(float(p20_rc_phys)), "l0_p20_rc_certified_upper"
+    elif ch_node_peak.present:
+        rc_phys_bps, rc_phys_source = Slot.of(ch_node_peak.value * BYTES_PER_GB), "sku_transfer_channel_node_peak"
 
     return service_bps, service_source, service_eff, phys_bps, phys_source, rc_phys_bps, rc_phys_source
 
 
-def resolve_sku_host_dma_rates(machine: Any) -> dict[str, Any]:
+def resolve_sku_host_dma_rates(machine: Hardware | Mapping[str, JsonValue]) -> dict[str, JsonValue]:
     """Resolve SKU-bound PCIe H2D/D2H service rates and physical ceilings separately.
 
     Precedence (service rate):
@@ -328,10 +297,10 @@ def resolve_sku_host_dma_rates(machine: Any) -> dict[str, Any]:
     """
     sku, dev_rates, tc = _extract_machine_host_fields(machine)
     # Derived SKUs inherit their base host channel and P20 calibration; price them identically.
-    channel_sku = str(DERIVED_ASCEND_SKUS.get(sku, {}).get("base", sku))
+    channel_sku = ascend_base_sku(sku)
     p20 = _cached_p20_metrics(channel_sku)
-    h2d_ch = tc.get("h2d")
-    d2h_ch = tc.get("d2h")
+    h2d_ch = tc.get("h2d", {})
+    d2h_ch = tc.get("d2h", {})
 
     (
         h2d_bps, h2d_source, h2d_effective,
@@ -344,78 +313,78 @@ def resolve_sku_host_dma_rates(machine: Any) -> dict[str, Any]:
         d2h_rc_phys_bps, d2h_rc_phys_source,
     ) = _resolve_directional_host_rates("d2h", channel_sku, dev_rates, d2h_ch, p20)
 
-    host_mem_bps: float | None = None
+    host_mem_bps: Slot[float] = EMPTY_SLOT
     host_mem_source = "missing"
     if dev_rates.get("host_memory", 0.0) > 0.0:
         if p20.get("host_rc_h2d_bps") and math.isclose(
             dev_rates["host_memory"], float(p20["host_rc_h2d_bps"]), rel_tol=1e-6, abs_tol=1e-6,
         ):
-            host_mem_bps, host_mem_source = float(p20["host_rc_h2d_bps"]), "l0_p20_rc"
+            host_mem_bps, host_mem_source = Slot.of(float(p20["host_rc_h2d_bps"])), "l0_p20_rc"
         else:
-            host_mem_bps, host_mem_source = dev_rates["host_memory"], "explicit_device"
+            host_mem_bps, host_mem_source = Slot.of(dev_rates["host_memory"]), "explicit_device"
     elif p20.get("host_rc_h2d_bps"):
-        host_mem_bps, host_mem_source = float(p20["host_rc_h2d_bps"]), "l0_p20_rc"
+        host_mem_bps, host_mem_source = Slot.of(float(p20["host_rc_h2d_bps"])), "l0_p20_rc"
     else:
         for ch in (h2d_ch, d2h_ch):
             node_peak = (ch or {}).get("node_peak_bw_gbps") if isinstance(ch, Mapping) else None
-            if node_peak is not None and not isinstance(node_peak, bool) and float(node_peak) > 0.0:
-                host_mem_bps, host_mem_source = float(node_peak) * BYTES_PER_GB, "sku_transfer_channel"
+            if node_peak is not None and not isinstance(node_peak, bool) and wire_number(node_peak, "catalog_numeric_value_invalid") > 0.0:
+                host_mem_bps, host_mem_source = Slot.of(wire_number(node_peak, "catalog_numeric_value_invalid") * BYTES_PER_GB), "sku_transfer_channel"
                 break
 
-    host_vec_ops: float | None = None
+    host_vec_ops: Slot[float] = EMPTY_SLOT
     if dev_rates.get("host_vector", 0.0) > 0.0:
-        host_vec_ops = dev_rates["host_vector"]
-    elif host_mem_bps is not None:
-        host_vec_ops = host_mem_bps / HOST_BF16_BYTES
+        host_vec_ops = Slot.of(dev_rates["host_vector"])
+    elif host_mem_bps.present:
+        host_vec_ops = Slot.of(host_mem_bps.value / HOST_BF16_BYTES)
 
-    h2d_lat_us: float | None = None
+    h2d_lat_us: Slot[float] = EMPTY_SLOT
     if p20.get("h2d_startup_ns"):
-        h2d_lat_us = float(p20["h2d_startup_ns"]) / NS_PER_US
+        h2d_lat_us = Slot.of(float(p20["h2d_startup_ns"]) / NS_PER_US)
     elif isinstance(h2d_ch, Mapping) and h2d_ch.get("alpha_us") is not None:
-        h2d_lat_us = float(h2d_ch["alpha_us"])
+        h2d_lat_us = Slot.of(wire_number(h2d_ch["alpha_us"], "invalid_alpha_us"))
 
-    d2h_lat_us: float | None = None
+    d2h_lat_us: Slot[float] = EMPTY_SLOT
     if p20.get("d2h_startup_ns"):
-        d2h_lat_us = float(p20["d2h_startup_ns"]) / NS_PER_US
+        d2h_lat_us = Slot.of(float(p20["d2h_startup_ns"]) / NS_PER_US)
     elif isinstance(d2h_ch, Mapping) and d2h_ch.get("alpha_us") is not None:
-        d2h_lat_us = float(d2h_ch["alpha_us"])
+        d2h_lat_us = Slot.of(wire_number(d2h_ch["alpha_us"], "invalid_alpha_us"))
 
-    d2h_host_mem_bps: float | None = None
+    d2h_host_mem_bps: Slot[float] = EMPTY_SLOT
     if dev_rates.get("host_memory", 0.0) > 0.0:
-        d2h_host_mem_bps = dev_rates["host_memory"]
+        d2h_host_mem_bps = Slot.of(dev_rates["host_memory"])
     elif p20.get("host_rc_d2h_bps"):
-        d2h_host_mem_bps = float(p20["host_rc_d2h_bps"])
+        d2h_host_mem_bps = Slot.of(float(p20["host_rc_d2h_bps"]))
     elif isinstance(d2h_ch, Mapping):
         node_peak = d2h_ch.get("node_peak_bw_gbps")
-        if node_peak is not None and not isinstance(node_peak, bool) and float(node_peak) > 0.0:
-            d2h_host_mem_bps = float(node_peak) * BYTES_PER_GB
-    if d2h_host_mem_bps is None:
+        if node_peak is not None and not isinstance(node_peak, bool) and wire_number(node_peak, "catalog_numeric_value_invalid") > 0.0:
+            d2h_host_mem_bps = Slot.of(wire_number(node_peak, "catalog_numeric_value_invalid") * BYTES_PER_GB)
+    if not d2h_host_mem_bps.present:
         d2h_host_mem_bps = host_mem_bps
 
-    ddr_candidates = [v for v in (h2d_bps, host_mem_bps) if v is not None and v > 0.0]
-    ddr_eff_gbps = (min(ddr_candidates) / BYTES_PER_GB) if ddr_candidates else None
-    d2h_candidates = [v for v in (d2h_bps, d2h_host_mem_bps) if v is not None and v > 0.0]
-    ddr_d2h_eff_gbps = (min(d2h_candidates) / BYTES_PER_GB) if d2h_candidates else None
+    ddr_candidates = [v.value for v in (h2d_bps, host_mem_bps) if v.present and v.value > 0.0]
+    ddr_eff_gbps = (min(ddr_candidates) / BYTES_PER_GB) if ddr_candidates else JsonNull.NULL
+    d2h_candidates = [v.value for v in (d2h_bps, d2h_host_mem_bps) if v.present and v.value > 0.0]
+    ddr_d2h_eff_gbps = (min(d2h_candidates) / BYTES_PER_GB) if d2h_candidates else JsonNull.NULL
     return {
         "sku": sku,
-        "h2d_bps": h2d_bps,
-        "d2h_bps": d2h_bps,
-        "h2d_service_bps": h2d_bps,
-        "d2h_service_bps": d2h_bps,
+        "h2d_bps": h2d_bps.value if h2d_bps.present else JsonNull.NULL,
+        "d2h_bps": d2h_bps.value if d2h_bps.present else JsonNull.NULL,
+        "h2d_service_bps": h2d_bps.value if h2d_bps.present else JsonNull.NULL,
+        "d2h_service_bps": d2h_bps.value if d2h_bps.present else JsonNull.NULL,
         "h2d_service_source": h2d_source,
         "d2h_service_source": d2h_source,
-        "h2d_physical_ceiling_bps": h2d_phys_bps,
-        "d2h_physical_ceiling_bps": d2h_phys_bps,
+        "h2d_physical_ceiling_bps": h2d_phys_bps.value if h2d_phys_bps.present else JsonNull.NULL,
+        "d2h_physical_ceiling_bps": d2h_phys_bps.value if d2h_phys_bps.present else JsonNull.NULL,
         "h2d_physical_ceiling_source": h2d_phys_source,
         "d2h_physical_ceiling_source": d2h_phys_source,
-        "h2d_rc_physical_ceiling_bps": h2d_rc_phys_bps,
-        "d2h_rc_physical_ceiling_bps": d2h_rc_phys_bps,
+        "h2d_rc_physical_ceiling_bps": h2d_rc_phys_bps.value if h2d_rc_phys_bps.present else JsonNull.NULL,
+        "d2h_rc_physical_ceiling_bps": d2h_rc_phys_bps.value if d2h_rc_phys_bps.present else JsonNull.NULL,
         "h2d_rc_physical_ceiling_source": h2d_rc_phys_source,
         "d2h_rc_physical_ceiling_source": d2h_rc_phys_source,
-        "host_memory_bps": host_mem_bps,
-        "host_vector_ops_per_s": host_vec_ops,
-        "h2d_latency_us": h2d_lat_us,
-        "d2h_latency_us": d2h_lat_us,
+        "host_memory_bps": host_mem_bps.value if host_mem_bps.present else JsonNull.NULL,
+        "host_vector_ops_per_s": host_vec_ops.value if host_vec_ops.present else JsonNull.NULL,
+        "h2d_latency_us": h2d_lat_us.value if h2d_lat_us.present else JsonNull.NULL,
+        "d2h_latency_us": d2h_lat_us.value if d2h_lat_us.present else JsonNull.NULL,
         "h2d_source": h2d_source,
         "d2h_source": d2h_source,
         "host_memory_source": host_mem_source,

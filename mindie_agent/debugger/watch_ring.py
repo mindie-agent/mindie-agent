@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -67,11 +68,12 @@ class WatchRecord:
     numel: int
     nan_count: int
     inf_count: int
-    min_val: float
-    max_val: float
-    abs_max: float
-    l2_norm: float
-    argmax: int
+    min_val: float | None
+    max_val: float | None
+    abs_max: float | None
+    l2_norm: float | None
+    argmax: int | None
+    finite_count: int
     l2_reduction: Literal[
         "linalg.vector_norm", "empty_tensor", "unconfirmed"
     ] = "unconfirmed"
@@ -143,6 +145,7 @@ class WatchRingBuffer:
         # Backend storage initialized lazily on first watch() so __init__ stays 0-torch.
         self._nan_buf: Any = None
         self._inf_buf: Any = None
+        self._finite_buf: Any = None
         self._min_buf: Any = None
         self._max_buf: Any = None
         self._abs_max_buf: Any = None
@@ -173,6 +176,7 @@ class WatchRingBuffer:
         cap = self.capacity
         self._nan_buf = t_mod.zeros((cap,), dtype=t_mod.int64, device=device)
         self._inf_buf = t_mod.zeros((cap,), dtype=t_mod.int64, device=device)
+        self._finite_buf = t_mod.zeros((cap,), dtype=t_mod.int64, device=device)
         self._min_buf = t_mod.zeros((cap,), dtype=t_mod.float32, device=device)
         self._max_buf = t_mod.zeros((cap,), dtype=t_mod.float32, device=device)
         self._abs_max_buf = t_mod.zeros((cap,), dtype=t_mod.float32, device=device)
@@ -269,6 +273,7 @@ class WatchRingBuffer:
             self._slot_meta[slot] = (step, name, str(x.dtype), numel, "empty_tensor")
             self._nan_buf[slot] = 0
             self._inf_buf[slot] = 0
+            self._finite_buf[slot] = 0
             self._min_buf[slot] = 0.0
             self._max_buf[slot] = 0.0
             self._abs_max_buf[slot] = 0.0
@@ -307,7 +312,7 @@ class WatchRingBuffer:
 
         min_input = t_mod.where(finite_valid, flat, pos_inf_native)
         max_input = t_mod.where(finite_valid, flat, neg_inf_native)
-        abs_input = t_mod.where(finite_valid, flat.abs(), zero_native)
+        abs_input = t_mod.where(finite_valid, flat.abs(), neg_inf_native)
 
         min_v = min_input.min().to(t_mod.float32)
         max_v = max_input.max().to(t_mod.float32)
@@ -318,6 +323,7 @@ class WatchRingBuffer:
 
         self._nan_buf[slot].copy_(nan_count)
         self._inf_buf[slot].copy_(inf_count)
+        self._finite_buf[slot].copy_(finite_valid.sum(dtype=t_mod.int64))
         self._min_buf[slot].copy_(min_v)
         self._max_buf[slot].copy_(max_v)
         self._abs_max_buf[slot].copy_(abs_max_v)
@@ -373,6 +379,7 @@ class WatchRingBuffer:
 
         nan_cpu = self._nan_buf.detach().to("cpu")
         inf_cpu = self._inf_buf.detach().to("cpu")
+        finite_cpu = self._finite_buf.detach().to("cpu")
         min_cpu = self._min_buf.detach().to("cpu")
         max_cpu = self._max_buf.detach().to("cpu")
         abs_cpu = self._abs_max_buf.detach().to("cpu")
@@ -399,6 +406,11 @@ class WatchRingBuffer:
             s_val = int(step_cpu[slot].item())
             if latched and latched_name is None and s_val == l_step:
                 latched_name = name
+            finite_count = int(finite_cpu[slot].item())
+            extrema_and_norm = tuple(
+                value if finite_count and math.isfinite(value) else None
+                for value in (float(buf[slot].item()) for buf in (min_cpu, max_cpu, abs_cpu, l2_cpu))
+            )
             records.append(
                 WatchRecord(
                     step=s_val,
@@ -407,12 +419,13 @@ class WatchRingBuffer:
                     numel=numel,
                     nan_count=int(nan_cpu[slot].item()),
                     inf_count=int(inf_cpu[slot].item()),
-                    min_val=float(min_cpu[slot].item()),
-                    max_val=float(max_cpu[slot].item()),
-                    abs_max=float(abs_cpu[slot].item()),
-                    l2_norm=float(l2_cpu[slot].item()),
+                    min_val=extrema_and_norm[0],
+                    max_val=extrema_and_norm[1],
+                    abs_max=extrema_and_norm[2],
+                    l2_norm=extrema_and_norm[3],
                     l2_reduction=reduction,
-                    argmax=int(argmax_cpu[slot].item()),
+                    argmax=int(argmax_cpu[slot].item()) if finite_count else None,
+                    finite_count=finite_count,
                 )
             )
         return WatchRingSnapshot(
@@ -444,10 +457,5 @@ class WatchRingBuffer:
             "latched_step": snap.latched_step,
             "latched_name": snap.latched_name,
         }
-        try:
-            atomic_write_text(output_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
-        except TimeoutError:
-            raise
-        except OSError:
-            raise
+        atomic_write_text(output_path, json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
         return snap

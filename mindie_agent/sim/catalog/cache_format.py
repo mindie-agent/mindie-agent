@@ -22,10 +22,13 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from typing import Literal
 from dataclasses import dataclass, replace
-from typing import Any
 
+from mindie_agent.sim.catalog.config import entry_value, config_mapping, replace_declarations
+from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.case import Software
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, Slot
 from mindie_agent.sim.catalog.cache_sizes import (
     LINEAR_ATTENTION_KINDS,
     _ceil_div,
@@ -36,8 +39,12 @@ from mindie_agent.sim.schema.checkpoint import (
     CheckpointProvenance,
     CheckpointQuantMap,
 )
+from mindie_agent.sim.schema.json_wire import is_wire_null
+from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+from mindie_agent.sim.schema.model_types import QuantSpec
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.stack import (
+    CacheComponentRole,
     CachePlaneABI,
     CacheStateABI,
     resolve_checkpoint_cache_abis,
@@ -113,7 +120,7 @@ def mxfp8_kv_packet_section_bytes(
     num_kv_heads: int,
     block_size: int,
     k_dim: int,
-    v_dim: int | None = None,
+    v_dim: Slot[int] = EMPTY_SLOT,
     *,
     page_alignment: int = 1,
 ) -> tuple[int, int, int, int, int]:
@@ -127,7 +134,7 @@ def mxfp8_kv_packet_section_bytes(
     heads = int(num_kv_heads)
     block = int(block_size)
     kd = int(k_dim)
-    vd = kd if v_dim is None else int(v_dim)
+    vd = v_dim.value_or(kd)
     align = int(page_alignment)
     if heads <= 0 or block <= 0 or kd <= 0 or vd <= 0 or align <= 0:
         raise ModelingError("mxfp8_kv_packet_geometry_invalid")
@@ -150,15 +157,15 @@ def mxfp8_kv_packet_planes(
     num_kv_heads: int,
     block_size: int,
     k_dim: int,
-    v_dim: int | None = None,
+    v_dim: Slot[int] = EMPTY_SLOT,
     *,
     page_alignment: int = 1,
     plane_prefix: str = "",
 ) -> tuple[CachePlaneABI, ...]:
     """Physical ``CachePlaneABI`` tuple for ``QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL``."""
-    vd = int(k_dim) if v_dim is None else int(v_dim)
+    vd = v_dim.value_or(k_dim)
     k_b, ks_b, v_b, vs_b, pad_b = mxfp8_kv_packet_section_bytes(
-        num_kv_heads, block_size, k_dim, vd, page_alignment=page_alignment,
+        num_kv_heads, block_size, k_dim, Slot.of(vd), page_alignment=page_alignment,
     )
     pitch = k_b + ks_b + v_b + vs_b + pad_b
     pfx = f"{plane_prefix}." if plane_prefix else ""
@@ -381,7 +388,7 @@ class CacheFormat:
     packed_elements: int = 1
     alignment: int = 1
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if (not isinstance(self.group_size, int) or isinstance(self.group_size, bool)
                 or self.group_size < 0
                 or bool(self.group_size) != (self.scale_dtype != "none")):
@@ -444,47 +451,61 @@ class CacheFormat:
         return self.transaction_count(width, rows, granule) * granule
 
 
-def _nope_mla_layers(model: Any) -> bool:
+def _nope_mla_layers(model: ModelSpec) -> bool:
     """True when every MLA layer declares a zero-width rotary head."""
-    layers = [plan for plan in getattr(model, "layer_plans", ())
-              if getattr(plan, "attention", "") == "mla"]
+    layers = [plan for plan in model.layer_plans
+              if plan.attention == "mla"]
     return bool(layers) and all(
-        int(getattr(plan, "qk_rope_head_dim", 0) or 0) == 0 for plan in layers)
+        int(plan.qk_rope_head_dim or 0) == 0 for plan in layers)
 
 
 def _lookup_region_decl(
-    metadata: Mapping[str, Any],
+    model: ModelSpec,
     region: str,
     *,
-    plan: Any = None,
-    phase: str | None = None,
-) -> Mapping[str, Any] | None:
+    plan: Slot[LayerPlan] = EMPTY_SLOT,
+    phase: str = "",
+) -> Slot[JsonObject]:
     keys = (f"{region}:{phase}", region) if phase else (region,)
-    if plan is not None:
-        per_layer = metadata.get("layer_cache_representations")
-        if isinstance(per_layer, Mapping):
-            layer_map = per_layer.get(str(plan.index))
-            if layer_map is None:
-                layer_map = per_layer.get(plan.index)
-            if isinstance(layer_map, Mapping):
-                for key in keys:
-                    if key in layer_map and layer_map[key] is not None:
-                        return layer_map[key]
-    global_regions = metadata.get("cache_representations")
-    if isinstance(global_regions, Mapping):
+
+    def find(row: JsonObject) -> Slot[JsonObject]:
         for key in keys:
-            if key in global_regions and global_regions[key] is not None:
-                return global_regions[key]
-    return None
+            value = row.get(key, JsonNull.NULL)
+            if is_wire_null(value):
+                continue
+            if not isinstance(value, dict):
+                raise ModelingError(f"cache_representation_requires_object:{key}")
+            return Slot.of(value)
+        return EMPTY_SLOT
+
+    if plan.present:
+        index = str(plan.value.index)
+        for name, value in reversed(model.metadata):
+            if name == "layer_cache_representations":
+                if isinstance(value, dict):
+                    layer = value.get(index, JsonNull.NULL)
+                    if isinstance(layer, dict):
+                        match = find(layer)
+                        if match.present:
+                            return match
+                break
+    for name, value in reversed(model.metadata):
+        if name == "cache_representations":
+            return find(value) if isinstance(value, dict) else EMPTY_SLOT
+    return EMPTY_SLOT
 
 
-def _parse_format_dict(raw: Mapping[str, Any], region: str) -> CacheFormat:
+def _parse_format_dict(raw: JsonObject, region: str) -> CacheFormat:
     if set(raw) - ALLOWED_CACHE_REPR_FIELDS:
         raise ModelingError("cache_representation_fields_unknown:" + region)
     dtype = raw["dtype"]
+    if not isinstance(dtype, str):
+        raise ModelingError("cache_representation_dtype_invalid:" + region)
     payload_bytes(dtype)
     group = raw.get("group_size", 0)
     scale = raw.get("scale_dtype", "none")
+    if not isinstance(scale, str):
+        raise ModelingError("cache_representation_scale_dtype_invalid:" + region)
     if not isinstance(group, int) or isinstance(group, bool) or group < 0 or (bool(group) != (scale != "none")):
         raise ModelingError("cache_representation_scale_group_mismatch:" + region)
     if group:
@@ -493,6 +514,8 @@ def _parse_format_dict(raw: Mapping[str, Any], region: str) -> CacheFormat:
     suffix_dtype = raw.get("suffix_dtype", "bf16")
     if not isinstance(suffix, int) or isinstance(suffix, bool) or suffix < 0:
         raise ModelingError("cache_suffix_elements_invalid:" + region)
+    if not isinstance(suffix_dtype, str):
+        raise ModelingError("cache_representation_suffix_dtype_invalid:" + region)
     dtype_bytes(suffix_dtype)
     packed = raw.get("packed_elements", 1)
     if not isinstance(packed, int) or isinstance(packed, bool) or packed < 1:
@@ -503,31 +526,33 @@ def _parse_format_dict(raw: Mapping[str, Any], region: str) -> CacheFormat:
     return CacheFormat(dtype, group, scale, suffix, suffix_dtype, packed, alignment)
 
 
-def _layer_quant(model: Any, plan: Any = None) -> tuple[Any, bool]:
+def _layer_quant(model: ModelSpec, plan: Slot[LayerPlan] = EMPTY_SLOT) -> tuple[Slot[QuantSpec], bool]:
     """Resolve effective per-layer ``QuantSpec``, reporting whether a layer override matched."""
-    base = getattr(model, "quant", None)
-    if base is None or plan is None or not getattr(base, "layer_quant_overrides", ()):
-        return base, False
+    if not model.quant.present:
+        return EMPTY_SLOT, False
+    base = model.quant.value
+    if not plan.present or not base.layer_quant_overrides:
+        return model.quant, False
     from mindie_agent.sim.catalog.quant import apply_layer_quant_override
 
-    resolved = apply_layer_quant_override(base, plan)
-    return resolved, (resolved is not base)
+    resolved = apply_layer_quant_override(base, plan.value)
+    return Slot.of(resolved), (resolved is not base)
 
 
-def _declared_kv_tag(model: Any, *, plan: Any = None) -> str:
-    metadata = dict(getattr(model, "metadata", ()) or ())
-    base_quant = getattr(model, "quant", None)
-    quant, has_override = _layer_quant(model, plan)
+def _declared_kv_tag(model: ModelSpec, *, plan: Slot[LayerPlan] = EMPTY_SLOT) -> str:
+    base_quant = model.quant.value if model.quant.present else None
+    quant_slot, has_override = _layer_quant(model, plan)
+    quant = quant_slot.value if quant_slot.present else None
     if has_override:
-        base_kv = str(getattr(base_quant, "kv_dtype", "") if base_quant is not None else "").strip()
-        layer_kv = str(getattr(quant, "kv_dtype", "") if quant is not None else "").strip()
+        base_kv = str(base_quant.kv_dtype if base_quant is not None else "").strip()
+        layer_kv = str(quant.kv_dtype if quant is not None else "").strip()
         if layer_kv and layer_kv != base_kv:
             return layer_kv
     for raw in (
-        metadata.get("kv_cache_tag"),
-        metadata.get("kv_cache_type"),
-        getattr(quant, "kv_dtype", "") if quant is not None else "",
-        getattr(model, "kv_dtype", ""),
+        entry_value(model.metadata, "kv_cache_tag").value_or(""),
+        entry_value(model.metadata, "kv_cache_type").value_or(""),
+        quant.kv_dtype if quant is not None else "",
+        model.kv_dtype,
     ):
         text = str(raw or "").strip()
         if text:
@@ -536,20 +561,20 @@ def _declared_kv_tag(model: Any, *, plan: Any = None) -> str:
 
 
 def cache_format(
-    model: Any,
+    model: ModelSpec,
     region: str,
     *,
-    plan: Any = None,
-    phase: str | None = None,
+    plan: Slot[LayerPlan] = EMPTY_SLOT,
+    phase: str = "",
 ) -> CacheFormat:
     """Resolve one physical cache format per native layer owner, role, and phase."""
-    metadata = dict(getattr(model, "metadata", ()) or ())
-    raw = _lookup_region_decl(metadata, region, plan=plan, phase=phase)
-    if raw is None and region in {"gqa_kv_key", "gqa_kv_value"}:
-        raw = _lookup_region_decl(metadata, "gqa_kv", plan=plan, phase=phase)
-    if raw is not None:
-        return _parse_format_dict(raw, region)
-    quant, _ = _layer_quant(model, plan)
+    raw = _lookup_region_decl(model, region, plan=plan, phase=phase or "")
+    if not raw.present and region in {"gqa_kv_key", "gqa_kv_value"}:
+        raw = _lookup_region_decl(model, "gqa_kv", plan=plan, phase=phase or "")
+    if raw.present:
+        return _parse_format_dict(raw.value, region)
+    quant_slot, _ = _layer_quant(model, plan)
+    quant = quant_slot.value if quant_slot.present else None
     raw_tag = _declared_kv_tag(model, plan=plan)
     upper_tag = raw_tag.upper().replace("-", "_")
     if upper_tag == MXFP_KV_TAG and region in {"gqa_kv", "gqa_kv_key", "gqa_kv_value"}:
@@ -557,28 +582,28 @@ def cache_format(
     if upper_tag in {C8_KV_TAG, FAQUANT_KV_TAG} and region in {"gqa_kv", "gqa_kv_key", "gqa_kv_value"}:
         return CacheFormat("int8")
     resolved = str(
-        (getattr(quant, "kv_dtype", "") if quant is not None else "")
-        or getattr(model, "kv_dtype", "bf16")
-        or "bf16"
+        (quant.kv_dtype if quant is not None else "") or model.kv_dtype or ""
     ).strip().lower()
+    if not resolved:
+        raise ModelingError(f"cache_kv_dtype_required:{region}")
     if resolved.upper().replace("-", "_") == MXFP_KV_TAG:
         return CacheFormat(MXFP_KV_PAYLOAD_DTYPE, MXFP_KV_GROUP_SIZE, MXFP_KV_SCALE_DTYPE)
     scale_override = str(
-        metadata.get("kv_scale_dtype")
-        or (getattr(quant, "kv_scale_dtype", "") if quant is not None else "")
+        entry_value(model.metadata, "kv_scale_dtype").value_or("")
+        or (entry_value(quant.source, "kv_scale_dtype").value_or("") if quant is not None else "")
         or ""
     ).strip().lower()
     if region == "mla_kv":
-        if plan is not None and getattr(plan, "attention", "") == "mla":
-            rope = int(getattr(plan, "qk_rope_head_dim", 0) or 0)
-            latent = int(getattr(plan, "kv_lora_rank", 0) or 0)
+        if plan.present and plan.value.attention == "mla":
+            rope = int(plan.value.qk_rope_head_dim or 0)
+            latent = int(plan.value.kv_lora_rank or 0)
             is_nope = rope == 0
             if resolved in NOPE_FP8_PAYLOAD_DTYPES:
                 scale = scale_override or NOPE_BLOCK_SCALE_DTYPE
                 if is_nope:
                     return block_quantized_mla_format(scale_dtype=scale)
                 if latent > 0 and (
-                    int(getattr(plan, "cache_row_elements", 0) or 0) in {0, latent + rope}
+                    int(plan.value.cache_row_elements or 0) in {0, latent + rope}
                 ):
                     return block_quantized_mla_format(
                         NOPE_BLOCK_QUANT_TILE, scale_dtype=scale,
@@ -586,7 +611,7 @@ def cache_format(
                         suffix_elements=rope, suffix_dtype=C8_MLA_ROTARY_DTYPE,
                     )
             if resolved == "int8" and latent > 0 and (
-                int(getattr(plan, "cache_row_elements", 0) or 0) in {0, latent + rope}
+                int(plan.value.cache_row_elements or 0) in {0, latent + rope}
             ):
                 scale = scale_override or C8_MLA_SCALE_DTYPE
                 return block_quantized_mla_format(
@@ -600,16 +625,15 @@ def cache_format(
 
 
 def gqa_kv_formats(
-    model: Any,
+    model: ModelSpec,
     *,
-    plan: Any = None,
-    phase: str | None = None,
+    plan: Slot[LayerPlan] = EMPTY_SLOT,
+    phase: str = "",
 ) -> tuple[CacheFormat, CacheFormat, bool]:
     """Resolve shared or asymmetric K/V ``CacheFormat`` pair for one GQA owner."""
-    metadata = dict(getattr(model, "metadata", ()) or ())
-    key_raw = _lookup_region_decl(metadata, "gqa_kv_key", plan=plan, phase=phase)
-    val_raw = _lookup_region_decl(metadata, "gqa_kv_value", plan=plan, phase=phase)
-    if key_raw is not None or val_raw is not None:
+    key_raw = _lookup_region_decl(model, "gqa_kv_key", plan=plan, phase=phase or "")
+    val_raw = _lookup_region_decl(model, "gqa_kv_value", plan=plan, phase=phase or "")
+    if key_raw.present or val_raw.present:
         return (
             cache_format(model, "gqa_kv_key", plan=plan, phase=phase),
             cache_format(model, "gqa_kv_value", plan=plan, phase=phase),
@@ -752,20 +776,20 @@ def _materialize_plane_bytes(planes: tuple[CachePlaneABI, ...]) -> tuple[CachePl
 
 
 def _mqsmla_packed_planes(
-    model: Any,
-    plan: Any,
+    model: ModelSpec,
+    plan: LayerPlan,
     region: str,
     *,
     phase: str,
     block_size: int,
-) -> tuple[CachePlaneABI, ...] | None:
-    """Emit canonical MQSMLA packed planes matching ``mqsmla_layout.packed_row_parts``."""
+) -> tuple[CachePlaneABI, ...]:
+    """Emit canonical MQSMLA packed planes."""
     del block_size
-    parts = packed_row_parts(model, region, int(plan.cache_row_elements), plan=plan, phase=phase)
-    if parts is None:
-        return None
-    data_b, scale_b, pad_b = parts
-    fmt = cache_format(model, region, plan=plan, phase=phase)
+    parts = packed_row_parts(model, region, int(plan.cache_row_elements), plan=Slot.of(plan), phase=phase)
+    if not parts.present:
+        return ()
+    data_b, scale_b, pad_b = parts.value
+    fmt = cache_format(model, region, plan=Slot.of(plan), phase=phase)
     nope = HEAD_WIDTH - ROPE_WIDTH
     rope_b = data_b - nope
     scale_groups = nope // NATIVE_GROUP
@@ -846,19 +870,23 @@ def _mqsmla_packed_planes(
 
 
 def _layer_checkpoint_for_cache(
-    model: Any,
-    plan: Any,
+    model: ModelSpec,
+    plan: LayerPlan,
     *,
     phase: str,
-) -> tuple[CheckpointQuantMap, str, bool]:
-    metadata = dict(getattr(model, "metadata", ()) or ())
-    quant, _ = _layer_quant(model, plan)
-    orig_native = str((getattr(quant, "native_format", "") if quant is not None else "") or "bf16").strip().lower()
+) -> tuple[CheckpointQuantMap, str, Slot[CacheFormat]]:
+    quant_slot, _ = _layer_quant(model, Slot.of(plan))
+    quant = quant_slot.value if quant_slot.present else None
+    orig_native = str(
+        (quant.native_format if quant is not None else "") or model.activation_dtype or ""
+    ).strip().lower()
+    if not orig_native:
+        raise ModelingError("cache_native_dtype_required")
     native_dtype = orig_native
-    raw_kv = _declared_kv_tag(model, plan=plan).upper().replace("-", "_")
+    raw_kv = _declared_kv_tag(model, plan=Slot.of(plan)).upper().replace("-", "_")
     kv_scale = str(
-        metadata.get("kv_scale_dtype")
-        or (getattr(quant, "kv_scale_dtype", "") if quant is not None else "")
+        entry_value(model.metadata, "kv_scale_dtype").value_or("")
+        or (entry_value(quant.source, "kv_scale_dtype").value_or("") if quant is not None else "")
         or ""
     ).strip().lower()
     if raw_kv in {"", "AUTO", "NONE"}:
@@ -878,22 +906,24 @@ def _layer_checkpoint_for_cache(
         kv_tag = "FLOAT"
 
     idx_fmt = _resolve_index_cache_format(model, plan, phase=phase)
-    idx_raw = idx_fmt.dtype.upper().replace("-", "_")
+    idx_raw = idx_fmt.value.dtype.upper().replace("-", "_") if idx_fmt.present else ""
     custom_index = (
-        _lookup_region_decl(metadata, "index_k", plan=plan, phase=phase) is not None
-        or idx_raw not in _SCHEMA_CACHE_TAGS
+        _lookup_region_decl(model, "index_k", plan=Slot.of(plan), phase=phase).present
+        or (bool(idx_raw) and idx_raw not in _SCHEMA_CACHE_TAGS)
         or (idx_raw in {"FP32", "FLOAT32"} and native_dtype != "fp32")
     )
-    if custom_index:
+    if not idx_fmt.present:
+        idx_tag = ""
+    elif custom_index:
         idx_tag = "FLOAT"
     elif idx_raw in {"", "AUTO", "NONE"}:
         idx_tag = orig_native.upper() if orig_native in {"bf16", "fp16"} else "FLOAT"
     else:
         idx_tag = idx_raw
-    idx_scale = "" if idx_fmt.scale_dtype == "none" else idx_fmt.scale_dtype
+    idx_scale = idx_fmt.value.scale_dtype if idx_fmt.present and idx_fmt.value.scale_dtype != "none" else ""
     ckpt = CheckpointQuantMap(
         provenance=CheckpointProvenance(
-            checkpoint_id=str(getattr(model, "name", "catalog") or "catalog"),
+            checkpoint_id=str(model.name or "catalog"),
             origin="explicit_synthetic_preset",
             source_format="explicit_synthetic_preset",
         ),
@@ -906,23 +936,23 @@ def _layer_checkpoint_for_cache(
             provenance="native",
         ),
     )
-    return ckpt, native_dtype, custom_index
+    return ckpt, native_dtype, idx_fmt if custom_index else EMPTY_SLOT
 
 
 def _split_recurrent_abi(
     abi: CacheStateABI,
-    plan: Any,
+    plan: LayerPlan,
     *,
     checkpoint_digest: str,
     original_attention: str,
 ) -> list[CacheStateABI]:
     out: list[CacheStateABI] = []
-    rec_elems = int(getattr(plan, "recurrent_state_elements", 0) or 0)
-    conv_elems = int(getattr(plan, "conv_state_elements", 0) or 0)
+    rec_elems = int(plan.recurrent_state_elements or 0)
+    conv_elems = int(plan.conv_state_elements or 0)
     for plane in _materialize_plane_bytes(abi.planes):
         if plane.bytes_per_unit <= 0:
             continue
-        role = "conv_history" if plane.plane_id == "conv_history" else "recurrent_state"
+        role: CacheComponentRole = "conv_history" if plane.plane_id == "conv_history" else "recurrent_state"
         if role == "conv_history" and conv_elems <= 0:
             continue
         if role == "recurrent_state" and rec_elems <= 0:
@@ -942,14 +972,13 @@ def _split_recurrent_abi(
 
 
 def _overlay_explicit_kv_planes(
-    model: Any,
-    plan: Any,
+    model: ModelSpec,
+    plan: LayerPlan,
     abi: CacheStateABI,
     *,
-    parallel: Any,
+    parallel: ParallelSpec,
     phase: str,
     block: int,
-    metadata: Mapping[str, Any],
 ) -> list[CacheStateABI]:
     if plan.attention == "mla":
         if abi.component_role == "window_kv":
@@ -959,19 +988,19 @@ def _overlay_explicit_kv_planes(
             else ("window" if abi.component_role == "window_kv" else "compressed_kv")
         )
         mqsmla_planes = _mqsmla_packed_planes(model, plan, region, phase=phase, block_size=block)
-        if mqsmla_planes is not None:
+        if mqsmla_planes:
             return [replace(abi, planes=mqsmla_planes)]
-        if _lookup_region_decl(metadata, region, plan=plan, phase=phase) is not None:
-            fmt = cache_format(model, region, plan=plan, phase=phase)
+        if _lookup_region_decl(model, region, plan=Slot.of(plan), phase=phase).present:
+            fmt = cache_format(model, region, plan=Slot.of(plan), phase=phase)
             return [replace(abi, planes=_row_planes_from_format(
                 fmt, int(plan.cache_row_elements), prefix=f"l{abi.native_layer}.{region}", block_size=block,
             ))]
         return [abi]
-    upper_tag = _declared_kv_tag(model, plan=plan).upper().replace("-", "_")
+    upper_tag = _declared_kv_tag(model, plan=Slot.of(plan)).upper().replace("-", "_")
     has_gqa_override = (
         upper_tag not in {MXFP_KV_TAG, C8_KV_TAG, FAQUANT_KV_TAG}
         and any(
-            _lookup_region_decl(metadata, reg, plan=plan, phase=phase) is not None
+            _lookup_region_decl(model, reg, plan=Slot.of(plan), phase=phase).present
             for reg in ("gqa_kv_key", "gqa_kv_value", "gqa_kv")
         )
     )
@@ -979,11 +1008,11 @@ def _overlay_explicit_kv_planes(
         return [abi]
     from mindie_agent.sim.schema.parallel import local_kv_heads
 
-    tp = max(1, int(getattr(parallel, "tp", 1) or 1))
+    tp = max(1, int(parallel.tp or 1))
     local_heads = local_kv_heads(plan.num_kv_heads or plan.num_heads or 1, tp)
-    key_fmt, val_fmt, is_shared = gqa_kv_formats(model, plan=plan, phase=phase)
+    key_fmt, val_fmt, is_shared = gqa_kv_formats(model, plan=Slot.of(plan), phase=phase)
     kd = int(plan.head_dim)
-    vd = int(getattr(plan, "v_head_dim", 0) or kd)
+    vd = int(plan.v_head_dim or kd)
     if is_shared and kd == vd:
         return [
             replace(
@@ -995,6 +1024,9 @@ def _overlay_explicit_kv_planes(
                 ),
             )
         ]
+    parts: tuple[tuple[CacheComponentRole, str, CacheFormat, int], ...] = (
+        ("kv_k", "k", key_fmt, kd), ("kv_v", "v", val_fmt, vd),
+    )
     return [
         replace(
             abi,
@@ -1002,19 +1034,19 @@ def _overlay_explicit_kv_planes(
             producer_key=f"{abi.scope}.l{abi.native_layer}.{role}",
             planes=_row_planes_from_format(fmt, local_heads * width, prefix=f"l{abi.native_layer}.{suffix}", block_size=block),
         )
-        for role, suffix, fmt, width in (("kv_k", "k", key_fmt, kd), ("kv_v", "v", val_fmt, vd))
+        for role, suffix, fmt, width in parts
     ]
 
 
 def resolve_layer_cache_abis(
-    model: Any,
-    plan: Any,
-    parallel: Any,
+    model: ModelSpec,
+    plan: LayerPlan,
+    parallel: ParallelSpec,
     *,
     scope: str = "target",
     phase: str = "decode",
     deployment_role: str = "colocated",
-    runtime: Any = None,
+    runtime: Slot[Software] = EMPTY_SLOT,
     stage: int = 0,
     checkpoint_digest: str = "",
 ) -> tuple[CacheStateABI, ...]:
@@ -1025,15 +1057,15 @@ def resolve_layer_cache_abis(
     """
     from mindie_agent.sim.catalog.context_parallel import cp_interleave
 
-    native_layer = int(getattr(plan, "native_layer_id", -1))
+    native_layer = int(plan.native_layer_id)
     if native_layer < 0:
         native_layer = int(plan.index)
-    block = int(getattr(runtime, "kv_block_size", 0) or DEFAULT_CACHE_PAGE_BLOCK)
-    interleave = int(cp_interleave(runtime)) if runtime is not None else block
-    kda_axis_raw = str(dict(getattr(runtime, "metadata", ()) or ()).get("kda_parallel_axis", "")).lower()
-    kda_axis = "tp" if kda_axis_raw == "tp" else "tp_x_pcp"
+    block = int(runtime.value.kv_block_size if runtime.present else DEFAULT_CACHE_PAGE_BLOCK)
+    interleave = int(cp_interleave(runtime)) if runtime.present else block
+    kda_axis_raw = str(entry_value(runtime.value.metadata, "kda_parallel_axis").value_or("")).lower() if runtime.present else ""
+    kda_axis: Literal["tp", "tp_x_pcp"] = "tp" if kda_axis_raw == "tp" else "tp_x_pcp"
     target_scope = "draft" if scope in {"draft", "mtp", "dspark", "standalone_draft"} else "target"
-    scoped_plan = plan if getattr(plan, "scope", "target") == target_scope else replace(plan, scope=target_scope)
+    scoped_plan = plan if plan.scope == target_scope else replace(plan, scope=target_scope)
     orig_attention = str(scoped_plan.attention or "").lower()
     delegated_plan = (
         replace(scoped_plan, attention="gdn")
@@ -1042,22 +1074,22 @@ def resolve_layer_cache_abis(
     )
 
     owner_ids = {int(plan.index), native_layer}
-    relevant: list[Any] = [delegated_plan]
-    for cand in getattr(model, "layer_plans", ()):
-        cand_native = int(getattr(cand, "native_layer_id", -1))
+    relevant: list[LayerPlan] = [delegated_plan]
+    for cand in model.layer_plans:
+        cand_native = int(cand.native_layer_id)
         if cand_native < 0:
             cand_native = int(cand.index)
         if cand_native == native_layer or int(cand.index) == int(plan.index):
             continue
         if (
-            int(getattr(cand, "kv_owner_layer_id", -1)) in owner_ids
-            or int(getattr(cand, "index_k_owner_layer_id", -1)) in owner_ids
+            int(cand.kv_owner_layer_id) in owner_ids
+            or int(cand.index_k_owner_layer_id) in owner_ids
         ):
-            cand_scope = "draft" if getattr(cand, "scope", "target") in {"draft", "mtp", "dspark", "standalone_draft"} else "target"
+            cand_scope = "draft" if cand.scope in {"draft", "mtp", "dspark", "standalone_draft"} else "target"
             if cand_scope == target_scope:
                 relevant.append(cand)
 
-    ckpt, native_dtype, custom_index = _layer_checkpoint_for_cache(model, scoped_plan, phase=phase)
+    ckpt, native_dtype, custom_index_format = _layer_checkpoint_for_cache(model, scoped_plan, phase=phase)
     kv_abis, idx_abis, rec_abis = resolve_checkpoint_cache_abis(
         tuple(relevant),
         ckpt,
@@ -1066,12 +1098,11 @@ def resolve_layer_cache_abis(
         role=deployment_role,
         phase=phase,
         kv_block_size=block,
-        cp_interleave_size=interleave,
+        cp_interleave_size=Slot.of(interleave),
         kda_parallel_axis=kda_axis,
-        stage=int(stage),
+        stage=Slot.of(int(stage)),
     )
 
-    metadata = dict(getattr(model, "metadata", ()) or ())
     out: list[CacheStateABI] = []
     for abi in rec_abis:
         if abi.native_layer == native_layer and abi.scope == target_scope:
@@ -1087,36 +1118,38 @@ def resolve_layer_cache_abis(
             checkpoint_digest=checkpoint_digest or abi.checkpoint_digest,
         )
         out.extend(_overlay_explicit_kv_planes(
-            model, scoped_plan, stamped, parallel=parallel, phase=phase, block=block, metadata=metadata,
+            model, scoped_plan, stamped, parallel=parallel, phase=phase, block=block,
         ))
     for abi in idx_abis:
         if abi.native_layer != native_layer or abi.scope != target_scope:
             continue
-        planes = (
-            _row_planes_from_format(
-                _resolve_index_cache_format(model, scoped_plan, phase=phase),
-                int(scoped_plan.index_dim),
+        if custom_index_format.present:
+            planes = _row_planes_from_format(
+                custom_index_format.value, int(scoped_plan.index_dim),
                 prefix=f"l{native_layer}.index_k",
                 block_size=block,
             )
-            if custom_index
-            else _materialize_plane_bytes(abi.planes)
-        )
+        else:
+            planes = _materialize_plane_bytes(abi.planes)
         out.append(replace(abi, planes=planes, checkpoint_digest=checkpoint_digest or abi.checkpoint_digest))
     return tuple(out)
 
 
-def _resolve_index_cache_format(model: Any, plan: Any, *, phase: str | None = None) -> CacheFormat:
-    metadata = dict(getattr(model, "metadata", ()) or ())
-    raw = _lookup_region_decl(metadata, "index_k", plan=plan, phase=phase)
-    if raw is not None:
-        return _parse_format_dict(raw, "index_k")
-    quant, _ = _layer_quant(model, plan)
-    idx_dtype = str((getattr(quant, "index_dtype", "") if quant is not None else "") or "bf16").strip().lower()
-    idx_scale = str((getattr(quant, "index_scale_dtype", "") if quant is not None else "") or "none").strip().lower()
+def _resolve_index_cache_format(model: ModelSpec, plan: LayerPlan, *, phase: str = "") -> Slot[CacheFormat]:
+    raw = _lookup_region_decl(model, "index_k", plan=Slot.of(plan), phase=phase or "")
+    if raw.present:
+        return Slot.of(_parse_format_dict(raw.value, "index_k"))
+    quant_slot, _ = _layer_quant(model, Slot.of(plan))
+    quant = quant_slot.value if quant_slot.present else None
+    idx_dtype = str((quant.index_dtype if quant is not None else "") or "").strip().lower()
+    if not idx_dtype:
+        if plan.indexer or plan.owns_index_k:
+            raise ModelingError(f"cache_index_dtype_required:layer={plan.index}")
+        return EMPTY_SLOT
+    idx_scale = str((quant.index_scale_dtype if quant is not None else "") or "none").strip().lower()
     if idx_scale and idx_scale != "none" and int(plan.index_dim) > 0:
-        return CacheFormat(idx_dtype, int(plan.index_dim), idx_scale)
-    return CacheFormat(idx_dtype)
+        return Slot.of(CacheFormat(idx_dtype, int(plan.index_dim), idx_scale))
+    return Slot.of(CacheFormat(idx_dtype))
 
 
 _DRAFT_CACHE_SCOPES = frozenset({"draft", "mtp", "dspark", "standalone_draft"})
@@ -1131,41 +1164,41 @@ def _packed_mla_payload_dtype(raw_kv: str) -> str:
     )
 
 
-def with_packed_mla_cache(model: Any, rope: int):
+def with_packed_mla_cache(model: ModelSpec, rope: int) -> ModelSpec:
     """Install the selected source's mixed row ABI in capacity accounting."""
     from dataclasses import replace
-    metadata = dict(model.metadata)
-    regions = dict(metadata.get("cache_representations", {}))
-    quant = getattr(model, "quant", None)
+    regions = dict(config_mapping(entry_value(model.metadata, "cache_representations").value_or(JsonNull.NULL)))
+    quant = model.quant.value if model.quant.present else None
     raw_kv = str(
-        (getattr(quant, "kv_dtype", "") if quant is not None else "")
-        or getattr(model, "kv_dtype", "")
+        (quant.kv_dtype if quant is not None else "")
+        or model.kv_dtype
         or ""
     ).strip().lower()
     global_packed_dtype = _packed_mla_payload_dtype(raw_kv)
-    declaration = {"dtype": global_packed_dtype, "group_size": C8_MLA_SCALE_GROUP, "scale_dtype": C8_MLA_SCALE_DTYPE,
+    declaration: JsonObject = {"dtype": global_packed_dtype, "group_size": C8_MLA_SCALE_GROUP, "scale_dtype": C8_MLA_SCALE_DTYPE,
                    "suffix_elements": rope, "suffix_dtype": C8_MLA_ROTARY_DTYPE}
     if "mla_kv" in regions and regions["mla_kv"] != declaration:
         raise ModelingError("packed_mla_cache_conflicts_with_declared_representation")
     regions["mla_kv"] = declaration
-    raw_layer_regions = metadata.get("layer_cache_representations")
-    layer_regions: dict[str, dict[str, Any]] = (
-        {str(k): dict(v) for k, v in raw_layer_regions.items() if isinstance(v, Mapping)}
-        if isinstance(raw_layer_regions, Mapping) else {}
+    raw_layer_regions = entry_value(model.metadata, "layer_cache_representations").value_or(JsonNull.NULL)
+    layer_regions: dict[str, JsonObject] = (
+        {str(k): dict(v) for k, v in raw_layer_regions.items() if isinstance(v, dict)}
+        if isinstance(raw_layer_regions, dict) else {}
     )
     updated_layers = False
-    for plan in getattr(model, "layer_plans", ()):
-        if getattr(plan, "attention", "") != "mla":
+    for plan in model.layer_plans:
+        if plan.attention != "mla":
             continue
-        layer_q, _ = _layer_quant(model, plan)
+        layer_q_slot, _ = _layer_quant(model, Slot.of(plan))
+        layer_q = layer_q_slot.value if layer_q_slot.present else None
         layer_kv = str(
-            (getattr(layer_q, "kv_dtype", "") if layer_q is not None else "")
-            or getattr(model, "kv_dtype", "")
+            (layer_q.kv_dtype if layer_q is not None else "")
+            or model.kv_dtype
             or ""
         ).strip().lower()
-        layer_rope = int(getattr(plan, "qk_rope_head_dim", 0) or rope)
-        if getattr(plan, "scope", "body") in _DRAFT_CACHE_SCOPES and layer_kv in _UNPACKED_DRAFT_MLA_DTYPES:
-            layer_decl = (
+        layer_rope = int(plan.qk_rope_head_dim or rope)
+        if plan.scope in _DRAFT_CACHE_SCOPES and layer_kv in _UNPACKED_DRAFT_MLA_DTYPES:
+            layer_decl: JsonObject = (
                 {"dtype": "bf16"}
                 if layer_kv == "bf16"
                 else {"dtype": NOPE_BLOCK_PAYLOAD_DTYPE, "group_size": NOPE_BLOCK_QUANT_TILE,
@@ -1184,10 +1217,10 @@ def with_packed_mla_cache(model: Any, rope: int):
         entry["mla_kv"] = layer_decl
         layer_regions[lkey] = entry
         updated_layers = True
-    next_meta = {**metadata, "cache_representations": regions}
+    updates: JsonObject = {"cache_representations": regions}
     if updated_layers:
-        next_meta["layer_cache_representations"] = layer_regions
-    return replace(model, metadata=tuple(next_meta.items()))
+        updates["layer_cache_representations"] = {key: value for key, value in layer_regions.items()}
+    return replace(model, metadata=replace_declarations(model.metadata, updates))
 
 
 HEAD_WIDTH = 512
@@ -1208,24 +1241,26 @@ MODE_PADDING = {"bf16": 18, "uint8": 1}
 EXPONENT_SCALE_TYPES = frozenset({"uint8", "fp8_e8m0", "e8m0"})
 
 
-def packed_scale_type(window, compressed):
+def packed_scale_type(window: CacheFormat, compressed: CacheFormat) -> str:
     if (window != compressed or window.packed_elements != 1 or window.dtype != "fp8_e4m3"
             or window.group_size not in (V0919_MODE_TAG, NATIVE_GROUP)
             or window.suffix_elements or window.alignment != 1):
-        return None
+        return ""
     return "uint8" if window.scale_dtype in EXPONENT_SCALE_TYPES else (
-        "bf16" if window.scale_dtype == "bf16" else None)
+        "bf16" if window.scale_dtype == "bf16" else "")
 
 
-def packed_row_parts(model, region, width, *, plan=None, phase=None):
+def packed_row_parts(
+    model: ModelSpec, region: str, width: int, *, plan: Slot[LayerPlan] = EMPTY_SLOT, phase: str = "",
+) -> Slot[tuple[int, int, int]]:
     if region not in {"window", "compressed_kv"} or width != HEAD_WIDTH:
-        return None
+        return EMPTY_SLOT
     fmt = cache_format(model, "window", plan=plan, phase=phase)
     kind = packed_scale_type(fmt, cache_format(model, "compressed_kv", plan=plan, phase=phase))
-    if kind is None:
-        return None
+    if not kind:
+        return EMPTY_SLOT
     from mindie_agent.sim.schema.common import dtype_bytes
     nope = HEAD_WIDTH - ROPE_WIDTH
     data = nope + ROPE_WIDTH * int(dtype_bytes("bf16"))
     scales = nope // NATIVE_GROUP * int(dtype_bytes(fmt.scale_dtype))
-    return data, scales, MODE_PADDING[kind]
+    return Slot.of((data, scales, MODE_PADDING[kind]))

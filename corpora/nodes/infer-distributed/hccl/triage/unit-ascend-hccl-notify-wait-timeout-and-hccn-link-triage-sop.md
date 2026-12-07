@@ -19,7 +19,7 @@ provenance:
   source_locator: docs/evidence/cannbot-distributed-provenance.json#unit-ascend-hccl-notify-wait-timeout-and-hccn-link-triage-sop
   source_type: software_contract+runbook
   supersedes: []
-revision: 2
+revision: 3
 schema: mindie-graded-unit/1
 tier: L2
 title: 'Triage EI0006/EI0002 notify-wait timeouts: separate rank skew from HCCN link
@@ -28,7 +28,7 @@ triggers:
   error_signatures:
   - EI0006
   - EI0002
-  - HCCL_E_WAIT_TIMEOUT
+  - HCCL_E_TIMEOUT
   - Get_Socket_Timeout
   - An timeout occurs when the Notify register waits for execution
   keywords:
@@ -43,15 +43,15 @@ triggers:
   - link
   - participation
 ---
-# Triage `EI0006` / `EI0002` / `HCCL_E_WAIT_TIMEOUT`: rank skew or link degradation
+# Triage `EI0006` / `EI0002` / `HCCL_E_TIMEOUT`: rank skew or link degradation
 
 ## Applicability boundary for offline analysis
 
 Steps 1 and 2 analyze logs, rank participation and host control flow; they also apply to an offline reproduction without a known SoC, transport or rank table. Stop when the first failure or participation divergence explains the timeout and the affected behavior is verified. Steps 3 and 4 are conditional live-device investigations: enter them only after establishing the actual rank-to-device mapping, transport and rank-table schema, then read and match `unit-ascend-hccl-roce-hccs-topology-and-ranktable-axioms`. Never synthesize those facts from this SOP or run physical checks merely to complete the checklist.
 
-`EI0006` is `Get_Socket_Timeout`. `EI0002` is a notify-wait timeout: a rank is waiting
+`EI0006` is `Get_Socket_Timeout` (socket acquisition timeout). `EI0002` is a notify-wait timeout: a rank is waiting
 for a peer's notify register to advance, and the default collective budget is 1800 s.
-`HCCL_E_WAIT_TIMEOUT` is the same wait-timeout family. None of these is a root cause.
+`HCCL_E_TIMEOUT` (`HcclResult = 9`) is the corresponding generic HCCL API return code. None of these is a root cause.
 They say "a peer did not arrive"; the job is to decide whether the missing peer is a
 rank that never entered the collective or a physical path that stopped delivering.
 
@@ -66,7 +66,7 @@ the stack that reports the timeout is usually not the failing operator.
 ```bash
 # one log directory per rank, or a merged log with rank prefixes
 grep -RInE \
-  'EI0006|EI0002|HCCL_E_WAIT_TIMEOUT|Get_Socket_Timeout|Notify register waits' \
+  'EI0006|EI0002|HCCL_E_TIMEOUT|Get_Socket_Timeout|Notify register waits' \
   "$RANK_LOG_DIR"
 
 # non-communication fatals that often precede the timeout
@@ -210,7 +210,7 @@ For a live-job recovery objective, close only when:
 
 - the same collective, on the same rank set, completes through the previously failing
   step;
-- the all-rank logs show no new `EI0006`, `EI0002` or `HCCL_E_WAIT_TIMEOUT` for a
+- the all-rank logs show no new `EI0006`, `EI0002` or `HCCL_E_TIMEOUT` for a
   sustained run;
 - the link counters and optical/lldp state remain clean after the run;
 - the exact commands, rank mapping, before/after counters and timeout values are

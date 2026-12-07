@@ -66,7 +66,11 @@ from mindie_agent.core.api import (
     which_native,
 )
 from mindie_agent.core.ascend_env import parse_visible_devices
-from mindie_agent.core.platform import SwapMetricKind, read_local_swap_usage
+from mindie_agent.core.platform import (
+    SwapMetricKind,
+    darwin_memory_pressure_reason,
+    read_local_swap_usage,
+)
 from mindie_agent.core.result import unwrap_mindie_result
 from mindie_agent.offload.api import (
     DoctorReadinessReport,
@@ -77,6 +81,7 @@ from mindie_agent.offload.api import (
     OffloadPolicy,
     WorkloadTier,
 )
+from mindie_agent.remote.api import SUBREAPER_EXIT_HOOK_TIMEOUT_MS
 
 __all__ = (
     "HEAVY_WORK_UNIT_THRESHOLD",
@@ -205,7 +210,7 @@ class LocalRamCircuitBreakerError(OffloadRoutingError):
 
 @dataclass(frozen=True, slots=True)
 class LocalProbeSnapshot:
-    """Immutable local host compute/C11/swap/commit readiness snapshot used by route_workload."""
+    """Local compute and pressure snapshot. Darwin swap_used_pct is relative to physical RAM."""
 
     cpu_count: int
     total_ram_gib: float
@@ -226,6 +231,12 @@ class LocalProbeSnapshot:
     commit_total_gib: float = 0.0
     commit_used_gib: float = 0.0
     commit_used_pct: float = 0.0
+    vm_pressure_level: int = 0
+    native_step_verified: bool = False
+
+    @property
+    def c11_ready(self) -> bool:
+        return self.c11_accel_active
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,10 +284,10 @@ def register_sim_advisor_loader(loader: Callable[[], _SimDoctorAdvisor | None] |
 
 
 def _has_local_module(module_name: str) -> bool:
-    try:
-        return importlib.util.find_spec(module_name) is not None
-    except (ImportError, ValueError):
+    parts = module_name.split(".")
+    if not module_name or any(not p for p in parts):
         return False
+    return all(importlib.util.find_spec(".".join(parts[:i])) is not None for i in range(1, len(parts) + 1))
 
 
 def _installed_package_version(dist_name: str) -> str | None:
@@ -293,7 +304,8 @@ def _installed_package_version(dist_name: str) -> str | None:
             return sys.modules["mindie_agent"].__version__
     try:
         return importlib.metadata.version(dist_name)
-    except importlib.metadata.PackageNotFoundError:
+    except importlib.metadata.PackageNotFoundError as exc:
+        record_degraded("package_version_unavailable", type(exc).__name__)
         return None
 
 
@@ -341,10 +353,13 @@ def _local_probe_snapshot(sim_ver: str | None, report: Mapping[str, Any] | None)
     prof_decoupled = _check_profiler_sim_decoupled(prof_reqs)
     c11_avail = False
     c11_active = False
+    native_step_verified = False
     abi_ver: int | None = None
     backend: ExecutionBackend | None = None
     if report is not None:
-        c11_avail, c11_active, backend, abi_ver = _read_execution_evidence(report["runtime_environment"])
+        env = report["runtime_environment"]
+        c11_avail, c11_active, backend, abi_ver = _read_execution_evidence(env)
+        native_step_verified = env.get("native_step_verified") is True
 
     swap = read_local_swap_usage()
     return LocalProbeSnapshot(
@@ -367,6 +382,8 @@ def _local_probe_snapshot(sim_ver: str | None, report: Mapping[str, Any] | None)
         commit_total_gib=round(swap.commit_total_bytes / _GIB, 3),
         commit_used_gib=round(swap.commit_used_bytes / _GIB, 3),
         commit_used_pct=swap.commit_used_pct,
+        vm_pressure_level=swap.vm_pressure_level,
+        native_step_verified=native_step_verified,
     )
 
 
@@ -1017,7 +1034,9 @@ def parse_lease_receipt(
     local_rank = _parse_int_strict(raw["local_rank"], "local_rank") if "local_rank" in raw else None
     if local_rank is not None and not 0 <= local_rank < nproc_per_node:
         raise OffloadRoutingError("Invalid local_rank for lease topology.", error_code="INVALID_LEASE_RECEIPT")
-    exit_hook_timeout_ms = _parse_int_strict(raw.get("exit_hook_timeout_ms", 5000), "exit_hook_timeout_ms")
+    exit_hook_timeout_ms = _parse_int_strict(
+        raw.get("exit_hook_timeout_ms", SUBREAPER_EXIT_HOOK_TIMEOUT_MS), "exit_hook_timeout_ms"
+    )
     if exit_hook_timeout_ms <= 0:
         raise OffloadRoutingError("exit_hook_timeout_ms must be positive.", error_code="INVALID_LEASE_RECEIPT")
 
@@ -1248,7 +1267,7 @@ def _load_lease_json_file(path: Path) -> Mapping[str, Any]:
             error_code="INVALID_LEASE_RECEIPT",
         )
     try:
-        parsed = json.loads(bounded.data.decode("utf-8"))
+        parsed = json.loads(bounded.data.decode("utf-8-sig"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise OffloadRoutingError(
             f"Lease receipt file {path} is not valid UTF-8 JSON: {exc}",
@@ -1265,13 +1284,20 @@ def _load_lease_json_file(path: Path) -> Mapping[str, Any]:
 def _resolve_requested_jobs(requested_jobs: int | str, cpu_count: int) -> int:
     if requested_jobs == "auto":
         return max(1, min(cpu_count, MAX_AUTO_POOL_WORKERS))
-    val = int(requested_jobs)
-    if val < 1:
+    if type(requested_jobs) is not int or requested_jobs < 1:
         raise OffloadRoutingError(
-            f"requested_jobs must be >= 1, got {val}",
+            f"requested_jobs must be a positive integer, got {requested_jobs!r}",
             error_code="INVALID_JOBS",
         )
-    return val
+    return requested_jobs
+
+
+def _requested_worker_count(policy: OffloadPolicy, cpu_count: int) -> int:
+    requested = _resolve_requested_jobs(policy.requested_jobs, cpu_count)
+    if policy.command_domain == "workflow" and policy.command_name.strip().lower() == "model-ceiling":
+        # Each serialized cell owns a candidate pool that caps itself by its task count.
+        return max(1, min(requested, cpu_count, MAX_AUTO_POOL_WORKERS))
+    return max(1, min(requested, policy.work_units, MAX_AUTO_POOL_WORKERS))
 
 
 def _size_remote_workers(
@@ -1280,8 +1306,7 @@ def _size_remote_workers(
     available = _observed_ram_gib(available_ram_gib)
     if available is None or (policy.requested_jobs == "auto" and cpu_count <= 0):
         raise _target_capacity_unavailable(policy.target)
-    requested = _resolve_requested_jobs(policy.requested_jobs, cpu_count)
-    unclamped = max(1, min(requested, policy.work_units, MAX_AUTO_POOL_WORKERS))
+    unclamped = _requested_worker_count(policy, cpu_count)
     usable_gib = max(0.0, available - policy.reserve_ram_gib)
     resolved = min(unclamped, int(usable_gib // policy.per_worker_ram_gib))
     return resolved, resolved < unclamped
@@ -1320,7 +1345,7 @@ def _is_small_local_machine(probe: LocalProbeSnapshot) -> bool:
     return (
         probe.total_ram_gib <= SMALL_LOCAL_RAM_GIB
         or probe.cpu_count <= SMALL_LOCAL_CORES
-        or not probe.c11_accel_active
+        or not probe.c11_ready
     )
 
 
@@ -1364,9 +1389,9 @@ def _raise_heavy_local_workload_guard(
 ) -> None:
     est_workers = max(1, min(policy.work_units, probe.cpu_count, 4))
     est_ram_gib = round(policy.reserve_ram_gib + est_workers * policy.per_worker_ram_gib, 1)
-    sec_per_unit = 12.0 if not probe.c11_accel_active else 2.5
+    sec_per_unit = 12.0 if not probe.c11_ready else 2.5
     est_wall_s = int(max(10, round((policy.work_units * sec_per_unit) / est_workers)))
-    c11_label = "active" if probe.c11_accel_active else "inactive"
+    c11_label = "ready" if probe.c11_ready else "unavailable"
     fast_flag = resolve_heavy_guard_fast_flag(
         policy.command_domain,
         policy.command_name,
@@ -1471,11 +1496,23 @@ def _route_local_with_ram_breaker(
     min_required_bytes = int(min_required_gib * _GIB)
     ram_res = ram_checker(min_available_bytes=min_required_bytes)
     avail_gib = ram_res.available_bytes / _GIB
-    is_commit_metric = (
+    is_darwin_metric = ram_res.swap_metric_kind == "darwin_dynamic_swap"
+    is_commit_metric = not is_darwin_metric and (
         ram_res.swap_metric_kind == "commit_charge"
         or (probe.swap_metric_kind == "commit_charge" and ram_res.swap_total_bytes <= 0)
     )
-    if is_commit_metric:
+    darwin_pressure = None
+    if is_darwin_metric:
+        vm_pressure_level = ram_res.vm_pressure_level
+        eff_pressure_pct = ram_res.swap_used_pct
+        if probe.swap_metric_kind == "darwin_dynamic_swap":
+            vm_pressure_level = max(vm_pressure_level, probe.vm_pressure_level)
+            eff_pressure_pct = max(eff_pressure_pct, probe.swap_used_pct)
+        darwin_pressure = darwin_memory_pressure_reason(
+            vm_pressure_level, eff_pressure_pct, SWAP_CIRCUIT_BREAKER_PCT,
+        )
+        pressure_tripped = darwin_pressure is not None
+    elif is_commit_metric:
         ram_pressure_pct = ram_res.commit_used_pct if ram_res.commit_total_bytes > 0 else 0.0
         probe_pressure_pct = probe.commit_used_pct if probe.commit_total_gib > 0 else 0.0
         eff_pressure_pct = max(ram_pressure_pct, probe_pressure_pct)
@@ -1514,7 +1551,9 @@ def _route_local_with_ram_breaker(
                 f"{policy.reserve_ram_gib:.1f}G reserve)"
             )
         if pressure_tripped:
-            if is_commit_metric:
+            if darwin_pressure is not None:
+                problem_parts.append(darwin_pressure)
+            elif is_commit_metric:
                 problem_parts.append(
                     f"Local Windows commit charge {eff_pressure_pct:.1f}% >= "
                     f"{SWAP_CIRCUIT_BREAKER_PCT:.0f}% saturation ceiling"
@@ -1527,12 +1566,16 @@ def _route_local_with_ram_breaker(
         if warnings and rec_target is None:
             problem_parts.append(f"Registry/probe diagnostics: {'; '.join(warnings)}")
         problem_text = "; ".join(problem_parts)
-        metric_expected = "commit charge" if is_commit_metric else "swap"
+        metric_expected = (
+            f"macOS kernel memory pressure NORMAL and swap < {SWAP_CIRCUIT_BREAKER_PCT:.0f}% of physical RAM"
+            if is_darwin_metric
+            else f"{'commit charge' if is_commit_metric else 'swap'} < {SWAP_CIRCUIT_BREAKER_PCT:.0f}%"
+        )
         hint = InputRepairHint(
             field="target",
             problem=problem_text,
             expected=(
-                f">= {min_required_gib:.2f} GiB local RAM and {metric_expected} < {SWAP_CIRCUIT_BREAKER_PCT:.0f}%, "
+                f">= {min_required_gib:.2f} GiB local RAM and {metric_expected}, "
                 "or remote --target host"
             ),
             suggestion=(
@@ -1564,15 +1607,14 @@ def _route_local_with_ram_breaker(
             recommended_target=rec_target,
             swap_used_pct=0.0 if is_commit_metric else round(eff_pressure_pct, 2),
             swap_saturated=pressure_tripped,
-            metric_kind="commit_charge" if is_commit_metric else "swap",
+            metric_kind="commit_charge" if is_commit_metric else ram_res.swap_metric_kind,
             commit_used_pct=round(eff_pressure_pct, 2) if is_commit_metric else 0.0,
             input_repair=(hint,),
         )
 
     usable_gib = max(0.0, avail_gib - policy.reserve_ram_gib)
     ram_cap = max(1, int(usable_gib // policy.per_worker_ram_gib))
-    requested = _resolve_requested_jobs(policy.requested_jobs, probe.cpu_count)
-    unclamped = max(1, min(requested, policy.work_units, MAX_AUTO_POOL_WORKERS))
+    unclamped = _requested_worker_count(policy, probe.cpu_count)
     resolved_jobs = max(1, min(unclamped, ram_cap))
     ram_clamped = resolved_jobs < unclamped
 
@@ -1583,7 +1625,7 @@ def _route_local_with_ram_breaker(
             f"(avail={avail_gib:.2f}GiB, ram_cap={ram_cap})"
         )
         severity = "warn"
-    if not probe.c11_accel_active:
+    if not probe.c11_ready:
         warnings.append("c11_unavailable_local_fallback")
         severity = "warn"
 
@@ -1941,7 +1983,7 @@ def route_workload(
     # T1 auto placement: remote-first when heavy workload OR local RAM/swap/commit/CPU/C11 pressure exists.
     cmd_norm = policy.command_name.strip().lower()
     offload_reasons: list[str] = []
-    if not probe.c11_accel_active:
+    if not probe.c11_ready:
         offload_reasons.append("local_c11_accel_inactive")
     if probe.cpu_count <= policy.low_core_threshold:
         offload_reasons.append(f"local_cpu_cores_le_{policy.low_core_threshold}")
@@ -1952,6 +1994,9 @@ def route_workload(
     if probe.swap_metric_kind == "commit_charge":
         if probe.commit_total_gib > 0 and probe.commit_used_pct >= SWAP_AUTO_OFFLOAD_PCT:
             offload_reasons.append("local_commit_ge_75pct")
+    elif probe.swap_metric_kind == "darwin_dynamic_swap":
+        if darwin_memory_pressure_reason(probe.vm_pressure_level, probe.swap_used_pct, SWAP_AUTO_OFFLOAD_PCT):
+            offload_reasons.append("local_darwin_memory_pressure")
     elif probe.swap_used_pct >= SWAP_AUTO_OFFLOAD_PCT:
         offload_reasons.append("local_swap_ge_75pct")
     min_worker_budget_gib = policy.per_worker_ram_gib + policy.reserve_ram_gib
@@ -1965,8 +2010,7 @@ def route_workload(
     if not offload_reasons:
         usable_gib = max(0.0, probe.available_ram_gib - policy.reserve_ram_gib)
         ram_cap = max(1, int(usable_gib // policy.per_worker_ram_gib))
-        req_jobs = _resolve_requested_jobs(policy.requested_jobs, probe.cpu_count)
-        unclamped = max(1, min(req_jobs, policy.work_units, MAX_AUTO_POOL_WORKERS))
+        unclamped = _requested_worker_count(policy, probe.cpu_count)
         resolved_jobs = max(1, min(unclamped, ram_cap))
         return OffloadDecision(
             tier=WorkloadTier.T1,
@@ -2044,6 +2088,8 @@ def run_fixed_sim_doctor_report(
     env = report.get("runtime_environment") if isinstance(report, Mapping) else None
     if not isinstance(env, Mapping):
         raise OffloadRoutingError("Sim did not return runtime readiness.", error_code="SIM_READINESS_UNCONFIRMED")
+    if env.get("native_smoke_reason") == "c11_library_unavailable" and env.get("library_reason") == "unavailable":
+        raise OffloadRoutingError("Sim did not confirm the C11 library state.", error_code="SIM_READINESS_UNCONFIRMED")
     _read_execution_evidence(env)
     return report
 

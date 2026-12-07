@@ -1,7 +1,7 @@
 {
   "name": "mindie-agent",
   "version": "0.2.0",
-  "description": "Default-on Ascend NPU AI engineering MCP & CLI substrate.",
+  "description": "Default-on Ascend NPU AI engineering MCP & CLI substrate (incl. CANN op-ABI inspect-op-abi).",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Ascend MindIE"

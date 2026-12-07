@@ -11,6 +11,7 @@
 """Recurrent cache dtypes and GDN prefill checkpoint workspace geometry."""
 from __future__ import annotations
 
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.schema.common import ModelingError, _normalize_dtype
 from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.parallel import ParallelSpec
@@ -28,11 +29,11 @@ def _cache_dtype(requested: str, default: str) -> str:
 
 
 def resolve_recurrent_dtypes(
-    plan: LayerPlan | None, *, mamba_cache_dtype: str, mamba_ssm_cache_dtype: str,
+    plan: Slot[LayerPlan], *, mamba_cache_dtype: str, mamba_ssm_cache_dtype: str,
 ) -> tuple[str, str]:
     """Resolve the SSM and convolution representations independently."""
-    conv = _cache_dtype(mamba_cache_dtype, plan.conv_state_dtype if plan else "bf16")
-    default_ssm = plan.recurrent_state_dtype if plan else "fp32"
+    conv = _cache_dtype(mamba_cache_dtype, plan.value.conv_state_dtype if plan.present else "bf16")
+    default_ssm = plan.value.recurrent_state_dtype if plan.present else "fp32"
     ssm = _cache_dtype(mamba_ssm_cache_dtype, _cache_dtype(mamba_cache_dtype, default_ssm))
     return ssm, conv
 

@@ -27,23 +27,47 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
+import os
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
+from contextvars import Token
 from dataclasses import replace
-from typing import Any
+from typing import NotRequired, Protocol, TypeAlias, TypedDict, TypeVar
 
 from mindie_agent.sim.catalog.context_parallel import validate_parallel
 from mindie_agent.sim.catalog.weights import stage_weight_bytes
+from mindie_agent.sim.compose.runtime import rebind_sequence_parallel
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.runtime.accel_bridge import EPOCH_ENABLED
+from mindie_agent.sim.prediction.runtime.accel_loader import load_prebuilt_accel
+from mindie_agent.sim.prediction.runtime.accel_sync import resolve_mode
+from mindie_agent.sim.prediction.runtime.engine import (
+    ACTIVE_DEADLINE_MONO,
+    check_active_deadline,
+)
 from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.schema.json_codec import declared_field
+from mindie_agent.sim.schema.json_wire import (
+    JsonNull,
+    JsonObject,
+    JsonTree,
+    PlainJsonValue,
+    normalize_json_object,
+    plain_json_object,
+    wire_integer,
+)
 from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.operators import operator_choice
 from mindie_agent.sim.schema.parallel import (
     ParallelSpec,
     local_kv_heads,
     local_query_heads,
 )
+from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.sweep.resize import (
     enumerate_parallel_candidates,
     materialize_machine_for_devices,
@@ -55,12 +79,8 @@ _resolve_speculative_tokens = CanonicalOriginSpine.resolve_speculative_tokens
 _vram_max_sequences_per_dp = CanonicalOriginSpine.vram_max_sequences_per_dp
 capacity_window = CanonicalOriginSpine.capacity_window
 solve_sla_sizing = CanonicalOriginSpine.solve_sla_sizing
-ACTIVE_DEADLINE_MONO = CanonicalOriginSpine.ACTIVE_DEADLINE_MONO
-EvaluationContext = CanonicalOriginSpine.EvaluationContext
-check_active_deadline = CanonicalOriginSpine.check_active_deadline
 local_tp_spans_dp = CanonicalOriginSpine.local_tp_spans_dp
 validate_local_projection_tp = CanonicalOriginSpine.validate_local_projection_tp
-memoize_normalized_case = CanonicalOriginSpine.memoize_normalized_case
 parse_case = CanonicalOriginSpine.parse_case
 
 CANDIDATE_ID_HEX_LEN = 32
@@ -73,25 +93,27 @@ TIMEOUT_STAGE = "timeout"
 DEFAULT_MAX_SEQUENCES = 256
 LOCKED_PROGRAM_ERROR = "fixed_plan_sweep_not_implemented"
 MS_PER_S = 1000.0
+NS_PER_MS = 1_000_000.0
 PARETO_EPS = 1e-12
 SCREEN_BATCH = 1
-BASELINE_SCENARIO: tuple[dict[str, Any], ...] = (
+ScreenStep: TypeAlias = Callable[[CaseSpec, StepRequest], EvaluatedOriginReceipt]
+BASELINE_SCENARIO: tuple[dict[str, str | float], ...] = (
     {"id": "baseline", "label": "1x Baseline", "hbm_bw_scale": 1.0,
      "cube_flops_scale": 1.0, "vector_ops_scale": 1.0, "link_bw_scale": 1.0},
 )
 
 
-def _canonical(value: Any) -> str:
+def _canonical(value: JsonTree) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"),
                       default=repr, ensure_ascii=False)
 
 
-def _digest(value: Any) -> str:
+def _digest(value: JsonTree) -> str:
     return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
 
 
-def _derivation(parsed: CaseSpec) -> dict[str, Any] | None:
-    assumptions = dict(getattr(parsed.machine, "assumptions", ()) or ())
+def _derivation(parsed: CaseSpec) -> dict[str, str] | None:
+    assumptions = dict(parsed.machine.assumptions)
     base = assumptions.get("derivation.base")
     if not base:
         return None
@@ -100,40 +122,52 @@ def _derivation(parsed: CaseSpec) -> dict[str, Any] | None:
                if str(key).startswith("derivation.")}}
 
 
+SweepRow: TypeAlias = dict[str, JsonTree]
+_ScreenRow = TypeVar("_ScreenRow", bound=Mapping[str, JsonTree])
+
+
+class LockedPlanIdentity(TypedDict):
+    b: int
+    plan_identity: str
+
+
 def compute_sweep_candidate_id(
     parsed: CaseSpec, cand_p: ParallelSpec, *, cand_devices: int,
     ranks_per_node: int, phase: str, scope: str, context: int,
     q_tokens: int, emit_tokens: float, output_budget: int, sla_ms: float,
     max_sequences_per_dp: int, lock_parallel: bool,
-    locked_plan: Mapping[str, Any] | None = None,
+    locked_plan: LockedPlanIdentity | None = None,
+    two_stage: bool = False,
 ) -> str:
     """Deterministic 32-hex identity before any static or graph evaluation."""
     model = parsed.model
     runtime = parsed.runtime
-    model_runtime = {
-        "model": model.to_dict(),
-        "runtime": runtime.to_dict(),
+    model_runtime: SweepRow = {
+        "model": plain_json_object(model.to_dict()),
+        "runtime": plain_json_object(runtime.to_dict()),
         "workload": parsed.workload.to_dict(),
+        "slo": plain_json_object(parsed.slo.to_dict()),
     }
     derivation = _derivation(parsed)
     base_sku = (str(derivation["base"]) if derivation
                 else str(parsed.machine.sku))
     derived_sku = str(parsed.machine.sku)
-    die_digest = _digest(parsed.machine.to_dict())
-    hardware_identity = {
+    die_digest = _digest(plain_json_object(parsed.machine.to_dict()))
+    hardware_identity: SweepRow = {
         "base_sku": base_sku, "derived_sku": derived_sku,
         "derivation": derivation, "num_devices": int(cand_devices),
         "ranks_per_node": int(ranks_per_node), "die_digest": die_digest,
     }
-    phase_boundary = {
+    phase_boundary: SweepRow = {
         "phase": phase, "scope": scope, "context": int(context),
         "tokens_per_seq": int(q_tokens),
         "emitted_tokens_per_seq": float(emit_tokens),
         "output_budget": int(output_budget), "sla_ms": float(sla_ms),
         "max_sequences_per_dp": int(max_sequences_per_dp),
         "lock_parallel": bool(lock_parallel),
+        "two_stage": two_stage,
     }
-    payload: dict[str, Any] = {
+    payload: SweepRow = {
         "model_runtime_digest": _digest(model_runtime),
         "hardware_identity": hardware_identity,
         "phase_boundary": phase_boundary,
@@ -141,32 +175,51 @@ def compute_sweep_candidate_id(
     }
     if locked_plan is not None:
         payload["locked_plan"] = {
-            "b": int(locked_plan["b"]),
+            "b": locked_plan["b"],
             "plan_identity": str(locked_plan["plan_identity"]),
         }
     return _digest(payload)[:CANDIDATE_ID_HEX_LEN]
 
 
-def parallel_report(spec: ParallelSpec) -> dict[str, Any]:
-    return {**spec.to_dict(), "dcp": spec.dcp}
+def _numeric_field(value: JsonTree) -> int | float | str:
+    if not isinstance(value, (int, float, str)):
+        raise ModelingError(f"invalid_sweep_numeric_value:{value!r}")
+    return value
+
+
+def _sweep_number(value: JsonTree) -> float:
+    return float(_numeric_field(value))
+
+
+def _sweep_integer(value: JsonTree) -> int:
+    return int(_numeric_field(value))
+
+
+def parallel_report(spec: ParallelSpec) -> SweepRow:
+    return {**plain_json_object(spec.to_dict()), "dcp": spec.dcp}
 
 
 def _parallel_short(spec: ParallelSpec) -> dict[str, int]:
-    result = {key: int(getattr(spec, key))
-              for key in ("dp", "tp", "ep", "pp", "pcp")}
+    result = {"dp": spec.dp, "tp": spec.tp, "ep": spec.ep, "pp": spec.pp, "pcp": spec.pcp}
     if spec.dcp > 1:
         result["dcp"] = int(spec.dcp)
-    for axis in (
-        "q_proj_tp", "o_proj_tp", "linear_proj_tp", "dcp_linear_tp",
-        "mlp_tp", "shared_expert_tp", "lm_head_tp",
-    ):
-        val = int(getattr(spec, axis, 1))
-        if val > 1:
-            result[axis] = val
     return result
 
 
-def kv_replication_fields(model: ModelSpec, cand_p: ParallelSpec) -> dict[str, Any]:
+def c11_backend_active() -> bool:
+    """Probe the validated native library under the current Engine policy."""
+    accel = os.getenv("MINDIE_SIM_ACCEL")
+    backend = os.getenv("MINDIE_SIM_ENGINE_BACKEND")
+    return bool(
+        EPOCH_ENABLED
+        and str(os.getenv("MINDIE_SIM_DISABLE_ACCEL", "")).strip().lower() not in {"1", "true", "yes", "on"}
+        and resolve_mode(Slot.of(accel) if accel is not None else EMPTY_SLOT) != "python"
+        and resolve_mode(Slot.of(backend) if backend is not None else EMPTY_SLOT) != "python"
+        and load_prebuilt_accel().present
+    )
+
+
+def kv_replication_fields(model: ModelSpec, cand_p: ParallelSpec) -> SweepRow:
     """Transparent non-blocking KV-cache replication metadata for sweep rows."""
     from mindie_agent.sim.catalog.context_parallel import kv_cache_replication_info
     from mindie_agent.sim.schema.common import UnmodeledCapabilityError
@@ -183,55 +236,45 @@ def kv_replication_fields(model: ModelSpec, cand_p: ParallelSpec) -> dict[str, A
         }
     return {
         "kv_cache_replicated_tp": bool(info["kv_cache_replicated_tp"]),
-        "kv_cache_replication_factor": int(info["kv_cache_replication_factor"]),
+        "kv_cache_replication_factor": wire_integer(info["kv_cache_replication_factor"], "kv_cache_replication_factor_invalid"),
         "canonical_kv_sharding": str(info["canonical_kv_sharding"]),
     }
 
 
-def compute_pareto_frontier(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def compute_pareto_frontier(rows: list[SweepRow]) -> list[SweepRow]:
     """Mark exact multi-objective dominance on (tps_per_die, concurrency, -step)."""
-    feasible = [row for row in rows
-                if row.get("feasible") and _pareto_step(row) is not None]
+    feasible = []
     for row in rows:
         step = _pareto_step(row)
-        if not row.get("feasible") or step is None:
-            row["pareto_optimal"] = False
-            continue
-        dominated = False
-        for other in feasible:
-            if other is row:
-                continue
-            other_step = _pareto_step(other)
-            ge_all = (
-                float(other["tps_per_die"]) >= float(row["tps_per_die"]) - PARETO_EPS
-                and int(other["total_feasible_concurrency"])
-                >= int(row["total_feasible_concurrency"])
-                and other_step <= step + PARETO_EPS
-            )
-            strict = (
-                float(other["tps_per_die"]) > float(row["tps_per_die"]) + PARETO_EPS
-                or int(other["total_feasible_concurrency"])
-                > int(row["total_feasible_concurrency"])
-                or other_step < step - PARETO_EPS
-            )
-            if ge_all and strict:
-                dominated = True
-                break
-        row["pareto_optimal"] = not dominated
+        row["pareto_optimal"] = False
+        if row.get("feasible") and step is not None:
+            feasible.append((row, _sweep_number(row["tps_per_die"]),
+                             _sweep_integer(row["total_feasible_concurrency"]), step))
+    for row, tps, concurrent, step in feasible:
+        row["pareto_optimal"] = not any(
+            other is not row
+            and other_tps >= tps - PARETO_EPS
+            and other_concurrent >= concurrent
+            and other_step <= step + PARETO_EPS
+            and (other_tps > tps + PARETO_EPS or other_concurrent > concurrent
+                 or other_step < step - PARETO_EPS)
+            for other, other_tps, other_concurrent, other_step in feasible
+        )
     return [row for row in rows if row.get("pareto_optimal")]
 
 
-def _pareto_step(row: Mapping[str, Any]) -> float | None:
+def _pareto_step(row: Mapping[str, JsonTree]) -> float | None:
     value = row.get("step_ms_at_b1")
     if value is None:
         value = row.get("step_ms_at_retained_b")
-    return None if value is None else float(value)
+    return None if value is None else _sweep_number(value)
 
 
 class SweepEvaluationCache:
     """Zero-mutation cross-candidate reuse accounting."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, screen_step: ScreenStep = CanonicalOriginSpine._evaluate_sla_step) -> None:
+        self.screen_step = screen_step
         self.model_spec_reuses = 0
         self.machine_materialization_hits = 0
         self.machine_materialization_misses = 0
@@ -243,10 +286,10 @@ class SweepEvaluationCache:
         self.replica_equivalence_misses = 0
         self.prepared_program_hits = 0
         self.prepared_program_misses = 0
-        self._machines: dict[tuple[str, int], Any] = {}
-        self._replica: dict[tuple, dict[str, Any]] = {}
+        self._machines: dict[tuple[str, int], Hardware] = {}
+        self._replica: dict[tuple[Hashable, ...], SweepRow] = {}
 
-    def machine(self, derivation_key: str, devices: int, factory):
+    def machine(self, derivation_key: str, devices: int, factory: Callable[[], Hardware]) -> Hardware:
         key = (derivation_key, int(devices))
         if key in self._machines:
             self.machine_materialization_hits += 1
@@ -256,7 +299,7 @@ class SweepEvaluationCache:
         self._machines[key] = value
         return value
 
-    def replica_result(self, key: tuple) -> dict[str, Any] | None:
+    def replica_result(self, key: tuple[Hashable, ...]) -> SweepRow | None:
         value = self._replica.get(key)
         if value is None:
             self.replica_equivalence_misses += 1
@@ -264,7 +307,7 @@ class SweepEvaluationCache:
             self.replica_equivalence_hits += 1
         return value
 
-    def store_replica_result(self, key: tuple, row: dict[str, Any]) -> None:
+    def store_replica_result(self, key: tuple[Hashable, ...], row: SweepRow) -> None:
         self._replica[key] = dict(row)
 
     def stats(self) -> dict[str, int]:
@@ -294,53 +337,73 @@ def _local_head_validation(model: ModelSpec, cand_p: ParallelSpec,
         if plan.attention == "gqa" and int(plan.num_kv_heads) > 0:
             local_kv_heads(plan.num_kv_heads, cand_p.tp)
         if plan.attention in {"gdn", "kda"}:
-            linear_heads = int(getattr(plan, "linear_value_heads", 0)
-                               or getattr(plan, "linear_heads", 0) or 1)
+            linear_heads = plan.linear_value_heads or plan.linear_heads or 1
             if linear_heads % cand_p.tp != 0:
                 raise ModelingError(
                     f"linear_state_heads_not_divisible_by_tp:"
                     f"{linear_heads}%{cand_p.tp}")
 
 
+class CandidateCapacity(TypedDict, total=False):
+    weight_bytes: float | None
+    kv_bytes_per_token: float | None
+
+
+class _StaticMemory(Protocol):
+    @property
+    def capacity(self) -> Sequence[Sequence[float]]: ...
+
+    @property
+    def weights(self) -> Sequence[float]: ...
+
+
+class StaticCandidate(CandidateCapacity):
+    ok: bool
+    kind: str
+    reason: str | None
+    memory: _StaticMemory | None
+    b_vram_max_joint: int
+    case: NotRequired[CaseSpec]
+    b_vram_max_sync: NotRequired[int]
+    b_vram_max_async: NotRequired[int]
+
+
 def validate_candidate_statically(
     parsed: CaseSpec, cand_p: ParallelSpec, *,
-    cand_devices: int, cand_machine: Any, part: Sequence[int] | None,
+    cand_devices: int, cand_machine: Hardware, part: Sequence[int] | None,
     phase: str, context: int, q_tokens: int, emit_tokens: float,
     output_budget: int, max_sequences_per_dp: int,
-) -> dict[str, Any]:
+) -> StaticCandidate:
     """Cheap topology/capacity rejection before any graph lowering."""
     if cand_p.world_size != cand_devices:
         raise ModelingError(
             f"parallel_world_size_mismatch:{cand_p.world_size}!={cand_devices}")
     model = parsed.model
-    mla_replicate = bool(dict(getattr(model, "metadata", ()) or {})
-                         .get("mla_replicate", False))
+    mla_replicate = bool(declared_field(model.metadata, "mla_replicate").value_or(False))
     _local_head_validation(model, cand_p, mla_replicate)
-    validate_parallel(cand_p, model, layer_partition=part or None)
+    validate_parallel(cand_p, model, layer_partition=Slot.of(part) if part else EMPTY_SLOT)
     cand_machine.validate_placement(cand_p)
-    if cand_p.has_local_tp:
-        cand_case = replace(parsed, machine=cand_machine,
-                            runtime=replace(parsed.runtime, parallel=cand_p,
-                                            pp_layer_partition=tuple(part or ())))
+    cand_case = build_candidate_case(parsed, cand_machine, cand_p, tuple(part or ()))
+    if cand_p.linear_sharding.placements:
         validate_local_projection_tp(cand_case)
-    runtime = parsed.runtime
-    runtime_meta = dict(runtime.metadata)
-    offload_meta = runtime_meta.get("offload")
-    has_weight_offload = bool(
-        isinstance(offload_meta, Mapping) and (
-            float(offload_meta.get("expert_ddr_ratio") or 0.0) > 0.0
-            or float(offload_meta.get("weight_ddr_ratio") or 0.0) > 0.0
+    runtime = cand_case.runtime
+    offload = declared_field(runtime.metadata, "offload").value_or(JsonNull.NULL)
+    has_weight_offload = (
+        isinstance(offload, dict) and any(
+            _sweep_number(offload.get(key) or 0.0) > 0.0
+            for key in ("expert_ddr_ratio", "weight_ddr_ratio")
         )
-    ) or bool(runtime_meta.get("offload_policy"))
-    include_draft = model.auxiliary is not None
+    ) or bool(declared_field(runtime.metadata, "offload_policy").value_or(False))
+    include_draft = model.auxiliary.present
     if not has_weight_offload:
         weights = stage_weight_bytes(
             model, cand_p, cand_machine.ranks_per_node,
             include_draft=include_draft,
-            include_engram_tables=not bool(getattr(runtime, "engram_cpu_offload", False)),
-            layer_partition=part or None,
-            enable_shared_expert_dp=bool(runtime_meta.get(
-                "enable_shared_expert_dp", False)),
+            include_engram_tables=Slot.of(not runtime.engram_cpu_offload),
+            layer_partition=Slot.of(part) if part else EMPTY_SLOT,
+            enable_shared_expert_dp=bool(declared_field(
+                runtime.metadata, "enable_shared_expert_dp",
+            ).value_or(False)),
         )
         if weights:
             util = float(runtime.gpu_memory_utilization)
@@ -360,11 +423,9 @@ def validate_candidate_statically(
                             "weight_bytes": float(weights[stage]),
                             "memory": None, "b_vram_max_joint": 0,
                         }
-    cand_case = replace(parsed, machine=cand_machine,
-                        runtime=replace(parsed.runtime, parallel=cand_p,
-                                        pp_layer_partition=tuple(part or ())))
     memory = Memory(cand_case, workspace_tokens=max(1, int(q_tokens)))
-    if min(capacity for row in memory.capacity for capacity in row) < 0.0:
+    capacities: Sequence[Sequence[float]] = memory.capacity
+    if min(capacity for row in capacities for capacity in row) < 0.0:
         return {
             "ok": False, "kind": "capacity",
             "reason": "capacity_exceeded:weights_and_workspace_exceed_usable_hbm",
@@ -420,6 +481,7 @@ def validate_candidate_statically(
         b_joint = min(b_joint, life_active)
     return {
         "ok": b_joint > 0, "kind": "ok" if b_joint > 0 else "capacity",
+        "case": cand_case,
         "reason": None if b_joint > 0 else
         "capacity_exceeded:b1_kv_or_lifecycle_state_exceeds_hbm",
         "weight_bytes": float(max(memory.weights)),
@@ -432,8 +494,8 @@ def validate_candidate_statically(
     }
 
 
-def static_row(common: Mapping[str, Any], *, reason: str, kind: str,
-               elapsed_ms: float) -> dict[str, Any]:
+def static_row(common: Mapping[str, JsonTree], *, reason: str, kind: str,
+               elapsed_ms: float) -> SweepRow:
     capacity = kind == "capacity"
     return {
         **dict(common), "status": "infeasible", "feasible": False,
@@ -459,54 +521,40 @@ def static_row(common: Mapping[str, Any], *, reason: str, kind: str,
 
 
 def b1_screen(parsed: CaseSpec, cand_case: CaseSpec, cand_p: ParallelSpec,
-              *, common: Mapping[str, Any], ctx: EvaluationContext,
+              *, common: Mapping[str, JsonTree],
               phase: str, scope: str, context: int, q_tokens: int,
               emit_tokens: float, sla_ms: float, b_vram_max: int,
               max_sequences_per_dp: int, output_budget: int = 0,
-              static: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Rank one candidate by its isolated operator sum; never run the graph.
-
-    The isolated operator sum ignores multi-stream overlap, so it cannot
-    reject a candidate on SLA before finalist evaluation.  It is a screening
-    estimate only; ``full_row`` owns every SLA and capacity verdict.
-    """
-    target_graphs = CanonicalOriginSpine.lower_target_graphs
-    consume_target_declaration = CanonicalOriginSpine.consume_target_declaration
-    _fast_operator_and_graph_reports = CanonicalOriginSpine.fast_operator_and_graph_reports
-
-    static = dict(static or {})
+              static: CandidateCapacity | None = None,
+              screen_step: ScreenStep = CanonicalOriginSpine._evaluate_sla_step) -> SweepRow:
+    """Measure a canonical one-sequence step for screening only."""
     start = time.monotonic()
     check_active_deadline()
-    graphs = target_graphs(
-        cand_case, phase=phase, tokens=q_tokens, context=context,
-        sequences=SCREEN_BATCH, scope=scope)
-    effective = consume_target_declaration(cand_case, graphs)
-    # The precomputed declaration keeps ``_fast_operator_and_graph_reports``
-    # from re-entering ``_lower_and_run_graph``'s kernel-group branch.
-    operators, _ = _fast_operator_and_graph_reports(
-        effective, phase=phase, tokens=q_tokens, context=context,
-        sequences=SCREEN_BATCH, scope=scope, run_graph=False,
-        precomputed_graph=(graphs, effective, None), evaluation_context=ctx)
-    step = float(operators["operator_sum_ms"])
-    screen_lb_ms = max(
-        (float(op.get("duration_ms") or 0.0) for op in (operators.get("operators") or ())),
-        default=0.0,
+    request = StepRequest(
+        operator_choice(phase, ("decode", "prefill", "denoise_step", "text_encode", "vae_decode", "vision_encode")),
+        tokens=q_tokens, context=context, sequences=SCREEN_BATCH, scope=operator_choice(scope, ("model", "body")),
     )
-    fleet_dp = int(cand_p.dp) * max(1, int(getattr(cand_p, "external_dp", 1) or 1))
+    receipt = screen_step(cand_case, request)
+    step = receipt.summary.step_span_ns / NS_PER_MS
+    screen_lb_ms = receipt.summary.l_star_step_us / MS_PER_S
+    fleet_dp = int(cand_p.dp) * max(1, cand_p.external_dp)
     tps = (fleet_dp * float(emit_tokens) * MS_PER_S / step
            if step > 0.0 else 0.0)
     eff_max = max(0, min(int(max_sequences_per_dp), int(b_vram_max)))
+    passes_b1 = step <= sla_ms
+    eligible = screen_lb_ms <= sla_ms
     return {
         **dict(common), "status": "screened", "feasible": False,
         "reason": None, "rejection_reason": None,
         "evaluation_stage": B1_STAGE, "is_screening_estimate": True,
-        "evaluation_boundary": "b1_isolated_operator_sum",
-        "b1_feasible": True, "b1_sla_pass": True,
+        "evaluation_boundary": "b1_canonical_step",
+        "b1_feasible": True, "b1_sla_pass": passes_b1,
+        "b1_screen_eligible": eligible,
         "b1_pareto_optimal": False,
-        "feasibility_status": "b1_screen_pass_pending_full_sla",
+        "feasibility_status": ("b1_screen_pass_pending_full_sla" if passes_b1 else "b1_screen_sla_exceeded"),
         "plan_mode": "reselected_parallel",
-        "weight_bytes_per_die": static.get("weight_bytes"),
-        "kv_bytes_per_token_per_die": static.get("kv_bytes_per_token"),
+        "weight_bytes_per_die": static.get("weight_bytes") if static is not None else None,
+        "kv_bytes_per_token_per_die": static.get("kv_bytes_per_token") if static is not None else None,
         "b_sla": 0, "b_vram_max": int(b_vram_max), "b_feasible": 0,
         "b_sla_is_proven_max": False, "total_feasible_concurrency": 0,
         "latency_candidate": None, "feasible_candidate": None,
@@ -514,17 +562,17 @@ def b1_screen(parsed: CaseSpec, cand_case: CaseSpec, cand_p: ParallelSpec,
         "tps_at_b1": tps, "tps_screen_b1": tps,
         "tps_feasible": 0.0, "tps_per_die": 0.0,
         "max_concurrency_bound": eff_max * fleet_dp,
-        "upper_tps_per_die": (eff_max * tps / float(common["num_devices"])
+        "upper_tps_per_die": (eff_max * tps / _sweep_number(common["num_devices"])
                               if common["num_devices"] else 0.0),
         "screen_sla_ms": float(sla_ms),
         "screen_lower_bound_ms": screen_lb_ms,
-        "operator_sum_screen_ms": step,
-        "graph_step_ms": None,
+        "operator_sum_screen_ms": None,
+        "graph_step_ms": step,
         "graph_ttft_ms": (step if (phase, scope) == ("prefill", "model")
                           else None),
         "network_mbu": None, "network_cube_mfu": None,
         "network_vec_mfu": None, "network_link_util": None,
-        "search": {"method": "b1_isolated_operator_sum",
+        "search": {"method": "b1_canonical_step",
                    "evaluated_candidates": [SCREEN_BATCH],
                    "b_sla_is_proven_max": False},
         "elapsed_ms": (time.monotonic() - start) * MS_PER_S,
@@ -532,29 +580,33 @@ def b1_screen(parsed: CaseSpec, cand_case: CaseSpec, cand_p: ParallelSpec,
 
 
 def full_row(parsed: CaseSpec, cand_case: CaseSpec, cand_p: ParallelSpec,
-             *, common: Mapping[str, Any], ctx: EvaluationContext,
+             *, common: Mapping[str, JsonTree],
              phase: str, scope: str, context: int, q_tokens: int,
              emit_tokens: float, sla_ms: float, output_budget: int,
              max_sequences_per_dp: int, b_vram_max: int,
-             static: Mapping[str, Any], screening: bool = False) -> dict[str, Any]:
+             static: CandidateCapacity, screening: bool = False,
+             evaluate_step: ScreenStep = CanonicalOriginSpine._evaluate_sla_step) -> SweepRow:
     start = time.monotonic()
     check_active_deadline()
     result = solve_sla_sizing(
         cand_case, sla_ms=sla_ms, context=context, phase=phase, scope=scope,
         tokens_per_seq=q_tokens, output_budget=output_budget,
+        emitted_tokens_per_seq=emit_tokens,
         max_sequences_per_dp=max_sequences_per_dp,
-        scenarios=BASELINE_SCENARIO, evaluation_context=ctx)
+        scenarios=BASELINE_SCENARIO, evaluate_step=evaluate_step)
     scen = result["scenarios"][0]
-    candidate = scen.get("feasible_candidate")
+    payload = scen.get("feasible_candidate")
+    candidate = payload if isinstance(payload, Mapping) else None
     feasible = candidate is not None
-    b_sla = int(scen["b_sla"])
-    b_vram = int(scen["b_vram_max"])
-    b_feasible = int(candidate["b"]) if candidate is not None else 0
-    tps_feasible = (float(candidate["tps_feasible"])
+    b_sla = _sweep_integer(scen["b_sla"])
+    b_vram = _sweep_integer(scen["b_vram_max"])
+    b_feasible = _sweep_integer(candidate["b"]) if candidate is not None else 0
+    tps_feasible = (_sweep_number(candidate["tps_feasible"])
                     if candidate is not None and "tps_feasible" in candidate
-                    else float(scen["tps_feasible"]))
-    fleet_dp = int(cand_p.dp) * max(1, int(getattr(cand_p, "external_dp", 1) or 1))
-    row = {
+                    else _sweep_number(scen["tps_feasible"]))
+    fleet_dp = int(cand_p.dp) * max(1, cand_p.external_dp)
+    search = scen.get("search")
+    row: SweepRow = {
         **dict(common),
         "status": "feasible" if feasible else "sla_or_vram_exceeded",
         "feasible": feasible,
@@ -567,24 +619,23 @@ def full_row(parsed: CaseSpec, cand_case: CaseSpec, cand_p: ParallelSpec,
         "weight_bytes_per_die": static.get("weight_bytes"),
         "kv_bytes_per_token_per_die": static.get("kv_bytes_per_token"),
         "b_sla": b_sla, "b_vram_max": b_vram, "b_feasible": b_feasible,
-        "b_sla_is_proven_max": scen.get("search", {}).get(
-            "b_sla_is_proven_max", False),
+        "b_sla_is_proven_max": search.get("b_sla_is_proven_max", False) if isinstance(search, Mapping) else False,
         "total_feasible_concurrency": b_feasible * fleet_dp,
         "latency_candidate": scen.get("latency_candidate"),
         "feasible_candidate": candidate,
-        "step_ms_at_b1": float(scen["step_ms_at_b1"]),
-        "step_ms_feasible": (float(candidate["step_ms"])
+        "step_ms_at_b1": _sweep_number(scen["step_ms_at_b1"]),
+        "step_ms_feasible": (_sweep_number(candidate["step_ms"])
                              if candidate is not None else None),
-        "tps_at_b1": float(scen["tps_at_b1"]),
+        "tps_at_b1": _sweep_number(scen["tps_at_b1"]),
         "tps_feasible": tps_feasible,
-        "tps_per_die": tps_feasible / float(common["num_devices"]),
-        "network_mbu": (float(candidate["network_mbu"])
+        "tps_per_die": tps_feasible / _sweep_number(common["num_devices"]),
+        "network_mbu": (_sweep_number(candidate["network_mbu"])
                         if candidate is not None else None),
-        "network_cube_mfu": (float(candidate["network_cube_mfu"])
+        "network_cube_mfu": (_sweep_number(candidate["network_cube_mfu"])
                              if candidate is not None else None),
-        "network_vec_mfu": (float(candidate["network_vec_mfu"])
+        "network_vec_mfu": (_sweep_number(candidate["network_vec_mfu"])
                             if candidate is not None else None),
-        "network_link_util": (float(candidate["network_link_util"])
+        "network_link_util": (_sweep_number(candidate["network_link_util"])
                               if candidate is not None else None),
         "search": scen.get("search"),
         "elapsed_ms": (time.monotonic() - start) * MS_PER_S,
@@ -600,45 +651,47 @@ def full_row(parsed: CaseSpec, cand_case: CaseSpec, cand_p: ParallelSpec,
     return row
 
 
-def finalist_rank_key(row: Mapping[str, Any]) -> tuple[int, float, float, str]:
+def finalist_rank_key(row: Mapping[str, JsonTree]) -> tuple[int, float, float, str]:
     """Rank screened finalists by throughput upper bound, excluding only on proven lower bounds."""
-    step = float(row["operator_sum_screen_ms"])
+    step = _sweep_number(row["step_ms_at_b1"])
     sla_limit = row.get("screen_sla_ms")
-    if sla_limit is None and isinstance(row.get("sweep_meta"), Mapping):
-        sla_limit = row["sweep_meta"].get("sla_ms")
+    sweep_info = row.get("sweep_meta")
+    if sla_limit is None and isinstance(sweep_info, Mapping):
+        sla_limit = sweep_info.get("sla_ms")
     lb_ms = row.get("screen_lower_bound_ms")
     proven_over_sla = (
         sla_limit is not None and lb_ms is not None
-        and float(lb_ms) > float(sla_limit)
+        and _sweep_number(lb_ms)
+        > _sweep_number(sla_limit)
     )
-    upper_tps = float(row.get("upper_tps_per_die") or 0.0)
+    upper_tps = _sweep_number(row.get("upper_tps_per_die") or 0.0)
     return (
         1 if proven_over_sla else 0,
         0.0 if proven_over_sla else -upper_tps,
         step,
-        str(row.get(CANDIDATE_ID_KEY, "")),
+        resume_key(row),
     )
 
 
 def select_finalists(
-    promoted: Sequence[Mapping[str, Any]], finalist_top_k: int,
-) -> list[Mapping[str, Any]]:
+    promoted: Sequence[_ScreenRow], finalist_top_k: int,
+) -> list[_ScreenRow]:
     """Global top-K screen ranking across device grids and derivations."""
     ranked = [
         row for row in promoted
-        if row.get("operator_sum_screen_ms") is not None
+        if row.get("step_ms_at_b1") is not None
     ]
     ranked.sort(key=finalist_rank_key)
     return ranked[:int(finalist_top_k)]
 
 
-def project_replica_row(base: Mapping[str, Any], *,
+def project_replica_row(base: Mapping[str, JsonTree], *,
                         cand_p: ParallelSpec, devices: int,
-                        ranks_per_node: int, candidate_id: str) -> dict[str, Any]:
+                        ranks_per_node: int, candidate_id: str) -> SweepRow:
     """Project a per-replica result to one homogeneous DP cohort."""
-    base_spec = dict(base.get("parallel_spec") or base["parallel"])
-    base_dp = max(1, int(base_spec.get("dp", 1)) * max(1, int(base_spec.get("external_dp", 1) or 1)))
-    fleet_dp = int(cand_p.dp) * max(1, int(getattr(cand_p, "external_dp", 1) or 1))
+    base_spec = normalize_json_object(base.get("parallel_spec") or base["parallel"])
+    base_dp = max(1, _sweep_integer(base_spec.get("dp", 1)) * max(1, _sweep_integer(base_spec.get("external_dp", 1) or 1)))
+    fleet_dp = int(cand_p.dp) * max(1, cand_p.external_dp)
     row = dict(base)
     row.update({
         CANDIDATE_ID_KEY: candidate_id,
@@ -647,34 +700,37 @@ def project_replica_row(base: Mapping[str, Any], *,
         "num_devices": int(devices), "ranks_per_node": int(ranks_per_node),
         "evaluation_stage": FULL_STAGE,
         "is_screening_estimate": False,
+        "reused_candidate_id": base[CANDIDATE_ID_KEY],
     })
-    base_b = int(base.get("b_feasible", 0))
-    base_tps = float(base.get("tps_feasible", 0.0))
-    base_tps_b1 = float(base.get("tps_at_b1", 0.0))
+    base_b = _sweep_integer(base.get("b_feasible", 0))
+    base_tps = _sweep_number(base.get("tps_feasible", 0.0))
+    base_tps_b1 = _sweep_number(base.get("tps_at_b1", 0.0))
     row["total_feasible_concurrency"] = base_b * fleet_dp
-    row["tps_feasible"] = base_tps / float(base_dp) * fleet_dp
-    row["tps_at_b1"] = base_tps_b1 / float(base_dp) * fleet_dp
-    row["tps_per_die"] = row["tps_feasible"] / float(devices)
+    projected_tps = base_tps / base_dp * fleet_dp
+    row["tps_feasible"] = projected_tps
+    row["tps_at_b1"] = base_tps_b1 / base_dp * fleet_dp
+    row["tps_per_die"] = projected_tps / devices
     return row
 
 
-def resume_key(row: Mapping[str, Any]) -> str:
-    return str(row.get(CANDIDATE_ID_KEY, ""))
+def resume_key(row: Mapping[str, JsonTree]) -> str:
+    identity = row.get(CANDIDATE_ID_KEY)
+    return "" if identity is None else str(identity)
 
 
 def set_deadline(candidate_timeout_s: float | None,
-                 outer_deadline: float | None):
+                 outer_deadline: float | None) -> Token[Slot[float]]:
     now = time.monotonic()
     limits = []
     if candidate_timeout_s is not None:
         limits.append(now + float(candidate_timeout_s))
     if outer_deadline is not None:
         limits.append(float(outer_deadline))
-    return ACTIVE_DEADLINE_MONO.set(min(limits) if limits else None)
+    return ACTIVE_DEADLINE_MONO.set(Slot.of(min(limits)) if limits else EMPTY_SLOT)
 
 
-def timeout_row(common: Mapping[str, Any], *, elapsed_s: float,
-                candidate_timeout_s: float) -> dict[str, Any]:
+def timeout_row(common: Mapping[str, JsonTree], *, elapsed_s: float,
+                candidate_timeout_s: float) -> SweepRow:
     reason = (f"candidate_timeout_exceeded:{elapsed_s:.3f}s"
               f">{float(candidate_timeout_s):.3f}s")
     return {
@@ -693,22 +749,21 @@ def timeout_row(common: Mapping[str, Any], *, elapsed_s: float,
     }
 
 
-def build_candidate_case(parsed: CaseSpec, machine: Any,
-                         cand_p: ParallelSpec, part: Sequence[int]):
-    cand_case = replace(
-        parsed, machine=machine,
-        runtime=replace(parsed.runtime, parallel=cand_p,
-                        pp_layer_partition=tuple(part)))
-    memoize_normalized_case(cand_case)
-    return cand_case
+def build_candidate_case(parsed: CaseSpec, machine: Hardware,
+                         cand_p: ParallelSpec, part: Sequence[int]) -> CaseSpec:
+    rebound = rebind_sequence_parallel(parsed, cand_p)
+    return replace(
+        rebound, machine=machine,
+        runtime=replace(rebound.runtime, parallel=cand_p,
+                        pp_layer_partition=Slot.of(tuple(part)) if part else EMPTY_SLOT))
 
 
-def candidate_devices(raw: Mapping[str, Any], num_devices: int | None) -> int:
+def candidate_devices(raw: Mapping[str, JsonTree], num_devices: int | None) -> int:
     if num_devices is not None:
         return int(num_devices)
-    ext_dp = int(raw.get("external_dp", raw.get("external_data_parallel_size", 1)))
-    return max(1, int(raw.get("dp", 1)) * int(raw.get("tp", 1))
-               * int(raw.get("pp", 1)) * int(raw.get("pcp", 1)) * ext_dp)
+    ext_dp = _sweep_integer(raw.get("external_dp", raw.get("external_data_parallel_size", 1)))
+    return max(1, _sweep_integer(raw.get("dp", 1)) * _sweep_integer(raw.get("tp", 1))
+               * _sweep_integer(raw.get("pp", 1)) * _sweep_integer(raw.get("pcp", 1)) * ext_dp)
 
 
 def enumerate_case_candidates(
@@ -718,21 +773,42 @@ def enumerate_case_candidates(
     candidate_tps: Sequence[int] | None, ep_candidates: Sequence[int] | None,
     pp_candidates: Sequence[int] | None, pcp_candidates: Sequence[int] | None,
     dcp_candidates: Sequence[int] | None = None,
-    explicit: Sequence[Mapping[str, Any]] | None,
-) -> list[dict[str, Any]]:
+    explicit: Sequence[Mapping[str, JsonTree]] | None,
+) -> list[dict[str, PlainJsonValue]]:
     if explicit is not None:
-        return [dict(item) for item in explicit]
+        return [plain_json_object(normalize_json_object(item)) for item in explicit]
     devices = (int(num_devices) if num_devices is not None
                else len(parsed.machine.dies))
-    return enumerate_parallel_candidates(
+    return [dict(candidate) for candidate in enumerate_parallel_candidates(
         parsed, num_devices=devices, allow_dp=allow_dp, allow_ep=allow_ep,
         allow_pp=allow_pp, allow_pcp=allow_pcp, allow_dcp=allow_dcp,
         candidate_tps=candidate_tps, ep_candidates=ep_candidates,
         pp_candidates=pp_candidates, pcp_candidates=pcp_candidates,
-        dcp_candidates=dcp_candidates)
+        dcp_candidates=dcp_candidates)]
 
 
-def evaluate_candidate_worker(task: Mapping[str, Any]) -> dict[str, Any]:
+class SweepProbe(TypedDict):
+    phase: str
+    scope: str
+    context: int
+    q_tokens: int
+    emit_tokens: float
+    sla_ms: float
+    output_budget: int
+    max_sequences_per_dp: int
+
+
+class CandidateTask(TypedDict):
+    case_dict: JsonObject
+    raw_case: Mapping[str, JsonTree] | None
+    parallel_spec: JsonObject
+    num_devices: int
+    part: tuple[int, ...]
+    common: SweepRow
+    probe: SweepProbe
+
+
+def evaluate_candidate_worker(task: CandidateTask) -> SweepRow:
     """Pickle-safe worker evaluating one candidate from plain dict payloads."""
     started = time.monotonic()
     parsed = parse_case(task["case_dict"])
@@ -740,10 +816,10 @@ def evaluate_candidate_worker(task: Mapping[str, Any]) -> dict[str, Any]:
     cand_devices = int(task["num_devices"])
     part = tuple(task["part"] or ())
     common = dict(task["common"])
-    probe = dict(task["probe"])
-    raw_case = task.get("raw_case") if task.get("raw_case") is not None else parsed
+    probe = task["probe"]
+    source = task.get("raw_case")
+    raw_case = parsed if source is None else source
     machine = materialize_machine_for_devices(parsed, raw_case, cand_devices)
-    cand_case = build_candidate_case(parsed, machine, cand_p, part)
     from mindie_agent.sim.schema.common import UnmodeledCapabilityError
 
     try:
@@ -763,9 +839,8 @@ def evaluate_candidate_worker(task: Mapping[str, Any]) -> dict[str, Any]:
         return static_row(
             common, reason=str(static["reason"]), kind=str(static["kind"]),
             elapsed_ms=(time.monotonic() - started) * MS_PER_S)
-    ctx = EvaluationContext.create(cand_case)
     row = full_row(
-        parsed, cand_case, cand_p, common=common, ctx=ctx,
+        parsed, static["case"], cand_p, common=common,
         phase=probe["phase"], scope=probe["scope"], context=probe["context"],
         q_tokens=probe["q_tokens"], emit_tokens=probe["emit_tokens"],
         sla_ms=probe["sla_ms"], output_budget=probe["output_budget"],

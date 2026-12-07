@@ -65,7 +65,7 @@ from mindie_agent.remote.api import (
     TargetSpec,
     UncertainSubmissionError,
 )
-from mindie_agent.remote.artifact_stream import remote_read_bytes
+from mindie_agent.remote.artifact_stream import remote_read_bytes, validate_direct_read_path
 from mindie_agent.remote.media_image import render_image
 from mindie_agent.remote.ssh_pool import RpcConnectionPool, get_rpc_pool
 from mindie_agent.remote.target import (
@@ -223,6 +223,7 @@ def result_from_rpc_failure(op_id: str, resp: RpcResponse, default_code: str) ->
     elif code in (
         "path_policy_error",
         "path_escape",
+        "sensitive_path_blocked",
         "refuse_overwrite_symlink",
         "dangling_symlink",
         "prior_read_required",
@@ -233,6 +234,12 @@ def result_from_rpc_failure(op_id: str, resp: RpcResponse, default_code: str) ->
     else:
         exit_code = ExitCode.RUNTIME_ERROR
     eff_state, reconcile_cmd = _effect_state_for_failure(sub)
+    non_reportable_dep = code == "grep_dependency_unavailable"
+    remediation = (
+        "Install ripgrep (rg) on the remote host PATH, or search using `remote_bash` (`grep -rnE`)."
+        if non_reportable_dep
+        else None
+    )
     return ToolResult(
         outcome=outcome,
         op_id=op_id,
@@ -242,7 +249,8 @@ def result_from_rpc_failure(op_id: str, resp: RpcResponse, default_code: str) ->
         exit_code=exit_code,
         error_code=code,
         message=msg,
-        reportable=(exit_code is ExitCode.RUNTIME_ERROR),
+        remediation=remediation,
+        reportable=(exit_code is ExitCode.RUNTIME_ERROR) and not non_reportable_dep,
         effect_state=eff_state,
         original_error=msg,
         reconcile_command=reconcile_cmd,
@@ -297,7 +305,7 @@ def remote_read(
         op_id = span.op_id
         try:
             spec = resolve_target(req.target)
-            norm_path = validate_remote_path(req.path, root=spec.root, cwd=spec.cwd)
+            norm_path = validate_direct_read_path(req.path, root=spec.root, cwd=spec.cwd)
             rpc_pool = ensure_rpc_pool(pool)
             resp = rpc_pool.call_builtin(
                 spec,

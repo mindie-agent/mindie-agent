@@ -21,7 +21,7 @@
     ``standby_ready``; returns 1 on runtime capture failure and 2 on usage
     errors.
   * ``capture http {start|stop}`` is strictly single-shot (zero blind retries):
-    2xx -> status=completed (exit 0), pre-dispatch or non-2xx -> status=failed
+    2xx acknowledgement -> status=completed (exit 0), rejection -> status=failed
     (exit 1), post-dispatch timeout/drop -> status=unknown with
     ``request_dispatched=True, retry_forbidden=True`` (exit 11).
   * Target command arguments after ``--`` are passed verbatim without shell
@@ -41,9 +41,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import shlex
 import sys
-import urllib.parse
 import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -53,29 +53,41 @@ from mindie_agent.core.cli_kit import AgentArgumentParser, emit_raw_json
 from mindie_agent.core.net import sanitize_url
 from mindie_agent.core.outcome import Deadline, ExitCode, LockContentionError, normalize_exit_code
 
-from ..capture.cann_abi import SHIM_CACHE_MAX_ENTRIES
+from ..capture.cann_abi import SHIM_CACHE_MAX_ENTRIES, validate_shim_lru_max
 from ..capture.collect import (
+    _REDACTED_CREDENTIAL,
+    CAPTURE_CREDENTIAL_NAME,
     ProfileController,
     ProfileWindowInjection,
     _endpoint_parts,
     check_profile_window,
     post_profile_action,
     profile_window_from_serve_args,
+    redact_capture_text,
+)
+from ..capture.framework_capture import (
+    SERVING_CAPTURE_MODES,
+    run_serving_mode_matrix,
 )
 from ..capture.lease_receipt import (
     LEASE_USAGE_EXIT_CODE,
     LeaseReceiptError,
     add_lease_arguments,
     apply_lease_env,
+    emit_release_receipt,
     lease_receipt_metadata,
+    observe_capture_dies,
     parse_phy_id_list,
     resolve_lease_overlay,
+    validate_capture_lease,
+    verify_idle_dies,
 )
 from ..capture.native_capture import (
+    capture_preflight,
     capture_profile,
     prepare_standby_session,
     summarize_mspti_artifacts,
-    validate_capture_timeouts,
+    validate_capture_destination,
 )
 from ..capture.native_capture_shm import AICORE_METRICS_MAP
 from ..sources.events import ProfilerUsageError
@@ -91,6 +103,32 @@ _WIRE_TO_HTTP_ACTION = {
     "start_profile": "start",
     "stop_profile": "stop",
 }
+_WORKLOAD_CREDENTIAL_ARG = re.compile(
+    rf"(--{CAPTURE_CREDENTIAL_NAME}|authorization|bearer|basic)(?:([:=]\s*|\s+)(.*))?",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _redact_workload_command(command: Sequence[str]) -> list[str]:
+    public = []
+    redact_next = False
+    for arg in command:
+        credential = _WORKLOAD_CREDENTIAL_ARG.fullmatch(arg)
+        if redact_next:
+            public.append(_REDACTED_CREDENTIAL)
+            redact_next = arg.casefold() in {"bearer", "basic"}
+        elif credential is None:
+            public.append(redact_capture_text(arg))
+        else:
+            name, separator, value = credential.groups()
+            if separator is None or (
+                name.lower().endswith("authorization") and value.lower() in {"", "bearer", "basic"}
+            ):
+                public.append(arg)
+                redact_next = True
+            else:
+                public.append(f"{name}{separator}{_REDACTED_CREDENTIAL}")
+    return public
 
 
 def _http_cfg() -> Mapping[str, Any]:
@@ -128,6 +166,7 @@ def _build_http_capture_parser() -> argparse.ArgumentParser:
         help="single-shot HTTP request timeout in seconds",
     )
     parser.add_argument("--profile-dir", default=None, help="profile output directory (for stateful --receipt mode)")
+    parser.add_argument("--dry-run", action="store_true", help="validate the request without dispatching it")
     parser.add_argument("--receipt", default=None, help="optional stateful ProfileController receipt JSON path")
     parser.add_argument("--profiler-config", default=None, help="optional framework --profiler-config JSON")
     parser.add_argument("--output", "-o", default=None, help="write JSON receipt here (atomic)")
@@ -187,14 +226,19 @@ def _dispatch_receipt_action(
         raise ProfilerUsageError(f"cannot use receipt {receipt}: {exc}") from exc
 
 
-def _http_reconcile_main(argv: Sequence[str]) -> int:
+def build_http_reconcile_parser() -> argparse.ArgumentParser:
     parser = AgentArgumentParser(prog="mindie profiler capture http reconcile", allow_abbrev=False)
     parser.add_argument("--receipt", required=True, type=Path)
     parser.add_argument("--state", "--resolved-state", choices=("open", "closed", "failed"), required=True)
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--timeout-s", type=float, default=float(_http_cfg()["default_timeout_s"]))
     parser.add_argument("--output", "-o")
-    args = parser.parse_args(list(argv))
+    return parser
+
+
+def _http_reconcile_main(argv: Sequence[str]) -> int:
+    args = build_http_reconcile_parser().parse_args(list(argv))
+    _validate_http_timeout(args.timeout_s)
     if args.output and Path(args.output).resolve() == args.receipt.resolve():
         raise ProfilerUsageError("--receipt and --output must refer to distinct files")
     try:
@@ -212,13 +256,17 @@ def _http_reconcile_main(argv: Sequence[str]) -> int:
     ))
 
 
+def _validate_http_timeout(timeout_s: float) -> None:
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ProfilerUsageError("--timeout-s must be positive and finite")
+
+
 def _http_capture_main(argv: Sequence[str]) -> int:
     if argv and argv[0] == "reconcile":
         return _http_reconcile_main(argv[1:])
     cfg = _http_cfg()
     args = _build_http_capture_parser().parse_args(list(argv))
-    if not math.isfinite(args.timeout_s) or args.timeout_s <= 0:
-        raise ProfilerUsageError("--timeout-s must be a positive number")
+    _validate_http_timeout(args.timeout_s)
     if args.execution_id is not None and not args.execution_id.strip():
         raise ProfilerUsageError("--execution-id must be non-empty")
 
@@ -237,6 +285,22 @@ def _http_capture_main(argv: Sequence[str]) -> int:
         and receipt_path.resolve() == Path(args.output).expanduser().resolve()
     ):
         raise ProfilerUsageError("--receipt and --output must refer to distinct files")
+    if args.dry_run:
+        if endpoint_issues:
+            raise ProfilerUsageError(endpoint_issues[0]["message"])
+        if args.profiler_config is not None:
+            injection = profile_window_from_serve_args(
+                ["--profiler-config", args.profiler_config],
+                endpoint=base_endpoint, execution_id=execution_id, environ={},
+            )
+            window_check = check_profile_window(injection)
+            if not window_check["ok"]:
+                raise ProfilerUsageError(f"invalid profiler window: {window_check['issues']}")
+        return emit_report(
+            {"status": "dry_run", "action": short_action, "endpoint": sanitize_url(raw_endpoint),
+             "timeout_s": args.timeout_s, "executed": False,
+             "deferred_checks": ["target connectivity", "serving profiler state"]}, args.output,
+        )
     if endpoint_issues:
         raw_result = {
             "status": "failed", "sent": False, "request_id": uuid.uuid4().hex,
@@ -368,6 +432,7 @@ def build_capture_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--min-step-interval-us", type=float, default=50.0, help="minimum eager sync interval in us")
     parser.add_argument("--expected-workers", type=int, default=1, help="number of NPU workers to coordinate")
+    parser.add_argument("--required-hbm-mib", type=int, default=0, help="required free HBM on each selected die")
     parser.add_argument("--coordinated", action="store_true", default=None, help="force coordinated /dev/shm barrier")
     parser.add_argument(
         "--aicore-metrics",
@@ -385,10 +450,75 @@ def build_capture_parser() -> argparse.ArgumentParser:
         help="seconds for workload startup and worker readiness in launch or attach mode",
     )
     parser.add_argument("--capture-timeout-s", type=float, default=60.0)
-    parser.add_argument("--export-timeout-s", type=float, default=90.0)
+    parser.add_argument("--export-timeout-s", type=float,
+                        help="export budget in seconds (default: 90 for Deep, 0 for native Fast)")
     parser.add_argument("--cleanup-grace-s", type=float, default=10.0)
     parser.add_argument("--outer-timeout-s", type=float, default=None)
     parser.add_argument("--top", type=int, default=12, help="hotspot rows retained per worker")
+    parser.add_argument(
+        "--mode-matrix",
+        default=None,
+        help=(
+            "comma-separated serving capture modes to run sequentially "
+            f"(choices: {', '.join(SERVING_CAPTURE_MODES)}, full_decode_only)"
+        ),
+    )
+    parser.add_argument(
+        "--model-path",
+        default=None,
+        help="local model directory for --mode-matrix serving capture",
+    )
+    parser.add_argument(
+        "--load-format",
+        default="auto",
+        help="model weight load format for --mode-matrix serving capture (e.g. auto, dummy)",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=4,
+        help="serving decode batch size per --mode-matrix cell (default: 4)",
+    )
+    parser.add_argument(
+        "--seq-len",
+        type=int,
+        default=256,
+        help="serving prompt length in tokens per --mode-matrix cell (default: 256)",
+    )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=64,
+        help="decode tokens generated per profiled serving request (default: 64)",
+    )
+    parser.add_argument(
+        "--tp",
+        type=int,
+        default=None,
+        help="tensor parallel size for --mode-matrix (defaults to selected physical die count)",
+    )
+    parser.add_argument(
+        "--port-base",
+        type=int,
+        default=28600,
+        help="starting loopback TCP port for --mode-matrix serving cells (default: 28600)",
+    )
+    parser.add_argument(
+        "--ready-timeout-s",
+        type=float,
+        default=300.0,
+        help="serving startup readiness timeout in seconds for --mode-matrix (default: 300)",
+    )
+    parser.add_argument(
+        "--require-idle-dies",
+        action="store_true",
+        help="verify npu-smi info reports no running processes on target dies before launch",
+    )
+    parser.add_argument(
+        "--emit-release-receipt",
+        action="store_true",
+        help="write atomic npu_smi_release_receipt.json after capture confirming zero residual PIDs",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -453,6 +583,48 @@ CAPTURE_SHIM_LRU_MAX: int = 8
 
 
 
+def _capture_options(options: Mapping[str, Any] | None, allowed: set[str]) -> dict[str, Any]:
+    values = dict(options or {})
+    unknown = values.keys() - allowed
+    if unknown:
+        raise ProfilerUsageError(f"unknown capture options: {', '.join(sorted(unknown))}")
+    return values
+
+
+def _capture_toggle(options: Mapping[str, Any], name: str, *, default: bool) -> bool:
+    value = options.get(name, default)
+    if type(value) is not bool:
+        raise ProfilerUsageError(f"{name} must be a boolean")
+    return value
+
+
+def _native_preflight(
+    args: argparse.Namespace, command: list[str], env: Mapping[str, str], *, local: bool,
+) -> tuple[float, float]:
+    if args.prepare_session_id is not None and not args.output_dir:
+        raise ProfilerUsageError("--prepare-session requires --output-dir")
+    session_id = args.attach_session_id if args.attach_session_id is not None else args.prepare_session_id
+    if not command and session_id is None:
+        raise ProfilerUsageError("capture requires a launch command, --attach, or --prepare-session")
+    if args.required_hbm_mib < 0:
+        raise ProfilerUsageError("--required-hbm-mib must be nonnegative")
+    if local:
+        validate_capture_destination(args.shm_dir)
+        validate_capture_destination(args.cache_root)
+    return capture_preflight(
+        command=command, session_id=session_id, output_dir=args.output_dir, gear=args.gear,
+        cann_root=args.cann_root, expected_workers=args.expected_workers,
+        steps=(args.min_warmup_steps, args.steady_window_steps, args.target_capture_steps,
+               args.replays_per_step, args.top),
+        max_cv_pct=args.max_cv_pct, min_step_interval_us=args.min_step_interval_us,
+        lock_timeout_s=args.lock_timeout_s, warmup_timeout_s=args.warmup_timeout_s,
+        capture_timeout_s=args.capture_timeout_s,
+        export_timeout_s=90.0 if args.export_timeout_s is None else args.export_timeout_s,
+        cleanup_grace_s=args.cleanup_grace_s, outer_timeout_s=args.outer_timeout_s, env=env, local=local,
+        plan_backend=args.dry_run, reserve_fast_export=args.export_timeout_s is not None,
+    )
+
+
 def build_capture_command(
     mode: str,
     *,
@@ -461,13 +633,14 @@ def build_capture_command(
     endpoint: str | None = None,
     framework: str = "torch_npu",
     cards: int = 1,
-    devices: Sequence[int] | None = None,
+    devices: Sequence[int] | str | None = None,
     msprof_options: Mapping[str, Any] | None = None,
     native_cann9_options: Mapping[str, Any] | None = None,
     framework_options: Mapping[str, Any] | None = None,
     http_options: Mapping[str, Any] | None = None,
     timeouts: Mapping[str, float] | None = None,
     python_executable: str = "python3",
+    local: bool = False,
 ) -> dict[str, Any]:
     """[Cohesive-Pipeline] Build validated capture command plan for all 5 workflow capture modes (ISO-03 lazy)."""
     raw_mode = str(mode or "").strip().lower()
@@ -477,8 +650,10 @@ def build_capture_command(
             f"Unsupported capture mode {mode!r}; expected one of "
             "('msprof', 'framework_torch_npu', 'cann9_mspti_fast', 'cann9_aclprof_deep', 'online_http')"
         )
-    if cards < 1:
-        raise ValueError(f"cards must be >= 1, got {cards}")
+    if not 1 <= cards <= 32:
+        raise ValueError(f"cards must be in 1..32, got {cards}")
+    if local:
+        validate_capture_destination(output_dir)
 
     out_str = str(output_dir)
     if isinstance(command, str):
@@ -489,34 +664,50 @@ def build_capture_command(
         cmd_list = []
 
     env: dict[str, str] = {}
-    if devices:
-        env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(str(int(d)) for d in devices)
+    if devices is not None and not (isinstance(devices, (tuple, list)) and not devices):
+        die_ids = parse_phy_id_list(devices, field_name="devices")
+        if len(die_ids) < cards:
+            raise ProfilerUsageError("cards exceeds the selected physical dies")
+        env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(str(die_id) for die_id in die_ids)
 
-    t_cfg = dict(timeouts or {})
+    t_cfg = _capture_options(timeouts, {
+        "prep_s", "warmup_s", "capture_s", "export_s", "analyze_s",
+        "cleanup_grace_s", "grace_s", "outer_timeout_s",
+    })
     warmup_s = float(t_cfg.get("warmup_s", CAPTURE_DEFAULT_WARMUP_S))
     capture_s = float(t_cfg.get("capture_s", CAPTURE_DEFAULT_CAPTURE_S))
     export_s = float(t_cfg.get("export_s", CAPTURE_DEFAULT_EXPORT_S))
     grace_s = float(t_cfg.get("cleanup_grace_s", t_cfg.get("grace_s", CAPTURE_DEFAULT_GRACE_S)))
     outer_s = t_cfg.get("outer_timeout_s")
-    if outer_s is not None:
+    native = canonical in {"cann9_mspti_fast", "cann9_aclprof_deep"}
+    effective_outer_s = None
+    if not native:
+        minimum = warmup_s + capture_s + export_s + grace_s
+        effective_outer_s = minimum if outer_s is None else float(outer_s)
         Deadline.assert_budget_invariant(
-            float(outer_s),
-            (warmup_s, capture_s, export_s),
-            cleanup_grace_s=grace_s,
+            effective_outer_s, (warmup_s, capture_s, export_s), cleanup_grace_s=grace_s,
         )
-        effective_outer_s = float(outer_s)
-    else:
-        effective_outer_s = warmup_s + capture_s + export_s + grace_s
+    deferred_checks = ["target runtime and physical die admission"]
+    if not local:
+        deferred_checks.extend(("target executable", "target paths", "target environment"))
 
     if canonical == "msprof":
         if not cmd_list:
             raise ValueError("msprof capture mode requires a non-empty command")
-        m_opts = dict(msprof_options or {})
+        m_opts = _capture_options(msprof_options, {
+            "aic_metrics", "task_time", "hccl", "aicpu", "export_db", "start_step", "end_step",
+        })
+        if local:
+            from ..sources._host_exec import which_native
+
+            for executable in ("msprof", cmd_list[0]):
+                if which_native(executable) is None:
+                    raise ProfilerUsageError(f"capture executable is unavailable: {executable!r}")
         aic_metrics = str(m_opts.get("aic_metrics") or "PipeUtilization")
         task_time = str(m_opts.get("task_time") or "l1")
-        hccl_flag = "on" if bool(m_opts.get("hccl", True)) else "off"
-        aicpu_flag = "on" if bool(m_opts.get("aicpu", True)) else "off"
-        export_db = bool(m_opts.get("export_db", True))
+        hccl_flag = "on" if _capture_toggle(m_opts, "hccl", default=True) else "off"
+        aicpu_flag = "on" if _capture_toggle(m_opts, "aicpu", default=True) else "off"
+        export_db = _capture_toggle(m_opts, "export_db", default=True)
         app_cmd = shlex.join(cmd_list)
         argv = [
             "msprof",
@@ -548,18 +739,17 @@ def build_capture_command(
             "env": env,
             "output_dir": out_str,
             "outer_timeout_s": effective_outer_s,
+            "deferred_checks": deferred_checks,
             "plan": plan,
         }
 
     if canonical == "framework_torch_npu":
         from mindie_agent.profiler.capture.framework_capture import build_capture_plan
 
-        f_opts = dict(framework_options or {})
-        start_step = int(f_opts.get("start_step", 2))
-        end_step = int(f_opts.get("end_step", 5))
+        f_opts = _capture_options(framework_options, {"start_step", "end_step"})
+        start_step = f_opts.get("start_step", 2)
+        end_step = f_opts.get("end_step", 5)
         fw_name = str(framework or "torch_npu").strip().lower()
-        if fw_name not in ("torch_npu", "vllm", "xllm", "mindie-sd"):
-            fw_name = "torch_npu"
         plan = build_capture_plan(
             start_step,
             end_step,
@@ -575,7 +765,14 @@ def build_capture_command(
                 "MINDIE_PROFILE_SCHEDULE_JSON": json.dumps(plan["schedule"], separators=(",", ":")),
             }
         )
-        argv = cmd_list if cmd_list else [python_executable, "-m", 'mindie_agent.profiler', "doctor"]
+        if not cmd_list:
+            raise ProfilerUsageError("framework capture mode requires a non-empty command")
+        if local:
+            from ..sources._host_exec import which_native
+
+            if which_native(cmd_list[0]) is None:
+                raise ProfilerUsageError(f"capture executable is unavailable: {cmd_list[0]!r}")
+        argv = cmd_list
         return {
             "mode": canonical,
             "transport": "subprocess",
@@ -585,19 +782,25 @@ def build_capture_command(
             "env": env,
             "output_dir": out_str,
             "outer_timeout_s": effective_outer_s,
+            "deferred_checks": deferred_checks,
             "plan": plan,
         }
 
     if canonical in ("cann9_mspti_fast", "cann9_aclprof_deep"):
-        n_opts = dict(native_cann9_options or {})
+        n_opts = _capture_options(native_cann9_options, {
+            "gear", "attach_session_id", "prepare_session_id", "min_warmup_steps",
+            "steady_window_steps", "target_capture_steps", "max_cv_pct", "expected_workers",
+            "aicore_metrics", "shim_lru_max", "lock_timeout_s", "cann_root", "required_hbm_mib",
+            "replays_per_step", "require_zero_alloc_steps", "min_step_interval_us",
+            "terminate_after_capture", "coordinated",
+        })
         gear = str(n_opts.get("gear") or ("fast" if canonical == "cann9_mspti_fast" else "deep"))
         if gear not in {"fast", "deep", "l0", "l1", "l2"}:
             raise ValueError(f"unsupported capture gear {gear!r}")
-        attach_id = str(n_opts.get("attach_session_id") or "").strip() or None
-        if cmd_list and attach_id is not None:
-            raise ValueError(f"{canonical} accepts either a target command or attach_session_id")
-        if not cmd_list and attach_id is None:
-            raise ValueError(f"{canonical} requires either a target command or attach_session_id")
+        attach_id = n_opts.get("attach_session_id")
+        prepare_id = n_opts.get("prepare_session_id")
+        if attach_id is not None and prepare_id is not None:
+            raise ProfilerUsageError("capture modes --attach and --prepare-session conflict")
         argv = [
             python_executable,
             "-m",
@@ -625,21 +828,34 @@ def build_capture_command(
             str(warmup_s),
             "--capture-timeout-s",
             str(capture_s),
-            "--export-timeout-s",
-            str(export_s),
             "--cleanup-grace-s",
             str(grace_s),
-            "--outer-timeout-s",
-            str(effective_outer_s),
             "--shim-lru-max",
             str(int(n_opts.get("shim_lru_max", CAPTURE_SHIM_LRU_MAX))),
         ]
+        if "export_s" in t_cfg:
+            argv.extend(["--export-timeout-s", str(export_s)])
         if n_opts.get("lock_timeout_s") is not None:
             argv.extend(["--lock-timeout-s", str(n_opts["lock_timeout_s"])])
         if attach_id is not None:
-            argv.extend(["--attach", attach_id])
+            argv.extend(["--attach", str(attach_id)])
+        if prepare_id is not None:
+            argv.extend(["--prepare-session", str(prepare_id)])
+        for key in ("cann_root", "required_hbm_mib", "replays_per_step", "min_step_interval_us"):
+            if n_opts.get(key) is not None:
+                argv.extend(["--" + key.replace("_", "-"), str(n_opts[key])])
+        for key in ("coordinated", "terminate_after_capture"):
+            if _capture_toggle(n_opts, key, default=False):
+                argv.append("--" + key.replace("_", "-"))
+        if not _capture_toggle(n_opts, "require_zero_alloc_steps", default=True):
+            argv.append("--allow-alloc-churn")
+        if outer_s is not None:
+            argv.extend(["--outer-timeout-s", str(outer_s)])
         if cmd_list:
             argv.extend(["--", *cmd_list])
+        parsed = build_capture_parser().parse_args(argv[4:])
+        parsed.dry_run = True
+        effective_outer_s, _ = _native_preflight(parsed, cmd_list, env, local=local)
         return {
             "mode": canonical,
             "transport": "subprocess",
@@ -651,22 +867,27 @@ def build_capture_command(
             "env": env,
             "output_dir": out_str,
             "outer_timeout_s": effective_outer_s,
+            "deferred_checks": deferred_checks,
             "plan": None,
         }
 
     # online_http
-    h_opts = dict(http_options or {})
+    h_opts = _capture_options(http_options, {
+        "duration_s", "window_s", "endpoint", "timeout_s", "profile_dir", "receipt",
+        "execution_id", "profiler_config",
+    })
     duration = float(h_opts.get("duration_s", h_opts.get("window_s", capture_s)))
     if not math.isfinite(duration) or not 0 < duration <= capture_s:
         raise ValueError("online HTTP duration must be positive and within capture_s")
     h_opts["duration_s"] = duration
     resolved_endpoint = str(endpoint or h_opts.get("endpoint") or "").strip()
-    parsed = urllib.parse.urlsplit(resolved_endpoint)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    _, endpoint_issues = _endpoint_parts(resolved_endpoint)
+    if endpoint_issues:
         raise ValueError(
             f"online_http capture mode requires a valid http(s) endpoint URL, got {resolved_endpoint!r}"
         )
     base_ep = resolved_endpoint.rstrip("/")
+    profile_dir = str(h_opts.get("profile_dir", out_str))
     start_argv = [
         python_executable,
         "-m",
@@ -677,7 +898,7 @@ def build_capture_command(
         "--endpoint",
         base_ep,
         "--profile-dir",
-        out_str,
+        profile_dir,
     ]
     stop_argv = [
         python_executable,
@@ -689,8 +910,15 @@ def build_capture_command(
         "--endpoint",
         base_ep,
         "--profile-dir",
-        out_str,
+        profile_dir,
     ]
+    for key in ("timeout_s", "receipt", "execution_id", "profiler_config"):
+        if h_opts.get(key) is not None:
+            option = ["--" + key.replace("_", "-"), str(h_opts[key])]
+            start_argv.extend(option)
+            stop_argv.extend(option)
+    parsed_http = _build_http_capture_parser().parse_args(start_argv[5:])
+    _validate_http_timeout(parsed_http.timeout_s)
     return {
         "mode": canonical,
         "transport": "http",
@@ -702,26 +930,33 @@ def build_capture_command(
         "env": env,
         "output_dir": out_str,
         "outer_timeout_s": effective_outer_s,
+        "deferred_checks": deferred_checks,
         "http_options": h_opts,
         "plan": None,
     }
 
 
+def build_capture_summary_parser() -> argparse.ArgumentParser:
+    parser = AgentArgumentParser(prog="mindie profiler capture summarize", allow_abbrev=False)
+    parser.add_argument("--root", required=True)
+    parser.add_argument("--top", type=int, default=12)
+    parser.add_argument("--output", "-o")
+    return parser
+
+
 def main(argv: Sequence[str]) -> int:
     raw = list(argv)
     if raw and raw[0] == "summarize":
-        parser = AgentArgumentParser(prog="mindie profiler capture summarize", allow_abbrev=False)
-        parser.add_argument("--root", required=True)
-        parser.add_argument("--top", type=int, default=12)
-        args = parser.parse_args(raw[1:])
+        args = build_capture_summary_parser().parse_args(raw[1:])
         if args.top < 1:
             raise ProfilerUsageError("--top must be positive")
-        return emit_report(summarize_mspti_artifacts(args.root, top_n=args.top), None)
+        report = summarize_mspti_artifacts(args.root, top_n=args.top)
+        emit_report(report, args.output)
+        return 0 if report.get("ok") is True else 1
     if raw and raw[0] == "http":
         return _http_capture_main(raw[1:])
     args = build_capture_parser().parse_args(raw)
-    if args.shim_lru_max < 1:
-        raise ProfilerUsageError("--shim-lru-max must be a positive integer")
+    validate_shim_lru_max(args.shim_lru_max)
     try:
         lease_overlay = resolve_lease_overlay(args)
         if lease_overlay is None and args.allowed_phy_ids is not None:
@@ -736,23 +971,62 @@ def main(argv: Sequence[str]) -> int:
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
 
-    if args.dry_run:
-        if args.prepare_session_id and cmd:
-            raise ProfilerUsageError("--prepare-session does not accept a target command")
-        if args.attach_session_id and cmd:
-            raise ProfilerUsageError("--attach cannot be combined with a target command")
-        outer_s, export_s = validate_capture_timeouts(
-            gear=args.gear,
-            warmup_timeout_s=args.warmup_timeout_s,
-            capture_timeout_s=args.capture_timeout_s,
-            export_timeout_s=args.export_timeout_s,
-            cleanup_grace_s=args.cleanup_grace_s,
-            outer_timeout_s=args.outer_timeout_s,
+    if args.mode_matrix is not None:
+        if not args.model_path:
+            raise ProfilerUsageError("--mode-matrix requires --model-path")
+        if not args.output_dir:
+            raise ProfilerUsageError("--mode-matrix requires --output-dir")
+        raw_dies = (
+            extra_env.get("ASCEND_RT_VISIBLE_DEVICES")
+            or args.allowed_phy_ids
+            or args.devices
         )
+        if not raw_dies:
+            import os
+
+            raw_dies = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+        if not raw_dies:
+            raise ProfilerUsageError(
+                "--mode-matrix requires explicit physical dies via --devices, --allowed-phy-ids, or ASCEND_RT_VISIBLE_DEVICES"
+            )
+        dies = parse_phy_id_list(raw_dies, field_name="--devices")
+        tp = len(dies) if args.tp is None else int(args.tp)
+        matrix_report = run_serving_mode_matrix(
+            args.mode_matrix,
+            model_path=args.model_path,
+            output_dir=args.output_dir,
+            devices=dies,
+            tp=tp,
+            batch_size=args.batch_size,
+            seq_len=args.seq_len,
+            max_tokens=args.max_tokens,
+            load_format=args.load_format,
+            require_idle_dies=bool(args.require_idle_dies),
+            emit_release_receipt=bool(args.emit_release_receipt),
+            ready_timeout_s=args.ready_timeout_s,
+            capture_timeout_s=args.capture_timeout_s,
+            dry_run=bool(args.dry_run),
+            port_base=args.port_base,
+        )
+        if args.dry_run:
+            matrix_report = {
+                **matrix_report,
+                "status": "dry_run",
+                "dry_run": True,
+                "executed": False,
+                "require_idle_dies": bool(args.require_idle_dies),
+                "emit_release_receipt": bool(args.emit_release_receipt),
+            }
+        emit_report(matrix_report, args.output)
+        return 0 if matrix_report.get("status") in {"ok", "dry_run"} else 1
+
+    outer_s, export_s = _native_preflight(args, cmd, extra_env, local=True)
+
+    if args.dry_run:
         mode = (
             "prepare_session"
             if args.prepare_session_id
-            else ("attach" if args.attach_session_id else ("launch" if cmd else "plan_only"))
+            else ("attach" if args.attach_session_id else "launch")
         )
         plan_payload: dict[str, Any] = {
             "ok": True,
@@ -762,7 +1036,15 @@ def main(argv: Sequence[str]) -> int:
             "mode": mode,
             "gear": args.gear,
             "expected_workers": args.expected_workers,
-            "command": cmd,
+            "shim_lru_max": args.shim_lru_max,
+            "max_cv_pct": args.max_cv_pct,
+            "min_warmup_steps": args.min_warmup_steps,
+            "steady_window_steps": args.steady_window_steps,
+            "target_capture_steps": args.target_capture_steps,
+            "require_idle_dies": bool(args.require_idle_dies),
+            "emit_release_receipt": bool(args.emit_release_receipt),
+            "session_id": args.attach_session_id or args.prepare_session_id,
+            "command": _redact_workload_command(cmd),
             "timeouts": {
                 "warmup_timeout_s": args.warmup_timeout_s,
                 "capture_timeout_s": args.capture_timeout_s,
@@ -770,21 +1052,17 @@ def main(argv: Sequence[str]) -> int:
                 "cleanup_grace_s": args.cleanup_grace_s,
                 "outer_timeout_s": outer_s,
             },
-            "remote_python_check_skipped": True,
-            "note": (
-                "Dry-run validated locally without SSH, remote Python version checks, or NPU device capture."
-            ),
+            "deferred_checks": ["physical die admission", "capture runtime availability"],
         }
         if lease_overlay is not None:
+            validate_capture_lease(lease_overlay, extra_env, args.expected_workers, planning=True)
             plan_payload["lease"] = lease_receipt_metadata(lease_overlay)
-        emit_raw_json(dict(sorted(plan_payload.items())))
-        return 0
+        return emit_report(plan_payload, args.output)
 
     if args.prepare_session_id:
-        if cmd:
-            raise ProfilerUsageError("--prepare-session does not accept a target command")
-        if not args.output_dir:
-            raise ProfilerUsageError("--prepare-session requires --output-dir")
+        dies = validate_capture_lease(lease_overlay, extra_env, args.expected_workers)
+        observe_capture_dies(dies, Deadline.from_timeout(outer_s, cleanup_grace_s=0.0),
+                             required_hbm_mib=args.required_hbm_mib)
         payload = prepare_standby_session(
             args.prepare_session_id,
             output_dir=args.output_dir,
@@ -812,48 +1090,85 @@ def main(argv: Sequence[str]) -> int:
             emit_raw_json(dict(sorted(payload.items())), indent=2)
         return 0
 
-    if args.attach_session_id and cmd:
-        raise ProfilerUsageError("--attach cannot be combined with a target command")
-    if not args.attach_session_id and not cmd:
-        raise ProfilerUsageError(
-            "capture requires either '-- <command...>' (launch mode), '--attach <id>', or '--prepare-session <id>'"
+    guard_dies: tuple[int, ...] = ()
+    if args.require_idle_dies or args.emit_release_receipt:
+        import os
+
+        raw_guard = (
+            extra_env.get("ASCEND_RT_VISIBLE_DEVICES")
+            or args.allowed_phy_ids
+            or args.devices
+            or os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
+        )
+        if not raw_guard:
+            raise ProfilerUsageError(
+                "--require-idle-dies and --emit-release-receipt require physical die IDs "
+                "via --devices, --allowed-phy-ids, or ASCEND_RT_VISIBLE_DEVICES"
+            )
+        guard_dies = parse_phy_id_list(raw_guard, field_name="--devices")
+    if args.require_idle_dies:
+        precheck_out = Path(args.output_dir) / "npu_smi_precheck.txt" if args.output_dir else None
+        precheck_json = Path(args.output_dir) / "npu_smi_precheck_receipt.json" if args.output_dir else None
+        verify_idle_dies(
+            guard_dies,
+            Deadline.from_timeout(min(45.0, outer_s), cleanup_grace_s=0.0),
+            required_hbm_mib=args.required_hbm_mib,
+            precheck_output=precheck_out,
+            receipt_output=precheck_json,
         )
 
-    report = capture_profile(
-        command=cmd if cmd else None,
-        attach_session_id=args.attach_session_id,
-        output_dir=args.output_dir,
-        output=None if lease_overlay is not None else args.output,
-        gear=args.gear,
-        cann_root=args.cann_root,
-        shm_dir=args.shm_dir,
-        cache_root=args.cache_root,
-        shim_lru_max=args.shim_lru_max,
-        lock_timeout_s=args.lock_timeout_s,
-        framework=args.framework,
-        min_warmup_steps=args.min_warmup_steps,
-        steady_window_steps=args.steady_window_steps,
-        target_capture_steps=args.target_capture_steps,
-        max_cv_pct=args.max_cv_pct,
-        replays_per_step=args.replays_per_step,
-        require_zero_alloc_steps=bool(args.require_zero_alloc_steps),
-        min_step_interval_us=args.min_step_interval_us,
-        expected_workers=args.expected_workers,
-        coordinated=args.coordinated,
-        aicore_metrics=args.aicore_metrics,
-        terminate_after_capture=bool(args.terminate_after_capture),
-        warmup_timeout_s=args.warmup_timeout_s,
-        capture_timeout_s=args.capture_timeout_s,
-        export_timeout_s=args.export_timeout_s,
-        cleanup_grace_s=args.cleanup_grace_s,
-        outer_timeout_s=args.outer_timeout_s,
-        top_n=args.top,
-        extra_env=extra_env or None,
-    )
+    release_receipt_dict: dict[str, Any] | None = None
+    try:
+        report = capture_profile(
+            command=cmd if cmd else None,
+            attach_session_id=args.attach_session_id,
+            output_dir=args.output_dir,
+            output=None if (lease_overlay is not None or args.emit_release_receipt) else args.output,
+            gear=args.gear,
+            cann_root=args.cann_root,
+            shm_dir=args.shm_dir,
+            cache_root=args.cache_root,
+            shim_lru_max=args.shim_lru_max,
+            lock_timeout_s=args.lock_timeout_s,
+            framework=args.framework,
+            min_warmup_steps=args.min_warmup_steps,
+            steady_window_steps=args.steady_window_steps,
+            target_capture_steps=args.target_capture_steps,
+            max_cv_pct=args.max_cv_pct,
+            replays_per_step=args.replays_per_step,
+            require_zero_alloc_steps=bool(args.require_zero_alloc_steps),
+            min_step_interval_us=args.min_step_interval_us,
+            expected_workers=args.expected_workers,
+            coordinated=args.coordinated,
+            aicore_metrics=args.aicore_metrics,
+            terminate_after_capture=bool(args.terminate_after_capture),
+            warmup_timeout_s=args.warmup_timeout_s,
+            capture_timeout_s=args.capture_timeout_s,
+            export_timeout_s=90.0 if args.export_timeout_s is None else args.export_timeout_s,
+            cleanup_grace_s=args.cleanup_grace_s,
+            outer_timeout_s=args.outer_timeout_s,
+            top_n=args.top,
+            extra_env=extra_env or None,
+            lease_overlay=lease_overlay,
+            required_hbm_mib=args.required_hbm_mib,
+            reserve_fast_export=args.export_timeout_s is not None,
+        )
+    finally:
+        if args.emit_release_receipt:
+            receipt_root = Path(args.output_dir) if args.output_dir else Path.cwd()
+            receipt_root.mkdir(parents=True, exist_ok=True)
+            release_receipt_dict = emit_release_receipt(
+                guard_dies,
+                Deadline.from_timeout(45.0, cleanup_grace_s=0.0),
+                output_path=receipt_root / "npu_smi_release_receipt.json",
+                raw_output_path=receipt_root / "npu_smi_after.txt",
+            ).to_dict()
     if lease_overlay is not None:
         report["lease"] = lease_receipt_metadata(lease_overlay)
-        if args.output:
-            write_json_report(report, args.output)
+    if release_receipt_dict is not None:
+        report["release_receipt"] = release_receipt_dict
+    if (lease_overlay is not None or release_receipt_dict is not None) and args.output:
+        write_json_report(report, args.output)
     if args.output:
         summary: dict[str, Any] = {
             "output": args.output,

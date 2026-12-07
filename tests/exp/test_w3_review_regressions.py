@@ -187,7 +187,7 @@ def test_w3_exp_layering_and_structural_screen_result_decoupling(tmp_path: Path)
         l.validate_screen_result_payload(replace(bridge_obj, schema_version="sim-screen-result/99"))
 
     # JSON inputs can reach the coercion boundary with states the typed constructor rejects.
-    with pytest.raises(ValueError, match="pending"):
+    with pytest.raises(ValueError, match="infra error must stay pending"):
         l.validate_screen_result_payload({
             "schema_version": "sim-screen-result/1",
             "candidates": [{
@@ -196,9 +196,8 @@ def test_w3_exp_layering_and_structural_screen_result_decoupling(tmp_path: Path)
             }],
         })
 
-    bad_nan = replace(bridge_obj, candidates=(replace(bridge_obj.candidates[0], predicted_metric=float("nan")),))
     with pytest.raises(ValueError, match="finite"):
-        l.validate_screen_result_payload(bad_nan)
+        replace(bridge_obj.candidates[0], predicted_metric=float("nan"))
 
     # 3. Ledger import still accepts live SimScreenResult seamlessly.
     ledger = l.ExperimentLedger(tmp_path / "exp-decoupled.sqlite3")
@@ -286,7 +285,7 @@ def test_rc1_patrol_001_infra_failed_record_preserves_screened_out_state(tmp_pat
     )
     assert after_zero.decision == "screened_out"
 
-    # Only a real completed measurement with valid trials promotes the candidate to measured.
+    # An unrelated completed record cannot overwrite the proved OOM state.
     real_rec = ledger.record_experiment(
         "rc1-guard",
         exp_id="exp-real-measured",
@@ -299,8 +298,8 @@ def test_rc1_patrol_001_infra_failed_record_preserves_screened_out_state(tmp_pat
             TrialMeasurement(2, "BA", 100.0, 122.0),
         ),
     )
-    assert real_rec.record.screen_state == "measured"
-    assert ledger.get_campaign_status("rc1-guard").screened_out_candidates == 0
+    assert real_rec.record.screen_state == "screened_out"
+    assert ledger.get_campaign_status("rc1-guard").screened_out_candidates == 1
 
 
 @pytest.mark.tier1

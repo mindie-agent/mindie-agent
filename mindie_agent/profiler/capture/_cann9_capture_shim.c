@@ -312,10 +312,15 @@ static void start_capture_locked(MindieWorkerSlot *slot, aclrtStream stream) {
 static void stop_capture_backend_locked(MindieWorkerSlot *slot) {
     slot->capture_end_mono_ns = mono_ns();
     if (is_mspti_gear(g_shm->header.gear)) {
-        uint64_t ts_end = 0ULL, entry_recs = __atomic_load_n(&slot->mspti_records_captured, __ATOMIC_ACQUIRE);
+        uint64_t entry_recs = __atomic_load_n(&slot->mspti_records_captured, __ATOMIC_ACQUIRE);
         uint64_t prev_recs = entry_recs;
-        if (p_msptiGetTimestamp) p_msptiGetTimestamp(&ts_end);
-        __atomic_store_n(&g_mspti_win_end_ts, ts_end > 0ULL ? ts_end : (UINT64_MAX - 1ULL), __ATOMIC_RELEASE);
+        /* Device/stream sync has already completed in stop_capture_locked.
+         * Keep the upper timestamp bound open (0) during disable+flush so minor
+         * device-vs-host MSPTI clock skew (~1 ms on CANN 9.3) never drops in-window
+         * kernels, and disable MSPTI activities BEFORE clearing g_mspti_win_start_ts
+         * because CANN 9.3 libmspti delivers buffered records on msptiActivityDisable(). */
+        __atomic_store_n(&g_mspti_win_end_ts, 0ULL, __ATOMIC_RELEASE);
+        disable_mspti_activities_keep_window_locked();
         for (int tick = 0; tick < 20; ++tick) {
             if (p_msptiActivityFlushAll) p_msptiActivityFlushAll(1U);
             uint64_t cur_recs = __atomic_load_n(&slot->mspti_records_captured, __ATOMIC_ACQUIRE);
@@ -334,6 +339,7 @@ static void stop_capture_backend_locked(MindieWorkerSlot *slot) {
         slot->mspti_records_dropped = (uint64_t)dropped +
             __atomic_load_n(&g_pool_exhausted_requests, __ATOMIC_RELAXED);
         write_gear1_worker_json(g_shm->header.output_dir, (int)g_pid, g_seen_generation, slot);
+        disarm_mspti_activities_locked();
         __atomic_store_n(&slot->worker_state, slot->last_error_code == 0 ? WORKER_DONE : WORKER_ERROR, __ATOMIC_RELEASE);
         return;
     }
@@ -437,8 +443,16 @@ static void check_phase_transition_locked(MindieWorkerSlot *slot, aclrtStream st
         if (state == WORKER_CAPTURING) {
             finalize_pending_replay_locked(slot);
             stop_capture_locked(slot, stream);
-        } else if (phase == PHASE_STANDBY && (state == WORKER_WARMUP || state == WORKER_GATE_READY)) {
-            __atomic_store_n(&slot->worker_state, WORKER_IDLE, __ATOMIC_RELEASE);
+        } else {
+            if (phase == PHASE_STANDBY && (state == WORKER_WARMUP || state == WORKER_GATE_READY)) {
+                __atomic_store_n(&slot->worker_state, WORKER_IDLE, __ATOMIC_RELEASE);
+            }
+            if ((phase == PHASE_STOP_NOW || phase == PHASE_SHUTDOWN) &&
+                (g_mspti_activity_armed || g_mspti_sub || g_mspti_enabled_kind_count > 0U)) {
+                enter_shim_runtime();
+                disarm_mspti_activities_locked();
+                leave_shim_runtime();
+            }
         }
     } else if (phase == PHASE_START_NOW && g_group_replay_idx == 0U &&
                (state == WORKER_IDLE || state == WORKER_WARMUP || state == WORKER_GATE_READY)) {
@@ -455,7 +469,7 @@ static void stop_phase_watcher(void) {
     pthread_t watcher = g_watcher;
     g_watcher_started = 0;
     pthread_mutex_unlock(&g_lock);
-    if (watcher_started) {
+    if (watcher_started && !pthread_equal(pthread_self(), watcher)) {
         int rc = pthread_join(watcher, NULL);
         if (rc != 0) {
             fprintf(stderr, "mindie capture: pthread_join for phase watcher failed rc=%d\n", rc);
@@ -880,6 +894,44 @@ DEFINE_SYNC_HOOK(aclrtStreamWaitEvent, (aclrtStream stream, aclrtEvent event),
                  (stream, event), account_event_dependency(stream))
 #undef DEFINE_SYNC_HOOK
 
+typedef aclError (*fn_aclFinalize_t)(void);
+static fn_aclFinalize_t next_aclFinalize;
+
+aclError aclFinalize(void);
+__attribute__((visibility("default"))) aclError aclFinalize(void) {
+    fn_aclFinalize_t next = __atomic_load_n(&next_aclFinalize, __ATOMIC_ACQUIRE);
+    if (!next) {
+        next = (fn_aclFinalize_t)dlsym(RTLD_NEXT, "aclFinalize");
+        if (!next) {
+            const char *acl_so = getenv("MINDIE_CAPTURE_LIBASCENDCL");
+            void *h = dlopen((acl_so && acl_so[0]) ? acl_so : "libascendcl.so", RTLD_LAZY | RTLD_NOLOAD);
+            if (h) {
+                next = (fn_aclFinalize_t)dlsym(h, "aclFinalize");
+                dlclose(h);
+            }
+        }
+        if (!next) return -1;
+        __atomic_store_n(&next_aclFinalize, next, __ATOMIC_RELEASE);
+    }
+    if ((g_shm || g_mspti_activity_armed || g_mspti_sub || g_mspti_enabled_kind_count > 0U) &&
+        !g_in_shim_runtime) {
+        stop_phase_watcher();
+        pthread_mutex_lock(&g_lock);
+        enter_shim_runtime();
+        if (g_shm && g_slot_idx >= 0) {
+            MindieWorkerSlot *slot = &g_shm->slots[g_slot_idx];
+            if (slot->pid == (int32_t)g_pid && __atomic_load_n(&g_capturing, __ATOMIC_ACQUIRE)) {
+                finalize_pending_replay_locked(slot);
+                stop_capture_locked(slot, NULL);
+            }
+        }
+        disarm_mspti_activities_locked();
+        leave_shim_runtime();
+        pthread_mutex_unlock(&g_lock);
+    }
+    return next();
+}
+
 static void install_acl_hooks(void) {
     fn_aclrtGetFunction_t get_fn = (fn_aclrtGetFunction_t)dlsym(RTLD_DEFAULT, "aclrtApiInjectionGetFunc");
     fn_aclrtSetFunction_t set_fn = (fn_aclrtSetFunction_t)dlsym(RTLD_DEFAULT, "aclrtApiInjectionSetFunc");
@@ -952,6 +1004,7 @@ static void on_fork_child(void) {
     g_pending_multi_stream = g_post_replay_sync_budget = g_replays_in_flight = 0U;
     g_pending_replay_stream = NULL;
     g_capturing = g_step_ring_count = g_step_ring_pos = g_mspti_activity_armed = 0U;
+    g_mspti_enabled_kind_count = 0U;
     g_interval_count = g_interval_overflow = g_agg_overflow = 0U;
     g_agg_dropped_records = 0ULL;
     g_prof_worker_dir[0] = '\0';
@@ -995,27 +1048,32 @@ static void mindie_cann9_shim_init(void) {
 __attribute__((destructor))
 static void mindie_cann9_shim_fini(void) {
     stop_phase_watcher();
-    if (g_shm && g_slot_idx >= 0) {
+    if (g_shm || g_mspti_activity_armed || g_mspti_sub || g_mspti_enabled_kind_count > 0U) {
         pthread_mutex_lock(&g_lock);
-        MindieWorkerSlot *slot = &g_shm->slots[g_slot_idx];
-        if (slot->pid == (int32_t)g_pid) {
-            if (__atomic_load_n(&g_capturing, __ATOMIC_ACQUIRE)) {
-                finalize_pending_replay_locked(slot);
-                stop_capture_locked(slot, NULL);
-            } else {
-                uint64_t gen = __atomic_load_n(&g_shm->header.generation, __ATOMIC_ACQUIRE);
-                uint32_t st = __atomic_load_n(&slot->worker_state, __ATOMIC_ACQUIRE);
-                uint32_t ph = __atomic_load_n(&g_shm->header.desired_phase, __ATOMIC_ACQUIRE);
-                if (slot->acked_generation == gen &&
-                    (st == WORKER_WARMUP || st == WORKER_GATE_READY) &&
-                    (ph == PHASE_ARMED || ph == PHASE_START_NOW)) {
-                    slot->last_error_code = -109;
-                    snprintf(slot->error_msg, sizeof(slot->error_msg),
-                             "worker pid=%d exited before capture window started", (int)g_pid);
-                    __atomic_store_n(&slot->worker_state, WORKER_ERROR, __ATOMIC_RELEASE);
+        enter_shim_runtime();
+        if (g_shm && g_slot_idx >= 0) {
+            MindieWorkerSlot *slot = &g_shm->slots[g_slot_idx];
+            if (slot->pid == (int32_t)g_pid) {
+                if (__atomic_load_n(&g_capturing, __ATOMIC_ACQUIRE)) {
+                    finalize_pending_replay_locked(slot);
+                    stop_capture_locked(slot, NULL);
+                } else {
+                    uint64_t gen = __atomic_load_n(&g_shm->header.generation, __ATOMIC_ACQUIRE);
+                    uint32_t st = __atomic_load_n(&slot->worker_state, __ATOMIC_ACQUIRE);
+                    uint32_t ph = __atomic_load_n(&g_shm->header.desired_phase, __ATOMIC_ACQUIRE);
+                    if (slot->acked_generation == gen &&
+                        (st == WORKER_WARMUP || st == WORKER_GATE_READY) &&
+                        (ph == PHASE_ARMED || ph == PHASE_START_NOW)) {
+                        slot->last_error_code = -109;
+                        snprintf(slot->error_msg, sizeof(slot->error_msg),
+                                 "worker pid=%d exited before capture window started", (int)g_pid);
+                        __atomic_store_n(&slot->worker_state, WORKER_ERROR, __ATOMIC_RELEASE);
+                    }
                 }
             }
         }
+        disarm_mspti_activities_locked();
+        leave_shim_runtime();
         pthread_mutex_unlock(&g_lock);
     }
     if (g_shm) { munmap(g_shm, sizeof(MindieCaptureShm)); g_shm = NULL; }

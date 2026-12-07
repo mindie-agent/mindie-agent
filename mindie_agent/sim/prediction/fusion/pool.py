@@ -10,7 +10,7 @@
 
 """Private recipe-book overlays and real shared-pool prefetch programs.
 
-[Role] Clone a ``RecipeBook`` so a trial owns its registry, register one
+[Role] Clone a ``ExecutionPrograms`` so a trial owns its registry, register one
   occurrence-scoped recipe, and run the prefetch/release pair that acquires the
   declared L1 pool at copy start and frees it only after both the producer copy
   and the consumer have retired.
@@ -37,42 +37,51 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
 import re
 import weakref
-from typing import Any
+from collections.abc import Iterable, Mapping, Sequence
+from copy import copy
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeVar, runtime_checkable
 
-from mindie_agent.sim.prediction.engine import Allocation
+from mindie_agent.sim.prediction.engine import Allocation, Engine, Event
 from mindie_agent.sim.prediction.execution.weight_prefetch import PREFETCH_TASK_PRIORITY
-from mindie_agent.sim.prediction.program import RecipeBook
+from mindie_agent.sim.prediction.frontend.leaf_replay import LeafReplayPrograms
+from mindie_agent.sim.prediction.program.recipes import ExecutionPrograms, RecipeBinding
+from mindie_agent.sim.prediction.runtime.stage import ProgramRuntime
+
+ReplayProgramBook: TypeAlias = ExecutionPrograms | LeafReplayPrograms
+_Book = TypeVar("_Book", bound=ReplayProgramBook)
+_PoolInput = TypeVar("_PoolInput")
 
 
-def clone_book(book: RecipeBook) -> RecipeBook:
+def clone_book(book: _Book) -> _Book:
     """A private overlay: dictionaries/frozensets are copied, recipes are shared."""
-    clone = object.__new__(RecipeBook)
-    clone.__dict__.update(book.__dict__)
+    if isinstance(book, LeafReplayPrograms):
+        replay = copy(book)
+        replay.programs = clone_book(book.program_book)
+        return replay
+    clone = copy(book)
     clone.recipes = dict(book.recipes)
     clone.families = dict(book.families)
     clone.programs = dict(book.programs)
     clone._explicit_recipes = frozenset(book._explicit_recipes)
     clone._caller_recipes = frozenset(book._caller_recipes)
-    clone._caller_programs = frozenset(getattr(book, "_caller_programs", ()))
+    clone._caller_programs = frozenset(book._caller_programs)
     clone._explicit_families = frozenset(book._explicit_families)
-    clone._family_kinds = dict(getattr(book, "_family_kinds", {}))
     clone._select_id_cache = {}
     clone._expand_id_cache = {}
-    clone._governed_recipes = {}
     clone._prev_expand = None
     return clone
 
 
-def register_recipe(book: RecipeBook, recipe_id: str, recipe) -> RecipeBook:
+def register_recipe(book: _Book, recipe_id: str, recipe: RecipeBinding) -> _Book:
     """Return a clone with one recipe registered; never edit the input book."""
     clone = clone_book(book)
-    clone.recipes[recipe_id] = recipe
-    clone._explicit_recipes = frozenset(set(clone._explicit_recipes) | {recipe_id})
-    clone._caller_recipes = frozenset(set(clone._caller_recipes) | {recipe_id})
+    programs = clone.program_book if isinstance(clone, LeafReplayPrograms) else clone
+    programs.recipes[recipe_id] = recipe
+    programs._explicit_recipes = programs._explicit_recipes | {recipe_id}
+    programs._caller_recipes = programs._caller_recipes | {recipe_id}
     return clone
 
 
@@ -83,7 +92,11 @@ _CANONICAL_COPY_PREFIX = "prefetch_W_"
 _CANONICAL_RELEASE_PREFIX = "release_W_"
 
 
-def lease_identity(scope: str, name: str = "") -> tuple:
+_LeaseIdentity = tuple[str, int | None, int | None, int | None]
+_LeaseKey = tuple[str, str, str, int | None, int | None, int | None]
+
+
+def lease_identity(scope: str, name: str = "") -> _LeaseIdentity:
     """Exact physical lease identity: pool scope + replica/stage + iteration.
 
     Canonical programs run several replicas/stages on one shared ``Engine``;
@@ -141,11 +154,24 @@ def release_invocation_token(name: str = "") -> str:
     return text or "lease"
 
 
+@runtime_checkable
+class _EventHandle(Protocol):
+    @property
+    def sequence(self) -> int | str | None: ...
+
+
+def _handle_sequence(handle: _EventHandle | None) -> int | str | None:
+    match handle:
+        case _EventHandle(sequence=sequence):
+            return sequence
+    return None
+
+
 @dataclass
 class _Grant:
     """One generation-scoped pool capability and its true lifetime."""
     grant_id: str
-    key: tuple
+    key: _LeaseKey
     allocation: Allocation
     release_scheduled: bool = False
     retired: bool = False
@@ -166,10 +192,10 @@ class _Grants:
     __slots__ = ("active_by_key", "by_id", "capabilities", "copy_handles",
                  "token_live")
 
-    def __init__(self):
-        self.active_by_key: dict[tuple, _Grant] = {}
+    def __init__(self) -> None:
+        self.active_by_key: dict[_LeaseKey, _Grant] = {}
         self.by_id: dict[str, _Grant] = {}
-        self.capabilities: dict[tuple[str, object], str] = {}
+        self.capabilities: dict[tuple[str, str | int], str] = {}
         # Every copy event sequence is recorded, even a zero-byte copy that
         # acquired no grant, so a release cannot mistake it for a plain wait
         # dependency and fall back to a textual key.
@@ -195,31 +221,23 @@ class PoolHolder:
     never reached release.
     """
 
-    def __init__(self, lease_id: str = "lease"):
+    def __init__(self, lease_id: str = "lease") -> None:
         self.lease_id = str(lease_id)
-        self._leases: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-        self._fallback: dict[int, tuple[object, _Grants]] = {}
+        self._leases: weakref.WeakKeyDictionary[ProgramRuntime, _Grants] = weakref.WeakKeyDictionary()
         self.generation = 0
 
-    def _bucket(self, engine: Any) -> _Grants:
-        try:
-            grants = self._leases.get(engine)
-            if grants is None:
-                grants = _Grants()
-                self._leases[engine] = grants
-            return grants
-        except TypeError:  # pragma: no cover - Engine is weak-referenceable
-            entry = self._fallback.get(id(engine))
-            if entry is None or entry[0] is not engine:
-                entry = (engine, _Grants())
-                self._fallback[id(engine)] = entry
-            return entry[1]
+    def _bucket(self, engine: ProgramRuntime) -> _Grants:
+        grants = self._leases.get(engine)
+        if grants is None:
+            grants = _Grants()
+            self._leases[engine] = grants
+        return grants
 
     @staticmethod
-    def _key_text(key: tuple) -> str:
+    def _key_text(key: _LeaseKey) -> str:
         return ":".join(str(part) for part in key)
 
-    def allocate(self, engine: Any, allocation: Allocation, *,
+    def allocate(self, engine: ProgramRuntime, allocation: Allocation, *,
                  scope: str = "", name: str = "",
                  token: str | None = None) -> str:
         """Register one live grant; reject an overlapping live key outright."""
@@ -277,9 +295,9 @@ class PoolHolder:
         else:
             grants.token_live.pop(grant.token, None)
 
-    def bind_handle(self, engine: Any, event: Any, grant: str | None) -> None:
+    def bind_handle(self, engine: ProgramRuntime, event: _EventHandle | None, grant: str | None) -> None:
         """Mark the actual copy event as a persistent capability handle."""
-        sequence = getattr(event, "sequence", None)
+        sequence = _handle_sequence(event)
         if sequence is None:
             return
         grants = self._bucket(engine)
@@ -290,13 +308,13 @@ class PoolHolder:
         grants.capabilities[("handle", int(sequence))] = str(grant)
 
     @staticmethod
-    def _known_copy_handle(grants: _Grants, handle: Any) -> bool:
-        sequence = getattr(handle, "sequence", None)
+    def _known_copy_handle(grants: _Grants, handle: _EventHandle | None) -> bool:
+        sequence = _handle_sequence(handle)
         return sequence is not None and int(sequence) in grants.copy_handles
 
-    def claim_release(self, engine: Any, *, scope: str = "",
+    def claim_release(self, engine: ProgramRuntime, *, scope: str = "",
                       name: str = "", token: str | None = None,
-                      handle: Any = None, strict_handle: bool = False
+                      handle: _EventHandle | None = None, strict_handle: bool = False
                       ) -> _Grant | None:
         """Reserve the exact grant named by capability, handle or release key.
 
@@ -314,7 +332,7 @@ class PoolHolder:
         explicit_handle = handle is not None and (
             strict_handle or self._known_copy_handle(grants, handle))
         if explicit_handle:
-            sequence = getattr(handle, "sequence", None)
+            sequence = _handle_sequence(handle)
             if sequence is not None:
                 grant_id = grants.capabilities.get(("handle", int(sequence)))
                 if grant_id is not None:
@@ -337,7 +355,7 @@ class PoolHolder:
         self._forget_token(grants, grant)
         return grant
 
-    def rollback_release(self, engine: Any, grant: _Grant) -> None:
+    def rollback_release(self, engine: ProgramRuntime, grant: _Grant) -> None:
         """Restore one uncommitted claim to its monotonic token FIFO position."""
         grants = self._bucket(engine)
         if grants.by_id.get(grant.grant_id) is not grant:
@@ -357,7 +375,7 @@ class PoolHolder:
         else:
             queue.append(grant.grant_id)
 
-    def finish_release(self, engine: Any, grant_id: str) -> None:
+    def finish_release(self, engine: ProgramRuntime, grant_id: str) -> None:
         """Retire a grant only when its Engine free task actually executed."""
         grants = self._bucket(engine)
         grant = grants.by_id.get(str(grant_id))
@@ -368,7 +386,7 @@ class PoolHolder:
         grant.retired = True
         self._forget_token(grants, grant)
 
-    def retire(self, engine: Any, allocation: Allocation) -> bool:
+    def retire(self, engine: ProgramRuntime, allocation: Allocation) -> bool:
         """Remove exactly one handle (failed-submit rollback), never a peer's."""
         grants = self._bucket(engine)
         for key, grant in list(grants.active_by_key.items()):
@@ -384,8 +402,19 @@ def pool_units(units: int) -> tuple[int, ...]:
     return tuple(range(max(1, int(units))))
 
 
-def units_for_pool(context, pool: str = "l1") -> int:
-    declared = int(dict(getattr(context, "pool_units", {}) or {}).get(pool, 1) or 1)
+@runtime_checkable
+class _PoolUnitsContext(Protocol):
+    @property
+    def pool_units(self) -> Mapping[str, int]: ...
+
+
+def units_for_pool(context: _PoolInput, pool: str = "l1") -> int:
+    match context:
+        case _PoolUnitsContext(pool_units=units):
+            by_pool = dict(units or {})
+        case _:
+            by_pool = {}
+    declared = int(by_pool.get(pool, 1) or 1)
     return max(1, declared)
 
 
@@ -397,11 +426,11 @@ class PrefetchPoolProgram:
                  work_resource: str | Sequence[str] | Mapping[str, float] = "hbm",
                  pool_name: str = "l1",
                  lease_token: str | None = None,
-                 unit_ids: Sequence[int] | None = None):
+                 unit_ids: Sequence[int] | None = None) -> None:
         self.holder = holder
         self.amount = float(amount)
         if unit_ids:
-            self._unit_ids = tuple(dict.fromkeys(int(u) for u in unit_ids))
+            self._unit_ids = tuple({int(u): None for u in unit_ids})
             self.units = max(1, len(self._unit_ids))
         else:
             self.units = max(1, int(units))
@@ -417,7 +446,7 @@ class PrefetchPoolProgram:
             )
             self.work_resource = self._work_items[0][0] if self._work_items else "hbm"
         elif isinstance(work_resource, (tuple, list, set, frozenset)):
-            names = tuple(dict.fromkeys(str(res) for res in work_resource if str(res)))
+            names = tuple({str(res): None for res in work_resource if str(res)})
             self._work_items = (
                 tuple((res, self.amount) for res in names) if self.amount > 0.0 else ()
             )
@@ -428,7 +457,7 @@ class PrefetchPoolProgram:
         self.pool_name = str(pool_name)
         self.lease_token = lease_token
 
-    def start(self, engine, name, ready, *, owner=""):
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "") -> Event:
         if str(name).endswith(_RELEASE_SUFFIX):
             # The copy and release namespaces are disjoint: a copy named
             # ``x:release`` could not be paired unambiguously with ``x``.
@@ -466,12 +495,13 @@ class ReleasePoolProgram:
     """Zero-work free of the exact grant acquired by the matching copy program."""
 
     def __init__(self, holder: PoolHolder, scope: str = "l1",
-                 lease_token: str | None = None):
+                 lease_token: str | None = None) -> None:
         self.holder = holder
         self.scope = str(scope)
         self.lease_token = lease_token
 
-    def start(self, engine, name, ready, *, owner="", copy_handle=None):
+    def start(self, engine: ProgramRuntime, name: str, ready: Event, *, owner: str = "",
+              copy_handle: _EventHandle | None = None) -> Event:
         handle = ready if copy_handle is None else copy_handle
         grant = self.holder.claim_release(
             engine, scope=self.scope, name=name, token=self.lease_token,
@@ -490,45 +520,45 @@ class ReleasePoolProgram:
                 self.holder.rollback_release(engine, grant)
         # The live key remains reserved until the Engine free task actually
         # executes at ``t_free`` and the pool bytes are returned.
-        engine.on_complete(
-            event,
-            lambda _event: self.holder.finish_release(engine, grant.grant_id))
+        def finish(_event: Event) -> None:
+            self.holder.finish_release(engine, grant.grant_id)
+
+        if TYPE_CHECKING:
+            assert isinstance(engine, Engine)
+        engine.on_complete(event, finish)
         return event
 
 
-def declared_l1_holders(plan) -> int:
-    """L1 bytes declared by selected device-kernel groups in the current plan."""
-    total = 0
-    for op in getattr(plan, "ops", ()):
-        metadata = dict(op.metadata)
-        info = metadata.get("device_kernel_group")
-        if isinstance(info, Mapping):
-            for buffer in info.get("buffers", ()) or ():
-                if not isinstance(buffer, Mapping) or buffer.get("pool") != "l1":
-                    continue
-                units = buffer.get("units") or (0,)
-                total += int(buffer.get("bytes", 0) or 0) * len(tuple(units))
-        hold = metadata.get("optimizer_l1_hold")
-        if isinstance(hold, Mapping):
-            total += int(hold.get("bytes", 0) or 0) * len(
-                tuple(hold.get("units") or (0,)))
-    return int(total)
+_PoolTraceValue = str | int | float | tuple[int, ...] | list[int]
 
 
-def l1_peak_holders(trace, start: float, end: float) -> int:
+def _trace_float(value: _PoolTraceValue) -> float:
+    if isinstance(value, (int, float, str)):
+        return float(value)
+    raise TypeError(f"float() argument must be a string or a real number, not {type(value).__name__!r}")
+
+
+def _trace_units(value: _PoolTraceValue) -> int:
+    if isinstance(value, (tuple, list, str)):
+        return len(value)
+    raise TypeError(f"{type(value).__name__!r} object is not iterable")
+
+
+def l1_peak_holders(trace: Iterable[Mapping[str, _PoolTraceValue]] | None,
+                    start: float, end: float) -> int:
     """Peak live L1 bytes in ``[start, end]`` from real Engine grant/release events."""
     if not trace:
         return 0
     events = sorted(
-        (float(row.get("time", 0.0)), row.get("action"), int(row.get("size", 0)),
-         tuple(row.get("units") or ()))
+        (_trace_float(row.get("time", 0.0)), row.get("action"), int(_trace_float(row.get("size", 0))),
+         _trace_units(row.get("units") or ()))
         for row in trace if str(row.get("pool", "")).startswith("l1"))
     live = 0
     peak = 0
     for time, action, size, units in events:
         if time > end + 1e-12:
             break
-        delta = size * len(units)
+        delta = size * units
         if action == "acquire":
             live += delta
         elif action == "release":
@@ -541,7 +571,7 @@ def l1_peak_holders(trace, start: float, end: float) -> int:
 @dataclass
 class PoolLedger:
     """Residency intervals of prefetched tiles: start -> consumer completion."""
-    intervals: list = field(default_factory=list)
+    intervals: list[tuple[float, float, int]] = field(default_factory=list)
 
     def add(self, start: float, end: float, amount: int) -> None:
         if amount > 0 and end >= start:

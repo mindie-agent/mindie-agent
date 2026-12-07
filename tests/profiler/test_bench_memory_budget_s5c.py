@@ -8,55 +8,114 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Stage 5C regression tests for bench memory ledger, dynamic HBM budget, and traffic decoupling.
-
-[Role]
-  Verify C1 (O(N) segmented ColdRing.slice_hot ledger and arena hygiene across
-  multi-node aclgraph subgraphs), C2 (post-run valid silicon measurements never
-  discarded as over_budget), C3/C5 (dynamic free-HBM budget formula, no-device
-  safe default, and slots=1 + explicit L2 flush fallback), and C4 (resident
-  working set strictly decoupled from HBM traffic counters).
-
-[Invariants]
-  * Pure CPU (DEV-ZERO-CTX); zero torch_npu imports or live NPU allocations.
-  * Every test writes only inside pytest tmp_path.
-
-[Timeouts & Locks]
-  Deterministic in-memory tests (<2s total).
-
-[Side-Effect Policy]
-  Writes only under pytest tmp_path.
-"""
+"""S5C resident HBM admission, real allocator peaks, and cold/hot arenas."""
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+from pathlib import Path
 from typing import Any
 
 import pytest
-from tests.profiler.test_bench_campaign_spine import _CampaignProtocol, _make_v2_case, _make_v2_plan
-from tests.profiler.test_bench_operators import FakeBackend
-from tests.profiler.test_bench_timing_protocol import FakeTorch, timing_env
-
-from mindie_agent.profiler.bench import abi, campaign_runner, env_fingerprint, subgraph_runtime, timing
+from mindie_agent.profiler.bench import abi, campaign_runner, subgraph_runtime, timing
+from mindie_agent.profiler.bench.operators_common import charge_alloc_bytes, check_alloc_bytes
 from mindie_agent.profiler.bench.timing_ring import ColdRing, cold_ring_plan
 from mindie_agent.profiler.sources.events import ProfilerUsageError
+from tests.profiler.live_npu_bench_support import (
+    live_env_fingerprint,
+    live_operator_executor,
+    require_live_npu,
+    seal_raw_bench_plan,
+)
 
 MIB = 1024 * 1024
 GIB = 1024 * MIB
 
 
+@pytest.fixture(autouse=True)
+def _torch_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "torchinductor"))
+
+
+def _case(builder="rms_norm", *, shape=None):
+    return {
+        "case_id": f"s5c-{builder}",
+        "phase": "decode",
+        "residency": "warm_l2",
+        "work_bytes": 4096,
+        "warmup": 1,
+        "iterations": 2,
+        "timing_mode": "eager",
+        "nodes": [{
+            "node_id": "n0",
+            "kind": "operator",
+            "builder": builder,
+            "op": builder,
+            "dtype": "bf16",
+            "shape": shape or {"tokens": 32, "width": 64},
+        }],
+        "edges": [],
+        "timed_boundary": {"include": ["n0"]},
+    }
+
+
+def _plan(case):
+    return seal_raw_bench_plan({
+        "schema": campaign_runner.SUBGRAPH_PLAN_SCHEMA,
+        "plan_id": "s5c-memory-budget",
+        "stage": "s0_local",
+        "world_size": 1,
+        "sku": "Ascend950DT_9582",
+        "soc_arch": "A5",
+        "execution_modes": ["eager"],
+        "cases": [case],
+    })
+
+
+@pytest.fixture
+def live_executor():
+    torch, ctx, executor = live_operator_executor(l2_bytes=None, allocate=False)
+    try:
+        yield torch, ctx, executor
+    finally:
+        executor.reset()
+        timing.close_context(ctx)
+
+
+def _measure(case, out_dir, ctx, executor):
+    protocol = timing.MeasurementProtocol(ctx["runtime"], warmups=1, trials=1, repeats=2)
+    return campaign_runner.run_campaign(
+        _plan(case), campaign_dir=out_dir, env_fingerprint=live_env_fingerprint(),
+        executor=executor, protocol=protocol, nominal_clock_mhz=1650.0,
+    )
+
+
+def test_ledger_charges_one_chunk_and_reuses_sequential_workspace():
+    ctx = {"_byte_ledger": {"persistent_bytes": 1024, "peak_bytes": 1024},
+           "budget": {"cap_bytes": 8192}}
+    assert check_alloc_bytes(ctx, 1024, workspace_bytes=2048) == 4096
+    assert ctx["_byte_ledger"]["persistent_bytes"] == 1024
+    charge_alloc_bytes(ctx, 1024, workspace_bytes=2048)
+    charge_alloc_bytes(ctx, 1024, workspace_bytes=128)
+    assert ctx["_byte_ledger"] == {
+        "persistent_bytes": 3072, "peak_bytes": 5120, "max_workspace_bytes": 2048,
+    }
+    with pytest.raises(ProfilerUsageError, match="bench_vram_budget_exceeded"):
+        charge_alloc_bytes(ctx, 4096)
+    assert ctx["_byte_ledger"]["peak_bytes"] == 5120
+
+
+@pytest.mark.live_npu
 def test_c1_cold_ring_slice_hot_multi_node_arena_is_linear_not_quadratic() -> None:
     """C1: 16-node bump _hot_arena stays O(N) in both real allocations and _byte_ledger."""
-    backend = FakeBackend()
-    ring_plan = cold_ring_plan(96 * MIB)  # 288 MiB cold ring, 8 MiB slot stride
-    ring = ColdRing(backend.torch, ring_plan, ordinal=0).allocate()
+    torch, _ = require_live_npu()
+    ring_plan = cold_ring_plan(MIB, slot_bytes=MIB)
+    ring = ColdRing(torch, ring_plan, ordinal=0).allocate()
     ring_base = ring.allocated_bytes
-    assert ring_base == 288 * MIB
+    assert ring_base == 3 * MIB
 
     ledger: dict[str, Any] = {"persistent_bytes": ring_base, "peak_bytes": ring_base}
-    cap_bytes = 4 * GIB  # Easily fits 288 MiB + 16 * 128 MiB = 2.34 GiB; O(N^2) would be 17.4 GiB!
-    chunk = 128 * MIB
+    cap_bytes = 64 * MIB
+    chunk = 2 * MIB
     views = []
     for idx in range(16):
         sliced, receipt = ring.slice_hot(
@@ -75,7 +134,7 @@ def test_c1_cold_ring_slice_hot_multi_node_arena_is_linear_not_quadratic() -> No
     assert ledger["peak_bytes"] == expected_total
     assert expected_total < cap_bytes
     # Every view points to a distinct storage address / offset and valid size.
-    assert len({v.addr for v, _ in views}) == 16
+    assert len({v.data_ptr() for v, _ in views}) == 16
 
     # Between cases, release_hot() drops oversized chunk and resets base offset to 0.
     assert ring.release_hot() is True
@@ -84,43 +143,42 @@ def test_c1_cold_ring_slice_hot_multi_node_arena_is_linear_not_quadratic() -> No
 
     # Small <= slot_stride buffer is retained and reused at offset 0 after reset.
     small_ledger = {"persistent_bytes": ring_base, "peak_bytes": ring_base}
-    s0, r0 = ring.slice_hot(2 * MIB, offset_bytes=0, ledger=small_ledger, cap_bytes=cap_bytes)
+    s0, r0 = ring.slice_hot(MIB // 2, offset_bytes=0, ledger=small_ledger, cap_bytes=cap_bytes)
     assert r0["offset_bytes"] == 0
-    assert ring.release_hot() is False  # Retained (8 MiB <= 8 MiB)
+    assert ring.release_hot() is False
     assert ring._hot_base_offset == 0
-    s1, r1 = ring.slice_hot(2 * MIB, offset_bytes=0, ledger=small_ledger, cap_bytes=cap_bytes)
-    assert s1.addr == s0.addr and r1["offset_bytes"] == 0
+    s1, r1 = ring.slice_hot(MIB // 2, offset_bytes=0, ledger=small_ledger, cap_bytes=cap_bytes)
+    assert s1.data_ptr() == s0.data_ptr() and r1["offset_bytes"] == 0
     assert small_ledger["persistent_bytes"] == ring_base + ring_plan["slot_stride_bytes"]
+    assert all(view.nbytes == chunk for view, _ in views)
+    ring.close()
+    assert ring.allocated_bytes == 0
 
 
-def test_c1_executor_resets_invocation_bytes_per_node_on_hot_subgraph() -> None:
+@pytest.mark.live_npu
+def test_c1_executor_resets_invocation_bytes_per_node_on_hot_subgraph(live_executor) -> None:
     """C1: A large node's invocation_bytes must not inflate trailing small nodes' hot chunks."""
-    backend = FakeBackend()
-    ring_plan = cold_ring_plan(96 * MIB)
-    ring = ColdRing(backend.torch, ring_plan, ordinal=0).allocate()
-    ctx = backend.context(
-        ring=ring,
-        ring_plan=ring_plan,
-        budget={"cap_bytes": 2 * GIB},
-        _actual_shape={},
-    )
-    executor = subgraph_runtime.OperatorExecutor(backend.torch, ctx)
+    torch, ctx, executor = live_executor
+    ring_plan = cold_ring_plan(MIB, slot_bytes=256 * 1024)
+    ctx.update(ring=ColdRing(torch, ring_plan, ordinal=0).allocate(), ring_plan=ring_plan)
     executor.reset()
 
     big_node = {
         "node_id": "n0_big",
         "kind": "operator",
+        "cold_ring": True,
         "builder": "matmul",
         "dtype": "bf16",
-        "shape": {"m": 4096, "n": 4096, "k": 4096},
+        "shape": {"m": 512, "n": 512, "k": 512},
     }
     small_nodes = [
         {
             "node_id": f"n{i}_small",
             "kind": "operator",
+            "cold_ring": True,
             "builder": "rms_norm",
             "dtype": "bf16",
-            "shape": {"tokens": 64, "width": 1024},
+            "shape": {"tokens": 16, "width": 256},
         }
         for i in range(1, 9)
     ]
@@ -131,108 +189,60 @@ def test_c1_executor_resets_invocation_bytes_per_node_on_hot_subgraph() -> None:
         executor.build(node, hot=True)
     peak_after_small = ctx["_byte_ledger"]["peak_bytes"]
 
-    # 8 small rms_norm nodes (128 KiB each) must fit inside at most one 8 MiB stride chunk,
-    # NOT re-allocate 8x the big matmul's working set!
+    assert peak_after_big > ctx["ring"].plan["total_bytes"]
+    assert len(executor.built) == 9
+    assert peak_after_small >= peak_after_big
     assert peak_after_small - peak_after_big <= 2 * ring_plan["slot_stride_bytes"]
 
 
-def test_c2_completed_measurement_not_discarded_when_peak_exceeds_advisory_cap(tmp_path) -> None:
-    """C2: Valid post-run silicon timing stays status='ok' with honest peak metadata."""
-    backend = FakeBackend()
-    # Simulate device reporting 14 GiB peak while advisory budget cap is 8 GiB.
-    peak_14g = 14 * GIB
-    cap_8g = 8 * GIB
-    fake_npu = SimpleNamespace(
-        max_memory_allocated=lambda _ord=0: peak_14g,
-        reset_peak_memory_stats=lambda _ord=0: None,
-        empty_cache=lambda: None,
-    )
-    ctx = backend.context(
-        torch_npu=fake_npu,
-        budget={"cap_bytes": cap_8g},
-    )
-    case = _make_v2_case(acq="acq-c2", builder="rms_norm", shape={"tokens": 32, "width": 64})
-    plan = _make_v2_plan([case], plan_id="c2-plan")
-    env_fp = env_fingerprint.probe_env_fingerprint(
-        sku="Ascend950DT_9582",
-        soc_arch="A5",
-        observed_clock_mhz=1650.0,
-        clock_source="test",
-        environ={},
-    )
-    manifest = campaign_runner.run_campaign(
-        plan,
-        campaign_dir=tmp_path / "c2-camp",
-        env_fingerprint=env_fp,
-        executor=subgraph_runtime.OperatorExecutor(backend.torch, ctx),
-        protocol=_CampaignProtocol(repeat_us=42.0),
-        l2_bytes=1024,
-        nominal_clock_mhz=1650.0,
-        run_id="run-c2",
-    )
+@pytest.mark.live_npu
+def test_c2_completed_measurement_not_discarded_when_peak_exceeds_advisory_cap(
+    tmp_path: Path, live_executor
+) -> None:
+    torch, ctx, executor = live_executor
+    cap = torch.npu.memory_allocated() + 4 * MIB
+    ctx["budget"] = {**ctx["budget"], "cap_bytes": cap}
+    case = _case()
+    assert timing.estimate_working_set_bytes(case) < cap
+    ballast = torch.empty(8 * MIB, dtype=torch.uint8, device="npu")
+    live_bytes = torch.npu.memory_allocated()
+    manifest = _measure(case, tmp_path / "above", ctx, executor)
     assert manifest["blocked_cases"] == []
-    assert len(manifest["cases"]) == 1
-    entry = manifest["cases"][0]
+    entry, = manifest["cases"]
     assert entry["status"] == "ok"
-    assert entry["p50_us"] == pytest.approx(43.0)
-    assert entry["hbm_peak_bytes"] == peak_14g
-    assert entry["hbm_budget_cap_bytes"] == cap_8g
+    assert entry["samples_count"] == 2
+    assert entry["p50_us"] > 0
+    assert entry["hbm_peak_bytes"] >= live_bytes > cap
+    assert entry["hbm_budget_cap_bytes"] == cap
     assert entry["hbm_peak_exceeded_advisory_cap"] is True
 
-    # Normal case within advisory cap keeps schema clean without advisory flag.
-    fake_npu_ok = SimpleNamespace(
-        max_memory_allocated=lambda _ord=0: 256 * MIB,
-        reset_peak_memory_stats=lambda _ord=0: None,
-        empty_cache=lambda: None,
-    )
-    ctx_ok = backend.context(torch_npu=fake_npu_ok, budget={"cap_bytes": cap_8g})
-    manifest_ok = campaign_runner.run_campaign(
-        plan,
-        campaign_dir=tmp_path / "c2-camp-ok",
-        env_fingerprint=env_fp,
-        executor=subgraph_runtime.OperatorExecutor(backend.torch, ctx_ok),
-        protocol=_CampaignProtocol(repeat_us=42.0),
-        l2_bytes=1024,
-        nominal_clock_mhz=1650.0,
-        run_id="run-c2-ok",
-    )
-    ok_entry = manifest_ok["cases"][0]
+    del ballast
+    manifest_ok = _measure(case, tmp_path / "within", ctx, executor)
+    assert manifest_ok["blocked_cases"] == []
+    ok_entry, = manifest_ok["cases"]
     assert ok_entry["status"] == "ok"
-    assert ok_entry["hbm_peak_bytes"] == 256 * MIB
+    assert 0 < ok_entry["hbm_peak_bytes"] <= cap
     assert "hbm_peak_exceeded_advisory_cap" not in ok_entry
 
 
-def test_c2_genuine_runtime_oom_still_reports_over_budget(tmp_path) -> None:
-    """Genuine NPU OOM during execution must still be reported honestly as over_budget."""
-    backend = FakeBackend()
-
-    class _OomExecutor(subgraph_runtime.OperatorExecutor):
-        def build(self, node, *, hot=False):
-            raise RuntimeError("NPU out of memory. Tried to allocate 96.00 GiB")
-
-    case = _make_v2_case(acq="acq-oom", builder="rms_norm", shape={"tokens": 32, "width": 64})
-    plan = _make_v2_plan([case], plan_id="oom-plan")
-    env_fp = env_fingerprint.probe_env_fingerprint(
-        sku="Ascend950DT_9582",
-        soc_arch="A5",
-        observed_clock_mhz=1650.0,
-        clock_source="test",
-        environ={},
-    )
-    manifest = campaign_runner.run_campaign(
-        plan,
-        campaign_dir=tmp_path / "oom-camp",
-        env_fingerprint=env_fp,
-        executor=_OomExecutor(backend.torch, backend.context()),
-        protocol=_CampaignProtocol(),
-        l2_bytes=1024,
-        nominal_clock_mhz=1650.0,
-        run_id="run-oom",
-    )
+@pytest.mark.live_npu
+def test_c2_genuine_runtime_oom_still_reports_over_budget(tmp_path: Path, live_executor) -> None:
+    torch, ctx, executor = live_executor
+    case = _case("matmul", shape={"m": 64, "n": 2048, "k": 2048})
+    assert timing.case_over_budget(case, ctx["budget"]) is False
+    _, total = torch.npu.mem_get_info()
+    torch.npu.empty_cache()
+    torch.npu.set_per_process_memory_fraction(4 * MIB / total, 0)
+    try:
+        manifest = _measure(case, tmp_path / "oom", ctx, executor)
+    finally:
+        torch.npu.set_per_process_memory_fraction(1.0, 0)
     assert manifest["cases"] == []
     assert len(manifest["blocked_cases"]) == 1
-    assert manifest["blocked_cases"][0]["status"] == "over_budget"
-    assert manifest["blocked_cases"][0]["measured_ns"] is None
+    blocked = manifest["blocked_cases"][0]
+    assert blocked["status"] == "over_budget"
+    assert blocked["measured_ns"] is None
+    assert "out of memory" in blocked["reason"].lower()
 
 
 def test_c3_c5_dynamic_hbm_budget_and_no_device_safe_default() -> None:
@@ -265,22 +275,12 @@ def test_c3_c5_dynamic_hbm_budget_and_no_device_safe_default() -> None:
     assert default_budget["measured"] is False
     assert default_budget["cap_bytes"] == abi.S0_VRAM_DEFAULT_CAP_BYTES
 
-    # admit_context(allow_cpu_smoke=True) works even when mem_get_info is absent.
-    no_mem_torch = FakeTorch(events=False)
-    no_mem_npu = SimpleNamespace(set_device=lambda _o: None, synchronize=lambda: None)
-    no_mem_torch.npu = no_mem_npu
-    ctx = timing.admit_context(
-        torch=no_mem_torch,
-        torch_npu=no_mem_npu,
-        environ={timing_env(): "0"},
-        l2_bytes=96 * MIB,
-        allocate=False,
-        lock=False,
-        allow_cpu_smoke=True,
-    )
-    assert ctx["budget"]["measured"] is False
-    assert ctx["budget"]["cap_bytes"] == abi.S0_VRAM_DEFAULT_CAP_BYTES
-    timing.close_context(ctx)
+    missing = abi.measure_memory(None, 0)
+    assert missing["measured"] is False
+    assert missing["missing"] == ["mem_get_info"]
+    assert abi.vram_budget(
+        missing["free_bytes"], total_bytes=missing["total_bytes"], allow_default=True,
+    ) == default_budget
 
 
 def test_c3_c5_cold_ring_downgrades_to_single_slot_with_l2_flush_or_rejects_physical_overflow() -> None:
@@ -389,42 +389,21 @@ def test_c4_working_set_decoupled_from_hbm_traffic_work_bytes() -> None:
     assert timing.case_over_budget(impossible_case, {"cap_bytes": 78 * GIB}) is True
 
 
-def test_c3_execute_local_case_restores_explicit_l2_flush_flag(monkeypatch) -> None:
-    """C3: Per-case single-slot L2 flush must restore ctx['explicit_l2_flush'] afterward."""
-    backend = FakeBackend()
-    ring_plan = cold_ring_plan(1024, slot_bytes=2560, cap_bytes=4800)
+@pytest.mark.live_npu
+def test_c3_execute_local_case_restores_explicit_l2_flush_flag(live_executor) -> None:
+    torch, ctx, executor = live_executor
+    ring_plan = cold_ring_plan(1024 * 1024, slot_bytes=2560 * 1024, cap_bytes=4800 * 1024)
     assert ring_plan["single_slot_fallback"] is True
-    ring = ColdRing(backend.torch, ring_plan, ordinal=0).allocate()
-    ctx = backend.context(
-        ring=ring,
+    ctx.update(
+        ring=ColdRing(torch, ring_plan, ordinal=0).allocate(),
         ring_plan=ring_plan,
-        budget={"cap_bytes": 64 * MIB},
         explicit_l2_flush=False,
     )
-    observed: dict[str, Any] = {}
-
-    class _SpyProtocol:
-        def run(self, enqueue, *, pre_repeat=None, **kwargs):
-            observed["pre_repeat_callable"] = callable(pre_repeat)
-            observed["ctx_flag_during_run"] = ctx.get("explicit_l2_flush")
-            enqueue()
-            return {
-                "minimum_ms": 0.05,
-                "qualified": True,
-                "explicit_l2_flush": callable(pre_repeat),
-            }
-
-    monkeypatch.setattr(subgraph_runtime, "make_l2_flush_op", lambda *a, **kw: (lambda: None))
-    case = _make_v2_case(acq="acq-c3-flush", builder="rms_norm", shape={"tokens": 32, "width": 64})
-    executor = subgraph_runtime.OperatorExecutor(backend.torch, ctx)
-    rec = subgraph_runtime.execute_local_case(
-        executor,
-        case,
-        _SpyProtocol(),
-        execution_modes=["eager"],
-    )
+    case = {**_case(), "residency": "cold_hbm"}
+    protocol = timing.MeasurementProtocol(ctx["runtime"], warmups=1, trials=1, repeats=2)
+    rec = subgraph_runtime.execute_local_case(executor, case, protocol, execution_modes=["eager"])
     assert rec["status"] == "ok"
-    assert observed["pre_repeat_callable"] is True
-    assert observed["ctx_flag_during_run"] is True
+    assert rec["timing"]["explicit_l2_flush"] is True
+    assert ctx["_cold_coverage"]["explicit_l2_flush"] is True
     assert ctx["explicit_l2_flush"] is False
-    ring.close()
+    assert "hot_control" not in rec["timing"]

@@ -8,9 +8,13 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
+# Preserve the existing enum string representation.
+# ruff: noqa: UP042
+
 from __future__ import annotations
 
 from enum import Enum
+from typing import Literal
 
 from .spine import DType as DType
 from .spine import PrecisionSpec as PrecisionSpec
@@ -166,7 +170,7 @@ class KernelBackend(str, Enum):
     COMPOSITE_PYTHON = "composite_python"
 
 
-class LinkTier(str, Enum):
+class HardwareLinkTier(str, Enum):
     HCCS_INTRA_PACKAGE = "hccs_intra_package"  # A3 dual-Die intra-package HCCS
     HCCS_INTRA_NODE = "hccs_intra_node"  # Intra-node HCCS full-mesh / ring
     UB_SUPERPOD = "ub_superpod"  # A3/A5 UnifiedBus superpod fabric
@@ -206,21 +210,68 @@ class FfnKind(str, Enum):
 
 class MeshAxis(str, Enum):
     WORLD = "world"
-    TP = "tp"
+    EXTERNAL_DP = "external_dp"
     DP = "dp"
-    EP = "ep"
     PP = "pp"
     CP = "cp"
     PCP = "pcp"
     DCP = "dcp"
+    TP = "tp"
+    EP = "ep"
+    LOCAL_TP = "local_tp"
     EXPERT_TP = "expert_tp"
     EXPERT_DP = "expert_dp"
+    REPLICATED = "replicated"
     CUSTOM_SUBGROUP = "custom_subgroup"
 
 
-class KvTransferProtocol(str, Enum):
-    """Explicit 3-protocol KV cache transfer transport for PD disaggregation."""
+MeshAxisName = Literal[
+    "world",
+    "external_dp",
+    "dp",
+    "pp",
+    "cp",
+    "pcp",
+    "dcp",
+    "tp",
+    "ep",
+    "local_tp",
+    "expert_tp",
+    "expert_dp",
+    "replicated",
+    "custom_subgroup",
+]
 
+
+class KvTransferProtocol(str, Enum):
+    NONE = "none"
     HCCS_DIRECT = "hccs_direct"
+    UB_DIRECT = "ub_direct"
     ROCE_RDMA = "roce_rdma"
+    HOST_DRAM_STAGED = "host_dram_staged"
     SSD_OFFLOAD = "ssd_offload"
+
+
+AccuracyTier = Literal[
+    "tier1_single_op_2pct",
+    "tier2_in_domain_step_6pct",
+    "tier3_blind_ood_12pct",
+]
+
+ArtifactRetentionClass = Literal[
+    "user_deliverable_immutable",
+    "p8_ephemeral_spill",
+]
+
+# Widened Phase supports LLM + DiT (text_encode/denoise_step/vae_decode) + VLM (vision_encode)!
+Phase = Literal[
+    "prefill",
+    "decode",
+    "denoise_step",
+    "text_encode",
+    "vae_decode",
+    "vision_encode",
+]
+DeploymentRole = Literal["colocated", "pd_prefill", "pd_decode", "diffusion"]
+FeatureTrack = Literal["raw_eager", "shipping", "proposed", "target"]
+LinkTier = Literal["sio", "hccs", "hccs_sw", "ub_direct", "ub_k8", "ub_superpod", "roce", "pcie"]

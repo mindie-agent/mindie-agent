@@ -24,21 +24,41 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import logging
 import os
 import stat
 import sys
+import threading
 import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from types import TracebackType
+from typing import TYPE_CHECKING, ParamSpec, Protocol, TypeVar, cast
 
-from mindie_agent.core.outcome import Deadline, LockContentionError, PreconditionError
-from mindie_agent.core.platform import strip_extended_path_prefix, to_win_extended_path
+from mindie_agent.core.outcome import (
+    Deadline,
+    DrvFSUnsupportedError,
+    LockContentionError,
+    PreconditionError,
+)
+from mindie_agent.core.platform import (
+    _notify_degraded,
+    is_wsl_drvfs,
+    strip_extended_path_prefix,
+    to_win_extended_path,
+)
 
 if sys.platform != "win32":
     import fcntl
+
+    if TYPE_CHECKING:
+        class _Msvcrt(Protocol):
+            def get_osfhandle(self, fd: int, /) -> int: ...
+            def open_osfhandle(self, handle: int, flags: int, /) -> int: ...
+
+        msvcrt: _Msvcrt
 else:
     import msvcrt
 
@@ -46,6 +66,7 @@ __all__ = (
     "DEFAULT_LOCK_TIMEOUT_S",
     "FileLock",
     "GenerationLease",
+    "LockBackendUnsupportedError",
     "acquire_generation_lease",
     "is_generation_in_use",
     "register_lock_wait_hook",
@@ -58,15 +79,45 @@ DEFAULT_LOCK_TIMEOUT_S: float = 10.0
 
 _LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
 _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+_WIN_FILE_LOCK_RANGE = (0x7FFF0000, 1)  # Leave the PID sidecar readable under mandatory NTFS locks.
+# Cover both the launcher lease at byte zero and older core leases at the sentinel byte.
+_WIN_GENERATION_LOCK_RANGE = (0, _WIN_FILE_LOCK_RANGE[0] + 1)
+_ERROR_INVALID_FUNCTION = 1
 _ERROR_LOCK_VIOLATION = 33
-_ERROR_IO_PENDING = 997
+_ERROR_NOT_SUPPORTED = 50
 _POLL_INITIAL_S = 0.005
 _POLL_MAX_S = 0.050
 _PID_SIDECAR_MAX_BYTES = 16
 
+_P = ParamSpec("_P")
+_R_co = TypeVar("_R_co", covariant=True)
+
+
+class _WinFunction(Protocol[_P, _R_co]):
+    argtypes: list[type[object]]
+    restype: type[object]
+
+    def __call__(self, *args: _P.args, **kwargs: _P.kwargs) -> _R_co: ...
+
+
+class _Kernel32(Protocol):
+    LockFileEx: _WinFunction[[int, int, int, int, int, object], int]
+    UnlockFileEx: _WinFunction[[int, int, int, int, object], int]
+    CreateFileW: _WinFunction[[str, int, int, None, int, int, None], int]
+    GetFileInformationByHandleEx: _WinFunction[[int, int, object, int], int]
+    CloseHandle: _WinFunction[[int], int]
+
+
+class _WinCtypes(Protocol):
+    def WinDLL(self, name: str, *, use_last_error: bool) -> _Kernel32: ...
+    def WinError(self, code: int, /) -> OSError: ...
+    def get_last_error(self) -> int: ...
+
+
 LockWaitHook = Callable[[str, float], None]
 _LOCK_WAIT_HOOK: LockWaitHook | None = None
-_WIN32_KERNEL32: Any = None
+_WIN32_KERNEL32: _Kernel32 | None = None
+_GENERATION_LEASE_LOCK = threading.Lock()
 
 
 def register_lock_wait_hook(cb: LockWaitHook | None) -> None:
@@ -83,7 +134,8 @@ def _notify_lock_wait(lock_key: str, wait_ms: float) -> None:
         hook(lock_key, wait_ms)
     except TimeoutError:
         raise
-    except Exception:  # dfx-allow: diagnostic-sink-isolation (lock wait observer hook must not abort lock acquisition)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Lock wait observer failed: %s", type(exc).__name__)
         return
 
 
@@ -97,7 +149,7 @@ class _WinOverlapped(ctypes.Structure):
     ]
 
 
-def _configure_win32_lock_prototypes(kernel32: Any) -> Any:
+def _configure_win32_lock_prototypes(kernel32: _Kernel32) -> _Kernel32:
     """Declare explicit 64-bit-safe ctypes prototypes on Win32 LockFileEx / UnlockFileEx."""
     kernel32.LockFileEx.argtypes = [
         ctypes.c_void_p,
@@ -119,15 +171,39 @@ def _configure_win32_lock_prototypes(kernel32: Any) -> Any:
     return kernel32
 
 
-def _get_win32_kernel32() -> Any:
+def _get_win32_kernel32() -> _Kernel32:
     global _WIN32_KERNEL32
     if _WIN32_KERNEL32 is None:
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        k32 = cast(_WinCtypes, ctypes).WinDLL("kernel32", use_last_error=True)
         _WIN32_KERNEL32 = _configure_win32_lock_prototypes(k32)
     return _WIN32_KERNEL32
 
 
-def _os_lock_fd(fd: int, *, shared: bool, nonblocking: bool) -> bool:
+class LockBackendUnsupportedError(PreconditionError):
+    """A correctly formed Win32 lock request was rejected by its filesystem."""
+
+    def __init__(self, winerror: int) -> None:
+        super().__init__(
+            "LOCK_BACKEND_UNSUPPORTED",
+            f"LockFileEx is unsupported on this storage (winerror={winerror}).",
+            "Choose a runtime root on lock-capable storage with --data-home or MINDIE_DATA_HOME.",
+        )
+        self.winerror = winerror
+
+
+def _classify_win32_lock_error(err: int, *, nonblocking: bool) -> bool:
+    """Classify a failed Win32 LockFileEx call; return False on nonblocking contention or raise."""
+    if nonblocking and err == _ERROR_LOCK_VIOLATION:
+        return False
+    if err in (_ERROR_INVALID_FUNCTION, _ERROR_NOT_SUPPORTED):
+        raise LockBackendUnsupportedError(err)
+    win_err: Callable[[int], OSError] | None = getattr(ctypes, "WinError", None)
+    if win_err is not None:
+        raise win_err(err)
+    raise OSError(errno.EIO, f"Win32 LockFileEx failed (winerror={err})")
+
+
+def _os_lock_fd(fd: int, *, shared: bool, nonblocking: bool, generation: bool = False) -> bool:
     """Attempt to acquire an OS lock on fd; return True if acquired, False if contended."""
     if sys.platform != "win32":
         flags = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
@@ -136,50 +212,62 @@ def _os_lock_fd(fd: int, *, shared: bool, nonblocking: bool) -> bool:
         try:
             fcntl.flock(fd, flags)
             return True
-        except BlockingIOError:
-            return False
         except TimeoutError:
             raise
         except OSError as exc:
-            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            if nonblocking and (
+                isinstance(exc, BlockingIOError) or exc.errno in {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES}
+            ):
                 return False
             raise
+    else:
+        return _win32_lock_fd(fd, shared=shared, nonblocking=nonblocking, generation=generation)
 
+
+def _win32_lock_fd(fd: int, *, shared: bool, nonblocking: bool, generation: bool) -> bool:
     handle = msvcrt.get_osfhandle(fd)
     flags = 0 if shared else _LOCKFILE_EXCLUSIVE_LOCK
     if nonblocking:
         flags |= _LOCKFILE_FAIL_IMMEDIATELY
-    overlapped = _WinOverlapped()
+    offset, length = _WIN_GENERATION_LOCK_RANGE if generation else _WIN_FILE_LOCK_RANGE
+    overlapped = _WinOverlapped(Offset=offset)
     kernel32 = _get_win32_kernel32()
-    ok = kernel32.LockFileEx(handle, flags, 0, 1, 0, ctypes.byref(overlapped))
-    if ok:
+    if kernel32.LockFileEx(handle, flags, 0, length, 0, ctypes.byref(overlapped)):
         return True
-    err = ctypes.get_last_error()
-    if nonblocking and err in (_ERROR_LOCK_VIOLATION, _ERROR_IO_PENDING):
-        return False
-    raise OSError(err, f"LockFileEx failed with winerror={err}")
+    return _classify_win32_lock_error(cast(_WinCtypes, ctypes).get_last_error(), nonblocking=nonblocking)
 
 
-def _os_unlock_fd(fd: int) -> None:
+def _os_unlock_fd(fd: int, *, generation: bool = False) -> None:
     """Release an OS lock on fd without unlinking the underlying file."""
     if sys.platform != "win32":
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            _notify_degraded("lock_unlock_failed", f"{type(exc).__name__} (errno={exc.errno})")
             return
-        return
+    else:
+        _win32_unlock_fd(fd, generation=generation)
 
+
+def _win32_unlock_fd(fd: int, *, generation: bool) -> None:
+    handle: int | None = None
     try:
         handle = msvcrt.get_osfhandle(fd)
-        overlapped = _WinOverlapped()
-        kernel32 = _get_win32_kernel32()
-        kernel32.UnlockFileEx(handle, 0, 1, 0, ctypes.byref(overlapped))
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        if exc.errno != errno.EBADF:
+            raise
+    if handle is None:
         return
+    offset, length = _WIN_GENERATION_LOCK_RANGE if generation else _WIN_FILE_LOCK_RANGE
+    overlapped = _WinOverlapped(Offset=offset)
+    kernel32 = _get_win32_kernel32()
+    if not kernel32.UnlockFileEx(handle, 0, length, 0, ctypes.byref(overlapped)):
+        win_ctypes = cast(_WinCtypes, ctypes)
+        raise win_ctypes.WinError(win_ctypes.get_last_error())
 
 
 def _close_fd_safe(fd: int) -> None:
@@ -192,11 +280,21 @@ def _close_fd_safe(fd: int) -> None:
             raise
 
 
+def _unlock_and_close_fd(fd: int, *, generation: bool = False) -> None:
+    try:
+        _os_unlock_fd(fd, generation=generation)
+    finally:
+        _close_fd_safe(fd)
+
+
 def _open_lock_file(path: Path) -> int:
+    if is_wsl_drvfs(path):
+        raise DrvFSUnsupportedError(path, "drvfs")
     path.parent.mkdir(parents=True, exist_ok=True)
     flags = os.O_CREAT | os.O_RDWR
     if hasattr(os, "O_CLOEXEC"):
-        flags |= os.O_CLOEXEC
+        cloexec: int = os.O_CLOEXEC
+        flags |= cloexec
     return os.open(path, flags, 0o600)
 
 
@@ -205,13 +303,15 @@ def _write_pid_sidecar(fd: int) -> None:
     payload = f"{os.getpid()}\n".encode("ascii")[:_PID_SIDECAR_MAX_BYTES]
     try:
         if hasattr(os, "pwrite"):
-            os.pwrite(fd, payload, 0)
+            write_at: Callable[[int, bytes, int], int] = os.pwrite
+            write_at(fd, payload, 0)
         else:
             os.lseek(fd, 0, os.SEEK_SET)
             os.write(fd, payload)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _notify_degraded("lock_pid_write_failed", f"{type(exc).__name__} (errno={exc.errno})")
         return
 
 
@@ -222,7 +322,8 @@ def _read_holder_pid(path: Path) -> int | None:
             raw = fh.read(_PID_SIDECAR_MAX_BYTES)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _notify_degraded("lock_pid_read_failed", f"{type(exc).__name__} (errno={exc.errno})")
         return None
     if not raw:
         return None
@@ -239,17 +340,32 @@ class GenerationLease:
     slot_dir: Path
     inuse_path: Path
     fd: int
+    _closed: list[bool] = field(default_factory=lambda: [False], init=False, repr=False, hash=False)
+
+    def __eq__(self, other: object) -> bool:
+        if type(self) is not type(other):
+            return NotImplemented
+        return (self.slot_dir, self.inuse_path, self.fd) == (other.slot_dir, other.inuse_path, other.fd)
 
     def close(self) -> None:
-        """Release the shared .inuse lease and close the FD without unlinking .inuse."""
-        _os_unlock_fd(self.fd)
-        _close_fd_safe(self.fd)
+        """Release the shared .inuse lease idempotently and close the FD without unlinking .inuse."""
+        with _GENERATION_LEASE_LOCK:
+            if self._closed[0]:
+                return
+            self._closed[0] = True
+        _unlock_and_close_fd(self.fd, generation=True)
 
     def __enter__(self) -> GenerationLease:
         return self
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None,
+    ) -> None:
         self.close()
+
+
+def _new_generation_lease(slot_dir: Path, inuse_path: Path, fd: int) -> GenerationLease:
+    return GenerationLease(slot_dir=slot_dir, inuse_path=inuse_path, fd=fd)
 
 
 class FileLock(AbstractContextManager["FileLock"]):
@@ -293,19 +409,17 @@ class FileLock(AbstractContextManager["FileLock"]):
         t0 = time.monotonic()
         fd = _open_lock_file(self._lock_path)
         try:
-            acquired = _os_lock_fd(fd, shared=self._shared, nonblocking=True)
-        except BaseException:
-            _close_fd_safe(fd)
-            raise
-        if not acquired:
-            _close_fd_safe(fd)
-            return False
-        self._fd = fd
-        if not self._shared:
-            _write_pid_sidecar(fd)
-        self._wait_ms = (time.monotonic() - t0) * 1000.0
-        _notify_lock_wait(str(self._lock_path), self._wait_ms)
-        return True
+            if not _os_lock_fd(fd, shared=self._shared, nonblocking=True):
+                return False
+            if not self._shared:
+                _write_pid_sidecar(fd)
+            self._wait_ms = (time.monotonic() - t0) * 1000.0
+            _notify_lock_wait(str(self._lock_path), self._wait_ms)
+            self._fd = fd
+            return True
+        finally:
+            if self._fd != fd:
+                _close_fd_safe(fd)
 
     def __enter__(self) -> FileLock:
         if self._pre_acquired and self._fd is not None:
@@ -333,11 +447,11 @@ class FileLock(AbstractContextManager["FileLock"]):
                         holder_pid=_read_holder_pid(self._lock_path),
                     )
                 if _os_lock_fd(fd, shared=self._shared, nonblocking=True):
-                    self._fd = fd
                     if not self._shared:
                         _write_pid_sidecar(fd)
                     self._wait_ms = (time.monotonic() - t0) * 1000.0
                     _notify_lock_wait(str(self._lock_path), self._wait_ms)
+                    self._fd = fd
                     return self
                 remaining = effective_deadline.remaining_s()
                 if remaining <= 0.0:
@@ -350,9 +464,9 @@ class FileLock(AbstractContextManager["FileLock"]):
                     )
                 time.sleep(min(delay, remaining))
                 delay = min(delay * 2.0, _POLL_MAX_S)
-        except BaseException:
-            _close_fd_safe(fd)
-            raise
+        finally:
+            if self._fd != fd:
+                _close_fd_safe(fd)
 
     def close(self) -> None:
         """Unlock and close the underlying FD without unlinking the lock file."""
@@ -360,10 +474,11 @@ class FileLock(AbstractContextManager["FileLock"]):
         self._fd = None
         self._pre_acquired = False
         if fd is not None:
-            _os_unlock_fd(fd)
-            _close_fd_safe(fd)
+            _unlock_and_close_fd(fd)
 
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None,
+    ) -> None:
         self.close()
 
 
@@ -386,7 +501,8 @@ def _try_adopt_inuse_fd(inuse_path: Path, *, inheritable: bool) -> int | None:
         path_st = os.stat(inuse_path)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _notify_degraded("inherited_lock_probe_failed", f"{type(exc).__name__} (errno={exc.errno})")
         return None
     if not os.path.samestat(fd_st, path_st):
         return None
@@ -394,7 +510,8 @@ def _try_adopt_inuse_fd(inuse_path: Path, *, inheritable: bool) -> int | None:
         os.set_inheritable(fd, inheritable)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _notify_degraded("inherited_lock_config_failed", f"{type(exc).__name__} (errno={exc.errno})")
         return None
     return fd
 
@@ -403,19 +520,21 @@ def acquire_generation_lease(slot_dir: Path | str, *, inheritable: bool = False)
     """Acquire (or adopt via MINDIE_INUSE_FD) a shared .inuse lease on slot_dir."""
     slot_path = Path(strip_extended_path_prefix(slot_dir))
     inuse_path = slot_path / ".inuse"
+    if is_wsl_drvfs(inuse_path):
+        raise DrvFSUnsupportedError(inuse_path, "drvfs")
     adopted_fd = _try_adopt_inuse_fd(inuse_path, inheritable=inheritable)
     if adopted_fd is not None:
-        return GenerationLease(slot_dir=slot_path, inuse_path=inuse_path, fd=adopted_fd)
+        return _new_generation_lease(slot_path, inuse_path, adopted_fd)
 
     fd = _open_lock_file(inuse_path)
     try:
-        if not _os_lock_fd(fd, shared=True, nonblocking=True):
+        if not _os_lock_fd(fd, shared=True, nonblocking=True, generation=True):
             raise LockContentionError(inuse_path, "Generation slot is locked for retirement")
         os.set_inheritable(fd, inheritable)
     except BaseException:
         _close_fd_safe(fd)
         raise
-    return GenerationLease(slot_dir=slot_path, inuse_path=inuse_path, fd=fd)
+    return _new_generation_lease(slot_path, inuse_path, fd)
 
 
 def is_generation_in_use(slot_dir: Path | str) -> bool:
@@ -423,7 +542,7 @@ def is_generation_in_use(slot_dir: Path | str) -> bool:
     slot_path = Path(strip_extended_path_prefix(slot_dir))
     inuse_path = slot_path / ".inuse"
     try:
-        fd = _try_lock_regular_file(inuse_path, shared=False, read_only=False, create=False)
+        fd = _try_lock_regular_file(inuse_path, shared=False, read_only=False, create=False, generation=True)
     except TimeoutError:
         raise
     except FileNotFoundError:
@@ -435,12 +554,13 @@ def is_generation_in_use(slot_dir: Path | str) -> bool:
         ) from exc
     if fd is None:
         return True
-    _close_fd_safe(fd)
+    _unlock_and_close_fd(fd, generation=True)
     return False
 
 
 def _open_win32_nofollow(path: Path, *, create: bool, read_only: bool) -> int:
     kernel32 = _get_win32_kernel32()
+    win_ctypes = cast(_WinCtypes, ctypes)
     kernel32.CreateFileW.argtypes = [
         ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
         ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
@@ -456,22 +576,25 @@ def _open_win32_nofollow(path: Path, *, create: bool, read_only: bool) -> int:
     # Share read/write/delete so a directory can be renamed while the lease remains held.
     handle = kernel32.CreateFileW(to_win_extended_path(path), access, 7, None, 4 if create else 3, 0x00200000, None)
     if handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise win_ctypes.WinError(win_ctypes.get_last_error())
     try:
         info = (ctypes.c_uint32 * 2)()  # FILE_ATTRIBUTE_TAG_INFO
         if not kernel32.GetFileInformationByHandleEx(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise win_ctypes.WinError(win_ctypes.get_last_error())
         if info[0] & 0x440:  # device or reparse point
             raise OSError(errno.ELOOP, "Lock path is a reparse point or device", path)
-        return msvcrt.open_osfhandle(handle, os.O_BINARY | (os.O_RDONLY if read_only else os.O_RDWR))
+        binary_flag: int = getattr(os, "O_BINARY")  # noqa: B009
+        return msvcrt.open_osfhandle(handle, binary_flag | (os.O_RDONLY if read_only else os.O_RDWR))
     except BaseException:
         kernel32.CloseHandle(handle)
         raise
 
 
 def _try_lock_regular_file(
-    path: Path, *, shared: bool, read_only: bool, create: bool,
+    path: Path, *, shared: bool, read_only: bool, create: bool, generation: bool = False,
 ) -> int | None:
+    if is_wsl_drvfs(path):
+        raise DrvFSUnsupportedError(path, "drvfs")
     if sys.platform == "win32":
         fd = _open_win32_nofollow(path, create=create, read_only=read_only)
     else:
@@ -482,7 +605,7 @@ def _try_lock_regular_file(
         opened = os.fstat(fd)
         if not stat.S_ISREG(opened.st_mode):
             raise OSError(errno.EINVAL, "Lock path must be a regular file", path)
-        acquired = _os_lock_fd(fd, shared=shared, nonblocking=True)
+        acquired = _os_lock_fd(fd, shared=shared, nonblocking=True, generation=generation)
         if acquired:
             try:
                 current = os.stat(to_win_extended_path(path), follow_symlinks=False)
@@ -515,5 +638,5 @@ def try_acquire_generation_retirement_lease(slot_dir: Path | str) -> GenerationL
     """Try an exclusive .inuse lease, creating the marker inside an existing slot if needed."""
     slot_path = Path(strip_extended_path_prefix(slot_dir))
     inuse_path = slot_path / ".inuse"
-    fd = _try_lock_regular_file(inuse_path, shared=False, read_only=False, create=True)
-    return None if fd is None else GenerationLease(slot_path, inuse_path, fd)
+    fd = _try_lock_regular_file(inuse_path, shared=False, read_only=False, create=True, generation=True)
+    return None if fd is None else _new_generation_lease(slot_path, inuse_path, fd)

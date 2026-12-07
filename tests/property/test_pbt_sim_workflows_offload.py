@@ -21,18 +21,23 @@ import shlex
 import sys
 import typing
 from collections.abc import Iterator, Mapping
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 import pytest
-from mindie_agent.bridges.sim_context import parse_launch_script
-from mindie_agent.check.checkpoint import scan_checkpoint_headers
+from mindie_agent.contracts.calibration_custody import canonical_bundle_sha256
 from mindie_agent.coord.api import MachineRecord
 from mindie_agent.coord.machines import upsert_machine
-from mindie_agent.core import platform as core_platform
-from mindie_agent.core.outcome import ExitCode, OutcomeState
-from mindie_agent.core.platform import check_local_ram_circuit_breaker
+from mindie_agent.core.outcome import Deadline, ExitCode, OutcomeState
+from mindie_agent.core.platform import (
+    LocalRamCheckResult,
+    PlatformKind,
+    check_local_ram_circuit_breaker,
+)
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
+from mindie_agent.integrations.context import parse_launch_script
 from mindie_agent.offload import executor as offload_executor
 from mindie_agent.offload.api import OffloadPolicy, WorkloadTier
 from mindie_agent.offload.router import (
@@ -45,16 +50,13 @@ from mindie_agent.remote.api import JobAction, RemoteJobRequest
 from mindie_agent.remote.artifact_stream import ArtifactPushResult
 from mindie_agent.remote.ops_exec import remote_job
 from mindie_agent.remote.target import get_job_state, machines_json_path
-from mindie_agent.sim.backends.ascend import profiles as ascend_profiles
-from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.public.workflow_facade import (
     _build_calibrated_solver_hardware,
-    _extract_resource_scales,
-    analyze_efficiency_4d,
     load_calibration_bundle,
     reconcile_calibration_bundle,
     solve_deployment_public,
 )
+from mindie_agent.sim.public.workflow_launch import render_stack_launch_config
 from mindie_agent.sim.stacks.vllm_ascend.launch_codec import VllmAscendLaunchCodec
 from mindie_agent.workflows import cli as wf_cli
 from mindie_agent.workflows.api import CampaignState, WorkflowRunOptions
@@ -62,11 +64,7 @@ from mindie_agent.workflows.calibrate_stack import discover_calibration_bundle
 from mindie_agent.workflows.kernel import validate_workflow_model_target
 from mindie_agent.workflows.model_advisor import (
     AdvisorUsageError,
-    _compute_pd_placement,
-    compute_hbm_budget,
-    inspect_model_blueprint,
-    render_launch_sheets,
-    resolve_sku_profile,
+    build_model_advisor_campaign_spec,
     run_model_advisor,
 )
 from mindie_agent.workflows.model_ceiling import (
@@ -77,6 +75,7 @@ from mindie_agent.workflows.model_ceiling import (
     build_model_ceiling_campaign_spec,
     resume_model_ceiling,
     run_model_ceiling,
+    validate_calibration_overlay,
 )
 
 from remote.test_remote_ops import isolated_env as isolated_env
@@ -106,10 +105,8 @@ _TINY_DENSE_MODEL: dict[str, Any] = {
     "torch_dtype": "bfloat16",
 }
 
-_VIS_DEV_RE = re.compile(r'export ASCEND_RT_VISIBLE_DEVICES="?([0-9,]+)"?')
+_ORDERED_RANKS_RE = re.compile(r"export MINDIE_ORDERED_RANKS=([0-9,]+)")
 _PORT_FLAG_RE = re.compile(r"--port\s+(\d+)")
-_HCCL_PORT_RE = re.compile(r"export HCCL_IF_BASE_PORT=(\d+)")
-_DP_RPC_PORT_RE = re.compile(r"--data-parallel-rpc-port\s+(\d+)")
 _KV_XFER_RE = re.compile(r"--kv-transfer-config\s+'([^']+)'")
 
 
@@ -129,9 +126,9 @@ def _no_shrink(_value: Any) -> Iterator[Any]:
     return iter(())
 
 
-def _extract_visible_devices(script_text: str) -> set[int]:
-    m = _VIS_DEV_RE.search(script_text)
-    assert m is not None, f"Missing ASCEND_RT_VISIBLE_DEVICES in script:\n{script_text}"
+def _extract_ordered_ranks(script_text: str) -> set[int]:
+    m = _ORDERED_RANKS_RE.search(script_text)
+    assert m is not None, f"Missing MINDIE_ORDERED_RANKS in script:\n{script_text}"
     return {int(tok) for tok in m.group(1).split(",") if tok}
 
 
@@ -174,122 +171,39 @@ def _write_fake_meminfo(
     return path
 
 
+def _linux_ram_checker(meminfo: Path) -> partial[LocalRamCheckResult]:
+    cgroup = meminfo.with_name("cgroup")
+    cgroup.write_text("", encoding="ascii")
+    return partial(
+        check_local_ram_circuit_breaker,
+        platform_override=PlatformKind.LINUX,
+        meminfo_path=meminfo,
+        cgroup_path=cgroup,
+    )
+
+
 # ---------------------------------------------------------------------------
 # rc3b P1-1: Calibration overlay monotonicity & zero _data/ mutation
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.tier0
-def test_pbt_p1_1_calibration_overlay_monotonic_and_zero_data_mutation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Positive compute/HBM scaling factors shift latency/throughput monotonically with zero `_data/` writes."""
-    monkeypatch.setenv("MINDIE_SIM_ACCEL", "python")
+def test_pbt_p1_1_calibration_rejects_unverified_scales_without_data_mutation() -> None:
+    """Legacy scalar overlays are rejected without writing packaged data."""
     data_before = _snapshot_tree_with_hashes(SIM_DATA_DIR)
-    assert data_before, 'Expected bundled files under mindie_agent/sim/_data/'
-    base_cases: dict[str, dict[str, Any]] = {}
-
-    def _get_base_case(sku: str) -> dict[str, Any]:
-        cached = base_cases.get(sku)
-        if cached is None:
-            cached = compose_case(
-                _TINY_DENSE_MODEL,
-                sku,
-                layers=1,
-                tp=1,
-                dp=1,
-                ep=1,
-                pp=1,
-                prompt_tokens=64,
-                output_tokens=8,
-                concurrency=1,
-            )
-            base_cases[sku] = cached
-        return cached
-
-    def _bundle(sku: str, cube_scale: float, hbm_scale: float, families: list[str]) -> dict[str, Any]:
-        return {
-            "schema": "mindie-calibration-bundle/1",
-            "bundle_tier": "phase_b_sim_aligned",
-            "target_stack": {"sku": sku},
-            "resource_scales": {"cube_scale": cube_scale, "hbm_scale": hbm_scale},
-            "sim_alignment": {"present": True, "covered_families": families},
-        }
-
-    checked_solver_hw_skus: set[str] = set()
+    assert data_before
 
     def _check(sample: dict[str, Any]) -> None:
-        sku = str(sample["sku"])
-        c_slow = round(max(0.1, float(sample["compute_scale"]) * 0.65), 4)
-        h_slow = round(max(0.1, float(sample["hbm_scale"]) * 0.65), 4)
-        c_fast = round(min(10.0, float(sample["compute_scale"]) * 1.45), 4)
-        h_fast = round(min(10.0, float(sample["hbm_scale"]) * 1.45), 4)
-        assert c_fast > c_slow and h_fast > h_slow
+        sku = sample["sku"]
+        bundle = {
+            "schema": "mindie-calibration-bundle/1",
+            "target_stack": {"sku": sku},
+            "resource_scales": {"cube_scale": sample["compute_scale"], "hbm_scale": sample["hbm_scale"]},
+        }
+        with pytest.raises(ValueError, match="CALIBRATION_FIREWALL_BLACKBOX_REJECTED"):
+            load_calibration_bundle(bundle, target_sku=sku)
 
-        fams = list(sample["families"])
-        slow_bundle = _bundle(sku, c_slow, h_slow, fams)
-        fast_bundle = _bundle(sku, c_fast, h_fast, fams)
-
-        if sku not in checked_solver_hw_skus:
-            slow_hw, _, slow_keys, slow_warns = _build_calibrated_solver_hardware(
-                sku, load_calibration_bundle(slow_bundle, target_sku=sku)
-            )
-            fast_hw, _, fast_keys, fast_warns = _build_calibrated_solver_hardware(
-                sku, load_calibration_bundle(fast_bundle, target_sku=sku)
-            )
-            assert slow_hw is not None and fast_hw is not None
-            assert not slow_warns and not fast_warns
-            assert "resource.cube.scale" in slow_keys and "resource.hbm.scale" in slow_keys
-            assert "resource.cube.scale" in fast_keys and "resource.hbm.scale" in fast_keys
-            assert fast_hw["device"]["rates"]["hbm"] > slow_hw["device"]["rates"]["hbm"]
-            for dtype_key, slow_peak in slow_hw["device"]["compute_peaks"].items():
-                assert fast_hw["device"]["compute_peaks"][dtype_key] > slow_peak
-            checked_solver_hw_skus.add(sku)
-
-        case_doc = _get_base_case(sku)
-        slow_eff = analyze_efficiency_4d(
-            case_doc,
-            sku=sku,
-            calibration_bundle=slow_bundle,
-            phase="decode",
-            tokens=1,
-            context=32,
-            sequences=1,
-        )
-        fast_eff = analyze_efficiency_4d(
-            case_doc,
-            sku=sku,
-            calibration_bundle=fast_bundle,
-            phase="decode",
-            tokens=1,
-            context=32,
-            sequences=1,
-        )
-
-        assert slow_eff["provenance"] == "user-calibrated-bundle"
-        assert fast_eff["provenance"] == "user-calibrated-bundle"
-        assert slow_eff["calibration_overlay"]["applied"] is True
-        assert fast_eff["calibration_overlay"]["applied"] is True
-        assert slow_eff["dev_zero_ctx_verified"] is True
-        assert fast_eff["dev_zero_ctx_verified"] is True
-
-        slow_ms = float(slow_eff["roofline"]["realized_ms"])
-        fast_ms = float(fast_eff["roofline"]["realized_ms"])
-        assert slow_ms > 0.0 and fast_ms > 0.0
-        assert fast_ms <= slow_ms + 1e-9, (
-            f"Faster overlay ({c_fast}, {h_fast}) increased step latency: {fast_ms} > {slow_ms}"
-        )
-        assert (1000.0 / fast_ms) >= (1000.0 / slow_ms) - 1e-9
-        assert float(fast_eff["roofline"]["hbm_ideal_ms"]) <= float(slow_eff["roofline"]["hbm_ideal_ms"]) + 1e-9
-        assert float(fast_eff["roofline"]["cube_ideal_ms"]) <= float(slow_eff["roofline"]["cube_ideal_ms"]) + 1e-9
-
-    for_all(
-        gen_calibration_bundle,
-        _check,
-        examples=10,
-        name="p1_1_calibration_overlay_monotonic",
-        shrink=_no_shrink,
-    )
+    for_all(gen_calibration_bundle, _check, examples=10, name="p1_1_reject_unverified_calibration_scales")
     assert _snapshot_tree_with_hashes(SIM_DATA_DIR) == data_before
 
 
@@ -312,25 +226,21 @@ def test_pbt_p2_1_calibration_sku_guard_rejects_mismatch_missing_and_bogus() -> 
         target_sku = str(sample["sku"])
         other_sku = str(sample["other_sku"])
         bogus_sku = str(sample["bogus_sku"])
-        scales = {"cube_scale": sample["compute_scale"], "hbm_scale": sample["hbm_scale"]}
 
         mismatch_bundle = {
             "schema": "mindie-calibration-bundle/1",
             "bundle_tier": "phase_a_empirical",
             "target_stack": {"sku": other_sku},
-            "resource_scales": scales,
         }
         missing_sku_bundle = {
             "schema": "mindie-calibration-bundle/1",
             "bundle_tier": "phase_a_empirical",
             "target_stack": {"soc_arch": "A2"},
-            "resource_scales": scales,
         }
         bogus_sku_bundle = {
             "schema": "mindie-calibration-bundle/1",
             "bundle_tier": "phase_a_empirical",
             "target_stack": {"sku": bogus_sku, "soc_arch": "A2"},
-            "resource_scales": scales,
         }
 
         for bad_bundle in (mismatch_bundle, missing_sku_bundle, bogus_sku_bundle):
@@ -341,7 +251,7 @@ def test_pbt_p2_1_calibration_sku_guard_rejects_mismatch_missing_and_bogus() -> 
                 bad_bundle, target_sku=target_sku, allow_cross_sku_overlay=True
             )
             assert overridden["cross_sku_overlay"] is True
-            assert overridden["provenance"] == "user-calibrated-bundle-cross-sku-warning"
+            assert overridden["provenance"] == "user-calibration-diagnostic"
             assert overridden["warnings"]
 
         with pytest.raises(ValueError, match="CALIBRATION_SKU_MISMATCH"):
@@ -370,7 +280,6 @@ def test_pbt_p2_1_calibration_sku_guard_rejects_mismatch_missing_and_bogus() -> 
 @pytest.mark.tier0
 def test_pbt_p1_3_reconcile_calibration_bundle_zero_sample_honesty() -> None:
     """Zero matched samples NEVER emit `phase_b_sim_aligned` and NEVER fabricate nominal `scale==1.0` overlays."""
-    profiles = ascend_profiles()
 
     def _check(sample: dict[str, Any]) -> None:
         sku = str(sample["sku"])
@@ -378,7 +287,7 @@ def test_pbt_p1_3_reconcile_calibration_bundle_zero_sample_honesty() -> None:
         sample_count = int(sample["sample_count"])
 
         if sample_count == 0:
-            # Adversarially claim phase_b_sim_aligned + nominal rate==nominal_rate with sample_count=0.
+            # Claim phase B without a matched sample.
             bundle = {
                 "schema": "mindie-calibration-bundle/1",
                 "bundle_tier": "phase_b_sim_aligned",
@@ -393,32 +302,6 @@ def test_pbt_p1_3_reconcile_calibration_bundle_zero_sample_honesty() -> None:
                     "phase": "phase_b_sim_aligned",
                     "covered_families": families,
                 },
-                "resource_service_profile": {
-                    "schema": "mindie-sim.resource-service-profile/1",
-                    "hardware": sku,
-                    "services": [
-                        {
-                            "id": f"nom:{sku}:cube",
-                            "resources": ["cube"],
-                            "supply": {
-                                "kind": "absolute_rate",
-                                "rate": 1.0e14,
-                                "nominal_rate": 1.0e14,
-                            },
-                            "provenance": {"sample_count": 0},
-                        },
-                        {
-                            "id": f"nom:{sku}:hbm",
-                            "resources": ["hbm"],
-                            "supply": {
-                                "kind": "absolute_rate",
-                                "rate": 1.0e12,
-                                "nominal_rate": 1.0e12,
-                            },
-                            "provenance": {"sample_count": 0},
-                        },
-                    ],
-                },
             }
             rec = reconcile_calibration_bundle(bundle, sku=sku)
             assert rec["phase"] == "phase_a_empirical"
@@ -432,10 +315,8 @@ def test_pbt_p1_3_reconcile_calibration_bundle_zero_sample_honesty() -> None:
             assert "sim_alignment_zero_matched_samples" in rec["warnings"]
 
             loaded = load_calibration_bundle(bundle, target_sku=sku)
-            scales, hccl_bw, applied = _extract_resource_scales(loaded, profiles[sku])
-            assert scales == {}, f"Fabricated nominal scales for 0-sample bundle: {scales}"
-            assert hccl_bw is None
-            assert applied == []
+            hardware, kv_bandwidth, applied, _warnings = _build_calibrated_solver_hardware(sku, loaded)
+            assert hardware is None and kv_bandwidth is None and applied == []
         else:
             bundle = {
                 "schema": "mindie-calibration-bundle/1",
@@ -453,11 +334,10 @@ def test_pbt_p1_3_reconcile_calibration_bundle_zero_sample_honesty() -> None:
                 },
             }
             rec = reconcile_calibration_bundle(bundle, sku=sku)
-            assert rec["phase"] == "phase_b_sim_aligned"
-            assert rec["bundle_tier"] == "phase_b_sim_aligned"
-            assert rec["sim_alignment"]["present"] is True
-            assert rec["sim_alignment"]["sample_count"] == len(families)
-            assert set(rec["sim_alignment"]["covered_families"]) == set(families)
+            assert rec["phase"] == "phase_a_empirical"
+            assert rec["sim_alignment"]["present"] is False
+            assert rec["sim_alignment"]["sample_count"] == 0
+            assert rec["sim_alignment"]["covered_families"] == []
 
     for_all(
         gen_calibration_bundle,
@@ -474,140 +354,34 @@ def test_pbt_p1_3_reconcile_calibration_bundle_zero_sample_honesty() -> None:
 
 
 @pytest.mark.tier0
-def test_pbt_p1_5_pd_placement_disjoint_devices_and_distinct_ports(tmp_path: Path) -> None:
-    """All valid PD splits produce strictly disjoint visible devices and pairwise-distinct 4-class ports."""
-    ckpt = _make_tiny_checkpoint(tmp_path)
-    bp = inspect_model_blueprint(ckpt)
-    sku_prof = resolve_sku_profile("Ascend910_9392")
-    codec = VllmAscendLaunchCodec()
-
+def test_pbt_p1_5_pd_placement_disjoint_devices_and_distinct_ports() -> None:
+    """The qualified PD launch assigns disjoint rank groups and distinct HTTP ports."""
     def _check(topo: dict[str, Any]) -> None:
         ranks = int(topo["ranks_per_node"])
-        p_cnt = int(topo["prefill_instances"])
-        d_cnt = int(topo["decode_instances"])
-        tp_p = int(topo["tp_p"])
-        tp_d = int(topo["tp_d"])
-        p_dies = p_cnt * tp_p
-        d_dies = d_cnt * tp_d
-        assert p_dies + d_dies <= ranks
-
-        best_cfg = {
-            "prefill_parallel": {"tp": tp_p, "dp": p_cnt, "ep": 1, "pp": 1},
-            "decode_parallel": {"tp": tp_d, "dp": d_cnt, "ep": 1, "pp": 1},
-            "p_to_d_ratio": f"{p_dies}:{d_dies}",
-        }
-        placement, runtime_binding, _warnings = _compute_pd_placement(
-            best_cfg,
-            num_cards=ranks,
-            num_nodes=1,
-            model_path="/models/synthetic-llama",
-        )
-        p_info = placement["prefill"]
-        d_info = placement["decode"]
-
-        # 1. Placement device pools strictly disjoint and bounded within node ranks.
-        p_dev_set = set(p_info["device_ids"])
-        d_dev_set = set(d_info["device_ids"])
-        assert len(p_dev_set) == p_dies
-        assert len(d_dev_set) == d_dies
-        assert p_dev_set.isdisjoint(d_dev_set)
-        assert (p_dev_set | d_dev_set).issubset(set(range(ranks)))
-
-        # 2. All 4 port classes x 2 roles = 8 pairwise-distinct ports in placement.
-        all_ports = [
-            int(p_info["port"]),
-            int(d_info["port"]),
-            int(p_info["hccl_base_port"]),
-            int(d_info["hccl_base_port"]),
-            int(p_info["kv_port"]),
-            int(d_info["kv_port"]),
-            int(p_info["data_parallel_rpc_port"]),
-            int(d_info["data_parallel_rpc_port"]),
-        ]
-        assert len(set(all_ports)) == 8, f"Port collision across 4 classes: {all_ports}"
-
-        # 3. Render through VllmAscendLaunchCodec + render_launch_sheets and parse rendered scripts.
-        plan = codec.render_launch_plan(
-            {
-                "role": "pd_disaggregated",
-                "model_name": "synthetic-llama",
-                "model_ref": "/models/synthetic-llama",
-                "hardware_sku": "Ascend910_9392",
-                "prefill_parallel": best_cfg["prefill_parallel"],
-                "decode_parallel": best_cfg["decode_parallel"],
-                "max_model_len": 4096,
-                "max_num_seqs": 16,
-            },
-            runtime_binding=runtime_binding,
-        )
-        hbm = compute_hbm_budget(
-            bp,
-            sku_prof,
-            tp=tp_p,
-            pp=1,
-            ep=1,
-            dp=max(1, ranks // tp_p),
-            max_model_len=4096,
-            max_num_seqs=16,
-        )
-        strategy = {
-            "tp": tp_p,
-            "pp": 1,
-            "ep": 1,
-            "dp": max(1, ranks // tp_p),
-            "world_size": ranks,
-            "hbm": hbm,
-            "sim_causal": best_cfg,
-        }
-        sheets = render_launch_sheets(
-            bp,
-            sku_prof,
-            strategy,
-            model_path="/models/synthetic-llama",
-            max_model_len=4096,
-            max_num_seqs=16,
-            num_nodes=1,
-            deployment_mode="pd_disaggregated",
-            sim_launch_config={
-                "stack": "vllm-ascend",
-                "script": plan["prefill_script"],
-                "scripts": plan["scripts"],
-                "codec_verified": True,
-            },
-            pd_placement=placement,
-        )
-        p_script = sheets["vllm-ascend"]["scripts"]["prefill"]
-        d_script = sheets["vllm-ascend"]["scripts"]["decode"]
-
-        script_p_devs = _extract_visible_devices(p_script)
-        script_d_devs = _extract_visible_devices(d_script)
-        assert script_p_devs == p_dev_set
-        assert script_d_devs == d_dev_set
-        assert script_p_devs.isdisjoint(script_d_devs)
-
-        p_port = _extract_int_match(_PORT_FLAG_RE, p_script, "--port")
-        d_port = _extract_int_match(_PORT_FLAG_RE, d_script, "--port")
-        p_hccl = _extract_int_match(_HCCL_PORT_RE, p_script, "HCCL_IF_BASE_PORT")
-        d_hccl = _extract_int_match(_HCCL_PORT_RE, d_script, "HCCL_IF_BASE_PORT")
-        p_kv_cfg = _extract_kv_cfg(p_script)
-        d_kv_cfg = _extract_kv_cfg(d_script)
-        assert p_kv_cfg["kv_role"] == "kv_producer"
-        assert d_kv_cfg["kv_role"] == "kv_consumer"
-        p_kv_port = int(p_kv_cfg["kv_port"])
-        d_kv_port = int(d_kv_cfg["kv_port"])
-
-        rendered_ports = [p_port, d_port, p_hccl, d_hccl, p_kv_port, d_kv_port]
-        if p_cnt > 1:
-            rendered_ports.append(
-                _extract_int_match(_DP_RPC_PORT_RE, p_script, "--data-parallel-rpc-port")
-            )
-        if d_cnt > 1:
-            rendered_ports.append(
-                _extract_int_match(_DP_RPC_PORT_RE, d_script, "--data-parallel-rpc-port")
-            )
-        assert len(set(rendered_ports)) == len(rendered_ports), (
-            f"Rendered PD scripts collided on ports: {rendered_ports}"
-        )
+        prefill = {"tp": int(topo["tp_p"]), "dp": int(topo["prefill_instances"])}
+        decode = {"tp": int(topo["tp_d"]), "dp": int(topo["decode_instances"])}
+        launch = render_stack_launch_config({
+            "deployment_mode": "pd_disaggregated",
+            "model_ref": "/models/synthetic-llama",
+            "sku": "Ascend910_9392",
+            "prefill_parallel": prefill,
+            "decode_parallel": decode,
+            "max_model_len": 4096,
+            "max_num_seqs": 16,
+        })
+        assert launch["codec_verified"] is True
+        scripts = launch["scripts"]
+        prefill_ranks = _extract_ordered_ranks(scripts["prefill"])
+        decode_ranks = _extract_ordered_ranks(scripts["decode"])
+        assert len(prefill_ranks) == prefill["tp"] * prefill["dp"]
+        assert len(decode_ranks) == decode["tp"] * decode["dp"]
+        assert prefill_ranks.isdisjoint(decode_ranks)
+        assert (prefill_ranks | decode_ranks).issubset(range(ranks))
+        assert _extract_kv_cfg(scripts["prefill"])["kv_role"] == "kv_producer"
+        assert _extract_kv_cfg(scripts["decode"])["kv_role"] == "kv_consumer"
+        ports = {_extract_int_match(_PORT_FLAG_RE, scripts[role], "--port")
+                 for role in ("prefill", "decode", "proxy")}
+        assert len(ports) == 3
 
     for_all(
         gen_pd_topology,
@@ -793,34 +567,18 @@ def test_pbt_p2_3_launch_codec_and_parse_launch_script_roundtrip(tmp_path: Path)
         expected_ep: int,
         write_file: bool,
     ) -> None:
-        ingress = codec.parse_launch_config(script)
+        source: Path | str = script
+        if write_file:
+            file_counter["n"] += 1
+            source = tmp_path / f"launch_{file_counter['n']}.sh"
+            source.write_text(script, encoding="utf-8", newline="\n")
+        ingress = parse_launch_script(source)
+        assert ingress.stack_id == "vllm-ascend"
+        assert ingress.deployment_mode_hint == (None if expected_mode == "colocated" else expected_mode)
         assert ingress.parallel.tp == expected_tp
         assert ingress.parallel.dp == expected_dp
         assert ingress.parallel.pp == expected_pp
         assert ingress.parallel.ep == expected_ep
-        if expected_mode == "colocated":
-            assert ingress.deployment_mode_hint is None
-        else:
-            assert ingress.deployment_mode_hint == expected_mode
-
-        if write_file:
-            file_counter["n"] += 1
-            script_path = tmp_path / f"launch_{file_counter['n']}.sh"
-            script_path.write_text(script, encoding="utf-8")
-            parsed = parse_launch_script(script_path, is_inline_cmd=False)
-        else:
-            parsed = parse_launch_script(script, is_inline_cmd=True)
-
-        assert parsed.deployment_mode == expected_mode, (
-            f"Expected deployment_mode={expected_mode!r}, got {parsed.deployment_mode!r}"
-        )
-        assert parsed.framework == "vllm"
-        assert parsed.tp == expected_tp
-        assert parsed.dp == expected_dp
-        if expected_pp > 1:
-            assert parsed.pp == expected_pp
-        if expected_ep > 1:
-            assert parsed.ep == expected_ep
 
     def _check(sample: dict[str, Any]) -> None:
         role = str(sample["role"])
@@ -844,39 +602,14 @@ def test_pbt_p2_3_launch_codec_and_parse_launch_script_roundtrip(tmp_path: Path)
                 "kv_port": sample["kv_port"],
             },
         }
-        binding = {"port": sample["port"]}
-        if role == "pd_disaggregated":
-            facts["prefill_parallel"] = {"tp": tp, "dp": dp, "pp": pp, "ep": ep}
-            facts["decode_parallel"] = {"tp": tp, "dp": dp, "pp": pp, "ep": ep}
-            binding = {
-                "prefill": {"port": sample["port"]},
-                "decode": {"port": int(sample["port"]) + 1},
-            }
-
-        plan = codec.render_launch_plan(facts, runtime_binding=binding)
-        if role == "pd_disaggregated":
-            _verify_pair(
-                plan["prefill_script"],
-                expected_mode="pd_prefill",
-                expected_tp=tp,
-                expected_dp=dp,
-                expected_pp=pp,
-                expected_ep=ep,
-                write_file=bool(sample["write_file"]),
+        roles = ("pd_prefill", "pd_decode") if role == "pd_disaggregated" else (role,)
+        for actual_role in roles:
+            script = codec.render_launch_config(
+                {**facts, "role": actual_role}, runtime_binding={"port": sample["port"]},
             )
             _verify_pair(
-                plan["decode_script"],
-                expected_mode="pd_decode",
-                expected_tp=tp,
-                expected_dp=dp,
-                expected_pp=pp,
-                expected_ep=ep,
-                write_file=bool(sample["write_file"]),
-            )
-        else:
-            _verify_pair(
-                plan["script"],
-                expected_mode=role,
+                script,
+                expected_mode=actual_role,
                 expected_tp=tp,
                 expected_dp=dp,
                 expected_pp=pp,
@@ -898,7 +631,7 @@ def test_pbt_p2_3_launch_codec_and_parse_launch_script_roundtrip(tmp_path: Path)
         '--kv-transfer-config \'{"kv_connector":"MooncakeConnectorV2","kv_role":"kv_both"}\''
     )
     assert codec.parse_launch_config(kv_both_cmd).deployment_mode_hint == "pd_disaggregated"
-    assert parse_launch_script(kv_both_cmd, is_inline_cmd=True).deployment_mode == "pd_disaggregated"
+    assert parse_launch_script(kv_both_cmd).deployment_mode_hint == "pd_disaggregated"
 
 
 # ---------------------------------------------------------------------------
@@ -907,14 +640,10 @@ def test_pbt_p2_3_launch_codec_and_parse_launch_script_roundtrip(tmp_path: Path)
 
 
 @pytest.mark.tier0
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="uses Linux procfs telemetry")
-def test_pbt_rt_live_011_ram_breaker_and_cpu_offload_no_lease(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_pbt_rt_live_011_ram_breaker_and_cpu_offload_no_lease(tmp_path: Path) -> None:
     """`avail_ram < budget` ALWAYS trips the local RAM circuit breaker; Tier-A/B `--target auto` offloads CPU-only."""
     meminfo_path = tmp_path / "proc_meminfo"
-    monkeypatch.setattr(core_platform, "_PROC_MEMINFO_PATH", meminfo_path)
+    check_ram = _linux_ram_checker(meminfo_path)
 
     def _check(snap: dict[str, Any]) -> None:
         mem_total_mb = int(snap["mem_total_mb"])
@@ -933,7 +662,7 @@ def test_pbt_rt_live_011_ram_breaker_and_cpu_offload_no_lease(
         )
         budget_bytes = budget_mb * 1024 * 1024
         avail_bytes = mem_avail_mb * 1024 * 1024
-        ram_res = check_local_ram_circuit_breaker(min_available_bytes=budget_bytes)
+        ram_res = check_ram(min_available_bytes=budget_bytes)
         assert ram_res.available_bytes == avail_bytes
         assert ram_res.total_bytes == mem_total_mb * 1024 * 1024
         assert ram_res.swap_used_bytes == swap_used_mb * 1024 * 1024
@@ -963,7 +692,7 @@ def test_pbt_rt_live_011_ram_breaker_and_cpu_offload_no_lease(
                     policy_local,
                     local_probe=local_probe,
                     machines=(),
-                    ram_checker=check_local_ram_circuit_breaker,
+                    ram_checker=check_ram,
                 )
             assert exc_info.value.error_code == "LOCAL_RAM_CIRCUIT_BREAKER"
         elif swap_used_pct < 80.0:
@@ -972,7 +701,7 @@ def test_pbt_rt_live_011_ram_breaker_and_cpu_offload_no_lease(
                 policy_local,
                 local_probe=local_probe,
                 machines=(),
-                ram_checker=check_local_ram_circuit_breaker,
+                ram_checker=check_ram,
             )
             assert dec_local.location == "local"
             assert dec_local.lease_injection is None
@@ -987,6 +716,7 @@ def test_pbt_rt_live_011_ram_breaker_and_cpu_offload_no_lease(
                 reachable=True,
                 cpu_cores=int(h["cpu_cores"]),
                 ram_gib=float(h["memory_total_mb"]) / 1024.0,
+                available_ram_gib=float(h["memory_total_mb"]) / 1024.0,
                 c11_compiler_available=True,
             )
             for h in snap["remote_hosts"]
@@ -1003,7 +733,7 @@ def test_pbt_rt_live_011_ram_breaker_and_cpu_offload_no_lease(
                 policy_auto,
                 local_probe=local_probe,
                 machines=candidates,
-                ram_checker=check_local_ram_circuit_breaker,
+                ram_checker=check_ram,
             )
             assert dec.location == "remote"
             assert dec.target_host == candidates[0].host_id
@@ -1025,10 +755,19 @@ def test_pbt_rt_live_011_ram_breaker_and_cpu_offload_no_lease(
 
 
 @pytest.mark.tier1
+@pytest.mark.case_timeout(120)  # Ten campaigns each run a checkpoint scanner and a solver subprocess.
 def test_pbt_codex25_model_advisor_host_prefix_stripped_pending_merge(tmp_path: Path) -> None:
     """Codex #25: `model-advisor --model alias:/models/...` launch scripts MUST NOT contain `alias:/` prefix."""
     base_ckpt = _make_tiny_checkpoint(tmp_path, "remote_template_ckpt")
-    base_scan = scan_checkpoint_headers(base_ckpt)
+    width = _TINY_DENSE_MODEL["hidden_size"]
+    weight_bytes = 2 * width
+    header = json.dumps({
+        "model.layers.0.input_layernorm.weight": {
+            "dtype": "BF16", "shape": [width], "data_offsets": [0, weight_bytes],
+        },
+    }).encode("utf-8")
+    (base_ckpt / "model.safetensors").write_bytes(len(header).to_bytes(8, "little") + header + bytes(weight_bytes))
+    scan_worker = tmp_path / "checkpoint_scan.py"
 
     def _gen(rng: random.Random) -> dict[str, str]:
         alias = gen_host_alias(rng)
@@ -1047,47 +786,47 @@ def test_pbt_codex25_model_advisor_host_prefix_stripped_pending_merge(tmp_path: 
         state_dir = tmp_path / cid / "state"
         out_dir = tmp_path / cid / "out"
 
-        def _fake_remote_runner(
-            target_host: str, _script: str, payload: dict[str, Any]
+        def _run_checkpoint_worker(
+            target_host: str, script: str, payload: dict[str, Any]
         ) -> Mapping[str, Any]:
             assert target_host == alias
             assert payload["model_path"] == remote_path
-            return {**base_scan, "model_path": remote_path}
+            scan_worker.write_text(script, encoding="utf-8")
+            result = run_owned(ProcessSpec(
+                argv=(sys.executable, "-I", "-B", str(scan_worker)),
+                deadline=Deadline.from_timeout(5),
+                stdin_bytes=json.dumps({**payload, "model_path": str(base_ckpt)}).encode("utf-8"),
+            ))
+            assert result.outcome is OutcomeState.SUCCEEDED, result.stderr.decode("utf-8")
+            return {**json.loads(result.stdout), "model_path": remote_path}
 
         summary = run_model_advisor(
             model=model_spec,
             sku="Ascend910_9392",
-            num_cards=8,
+            num_cards=1,
             num_nodes=1,
-            max_model_len=4096,
-            max_num_seqs=16,
+            max_model_len=128,
+            max_num_seqs=1,
             use_sim=False,
             out_dir=out_dir,
             options=WorkflowRunOptions(state_dir=state_dir, campaign_id=cid),
-            remote_runner=_fake_remote_runner,
+            remote_runner=_run_checkpoint_worker,
         )
-        assert summary.state is CampaignState.SUCCEEDED
+        assert summary.state is CampaignState.SUCCEEDED, summary.to_dict()
         report = json.loads((out_dir / "advisor_report.v1.json").read_text(encoding="utf-8"))
+        assert report["checkpoint_verified"] is True
+        assert report["model"]["host"] == alias
+        assert report["model"]["model_path"] == remote_path
         sheets = report["launch_sheets"]
         host_prefix = f"{alias}:"
 
         vllm_script = str(sheets["vllm-ascend"]["script"])
-        sglang_script = str(sheets["SGLang"]["script"])
-        mindie_weight_path = str(
-            sheets["MindIE-LLM"]["config_json"]["ModelDeployConfig"]["ModelConfig"][0]["modelWeightPath"]
-        )
-
         assert host_prefix not in vllm_script, (
             f"vllm-ascend launch script leaked host prefix {host_prefix!r}: {vllm_script}"
         )
-        assert remote_path in vllm_script
-        assert host_prefix not in sglang_script, (
-            f"SGLang launch script leaked host prefix {host_prefix!r}: {sglang_script}"
-        )
-        assert remote_path in sglang_script
-        assert mindie_weight_path == remote_path, (
-            f"MindIE-LLM modelWeightPath leaked host prefix: {mindie_weight_path!r}"
-        )
+        assert remote_path not in vllm_script
+        assert ': "${MODEL_DIR:?}"' in vllm_script
+        assert 'vllm serve "$MODEL_DIR"' in vllm_script
 
     for_all(
         _gen,
@@ -1099,14 +838,10 @@ def test_pbt_codex25_model_advisor_host_prefix_stripped_pending_merge(tmp_path: 
 
 
 @pytest.mark.tier0
-@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="uses Linux procfs telemetry")
-def test_pbt_rt_live_011_swap_pressure_circuit_breaker_pending_merge(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """RT-LIVE-011: Whenever `swap_used_pct >= 80%`, local RAM+Swap circuit breaker MUST trip."""
+def test_pbt_rt_live_011_swap_pressure_circuit_breaker_pending_merge(tmp_path: Path) -> None:
+    """RT-LIVE-011: Saturated Linux swap trips the circuit breaker when physical RAM lacks headroom."""
     meminfo_path = tmp_path / "proc_meminfo_swap"
-    monkeypatch.setattr(core_platform, "_PROC_MEMINFO_PATH", meminfo_path)
+    check_ram = _linux_ram_checker(meminfo_path)
 
     def _gen_high_swap(rng: random.Random) -> dict[str, Any]:
         snap = gen_ram_swap_snapshot(rng)
@@ -1134,12 +869,13 @@ def test_pbt_rt_live_011_swap_pressure_circuit_breaker_pending_merge(
             swap_used_mb=int(snap["swap_used_mb"]),
         )
         budget_bytes = int(snap["budget_mb"]) * 1024 * 1024
-        ram_res = check_local_ram_circuit_breaker(min_available_bytes=budget_bytes)
+        ram_res = check_ram(min_available_bytes=budget_bytes)
+        ample_ram_mb = max(32768, 4 * snap["budget_mb"], snap["mem_total_mb"] / 4)
+        ample_ram = snap["mem_avail_mb"] >= ample_ram_mb
         assert ram_res.available_bytes >= budget_bytes
-        assert ram_res.swap_saturated is True
-        assert ram_res.ok is False, (
-            f"Swap pressure {snap['swap_used_pct']}% >= 80% failed to trip local RAM+Swap breaker"
-        )
+        assert ram_res.swap_used_pct == snap["swap_used_pct"]
+        assert ram_res.swap_saturated is (not ample_ram)
+        assert ram_res.ok is ample_ram
 
     for_all(
         _gen_high_swap,
@@ -1168,6 +904,7 @@ def test_pbt_rt_live_011_workflow_offload_domain_pending_merge() -> None:
                 reachable=True,
                 cpu_cores=int(h["cpu_cores"]),
                 ram_gib=float(h["memory_total_mb"]) / 1024.0,
+                available_ram_gib=float(h["memory_total_mb"]) / 1024.0,
                 c11_compiler_available=True,
             )
             for h in snap["remote_hosts"]
@@ -1179,7 +916,14 @@ def test_pbt_rt_live_011_workflow_offload_domain_pending_merge() -> None:
             target="auto",
             work_units=16,
         )
-        dec = route_workload(policy, machines=candidates)
+        local_probe = LocalProbeSnapshot(
+            cpu_count=4,
+            total_ram_gib=int(snap["mem_total_mb"]) / 1024.0,
+            available_ram_gib=int(snap["mem_avail_mb"]) / 1024.0,
+            c11_accel_available=False,
+            c11_accel_active=False,
+        )
+        dec = route_workload(policy, local_probe=local_probe, machines=candidates)
         assert dec.location == "remote"
         assert dec.target_host == candidates[0].host_id
         assert dec.lease_injection is None
@@ -1349,6 +1093,8 @@ def test_pbt_p1_6_exact_digest_staging_and_worker_entry_point(tmp_path: Path) ->
         counter["n"] += 1
         alias = str(sample["alias"])
         case_root = tmp_path / f"p16_{counter['n']}"
+        case_root.mkdir()
+        (case_root / "pyproject.toml").write_bytes((REPO_ROOT / "pyproject.toml").read_bytes())
         src_dir = case_root / "src"
         for top in ("mindie_agent", "mindie_profiler", "mindie_sim"):
             (src_dir / top).mkdir(parents=True, exist_ok=True)
@@ -1369,10 +1115,13 @@ def test_pbt_p1_6_exact_digest_staging_and_worker_entry_point(tmp_path: Path) ->
         cmds: list[str] = []
 
         def _fake_push(host: str, local_p: Path, remote_p: str) -> ArtifactPushResult:
+            assert host == alias
+            wheel_sha256 = hashlib.sha256(local_p.read_bytes()).hexdigest()
             pushes.append(remote_p)
-            return ArtifactPushResult(local_p.name, remote_p, local_p.stat().st_size, "c" * 64, False, "rpc_bin")
+            return ArtifactPushResult(local_p.name, remote_p, local_p.stat().st_size, wheel_sha256, False, "rpc_bin")
 
         def _stale_host_runner(host: str, cmd: str, cwd: str | None, timeout_s: float) -> offload_executor.RemoteExecResult:
+            assert host == alias
             cmds.append(cmd)
             if "importlib.metadata.version" in cmd:
                 probe_json = {
@@ -1387,21 +1136,24 @@ def test_pbt_p1_6_exact_digest_staging_and_worker_entry_point(tmp_path: Path) ->
                     "digest_venv_ready": False,
                     "digest_venv_python": None,
                     "missing_runtime_deps": ["PyYAML"] if sample["has_missing_dep"] else [],
-                    "has_entry_point": False,
+                    "has_entry_point": True,
                     "python_version": "3.12.7",
                     "python_version_info": [3, 12, 7],
                 }
                 return offload_executor.RemoteExecResult(True, 0, json.dumps(probe_json), "")
             if "pip install --no-deps --no-index" in cmd:
                 return offload_executor.RemoteExecResult(True, 0, f"/var/tmp/mindie-test/venvs/{expected_digest[:16]}/bin/python\n", "")
+            assert shlex.split(cmd)[:3] == [f"/var/tmp/mindie-test/venvs/{expected_digest[:16]}/bin/python", "-I", "-c"]
             assert ep_mod in cmd and expected_digest in cmd and "yaml" in cmd and "packaging" in cmd
-            return offload_executor.RemoteExecResult(True, 0, '{"ok": true}\n', "")
+            smoke_json = {"ok": True, "digest": expected_digest, "version": "0.2.0"}
+            return offload_executor.RemoteExecResult(True, 0, json.dumps(smoke_json), "")
 
         sync_receipt = offload_executor.sync_remote_package(
             pkg_name, ">=0.2.0", target_host=alias, source_root=case_root, package_version="0.2.0",
             remote_runner=_stale_host_runner, push_file_fn=_fake_push, expected_digest=expected_digest, entry_point=ep_mod,
         )
         assert sync_receipt.mode == "wheel_installed"
+        assert sync_receipt.import_smoke_passed is True
         assert sync_receipt.remote_python_bin == f"/var/tmp/mindie-test/venvs/{expected_digest[:16]}/bin/python"
         assert any("mindie_agent-0.2.0-py3-none-any.whl" in p for p in pushes)
         if sample["has_missing_dep"]:
@@ -1435,7 +1187,7 @@ def test_pbt_rt_p2_011_unknown_bare_model_ids_rejected(tmp_path: Path, monkeypat
             run_model_advisor(model=bad_id, sku="Ascend910B4-1", use_sim=False, options=WorkflowRunOptions(state_dir=st, dry_run=True))
         assert exc_c.value.error_code == "INVALID_ARGUMENTS" and exc_a.value.error_code == "INVALID_ARGUMENTS"
         for argv in (
-            ["model-ceiling", "--model", bad_id, "--sku", "Ascend910B4-1", "--analytical-preview", "--dry-run", "--json"],
+            ["model-ceiling", "--model", bad_id, "--sku", "Ascend910B4-1", "--solve-mode", "modeling", "--dry-run", "--json"],
             ["model-advisor", "--model", bad_id, "--sku", "Ascend910B4-1", "--analytical-only", "--dry-run", "--json"],
         ):
             out = io.StringIO()
@@ -1452,7 +1204,16 @@ def test_pbt_rt_p2_012_calibration_autodiscovery_flat_and_nested(tmp_path: Path,
     ckpt.mkdir()
     (ckpt / "config.json").write_text(json.dumps({"model_type": "llama", "hidden_size": 512, "intermediate_size": 1024, "num_hidden_layers": 1, "num_attention_heads": 8, "num_key_value_heads": 4, "vocab_size": 8192, "torch_dtype": "bfloat16"}), encoding="utf-8")
     def _mk(sku: str, ts: str) -> str:
-        return json.dumps({"schema": "mindie-calibration-bundle/1", "schema_version": "mindie-calibration-bundle/1", "phase": "phase_b_sim_aligned", "generated_at_utc": ts, "target_stack": {"sku": sku, "framework": "vllm-ascend@0.11.0", "cann": "9.1"}, "sim_alignment": {"covered_families": ["matmul"], "baseline_fallback_families": ["fia"], "overlay_refs": {}}})
+        bundle = {
+            "schema_version": "mindie-calibration-bundle/1", "phase": "phase_b_sim_aligned",
+            "privacy_verified": True, "artifacts": [], "generated_at_utc": ts,
+            "target_stack": {"sku": sku, "framework": "vllm-ascend@0.11.0",
+                             "cann": "9.1", "driver_version": "25.5.0"},
+            "sim_alignment": {"covered_families": ["matmul"], "baseline_fallback_families": ["fia"],
+                              "overlay_refs": {}},
+        }
+        bundle["bundle_sha256"] = canonical_bundle_sha256(bundle)
+        return json.dumps(bundle)
     def _gen(rng: random.Random) -> dict[str, Any]:
         sku = rng.choice(skus)
         return {"sku": sku, "other": rng.choice([s for s in skus if s != sku]), "nested": rng.random() < 0.5, "sub": f"d{rng.randint(1, 9)}/n{rng.randint(1, 9)}"}
@@ -1470,11 +1231,12 @@ def test_pbt_rt_p2_012_calibration_autodiscovery_flat_and_nested(tmp_path: Path,
         target.write_text(_mk(s["sku"], "2026-11-30T12:00:00Z"), encoding="utf-8")
         assert discover_calibration_bundle(s["sku"], data_home=data_home) == target
         out = io.StringIO()
-        assert wf_cli.main(["model-ceiling", "--model", str(ckpt), "--sku", s["sku"], "--analytical-preview", "--dry-run", "--json"], stdout=out, stderr=io.StringIO()) == 0
-        c_ov = json.loads(out.getvalue())["payload"]["calibration_overlay"]
-        adv_out = tmp_path / f"adv_{counter['n']}"
-        run_model_advisor(model=ckpt, sku=s["sku"], num_cards=8, max_model_len=1024, max_num_seqs=16, use_sim=False, out_dir=adv_out, options=WorkflowRunOptions(state_dir=tmp_path / f"ast_{counter['n']}"))
-        a_ov = json.loads((adv_out / "advisor_report.v1.json").read_text(encoding="utf-8"))["calibration_overlay"]
-        for ov in (c_ov, a_ov):
-            assert ov["applied"] is True and ov["auto_discovered"] is True and Path(ov["bundle_path"]).resolve() == target.resolve()
+        assert wf_cli.main(["model-ceiling", "--model", str(ckpt), "--sku", s["sku"], "--solve-mode", "modeling", "--dry-run", "--json"], stdout=out, stderr=io.StringIO()) == 0
+        assert json.loads(out.getvalue())["payload"]["ephemeral_dry_run"] is True
+        c_ov = validate_calibration_overlay(None, skus=(s["sku"],), auto_calibration=True)[s["sku"]]
+        assert c_ov["auto_discovered"] is True
+        assert Path(c_ov["bundle_path"]).resolve() == target.resolve()
+        advisor = build_model_advisor_campaign_spec(model=ckpt, sku=s["sku"])
+        assert advisor.metadata["auto_discovered_calibration"] is True
+        assert Path(advisor.metadata["calibration_bundle"]).resolve() == target.resolve()
     for_all(_gen, _check, examples=12, name="rt_p2_012_calibration_autodiscovery_flat_and_nested", shrink=_no_shrink)

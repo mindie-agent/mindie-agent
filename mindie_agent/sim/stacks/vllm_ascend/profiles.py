@@ -26,18 +26,19 @@
 """
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping
-from functools import lru_cache
+from collections.abc import Callable, Mapping
+from functools import cache
 from pathlib import Path
-from typing import Any
 
+from mindie_agent.sim.catalog.expert_slots import resolve_moe_route_policy
 from mindie_agent.sim.feature_mechanisms import (
     STACK_MANIFEST_SCHEMA as MANIFEST_SCHEMA,
 )
 from mindie_agent.sim.feature_mechanisms import (
     SUPPORTED_STACK_MANIFEST_SCHEMAS,
+    RuntimeStackProfile,
     load_runtime_stack_manifest,
+    read_stack_manifest,
 )
 from mindie_agent.sim.feature_mechanisms import (
     extract_model_capabilities as extract_model_capabilities,
@@ -48,13 +49,37 @@ from mindie_agent.sim.feature_mechanisms import (
 from mindie_agent.sim.feature_mechanisms import (
     normalize_hw_family as normalize_hw_family,
 )
+from mindie_agent.sim.hub.abi_resolver import is_shipping_abi_available
 from mindie_agent.sim.hub.feature_resolver import FeatureMechanismResolver
-from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.ir.total_values import (
+    EMPTY_SLOT,
+    JsonNull,
+    JsonObject,
+    JsonValue,
+    LookupResult,
+    Slot,
+)
+from mindie_agent.sim.schema.common import ModelingError, capture_keys
 from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.schema.json_wire import (
+    is_wire_null,
+    normalize_json_object,
+    wire_array,
+    wire_integer,
+)
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.stack import ManifestBinding, RuntimeQuantPlan, StackTrack
+from mindie_agent.sim.schema.stack import (
+    CAPTURE_MODE_TO_RUNTIME,
+    CaptureBucketRule,
+    CaptureMode,
+    ManifestBinding,
+    RecipeLoweringBinding,
+    RuntimeQuantPlan,
+    StackTrack,
+)
 
+from ..protocol import stack_integer
 from .checkpoint_registry import (
     DEFAULT_CHECKPOINTS_BY_MODEL_HW,
     lookup_default_checkpoint_repo,
@@ -64,7 +89,6 @@ from .checkpoint_registry import (
 VLLM_ASCEND_STACK_ID = "vllm-ascend"
 VLLM_ASCEND_REPO = "vllm-project/vllm-ascend"
 MANIFEST_PATH = Path(__file__).resolve().parents[2] / "_data" / "stacks" / "vllm_ascend.json"
-MAX_MANIFEST_BYTES = 50 * 1024 * 1024
 
 FUSED_MC2_DISABLED = 0
 FUSED_MC2_DISPATCH_FFN_COMBINE = 1
@@ -109,19 +133,22 @@ def normalize_canonical_model(model_or_name: ModelSpec | str) -> str:
 
 def resolve_model_type(model: ModelSpec) -> str:
     """Extract declared HF ``model_type`` metadata without model-name heuristics."""
-    facts = dict(getattr(model, "catalog_facts", ()) or ())
-    meta = dict(getattr(model, "metadata", ()) or ())
-    return str(
-        facts.get("model_type") or meta.get("source_model_type") or meta.get("model_type") or ""
-    ).strip().lower()
+    catalog_type = _model_label(model.catalog_facts, "model_type")
+    source_type = _model_label(model.metadata, "source_model_type")
+    return (catalog_type or source_type or _model_label(model.metadata, "model_type")).strip().lower()
 
 
-def default_checkpoint_repo(canonical_model: str, hw_family: str) -> str | None:
+def _model_label(entries: tuple[tuple[str, JsonValue], ...], field: str) -> str:
+    result = ""
+    for key, value in entries:
+        if key == field:
+            result = str(value) if value and not is_wire_null(value) else ""
+    return result
+
+
+def default_checkpoint_repo(canonical_model: str, hw_family: str) -> LookupResult[str]:
     """Return exact curated checkpoint repository for ``(canonical_model, hw_family)``."""
-    hw = normalize_hw_family(hw_family)
-    if hw not in {"a2", "a3", "a5"}:
-        return None
-    return lookup_default_checkpoint_repo(canonical_model, hw)
+    return lookup_default_checkpoint_repo(canonical_model, normalize_hw_family(hw_family))
 
 
 def validate_vllm_ascend_quant_isa(
@@ -136,7 +163,7 @@ def validate_vllm_ascend_quant_isa(
     warnings: list[str] = []
     if hw in A2_A3_INT_ONLY_FAMILIES:
         q_lower = str(quant_preset_or_tag or "").strip().lower()
-        kv_lower = str(kv_cache_dtype or "bf16").strip().lower()
+        kv_lower = str(kv_cache_dtype or "").strip().lower()
         if any(tok in q_lower for tok in A5_ONLY_QUANT_TOKENS):
             msg = (
                 f"hw_isa_incompatible:{hw}:weight_quant={quant_preset_or_tag}:"
@@ -156,57 +183,59 @@ def validate_vllm_ascend_quant_isa(
     return tuple(warnings)
 
 
-@lru_cache(maxsize=1)
-def load_vllm_ascend_manifest() -> dict[str, Any]:
-    """Load and strictly validate packaged ``vllm-ascend`` plugin ``manifest.json``."""
-    if not MANIFEST_PATH.is_file():
-        raise ModelingError(f"vllm_ascend_manifest_missing:{MANIFEST_PATH}")
-    if MANIFEST_PATH.stat().st_size > MAX_MANIFEST_BYTES:
-        raise ModelingError(f"vllm_ascend_manifest_exceeds_50_mib:{MANIFEST_PATH}")
-    raw = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    if not isinstance(raw, Mapping) or raw.get("schema") not in SUPPORTED_STACK_MANIFEST_SCHEMAS:
+_cache_packaged: Callable[
+    [Callable[[], tuple[JsonObject, RuntimeStackProfile]]],
+    Callable[[], tuple[JsonObject, RuntimeStackProfile]],
+] = cache
+
+
+@_cache_packaged
+def _load_packaged_manifest() -> tuple[JsonObject, RuntimeStackProfile]:
+    raw = read_stack_manifest(MANIFEST_PATH)
+    if raw.get("schema") not in SUPPORTED_STACK_MANIFEST_SCHEMAS or raw.get("stack_id") != VLLM_ASCEND_STACK_ID:
         raise ModelingError("vllm_ascend_manifest_schema_invalid")
-    for item in raw.get("bindings") or ():
-        mech_id = str(item.get("mechanism_id") or "")
-        if item.get("models"):
-            raise ModelingError(f"vllm_ascend_manifest_ag014_models_forbidden:{mech_id}")
-        if not str(item.get("legacy_lowering_pass_id") or item.get("lowering_pass_id") or "").strip():
-            raise ModelingError(f"vllm_ascend_manifest_missing_lowering_pass_id:{mech_id}")
-        prov_raw = item.get("provenance") or {}
-        if not str(prov_raw.get("source_sha256") or "").strip():
-            raise ModelingError(f"vllm_ascend_manifest_missing_source_sha256:{mech_id}")
-    return dict(raw)
+    return raw, load_runtime_stack_manifest(raw)
 
 
-@lru_cache(maxsize=1)
+def load_vllm_ascend_manifest() -> JsonObject:
+    """Return the validated packaged stack manifest."""
+    return _load_packaged_manifest()[0]
+
+
 def load_manifest_bindings() -> tuple[ManifestBinding, ...]:
-    """Return immutable ``ManifestBinding`` records from ``manifest.json``."""
-    return load_runtime_stack_manifest(load_vllm_ascend_manifest()).bindings
+    """Return the validated, immutable manifest bindings."""
+    return _load_packaged_manifest()[1].bindings
 
 
-def _load_structural_model_if_str(model_or_name: ModelSpec | str | None) -> ModelSpec | None:
-    if isinstance(model_or_name, ModelSpec):
-        return model_or_name
-    if isinstance(model_or_name, str) and model_or_name.strip():
-        from mindie_agent.sim.model_catalog import load_model
-        key = normalize_checkpoint_model_key(model_or_name)
-        for cand in dict.fromkeys((model_or_name.strip(), key)):
-            try:
-                return load_model(cand)
-            except (KeyError, FileNotFoundError, ModelingError):
-                continue
-    return None
+def _load_structural_model(model_or_name: Slot[ModelSpec | str]) -> Slot[ModelSpec]:
+    if not model_or_name.present:
+        return EMPTY_SLOT
+    value = model_or_name.value
+    if isinstance(value, ModelSpec):
+        return Slot.of(value)
+    if value.strip():
+        from mindie_agent.sim.catalog.loading import ModelCatalogMiss, load_model
+
+        key = value.strip()
+        try:
+            return Slot.of(load_model(key))
+        except ModelCatalogMiss:
+            alias = normalize_checkpoint_model_key(key)
+            if alias == key:
+                raise
+            return Slot.of(load_model(alias))
+    return EMPTY_SLOT
 
 
 def resolve_manifest_bindings(
     track: StackTrack,
-    model_or_name: ModelSpec | str | None,
+    model_or_name: Slot[ModelSpec | str],
     arch: str,
     *,
-    phase: str | None = None,
-    capabilities: Mapping[str, Any] | None = None,
-    parallel: ParallelSpec | None = None,
-    quant_plan: RuntimeQuantPlan | None = None,
+    phase: Slot[str] = EMPTY_SLOT,
+    capabilities: Slot[Mapping[str, bool | int | str]] = EMPTY_SLOT,
+    parallel: Slot[ParallelSpec] = EMPTY_SLOT,
+    quant_plan: Slot[RuntimeQuantPlan] = EMPTY_SLOT,
     speculative_k: int = 0,
     sp_enabled: bool = False,
 ) -> tuple[ManifestBinding, ...]:
@@ -214,13 +243,13 @@ def resolve_manifest_bindings(
     if track == "eager":
         return ()
     hw = normalize_hw_family(arch)
-    if capabilities is None:
-        capabilities = extract_model_capabilities(
-            _load_structural_model_if_str(model_or_name), arch=hw, parallel=parallel,
-            quant_plan=quant_plan, speculative_k=speculative_k, sp_enabled=sp_enabled,
-        )
+    resolved = capabilities.value if capabilities.present else extract_model_capabilities(
+        model_slot.value if (model_slot := _load_structural_model(model_or_name)).present else None, arch=hw,
+        parallel=parallel.value if parallel.present else None, quant_plan=quant_plan.value if quant_plan.present else None,
+        speculative_k=speculative_k, sp_enabled=sp_enabled,
+    )
     return FeatureMechanismResolver.select_manifest_bindings(
-        load_manifest_bindings(), track=track, arch=hw, phase=phase, capabilities=capabilities,
+        load_manifest_bindings(), track=track, arch=hw, phase=phase, capabilities=resolved,
     )
 
 
@@ -228,44 +257,43 @@ def shipping_collective_policy(
     arch: str,
     *,
     canonical: str = "",
-    role: str | None = None,
-    model: ModelSpec | None = None,
-) -> dict[str, Any] | None:
+    role: Slot[str] = EMPTY_SLOT,
+    model: Slot[ModelSpec] = EMPTY_SLOT,
+) -> Slot[JsonObject]:
     """Resolve arch-disjoint shipping collective policy strictly from hardware arch and role."""
     del canonical, model
     arch_norm = normalize_hw_family(arch)
-    role_norm = str(role or "").strip().lower() or "colocated"
+    role_norm = role.value_or("").strip().lower() or "colocated"
     if role_norm not in _VALID_ROLES:
         raise ModelingError(f"shipping_collective_policy_invalid_role:{role!r}")
     if arch_norm == "a5":
-        env_mode = "CCU_SCHED" if role_norm == "pd_decode" else "CCU_MS"
-        return {
+        return Slot.of({
             "arch": "a5",
             "role": role_norm,
-            "process_env_mode": env_mode,
-            "executor": "ccu_ms",
+            "process_env_mode": "CCU_SCHED",
+            "executor": "ccu_sched",
             "fabric": "ub_direct",
             "oneshot_active": True,
-        }
+        })
     if arch_norm == "a3":
-        return {
+        return Slot.of({
             "arch": "a3",
             "role": role_norm,
             "process_env_mode": "AIV",
             "executor": "aiv",
             "fabric": "hccs_sw",
             "oneshot_active": True,
-        }
+        })
     if arch_norm == "a2":
-        return {
+        return Slot.of({
             "arch": "a2",
             "role": role_norm,
             "process_env_mode": "AIV",
             "executor": "aiv",
             "fabric": "hccs_8p_roce",
             "oneshot_active": True,
-        }
-    return None
+        })
+    return Slot()
 
 
 def resolve_fused_mc2_and_mso(
@@ -273,7 +301,7 @@ def resolve_fused_mc2_and_mso(
     arch: str,
     model: ModelSpec,
     parallel: ParallelSpec,
-    requested_fused_mc2: int | None,
+    requested_fused_mc2: Slot[int],
     requested_mso: bool,
 ) -> tuple[int, bool, tuple[tuple[str, str, str], ...]]:
     """Resolve upstream ``enable_fused_mc2`` level vs MSO mutex and ISA legality."""
@@ -282,12 +310,12 @@ def resolve_fused_mc2_and_mso(
     has_moe = bool(model.num_experts > 0 or any(p.ffn == "moe" for p in model.layer_plans))
     has_shared = bool(model.num_shared_experts > 0 or any(p.num_shared_experts > 0 for p in model.layer_plans))
     has_gated_shared = any(
-        p.ffn == "moe" and bool(getattr(p, "shared_expert_gate", False))
+        p.ffn == "moe" and p.shared_expert_gate
         for p in model.layer_plans
     )
     eff_mc2 = FUSED_MC2_DISABLED
-    if requested_fused_mc2 is not None:
-        lvl = int(requested_fused_mc2)
+    if requested_fused_mc2.present:
+        lvl = requested_fused_mc2.value
         if not has_moe and lvl > FUSED_MC2_DISABLED:
             dispositions.append(("enable_fused_mc2", "rejected", "dense_model_has_no_moe_mc2"))
         elif parallel.ep <= 1 and lvl > FUSED_MC2_DISABLED:
@@ -333,34 +361,34 @@ def simulation_config(
     sku: str,
     arch: str,
     *,
-    role: str | None = None,
-    model: ModelSpec | None = None,
-) -> dict[str, Any]:
+    role: Slot[str] = EMPTY_SLOT,
+    model: Slot[ModelSpec] = EMPTY_SLOT,
+) -> JsonObject:
     """Derive vLLM-Ascend runtime defaults purely from structural ``ModelSpec``, hardware, and role."""
     if not str(sku or "").strip():
         raise ModelingError("simulation_config_sku_required")
     hw = normalize_hw_family(arch or sku)
     if hw not in {"a2", "a3", "a5"}:
         raise ModelingError(f"simulation_config_unsupported_arch:{arch!r}:{sku!r}")
-    role_norm = str(role or "colocated").strip().lower()
+    role_norm = role.value_or("colocated").strip().lower()
     if role_norm not in _VALID_ROLES:
         raise ModelingError(f"simulation_config_invalid_role:{role!r}")
 
-    spec = model if model is not None else _load_structural_model_if_str(model_or_key)
-    caps = extract_model_capabilities(spec, arch=hw)
-    coll = shipping_collective_policy(hw, role=role_norm, model=spec)
-    env: dict[str, str] = {"VLLM_USE_V1": "1"}
-    if coll and coll.get("process_env_mode"):
-        env["HCCL_OP_EXPANSION_MODE"] = str(coll["process_env_mode"])
+    spec = model if model.present else _load_structural_model(Slot.of(model_or_key))
+    caps = extract_model_capabilities(spec.value if spec.present else None, arch=hw)
+    coll = shipping_collective_policy(hw, role=Slot.of(role_norm), model=spec)
+    env: JsonObject = {"VLLM_USE_V1": "1"}
+    if coll.present and coll.value.get("process_env_mode"):
+        env["HCCL_OP_EXPANSION_MODE"] = str(coll.value["process_env_mode"])
 
     has_latent_mla_rope = bool(
-        spec is not None and any(
+        spec.present and any(
             p.attention == "mla"
             and p.mla_variant == "latent_mla"
             and p.cache_kind == "dense"
             and int(p.qk_rope_head_dim or 0) > 0
             and not bool(p.mla_use_nope)
-            for p in spec.layer_plans
+            for p in spec.value.layer_plans
         )
     )
     mlapo = bool(has_latent_mla_rope and role_norm != "pd_prefill")
@@ -368,9 +396,9 @@ def simulation_config(
         env["VLLM_ASCEND_ENABLE_MLAPO"] = "1"
 
     has_latent_moe = bool(
-        spec is not None and any(int(p.expert_latent_size or 0) > 0 for p in spec.layer_plans)
+        spec.present and any(int(p.expert_latent_size or 0) > 0 for p in spec.value.layer_plans)
     )
-    tutorial_flags: dict[str, Any] = {}
+    tutorial_flags: JsonObject = {}
     if hw == "a5" and caps["has_moe"] and (caps["ffn_activation"] == "situ" or has_latent_moe):
         tutorial_flags["enable_fused_mc2"] = FUSED_MC2_DISABLED
     if hw == "a5" and caps["has_kpool_indexer"]:
@@ -378,56 +406,249 @@ def simulation_config(
         tutorial_flags["indexer_kv_dtype"] = "fp8"
     elif hw in A2_A3_INT_ONLY_FAMILIES and caps["has_kpool_indexer"]:
         tutorial_flags["kv_cache_dtype"] = "int8"
-    mso = bool(
-        caps["has_moe"]
-        and caps["has_shared_expert"]
-        and int(tutorial_flags.get("enable_fused_mc2") or 0) <= FUSED_MC2_DISABLED
-    )
-    engram_offload = bool(spec is not None and getattr(spec, "engram", None) is not None)
-    spec_meta = dict(getattr(spec, "metadata", ()) or ()) if spec is not None else {}
-    if spec_meta.get("cache_allocator") == "paired_sfa":
-        kv_block_size: int | None = PAIRED_SFA_DOC_BLOCK_SIZE
+    mso = bool(caps["has_moe"] and caps["has_shared_expert"])
+    engram_offload = spec.present and spec.value.engram.present
+    allocator = _model_label(spec.value.metadata, "cache_allocator") if spec.present else ""
+    kv_block_size: Slot[int] = EMPTY_SLOT
+    if allocator == "paired_sfa":
+        kv_block_size = Slot.of(PAIRED_SFA_DOC_BLOCK_SIZE)
     elif hw == "a5" and caps["has_csa2_compressed_indexer"] and not engram_offload:
-        kv_block_size = COMPRESSED_KV_BLOCK_SIZE
-    else:
-        kv_block_size = None
-    default_quant: str | None = None
-    if hw in A2_A3_INT_ONLY_FAMILIES and spec is not None and spec.quant is not None:
+        kv_block_size = Slot.of(COMPRESSED_KV_BLOCK_SIZE)
+    default_quant: Slot[str] = EMPTY_SLOT
+    if hw in A2_A3_INT_ONLY_FAMILIES and spec.present and spec.value.quant.present:
         q_fmts = {
-            str(spec.quant.weight_format or "").strip().lower(),
-            str(spec.quant.expert_weight_format or "").strip().lower(),
-            str(spec.quant.name or "").strip().lower(),
+            str(spec.value.quant.value.weight_format or "").strip().lower(),
+            str(spec.value.quant.value.expert_weight_format or "").strip().lower(),
+            str(spec.value.quant.value.name or "").strip().lower(),
         }
         if (
             caps["has_mxfp_weights"]
             or any(any(tok in fmt for tok in A5_ONLY_QUANT_TOKENS) for fmt in q_fmts)
         ):
-            default_quant = "w4a8" if (caps["has_moe"] and caps["has_fp4_or_w4a8_experts"]) else "w8a8"
+            default_quant = Slot.of("w4a8" if caps["has_moe"] and caps["has_fp4_or_w4a8_experts"] else "w8a8")
     q_basis = (
-        "hardware_isa_int_quant_fallback" if default_quant is not None
+        "hardware_isa_int_quant_fallback" if default_quant.present
         else "preserve_caller_no_documented_hardware_quantization"
     )
     return {
-        "model": str(spec.name) if spec is not None else str(model_or_key or ""),
+        "model": str(spec.value.name) if spec.present else str(model_or_key or ""),
         "sku": str(sku).strip(),
         "hardware_arch": hw,
         "role": role_norm,
-        "quant": default_quant,
+        "quant": default_quant.value if default_quant.present else JsonNull.NULL,
         "quantization_basis": q_basis,
         "coverage": "supported_simulation_subset",
         "graph_capture_mode": "full",
-        "compilation_config": {"cudagraph_mode": "FULL_DECODE_ONLY"},
+        "compilation_config": {"cudagraph_mode": "DECODE_ONLY_GRAPH_CAPTURE"},
         "sp": True,
         "mlapo": mlapo,
         "mtp_proposal_tokens": NO_MTP_PROPOSAL_TOKENS,
         "multistream_overlap_shared_expert": mso,
         "engram_cpu_offload": engram_offload,
-        "kv_block_size": kv_block_size,
+        "kv_block_size": kv_block_size.value if kv_block_size.present else JsonNull.NULL,
         "env": env,
         "tutorial_flags": tutorial_flags,
-        "shipping_collective_policy": coll,
+        "mla_prolog_enabled": str(env.get("VLLM_ASCEND_ENABLE_MLAPO", "")).strip().lower()
+        not in {"0", "false", "no"},
+        "shipping_collective_policy": coll.value if coll.present else JsonNull.NULL,
         "source": "structural_vllm_ascend_defaults",
     }
+
+
+_INT_WEIGHT_FORMATS = frozenset({"int8", "int4"})
+_WEIGHT_NZ_ARCHES = frozenset({"a2", "a3"})
+_MECHANISM_RECIPES = {
+    "cann_indexer_compressor": "ascend_cann_compressor",
+    "native_residual_norm": "ascend_native_norm",
+    "mla_prolog_v3": "ascend_mla_prolog_v3",
+    "attention_residual_prefix": "ascend_attn_res_prefix",
+    "recurrent_kda_arch35": "ascend_recurrent_kda_arch35",
+    "recurrent_kda_arch22": "ascend_recurrent_kda_arch22",
+    "recurrent_gdn_decode": "ascend_gdn_decode",
+}
+
+
+def uses_integer_weights(model_spec: ModelSpec) -> bool:
+    """Return True when resident target weights use integer quantization (W8/W4)."""
+    if not model_spec.quant.present:
+        return False
+    quant = model_spec.quant.value
+    return (
+        quant.weight_format.strip().lower() in _INT_WEIGHT_FORMATS
+        or quant.expert_weight_format.strip().lower() in _INT_WEIGHT_FORMATS
+    )
+
+
+
+def apply_arch_weight_nz_policy(
+    additional: JsonObject,
+    *,
+    arch: str,
+    model_spec: ModelSpec,
+) -> None:
+    """Enable FRACTAL_NZ weight layout only on A2/A3 integer weights; never on A5 MXFP."""
+    if arch in _WEIGHT_NZ_ARCHES and uses_integer_weights(model_spec):
+        additional.setdefault("enable_weight_nz_layout", True)
+    elif arch == "a5":
+        additional.pop("enable_weight_nz_layout", None)
+
+
+
+def _runtime_record(raw: JsonValue, name: str) -> JsonObject:
+    if not raw or is_wire_null(raw):
+        return {}
+    return normalize_json_object(raw, path=name)
+
+
+def sync_moe_route_on_runtime(
+    runtime_dict: JsonObject,
+    *,
+    arch: str,
+    model_spec: ModelSpec,
+    tp: int,
+    strict_level3: bool = False,
+) -> JsonObject:
+    """Enforce upstream MC2 and MSO rules at the runtime wire boundary."""
+    properties = _runtime_record(runtime_dict.get("metadata", JsonNull.NULL), "runtime metadata")
+    additional = _runtime_record(properties.get("stack_extra_config", JsonNull.NULL), "stack extra config")
+    previous = _runtime_record(properties.get("moe_route", JsonNull.NULL), "MoE route")
+    requested = additional.get("enable_fused_mc2", JsonNull.NULL)
+    if "fused_dispatch_level" in properties:
+        dispatch = properties.pop("fused_dispatch_level")
+        if not is_wire_null(dispatch):
+            requested = dispatch
+        elif requested == FUSED_MC2_DISABLED:
+            requested = JsonNull.NULL
+            additional.pop("enable_fused_mc2", None)
+            if previous.get("requested_enable_fused_mc2") == FUSED_MC2_DISABLED:
+                previous = {}
+    previous_requested = previous.get("requested_enable_fused_mc2", JsonNull.NULL)
+    if is_wire_null(requested) and not is_wire_null(previous_requested):
+        requested = previous_requested
+    requested_mso = any(
+        value and not is_wire_null(value)
+        for value in (
+            runtime_dict.get("multistream_overlap_shared_expert", JsonNull.NULL),
+            properties.get("multistream_overlap_shared_expert", JsonNull.NULL),
+            previous.get("requested_multistream_overlap_shared_expert", JsonNull.NULL),
+        )
+    )
+    shared_dp = properties.get("enable_shared_expert_dp", False)
+    if isinstance(requested, bool):
+        raise ModelingError(f"invalid_enable_fused_mc2:{requested!r}")
+    route = normalize_json_object(resolve_moe_route_policy(
+        arch=arch,
+        model=model_spec,
+        requested_fused_mc2=EMPTY_SLOT if is_wire_null(requested) else Slot.of(
+            wire_integer(requested, "invalid_enable_fused_mc2"),
+        ),
+        requested_mso=requested_mso,
+        tp=tp,
+        enable_shared_expert_dp=bool(shared_dp) and not is_wire_null(shared_dp),
+        strict_level3=strict_level3,
+    ))
+    if (
+        not is_wire_null(previous_requested)
+        and requested == previous.get("effective_enable_fused_mc2")
+        and previous_requested != requested
+    ):
+        route["requested_enable_fused_mc2"] = previous_requested
+        if not route["shared_fusion_disabled_reason"] and previous.get("shared_fusion_disabled_reason"):
+            route["shared_fusion_disabled_reason"] = previous["shared_fusion_disabled_reason"]
+    effective = route["effective_enable_fused_mc2"]
+    if not is_wire_null(effective):
+        additional["enable_fused_mc2"] = wire_integer(effective, "invalid_enable_fused_mc2")
+    if additional:
+        properties["stack_extra_config"] = additional
+    else:
+        properties.pop("stack_extra_config", None)
+    if route["effective_multistream_overlap_shared_expert"]:
+        runtime_dict["multistream_overlap_shared_expert"] = True
+        properties["multistream_overlap_shared_expert"] = True
+    else:
+        runtime_dict.pop("multistream_overlap_shared_expert", None)
+        properties.pop("multistream_overlap_shared_expert", None)
+    properties["moe_route"] = route
+    runtime_dict["metadata"] = properties
+    return route
+
+
+def project_recipe_binding(binding: RecipeLoweringBinding, runtime_fields: JsonObject) -> bool:
+    """Publish runtime-only options for recipes represented by stack flags."""
+    if binding.recipe_id not in {"vllm_ascend_mlapo_decode", "cann_megamoe_fusion"}:
+        return False
+    additional = _runtime_record(runtime_fields.get("stack_extra_config", JsonNull.NULL), "stack extra config")
+    if binding.recipe_id == "vllm_ascend_mlapo_decode":
+        additional["enable_mlapo"] = True
+    else:
+        additional["enable_fused_mc2"] = stack_integer(
+            dict(binding.options)["enable_fused_mc2"], "invalid_enable_fused_mc2",
+        )
+    runtime_fields["stack_extra_config"] = additional
+    return True
+
+
+def _bind_mechanism_recipe(intent: JsonValue) -> JsonValue:
+    if isinstance(intent, str):
+        return _MECHANISM_RECIPES.get(intent, intent)
+    rule = _runtime_record(intent, "mechanism recipe")
+    if "cases" in rule:
+        cases: list[JsonValue] = []
+        for raw in wire_array(rule["cases"], "mechanism recipe cases"):
+            case = _runtime_record(raw, "mechanism recipe case")
+            cases.append({**case, "binding": _bind_mechanism_recipe(case["binding"])})
+        return {**rule, "cases": cases}
+    return {**rule, "implementation": _bind_mechanism_recipe(rule["implementation"])}
+
+
+def bind_mechanism_recipes(runtime: JsonObject, intents: Mapping[str, JsonValue], *, arch: str) -> None:
+    if not intents:
+        return
+    kernels = _runtime_record(runtime.get("kernels", JsonNull.NULL), "runtime kernels")
+    lowerings = _runtime_record(kernels.get("lowerings", JsonNull.NULL), "runtime kernel lowerings")
+    for selector, intent in intents.items():
+        if intent == "cann_indexer_compressor" and not is_shipping_abi_available("aclnnCompressor", arch):
+            continue
+        if selector not in lowerings:
+            lowerings[selector] = _bind_mechanism_recipe(intent)
+    kernels["lowerings"] = lowerings
+    runtime["kernels"] = kernels
+
+
+def runtime_capture_rule(
+    runtime: Mapping[str, JsonValue], mode: CaptureMode, *, decode_requested: bool,
+) -> CaptureBucketRule:
+    """Decode compilation fields from the runtime wire payload."""
+    compilation = _runtime_record(runtime.get("compilation_config", JsonNull.NULL), "compilation config")
+    label = str(compilation.get("cudagraph_mode", "")).upper()
+    if decode_requested:
+        properties = _runtime_record(runtime.get("metadata", JsonNull.NULL), "runtime metadata")
+        proposal = properties.get("draft_proposal_tokens", JsonNull.NULL)
+        proposals = 0 if is_wire_null(proposal) or not proposal else wire_integer(proposal, "draft proposal tokens")
+        resolved_mode: CaptureMode = "full" if label == "FULL" else "decode_only_graph_capture"
+        return CaptureBucketRule(
+            mode=resolved_mode, full_keys=tuple(capture_keys(wire_integer(runtime["max_num_seqs"], "max num seqs"), proposals)),
+            verify_stride=1 + proposals,
+        )
+    source_modes: dict[tuple[str, str], CaptureMode] = {
+        (projected, wire_label): source
+        for source, (projected, wire_label) in CAPTURE_MODE_TO_RUNTIME.items()
+    }
+    full = runtime.get("graph_capture_keys", JsonNull.NULL)
+    if not full or is_wire_null(full):
+        full = runtime.get("graph_buckets", JsonNull.NULL)
+    piecewise = runtime.get("piecewise_capture_keys", JsonNull.NULL)
+    return CaptureBucketRule(
+        mode=source_modes.get((mode, label), "decode_only_graph_capture" if mode == "full" else mode),
+        full_keys=_capture_keys(full),
+        piecewise_keys=_capture_keys(piecewise),
+    )
+
+
+def _capture_keys(raw: JsonValue) -> tuple[int, ...]:
+    if not raw or is_wire_null(raw):
+        return ()
+    return tuple(wire_integer(key, "graph capture key") for key in wire_array(raw, "graph capture keys"))
 
 
 __all__ = [

@@ -48,6 +48,7 @@ import contextlib
 import ctypes
 import ctypes.util
 import errno
+import importlib.util
 import os
 import stat
 import struct
@@ -84,14 +85,10 @@ def _thread_lock(key: str) -> threading.RLock:
 
 def _ensure_nt_lock_byte(fd: int) -> None:
     """Grow empty Win11 lock files to 1 byte before calling ``msvcrt.locking``."""
-    try:
-        if os.fstat(fd).st_size == 0:
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.write(fd, b"\0")
-    except TimeoutError:
-        raise
-    except OSError:
-        pass
+    if os.fstat(fd).st_size == 0:
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.write(fd, b"\0") != 1:
+            raise OSError("short write initializing the Windows lock byte")
 
 
 def _os_lock(fd: int, *, blocking: bool, exclusive: bool = True) -> None:
@@ -121,14 +118,24 @@ def open_lock_file(path: str | os.PathLike[str], *, create: bool = True,
         flags |= os.O_CREAT
     if append:
         flags |= os.O_APPEND
+    fd = None
     try:
         fd = os.open(os.fspath(path), flags, _LOCK_FILE_MODE)
+        if os.name == "nt":
+            _ensure_nt_lock_byte(fd)
     except TimeoutError:
+        if fd is not None:
+            close_lock_fd(fd)
         raise
-    except OSError:
+    except FileNotFoundError:
+        if fd is not None:
+            close_lock_fd(fd)
         return None
-    if os.name == "nt":
-        _ensure_nt_lock_byte(fd)
+    except OSError as exc:
+        _dfx_trace.record_degraded("lock_file_open_failed", str(exc))
+        if fd is not None:
+            close_lock_fd(fd)
+        return None
     return fd
 
 
@@ -139,7 +146,9 @@ def try_lock_fd(fd: int, *, exclusive: bool = True) -> bool:
         _os_lock(fd, blocking=False, exclusive=exclusive)
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        if not _is_lock_contention(exc):
+            _dfx_trace.record_degraded("lock_fd_acquire_failed", str(exc))
         return False
     return True
 
@@ -151,8 +160,8 @@ def unlock_fd(fd: int) -> None:
         locks._os_unlock_fd(fd)
     except TimeoutError:
         raise
-    except OSError:
-        pass
+    except OSError as exc:
+        _dfx_trace.record_degraded("lock_fd_unlock_failed", str(exc))
 
 
 def close_lock_fd(fd: int) -> None:
@@ -162,8 +171,8 @@ def close_lock_fd(fd: int) -> None:
         locks._close_fd_safe(fd)
     except TimeoutError:
         raise
-    except OSError:
-        pass
+    except OSError as exc:
+        _dfx_trace.record_degraded("lock_fd_close_failed", str(exc))
 
 
 _WIN_SYNCHRONIZE = 0x00100000
@@ -172,10 +181,10 @@ _WIN_WAIT_TIMEOUT = 0x00000102
 
 
 def _windows_process_exited(pid: int) -> bool | None:
-    try:
-        import _winapi
-    except ImportError:
+    if "_winapi" not in sys.modules and importlib.util.find_spec("_winapi") is None:
+        _dfx_trace.record_degraded("windows_process_api_unavailable")
         return None
+    import _winapi
     access = int(getattr(_winapi, "SYNCHRONIZE", _WIN_SYNCHRONIZE))
     try:
         handle = _winapi.OpenProcess(access, False, pid)
@@ -190,6 +199,7 @@ def _windows_process_exited(pid: int) -> bool | None:
             return True
         if exc.errno == errno.EACCES or (denied is not None and exc.winerror == denied):
             return False
+        _dfx_trace.record_degraded("windows_process_open_failed", str(exc))
         return None
     try:
         wait_rc = _winapi.WaitForSingleObject(handle, 0)
@@ -202,30 +212,36 @@ def _windows_process_exited(pid: int) -> bool | None:
         return None
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _dfx_trace.record_degraded("windows_process_wait_failed", str(exc))
         return None
     finally:
         _winapi.CloseHandle(handle)
 
 
-def _linux_proc_process_exited(pid: int) -> bool | None:
+def _linux_proc_process_alive(pid: int) -> bool | None:
     try:
         with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as handle:
             stat_text = handle.read()
-    except (FileNotFoundError, ProcessLookupError):
-        return True
-    except PermissionError:
+    except FileNotFoundError:
         return False
+    except ProcessLookupError:
+        _dfx_trace.record_degraded("linux_process_stat_disappeared", f"pid={pid}")
+        return False
+    except PermissionError:
+        _dfx_trace.record_degraded("linux_process_stat_permission_denied", f"pid={pid}")
+        return True
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _dfx_trace.record_degraded("linux_process_stat_failed", str(exc))
         return None
-    rparen = stat_text.rfind(")")
-    if rparen >= 0:
-        rest = stat_text[rparen + 1 :].lstrip()
-        if rest and rest[0] in {"Z", "X", "x"}:
-            return True
-    return False
+    prefix, separator, rest = stat_text.rpartition(")")
+    state = rest.strip().split(maxsplit=1)
+    if not prefix or not separator or not state:
+        _dfx_trace.record_degraded("linux_process_stat_invalid", f"pid={pid}")
+        return None
+    return state[0] not in {"Z", "X", "x"}
 
 
 def _darwin_libc() -> Any:
@@ -240,7 +256,8 @@ def _darwin_libc() -> Any:
             return _DARWIN_LIBC
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            _dfx_trace.record_degraded("darwin_process_library_load_failed", str(exc))
             continue
     return None
 
@@ -292,7 +309,8 @@ def process_exited(pid: int) -> bool | None:
         # of exit before it can reclaim a lease.
         if sys.platform == "darwin":
             return _darwin_process_exited(pid)
-        return _linux_proc_process_exited(pid)
+        alive = _linux_proc_process_alive(pid)
+        return None if alive is None else not alive
     return None
 
 
@@ -366,8 +384,6 @@ def exclusive_lock(
         except OSError as exc:
             _dfx_trace.record_degraded("lock_open_failed", f"{type(exc).__name__}: {exc}")
             fd = None
-        if fd is not None and os.name == "nt":
-            _ensure_nt_lock_byte(fd)
         if fd is None:
             locked = False
             if blocking:

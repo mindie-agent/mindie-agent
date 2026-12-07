@@ -469,7 +469,7 @@ def build_frozen_snapshot(
             units_by_id[aid].body_token_estimate for aid in closure
         )
         header_text = " ".join(
-            (unit.title, *unit.triggers.keywords, *unit.triggers.error_signatures)
+            (unit.title, unit.unit_id, *unit.triggers.keywords, *unit.triggers.error_signatures)
         )
         header_terms = frozenset(tokenize_counts(header_text, active_vocab, expand_aliases=False))
         path_terms = frozenset(
@@ -477,10 +477,9 @@ def build_frozen_snapshot(
         )
         full_text = "\n".join(
             (
-                unit.title,
+                header_text,
                 unit.summary,
-                *unit.triggers.keywords,
-                *unit.triggers.error_signatures,
+                canonical_json(unit.conditions),
                 unit.node_path.replace("/", " "),
                 unit.body,
             )

@@ -74,11 +74,11 @@
     "vllm_ascend_mc2_unfused_w8a8",
     "vllm_ascend_mla_head_padding",
     "vllm_ascend_mla_prolog_v3",
-    "vllm_ascend_mxfp8_single_group_eager",
+    "mxfp8_single_group_eager",
     "vllm_ascend_native_norm",
     "vllm_ascend_recurrent_kda_arch22",
     "vllm_ascend_recurrent_kda_arch35",
-    "vllm_ascend_sharedkv_scfa",
+    "sharedkv_scfa",
     "vllm_ascend_sparse_kv_offload",
     "vllm_ascend_sparse_mla_metadata"
   ],

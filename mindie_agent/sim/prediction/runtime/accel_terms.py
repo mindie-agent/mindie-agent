@@ -25,371 +25,138 @@
 """
 from __future__ import annotations
 
-from collections import OrderedDict
-from collections.abc import Mapping, Sequence
 import ctypes
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-import math
-import threading
-from typing import Any
-import weakref
+from typing import TYPE_CHECKING, Literal, Protocol, TypeVar, runtime_checkable
 
-from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+
+from .accel_abi import _OBS_TYPE, MsimObsClock, bind_terms_abi
+from .accel_abi import MsimWavePlan as MsimWavePlan
+from .accel_runtime import NativeRuntime
+from .accel_tables import Arena
+from .contracts import EngineObserver, MsimObsRecord
+
+if TYPE_CHECKING:
+    from _ctypes import CFuncPtr, _CData, _Pointer
+
+    from .engine_types import Event, _Task
+    from .memory_physics import HbmBusSpec
+
+class NativeObservationBackend(Protocol):
+    arena: Slot[Arena]
+    obs_configuration: Slot[tuple[str, int]]
+    obs_emitted_count: int
+    obs_overflow_count: int
+    _cohort_stop_key: tuple[int | bool, ...]
+    epoch_tasks: int
+    res_names: tuple[str, ...]
+
+
+_Units = tuple[int, ...]
+_MemberUnits = tuple[_Units, ...]
+_SymmetricPlacement = tuple[int, _Units, frozenset[_Units]]
+_PlacementKey = tuple[_Units, Slot[_SymmetricPlacement]]
+_DisjointCache = dict[tuple[_Units, _Units], bool]
+_AsymmetryCache = dict[tuple[_Units, _MemberUnits], bool]
+_CohortSelection = Collection[int] | Literal["all"]
+_Signature = TypeVar("_Signature")
+_PeerCounts = Mapping[_PlacementKey, tuple[int, "_Task"]]
+_MemberCounts = Mapping[_MemberUnits, tuple[int, "_Task"]]
+_WaveResult = tuple[float, float, float, int, int, int, bool, list[float], list[float], list[float]]
+
+
+@runtime_checkable
+class _OverflowObserver(Protocol):
+    def record_overflow(self, count: int) -> None: ...
+
+
+@runtime_checkable
+class _BatchObserver(Protocol):
+    def on_obs_batch(self, records: tuple[MsimObsRecord, ...]) -> None: ...
+
+
+def _captures_obs_batch(observer: EngineObserver) -> bool:
+    observer_type = type(observer)
+    return issubclass(observer_type, _BatchObserver) and observer_type.on_obs_batch is not EngineObserver.on_obs_batch
+
 
 DEFAULT_OBS_BUFFER_CAP = 4096
-NS_PER_MS = 1_000_000.0
-TERMS_ABI_VERSION = 4
-TERMS_ABI_PROBE_CELLS = 16
-WAVE_IO_CELLS = 5
-WAVE_COUNTER_CELLS = 4
-WAVE_STATUS_CELLS = 8
+MAX_OBS_BYTES = 16 * 1024 * 1024
+CAPTURE_MODES = {"off": 0, "archetype_rep": 1, "all_occurrences": 2}
 WAVE_DEFAULT_MAX_STEPS = 50_000_000
 WAVE_MAX_RESOURCES = 65536
 WAVE_MAX_UNITS = 128
-WAVE_RES_POLICY_SHARE = 0
-WAVE_RES_POLICY_FIFO = 1
-WAVE_RUN_MEMO_MAX = 16
-_PAD_BYTES_CAPACITY_ROW = 2
-_WAVE_CTXS: weakref.WeakKeyDictionary[Any, tuple[Any, Any, Any]] = (
-    weakref.WeakKeyDictionary()
-)
-_WAVE_RUN_MEMO: OrderedDict[tuple[Any, ...], tuple[Any, ...]] = OrderedDict()
-_WAVE_RUN_MEMO_LOCK = threading.Lock()
-
-
-class MsimHbmBus(ctypes.Structure):
-    _fields_ = [
-        ("die", ctypes.c_uint32),
-        ("row_r", ctypes.c_uint32),
-        ("row_w", ctypes.c_uint32),
-        ("ctr_r", ctypes.c_uint32),
-        ("ctr_w", ctypes.c_uint32),
-        ("bw_r_bytes_per_ms", ctypes.c_double),
-        ("bw_w_bytes_per_ms", ctypes.c_double),
-        ("alpha_rw", ctypes.c_double),
-    ]
-
-
-class MsimAccess(ctypes.Structure):
-    _fields_ = [
-        ("logical_bytes", ctypes.c_uint64),
-        ("aligned_bytes", ctypes.c_uint64),
-        ("hit_bytes", ctypes.c_uint64),
-        ("miss_bytes", ctypes.c_uint64),
-        ("sector_bytes", ctypes.c_uint64),
-        ("dram_service_bytes", ctypes.c_double),
-        ("copy_pipe_row", ctypes.c_uint32),
-        ("l2_row", ctypes.c_uint32),
-        ("die", ctypes.c_uint16),
-        ("direction", ctypes.c_uint8),
-        ("flags", ctypes.c_uint8),
-    ]
-
-
-class MsimTerm(ctypes.Structure):
-    _fields_ = [
-        ("row", ctypes.c_uint32),
-        ("flow", ctypes.c_uint32),
-        ("ms_per_z", ctypes.c_double),
-    ]
-
-
-class MsimDelivery(ctypes.Structure):
-    _fields_ = [
-        ("counter", ctypes.c_uint32),
-        ("flow", ctypes.c_uint32),
-        ("work_per_z", ctypes.c_double),
-    ]
-
-
-class MsimProgress(ctypes.Structure):
-    _fields_ = [
-        ("sequence", ctypes.c_uint64),
-        ("priority", ctypes.c_int64),
-        ("task", ctypes.c_uint32),
-        ("placement_id", ctypes.c_uint32),
-        ("member_map", ctypes.c_uint32),
-        ("pad", ctypes.c_uint32),
-        ("z_left", ctypes.c_double),
-        ("weight", ctypes.c_double),
-        ("max_dz_ms", ctypes.c_double),
-    ]
-
-
-class MsimCapacityRow(ctypes.Structure):
-    _fields_ = [
-        ("row_id", ctypes.c_uint32),
-        ("scope", ctypes.c_uint32),
-        ("unit", ctypes.c_uint32),
-        ("policy", ctypes.c_uint8),
-        ("has_fifo_owner", ctypes.c_uint8),
-        ("pad", ctypes.c_uint8 * _PAD_BYTES_CAPACITY_ROW),
-        ("capacity", ctypes.c_double),
-        ("fifo_owner_seq", ctypes.c_uint64),
-    ]
-
-
-class MsimObs(ctypes.Structure):
-    _fields_ = [
-        ("t_start_ns", ctypes.c_uint64),
-        ("t_end_ns", ctypes.c_uint64),
-        ("task_id", ctypes.c_uint64),
-        ("pipe_id", ctypes.c_uint32),
-        ("owner_id", ctypes.c_uint32),
-        ("kind", ctypes.c_uint16),
-        ("reason_code", ctypes.c_uint16),
-        ("work_done", ctypes.c_double),
-    ]
-
-
-class MsimSlotGen(ctypes.Structure):
-    _fields_ = [
-        ("occurrence", ctypes.c_uint64),
-        ("generation", ctypes.c_uint64),
-        ("allocation_id", ctypes.c_uint64),
-        ("die", ctypes.c_uint32),
-        ("owner", ctypes.c_uint32),
-        ("pool_id", ctypes.c_uint32),
-        ("slot_id", ctypes.c_uint32),
-        ("producer_node", ctypes.c_uint32),
-        ("publish_node", ctypes.c_uint32),
-        ("last_use_node", ctypes.c_uint32),
-        ("consumer_count", ctypes.c_uint32),
-    ]
-
-
-class MsimDep(ctypes.Structure):
-    _fields_ = [
-        ("src_node", ctypes.c_uint32),
-        ("dst_node", ctypes.c_uint32),
-        ("kind", ctypes.c_uint16),
-        ("flags", ctypes.c_uint16),
-        ("pad", ctypes.c_uint32),
-    ]
-
-
-class MsimWavePlan(ctypes.Structure):
-    _fields_ = [
-        ("n_cores", ctypes.c_int32),
-        ("n_waves", ctypes.c_int32),
-        ("n_wsigs", ctypes.c_int32),
-        ("n_phases", ctypes.c_int32),
-        ("n_stages", ctypes.c_int32),
-        ("n_name_ids", ctypes.c_int32),
-        ("n_counters", ctypes.c_int32),
-        ("slots_depth", ctypes.c_int32),
-        ("max_steps", ctypes.c_int32),
-        ("n_pruns", ctypes.c_int32),
-        ("n_phase_stages", ctypes.c_int32),
-        ("n_plinks", ctypes.c_int32),
-        ("n_pafter", ctypes.c_int32),
-        ("n_pprev", ctypes.c_int32),
-        ("n_pdelivs", ctypes.c_int32),
-        ("n_core_units", ctypes.c_int32),
-        ("wave_wsig", ctypes.POINTER(ctypes.c_int32)),
-        ("core_res_off", ctypes.POINTER(ctypes.c_int32)),
-        ("core_res_units", ctypes.POINTER(ctypes.c_int32)),
-        ("wsig_prun_off", ctypes.POINTER(ctypes.c_int32)),
-        ("wsig_prun_len", ctypes.POINTER(ctypes.c_int32)),
-        ("wsig_drain_phase", ctypes.POINTER(ctypes.c_int32)),
-        ("prun_phase", ctypes.POINTER(ctypes.c_int32)),
-        ("prun_count", ctypes.POINTER(ctypes.c_int32)),
-        ("phase_stage_off", ctypes.POINTER(ctypes.c_int32)),
-        ("phase_stage_len", ctypes.POINTER(ctypes.c_int32)),
-        ("phase_stages", ctypes.POINTER(ctypes.c_int32)),
-        ("st_name_id", ctypes.POINTER(ctypes.c_int32)),
-        ("st_coupled", ctypes.POINTER(ctypes.c_uint8)),
-        ("st_latency", ctypes.POINTER(ctypes.c_double)),
-        ("st_link_off", ctypes.POINTER(ctypes.c_int32)),
-        ("st_link_len", ctypes.POINTER(ctypes.c_int32)),
-        ("st_after_off", ctypes.POINTER(ctypes.c_int32)),
-        ("st_after_len", ctypes.POINTER(ctypes.c_int32)),
-        ("st_prev_off", ctypes.POINTER(ctypes.c_int32)),
-        ("st_prev_len", ctypes.POINTER(ctypes.c_int32)),
-        ("st_deliv_off", ctypes.POINTER(ctypes.c_int32)),
-        ("st_deliv_len", ctypes.POINTER(ctypes.c_int32)),
-        ("lnk_res", ctypes.POINTER(ctypes.c_int32)),
-        ("lnk_work", ctypes.POINTER(ctypes.c_double)),
-        ("lnk_cap", ctypes.POINTER(ctypes.c_double)),
-        ("lnk_placed", ctypes.POINTER(ctypes.c_uint8)),
-        ("after_local", ctypes.POINTER(ctypes.c_int32)),
-        ("prev_name_id", ctypes.POINTER(ctypes.c_int32)),
-        ("deliv_ctr", ctypes.POINTER(ctypes.c_int32)),
-        ("deliv_amt", ctypes.POINTER(ctypes.c_double)),
-    ]
+@dataclass(frozen=True, slots=True)
+class _HbmBusAlias:
+    name: str
+    bus: HbmBusSpec
 
 
 @dataclass(frozen=True, slots=True)
-class PackedWavePlan:
-    """Immutable C11 periodic wave plan with backing ctypes buffers retained."""
-
+class _PackedWavePlanFields:
     struct: MsimWavePlan
-    buffers: tuple[Any, ...]
+    buffers: tuple[ctypes.Array[_CData], ...]
     res_names: tuple[str, ...]
     counter_names: tuple[str, ...]
     active_cores: tuple[int, ...]
     digest: bytes = b""
     res_units: tuple[int, ...] = ()
     res_policies: tuple[str, ...] = ()
-    hbm_bus_aliases: tuple[tuple[str, Any], ...] = ()
+    bus_aliases: tuple[_HbmBusAlias, ...] = ()
 
 
-def expected_terms_abi_probe() -> tuple[int, ...]:
-    """Return expected 16-cell ``msim_terms_abi_probe`` size/offset vector."""
-    return (
-        TERMS_ABI_VERSION,
-        ctypes.sizeof(MsimHbmBus),
-        int(MsimHbmBus.alpha_rw.offset),
-        ctypes.sizeof(MsimAccess),
-        int(MsimAccess.dram_service_bytes.offset),
-        ctypes.sizeof(MsimTerm),
-        ctypes.sizeof(MsimDelivery),
-        ctypes.sizeof(MsimProgress),
-        int(MsimProgress.max_dz_ms.offset),
-        ctypes.sizeof(MsimCapacityRow),
-        int(MsimCapacityRow.capacity.offset),
-        ctypes.sizeof(MsimObs),
-        int(MsimObs.work_done.offset),
-        ctypes.sizeof(MsimSlotGen),
-        int(MsimSlotGen.consumer_count.offset),
-        ctypes.sizeof(MsimDep),
-    )
+class PackedWavePlan(_PackedWavePlanFields):
+    """Immutable C11 periodic wave plan with backing ctypes buffers retained."""
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        struct: MsimWavePlan,
+        buffers: tuple[ctypes.Array[_CData], ...],
+        res_names: tuple[str, ...],
+        counter_names: tuple[str, ...],
+        active_cores: tuple[int, ...],
+        digest: bytes = b'',
+        res_units: tuple[int, ...] = (),
+        res_policies: tuple[str, ...] = (),
+        hbm_bus_aliases: tuple[tuple[str, HbmBusSpec], ...] | None = None,
+        *,
+        bus_aliases: tuple[_HbmBusAlias, ...] = (),
+    ) -> None:
+        if hbm_bus_aliases is not None:
+            bus_aliases = tuple(_HbmBusAlias(name, bus) for name, bus in hbm_bus_aliases)
+        _PackedWavePlanFields.__init__(
+            self, struct, buffers, res_names, counter_names, active_cores, digest, res_units, res_policies,
+            bus_aliases,
+        )
+
+    @property
+    def hbm_bus_aliases(self) -> tuple[tuple[str, HbmBusSpec], ...]:
+        return tuple((row.name, row.bus) for row in self.bus_aliases)
 
 
-def verify_terms_abi(library: Any) -> tuple[int, ...]:
-    """Verify terms ABI version (>2) and all 16 struct sizes/offsets against C11."""
-    ver = int(library.msim_terms_abi_version())
-    if ver != TERMS_ABI_VERSION:
-        raise ModelingError(f"terms_abi_version_mismatch:{ver}!={TERMS_ABI_VERSION}")
-    buf = (ctypes.c_uint64 * TERMS_ABI_PROBE_CELLS)()
-    rc = int(library.msim_terms_abi_probe(buf, TERMS_ABI_PROBE_CELLS))
-    if rc != 0:
-        raise ModelingError(f"terms_abi_probe_failed:{rc}")
-    got = tuple(int(buf[i]) for i in range(TERMS_ABI_PROBE_CELLS))
-    exp = expected_terms_abi_probe()
-    if got != exp:
-        raise ModelingError(f"terms_abi_layout_mismatch:{got}!={exp}")
-    return got
-
-
-def bind_terms_abi(library: Any) -> Any:
-    """Bind ``_engine_accel_terms.h`` signatures and verify layout on a CDLL."""
-    if getattr(library, "_msim_terms_bound", False):
-        return library
-    c_void = ctypes.c_void_p
-    c_i32 = ctypes.c_int32
-    c_u32 = ctypes.c_uint32
-    c_u64 = ctypes.c_uint64
-    c_u8 = ctypes.c_uint8
-    c_dbl = ctypes.c_double
-
-    library.msim_ctx_create.argtypes = []
-    library.msim_ctx_create.restype = c_void
-    library.msim_ctx_free.argtypes = [c_void]
-    library.msim_ctx_free.restype = None
-
-    library.msim_terms_abi_version.argtypes = []
-    library.msim_terms_abi_version.restype = c_u32
-    library.msim_terms_abi_probe.argtypes = [ctypes.POINTER(c_u64), ctypes.c_size_t]
-    library.msim_terms_abi_probe.restype = c_i32
-    library.msim_validate_ring.argtypes = [
-        ctypes.POINTER(MsimSlotGen), c_u32,
-        ctypes.POINTER(MsimDep), c_u32, c_u32,
-    ]
-    library.msim_validate_ring.restype = c_i32
-
-    library.msim_hbm_terms.argtypes = [
-        ctypes.POINTER(MsimHbmBus), c_u8, c_dbl,
-        ctypes.POINTER(c_dbl), ctypes.POINTER(c_dbl),
-    ]
-    library.msim_hbm_terms.restype = c_i32
-
-    library.msim_validate_access.argtypes = [ctypes.POINTER(MsimAccess)]
-    library.msim_validate_access.restype = c_i32
-
-    library.msim_set_obs_buffer.argtypes = [c_void, ctypes.POINTER(MsimObs), c_u32]
-    library.msim_set_obs_buffer.restype = c_i32
-
-    library.msim_drain_obs.argtypes = [c_void, ctypes.POINTER(c_u32)]
-    library.msim_drain_obs.restype = c_u32
-
-    library.msim_config_rows.argtypes = [c_void, ctypes.POINTER(MsimCapacityRow), c_u32]
-    library.msim_config_rows.restype = c_i32
-
-    library.msim_prepare_terms.argtypes = [
-        c_void,
-        ctypes.POINTER(MsimProgress), c_u32,
-        ctypes.POINTER(MsimTerm), c_u32,
-        ctypes.POINTER(MsimDelivery), c_u32,
-        c_u32,
-    ]
-    library.msim_prepare_terms.restype = c_i32
-
-    library.msim_allocate_epoch.argtypes = [c_void, ctypes.POINTER(c_dbl), c_u32]
-    library.msim_allocate_epoch.restype = c_i32
-
-    library.msim_integrate_epoch.argtypes = [
-        c_void, ctypes.POINTER(c_dbl), c_u32, c_dbl, ctypes.POINTER(c_dbl),
-    ]
-    library.msim_integrate_epoch.restype = c_i32
-
-    library.msim_read_term_state.argtypes = [
-        c_void, ctypes.POINTER(c_dbl), c_u32, ctypes.POINTER(c_dbl), c_u32,
-    ]
-    library.msim_read_term_state.restype = c_i32
-
-    if hasattr(library, "msim_ctx_run_periodic_waves"):
-        library.msim_ctx_run_periodic_waves.argtypes = [
-            c_void, ctypes.POINTER(MsimWavePlan),
-            ctypes.POINTER(c_dbl), ctypes.POINTER(c_u64), ctypes.POINTER(c_dbl),
-        ]
-        library.msim_ctx_run_periodic_waves.restype = c_i32
-
-    verify_terms_abi(library)
-    library._msim_terms_bound = True
-    return library
-
-
-def coupled_placement_proportional(engine: Any, task: Any) -> bool:
-    """True when multi-unit resources on a coupled task have proportional widths."""
-    if not (task.coupled and task.placement and len(task.remaining) > 1):
-        return True
-    partial_live = getattr(engine, "_partial_placed_live", None)
-    first_u = first_tot = 0
-    for name in task.remaining:
-        res_obj = engine.resources[name]
-        if res_obj.units <= 1:
-            continue
-        units = task.placement.get(name)
-        if units is None and (not partial_live or name not in partial_live):
-            continue
-        u_len = res_obj.units if units is None else len(units)
-        if first_tot == 0:
-            first_u, first_tot = u_len, res_obj.units
-        elif u_len * first_tot != first_u * res_obj.units:
-            return False
-    return True
-
-
-def _symmetric_widened_sig(task: Any, rname: str, units: Any) -> tuple[Any, ...] | None:
+def _symmetric_widened_sig(task: _Task, rname: str, units: _Units) -> Slot[_SymmetricPlacement]:
     """Signature for an uncoupled widened cohort whose symmetric peers preserve per-member balance."""
-    cohort = getattr(task, "cohort_size", 1)
-    if task.coupled or cohort <= 1 or units is None:
-        return None
-    widened = getattr(task, "cohort_widened", ())
+    cohort = task.cohort_size
+    if task.coupled or cohort <= 1 or not units:
+        return EMPTY_SLOT
+    widened = task.cohort_widened
     if not widened or rname not in widened or len(units) % cohort != 0:
-        return None
-    members_raw = getattr(task, "cohort_members", ())
+        return EMPTY_SLOT
+    members_raw = task.cohort_members
     if members_raw:
         for mr, mems in members_raw:
             if mr == rname:
                 if len(mems) != cohort:
-                    return None
-                return (cohort, units, frozenset(mems))
-    return (cohort, units, None)
+                    return EMPTY_SLOT
+                return Slot.of((cohort, units, frozenset(mems)))
+    return Slot.of((cohort, units, frozenset()))
 
 
-def _peer_breaks_cohort(task: Any, peer: Any) -> bool:
+def _peer_breaks_cohort(task: _Task, peer: _Task) -> bool:
     if not peer.remaining:
         return False
     if not task.coupled and task.cohort_size > 1:
@@ -398,20 +165,20 @@ def _peer_breaks_cohort(task: Any, peer: Any) -> bool:
         for rname in task.remaining:
             if peer.remaining.get(rname, 0.0) <= 0.0:
                 continue
-            t_units = t_place.get(rname)
-            p_units = p_place.get(rname)
+            t_units = t_place.get(rname, ())
+            p_units = p_place.get(rname, ())
             t_wsig = _symmetric_widened_sig(task, rname, t_units)
-            if t_wsig is not None and _symmetric_widened_sig(peer, rname, p_units) == t_wsig:
+            if t_wsig.present and _symmetric_widened_sig(peer, rname, p_units) == t_wsig:
                 continue
-            if t_units is None or p_units is None or not set(p_units).isdisjoint(t_units):
+            if not t_units or not p_units or not set(p_units).isdisjoint(t_units):
                 return True
     if not task.cohort_members or not peer.placement:
         return False
     for rname, members in task.cohort_members:
         if rname not in task.remaining or peer.remaining.get(rname, 0.0) <= 0.0:
             continue
-        peer_units = peer.placement.get(rname)
-        if peer_units is None:
+        peer_units = peer.placement.get(rname, ())
+        if not peer_units:
             continue
         peer_set = set(peer_units)
         if len({len(peer_set.intersection(m)) for m in members}) > 1:
@@ -420,71 +187,64 @@ def _peer_breaks_cohort(task: Any, peer: Any) -> bool:
 
 
 def _has_other_unit_overlap(
-    t_units: Any,
-    t_wsig: Any,
-    owner_task: Any,
-    peer_map: Mapping[Any, tuple[int, Any]],
-    disjoint_cache: dict[tuple[Any, Any], bool] | None = None,
+    t_units: _Units,
+    t_wsig: Slot[_SymmetricPlacement],
+    owner_task: _Task,
+    peer_map: _PeerCounts,
+    disjoint_cache: _DisjointCache,
 ) -> bool:
     t_set = None
     for (p_units, p_wsig), (cnt, single) in peer_map.items():
         if cnt == 1 and single is owner_task:
             continue
-        if t_wsig is not None and p_wsig == t_wsig:
+        if t_wsig.present and p_wsig == t_wsig:
             continue
-        if t_units is None or p_units is None:
+        if not t_units or not p_units:
             return True
-        if disjoint_cache is not None:
-            ck = (t_units, p_units)
-            disj = disjoint_cache.get(ck)
-            if disj is None:
-                if t_set is None:
-                    t_set = set(t_units)
-                disj = t_set.isdisjoint(p_units)
-                disjoint_cache[ck] = disj
-            if not disj:
-                return True
-        else:
+        ck = (t_units, p_units)
+        disj = disjoint_cache.get(ck)
+        if disj is None:
             if t_set is None:
                 t_set = set(t_units)
-            if not t_set.isdisjoint(p_units):
-                return True
+            disj = t_set.isdisjoint(p_units)
+            disjoint_cache[ck] = disj
+        if not disj:
+            return True
     return False
 
 
 def _has_other_member_asymmetry(
-    members: tuple[frozenset[int], ...],
-    owner_task: Any,
-    peer_map: Mapping[Any, tuple[int, Any]],
-    asym_cache: dict[tuple[Any, Any], bool] | None = None,
+    members: _MemberUnits,
+    owner_task: _Task,
+    peer_map: _PeerCounts,
+    asym_cache: _AsymmetryCache,
 ) -> bool:
     for (p_units, _p_wsig), (cnt, single) in peer_map.items():
-        if p_units is None or (cnt == 1 and single is owner_task):
+        if not p_units or (cnt == 1 and single is owner_task):
             continue
-        if asym_cache is not None:
-            ck = (p_units, members)
-            asym = asym_cache.get(ck)
-            if asym is None:
-                p_set = set(p_units)
-                asym = len({len(p_set.intersection(m)) for m in members}) > 1
-                asym_cache[ck] = asym
-            if asym:
-                return True
-        else:
+        ck = (p_units, members)
+        asym = asym_cache.get(ck)
+        if asym is None:
             p_set = set(p_units)
-            if len({len(p_set.intersection(m)) for m in members}) > 1:
-                return True
+            asym = len({len(p_set.intersection(m)) for m in members}) > 1
+            asym_cache[ck] = asym
+        if asym:
+            return True
     return False
 
 
-def _record_sig_count(bucket: dict[Any, tuple[int, Any]], sig: Any, task: Any) -> None:
+def _record_sig_count(bucket: dict[_Signature, tuple[int, _Task]], sig: _Signature, task: _Task) -> None:
     prev = bucket.get(sig)
-    bucket[sig] = (1, task) if prev is None else (prev[0] + 1, None)
+    bucket[sig] = (1, task) if prev is None else (prev[0] + 1, prev[1])
 
 
-def _build_cohort_peer_index(tasks: Mapping[int, Any], cohort_seqs: Any = None):
+def _build_cohort_peer_index(
+    tasks: Mapping[int, _Task], cohort_seqs: _CohortSelection,
+) -> Slot[tuple[set[str], dict[str, dict[_PlacementKey, tuple[int, _Task]]],
+                dict[str, dict[_MemberUnits, tuple[int, _Task]]],
+                dict[str, dict[_PlacementKey, tuple[int, _Task]]]]]:
     """Build deduplicated resource-indexed cohort and peer placement tables."""
-    if cohort_seqs is None:
+    if cohort_seqs == "all":
         cohorts = [t for t in tasks.values() if t.remaining and t.cohort_size > 1]
     else:
         cohorts = [
@@ -492,16 +252,16 @@ def _build_cohort_peer_index(tasks: Mapping[int, Any], cohort_seqs: Any = None):
             if (t := tasks.get(seq)) is not None and t.remaining and t.cohort_size > 1
         ]
     if not cohorts:
-        return None
+        return EMPTY_SLOT
     cohort_res: set[str] = set()
-    uncoupled_by_res: dict[str, dict[Any, tuple[int, Any]]] = {}
-    members_by_res: dict[str, dict[Any, tuple[int, Any]]] = {}
+    uncoupled_by_res: dict[str, dict[_PlacementKey, tuple[int, _Task]]] = {}
+    members_by_res: dict[str, dict[_MemberUnits, tuple[int, _Task]]] = {}
     for c in cohorts:
         cohort_res.update(c.remaining)
         if not c.coupled:
             c_place = c.placement or {}
             for rname in c.remaining:
-                c_u = c_place.get(rname)
+                c_u = c_place.get(rname, ())
                 _record_sig_count(
                     uncoupled_by_res.setdefault(rname, {}),
                     (c_u, _symmetric_widened_sig(c, rname, c_u)),
@@ -511,7 +271,7 @@ def _build_cohort_peer_index(tasks: Mapping[int, Any], cohort_seqs: Any = None):
             for rname, members in c.cohort_members:
                 if rname in c.remaining:
                     _record_sig_count(members_by_res.setdefault(rname, {}), members, c)
-    peer_units_by_res: dict[str, dict[Any, tuple[int, Any]]] = {}
+    peer_units_by_res: dict[str, dict[_PlacementKey, tuple[int, _Task]]] = {}
     for task in tasks.values():
         rem = task.remaining
         if not rem:
@@ -519,21 +279,21 @@ def _build_cohort_peer_index(tasks: Mapping[int, Any], cohort_seqs: Any = None):
         p_place = task.placement or {}
         for rname, amt in rem.items():
             if amt > 0.0 and rname in cohort_res:
-                p_u = p_place.get(rname)
+                p_u = p_place.get(rname, ())
                 _record_sig_count(
                     peer_units_by_res.setdefault(rname, {}),
                     (p_u, _symmetric_widened_sig(task, rname, p_u)),
                     task,
                 )
-    return cohort_res, uncoupled_by_res, members_by_res, peer_units_by_res
+    return Slot.of((cohort_res, uncoupled_by_res, members_by_res, peer_units_by_res))
 
 
 def _peer_breaks_indexed_cohort(
-    peer: Any,
-    uncoupled_by_res: Mapping[str, Mapping[Any, tuple[int, Any]]],
-    members_by_res: Mapping[str, Mapping[Any, tuple[int, Any]]],
-    disjoint_cache: dict[tuple[Any, Any], bool] | None = None,
-    asym_cache: dict[tuple[Any, Any], bool] | None = None,
+    peer: _Task,
+    uncoupled_by_res: Mapping[str, _PeerCounts],
+    members_by_res: Mapping[str, _MemberCounts],
+    disjoint_cache: _DisjointCache,
+    asym_cache: _AsymmetryCache,
 ) -> bool:
     rem = peer.remaining
     if not rem:
@@ -542,42 +302,36 @@ def _peer_breaks_indexed_cohort(
     for rname, amt in rem.items():
         if amt <= 0.0:
             continue
-        p_units = p_place.get(rname)
+        p_units = p_place.get(rname, ())
         u_map = uncoupled_by_res.get(rname)
         if u_map and _has_other_unit_overlap(
             p_units, _symmetric_widened_sig(peer, rname, p_units), peer, u_map, disjoint_cache,
         ):
             return True
         m_map = members_by_res.get(rname)
-        if m_map and p_units is not None:
+        if m_map and p_units:
             p_set = None
             for members, (cnt, single) in m_map.items():
                 if cnt == 1 and single is peer:
                     continue
-                if asym_cache is not None:
-                    ck = (p_units, members)
-                    asym = asym_cache.get(ck)
-                    if asym is None:
-                        if p_set is None:
-                            p_set = set(p_units)
-                        asym = len({len(p_set.intersection(m)) for m in members}) > 1
-                        asym_cache[ck] = asym
-                    if asym:
-                        return True
-                else:
+                ck = (p_units, members)
+                asym = asym_cache.get(ck)
+                if asym is None:
                     if p_set is None:
                         p_set = set(p_units)
-                    if len({len(p_set.intersection(m)) for m in members}) > 1:
-                        return True
+                    asym = len({len(p_set.intersection(m)) for m in members}) > 1
+                    asym_cache[ck] = asym
+                if asym:
+                    return True
     return False
 
 
 def _cohort_needs_split_indexed(
-    cohort: Any,
-    peer_units_by_res: Mapping[str, Mapping[Any, tuple[int, Any]]],
-    fifo_names: Any,
-    disjoint_cache: dict[tuple[Any, Any], bool] | None = None,
-    asym_cache: dict[tuple[Any, Any], bool] | None = None,
+    cohort: _Task,
+    peer_units_by_res: Mapping[str, _PeerCounts],
+    fifo_names: Collection[str],
+    disjoint_cache: _DisjointCache,
+    asym_cache: _AsymmetryCache,
 ) -> bool:
     if fifo_names and any(r in fifo_names for r in cohort.remaining):
         return True
@@ -587,7 +341,7 @@ def _cohort_needs_split_indexed(
         c_place = cohort.placement or {}
         for rname in cohort.remaining:
             p_map = peer_units_by_res.get(rname)
-            c_units = c_place.get(rname)
+            c_units = c_place.get(rname, ())
             if p_map and _has_other_unit_overlap(
                 c_units, _symmetric_widened_sig(cohort, rname, c_units), cohort, p_map, disjoint_cache,
             ):
@@ -602,26 +356,26 @@ def _cohort_needs_split_indexed(
     return False
 
 
-def has_asymmetric_cohort(engine: Any, cohort_seqs: Any = None) -> bool:
+def has_asymmetric_cohort(engine: NativeRuntime, cohort_seqs: _CohortSelection = "all") -> bool:
     """True when an active/ready cohort touches FIFO or has symmetry broken now."""
     now = engine.now
     tasks = engine._tasks
-    if cohort_seqs is None:
+    if cohort_seqs == "all":
         active_cohorts = [
             t for t in tasks.values()
             if t.cohort_size > 1 and t.remaining
-            and (t.start is not None or (t.waiting == 0 and t.release <= now))
+            and (t.event.started is not None or (t.waiting == 0 and t.release <= now))
         ]
     else:
         active_cohorts = [
             t for seq in cohort_seqs
             if (t := tasks.get(seq)) is not None and t.remaining
-            and (t.start is not None or (t.waiting == 0 and t.release <= now))
+            and (t.event.started is not None or (t.waiting == 0 and t.release <= now))
         ]
     if not active_cohorts:
         return False
     fifo_names = engine.fifo_resource_names() if engine._fifo_live else ()
-    breakable: list[Any] = []
+    breakable: list[_Task] = []
     cohort_res: set[str] = set()
     for task in active_cohorts:
         if fifo_names and any(r in fifo_names for r in task.remaining):
@@ -631,7 +385,8 @@ def has_asymmetric_cohort(engine: Any, cohort_seqs: Any = None) -> bool:
             cohort_res.update(task.remaining)
     if not breakable:
         return False
-    native_slots = getattr(engine, "_native_slots", None)
+    native_slots = engine._native_slots
+    peers: Iterable[_Task]
     if not native_slots:
         candidate_keys: set[int] = set(engine._active)
         candidate_keys.update(engine._ready_seen)
@@ -643,7 +398,7 @@ def has_asymmetric_cohort(engine: Any, cohort_seqs: Any = None) -> bool:
         peers = tasks.values()
     for peer in peers:
         rem = peer.remaining
-        if not rem or (peer.start is None and (peer.waiting != 0 or peer.release > now)):
+        if not rem or (peer.event.started is None and (peer.waiting != 0 or peer.release > now)):
             continue
         if cohort_res.isdisjoint(rem):
             continue
@@ -653,23 +408,23 @@ def has_asymmetric_cohort(engine: Any, cohort_seqs: Any = None) -> bool:
     return False
 
 
-def cohort_break_horizon(engine: Any, horizon: float, cohort_seqs: Any = None) -> float:
+def cohort_break_horizon(engine: NativeRuntime, horizon: float, cohort_seqs: _CohortSelection = "all") -> float:
     """Clamp epoch horizon to the earliest future peer or cohort release breaking symmetry."""
     now = engine.now
-    if getattr(engine, "_max_release", math.inf) <= now:
+    if engine._max_release <= now:
         return horizon
     tasks = engine._tasks
     index = _build_cohort_peer_index(tasks, cohort_seqs)
-    if index is None:
+    if not index.present:
         return horizon
-    cohort_res, uncoupled_by_res, members_by_res, peer_units_by_res = index
+    cohort_res, uncoupled_by_res, members_by_res, peer_units_by_res = index.value
     fifo_names = engine.fifo_resource_names() if engine._fifo_live else ()
-    disjoint_cache: dict[tuple[Any, Any], bool] = {}
-    asym_cache: dict[tuple[Any, Any], bool] = {}
+    disjoint_cache: _DisjointCache = {}
+    asym_cache: _AsymmetryCache = {}
     eff = horizon
     for fut in tasks.values():
         rem = fut.remaining
-        if not rem or fut.start is not None or fut.release <= now or fut.release >= eff:
+        if not rem or fut.event.started is not None or fut.release <= now or fut.release >= eff:
             continue
         if fut.cohort_size <= 1 and cohort_res.isdisjoint(rem):
             continue
@@ -681,29 +436,27 @@ def cohort_break_horizon(engine: Any, horizon: float, cohort_seqs: Any = None) -
 
 
 def stop_slots_for_epoch(
-    engine: Any,
-    until: Sequence[Any],
-    cohort_seqs: Any = None,
-    backend: Any = None,
+    engine: NativeRuntime,
+    until: Sequence[Event],
+    *,
+    cohort_seqs: _CohortSelection,
+    backend: NativeObservationBackend,
 ) -> list[int]:
     """Collect ``until`` slots plus predecessors waking an asymmetric peer or cohort."""
     slots = engine._native_slots
     out = [slots[e.sequence] for e in until if not e.done and e.sequence in slots]
-    cache_key = None
-    if backend is not None:
-        cache_key = (engine._sequence, backend.epoch_tasks, id(backend.arena), bool(engine._fifo_live))
-        if backend._cohort_stop_key == cache_key:
-            return out
+    cache_key = (engine._sequence, backend.epoch_tasks, id(backend.arena.value if backend.arena.present else None), bool(engine._fifo_live))
+    if backend._cohort_stop_key == cache_key:
+        return out
     tasks = engine._tasks
     index = _build_cohort_peer_index(tasks, cohort_seqs)
-    if index is None:
-        if backend is not None:
-            backend._cohort_stop_key = cache_key
+    if not index.present:
+        backend._cohort_stop_key = cache_key
         return out
-    cohort_res, uncoupled_by_res, members_by_res, peer_units_by_res = index
+    cohort_res, uncoupled_by_res, members_by_res, peer_units_by_res = index.value
     fifo_names = engine.fifo_resource_names() if engine._fifo_live else ()
-    disjoint_cache: dict[tuple[Any, Any], bool] = {}
-    asym_cache: dict[tuple[Any, Any], bool] = {}
+    disjoint_cache: _DisjointCache = {}
+    asym_cache: _AsymmetryCache = {}
     waiter_cache: dict[tuple[int, tuple[str, ...]], bool] = {}
     seen = set(out)
     for seq, slot in slots.items():
@@ -718,7 +471,7 @@ def stop_slots_for_epoch(
                 continue
             if w.cohort_size <= 1 and cohort_res.isdisjoint(w.remaining):
                 continue
-            prep = w.prepared
+            prep = w.prepared.value if w.prepared.present else None
             wkey = None
             if (
                 prep is not None
@@ -749,60 +502,71 @@ def stop_slots_for_epoch(
                 out.append(slot)
                 seen.add(slot)
                 break
-    if backend is not None:
-        backend._cohort_stop_key = cache_key
+    backend._cohort_stop_key = cache_key
     return out
 
 
-def prepare_obs_bridge(backend: Any, engine: Any) -> None:
+def prepare_obs_bridge(backend: NativeObservationBackend, engine: NativeRuntime) -> None:
     """Attach or detach the C11 ``msim_obs`` buffer to match ``engine._wave_recorder``."""
-    arena = backend.arena
-    if arena is None:
+    if not backend.arena.present:
         return
-    if engine._wave_recorder is None:
-        if arena.obs_buffer is not None:
-            arena.set_obs_buffer(None)
-    elif arena.obs_buffer is None:
-        arena.set_obs_buffer((MsimObs * DEFAULT_OBS_BUFFER_CAP)())
+    arena = backend.arena.value
+    configuration = engine._wave_capture
+    if not engine._wave_recorder.present or configuration[0] == "off":
+        if arena.obs_buffer.present:
+            arena.set_obs_buffer(EMPTY_SLOT)
+        backend.obs_configuration = EMPTY_SLOT
+    elif not arena.obs_buffer.present or backend.obs_configuration != Slot.of(configuration):
+        mode, byte_budget = configuration
+        byte_budget = max(0, byte_budget - backend.obs_emitted_count * ctypes.sizeof(_OBS_TYPE))
+        cells = min(DEFAULT_OBS_BUFFER_CAP, max(1, byte_budget // ctypes.sizeof(_OBS_TYPE)))
+        arena.set_obs_buffer(Slot.of((_OBS_TYPE * cells)()), mode=CAPTURE_MODES[mode], byte_budget=byte_budget)
+        backend.obs_configuration = Slot.of(configuration)
 
 
-def drain_obs_bridge(backend: Any, engine: Any) -> bool:
-    """Drain C11 ``msim_obs`` service records into ``engine._wave_recorder``."""
-    rec = engine._wave_recorder
-    arena = backend.arena
-    if rec is None or arena is None or arena.obs_buffer is None:
+def drain_obs_bridge(backend: NativeObservationBackend, engine: NativeRuntime) -> bool:
+    """Drain C11 service records without rounding legacy observers' clocks."""
+    observer = engine._wave_recorder
+    if not backend.arena.present or not observer.present:
         return False
-    buf = arena.obs_buffer
+    count, overflow = _publish_observations(backend.arena.value, observer.value, backend.res_names)
+    backend.obs_emitted_count += count
+    backend.obs_overflow_count += overflow
+    return bool(count or overflow)
+
+
+def _publish_observations(arena: Arena, observer: EngineObserver, res_names: Sequence[str]) -> tuple[int, int]:
+    if not arena.obs_buffer.present:
+        return 0, 0
+    buf = arena.obs_buffer.value
     lib = bind_terms_abi(arena.library)
     overflow = ctypes.c_uint32(0)
-    count = int(lib.msim_drain_obs(arena.ctx, ctypes.byref(overflow)))
-    res_names = backend.res_names
-    for i in range(count):
-        item = buf[i]
-        pipe_idx = int(item.pipe_id)
-        if not (0 <= pipe_idx < len(res_names)):
-            continue
-        rname = res_names[pipe_idx]
-        seq = int(item.task_id)
-        rec.on_service(
-            seq,
-            rname,
-            int(item.owner_id),
-            float(item.t_start_ns) / NS_PER_MS,
-            float(item.t_end_ns) / NS_PER_MS,
-            float(item.work_done),
-        )
-    if overflow.value > 0:
-        new_cap = max(len(buf) * 2, int(overflow.value))
-        arena.set_obs_buffer((MsimObs * new_cap)())
-    return bool(count > 0 or overflow.value > 0)
+    drain: CFuncPtr = lib.msim_drain_obs
+    count: int = drain(arena.ctx, ctypes.byref(overflow))
+    if _captures_obs_batch(observer):
+        if count:
+            observer.on_obs_batch(tuple(_OBS_TYPE.from_buffer_copy(buf[i]) for i in range(count)))
+    else:
+        clock_data: CFuncPtr = lib.msim_obs_clock_data
+        clocks: _Pointer[MsimObsClock] = clock_data(arena.ctx)
+        for i in range(count):
+            item = buf[i]
+            clock: MsimObsClock = clocks[i]
+            task_id: int = item.task_id
+            pipe_id: int = item.pipe_id
+            owner_id: int = item.owner_id
+            work_done: float = item.work_done
+            observer.on_service(task_id, res_names[pipe_id], owner_id, clock.start, clock.end, work_done)
+    if overflow.value and isinstance(observer, _OverflowObserver):
+        observer.record_overflow(int(overflow.value))
+    return count, overflow.value
 
 
-def sync_native_hbm_accounting(backend: Any, engine: Any) -> None:
+def sync_native_hbm_accounting(backend: NativeObservationBackend, engine: NativeRuntime) -> None:
     """Credit incremental scalar HBM service from live native directional slots."""
-    arena = backend.arena
-    if arena is None or not engine._hbm_acct_live or not engine._native_slots:
+    if not backend.arena.present or not engine._hbm_acct_live or not engine._native_slots:
         return
+    arena = backend.arena.value
     from ._engine_hbm_bus import _sync_task_hbm_accounting
     tasks = engine._tasks
     export_fn = arena.library.msim_ctx_export
@@ -814,21 +578,21 @@ def sync_native_hbm_accounting(backend: Any, engine: Any) -> None:
         rem_names = tuple(task.remaining)
         n = len(rem_names)
         if n == 0:
-            _sync_task_hbm_accounting(engine, task, {})
+            _sync_task_hbm_accounting(engine, task, Slot.of({}))
             continue
         buf = (ctypes.c_double * (2 * n))()
-        got = int(export_fn(ctx, slot, buf, 2 * n))
+        got: int = export_fn(ctx, slot, buf, 2 * n)
         if got != n:
             continue
         live_rem = {rem_names[i]: float(buf[i]) for i in range(n)}
-        _sync_task_hbm_accounting(engine, task, live_rem)
+        _sync_task_hbm_accounting(engine, task, Slot.of(live_rem))
 
 
-def sync_native_deliveries(backend: Any, engine: Any) -> None:
+def sync_native_deliveries(backend: NativeObservationBackend, engine: NativeRuntime) -> None:
     """Flush partial delivery counters for live native tasks at epoch/horizon boundaries."""
-    arena = backend.arena
-    if arena is None or not engine._delivery_live or not engine._native_slots:
+    if not backend.arena.present or not engine._delivery_live or not engine._native_slots:
         return
+    arena = backend.arena.value
     from ._engine_hbm_bus import _hbm_delivery_fraction
     tasks = engine._tasks
     deliv = engine.delivered
@@ -848,13 +612,13 @@ def sync_native_deliveries(backend: Any, engine: Any) -> None:
                 live_rem: dict[str, float] = {}
             else:
                 buf = (ctypes.c_double * (2 * n))()
-                got = int(export_fn(ctx, slot, buf, 2 * n))
+                got: int = export_fn(ctx, slot, buf, 2 * n)
                 if got != n:
                     continue
                 live_rem = {rem_names[i]: float(buf[i]) for i in range(n)}
-            hbm_frac = _hbm_delivery_fraction(task, live_rem)
-            if hbm_frac is not None:
-                frac = hbm_frac
+            hbm_frac = _hbm_delivery_fraction(task, Slot.of(live_rem))
+            if hbm_frac.present:
+                frac = hbm_frac.value
             elif n == 0 or ref_r not in task.remaining:
                 frac = 1.0
             else:
@@ -866,7 +630,7 @@ def sync_native_deliveries(backend: Any, engine: Any) -> None:
             frac = 1.0
         else:
             buf = (ctypes.c_double * (2 * n))()
-            got = int(export_fn(ctx, slot, buf, 2 * n))
+            got = export_fn(ctx, slot, buf, 2 * n)
             if got != n:
                 continue
             idx = rem_names.index(ref_r)
@@ -876,234 +640,50 @@ def sync_native_deliveries(backend: Any, engine: Any) -> None:
         acc = task.delivered_acc
         totals: dict[str, float] = {}
         for ctr_id, total_amt in task.deliveries:
-            totals[ctr_id] = totals.get(ctr_id, 0.0) + total_amt
+            totals[ctr_id] = totals[ctr_id] + total_amt if ctr_id in totals else total_amt
         for ctr_id, total_amt in totals.items():
-            prev = acc.get(ctr_id, 0.0) if acc is not None else 0.0
+            prev = acc.value[ctr_id] if acc.present and ctr_id in acc.value else 0.0
             target = total_amt * frac
             delta = target - prev
             if delta > 0.0:
-                deliv[ctr_id] = deliv.get(ctr_id, 0.0) + delta
-                if acc is not None:
-                    acc[ctr_id] = target
+                deliv[ctr_id] = deliv[ctr_id] + delta if ctr_id in deliv else delta
+                if acc.present:
+                    acc.value[ctr_id] = target
 
 
-def record_native_starts(backend: Any, engine: Any, nstart: int, ncomp: int = 0) -> None:
+def record_native_starts(backend: NativeObservationBackend, engine: NativeRuntime, nstart: int, ncomp: int = 0) -> None:
     """Mirror native C11 start records into ``engine._wave_recorder.on_admit``."""
-    rec = getattr(engine, "_wave_recorder", None)
-    if rec is None or nstart <= 0 or backend.arena is None:
+    rec = engine._wave_recorder.value if engine._wave_recorder.present else None
+    if rec is None or nstart <= 0 or not backend.arena.present:
         return
     tasks = engine._tasks
-    comp_times: dict[int, float] | None = None
-    for seq, moment in backend.arena.starts(nstart):
+    comp_times: Slot[dict[int, float]] = EMPTY_SLOT
+    for seq, moment in backend.arena.value.starts(nstart):
         task = tasks.get(seq)
         if task is None:
             continue
         owners = tuple(
             sorted({u for units in (task.placement or {}).values() for u in units})
         ) or (0,)
-        gen = int(task.metadata["generation"]) if task.metadata and "generation" in task.metadata else 0
-        blockers = ()
+        gen = task.admission_generation.value_or(0)
+        blockers: tuple[tuple[str, str, float, str], ...] = ()
         p_pipe = next(iter(task.demand), "")
         if p_pipe:
-            if task.pending_preds is not None and len(task.pending_preds) >= 2:
-                if comp_times is None:
-                    comp_times = (
-                        {cseq: cmom for cseq, cmom, _ in backend.arena.completions(ncomp)}
+            if task.pending_preds.present and len(task.pending_preds.value) >= 2:
+                if not comp_times.present:
+                    comp_times = Slot.of(
+                        {cseq: cmom for cseq, cmom, _ in backend.arena.value.completions(ncomp)}
                         if ncomp > 0 else {}
                     )
                 ordered = sorted(
-                    (p.time if p.time is not None else comp_times.get(p.sequence, moment), i, p)
-                    for i, p in enumerate(task.pending_preds)
+                    (p.time if p.time is not None else comp_times.value.get(p.sequence, moment), i, p)
+                    for i, p in enumerate(task.pending_preds.value)
                 )
                 prev_t, _prev_i, _prev_p = ordered[len(ordered) - 2]
                 _last_t, _last_i, last_p = ordered[-1]
                 sole_since = task.release if task.release > prev_t else prev_t
                 blockers = ((p_pipe, last_p.name, sole_since, "publish"),)
             elif task.blocker_event:
-                r_ms = task.ready_at if task.ready_at is not None else moment
+                r_ms = task.ready_at.value_or(moment)
                 blockers = ((p_pipe, task.blocker_event, r_ms, task.blocker_reason or "publish"),)
         rec.on_admit(seq, moment, owners=owners, generation=gen, blockers=blockers)
-
-
-def _free_wave_ctx(library: Any, ctx: Any) -> None:
-    if ctx:
-        library.msim_ctx_free(ctx)
-
-
-def release_wave_context(engine: Any) -> None:
-    """Release any cached C11 periodic-wave arena bound to ``engine``."""
-    entry = _WAVE_CTXS.pop(engine, None)
-    if entry is not None:
-        entry[2]()
-
-
-def _acquire_wave_library(engine: Any) -> Any | None:
-    accel = getattr(engine, "_accel", None)
-    if accel is None or accel.mode == "python":
-        return None
-    lib = accel.library
-    if lib is None:
-        from . import accel_loader
-        try:
-            _, lib = accel_loader.load_accel_cdll()
-        except TimeoutError:
-            raise
-        except (accel_loader.AccelUnavailable, OSError, RuntimeError):
-            return None
-    lib = bind_terms_abi(lib)
-    if not hasattr(lib, "msim_ctx_run_periodic_waves"):
-        return None
-    return lib
-
-
-def reset_wave_run_memo() -> None:
-    """Clear cached C11 periodic wave execution results."""
-    with _WAVE_RUN_MEMO_LOCK:
-        _WAVE_RUN_MEMO.clear()
-
-
-def run_native_periodic_waves(
-    engine: Any,
-    packed: PackedWavePlan,
-    *,
-    max_steps: int = WAVE_DEFAULT_MAX_STEPS,
-    break_t: float = math.inf,
-) -> tuple[float, float, float, int, int, int, bool, list[float], list[float], list[float]] | None:
-    """Execute a static multi-wave CATLASS schedule bit-identically in C11."""
-    lib = _acquire_wave_library(engine)
-    if lib is None or not math.isfinite(engine.now):
-        return None
-    res_names = packed.res_names
-    nres = len(res_names)
-    if nres < 1 or nres > WAVE_MAX_RESOURCES or tuple(engine.resources) != res_names:
-        return None
-    hbm_aliases = getattr(engine, "_hbm_bus_aliases", None) or {}
-    engine_alias_sig = tuple(sorted((str(k), v) for k, v in hbm_aliases.items()))
-    if packed.hbm_bus_aliases != engine_alias_sig:
-        return None
-    if packed.res_units and len(packed.res_units) != nres:
-        return None
-    if packed.res_policies and len(packed.res_policies) != nres:
-        return None
-    rates_list: list[float] = []
-    units_list: list[int] = []
-    pol_list: list[int] = []
-    busy_list: list[float] = []
-    serv_list: list[float] = []
-    for idx, rname in enumerate(res_names):
-        res_obj = engine.resources[rname]
-        rate = float(res_obj.rate)
-        units = int(res_obj.units)
-        if not math.isfinite(rate) or rate <= 0.0 or units < 1 or units > WAVE_MAX_UNITS:
-            return None
-        if packed.res_units and units != packed.res_units[idx]:
-            return None
-        if packed.res_policies and str(res_obj.policy) != packed.res_policies[idx]:
-            return None
-        rates_list.append(rate)
-        units_list.append(units)
-        pol_list.append(WAVE_RES_POLICY_FIFO if res_obj.policy == "fifo" else WAVE_RES_POLICY_SHARE)
-        busy_val = float(engine.busy_ms.get(rname, 0.0))
-        serv_val = float(engine.serviced.get(rname, 0.0))
-        if not math.isfinite(busy_val) or not math.isfinite(serv_val):
-            return None
-        busy_list.append(busy_val)
-        serv_list.append(serv_val)
-    now_f = float(engine.now)
-    break_f = float(break_t)
-    deliv_in_list = [float(engine.delivered.get(k, 0.0)) for k in packed.counter_names]
-    start_seq = int(engine._sequence)
-    memo_key: tuple[Any, ...] | None = None
-    if packed.digest:
-        memo_key = (
-            packed.digest,
-            engine_alias_sig,
-            now_f.hex(),
-            break_f.hex(),
-            int(max_steps),
-            tuple(r.hex() for r in rates_list),
-            tuple(units_list),
-            tuple(pol_list),
-            tuple(b.hex() for b in busy_list),
-            tuple(s.hex() for s in serv_list),
-            tuple(d.hex() for d in deliv_in_list),
-        )
-        with _WAVE_RUN_MEMO_LOCK:
-            cached = _WAVE_RUN_MEMO.get(memo_key)
-            if cached is not None:
-                _WAVE_RUN_MEMO.move_to_end(memo_key)
-        if cached is not None:
-            c_now, c_fsvc, c_lsvc, c_steps, c_comp, c_seq_delta, c_seen, c_busy, c_serv, c_deliv = cached
-            return (
-                c_now, c_fsvc, c_lsvc, c_steps, c_comp, start_seq + c_seq_delta,
-                c_seen, list(c_busy), list(c_serv), list(c_deliv),
-            )
-    entry = _WAVE_CTXS.get(engine)
-    if entry is None or entry[0] is not lib:
-        if entry is not None:
-            entry[2]()
-        ctx = lib.msim_ctx_create()
-        if not ctx:
-            return None
-        fin = weakref.finalize(engine, _free_wave_ctx, lib, ctx)
-        _WAVE_CTXS[engine] = (lib, ctx, fin)
-    else:
-        ctx = entry[1]
-    rates_arr = (ctypes.c_double * nres)(*rates_list)
-    units_arr = (ctypes.c_int32 * nres)(*units_list)
-    pol_arr = (ctypes.c_int32 * nres)(*pol_list)
-    st_buf = (ctypes.c_int32 * WAVE_STATUS_CELLS)()
-    if int(lib.msim_ctx_reset(ctx)) != 0:
-        return None
-    if int(lib.msim_ctx_config(ctx, rates_arr, units_arr, pol_arr, nres, st_buf, WAVE_STATUS_CELLS)) != 0:
-        return None
-    busy_in = (ctypes.c_double * nres)(*busy_list)
-    serv_in = (ctypes.c_double * nres)(*serv_list)
-    if int(lib.msim_ctx_seed(ctx, busy_in, serv_in, nres)) != 0:
-        lib.msim_ctx_reset(ctx)
-        return None
-    io_buf = (ctypes.c_double * WAVE_IO_CELLS)(now_f, math.inf, 0.0, 0.0, break_f)
-    ctr_buf = (ctypes.c_uint64 * WAVE_COUNTER_CELLS)(start_seq, 0, 0, 0)
-    n_ctrs = len(packed.counter_names)
-    deliv_buf = (ctypes.c_double * n_ctrs)(*deliv_in_list) if n_ctrs > 0 else None
-    plan_arg = packed.struct
-    if max_steps != plan_arg.max_steps:
-        plan_copy = MsimWavePlan()
-        ctypes.memmove(ctypes.byref(plan_copy), ctypes.byref(plan_arg), ctypes.sizeof(MsimWavePlan))
-        plan_copy.max_steps = int(max_steps)
-        plan_arg = plan_copy
-    rc = int(lib.msim_ctx_run_periodic_waves(ctx, ctypes.byref(plan_arg), io_buf, ctr_buf, deliv_buf))
-    if rc != 0:
-        lib.msim_ctx_reset(ctx)
-        return None
-    busy_out = (ctypes.c_double * nres)()
-    serv_out = (ctypes.c_double * nres)()
-    c_rc = int(lib.msim_ctx_counters(ctx, busy_out, serv_out, nres))
-    lib.msim_ctx_reset(ctx)
-    if c_rc != 0:
-        return None
-    out_busy = [float(busy_out[i]) for i in range(nres)]
-    out_serv = [float(serv_out[i]) for i in range(nres)]
-    out_deliv = [float(deliv_buf[i]) for i in range(n_ctrs)] if deliv_buf is not None else []
-    end_now = float(io_buf[0])
-    first_svc = float(io_buf[2])
-    last_svc = float(io_buf[3])
-    steps_done = int(ctr_buf[1])
-    comp_done = int(ctr_buf[2])
-    end_seq = int(ctr_buf[0])
-    svc_seen = bool(ctr_buf[3])
-    if memo_key is not None:
-        memo_val = (
-            end_now, first_svc, last_svc, steps_done, comp_done,
-            end_seq - start_seq, svc_seen,
-            tuple(out_busy), tuple(out_serv), tuple(out_deliv),
-        )
-        with _WAVE_RUN_MEMO_LOCK:
-            _WAVE_RUN_MEMO[memo_key] = memo_val
-            _WAVE_RUN_MEMO.move_to_end(memo_key)
-            while len(_WAVE_RUN_MEMO) > WAVE_RUN_MEMO_MAX:
-                _WAVE_RUN_MEMO.popitem(last=False)
-    return (
-        end_now, first_svc, last_svc, steps_done, comp_done,
-        end_seq, svc_seen, out_busy, out_serv, out_deliv,
-    )

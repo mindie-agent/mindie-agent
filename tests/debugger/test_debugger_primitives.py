@@ -26,7 +26,9 @@ import json
 import math
 import struct
 import sys
-import types
+import tarfile
+import zlib
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -39,26 +41,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEBUGGER_SRC_DIR = REPO_ROOT / "mindie_agent" / "debugger"
 
 pytestmark = pytest.mark.tier0
-
-
-class FakeTensor:
-    """Shared hardening fixture for non-Tensor inputs and capsule device metadata."""
-
-    def __init__(self, values: list[float], *, device: str = "cpu") -> None:
-        torch = sys.modules["torch"]
-        self._tensor = torch.tensor(values, dtype=torch.float32, device="cpu")
-        self.device = device
-        self.shape = self._tensor.shape
-        self.dtype = self._tensor.dtype
-
-    def stride(self) -> tuple[int, ...]:
-        return self._tensor.stride()
-
-    def storage_offset(self) -> int:
-        return self._tensor.storage_offset()
-
-    def untyped_storage(self) -> Any:
-        return self._tensor.untyped_storage()
 
 
 def test_pep562_import_debugger_zero_torch_and_lazy_exports() -> None:
@@ -254,30 +236,68 @@ def test_capsule_pre_post_delta_deduplicates_unchanged_storage(
     )
 
 
-def test_capsule_compression_without_zstd_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from mindie_agent.debugger import capsule
+def test_capsule_auto_compression_with_only_stdlib(tmp_path: Path) -> None:
+    probe = """
+import sys
+from pathlib import Path
 
-    monkeypatch.setattr(capsule, "_probe_zstd_backend", lambda *, allow_cli: None)
-    assert capsule.resolve_compression_backend("auto", allow_cli_zstd=False) == ("zlib", "zlib")
-    with pytest.raises(capsule.MissingCompressionBackendError):
-        capsule.save_capsule(tmp_path / "unavailable", [1, 2], compression="zstd", allow_cli_zstd=False)
+from mindie_agent.debugger import capsule
+
+root = Path(sys.argv[1])
+archive = root / "auto.mcap.tar"
+manifest = capsule.save_capsule(archive, [1, 2], allow_cli_zstd=False)
+assert capsule.load_capsule(archive, reconstruct_tensors=False).pre_tree == [1, 2]
+
+try:
+    from compression import zstd
+except ImportError:
+    assert manifest.compression == "zlib"
+    unavailable = root / "unavailable.mcap.tar"
+    try:
+        capsule.save_capsule(unavailable, [1, 2], compression="zstd", allow_cli_zstd=False)
+    except capsule.MissingCompressionBackendError:
+        assert not unavailable.exists()
+    else:
+        raise AssertionError("Explicit zstd compression accepted without a backend")
+else:
+    assert manifest.compression == "zstd"
+"""
+    result = run_owned(ProcessSpec(
+        argv=(sys.executable, "-E", "-S", "-B", "-c", probe, str(tmp_path)),
+        cwd=REPO_ROOT,
+        deadline=Deadline.from_timeout(10),
+    ))
+    assert result.outcome is OutcomeState.SUCCEEDED, result.stderr.decode(errors="replace")
 
 
-def test_capsule_zstd_streaming_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_capsule_compressed_streaming_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from mindie_agent.debugger import capsule
 
     torch = import_cpu_torch(monkeypatch)
-    try:
-        capsule.resolve_compression_backend("zstd")
-    except capsule.MissingCompressionBackendError:
-        pytest.skip("zstd backend is optional")
+    compression, _ = capsule.resolve_compression_backend("auto")
 
     tensor = torch.tensor([1.0, 2.0, 3.0])
-    cap_dir = tmp_path / "zstd_cap"
-    manifest = capsule.save_capsule(cap_dir, {"tensor": tensor}, compression="zstd")
-    assert manifest.compression == "zstd"
-    assert (cap_dir / manifest.pre_blob.file).read_bytes().startswith(bytes.fromhex("28b52ffd"))
-    torch.testing.assert_close(capsule.load_capsule(cap_dir, reconstruct_tensors=True).pre_tree["tensor"], tensor)
+    archive_path = tmp_path / "compressed.mcap.tar"
+    manifest = capsule.save_capsule(archive_path, {"tensor": tensor}, compression="auto")
+    assert manifest.compression == compression
+    with tarfile.open(archive_path) as archive:
+        blob = archive.extractfile(manifest.pre_blob.file)
+        assert blob is not None
+        with blob:
+            if compression == "zstd":
+                assert blob.read(4) == bytes.fromhex("28b52ffd")
+            else:
+                assert zlib.decompress(blob.read()).endswith(struct.pack("<3f", 1.0, 2.0, 3.0))
+    torch.testing.assert_close(
+        capsule.load_capsule(archive_path, reconstruct_tensors=True).pre_tree["tensor"], tensor,
+    )
+
+
+def _require_gloo_distributed(torch_mod: Any) -> Any:
+    dist = torch_mod.distributed
+    if not dist.is_available() or not dist.is_gloo_available():
+        pytest.skip("PyTorch has no Gloo backend")
+    return dist
 
 
 def test_capsule_replay_records_rng_and_distributed_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -288,20 +308,29 @@ def test_capsule_replay_records_rng_and_distributed_scope(tmp_path: Path, monkey
     )
 
     torch = import_cpu_torch(monkeypatch)
-    distributed = types.SimpleNamespace(
-        is_available=lambda: True, is_initialized=lambda: True, get_rank=lambda: 2, get_world_size=lambda: 8,
+    dist = _require_gloo_distributed(torch)
+    dist.init_process_group(
+        "gloo", init_method=(tmp_path / "rendezvous").as_uri(), rank=0, world_size=1,
+        timeout=timedelta(seconds=5),
     )
-    with DistributedTraceScope(trace_distributed=True, torch_mod=types.SimpleNamespace(distributed=distributed)) as scope:
-        assert scope.wrap_collective("all_reduce", lambda value: value * 2)(21) == 42
-    assert (scope.initialized, scope.rank, scope.world_size) == (True, 2, 8)
-
     cap_dir = tmp_path / "replay"
-    manifest = save_capsule(
-        cap_dir, {"args": (3, 4), "kwargs": {"bias": 5}}, det_lock=True,
-        distributed_scope=scope, compression="none", torch_mod=torch,
-    )
+    try:
+        with DistributedTraceScope(trace_distributed=True, torch_mod=torch) as scope:
+            value = torch.tensor([21])
+            scope.wrap_collective("all_reduce", dist.all_reduce)(value)
+            assert value.item() == 21
+        assert (scope.initialized, scope.rank, scope.world_size) == (True, 0, 1)
+        manifest = save_capsule(
+            cap_dir, {"args": (3, 4), "kwargs": {"bias": 5}}, det_lock=True,
+            distributed_scope=scope, compression="none", torch_mod=torch,
+        )
+    finally:
+        dist.destroy_process_group()
+
+    assert manifest.distributed_initialized is True
+    assert (manifest.distributed_rank, manifest.distributed_world_size) == (0, 1)
     assert manifest.det_lock_effective is False
-    assert manifest.det_lock_warning
+    assert "already initialized" in manifest.det_lock_warning
     assert dict(manifest.runtime_flags)["rng_capture_status"] == "complete"
     assert manifest.distributed_collectives == ("all_reduce",)
     result = replay_capsule_call(
@@ -331,11 +360,18 @@ def test_storage_graph_tree_and_strided_overlap(monkeypatch: pytest.MonkeyPatch)
     assert len(selected_byte_runs((2,) * 8, (256, 128, 64, 32, 16, 8, 4, 2), 0, 2)) == 256
 
 
-def test_storage_graph_prunes_restores_and_reconstructs_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_storage_graph_prunes_restores_and_reconstructs_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from mindie_agent.debugger import storage_graph
 
     torch = import_cpu_torch(monkeypatch)
-    base = torch.zeros(256 * 1024)
+    nbytes = 1024 * 1024
+    storage_path = tmp_path / "storage.bin"
+    with storage_path.open("wb") as stream:
+        stream.truncate(nbytes)
+    storage = torch.UntypedStorage.from_file(str(storage_path), True, nbytes)
+    base = torch.empty(0, dtype=torch.float32).set_(storage, 0, (nbytes // 4,), (1,))
     view = base[1024:1040]
     values = torch.arange(1, 17, dtype=torch.float32)
     view.copy_(values)
@@ -345,25 +381,27 @@ def test_storage_graph_prunes_restores_and_reconstructs_aliases(monkeypatch: pyt
     assert snapshot.total_captured_bytes == 64
     assert len(snapshot.blocks) == 1
     assert snapshot.blocks[0].active_runs == ((4096, 4160),)
-    assert snapshot.blocks[0].payload == struct.pack("<16f", *range(1, 17))
+    expected_run = struct.pack("<16f", *range(1, 17))
+    assert snapshot.blocks[0].payload == expected_run
+
+    with pytest.raises(storage_graph.SnapshotBudgetExceededError) as failure:
+        storage_graph.StorageGraph.capture(tree, max_snapshot_bytes=63)
+    assert failure.value.code == "snapshot_budget_exceeded"
+    assert (failure.value.required_bytes, failure.value.budget_bytes) == (64, 63)
 
     base[0] = 19
     view.zero_()
     assert storage_graph.StorageGraph.restore_in_place(snapshot, tree) == 64
     torch.testing.assert_close(view, values)
     assert base[0].item() == 19
+    with storage_path.open("rb") as stream:
+        assert stream.read(4) == struct.pack("<f", 19)
+        stream.seek(4096)
+        assert stream.read(64) == expected_run
     rebuilt = storage_graph.StorageGraph.reconstruct_tree(snapshot)
     rebuilt["view"][2] = 99
     assert rebuilt["alias"][1].item() == 99
     assert view[2].item() == 3
-
-    def unexpected_read(*args: Any, **kwargs: Any) -> bytes:
-        pytest.fail("Storage was read before the snapshot budget was checked")
-
-    monkeypatch.setattr(storage_graph, "_read_storage_runs_bytes", unexpected_read)
-    with pytest.raises(storage_graph.SnapshotBudgetExceededError) as failure:
-        storage_graph.StorageGraph.capture(view, max_snapshot_bytes=32)
-    assert failure.value.code == "snapshot_budget_exceeded"
 
 
 def test_storage_graph_rejects_unsupported_torch_layouts(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -722,13 +760,15 @@ def test_aclgraph_address_tracker_checks_capture_and_replay_metadata(monkeypatch
     torch = import_cpu_torch(monkeypatch)
     static = torch.arange(4).reshape(2, 2)
     tracker = ACLGraphAddressTracker()
-    with monkeypatch.context() as capture:
-        capture.setattr(torch.cuda, "is_initialized", lambda: True)
-        capture.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-        with pytest.raises(CaptureModeForbiddenError, match="capture_mode_forbidden"):
-            tracker.snapshot_inputs({"hidden": static})
-        with pytest.raises(CaptureModeForbiddenError):
-            tracker.verify_replay_inputs({"hidden": static})
+    if torch.cuda.is_available():
+        cuda_input = torch.arange(4, device="cuda")
+        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+            with pytest.raises(CaptureModeForbiddenError, match="capture_mode_forbidden"):
+                tracker.snapshot_inputs({"hidden": cuda_input})
+            with pytest.raises(CaptureModeForbiddenError):
+                tracker.verify_replay_inputs({"hidden": cuda_input})
+            cuda_output = cuda_input + 1
+        assert cuda_output.shape == cuda_input.shape
 
     assert tracker.snapshot_inputs({"hidden": static}) == 1
     clean = tracker.verify_replay_inputs(

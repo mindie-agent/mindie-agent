@@ -19,22 +19,36 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-from typing import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import suppress
+from dataclasses import InitVar, dataclass, field, replace
+from fractions import Fraction
+from typing import TYPE_CHECKING, Protocol, TypedDict, runtime_checkable
 
+from mindie_agent.sim.ir.op_execution_contracts import NativeProgramExecution
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.compute_arch import ComputeArchSpec
 from mindie_agent.sim.schema.datapath import DatapathCapabilitySpec, datapath_for_devices
 from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.operators import Work as Work
 
 from .program.binding import RecipeContext
-from .program.stages import KernelProgram, Program, Stage
+from .program.stages import KernelProgram, NativeProgram, Program, Stage
 from .runtime.l2_residency import (
     AdmissionMemoryView,
     RawDieL2Bytes,
     UsableL2Bytes,
     resolve_usable_l2_bytes,
 )
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.schema.hardware import ChannelRecords, Device, Link
+    from mindie_agent.sim.schema.physical_mechanisms import PhysicalMechanismSpec
+    from mindie_agent.sim.schema.workload import RequestView
+
+    from .runtime.tile_solver import TilePipelineSpec
+    from .streams import StreamOwners
 
 
 @dataclass(frozen=True)
@@ -45,7 +59,7 @@ class Geometry:
     resource_units: Mapping[str, int] = field(default_factory=dict)
     buffers: Mapping[str, int] = field(default_factory=dict)
     buffer_units: Mapping[str, int] = field(default_factory=dict)
-    physical_mechanisms: object = None
+    physical_mechanisms: PhysicalMechanismSpec | None = None
     #: Declared per-second pipe rates and precision peaks.  A planner that must
     #: screen the same mapping the executor will select needs the same declared
     #: physical supply; these are source hardware facts, not observations.
@@ -55,9 +69,9 @@ class Geometry:
     datapath: DatapathCapabilitySpec | None = None
     replica: int = 0
     rank: int | None = None
-    stream_owners: object = None
+    stream_owners: StreamOwners | None = None
     admission_memory_view: AdmissionMemoryView | None = None
-    requests: tuple = ()
+    requests: tuple[RequestView, ...] = ()
     padded_tokens: int = 0
     layout: str = ""
 
@@ -70,20 +84,23 @@ class Geometry:
             dp_buffers = dict(self.datapath.buffers)
             if "l2" in dp_buffers:
                 return RawDieL2Bytes(max(0, int(dp_buffers["l2"])))
-        hierarchy = getattr(self.physical_mechanisms, "memory_hierarchy", None)
-        if hierarchy is not None and hasattr(hierarchy, "l2_capacity_bytes"):
-            return RawDieL2Bytes(max(0, int(hierarchy.l2_capacity_bytes)))
+        if self.physical_mechanisms is not None:
+            with suppress(AttributeError):
+                capacity = self.physical_mechanisms.memory_hierarchy.l2_capacity_bytes
+                return RawDieL2Bytes(max(0, int(capacity)))
         return RawDieL2Bytes(0)
 
     def usable_l2_bytes(self, die: int | None = None) -> UsableL2Bytes:
         """Live usable L2 capacity bounded by ``admission_memory_view`` and ``raw_l2_bytes``."""
         resolved_die = (0 if self.rank is None else int(self.rank)) if die is None else int(die)
         return resolve_usable_l2_bytes(
-            self.admission_memory_view, resolved_die, fallback_raw_l2=self.raw_l2_bytes,
+            Slot.of(self.admission_memory_view) if self.admission_memory_view is not None else EMPTY_SLOT, resolved_die, fallback_raw_l2=self.raw_l2_bytes,
         )
 
     @classmethod
-    def from_devices(cls, devices, *, links=(), transfer_channels=()):
+    def from_devices(
+        cls, devices: Sequence[Device], *, links: Sequence[Link] = (), transfer_channels: ChannelRecords = (),
+    ) -> Geometry:
         """Use the same representative-shard ownership in export and execution."""
         first = devices[0]
         compute_arch, datapath = datapath_for_devices(
@@ -108,21 +125,47 @@ class Geometry:
         )
 
 
-@dataclass(frozen=True)
+class _LegacyPlannerOptions(TypedDict, total=False):
+    """Constructor compatibility for the optimizer's former audit flag."""
+
+    optimizer_prefetch: bool
+
+
+@runtime_checkable
+class _ProgramWork(Protocol):
+    @property
+    def work(self) -> Iterable[tuple[str, Fraction]] | None: ...
+
+
+@runtime_checkable
+class _RecipeProgram(Program, Protocol):
+    pass
+
+
+def _recipe_program(program: Program | NativeProgram) -> Program:
+    # The recipe interface predates native launch dispatch, which handles
+    # NativeProgram before the generic stage path passes an owner keyword.
+    if TYPE_CHECKING:
+        assert isinstance(program, _RecipeProgram)
+    return program
+
+
+@dataclass(frozen=True, slots=True)
 class OperatorPlan:
     work: Work
     program: Callable[[RecipeContext], Program]
-    metadata: Mapping = field(default_factory=dict)
+    metadata: InitVar[_LegacyPlannerOptions | None] = None
     #: A native peer program owns its own phase events and launch handles. The
     #: common Execution launches it through launch_native_cohort instead of
     #: wrapping it in a synthetic KernelProgram stage.
     native: bool = False
     #: Structured pipeline specification attached before Engine lowering (never
     #: placed inside C11 Stage metadata).
-    pipeline_spec: object = None
+    pipeline_spec: TilePipelineSpec | None = None
     #: Optional physical service context binder applied before work binding.
     context_binder: Callable[[RecipeContext], RecipeContext] | None = None
     traffic_rewrite_capable: bool = False
+    program_execution: Slot[NativeProgramExecution] = EMPTY_SLOT
 
     def bind_context(self, context: RecipeContext) -> RecipeContext:
         if self.context_binder is not None:
@@ -131,14 +174,17 @@ class OperatorPlan:
 
     def lower(self, context: RecipeContext) -> Program:
         if self.native:
-            from .program.stages import NativeProgram
             inner = self.program(replace(context, setup_ms=0, minimum_ms=0))
-            return NativeProgram(
-                inner, tuple(getattr(inner, "work", ()) or ()))
+            if TYPE_CHECKING:
+                assert isinstance(inner, _ProgramWork)
+            work: Iterable[tuple[str, Fraction]] | None = ()
+            with suppress(AttributeError):
+                work = inner.work
+            return _recipe_program(NativeProgram(inner, tuple(work or ())))
         return KernelProgram((
             Stage("setup", latency=context.setup_ms),
             Stage("body", after=("setup",),
-                  program=self.program(replace(context, setup_ms=0, minimum_ms=0))),
+                  program=Slot.of(self.program(replace(context, setup_ms=0, minimum_ms=0)))),
         ), minimum_ms=context.minimum_ms)
 
 
@@ -155,16 +201,17 @@ class PlannedRecipe:
         """Capture canonical typed work from ``op`` before ``prepare()`` mutates work fields."""
         return Work.from_op(op)
 
-    def prepare(self, op: OpSpec, geometry: Geometry):
+    def lower(self, context: RecipeContext) -> Program:
+        raise ModelingError("planned_recipe_requires_preparation")
+
+    def prepare(self, op: OpSpec, geometry: Geometry) -> tuple[OpSpec, OperatorPlan]:
         plan = self.build(op, geometry)
         prepared = plan.work.apply(op)
-        if plan.metadata:
-            # A planner may annotate its execution approximation, never
-            # overwrite the caller's tensor, layout or source contract.
-            metadata = dict(prepared.metadata)
-            metadata["program_execution"] = {
-                **dict(metadata.get("program_execution", {})), **plan.metadata}
-            prepared = replace(prepared, metadata=tuple(sorted(metadata.items())))
+        if plan.program_execution.present:
+            execution = prepared.execution
+            prepared = prepared.with_execution(replace(
+                execution, lowering=replace(execution.lowering, program_execution=plan.program_execution),
+            ))
         return prepared, plan
 
     def prepare_with_declared_work(self, op: OpSpec, geometry: Geometry) -> tuple[Work, OpSpec, OperatorPlan]:

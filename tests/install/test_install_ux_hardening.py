@@ -10,8 +10,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
+import shutil
 import ssl
 import sys
 import threading
@@ -23,8 +25,9 @@ from uuid import uuid4
 
 import pytest
 from mindie_agent.core.consent import ConsentTier, write_consent
-from mindie_agent.core.outcome import ExitCode, OutcomeState
+from mindie_agent.core.outcome import Deadline, ExitCode, OutcomeState
 from mindie_agent.core.platform import resolve_reporter_db_path
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.diagnostics import bundle_doctor, ring
 from mindie_agent.diagnostics.api import DoctorReport
 from mindie_agent.install import doctor, hosts, installer, plugins_gen, shim, updater
@@ -186,34 +189,50 @@ def test_codex_refresh_and_repair_preserve_registered_surface(surface, tmp_path,
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX user-bin symlinks")
-def test_uninstall_reports_failed_launcher_unlink(tmp_path, monkeypatch):
+def test_uninstall_reports_failed_launcher_unlink(tmp_path):
     data_home = tmp_path / "data"
     user_bin = Path.home() / ".local" / "bin"
     user_bin.mkdir(parents=True)
-    refused = user_bin / "mindie"
-    removed = user_bin / "mindie-agent"
-    refused.symlink_to(data_home / "bin" / refused.name)
-    removed.symlink_to(data_home / "bin" / removed.name)
-    original_unlink = Path.unlink
+    launcher = user_bin / "mindie"
+    launcher.symlink_to(data_home / "bin" / launcher.name)
+    original_mode = user_bin.stat().st_mode
+    user_bin.chmod(0o555)
+    try:
+        preview = installer.uninstall_mindie_agent(
+            installer.UninstallOptions(data_home=data_home, dry_run=True), host_installers={}
+        )
+        assert launcher in preview.removed_paths and not preview.cleanup_errors
+        assert launcher.is_symlink()
 
-    def deny_unlink(path, *args, **kwargs):
-        if path == refused:
-            raise PermissionError("fixture denied unlink")
-        return original_unlink(path, *args, **kwargs)
+        if os.access(user_bin, os.W_OK):
+            # Linux farm workers run as root. Remove the child's permission bypass.
+            if sys.platform != "linux":
+                pytest.skip("A privileged test user needs Linux setpriv to exercise POSIX permissions.")
+            setpriv = shutil.which("setpriv")
+            if setpriv is None:
+                pytest.skip("A privileged test user needs setpriv to exercise POSIX permissions.")
+            result = run_owned(ProcessSpec(
+                argv=(setpriv, "--bounding-set=-dac_override", sys.executable, "-B", "-m", "mindie_agent",
+                      "uninstall", "--data-home", str(data_home), "--json"),
+                deadline=Deadline.from_timeout(10),
+            ))
+            assert result.exit_code == ExitCode.RUNTIME_ERROR, (result.stdout, result.stderr)
+            receipt = json.loads(result.stdout)
+        else:
+            receipt = installer.uninstall_mindie_agent(
+                installer.UninstallOptions(data_home=data_home), host_installers={}
+            ).to_dict()
+    finally:
+        user_bin.chmod(original_mode)
 
-    monkeypatch.setattr(Path, "unlink", deny_unlink)
-    preview = installer.uninstall_mindie_agent(
-        installer.UninstallOptions(data_home=data_home, dry_run=True), host_installers={}
-    )
-    assert refused in preview.removed_paths and not preview.cleanup_errors
-    assert refused.is_symlink() and removed.is_symlink()
+    assert receipt["error_code"] == "UNINSTALL_CLEANUP_INCOMPLETE"
+    assert receipt["outcome"] == OutcomeState.FAILED
+    assert str(launcher) not in receipt["removed_paths"] and launcher.is_symlink()
+    assert receipt["cleanup_errors"] == [f"{launcher}: {os.strerror(errno.EACCES)}"]
 
-    receipt = installer.uninstall_mindie_agent(installer.UninstallOptions(data_home=data_home), host_installers={})
-    assert receipt.error_code == "UNINSTALL_CLEANUP_INCOMPLETE"
-    assert receipt.outcome is OutcomeState.FAILED
-    assert refused not in receipt.removed_paths and refused.is_symlink()
-    assert removed in receipt.removed_paths and not removed.is_symlink()
-    assert receipt.to_dict()["cleanup_errors"] == [f"{refused}: fixture denied unlink"]
+    retry = installer.uninstall_mindie_agent(installer.UninstallOptions(data_home=data_home), host_installers={})
+    assert retry.outcome is OutcomeState.SUCCEEDED
+    assert launcher in retry.removed_paths and not launcher.is_symlink()
 
 
 def test_kimi_share_dir_override(tmp_path, monkeypatch):
@@ -271,3 +290,16 @@ def test_skill_manifest_paths_are_relative_components(host_id, manifest):
     bundle = plugins_gen.compile_host_plugin(host_id)
     paths = json.loads(bundle[manifest])["skills"]
     assert paths == ["./skills/mindie-agent", "./skills/mindie-optimize", "./skills/mindie-workflows"]
+
+@pytest.mark.tier0
+def test_packaged_host_selector_is_shared_and_rejects_unknown_before_install(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    data = tmp_path / "data"
+    opts = ["--dry-run", "--json", "--data-home", str(data)]
+    assert run_install([*opts, "--host", "ALL", "--host", "omp,cc"]) == ExitCode.OK
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["plan"]["selected_hosts"] == list(installer.ALL_HOST_IDS)
+    assert run_install([*opts, "--host", "all,invalid"]) == ExitCode.USAGE_ERROR
+    assert json.loads(capsys.readouterr().out)["error_code"] == "UNKNOWN_HOST"
+    assert not data.exists()

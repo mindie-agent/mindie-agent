@@ -24,10 +24,12 @@
 from __future__ import annotations
 
 import math
-import weakref
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+from types import MappingProxyType
+from typing import TypeVar
 
+from mindie_agent.core.memo_scope import IdentityKey, _bounded_lru_cache
 from mindie_agent.sim.catalog.cache import (
     cache_component_split,
     cache_row_split,
@@ -35,22 +37,46 @@ from mindie_agent.sim.catalog.cache import (
     local_kv_heads,
     owned_token_rows,
 )
-from mindie_agent.sim.catalog.cache_pages import Allocation, AllocationPlan, CachePages
+from mindie_agent.sim.catalog.cache_pages import (
+    Allocation,
+    AllocationPlan,
+    CachePageGroup,
+    CachePages,
+)
+from mindie_agent.sim.catalog.config import entry_value, replace_declarations
+from mindie_agent.sim.catalog.expert_slots import ExpertSlotPlan
 from mindie_agent.sim.catalog.weight_terms import term_bytes, term_payload_bytes
 from mindie_agent.sim.catalog.weights import (
     layer_weight_terms,
     stage_weight_bytes,
     stage_weight_terms,
 )
-from mindie_agent.sim.ir import CacheStateABI
+from mindie_agent.sim.ir.bindings import HBM, HOST_DRAM, SSD_NVME, CacheDtypeBinding, StoragePoolId
+from mindie_agent.sim.ir.feature_plan import (
+    ParallelShardingFeatureConfig,
+)
+from mindie_agent.sim.ir.linear_sharding import PerLinearShardingPolicy
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
+from mindie_agent.sim.ir.window_lag import BounceBufferLease, MemoryPoolTier
+from mindie_agent.sim.ir.workload_distribution import CacheOwnershipSpec
 from mindie_agent.sim.schema.case import Case as CaseSpec
 from mindie_agent.sim.schema.common import dtype_bytes
+from mindie_agent.sim.schema.hardware import PhysicalRankMap
+from mindie_agent.sim.schema.json_wire import (
+    is_wire_null,
+    project_json,
+    wire_array,
+    wire_integer,
+    wire_mapping,
+    wire_number,
+)
 from mindie_agent.sim.schema.memory import (
     DieResidentReceipt,
     ResidentGrantEntry,
     ResidentMemoryReceipt,
 )
 from mindie_agent.sim.schema.model_types import QuantSpec
+from mindie_agent.sim.schema.parallel import ParallelSpec
 
 from ..runtime.contracts import (
     AllocationBinding,
@@ -62,14 +88,15 @@ from ..runtime.contracts import (
     PoolKey,
 )
 from ..runtime.ledger import Ledger
-from .cache import _MemoryCacheMixin
+from ..runtime.state import RuntimeState
+from . import reporting
+from .cache import _CacheStageParts
 from .contracts import (
+    CachePageGroupInput,
     MemoryPolicy,
-    _HoldSnapshot,
+    RankTokenOwners,
     _normalise_owner_spans,
-    _PhysicalRef,
 )
-from .grants import _MemoryGrantsMixin
 from .ledger import (
     RecoverSsmRingBreakdown,
     ScheduledLeafMemory,
@@ -78,18 +105,28 @@ from .ledger import (
     prepared_weight_bytes,
     project_memory_capacity,
     recover_ssm_snapshot_ring_breakdown,
+    settle_resident_memory,
 )
-from .reporting import _MemoryReportingMixin
-from .requests import _MemoryRequestsMixin
+from .residency import (
+    ScheduledBounceBufferLease as ScheduledBounceBufferLease,
+)
+from .residency import (
+    StoragePoolResidency as StoragePoolResidency,
+)
 from .residency import (
     _ep_rank_weight_signature,
-    _MemoryWorkspaceMixin,
+    _ExpertRankSignature,
     _model_has_expert_quant_overrides,
+    _PlacedStageWeights,
     _resolve_offload_ratios,
     _routed_expert_bytes_by_stage,
-    _weight_ledger_by_stage,
+    _speculative_execution_policy,
+    _wire_int,
+    place_stage_weights,
 )
-from .selections import _MemorySelectionsMixin
+from .residency import (
+    memfabric_shared_host_bytes as memfabric_shared_host_bytes,
+)
 
 __all__ = [
     "Allocation",
@@ -102,6 +139,8 @@ __all__ = [
     "CaseSpec",
     "DieResidentReceipt",
     "EventKey",
+    "HBM",
+    "HOST_DRAM",
     "Ledger",
     "Mapping",
     "Memory",
@@ -113,6 +152,10 @@ __all__ = [
     "ResidentGrantEntry",
     "ResidentMemoryReceipt",
     "ScheduledLeafMemory",
+    "ScheduledBounceBufferLease",
+    "SSD_NVME",
+    "StoragePoolId",
+    "StoragePoolResidency",
     "annotations",
     "cache_component_split",
     "cache_row_split",
@@ -123,6 +166,7 @@ __all__ = [
     "layer_weight_terms",
     "local_kv_heads",
     "math",
+    "memfabric_shared_host_bytes",
     "owned_token_rows",
     "prepared_weight_bytes",
     "project_memory_capacity",
@@ -132,222 +176,240 @@ __all__ = [
     "stage_weight_terms",
     "term_bytes",
     "term_payload_bytes",
+    "settle_resident_memory",
 ]
-
-
-def __dir__() -> list[str]:
-    return sorted(set(globals()).union(__all__))
 
 
 MAX_STATIC_MEMORY_TEMPLATES = 16
 MAX_STATIC_GEOMETRY_CACHE_ENTRIES = 256
+_GeometryKey = tuple[str | int | bool | None, ...]
+_Geometry = TypeVar("_Geometry")
 
 
-@dataclass(frozen=True)
+def _cached_geometry(
+    cache: dict[_GeometryKey, _Geometry], key: _GeometryKey, compute: Callable[[], _Geometry],
+) -> _Geometry:
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+    value = compute()
+    if len(cache) >= MAX_STATIC_GEOMETRY_CACHE_ENTRIES:
+        cache.clear()
+    cache[key] = value
+    return value
+
+
+def _rank_owners(raw: JsonValue) -> RankTokenOwners | None:
+    if isinstance(raw, dict):
+        raw = raw.get("token_spans") or raw.get("spans") or raw.get("rows", JsonNull.NULL)
+    if is_wire_null(raw):
+        return None
+    label = "memory_token_owner_partition_invalid"
+    rows = wire_array(raw, label)
+    counts = tuple(row for row in rows if isinstance(row, int) and type(row) is not bool)
+    if len(counts) == len(rows):
+        return counts
+    spans: list[tuple[int, int]] = []
+    for row in rows:
+        lo, hi = wire_array(row, label)
+        spans.append((int(wire_number(lo, label)), int(wire_number(hi, label))))
+    return tuple(spans)
+
+
+def _policy_page_group(raw: JsonValue) -> CachePageGroupInput:
+    group = CachePageGroup.from_mapping(wire_mapping(raw, "memory_cache_page_group_invalid"))
+    declaration: CachePageGroupInput = {
+        "tokens_per_page": group.tokens_per_page,
+        "bytes_per_layer_page": group.bytes_per_layer_page,
+        "bytes_per_group_page": group.bytes_per_group_page,
+        "resident_tokens": group.resident_tokens.value if group.resident_tokens.present else None,
+        "max_in_flight_tokens": group.max_in_flight_tokens,
+        "recycling_pages": group.recycling_pages,
+        "fixed_pages": group.fixed_pages,
+        "allocation": group.allocation,
+        "metadata_bytes_per_page": group.metadata_bytes_per_page,
+        "metadata_scan": group.metadata_scan,
+        "auxiliary": group.auxiliary,
+    }
+    if group.members:
+        declaration["members"] = tuple({"layer": layer, "component": component} for layer, component in group.members)
+    else:
+        declaration["layers"] = group.layers
+        declaration["components"] = group.components
+    return declaration
+
+
+def _policy_bounce_lease(raw: JsonValue) -> BounceBufferLease:
+    lease = wire_mapping(raw, "memory_bounce_lease_invalid")
+    pool_id = lease.get("storage_pool_id", JsonNull.NULL)
+    return BounceBufferLease(
+        MemoryPoolTier(str(lease["pool"])),
+        wire_integer(lease["slot_count"], "memory_bounce_slot_count_invalid"),
+        wire_integer(lease["slot_bytes"], "memory_bounce_slot_bytes_invalid"),
+        EMPTY_SLOT if is_wire_null(pool_id) else Slot.of(StoragePoolId(str(pool_id))),
+    )
+
+
+def _memory_policy(raw: Mapping[str, JsonValue]) -> MemoryPolicy:
+    settings = dict(raw)
+
+    def number(key: str, default: float) -> float:
+        return wire_number(settings.pop(key, default), f"memory_policy_invalid:{key}")
+
+    def optional_number(key: str) -> float | None:
+        value = settings.pop(key, JsonNull.NULL)
+        return None if is_wire_null(value) else wire_number(value, f"memory_policy_invalid:{key}")
+
+    def optional_integer(key: str) -> int | None:
+        value = settings.pop(key, JsonNull.NULL)
+        return None if is_wire_null(value) else wire_integer(value, f"memory_policy_invalid:{key}")
+
+    pools = settings.pop("storage_pools", [HBM.value, HOST_DRAM.value, SSD_NVME.value])
+    policy = MemoryPolicy(
+        workspace_bytes=number("workspace_bytes", 0),
+        graph_pool_bytes=number("graph_pool_bytes", 0),
+        communication_buffer_bytes=number("communication_buffer_bytes", 0),
+        runtime_bytes=number("runtime_bytes", 0),
+        derive_workspace=bool(settings.pop("derive_workspace", True)),
+        cache_page_groups=tuple(_policy_page_group(group) for group in wire_array(
+            settings.pop("cache_page_groups", []), "memory_cache_page_groups_invalid",
+        )),
+        async_delayed_release_steps=optional_integer("async_delayed_release_steps"),
+        async_in_flight_lookahead_steps=optional_integer("async_in_flight_lookahead_steps"),
+        async_workspace_buffer_multiplier=optional_number("async_workspace_buffer_multiplier"),
+        expert_ddr_ratio=optional_number("expert_ddr_ratio"),
+        kvc_ddr_ratio=optional_number("kvc_ddr_ratio"),
+        kvc_ssd_ratio=optional_number("kvc_ssd_ratio"),
+        concurrent_workspace_copies=wire_integer(
+            settings.pop("concurrent_workspace_copies", 1), "memory_concurrent_workspace_copies_invalid",
+        ),
+        temporary_dequant_bytes=number("temporary_dequant_bytes", 0),
+        rank_token_owners=_rank_owners(settings.pop("rank_token_owners", JsonNull.NULL)),
+        storage_pools=tuple(StoragePoolId(str(pool)) for pool in wire_array(pools, "memory_storage_pools_invalid")),
+        bounce_buffer_leases=tuple(_policy_bounce_lease(lease) for lease in wire_array(
+            settings.pop("bounce_buffer_leases", []), "memory_bounce_leases_invalid",
+        )),
+    )
+    if settings:
+        raise TypeError(f"memory_policy_unknown_setting:{next(iter(settings))}")
+    return policy
+
+
+@dataclass(frozen=True, slots=True)
 class _StaticMemoryTemplate:
-    """Reusable workspace-independent weights, pages, and pure cache geometry."""
+    """Immutable workspace-independent weight placement and accounting."""
 
-    case_ref: weakref.ref
-    policy: MemoryPolicy
-    layers: tuple[int, ...]
-    layer_stage: tuple[int, ...]
-    query_tokens: int
-    paired_sfa: bool
-    pages: CachePages
-    draft_kind: str
-    offload: tuple[tuple[str, float], ...]
-    kvc_hbm_ratio: float
     enable_shared_expert_dp: bool
     enable_pcp_o_proj_weight_sharding: bool
     dcp_q_replicate: bool
-    slot_plans: dict[int, object] | None
+    slot_plans: Mapping[int, ExpertSlotPlan] | None
     vision_accounting: str
     engram_host_dram_bytes: tuple[float, ...]
     c8_static_channel_scale_by_stage: tuple[int, ...]
-    ep_rank_sigs: tuple[tuple, ...]
-    ep_static_ledgers: tuple[dict[str, tuple[float, ...]], ...]
-    runtime_only_by_ep_rank: tuple[tuple[float, ...], ...]
-    rank_ep_ids: tuple[tuple[tuple[int, ...], ...], ...]
-    geometry_cache: dict[tuple, object]
+    ep_rank_sigs: tuple[tuple[_ExpertRankSignature, ...], ...]
+    ep_static_ledgers: tuple[Mapping[str, tuple[float, ...]], ...]
+    weight_placements: tuple[tuple[tuple[int | None, int, bool], tuple[_PlacedStageWeights, ...]], ...]
 
 
-_STATIC_MEMORY_TEMPLATES: dict[int, _StaticMemoryTemplate] = {}
-
-
-def _lookup_static_template(
-    case: CaseSpec,
-    policy: MemoryPolicy,
-    offload: Mapping[str, float],
-) -> _StaticMemoryTemplate | None:
-    tpl = _STATIC_MEMORY_TEMPLATES.get(id(case))
-    if tpl is None:
-        return None
-    if tpl.case_ref() is not case:
-        _STATIC_MEMORY_TEMPLATES.pop(id(case), None)
-        return None
-    if tpl.policy != policy or tpl.offload != tuple(offload.items()):
-        return None
-    return tpl
-
-
-def _store_static_template(case: CaseSpec, tpl: _StaticMemoryTemplate) -> None:
-    if len(_STATIC_MEMORY_TEMPLATES) >= MAX_STATIC_MEMORY_TEMPLATES:
-        stale = [k for k, v in _STATIC_MEMORY_TEMPLATES.items() if v.case_ref() is None]
-        for k in stale:
-            _STATIC_MEMORY_TEMPLATES.pop(k, None)
-        if len(_STATIC_MEMORY_TEMPLATES) >= MAX_STATIC_MEMORY_TEMPLATES:
-            _STATIC_MEMORY_TEMPLATES.pop(next(iter(_STATIC_MEMORY_TEMPLATES)), None)
-    _STATIC_MEMORY_TEMPLATES[id(case)] = tpl
-
-
-def _eval_resident_term(
-    term,
-    p,
-    *,
-    model,
-    node_ranks: int,
-    quant_gross: QuantSpec,
-    quant_ledger: QuantSpec,
-    same_quant: bool,
-    off_ratio: float,
-    shared_expert_dp: bool,
-    pcp_o_proj_shard: bool,
-    dcp_q_rep: bool,
-    expand_fn,
-) -> tuple[float, float, float, float]:
-    expanded = expand_fn(
-        term, p, shared_expert_dp,
-        pcp_o_proj_weight_sharding=pcp_o_proj_shard,
-        dcp_q_replicate=dcp_q_rep,
-        model=model,
-    )
-    g_val = t_val = p_val = r_val = 0.0
-    non_source = not term.source_owned
-    for t_sub, placed in expanded:
-        gb = term_bytes(t_sub, quant_gross, placed, node_ranks)
-        g_val += gb
-        t_val += gb if same_quant else term_bytes(t_sub, quant_ledger, placed, node_ranks)
-        p_val += term_payload_bytes(t_sub, quant_ledger, placed, node_ranks)
-        if non_source:
-            scale = (1.0 - off_ratio) if (off_ratio > 0.0 and t_sub.category == "routed_expert") else 1.0
-            r_val += gb * scale
-    return g_val, t_val, p_val, r_val
-
-
-class Memory(
-    _MemoryWorkspaceMixin,
-    _MemoryCacheMixin,
-    _MemoryReportingMixin,
-    _MemoryLedgerMixin,
-    _MemoryGrantsMixin,
-    _MemorySelectionsMixin,
-    _MemoryRequestsMixin,
-):
+class Memory(_MemoryLedgerMixin):
     """Placement-aware memory model and allocation ledger for one prediction."""
 
-    def __init__(self, case: CaseSpec, policy: MemoryPolicy | None = None, *,
-                 workspace_tokens: int | None = None, cache_state_abi: CacheStateABI | None = None):
+    ledger_domain: CapacityDomainState | None
+    runtime_state: Slot[RuntimeState]
+    fleet_weight_capacity = staticmethod(reporting.fleet_weight_capacity)
+    rank_capacity_failure = staticmethod(reporting.rank_capacity_failure)
+
+    def __init__(
+        self, case: CaseSpec, policy: MemoryPolicy | None = None, *,
+        workspace_tokens: int | None = None, cache_state_abi: CacheDtypeBinding | None = None,
+        cache_ownership: Sequence[CacheOwnershipSpec] | None = None,
+    ) -> None:
+        self.sharding_policy = self._declared_sharding_policy(case)
+        self.speculative_policy = _speculative_execution_policy(case.runtime)
+        legacy_owners = entry_value(case.runtime.metadata, "cache_ownership")
+        legacy_rows = legacy_owners.value_or(JsonNull.NULL)
+        if cache_ownership is None and isinstance(legacy_rows, (list, tuple)) and legacy_rows:
+            raise ValueError("cache_ownership_requires_typed_specs")
+        owners = tuple(cache_ownership) if cache_ownership is not None else ()
+        snapshot_pools: dict[tuple[str, int, int, int], int] = {}
+        parallel = case.runtime.parallel
+        rank_count = parallel.dp * parallel.pp * parallel.tp * parallel.pcp
+        for owner in owners:
+            if not isinstance(owner, CacheOwnershipSpec):
+                raise ValueError("cache_ownership_requires_typed_specs")
+            limits = (owner.max_recurrent_snapshots_per_rank, owner.recurrent_snapshot_hbm_bytes)
+            if any(type(limit) is not int or limit < 0 for limit in limits):
+                raise ValueError("invalid_recurrent_snapshot_pool")
+            if not all(limits):
+                continue
+            if not owner.producer_ranks:
+                raise ValueError("recurrent_snapshot_pool_requires_producer_ranks")
+            size = owner.recurrent_snapshot_hbm_bytes
+            for rank in owner.producer_ranks:
+                if type(rank) is not int or not 0 <= rank < rank_count:
+                    raise ValueError(f"recurrent_snapshot_rank_out_of_range:{rank}")
+                key = owner.pool_id, owner.instance_id, owner.dp_replica, rank
+                if snapshot_pools.setdefault(key, size) != size:
+                    raise ValueError(f"conflicting_recurrent_snapshot_pool:{key}")
+        self._snapshot_pool_bytes: dict[int, int] = {}
+        for (_, _, _, rank), size in snapshot_pools.items():
+            self._snapshot_pool_bytes[rank] = self._snapshot_pool_bytes.get(rank, 0) + size
         self.cache_state_abi = cache_state_abi
-        if cache_state_abi is not None and cache_state_abi.prefill_kv_handoff_dtype is not None:
-            metadata = dict(case.model.metadata)
-            formats = dict(metadata.get("cache_representations") or {})
+        if cache_state_abi is not None and cache_state_abi.prefill_kv_handoff_dtype.present:
+            representations = entry_value(case.model.metadata, "cache_representations").value_or(JsonNull.NULL)
+            formats = dict(representations) if isinstance(representations, dict) else {}
             formats["gqa_kv:prefill"] = {"dtype": cache_state_abi.main_kv_dtype}
-            metadata["cache_representations"] = formats
-            case = replace(case, model=replace(case.model, metadata=tuple(metadata.items())))
+            fields = replace_declarations(case.model.metadata, {"cache_representations": formats})
+            case = replace(case, model=replace(case.model, metadata=fields))
         self.case = case
-        self.policy = policy or MemoryPolicy(**case.runtime.memory)
+        self._cached_placement = None
+        self.policy = policy if policy is not None else _memory_policy(case.runtime.memory)
         p = case.runtime.parallel
         resolved_ws_tokens = self._resolve_workspace_tokens(workspace_tokens)
         self.workspace_tokens = resolved_ws_tokens
         offload = _resolve_offload_ratios(case, self.policy)
-        tpl = _lookup_static_template(case, self.policy, offload)
-        if tpl is not None:
-            self._apply_static_template(tpl, case, p, resolved_ws_tokens)
-            return
-        partition = case.runtime.pp_layer_partition
+        partition = case.runtime.pp_layer_partition.value_or(())
         self.layers = tuple(partition or (
             (case.model.layers // p.pp + (stage < case.model.layers % p.pp))
             for stage in range(p.pp)
         ))
         self.layer_stage = tuple(stage for stage, count in enumerate(self.layers) for _ in range(count))
         from mindie_agent.sim.catalog.speculative_state import resolve_speculative_query_tokens
-        _draft_meta = dict(case.runtime.metadata)
-        _declared = int(_draft_meta.get("draft_proposal_tokens", 0) or 0)
-        self.query_tokens = resolve_speculative_query_tokens(case.runtime)
-        if dict(case.model.metadata).get("cache_allocator") == "paired_sfa" and _declared > 0:
-            self.query_tokens = _declared + 1
+        declared = _wire_int(entry_value(case.runtime.metadata, "draft_proposal_tokens").value_or(0))
+        self.query_tokens = (
+            self.speculative_policy.verify_query_tokens if self.speculative_policy is not None
+            else resolve_speculative_query_tokens(case.runtime)
+        )
+        if (self.speculative_policy is None
+                and entry_value(case.model.metadata, "cache_allocator").value_or("") == "paired_sfa"
+                and declared > 0):
+            self.query_tokens = declared + 1
         from mindie_agent.sim.catalog.paired_sfa import page_groups
-        paired_groups = page_groups(case, self.layer_stage, self.query_tokens)
+        paired_groups = page_groups(case, dict(enumerate(self.layer_stage)), self.query_tokens)
         self.paired_sfa = bool(paired_groups)
         if paired_groups and self.policy.cache_page_groups:
             raise ValueError("paired_sfa_and_explicit_cache_page_groups_conflict")
         self.pages = CachePages(
-            paired_groups or self.policy.cache_page_groups,
+            paired_groups or tuple(
+                wire_mapping(project_json(group), "memory_cache_page_group_invalid")
+                for group in self.policy.cache_page_groups
+            ),
             {layer.index: set(layer_cache_components(
                 case.model, layer, p, case.runtime.max_model_len,
-                capacity_padded=False, runtime=case.runtime,
-                query_tokens=self.query_tokens)) for layer in case.model.layer_plans},
+                capacity_padded=False, runtime=Slot.of(case.runtime),
+                query_tokens=Slot.of(self.query_tokens) if self.query_tokens is not None else EMPTY_SLOT)) for layer in case.model.layer_plans},
             self.layer_stage,
         )
         from mindie_agent.sim.catalog.cache_ownership import _active_draft_kind
-        self.draft_kind = _active_draft_kind(case.model, case.runtime)
-        draft = bool(self.draft_kind)
+        self.draft_kind = _active_draft_kind(case.model, Slot.of(case.runtime))
         self.offload = offload
         self.kvc_hbm_ratio = max(
             0.0, 1.0 - self.offload["kvc_ddr_ratio"] - self.offload["kvc_ssd_ratio"]
         )
-        self._static_geometry_cache: dict[tuple, object] = {}
-        self._init_weights(case, p, draft, resolved_ws_tokens)
-        self._init_workspace_capacity(case, p, resolved_ws_tokens)
-        self._init_allocation_state(case, p)
-        try:
-            case_ref = weakref.ref(case)
-        except TypeError:
-            case_ref = None
-        if case_ref is not None:
-            _store_static_template(case, self._snapshot_static_template(case_ref))
-
-    def _snapshot_static_template(self, case_ref: weakref.ref) -> _StaticMemoryTemplate:
-        return _StaticMemoryTemplate(
-            case_ref=case_ref,
-            policy=self.policy,
-            layers=self.layers,
-            layer_stage=self.layer_stage,
-            query_tokens=self.query_tokens,
-            paired_sfa=self.paired_sfa,
-            pages=self.pages,
-            draft_kind=self.draft_kind,
-            offload=tuple(self.offload.items()),
-            kvc_hbm_ratio=self.kvc_hbm_ratio,
-            enable_shared_expert_dp=self.enable_shared_expert_dp,
-            enable_pcp_o_proj_weight_sharding=self.enable_pcp_o_proj_weight_sharding,
-            dcp_q_replicate=self.dcp_q_replicate,
-            slot_plans=self.slot_plans,
-            vision_accounting=self.vision_accounting,
-            engram_host_dram_bytes=tuple(self.engram_host_dram_bytes),
-            c8_static_channel_scale_by_stage=self.c8_static_channel_scale_by_stage,
-            ep_rank_sigs=self._ep_rank_sigs,
-            ep_static_ledgers=self._ep_static_ledgers,
-            runtime_only_by_ep_rank=self._runtime_only_by_ep_rank,
-            rank_ep_ids=self._rank_ep_ids,
-            geometry_cache=self._static_geometry_cache,
-        )
-
-    def _apply_static_template(
-        self,
-        tpl: _StaticMemoryTemplate,
-        case: CaseSpec,
-        p,
-        resolved_ws_tokens: int,
-    ) -> None:
-        self.layers = tpl.layers
-        self.layer_stage = tpl.layer_stage
-        self.query_tokens = tpl.query_tokens
-        self.paired_sfa = tpl.paired_sfa
-        self.pages = tpl.pages
-        self.draft_kind = tpl.draft_kind
-        self.offload = dict(tpl.offload)
-        self.kvc_hbm_ratio = tpl.kvc_hbm_ratio
+        self._cache_components: dict[_GeometryKey, list[_CacheStageParts]] = {}
+        self._cohort_cache_parts: dict[_GeometryKey, list[dict[str, float]]] = {}
+        self._cohort_cache_bytes: dict[_GeometryKey, list[float]] = {}
+        tpl = self._static_weights(IdentityKey(case), self.layers, tuple(offload.items()), self.draft_kind)
         self.enable_shared_expert_dp = tpl.enable_shared_expert_dp
         self.enable_pcp_o_proj_weight_sharding = tpl.enable_pcp_o_proj_weight_sharding
         self.dcp_q_replicate = tpl.dcp_q_replicate
@@ -357,13 +419,48 @@ class Memory(
         self.c8_static_channel_scale_by_stage = tpl.c8_static_channel_scale_by_stage
         self._ep_rank_sigs = tpl.ep_rank_sigs
         self._ep_static_ledgers = tpl.ep_static_ledgers
-        self._runtime_only_by_ep_rank = tpl.runtime_only_by_ep_rank
-        self._rank_ep_ids = tpl.rank_ep_ids
-        self._static_geometry_cache = tpl.geometry_cache
+        self._weight_placements = dict(tpl.weight_placements)
         per_ep_staging = self._compute_staging_by_ep(case, p, resolved_ws_tokens)
         self._apply_stage_weight_ledgers(p, self._ep_static_ledgers, per_ep_staging)
-        self._init_workspace_capacity(case, p, resolved_ws_tokens, rank_ep_ids=self._rank_ep_ids)
+        self._init_workspace_capacity(case, p, resolved_ws_tokens)
         self._init_allocation_state(case, p)
+
+    @staticmethod
+    def _declared_sharding_policy(case: CaseSpec) -> PerLinearShardingPolicy | None:
+        essence = case.runtime.engine_feature_essence
+        policy = essence.value.sharding if essence.present else None
+        if policy is not None and not policy.rules and policy.strict_total_coverage:
+            return None
+        return policy
+
+    @staticmethod
+    @_bounded_lru_cache(maxsize=MAX_STATIC_MEMORY_TEMPLATES)
+    def _static_weights(
+        case: IdentityKey[CaseSpec], layers: tuple[int, ...],
+        offload: tuple[tuple[str, float], ...], draft_kind: str,
+    ) -> _StaticMemoryTemplate:
+        geometry = Memory.__new__(Memory)
+        geometry.case = case.value
+        geometry._cached_placement = None
+        geometry.layers = layers
+        geometry.layer_stage = tuple(stage for stage, count in enumerate(layers) for _ in range(count))
+        geometry.offload = dict(offload)
+        geometry.draft_kind = draft_kind
+        geometry.sharding_policy = Memory._declared_sharding_policy(case.value)
+        geometry._weight_placements = {}
+        geometry._init_weights(case.value, case.value.runtime.parallel)
+        return _StaticMemoryTemplate(
+            enable_shared_expert_dp=geometry.enable_shared_expert_dp,
+            enable_pcp_o_proj_weight_sharding=geometry.enable_pcp_o_proj_weight_sharding,
+            dcp_q_replicate=geometry.dcp_q_replicate,
+            slot_plans=geometry.slot_plans,
+            vision_accounting=geometry.vision_accounting,
+            engram_host_dram_bytes=tuple(geometry.engram_host_dram_bytes),
+            c8_static_channel_scale_by_stage=geometry.c8_static_channel_scale_by_stage,
+            ep_rank_sigs=geometry._ep_rank_sigs,
+            ep_static_ledgers=geometry._ep_static_ledgers,
+            weight_placements=tuple(geometry._weight_placements.items()),
+        )
 
     def with_workspace_tokens(self, workspace_tokens: int | None) -> Memory:
         """Return a fresh ``Memory`` for ``workspace_tokens`` reusing static weights & pages."""
@@ -372,7 +469,11 @@ class Memory(
         p = case.runtime.parallel
         clone = type(self).__new__(type(self))
         clone.case = case
+        clone._cached_placement = self._cached_placement
         clone.cache_state_abi = self.cache_state_abi
+        clone._snapshot_pool_bytes = self._snapshot_pool_bytes
+        clone.sharding_policy = self.sharding_policy
+        clone.speculative_policy = self.speculative_policy
         clone.policy = self.policy
         clone.workspace_tokens = resolved_ws_tokens
         clone.layers = self.layers
@@ -392,22 +493,25 @@ class Memory(
         clone.c8_static_channel_scale_by_stage = self.c8_static_channel_scale_by_stage
         clone._ep_rank_sigs = self._ep_rank_sigs
         clone._ep_static_ledgers = self._ep_static_ledgers
-        clone._runtime_only_by_ep_rank = self._runtime_only_by_ep_rank
+        clone._weight_placements = self._weight_placements
         clone._rank_ep_ids = self._rank_ep_ids
-        clone._static_geometry_cache = self._static_geometry_cache
+        clone._cache_components = self._cache_components
+        clone._cohort_cache_parts = self._cohort_cache_parts
+        clone._cohort_cache_bytes = self._cohort_cache_bytes
         per_ep_staging = clone._compute_staging_by_ep(case, p, resolved_ws_tokens)
         clone._apply_stage_weight_ledgers(p, clone._ep_static_ledgers, per_ep_staging)
         clone._init_workspace_capacity(case, p, resolved_ws_tokens, rank_ep_ids=clone._rank_ep_ids)
         clone._init_allocation_state(case, p)
         return clone
 
-    def _init_weights(self, case, p, draft, workspace_tokens):
-        meta = dict(case.runtime.metadata)
-        extra = dict(meta.get("additional_config") or ()) if isinstance(meta.get("additional_config"), dict) else {}
-        shared_expert_dp = bool(meta.get("enable_shared_expert_dp", False))
-        pcp_o_proj_shard = bool(
-            meta.get("enable_pcp_o_proj_weight_sharding",
-                     extra.get("enable_pcp_o_proj_weight_sharding", False)))
+    def _init_weights(self, case: CaseSpec, p: ParallelSpec) -> None:
+        fields = case.runtime.metadata
+        shared_expert_dp = bool(entry_value(fields, "enable_shared_expert_dp").value_or(False))
+        sharding = entry_value(fields, "parallel_sharding").value_or(JsonNull.NULL)
+        pcp_o_proj_shard = (
+            sharding.pcp_o_proj_weight_sharding if isinstance(sharding, ParallelShardingFeatureConfig)
+            else bool(entry_value(fields, "enable_pcp_o_proj_weight_sharding").value_or(False))
+        )
         from mindie_agent.sim.catalog.context_parallel import dcp_q_replicate_enabled
         has_sparse_mla = any(
             lp.indexer or lp.owns_topk or lp.topk_owner_layer_id >= 0 or lp.index_k_owner_layer_id >= 0
@@ -417,7 +521,7 @@ class Memory(
             int(p.cp) > 1
             and any(lp.attention == "mla" for lp in case.model.layer_plans)
             and dcp_q_replicate_enabled(
-                case.runtime,
+                Slot.of(case.runtime),
                 pcp_factor=int(p.dcp_pcp_factor),
                 dp_width=int(p.dcp_dp_width),
                 sparse=has_sparse_mla,
@@ -428,7 +532,7 @@ class Memory(
         self.dcp_q_replicate = dcp_q_rep
         self.slot_plans = None
         mixed_expert_quant = _model_has_expert_quant_overrides(case.model)
-        if (int(getattr(p, "redundant_experts_per_rank", 0) or 0) > 0
+        if (int(p.redundant_experts_per_rank or 0) > 0
                 or mixed_expert_quant
                 or any(plan.ffn == "moe" and int(plan.num_experts) > 0
                        and int(plan.num_experts) % max(1, int(p.ep)) != 0
@@ -442,159 +546,97 @@ class Memory(
                 if plan.ffn == "moe" and int(plan.num_experts) > 0
             ]
             if moe_plans:
-                self.slot_plans = {
+                self.slot_plans = MappingProxyType({
                     plan.index: expert_slot_plan(
-                        case.model, plan, p, routing=slot_routing)
+                        plan, p, routing=slot_routing)
                     for plan in moe_plans
-                }
+                })
         self.vision_accounting = str(
-            meta.get("vision_accounting")
+            entry_value(fields, "vision_accounting").value_or("")
             or (
                 "full_checkpoint"
-                if (case.model.vision is not None and (
-                    case.model.auxiliary is None or case.model.auxiliary.include_vision_weights
+                if (case.model.vision.present and (
+                    not case.model.auxiliary.present or case.model.auxiliary.value.include_vision_weights
                 ))
                 else "text_backbone"
             )
         )
         include_vision_opt = self.vision_accounting == "full_checkpoint"
-        resolved_ws_tokens = self._resolve_workspace_tokens(workspace_tokens)
         self._init_stage_weight_ledgers(
             case, p,
-            draft=draft,
             include_vision_opt=include_vision_opt,
-            shared_expert_dp=shared_expert_dp,
-            pcp_o_proj_shard=pcp_o_proj_shard,
-            dcp_q_rep=dcp_q_rep,
-            resolved_ws_tokens=resolved_ws_tokens,
             mixed_expert_quant=mixed_expert_quant,
         )
-        if case.runtime.engram_cpu_offload and case.model.engram is not None:
-            from mindie_agent.sim.catalog.draft_weights import require_model_quant
-            from mindie_agent.sim.catalog.weights import (
-                engram_table_terms,
-                is_ple_engram,
-                ple_table_terms,
+        stages = self._placed_stage_weights(0 if self.slot_plans is not None else None, include_vision=include_vision_opt)
+        self.engram_host_dram_bytes = [
+            float(sum(w.host_bytes for w in stage.allocations if w.term.category in {"engram_table", "ple_table"}))
+            for stage in stages
+        ]
+        self.c8_static_channel_scale_by_stage = self._resolve_c8_static_channel_scale_by_stage(case, p)
+
+    def _placed_stage_weights(
+        self, ep_rank: int | None, *, include_vision: bool, rank: int = 0,
+    ) -> tuple[_PlacedStageWeights, ...]:
+        case = self.case
+        p = case.runtime.parallel
+        # Rank only affects geometry when a rule binds placement to mesh coordinates.
+        rank = rank if self.sharding_policy is not None else 0
+        key = ep_rank, rank, include_vision
+        if key not in self._weight_placements:
+            slot_plans: dict[int | str, ExpertSlotPlan] | None = (
+                {index: plan for index, plan in self.slot_plans.items()}
+                if self.slot_plans is not None else None
             )
-            quant = require_model_quant(case.model)
-            if is_ple_engram(case.model.engram):
-                host_by_stage = [0.0] * p.pp
-                for table, term in zip(case.model.engram.tables, ple_table_terms(case.model)):
-                    stage = (
-                        self.layer_stage[table.layer_id]
-                        if 0 <= int(table.layer_id) < len(self.layer_stage)
-                        else p.pp - 1
-                    )
-                    host_by_stage[stage] += float(
-                        term_bytes(term, quant, p, case.machine.ranks_per_node)
-                    )
-                self.engram_host_dram_bytes = host_by_stage
-            else:
-                table_bytes = float(sum(
-                    term_bytes(term, quant, p, case.machine.ranks_per_node)
-                    for term in engram_table_terms(case.model)
-                ))
-                self.engram_host_dram_bytes = [table_bytes] * p.pp
-        else:
-            self.engram_host_dram_bytes = [0.0] * p.pp
-        self.c8_static_channel_scale_by_stage = self._resolve_c8_static_channel_scale_by_stage(
-            case, p,
-        )
+            all_terms = stage_weight_terms(
+                case.model, p, include_draft=bool(self.draft_kind), draft_kind=self.draft_kind,
+                include_engram_tables=Slot.of(True), include_vision=Slot.of(include_vision),
+                layer_partition=Slot.of(self.layers),
+                slot_plans=Slot.of(slot_plans) if slot_plans is not None else EMPTY_SLOT,
+                ep_rank=Slot.of(ep_rank) if ep_rank is not None else EMPTY_SLOT, runtime=Slot.of(case.runtime),
+            )
+            width = p.tp * p.pcp
+            replica, stage_rank = divmod(rank, width * p.pp)
+            lane = stage_rank % width
+            self._weight_placements[key] = tuple(
+                place_stage_weights(self, terms, stage=stage, rank=(replica * p.pp + stage) * width + lane)
+                for stage, terms in enumerate(all_terms)
+            )
+        return self._weight_placements[key]
+
+    def _weights_on_die(self, replica: int, stage: int, rank: int, *, include_vision: bool) -> _PlacedStageWeights:
+        ep_rank = self._rank_ep_ids[replica][stage][rank] if self.slot_plans is not None else None
+        physical_rank = (replica * self.case.runtime.parallel.pp + stage) * self.width + rank
+        return self._placed_stage_weights(ep_rank, include_vision=include_vision, rank=physical_rank)[stage]
+
+    def _recurrent_snapshot_bytes(self, replica: int, stage: int, rank: int) -> int:
+        physical_rank = (replica * self.case.runtime.parallel.pp + stage) * self.width + rank
+        return self._snapshot_pool_bytes.get(physical_rank, 0)
 
     def _compute_single_ep_weight_ledger(
-        self,
-        case,
-        p,
-        *,
-        ep_rank: int | None,
-        draft: bool,
-        include_vision_opt: bool,
-        shared_expert_dp: bool,
-        pcp_o_proj_shard: bool,
-        dcp_q_rep: bool,
-        resolved_ws_tokens: int,
+        self, *, ep_rank: int | None, include_vision_opt: bool,
     ) -> dict[str, list[float]]:
-        from mindie_agent.sim.catalog.draft_weights import require_model_quant
-        from mindie_agent.sim.catalog.weights import _cache_key, _expand_resident_terms
-
-        model = case.model
-        node_ranks = case.machine.ranks_per_node
-        quant_gross = require_model_quant(model)
-        quant_ledger = model.quant or QuantSpec("bf16")
-        same_quant = quant_gross == quant_ledger
-        off_ratio = self.offload["expert_ddr_ratio"]
-        all_stage_terms = stage_weight_terms(
-            model, p,
-            include_draft=draft,
-            draft_kind=self.draft_kind or None,
-            include_engram_tables=not case.runtime.engram_cpu_offload,
-            include_vision=include_vision_opt,
-            layer_partition=self.layers,
-            slot_plans=self.slot_plans,
-            ep_rank=ep_rank,
-            runtime=case.runtime,
-        )
-        gross: list[float] = []
-        totals: list[float] = []
-        payloads: list[float] = []
-        runtime_only: list[float] = []
-        term_memo: dict[object, tuple[float, float, float, float]] = {}
-        for terms in all_stage_terms:
-            stage_gross = stage_total = stage_payload = stage_runtime = 0.0
-            for term in terms:
-                ck = _cache_key(term)
-                cached = term_memo.get(ck) if ck is not None else None
-                if cached is None:
-                    cached = _eval_resident_term(
-                        term, p, model=model, node_ranks=node_ranks,
-                        quant_gross=quant_gross, quant_ledger=quant_ledger,
-                        same_quant=same_quant, off_ratio=off_ratio,
-                        shared_expert_dp=shared_expert_dp,
-                        pcp_o_proj_shard=pcp_o_proj_shard,
-                        dcp_q_rep=dcp_q_rep, expand_fn=_expand_resident_terms,
-                    )
-                    if ck is not None:
-                        term_memo[ck] = cached
-                stage_gross += cached[0]
-                stage_total += cached[1]
-                stage_payload += cached[2]
-                stage_runtime += cached[3]
-            gross.append(float(stage_gross))
-            totals.append(float(stage_total))
-            payloads.append(float(stage_payload))
-            runtime_only.append(float(stage_runtime))
-        if any(abs(total - gross_v) > max(1.0, abs(gross_v) * 1e-9)
-               for total, gross_v in zip(totals, gross)):
-            raise ValueError("memory_weight_decomposition_inconsistent")
-        if off_ratio > 0.0:
-            routed, routed_pay, stage_stg = _routed_expert_bytes_by_stage(
-                case, self.layer_stage, workspace_tokens=max(1, resolved_ws_tokens),
-                slot_plans=self.slot_plans, ep_rank=ep_rank,
-            )
-            stg_ws = [off_ratio * v for v in stage_stg]
-        else:
-            routed = [0.0] * p.pp
-            routed_pay = [0.0] * p.pp
-            stg_ws = [0.0] * p.pp
-        saved = [off_ratio * v for v in routed]
-        saved_pay = [off_ratio * v for v in routed_pay]
-        net = [max(0.0, g - s) for g, s in zip(gross, saved)]
-        net_pay = [max(0.0, pay - sp) for pay, sp in zip(payloads, saved_pay)]
-        net_meta = [max(0.0, tot - pay) for tot, pay in zip(net, net_pay)]
+        stages = self._placed_stage_weights(ep_rank, include_vision=include_vision_opt)
+        net: list[float] = [stage.hbm_bytes for stage in stages]
+        net_payload: list[float] = [sum(w.hbm_payload_bytes for w in stage.allocations) for stage in stages]
+        # Expert offload is a split of the same placed backing, while staging is transient.
+        routed = [tuple(w for w in stage.allocations if w.is_routed_expert) for stage in stages]
+        saved: list[float] = [sum(w.host_bytes for w in weights) for weights in routed]
+        routed_payload: list[float] = [sum(w.entry.storage_bytes for w in weights) for weights in routed]
+        saved_payload: list[float] = [sum(w.entry.storage_bytes - w.hbm_payload_bytes for w in weights) for weights in routed]
         return {
-            "gross": gross, "net": net, "payload": net_pay, "meta": net_meta,
-            "routed": routed, "routed_payload": routed_pay,
-            "saved": saved, "saved_payload": saved_pay, "staging": stg_ws,
-            "runtime_only": runtime_only,
+            "gross": [hbm + host for hbm, host in zip(net, saved, strict=True)], "net": net,
+            "payload": net_payload, "meta": [total - payload for total, payload in zip(net, net_payload, strict=True)],
+            "routed": [sum(w.hbm_bytes + w.host_bytes for w in weights) for weights in routed],
+            "routed_payload": routed_payload, "saved": saved, "saved_payload": saved_payload,
         }
 
-    def _compute_staging_by_ep(self, case, p, resolved_ws_tokens: int) -> tuple[list[float], ...]:
+    def _compute_staging_by_ep(self, case: CaseSpec, p: ParallelSpec, resolved_ws_tokens: int) -> tuple[list[float], ...]:
         off_ratio = self.offload["expert_ddr_ratio"]
         n_entries = len(self._ep_static_ledgers)
         if off_ratio <= 0.0:
             return tuple([0.0] * p.pp for _ in range(n_entries))
         if n_entries > 1 and self._ep_rank_sigs:
-            stg_cache: dict[tuple, list[float]] = {}
+            stg_cache: dict[tuple[_ExpertRankSignature, ...], list[float]] = {}
             out: list[list[float]] = []
             for rank_i, sig in enumerate(self._ep_rank_sigs):
                 cached = stg_cache.get(sig)
@@ -615,23 +657,22 @@ class Memory(
 
     def _apply_stage_weight_ledgers(
         self,
-        p,
+        p: ParallelSpec,
         static_rows: Sequence[Mapping[str, Sequence[float]]],
         per_ep_staging: Sequence[Sequence[float]],
     ) -> None:
         n_ep = len(static_rows)
         if n_ep > 1:
             derive_ws = bool(self.policy.derive_workspace)
-            worst_ep = tuple(
-                max(
-                    range(n_ep),
-                    key=lambda r: (
-                        static_rows[r]["net"][st] + (per_ep_staging[r][st] if derive_ws else 0.0),
-                        static_rows[r]["net"][st],
-                    ),
-                )
-                for st in range(p.pp)
-            )
+            def worst_rank(stage: int) -> int:
+                def usage(rank: int) -> tuple[float, float]:
+                    net = static_rows[rank]["net"][stage]
+                    staging = per_ep_staging[rank][stage] if derive_ws else 0.0
+                    return net + staging, net
+
+                return max(range(n_ep), key=usage)
+
+            worst_ep = tuple(worst_rank(stage) for stage in range(p.pp))
             self.bottleneck_ep_rank_by_stage = worst_ep
             self.gross_weights_by_ep_rank = tuple(list(row["gross"]) for row in static_rows)
             self.weights_by_ep_rank = tuple(list(row["net"]) for row in static_rows)
@@ -665,15 +706,10 @@ class Memory(
 
     def _init_stage_weight_ledgers(
         self,
-        case,
-        p,
+        case: CaseSpec,
+        p: ParallelSpec,
         *,
-        draft: bool,
         include_vision_opt: bool,
-        shared_expert_dp: bool,
-        pcp_o_proj_shard: bool,
-        dcp_q_rep: bool,
-        resolved_ws_tokens: int,
         mixed_expert_quant: bool,
     ) -> None:
         ep = max(1, int(p.ep))
@@ -688,9 +724,9 @@ class Memory(
                  for plan in case.model.layer_plans if plan.index in self.slot_plans}
                 if mixed_expert_quant else None
             )
-            sig_cache: dict[tuple, dict[str, list[float]]] = {}
+            sig_cache: dict[tuple[_ExpertRankSignature, ...], dict[str, list[float]]] = {}
             per_ep: list[dict[str, list[float]]] = []
-            sigs: list[tuple] = []
+            sigs: list[tuple[_ExpertRankSignature, ...]] = []
             for rank_i in range(ep):
                 sig = _ep_rank_weight_signature(
                     case.model, self.slot_plans, rank_i,
@@ -700,65 +736,41 @@ class Memory(
                 entry = sig_cache.get(sig)
                 if entry is None:
                     entry = self._compute_single_ep_weight_ledger(
-                        case, p, ep_rank=rank_i, draft=draft,
+                        ep_rank=rank_i,
                         include_vision_opt=include_vision_opt,
-                        shared_expert_dp=shared_expert_dp,
-                        pcp_o_proj_shard=pcp_o_proj_shard,
-                        dcp_q_rep=dcp_q_rep,
-                        resolved_ws_tokens=resolved_ws_tokens,
                     )
                     sig_cache[sig] = entry
                 per_ep.append(entry)
             self._ep_rank_sigs = tuple(sigs)
             self._ep_static_ledgers = tuple(
-                {k: tuple(row[k]) for k in static_keys} for row in per_ep
-            )
-            self._runtime_only_by_ep_rank = tuple(tuple(row["runtime_only"]) for row in per_ep)
-            self._apply_stage_weight_ledgers(
-                p, self._ep_static_ledgers, tuple(row["staging"] for row in per_ep),
+                MappingProxyType({k: tuple(row[k]) for k in static_keys}) for row in per_ep
             )
             return
 
         single = self._compute_single_ep_weight_ledger(
-            case, p, ep_rank=(0 if self.slot_plans is not None else None), draft=draft,
+            ep_rank=(0 if self.slot_plans is not None else None),
             include_vision_opt=include_vision_opt,
-            shared_expert_dp=shared_expert_dp,
-            pcp_o_proj_shard=pcp_o_proj_shard,
-            dcp_q_rep=dcp_q_rep,
-            resolved_ws_tokens=resolved_ws_tokens,
         )
         self._ep_rank_sigs = ()
-        self._ep_static_ledgers = ({k: tuple(single[k]) for k in static_keys},)
-        self._runtime_only_by_ep_rank = (tuple(single["runtime_only"]),)
-        self._apply_stage_weight_ledgers(p, self._ep_static_ledgers, (single["staging"],))
+        self._ep_static_ledgers = (MappingProxyType({k: tuple(single[k]) for k in static_keys}),)
 
-    def _ep_rank_for_die(self, replica: int, stage: int, local_rank: int, placement=None) -> int:
+    def _ep_rank_for_die(self, replica: int, stage: int, local_rank: int, placement: PhysicalRankMap | None = None) -> int:
         from mindie_agent.sim.schema.common import ModelingError
         from mindie_agent.sim.schema.parallel import ReplicaLocalRank
 
         p = self.case.runtime.parallel
-        ep = max(1, int(p.ep))
-        if ep <= 1 or len(self.weights_by_ep_rank) <= 1:
+        if p.ep <= 1:
             return 0
-        rep_i = int(replica)
-        stg_i = int(stage)
-        lane_i = int(local_rank)
-        lane = ReplicaLocalRank(lane_i)
-        if placement is not None:
-            try:
-                return int(placement.coord_for(rep_i, stg_i, lane).ep_rank)
-            except ModelingError:
-                pass
-        if p.rank_table is None:
-            coords = p.ep_group_coords(rep_i, stg_i, lane)
-            return int(coords.index((rep_i, stg_i, lane)))
-        logical_rank = (rep_i * int(p.pp) + stg_i) * int(p.tp) * int(p.pcp) + lane_i
-        for group in p.rank_table:
-            if logical_rank in group:
-                return int(tuple(int(item) for item in group).index(logical_rank))
-        return lane_i % ep
+        if placement is None:
+            placement = self.case.machine.validate_placement(p)
+        try:
+            return int(placement.coord_for(replica, stage, ReplicaLocalRank(local_rank)).ep_rank)
+        except ModelingError as exc:
+            if p.rank_table.present and str(exc).startswith("rank_table_rank_unassigned:"):
+                raise ModelingError(f"ep_rank_membership_missing:{replica}:{stage}:{local_rank}") from exc
+            raise
 
-    def _resolve_c8_static_channel_scale_by_stage(self, case, p) -> tuple[int, ...]:
+    def _resolve_c8_static_channel_scale_by_stage(self, case: CaseSpec, p: ParallelSpec) -> tuple[int, ...]:
         """Resolve fixed per-die load-time GQA static C8/FAQuant scale/offset planes."""
         from mindie_agent.sim.catalog.cache import DEFAULT_CACHE_BLOCK_SIZE
         from mindie_agent.sim.catalog.cache_format import (
@@ -776,18 +788,13 @@ class Memory(
             return tuple(stage_bytes)
         is_faquant = _declared_kv_tag(model).upper().replace("-", "_") == FAQUANT_KV_TAG
         allowed_freq = {"checkpoint", "layer"} if is_faquant else {"checkpoint"}
-        block = max(1, int(getattr(case.runtime, "kv_block_size", 0) or DEFAULT_CACHE_BLOCK_SIZE))
-        meta = dict(getattr(model, "metadata", ()) or ())
-        quant = getattr(model, "quant", None)
-        scale_dtype = str(
-            meta.get("kv_scale_dtype")
-            or (getattr(quant, "kv_scale_dtype", "") if quant is not None else "")
-            or "fp32"
-        ).strip().lower()
+        block = max(1, int(case.runtime.kv_block_size or DEFAULT_CACHE_BLOCK_SIZE))
+        declared_scale = entry_value(model.metadata, "kv_scale_dtype").value_or("")
+        scale_options = {"scale_dtype": str(declared_scale).strip().lower()} if declared_scale else {}
         for plan in model.layer_plans:
             if plan.attention not in {"gqa", "projection_only"}:
                 continue
-            key_fmt, val_fmt, _shared = gqa_kv_formats(model, plan=plan)
+            key_fmt, val_fmt, _shared = gqa_kv_formats(model, plan=Slot.of(plan))
             is_static_c8 = (
                 (key_fmt.dtype == "int8" and key_fmt.scale_dtype == "none")
                 or (val_fmt.dtype == "int8" and val_fmt.scale_dtype == "none")
@@ -797,13 +804,13 @@ class Memory(
             stage = self.layer_stage[plan.index] if plan.index < len(self.layer_stage) else pp - 1
             if 0 <= int(plan.kv_owner_layer_id) < int(plan.index):
                 if is_faquant:
-                    heads = local_kv_heads(int(plan.num_kv_heads or model.kv_heads), int(p.tp))
-                    q_heads = max(1, int(plan.num_heads or model.heads) // max(1, int(p.tp)))
+                    heads = local_kv_heads(int(plan.num_kv_heads or model.num_kv_heads), int(p.tp))
+                    q_heads = max(1, int(plan.num_heads or model.num_heads) // max(1, int(p.tp)))
                     head_dim = int(plan.head_dim or model.head_dim)
                     if heads > 0 and head_dim > 0:
                         q_planes = dense_c8_kv_planes(
                             heads, block, head_dim,
-                            scale_dtype=scale_dtype, faquant=True, num_q_heads=q_heads,
+                            faquant=True, num_q_heads=q_heads, **scale_options,
                         )
                         stage_bytes[stage] += sum(
                             int(pl.bytes_per_unit)
@@ -812,7 +819,7 @@ class Memory(
                         )
                 continue
             abis = resolve_layer_cache_abis(
-                model, plan, p, runtime=case.runtime, stage=stage,
+                model, plan, p, runtime=Slot.of(case.runtime), stage=stage,
             )
             per_layer = sum(
                 int(pl.bytes_per_unit)
@@ -823,7 +830,7 @@ class Memory(
             stage_bytes[stage] += per_layer
         return tuple(stage_bytes)
 
-    def _init_workspace_capacity(self, case, p, workspace_tokens, *, rank_ep_ids=None):
+    def _init_workspace_capacity(self, case: CaseSpec, p: ParallelSpec, workspace_tokens: int, *, rank_ep_ids: tuple[tuple[tuple[int, ...], ...], ...] | None = None) -> None:
         async_enabled = bool(case.runtime.async_scheduling)
         self.async_delayed_release_steps = (
             (1 if async_enabled else 0) if self.policy.async_delayed_release_steps is None
@@ -858,25 +865,48 @@ class Memory(
         staging_workspace = (self.expert_staging_workspace if self.policy.derive_workspace
                              else [0.0] * p.pp)
         self.workspace_expert_staging = list(staging_workspace)
-        self.sparse_offload = dict(case.runtime.metadata).get("sparse_kv_offload")
+        sparse = entry_value(case.runtime.metadata, "sparse_kv_offload").value_or(JsonNull.NULL)
+        self.sparse_offload = None if sparse is JsonNull.NULL else wire_mapping(sparse, "memory_sparse_offload")
+        self._memfabric_host_rows = (0, 0)
+        if self.sparse_offload:
+            options = wire_mapping(self.sparse_offload.get("options", {}), "memory_sparse_offload_options")
+            if (options.get("use_fused_copy_sfa") and case.model.activation_dtype == "bf16"
+                    and case.machine.arch_family.upper() == "A3"):
+                row_sizes = wire_mapping(self.sparse_offload["kv_row_bytes_by_layer"], "memory_sparse_offload_rows")
+                indices = wire_array(self.sparse_offload["offload_layers"], "memory_sparse_offload_layers")
+                layers = [case.model.layer_plans[_wire_int(index)] for index in indices]
+                if all(
+                    row_sizes.get(str(layer.index))
+                    == 2 * (layer.kv_lora_rank + layer.qk_rope_head_dim)
+                    for layer in layers
+                ):
+                    self._memfabric_host_rows = (
+                        sum(2 * layer.kv_lora_rank for layer in layers),
+                        sum(2 * layer.qk_rope_head_dim for layer in layers),
+                    )
         static_offload = (
-            list(self.sparse_offload.get("static_npu_bytes_per_stage_rank", (0.0,) * p.pp))
+            [_wire_int(value) for value in wire_array(
+                self.sparse_offload.get("static_npu_bytes_per_stage_rank", [0] * p.pp),
+                "memory_sparse_offload_static_bytes",
+            )]
             if self.sparse_offload else [0.0] * p.pp
         )
         self.workspace_static_offload = list(static_offload)
         self.workspace = [
             base + extra + stage_buf + offload
             for base, extra, stage_buf, offload in zip(
-                self.workspace_base, self.async_workspace, staging_workspace, static_offload
+                self.workspace_base, self.async_workspace, staging_workspace, static_offload, strict=True,
             )
         ]
         self.temporary_dequant = [self.temporary_dequant_bytes] * p.pp
         self.width = max(1, int(width))
         owner_placement = self.policy.rank_token_owners
         if owner_placement is None:
-            metadata = dict(case.runtime.metadata)
-            owner_placement = (metadata.get("rank_token_owners")
-                               or metadata.get("token_owner_partition"))
+            fields = case.runtime.metadata
+            declared_owners = (entry_value(fields, "rank_token_owners").value_or(JsonNull.NULL)
+                               or entry_value(fields, "token_owner_partition").value_or(JsonNull.NULL))
+            if declared_owners is not JsonNull.NULL:
+                owner_placement = _rank_owners(declared_owners)
         self.rank_token_owners = _normalise_owner_spans(
             owner_placement, self.width)
         fixed_per_rank = [
@@ -887,17 +917,11 @@ class Memory(
         ]
         self.fixed_per_rank = fixed_per_rank
         if rank_ep_ids is None:
-            placement = None
-            if len(self.weights_by_ep_rank) > 1:
-                from mindie_agent.sim.schema.common import ModelingError
-                try:
-                    placement = case.machine.validate_placement(p)
-                except ModelingError:
-                    placement = None
+            placement = case.machine.validate_placement(p) if len(self.weights_by_ep_rank) > 1 else None
             rank_ep_ids = tuple(
                 tuple(
                     tuple(
-                        self._ep_rank_for_die(replica, stage, local_rank, placement)
+                        self._ep_rank_for_die(replica, stage, local_rank, placement) if placement is not None else 0
                         for local_rank in range(len(self._stage_dies(replica, stage)))
                     )
                     for stage in range(p.pp)
@@ -908,7 +932,9 @@ class Memory(
         self.rank_weights = [
             [
                 [
-                    self.weights_by_ep_rank[rank_ep_ids[replica][stage][local_rank]][stage]
+                    self._weights_on_die(
+                        replica, stage, local_rank, include_vision=self.vision_accounting == "full_checkpoint",
+                    ).hbm_bytes
                     for local_rank in range(len(rank_ep_ids[replica][stage]))
                 ]
                 for stage in range(p.pp)
@@ -940,6 +966,7 @@ class Memory(
                         + self.rank_workspace[replica][stage][local_rank]
                         + self.temporary_dequant[stage]
                         + float(self.c8_static_channel_scale_by_stage[stage])
+                        + self._recurrent_snapshot_bytes(replica, stage, local_rank)
                     )
                     for local_rank, die in enumerate(self._stage_dies(replica, stage))
                 ]
@@ -956,28 +983,17 @@ class Memory(
             for replica_ranks in self.rank_capacity
         ]
 
-    def _cached_geometry(self, key: tuple, compute):
-        cache = self._static_geometry_cache
-        hit = cache.get(key)
-        if hit is not None:
-            return hit
-        value = compute()
-        if len(cache) >= MAX_STATIC_GEOMETRY_CACHE_ENTRIES:
-            cache.clear()
-        cache[key] = value
-        return value
-
     def _cache_component_breakdown(
         self, tokens: int, *, padded: bool, skip_covered: bool,
         rank: int | None = None, query_tokens: int | None = None,
         block_size_override: int | None = None, phase: str = "decode",
-    ) -> list[dict]:
+    ) -> list[_CacheStageParts]:
         key = (
             "cbd", int(tokens), bool(padded), bool(skip_covered),
             rank, query_tokens, block_size_override, str(phase or "decode").strip().lower(),
         )
-        return self._cached_geometry(
-            key,
+        return _cached_geometry(
+            self._cache_components, key,
             lambda: super(Memory, self)._cache_component_breakdown(
                 tokens, padded=padded, skip_covered=skip_covered, rank=rank,
                 query_tokens=query_tokens, block_size_override=block_size_override, phase=phase,
@@ -998,8 +1014,8 @@ class Memory(
             "cohort_parts", int(tokens), bool(padded), rank, query_tokens,
             str(phase or "decode").strip().lower(), peer_count_override,
         )
-        return self._cached_geometry(
-            key,
+        return _cached_geometry(
+            self._cohort_cache_parts, key,
             lambda: super(Memory, self)._dp_cohort_extra_parts_by_stage(
                 tokens, padded=padded, rank=rank, query_tokens=query_tokens,
                 phase=phase, peer_count_override=peer_count_override,
@@ -1019,56 +1035,26 @@ class Memory(
             "cohort_bytes", int(tokens), bool(padded), rank, query_tokens,
             str(phase or "decode").strip().lower(),
         )
-        return list(self._cached_geometry(
-            key,
-            lambda: super(Memory, self)._rank_dp_cohort_cache_bytes(
+        def compute() -> list[float]:
+            return super(Memory, self)._rank_dp_cohort_cache_bytes(
                 tokens, padded=padded, rank=rank, query_tokens=query_tokens, phase=phase,
-            ),
-        ))
+            )
 
-    def _resolve_die_weight_splits(
-        self,
-        vision_stage: Sequence[int],
-        vision_delta: Sequence[int],
-    ) -> dict[tuple[int, int, int], tuple[int, int]]:
-        runtime_by_ep = getattr(self, "_runtime_only_by_ep_rank", None)
-        rank_ep_ids = getattr(self, "_rank_ep_ids", None)
-        if runtime_by_ep is None or rank_ep_ids is None:
-            return super()._resolve_die_weight_splits(vision_stage, vision_delta)
-        p = self.case.runtime.parallel
-        multi_ep = len(getattr(self, "weights_by_ep_rank", ()) or ()) > 1
-        rank_weights = getattr(self, "rank_weights", None)
-        per_die: dict[tuple[int, int, int], tuple[int, int]] = {}
-        for replica in range(p.dp):
-            for stage in range(p.pp):
-                v_adj = int(vision_delta[stage]) - int(vision_stage[stage])
-                for rank in range(self.width):
-                    ep_idx = int(rank_ep_ids[replica][stage][rank]) if multi_ep else 0
-                    die_w = (
-                        float(rank_weights[replica][stage][rank])
-                        if (rank_weights is not None and replica < len(rank_weights)
-                            and stage < len(rank_weights[replica])
-                            and rank < len(rank_weights[replica][stage]))
-                        else float(self.weights[stage])
-                    )
-                    total_w = max(0, int(round(die_w)))
-                    prep_b = min(total_w, max(0, int(round(runtime_by_ep[ep_idx][stage]))))
-                    ckpt_b = max(0, total_w - prep_b)
-                    per_die[(replica, stage, rank)] = (max(0, ckpt_b + v_adj), prep_b)
-        return per_die
+        cached: list[float] = _cached_geometry(self._cohort_cache_bytes, key, compute)
+        return list(cached)
 
-    def _init_allocation_state(self, case, p):
+    def _init_allocation_state(self, case: CaseSpec, p: ParallelSpec) -> None:
         self.peak = [[0.0] * p.pp for _ in range(p.dp)]
         self.peak_rank = [
             [[0.0] * self.width for _ in range(p.pp)] for _ in range(p.dp)
         ]
         self.live = [[0.0] * p.pp for _ in range(p.dp)]
-        self.request_tokens: dict[tuple[int, str], int] = {}
-        self.request_valid_tokens: dict[tuple[int, str], int] = {}
-        self.request_phases: dict[tuple[int, str], str] = {}
-        self.request_query_tokens: dict[tuple[int, str], int] = {}
-        self._request_hold_tokens: dict[tuple[int, str], dict[str, tuple[int, int, str]]] = {}
-        self._prepared_weights: dict[str, object] = {}
+        self.request_tokens = {}
+        self.request_valid_tokens = {}
+        self.request_phases = {}
+        self.request_query_tokens = {}
+        self._request_hold_tokens = {}
+        self._prepared_weights = {}
         self._prepared_persistent_by_stage = [0.0] * p.pp
         self._prepared_load_peak_by_stage = [0.0] * p.pp
         self.live_rank = [
@@ -1089,68 +1075,65 @@ class Memory(
         self.reader_rank = [
             [[0.0] * self.width for _ in range(p.pp)] for _ in range(p.dp)
         ]
-        self.owners: dict[tuple[int, str], tuple[float, ...]] = {}
-        self.owner_ranks: dict[
-            tuple[int, str], tuple[tuple[float, ...], ...]] = {}
-        self.logical_owners: dict[tuple[int, str], tuple[float, ...]] = {}
-        self.logical_owner_ranks: dict[
-            tuple[int, str], tuple[tuple[float, ...], ...]] = {}
-        self.logical_host_owners: dict[tuple[int, str], float] = {}
-        self.logical_staging_owners: dict[tuple[int, str], tuple[float, ...]] = {}
-        self.logical_staging_rank: dict[
-            tuple[int, str], tuple[tuple[float, ...], ...]] = {}
-        self.staging_owners: dict[tuple[int, str], tuple[float, ...]] = {}
-        self.staging_owner_ranks: dict[
-            tuple[int, str], tuple[tuple[float, ...], ...]] = {}
-        self._cohort_owner_ranks: dict[
-            tuple[int, str], dict[int, tuple[tuple[float, ...], ...]]] = {}
-        self._cohort_staging_ranks: dict[
-            tuple[int, str], dict[int, tuple[tuple[float, ...], ...]]] = {}
+        self.owners = {}
+        self.owner_ranks = {}
+        self.logical_owners = {}
+        self.logical_owner_ranks = {}
+        self.logical_host_owners = {}
+        self.logical_staging_owners = {}
+        self.logical_staging_rank = {}
+        self.staging_owners = {}
+        self.staging_owner_ranks = {}
+        self._cohort_owner_ranks = {}
+        self._cohort_staging_ranks = {}
+        self._cohort_logical_owner_ranks = {}
+        self._cohort_logical_staging_ranks = {}
+        self._cohort_hold_snapshots = {}
         self.staging_live = [0.0] * p.dp
-        self.async_consumer_holds: dict[
-            tuple[int, str], dict[str, _HoldSnapshot]] = {}
-        self.retired_requests: set[tuple[int, str]] = set()
-        self.request_versions: dict[tuple[int, str], int] = {}
-        self.grants: dict[tuple[int, str], tuple[float, ...]] = {}
+        self.async_consumer_holds = {}
+        self.retired_requests = set()
+        self.request_versions = {}
+        self.grants = {}
         self.granted = [[0.0] * p.pp for _ in range(p.dp)]
-        self.grant_bindings: dict[tuple[int, str], dict] = {}
-        self.effect_bindings: dict[tuple[int, str], dict] = {}
-        self.onchip_effects: dict[tuple[int, str], dict] = {}
+        self._grant_bindings = {}
+        self.effect_bindings = {}
+        self.onchip_effects = {}
         self.granted_host = [0.0] * p.dp
-        self.grant_hosts: dict[tuple[int, str], float] = {}
-        self.grant_records: dict[tuple[int, str], dict] = {}
-        self.grant_backings: dict[tuple, dict] = {}
-        self.grant_readers: dict[
-            tuple[int, str], dict[str, dict]] = {}
+        self.grant_hosts = {}
+        self._grant_records = {}
+        self.grant_backings = {}
+        self._grant_readers = {}
         self.budget_version = 0
-        self.release_events: list[dict] = []
-        self.selected_plans: dict[tuple[int, int], AllocationPlan] = {}
-        self.selected_items: dict[tuple[int, int], dict[str, Allocation]] = {}
+        self.release_events = []
+        self.selected_plans = {}
+        self.selected_items = {}
         self.selected_reserved = [[0.0] * p.pp for _ in range(p.dp)]
-        self.selected_released: set[tuple[int, int, str]] = set()
-        self.selected_physical: dict[tuple[int, int, str], float] = {}
+        self.selected_released = set()
+        self.selected_physical = {}
         self.peak_combined = [[0.0] * p.pp for _ in range(p.dp)]
-        self.shared_pages: dict[tuple[int, str], dict] = {}
+        self.shared_pages = {}
         self.shared_reserved = [[0.0] * p.pp for _ in range(p.dp)]
-        self.delayed_owners: dict[tuple[int, str], tuple[int, tuple[float, ...]]] = {}
+        self.delayed_owners = {}
         self.peak_delayed_release = [[0.0] * p.pp for _ in range(p.dp)]
         self.peak_kv_resident = [[0.0] * p.pp for _ in range(p.dp)]
         self.peak_kv_staging = [[0.0] * p.pp for _ in range(p.dp)]
         self.host_dram_capacity = [
-            float(self.sparse_offload["usable_dram_bytes_per_dp"]) if self.sparse_offload else math.inf
+            float(_wire_int(self.sparse_offload[
+                "dram_pool_bytes_per_dp" if all(self._memfabric_host_rows) else "usable_dram_bytes_per_dp"
+            ])) if self.sparse_offload else math.inf
             for _ in range(p.dp)
         ]
         self.host_dram_live = [0.0 for _ in range(p.dp)]
         self.host_dram_peak = [0.0 for _ in range(p.dp)]
-        self.host_dram_owners: dict[tuple[int, str], float] = {}
+        self.host_dram_owners = {}
         #: Unified physical holder ledger.  Key: (replica, kind, name).
-        self._refs: dict[
-            tuple[int, str, str], tuple[_PhysicalRef, ...]] = {}
+        self._refs = {}
         #: Canonical RuntimeState capacity domain once adopted.  The detached
         #: domain is constructed here and adopted without copying its payload.
-        self.runtime_state = None
-        self.ledger_domain: CapacityDomainState | None = None
-        self._typed_grants: dict[
-            tuple[int, str], tuple[AllocationKey, ...]] = {}
+        self.runtime_state = EMPTY_SLOT
+        self.ledger_domain = None
+        self._typed_grants = {}
+        self._domain_shadow_grants = {}
         self._ledger_serial = 0
-        self._ledger_generations: dict[object, int] = {}
+        self._ledger_generations = {}
+        self._init_storage_pools()

@@ -15,6 +15,7 @@ import re
 from collections.abc import Mapping
 from hmac import compare_digest
 from pathlib import PurePosixPath
+from typing import cast
 
 
 def canonical_bytes(value: object) -> bytes:
@@ -51,11 +52,11 @@ def parse_sha256sums(text: str) -> dict[str, str]:
         if not line or line.startswith("#"):
             continue
         match = _SHA256SUM_LINE.fullmatch(line)
-        if match is None or not (name := match[2].strip()):
+        if match is None or not (name := cast(str, match[2]).strip()):
             raise ValueError(f"Malformed SHA256SUMS line {line_no}")
         if name in entries:
             raise ValueError(f"Duplicate filename in SHA256SUMS line {line_no}: {name!r}")
-        entries[name] = match[1].lower()
+        entries[name] = cast(str, match[1]).lower()
     if not entries:
         raise ValueError("SHA256SUMS contains no checksum entries")
     return entries

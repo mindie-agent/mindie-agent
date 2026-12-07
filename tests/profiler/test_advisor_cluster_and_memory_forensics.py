@@ -28,12 +28,6 @@ from mindie_agent.profiler.analyze.cross_rank import (
     evaluate_ep_load_balance,
 )
 from mindie_agent.profiler.analyze.enrichment import enrich_report
-from mindie_agent.profiler.memory.memory_forensics import (
-    MEMORY_FORENSICS_SCHEMA,
-    analyze_memory_inefficiencies,
-    detect_step_monotonic_leaks,
-)
-from mindie_agent.profiler.memory.memory_profile import attribute_memory
 from mindie_agent.profiler.sources.events import Observation, QueryStats
 
 
@@ -185,6 +179,23 @@ def test_advisor_hccl_coscheduled_aicpu_kernels_not_flagged_as_generic_fallback(
     assert solo_res["status"] == "detected"
     assert [m["pattern_code"] for m in solo_res["matches"]] == ["hccl_aicpu_schedule_kernel"]
     assert solo_res["findings"][0]["severity"] == "low"
+
+
+@pytest.mark.parametrize("scheduler_start_us, expected", [(50, 1), (100, 0)])
+def test_advisor_recognizes_a5_collective_envelope_by_engine(scheduler_start_us, expected):
+    envelope = _make_event(
+        0, 100, "hcom_allReduce_AicpuKernel_503_0_1", "hcom_allReduce_AicpuKernel",
+        core="COMMUNICATION", stream_id=None, is_comm=True, is_aicpu=True,
+    )
+    scheduler = _make_event(
+        scheduler_start_us, scheduler_start_us + 10, "HcclLaunchAicpuKernel", "HcclLaunchAicpuKernel",
+        core="AI_CPU", stream_id="27", is_aicpu=True, is_comm=True,
+    )
+    result = scan_aicpu_fallbacks(events=[envelope, scheduler])
+    assert result["hccl_schedule_aicpu_count"] == expected
+    assert [row["pattern_code"] for row in result["matches"]] == (
+        [] if expected else ["hccl_aicpu_schedule_kernel"]
+    )
 
 
 
@@ -445,152 +456,3 @@ def test_cluster_moe_ep_load_balance_and_comm_masking():
     stats = cross_rank_stats(obs_list)
     assert "straggler_and_link_attribution" in stats
     assert stats["ep_load_balance"]["eplb_recommended"] is True
-
-
-def test_memory_inefficiency_four_canonical_patterns():
-    blocks = [
-        # Freed block between A's malloc and A's first access -> triggers early_allocation
-        {
-            "block_id": "blk_freed_early",
-            "addr": "0x1000",
-            "op_name": "aclnnAdd",
-            "size_bytes": 16 * 1024 * 1024,
-            "malloc_api_id": 5,
-            "first_access_api_id": 8,
-            "last_access_api_id": 20,
-            "free_api_id": 25,
-            "alloc_ms": 0.5,
-            "first_use_ms": 0.8,
-            "last_use_ms": 2.0,
-            "free_ms": 2.5,
-            "step": 1,
-        },
-        # 1. early_allocation: allocated at api 10 (1.0ms), first accessed at api 60 (9.0ms) after blk_freed_early freed at 25
-        {
-            "block_id": "blk_early_alloc",
-            "addr": "0x2000",
-            "op_name": "aclnnMatMul",
-            "size_bytes": 64 * 1024 * 1024,
-            "malloc_api_id": 10,
-            "first_access_api_id": 60,
-            "last_access_api_id": 70,
-            "free_api_id": 75,
-            "alloc_ms": 1.0,
-            "first_use_ms": 9.0,
-            "last_use_ms": 10.5,
-            "free_ms": 11.0,
-            "step": 1,
-        },
-        # 2. late_deallocation: last accessed at api 80 (12.0ms), freed at api 160 (24.0ms) across streams while blk_next allocates at 100
-        {
-            "block_id": "blk_late_free",
-            "addr": "0x3000",
-            "op_name": "aclnnFlashAttention",
-            "size_bytes": 128 * 1024 * 1024,
-            "stream_id": "1",
-            "free_stream_id": "2",
-            "malloc_api_id": 72,
-            "first_access_api_id": 74,
-            "last_access_api_id": 80,
-            "free_api_id": 160,
-            "alloc_ms": 10.8,
-            "first_use_ms": 11.0,
-            "last_use_ms": 12.0,
-            "free_ms": 24.0,
-            "step": 1,
-        },
-        # 3. temporary_buffer_spike (temporary_idleness + workspace tag)
-        {
-            "block_id": "blk_temp_idle",
-            "addr": "0x4000",
-            "op_name": "aclnnGroupedMatmulWorkspace",
-            "tag": "workspace",
-            "size_bytes": 256 * 1024 * 1024,
-            "malloc_api_id": 100,
-            "first_access_api_id": 102,
-            "last_access_api_id": 4200,
-            "free_api_id": 4205,
-            "max_access_interval": 4000,
-            "alloc_ms": 14.0,
-            "first_use_ms": 14.2,
-            "last_use_ms": 40.0,
-            "free_ms": 40.5,
-            "max_idle_gap_ms": 22.0,
-            "step": 1,
-        },
-    ]
-    snapshots = [
-        # 4. allocator_fragmentation: 10 GiB allocated, 14 GiB reserved (28.57% fragmentation) + 12.5 GiB transient peak
-        {
-            "step": 1,
-            "allocated_bytes": 10 * (1024 ** 3),
-            "peak_allocated_bytes": 12.5 * (1024 ** 3),
-            "reserved_bytes": 14 * (1024 ** 3),
-            "peak_op": "lm_head_logits",
-        }
-    ]
-    res = analyze_memory_inefficiencies(blocks, allocator_snapshots=snapshots)
-    assert res["status"] == "detected"
-    assert res["early_allocation_count"] == 1
-    assert res["early_allocations"][0]["block_id"] == "blk_early_alloc"
-    assert res["late_deallocation_count"] == 1
-    assert res["late_deallocations"][0]["block_id"] == "blk_late_free"
-    assert res["late_deallocations"][0]["cross_stream_retention"] is True
-    assert res["temporary_buffer_spike_count"] == 2
-    assert res["allocator_fragmentation_count"] == 1
-    assert res["allocator_fragmentation"][0]["severity"] == "high"
-    assert res["expandable_segments_recommended"] is True
-    assert res["max_fragmentation_ratio"] == pytest.approx(4.0 / 14.0, rel=1e-4)
-
-
-def test_memory_step_monotonic_leak_vs_warmup_bucket_growth():
-    gib = float(1024 ** 3)
-    mib = float(1024 ** 2)
-
-    # Case A: Warmup jump at step 0->1 + reserved bucket step-up at step 2, but allocated returns to 12 GiB baseline
-    warmup_and_bucket_steps = [
-        {"step": 0, "allocated_bytes": 8.0 * gib, "reserved_bytes": 9.0 * gib, "phase": "warmup"},
-        {"step": 1, "allocated_bytes": 12.0 * gib, "reserved_bytes": 14.0 * gib, "phase": "decode"},
-        {"step": 2, "allocated_bytes": 12.05 * gib, "reserved_bytes": 16.0 * gib, "phase": "decode"},
-        {"step": 3, "allocated_bytes": 12.0 * gib, "reserved_bytes": 16.0 * gib, "phase": "decode"},
-        {"step": 4, "allocated_bytes": 12.0 * gib, "reserved_bytes": 16.0 * gib, "phase": "decode"},
-    ]
-    non_leak = detect_step_monotonic_leaks(warmup_and_bucket_steps)
-    assert non_leak["leak_detected"] is False
-    assert non_leak["classification"] == "warmup_or_bucket_reservation_growth"
-    assert non_leak["warmup_growth_bytes"] == pytest.approx(4.0 * gib)
-    assert non_leak["total_post_warmup_growth_bytes"] == pytest.approx(0.0)
-
-    # Case B: True post-warmup step_monotonic_leak (+32 MiB every decode step) with leaked HAL & shadow PTA blocks
-    monotonic_leak_steps = [
-        {"step": 0, "allocated_bytes": 8.0 * gib, "reserved_bytes": 9.0 * gib, "phase": "warmup"},
-        {"step": 1, "allocated_bytes": 12.0 * gib, "reserved_bytes": 14.0 * gib, "phase": "decode"},
-        {"step": 2, "allocated_bytes": 12.0 * gib + 32 * mib, "reserved_bytes": 14.0 * gib, "phase": "decode"},
-        {"step": 3, "allocated_bytes": 12.0 * gib + 64 * mib, "reserved_bytes": 14.0 * gib, "phase": "decode"},
-        {"step": 4, "allocated_bytes": 12.0 * gib + 96 * mib, "reserved_bytes": 14.5 * gib, "phase": "decode"},
-    ]
-    leaked_blocks = [
-        {"block_id": "pta_leak_1", "addr": "0xaaaa", "op_name": "kv_step_meta", "size_bytes": 32 * mib, "attr": "PTA", "shadow": True, "step": 2},
-        {"block_id": "hal_leak_1", "addr": "0xbbbb", "op_name": "halMalloc", "size_bytes": 16 * mib, "attr": "HAL", "unfreed": True, "step": 3},
-    ]
-    leak_res = detect_step_monotonic_leaks(monotonic_leak_steps, memory_blocks=leaked_blocks)
-    assert leak_res["status"] == "detected"
-    assert leak_res["leak_detected"] is True
-    assert leak_res["classification"] == "step_monotonic_leak"
-    assert leak_res["total_post_warmup_growth_bytes"] == pytest.approx(96 * mib)
-    assert leak_res["leak_rate_bytes_per_step"] == pytest.approx(32 * mib)
-    assert len(leak_res["leaked_block_candidates"]) == 2
-    layers = {c["leak_layer"] for c in leak_res["leaked_block_candidates"]}
-    assert layers == {"PTA", "HAL"}
-
-    # Verify attribute_memory integration
-    manifest = {
-        "baseline_hbm": {"0": 1024},
-        "after_ready_hbm": {"0": 13312},
-        "after_infer_hbm": {"0": 15360},
-        "step_snapshots": monotonic_leak_steps,
-        "memory_blocks": leaked_blocks,
-    }
-    mem_report = attribute_memory(manifest)
-    assert mem_report["memory_forensics"]["schema_version"] == MEMORY_FORENSICS_SCHEMA
-    assert mem_report["memory_forensics"]["step_leak_analysis"]["leak_detected"] is True

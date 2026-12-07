@@ -37,11 +37,21 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Literal
 
+from mindie_agent.contracts.ir.types import MeshAxisName
+from mindie_agent.sim.catalog.cache_pages import CachePageGroup
+from mindie_agent.sim.catalog.cache_pools import HybridPoolReceipt, PoolAllocatorContract
+from mindie_agent.sim.schema.json_wire import JsonObject, JsonValue, JsonNull, wire_integer, wire_mapping
+from mindie_agent.sim.catalog.config import _float, _int, _required_int, config_sequence, entry_value
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.schema.case import Case, Software
+from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.catalog.cache_components import (
     layer_cache_components,
     layer_stage_map,
+    producer_kv_head_range,
+    recurrent_checkpoint_bytes,
 )
 from mindie_agent.sim.catalog.cache_sizes import _ceil_div
 from mindie_agent.sim.catalog.context_parallel import (
@@ -49,7 +59,10 @@ from mindie_agent.sim.catalog.context_parallel import (
     layer_dcp_degree,
     layer_dcp_factors,
 )
+from mindie_agent.sim.ir.workload_distribution import CacheOwnershipSpec, RecurrentStateSnapshot
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.workload import RequestView
 
 from .cache_draft import (
     _active_draft_kind as _active_draft_kind,
@@ -86,6 +99,70 @@ STATE_COMPONENTS = frozenset({
     "compressor_state", "index_compressor_state", "index_pool_tail",
     "ple_conv_state",
 })
+
+
+def derive_cache_ownership_spec(
+    model: ModelSpec, parallel: ParallelSpec, *, layer_index: Slot[int] = EMPTY_SLOT,
+    rank: int = 0, pool_id: Literal["colocated", "pd_prefill", "pd_decode", "dram_pool", "ssd_pool"] = "colocated",
+    instance_id: int = 0, page_size_tokens: int = DEFAULT_INTERLEAVE,
+    capacity_pages_per_rank: int, max_recurrent_snapshots_per_rank: int = 0,
+    recurrent_snapshots: Sequence[RecurrentStateSnapshot] = (), runtime: Slot[Software] = EMPTY_SLOT,
+) -> CacheOwnershipSpec:
+    """Describe the producer group for this rank's K/V heads and token shards."""
+    if (not 0 <= rank < parallel.world_size or page_size_tokens < 1
+            or min(capacity_pages_per_rank, max_recurrent_snapshots_per_rank, instance_id) < 0):
+        raise ModelingError("cache_ownership_invalid_geometry")
+    stage_width = parallel.tp * parallel.pcp
+    replica_width = stage_width * parallel.pp
+    dp_replica, replica_rank = divmod(rank, replica_width)
+    stage = replica_rank // stage_width
+    stages = layer_stage_map(
+        model, parallel, runtime.value.pp_layer_partition.value_or(()) if runtime.present else (),
+    )
+    plans = tuple(model.layer_plans)
+    stage_plans = tuple(plan for plan, owner in zip(plans, stages, strict=True) if owner == stage)
+    if not layer_index.present:
+        producer = next((plan for plan in stage_plans
+                         if plan.attention in {"gqa", "mla", "projection_only"}
+                         and plan.cache_kind != "none"
+                         and not 0 <= plan.kv_owner_layer_id < plan.index), None)
+    else:
+        plan = plans[layer_index.value]
+        owner_index = plan.kv_owner_layer_id
+        producer = plans[owner_index] if 0 <= owner_index < plan.index else plan
+        if producer.attention not in {"gqa", "mla", "projection_only"} or producer.cache_kind == "none":
+            producer = None
+    producer_ranks: tuple[int, ...]
+    axis: MeshAxisName
+    if producer is None:
+        head_range, producer_ranks, axis = (0, 0), (), "replicated"
+    else:
+        producer_stage = stages[producer.index]
+        head_range = producer_kv_head_range(producer, parallel, rank % parallel.tp)
+        pcp_width, tp_width, dp_width = layer_dcp_factors(producer, parallel)
+        replica_start = (dp_replica // dp_width) * dp_width
+        producer_ranks = tuple(
+            replica * replica_width + producer_stage * stage_width + lane
+            for replica in range(replica_start, replica_start + dp_width)
+            for lane in range(stage_width)
+            if producer_kv_head_range(producer, parallel, lane % parallel.tp) == head_range
+        )
+        axis = "dcp" if dp_width * pcp_width * tp_width > 1 else "replicated"
+        if axis == "replicated" and pool_id == "pd_prefill" and parallel.pcp > 1:
+            axis = "pcp"
+    snapshot_cap = max_recurrent_snapshots_per_rank
+    snapshot_bytes = recurrent_checkpoint_bytes(model, stage_plans, parallel)
+    if recurrent_snapshots:
+        view_bytes: dict[str, int] = {}
+        for snapshot in recurrent_snapshots:
+            backing = snapshot.backing_alloc_id or snapshot.snapshot_key
+            size = snapshot.conv_ring_bytes + snapshot.ssm_state_bytes
+            view_bytes[backing] = max(view_bytes.get(backing, 0), size)
+        snapshot_bytes = max(snapshot_bytes, max(view_bytes.values()))
+    return CacheOwnershipSpec(
+        pool_id, instance_id, dp_replica, producer_ranks, head_range, axis,
+        capacity_pages_per_rank, page_size_tokens, snapshot_cap, snapshot_cap * snapshot_bytes,
+    )
 WINDOW_BOUND_COMPONENTS = frozenset({"window", "gqa_kv", "mla_kv"})
 @dataclass(frozen=True)
 class CacheRange:
@@ -99,7 +176,7 @@ class CacheRange:
     prefix_key: str
     generation: int
     sharing: str
-    rank: int | None
+    rank: Slot[int]
     allocated_bytes: float
     valid_bytes: float
     owner_key: str = ""
@@ -142,7 +219,7 @@ class BatchCacheFootprint:
     def total(self) -> float:
         return self._sum(self.total_bytes)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> JsonObject:
         return {
             "shared_once_bytes": list(self.shared_once_bytes),
             "private_per_request_bytes": list(self.private_per_request_bytes),
@@ -155,8 +232,10 @@ class BatchCacheFootprint:
         }
 
 
-def _layer_stages(model: Any, parallel: Any, runtime: Any = None) -> dict[int, int]:
-    stage_map = layer_stage_map(model, parallel, runtime)
+def _layer_stages(model: ModelSpec, parallel: ParallelSpec, runtime: Slot[Software] = EMPTY_SLOT) -> dict[int, int]:
+    stage_map = layer_stage_map(
+        model, parallel, runtime.value.pp_layer_partition.value_or(()) if runtime.present else (),
+    )
     return {int(plan.index): stage_map[int(plan.index)]
             for plan in model.layer_plans
             if 0 <= int(plan.index) < len(stage_map)}
@@ -168,8 +247,8 @@ def _block_tokens(tokens: int, interleave: int) -> int:
     return (int(tokens) // int(interleave)) * int(interleave)
 
 
-def _component_prefix_tokens(plan: Any, tokens: int) -> int:
-    ratio = max(ZERO, int(getattr(plan, "compress_ratio", ZERO) or ZERO))
+def _component_prefix_tokens(plan: LayerPlan, tokens: int) -> int:
+    ratio = max(ZERO, int(plan.compress_ratio or ZERO))
     if ratio > ONE:
         return (int(tokens) // ratio) * ratio
     return int(tokens)
@@ -187,21 +266,21 @@ def _page_id_span(start_token: int, end_token: int, page_tokens: int) -> tuple[i
 
 
 def _rank_owned_subintervals(
-    layer: Any,
-    parallel: Any,
+    layer: LayerPlan,
+    parallel: ParallelSpec,
     start: int,
     end: int,
     *,
     interleave: int,
     rank: int,
-    owner_spans: Any,
+    owner_spans: Slot[Sequence[tuple[int, int]]],
 ) -> tuple[tuple[int, int], ...]:
     """Exact disjoint half-open token intervals owned by ``rank`` inside ``[start, end)``."""
     lo_bound, hi_bound = max(0, int(start)), max(0, int(end))
     if hi_bound <= lo_bound:
         return ()
-    if owner_spans is not None:
-        spans = tuple((int(lo), int(hi)) for lo, hi in owner_spans)
+    if owner_spans.present:
+        spans = tuple((int(lo), int(hi)) for lo, hi in owner_spans.value)
         r_idx = int(rank)
         if not 0 <= r_idx < len(spans):
             raise ModelingError(f"cache_owner_rank_out_of_range:{rank}")
@@ -246,14 +325,14 @@ def _rank_owned_subintervals(
 
 
 def _rank_owned_interval(
-    layer: Any,
-    parallel: Any,
+    layer: LayerPlan,
+    parallel: ParallelSpec,
     start: int,
     end: int,
     *,
     interleave: int,
     rank: int,
-    owner_spans: Any,
+    owner_spans: Slot[Sequence[tuple[int, int]]],
 ) -> int:
     """Exact token count owned by ``rank`` in half-open interval ``[start, end)``."""
     return sum(
@@ -266,10 +345,10 @@ def _rank_owned_interval(
 
 
 def cache_component_ranges(
-    model: Any, layer: Any, parallel: Any, *, sequence_tokens: int,
-    prefix_tokens: int, interleave: int, rank: int | None,
-    capacity_padded: bool, owner_spans=None, runtime: Any = None,
-    query_tokens: int | None = None, block_size: int | None = None,
+    model: ModelSpec, layer: LayerPlan, parallel: ParallelSpec, *, sequence_tokens: int,
+    prefix_tokens: int, interleave: int, rank: Slot[int],
+    capacity_padded: bool, owner_spans: Slot[Sequence[tuple[int, int]]] = EMPTY_SLOT, runtime: Slot[Software] = EMPTY_SLOT,
+    query_tokens: Slot[int] = EMPTY_SLOT, block_size: Slot[int] = EMPTY_SLOT,
     generation: int = 0, phase: str = "decode",
 ) -> tuple[CacheRange, ...]:
     """Physical shared-prefix and private-suffix ranges for one layer.
@@ -281,17 +360,16 @@ def cache_component_ranges(
     length = max(0, int(sequence_tokens))
     page_tokens = max(
         1,
-        int(block_size if block_size is not None else (
-            getattr(runtime, "kv_block_size", 0) or interleave
-        )),
+        block_size.value_or(runtime.value.kv_block_size if runtime.present else interleave),
     )
     prefix = max(0, min(int(prefix_tokens), length))
     prefix = _component_prefix_tokens(layer, prefix)
     prefix = _block_tokens(prefix, page_tokens)
     unpadded = layer_cache_components(
         model, layer, parallel, length, capacity_padded=False,
-        interleave=interleave, block_size=page_tokens, rank=rank,
-        owner_spans=owner_spans, runtime=runtime, query_tokens=query_tokens,
+        interleave=interleave, block_size=Slot.of(page_tokens), rank=rank,
+        owner_spans=owner_spans, runtime=runtime,
+        query_tokens=query_tokens,
         phase=phase,
     )
     if prefix <= 0:
@@ -299,21 +377,24 @@ def cache_component_ranges(
     else:
         prefix_values = layer_cache_components(
             model, layer, parallel, prefix, capacity_padded=False,
-            interleave=interleave, block_size=page_tokens, rank=rank,
-            owner_spans=owner_spans, runtime=runtime, query_tokens=query_tokens,
+            interleave=interleave, block_size=Slot.of(page_tokens), rank=rank,
+            owner_spans=owner_spans, runtime=runtime,
+            query_tokens=query_tokens,
             phase=phase,
         )
     if capacity_padded:
         allocated = layer_cache_components(
             model, layer, parallel, length, capacity_padded=True,
-            interleave=interleave, block_size=page_tokens, rank=rank,
-            owner_spans=owner_spans, runtime=runtime, query_tokens=query_tokens,
+            interleave=interleave, block_size=Slot.of(page_tokens), rank=rank,
+            owner_spans=owner_spans, runtime=runtime,
+            query_tokens=query_tokens,
             phase=phase,
         )
     else:
         allocated = unpadded
-    win = max(0, int(getattr(layer, "window", 0) or 0))
+    win = max(0, int(layer.window or 0))
     gen = int(generation)
+    rank_label = str(rank.value) if rank.present else "None"
     ranges: list[CacheRange] = []
     for name, value in unpadded.items():
         valid = float(value)
@@ -323,7 +404,7 @@ def cache_component_ranges(
             ranges.append(CacheRange(
                 int(layer.index), component, str(component), 0, length,
                 "", gen, SHARING_PRIVATE, rank, allocated_value, valid,
-                f"layer{layer.index}:{component}:private:{rank}", (),
+                f"layer{layer.index}:{component}:private:{rank_label}", (),
             ))
             continue
         if win > 0 and str(name) in WINDOW_BOUND_COMPONENTS:
@@ -332,14 +413,14 @@ def cache_component_ranges(
             sh_end = max(win_start, min(prefix, length))
             if sh_end <= sh_start:
                 shared = 0.0
-            elif rank is not None:
+            elif rank.present:
                 owned_live = _rank_owned_interval(
                     layer, parallel, win_start, length,
-                    interleave=interleave, rank=rank, owner_spans=owner_spans,
+                    interleave=interleave, rank=rank.value, owner_spans=owner_spans,
                 )
                 owned_shared = _rank_owned_interval(
                     layer, parallel, sh_start, sh_end,
-                    interleave=interleave, rank=rank, owner_spans=owner_spans,
+                    interleave=interleave, rank=rank.value, owner_spans=owner_spans,
                 )
                 shared = (
                     valid * (float(owned_shared) / float(owned_live))
@@ -358,10 +439,10 @@ def cache_component_ranges(
             sh_end = prefix
         private = max(0.0, valid - shared)
         if shared > 0.0:
-            if rank is not None:
+            if rank.present:
                 sub_spans = _rank_owned_subintervals(
                     layer, parallel, sh_start, sh_end,
-                    interleave=interleave, rank=rank, owner_spans=owner_spans,
+                    interleave=interleave, rank=rank.value, owner_spans=owner_spans,
                 )
                 total_sub = sum(b - a for a, b in sub_spans)
                 if sub_spans and total_sub > 0:
@@ -390,7 +471,7 @@ def cache_component_ranges(
         ranges.append(CacheRange(
             int(layer.index), str(name), str(name), sh_end, length,
             "", gen, SHARING_PRIVATE, rank, max(0.0, allocated_value - shared),
-            private, f"layer{layer.index}:{name}:private:{rank}",
+            private, f"layer{layer.index}:{name}:private:{rank_label}",
             _page_id_span(sh_end, length, page_tokens),
         ))
     return tuple(ranges)
@@ -409,50 +490,54 @@ def _prefixed(ranges: Sequence[CacheRange], prefix_key: str,
         for item in ranges)
 
 
-def _view_generation(view: Any) -> int:
-    raw = getattr(view, "prefix_generation", None)
-    if raw is None:
-        raw = getattr(view, "generation", 0)
-    return int(raw or 0)
+def _group_members(group: Mapping[str, JsonValue]) -> tuple[tuple[int, str], ...]:
+    return tuple(
+        (_required_int(member, "layer"), str(member["component"]))
+        for value in config_sequence(group.get("members", JsonNull.NULL), "cache_page_group_members")
+        for member in (wire_mapping(value, "cache_page_group_member"),)
+    )
+
+
+def _group_layers(group: Mapping[str, JsonValue]) -> tuple[int, ...]:
+    return tuple(wire_integer(value, "cache_page_group_layer") for value in config_sequence(
+        group.get("layers", JsonNull.NULL), "cache_page_group_layers",
+    ))
 
 
 def _resolve_group_stage(
-    group: Mapping[str, Any],
+    group: Mapping[str, JsonValue],
     layer_stages: Mapping[int, int],
     stages: int,
 ) -> int:
-    layers = group.get("layers") or ()
-    if layers:
-        first = int(layers[0])
-        if first in layer_stages:
-            return int(layer_stages[first])
-    members = group.get("members") or ()
-    if members:
-        first = int(members[0]["layer"])
-        if first in layer_stages:
-            return int(layer_stages[first])
+    layers = _group_layers(group)
+    if layers and layers[0] in layer_stages:
+        return layer_stages[layers[0]]
+    members = _group_members(group)
+    if members and members[0][0] in layer_stages:
+        return layer_stages[members[0][0]]
     return max(0, stages - 1)
 
 
-def _paired_group_covered_members(groups: Sequence[Mapping[str, Any]]) -> tuple[set[int], set[tuple[int, str]]]:
+def _paired_group_covered_members(
+    groups: Sequence[Mapping[str, JsonValue]],
+) -> tuple[set[int], set[tuple[int, str]]]:
     full_layers: set[int] = set()
     member_pairs: set[tuple[int, str]] = set()
     for group in groups:
-        if group.get("auxiliary"):
+        if group.get("auxiliary") is True:
             continue
-        if "members" in group and group["members"]:
-            for item in group["members"]:
-                member_pairs.add((int(item["layer"]), str(item["component"])))
+        members = _group_members(group)
+        if members:
+            member_pairs.update(members)
         else:
-            for layer_id in group.get("layers") or ():
-                full_layers.add(int(layer_id))
+            full_layers.update(_group_layers(group))
     return full_layers, member_pairs
 
 
 def _paired_sfa_batch_footprint(
-    case: Any,
+    case: Case,
     *,
-    requests: Sequence[Any],
+    requests: Sequence[RequestView],
     phase: str,
     padded: bool,
     layer_stages: Mapping[int, int],
@@ -465,7 +550,7 @@ def _paired_sfa_batch_footprint(
     model, runtime = case.model, case.runtime
     parallel = runtime.parallel
     query_tokens = max(
-        (max(1, int(getattr(v, "q_len", 1) or 1)) for v in requests),
+        (max(1, int(v.q_len or 1)) for v in requests),
         default=1,
     )
     groups = page_groups(case, layer_stages, query_tokens, phase=phase)
@@ -476,40 +561,40 @@ def _paired_sfa_batch_footprint(
     draft = [0.0] * stages
     boundary = [0.0] * stages
     shared_page_sets: dict[tuple[str, int, int], set[int]] = {}
-    interleave = cp_interleave(runtime)
-    block_size = max(1, int(getattr(runtime, "kv_block_size", DEFAULT_INTERLEAVE) or DEFAULT_INTERLEAVE))
-    active_draft = _active_draft_kind(model, runtime)
+    interleave = cp_interleave(Slot.of(runtime))
+    block_size = max(1, (runtime.kv_block_size or DEFAULT_INTERLEAVE))
+    active_draft = _active_draft_kind(model, Slot.of(runtime))
 
     for view in requests:
-        length = max(0, int(getattr(view, "kv_len", 0) or 0))
-        q_tok = max(1, int(getattr(view, "q_len", 1) or 1))
-        declared = max(0, min(int(getattr(view, "prefix_tokens", 0) or 0), length))
-        generation = _view_generation(view)
+        length = max(0, int(view.kv_len or 0))
+        q_tok = max(1, int(view.q_len or 1))
+        declared = max(0, min(int(view.prefix_tokens or 0), length))
+        generation = view.prefix_identity.generation
         key = (
-            canonical_prefix_cache_key("shared", getattr(view, "prefix_cache_key", ""))
-            if shared_mode else f"private:{getattr(view, 'request_id', '')}"
+            canonical_prefix_cache_key("shared", view.prefix_cache_key)
+            if shared_mode else f"private:{view.request_id}"
         )
         for group_idx, group in enumerate(groups):
             stage = _resolve_group_stage(group, layer_stages, stages)
-            tpp = max(1, int(group["tokens_per_page"]))
+            tpp = max(1, _required_int(group, "tokens_per_page"))
             page_bytes = (
-                float(group["bytes_per_group_page"])
-                + float(group.get("metadata_bytes_per_page", 0) or 0)
+                _float(group, "bytes_per_group_page")
+                + _float(group, "metadata_bytes_per_page")
             )
             is_aux = bool(group.get("auxiliary", False))
-            fixed = int(group.get("fixed_pages", 0) or 0)
-            rec_pages = int(group.get("recycling_pages", 0) or 0)
+            fixed = _int(group, "fixed_pages")
+            rec_pages = _int(group, "recycling_pages")
             if fixed > 0:
                 fixed_bytes = float(fixed + rec_pages) * page_bytes
                 private[stage] += fixed_bytes
                 state[stage] += fixed_bytes
                 continue
-            cap = group.get("resident_tokens")
+            cap = _int(group, "resident_tokens")
             base_len = (
-                _effective_draft_sequence_tokens(model, active_draft, length, runtime)
+                _effective_draft_sequence_tokens(model, active_draft, length, Slot.of(runtime))
                 if is_aux else length
             )
-            eff_len = min(base_len, int(cap)) if (cap is not None and int(cap) > 0) else base_len
+            eff_len = min(base_len, cap) if cap > 0 else base_len
             eff_declared = 0 if is_aux else min(declared, eff_len)
             prefix_pages = eff_declared // tpp if (shared_mode and not is_aux) else 0
             history_pages = _ceil_div(eff_len, tpp) if eff_len > 0 else 0
@@ -534,8 +619,8 @@ def _paired_sfa_batch_footprint(
                 continue
             comps = layer_cache_components(
                 model, plan, parallel, length, capacity_padded=bool(padded),
-                interleave=interleave, block_size=block_size, runtime=runtime,
-                query_tokens=q_tok, phase=phase,
+                interleave=interleave, block_size=Slot.of(block_size), runtime=Slot.of(runtime),
+                query_tokens=Slot.of(q_tok), phase=phase,
             )
             stage = layer_stages[int(plan.index)]
             for comp_name, comp_bytes in comps.items():
@@ -577,7 +662,7 @@ def _union_elementary_spans(spans: Sequence[tuple[int, int, float]]) -> float:
 
 
 def _stage_shareable_prefix_range(
-    contract: Any,
+    contract: PoolAllocatorContract,
     stage: int,
     *,
     length: int,
@@ -605,7 +690,7 @@ def _stage_shareable_prefix_range(
 
 
 def _record_hybrid_prefix_blocks(
-    req_hybrid: Any,
+    req_hybrid: HybridPoolReceipt,
     *,
     stages: int,
     shared_mode: bool,
@@ -642,9 +727,9 @@ def _record_hybrid_prefix_blocks(
 
 
 def _hybrid_batch_footprint(
-    case: Any,
+    case: Case,
     *,
-    requests: Sequence[Any],
+    requests: Sequence[RequestView],
     phase: str,
     layer_stages: Mapping[int, int],
     stages: int,
@@ -669,27 +754,27 @@ def _hybrid_batch_footprint(
     shared_block_units: dict[tuple[str, int, int, int], int] = {}
     has_shared_blocks = False
     per_req_shapes: list[tuple[int, int]] = []
-    cp_deg = int(getattr(parallel, "cp", 1) or 1)
+    cp_deg = int(parallel.cp or 1)
 
     for view in requests:
-        length = max(0, int(getattr(view, "kv_len", 0) or 0))
-        q_tok = 1 if is_prefill else max(1, int(getattr(view, "q_len", 1) or 1))
-        declared_prefix = max(0, min(int(getattr(view, "prefix_tokens", 0) or 0), length))
+        length = max(0, int(view.kv_len or 0))
+        q_tok = 1 if is_prefill else max(1, int(view.q_len or 1))
+        declared_prefix = max(0, min(int(view.prefix_tokens or 0), length))
         req_hybrid = evaluate_hybrid_pool_receipt(
-            model, parallel, length, num_requests=1, block_size=block_size,
-            runtime=runtime, draft_kind=draft_kind, query_tokens=q_tok, phase=phase,
+            model, parallel, length, num_requests=1, block_size=Slot.of(block_size),
+            runtime=Slot.of(runtime), draft_kind=Slot.of(draft_kind), query_tokens=Slot.of(q_tok), phase=phase,
         )
         contract = req_hybrid.contract
         eff_block = contract.normalized_block_size
         eff_interleave = eff_block if cp_deg <= 1 else interleave
         sub_layers = set(contract.subsumed_layers)
         sub_comps = set(contract.subsumed_components)
-        generation = _view_generation(view)
+        generation = view.prefix_identity.generation
         if shared_mode:
             from mindie_agent.sim.schema.runtime_features import canonical_prefix_cache_key
-            key = canonical_prefix_cache_key("shared", getattr(view, "prefix_cache_key", ""))
+            key = canonical_prefix_cache_key("shared", view.prefix_cache_key)
         else:
-            key = f"private:{getattr(view, 'request_id', '')}"
+            key = f"private:{view.request_id}"
         if _record_hybrid_prefix_blocks(
             req_hybrid,
             stages=stages, shared_mode=shared_mode, length=length,
@@ -703,8 +788,8 @@ def _hybrid_batch_footprint(
             ranges = cache_component_ranges(
                 model, layer, parallel, sequence_tokens=length,
                 prefix_tokens=declared_prefix, interleave=eff_interleave,
-                block_size=eff_block, rank=None, capacity_padded=True,
-                runtime=runtime, query_tokens=q_tok, generation=generation,
+                block_size=Slot.of(eff_block), rank=EMPTY_SLOT, capacity_padded=True,
+                runtime=Slot.of(runtime), query_tokens=Slot.of(q_tok), generation=generation,
                 phase=phase,
             )
             stage = layer_stages[int(layer.index)]
@@ -727,10 +812,10 @@ def _hybrid_batch_footprint(
                 if is_sub:
                     subsumed_priv[stage] += alloc_val
         if draft_kind:
-            draft_seq = _effective_draft_sequence_tokens(model, draft_kind, length, runtime)
+            draft_seq = _effective_draft_sequence_tokens(model, draft_kind, length, Slot.of(runtime))
             values = draft_cache_components(
                 model, parallel, draft_kind=draft_kind, sequence_tokens=draft_seq,
-                runtime=runtime, capacity_padded=True, query_tokens=q_tok, phase=phase,
+                runtime=Slot.of(runtime), capacity_padded=True, query_tokens=Slot.of(q_tok), phase=phase,
             )
             d_kv = float(values.get("draft_kv", 0.0))
             d_st = float(values.get("draft_state", 0.0))
@@ -755,8 +840,8 @@ def _hybrid_batch_footprint(
     if uniform_non_shared:
         ln0, qt0 = per_req_shapes[0]
         batch_hybrid = evaluate_hybrid_pool_receipt(
-            model, parallel, ln0, num_requests=len(requests), block_size=block_size,
-            runtime=runtime, draft_kind=draft_kind, query_tokens=qt0, phase=phase,
+            model, parallel, ln0, num_requests=len(requests), block_size=Slot.of(block_size),
+            runtime=Slot.of(runtime), draft_kind=Slot.of(draft_kind), query_tokens=Slot.of(qt0), phase=phase,
         )
         for st in range(stages):
             boundary[st] += float(batch_hybrid.stride_reserve_by_stage[st])
@@ -784,7 +869,7 @@ def _hybrid_batch_footprint(
 
 
 def _explicit_group_stage_costs(
-    group: Any, stage_map: tuple[int, ...],
+    group: CachePageGroup, stage_map: tuple[int, ...],
 ) -> list[tuple[int, float]]:
     meta = float(group.metadata_bytes_per_page)
     if group.bytes_per_group_page:
@@ -794,17 +879,17 @@ def _explicit_group_stage_costs(
 
 
 def _explicit_group_shareable_pages(
-    group: Any, *, length: int, declared: int, total_pages: int, shared_mode: bool,
+    group: CachePageGroup, *, length: int, declared: int, total_pages: int, shared_mode: bool,
 ) -> range:
     if not shared_mode or group.allocation != "live":
         return range(0)
     tpp = max(1, int(group.tokens_per_page))
-    if group.resident_tokens is not None and length > group.resident_tokens:
-        win_start = length - int(group.resident_tokens)
+    if group.resident_tokens.present and length > group.resident_tokens.value:
+        win_start = length - group.resident_tokens.value
         sh_lo = _ceil_div(win_start, tpp)
         sh_hi = min(declared, length) // tpp
         return range(sh_lo, sh_hi) if sh_hi > sh_lo else range(0)
-    eff_len = min(length, group.resident_tokens) if group.resident_tokens is not None else length
+    eff_len = min(length, group.resident_tokens.value_or(length))
     eff_decl = min(declared, eff_len)
     if eff_decl <= 0:
         return range(0)
@@ -813,9 +898,9 @@ def _explicit_group_shareable_pages(
 
 
 def _explicit_page_group_batch_footprint(
-    case: Any,
+    case: Case,
     *,
-    requests: Sequence[Any],
+    requests: Sequence[RequestView],
     phase: str,
     padded: bool,
     stages: int,
@@ -827,13 +912,17 @@ def _explicit_page_group_batch_footprint(
 
     model, runtime = case.model, case.runtime
     parallel = runtime.parallel
-    raw_groups = tuple(dict(getattr(runtime, "memory", ()) or ()).get("cache_page_groups") or ())
-    stage_map = layer_stage_map(model, parallel, runtime)
-    max_q = max((max(1, int(getattr(v, "q_len", 1) or 1)) for v in requests), default=1)
+    raw_groups = tuple(wire_mapping(value, "cache_page_group") for value in config_sequence(
+        runtime.memory.get("cache_page_groups", JsonNull.NULL), "cache_page_groups",
+    ))
+    stage_map = layer_stage_map(
+        model, parallel, runtime.pp_layer_partition.value_or(()),
+    )
+    max_q = max((max(1, int(v.q_len or 1)) for v in requests), default=1)
     comp_names = {
         plan.index: set(layer_cache_components(
             model, plan, parallel, runtime.max_model_len,
-            capacity_padded=False, runtime=runtime, query_tokens=max_q, phase=phase,
+            capacity_padded=False, runtime=Slot.of(runtime), query_tokens=Slot.of(max_q), phase=phase,
         ))
         for plan in model.layer_plans
     }
@@ -845,25 +934,25 @@ def _explicit_page_group_batch_footprint(
     boundary = [0.0] * stages
     seen_shared_pages: dict[tuple[str, int, int], set[int]] = {}
     shared_spans: dict[tuple[int, str, str, int, int], list[tuple[int, int, float]]] = {}
-    interleave = cp_interleave(runtime)
-    block_size = max(1, int(getattr(runtime, "kv_block_size", DEFAULT_INTERLEAVE) or DEFAULT_INTERLEAVE))
+    interleave = cp_interleave(Slot.of(runtime))
+    block_size = max(1, (runtime.kv_block_size or DEFAULT_INTERLEAVE))
     is_prefill = str(phase or "decode").strip().lower() == "prefill"
     has_aux = any(group.auxiliary for group in pages_obj.groups)
-    active_draft = _active_draft_kind(model, runtime)
+    active_draft = _active_draft_kind(model, Slot.of(runtime))
     draft_kind = "" if has_aux else active_draft
 
     for view in requests:
-        length = max(0, int(getattr(view, "kv_len", 0) or 0))
-        q_tok = 1 if is_prefill else max(1, int(getattr(view, "q_len", 1) or 1))
-        declared = max(0, min(int(getattr(view, "prefix_tokens", 0) or 0), length))
-        generation = _view_generation(view)
+        length = max(0, int(view.kv_len or 0))
+        q_tok = 1 if is_prefill else max(1, int(view.q_len or 1))
+        declared = max(0, min(int(view.prefix_tokens or 0), length))
+        generation = view.prefix_identity.generation
         p_key = (
-            canonical_prefix_cache_key("shared", getattr(view, "prefix_cache_key", ""))
-            if shared_mode else f"private:{getattr(view, 'request_id', '')}"
+            canonical_prefix_cache_key("shared", view.prefix_cache_key)
+            if shared_mode else f"private:{view.request_id}"
         )
         for group_idx, group in enumerate(pages_obj.groups):
             eff_len = (
-                _effective_draft_sequence_tokens(model, active_draft, length, runtime)
+                _effective_draft_sequence_tokens(model, active_draft, length, Slot.of(runtime))
                 if group.auxiliary else length
             )
             total_pages = group.pages(eff_len, runtime.max_model_len)
@@ -904,8 +993,8 @@ def _explicit_page_group_batch_footprint(
             ranges = cache_component_ranges(
                 model, plan, parallel, sequence_tokens=length,
                 prefix_tokens=declared if shared_mode else 0,
-                interleave=interleave, rank=None, capacity_padded=padded,
-                runtime=runtime, query_tokens=q_tok, block_size=block_size,
+                interleave=interleave, rank=EMPTY_SLOT, capacity_padded=padded,
+                runtime=Slot.of(runtime), query_tokens=Slot.of(q_tok), block_size=Slot.of(block_size),
                 generation=generation, phase=phase,
             )
             stage = int(stage_map[plan.index])
@@ -925,10 +1014,10 @@ def _explicit_page_group_batch_footprint(
                 if item.component in STATE_COMPONENTS:
                     state[stage] += float(item.valid_bytes)
         if draft_kind:
-            draft_seq = _effective_draft_sequence_tokens(model, draft_kind, length, runtime)
+            draft_seq = _effective_draft_sequence_tokens(model, draft_kind, length, Slot.of(runtime))
             values = draft_cache_components(
                 model, parallel, draft_kind=draft_kind, sequence_tokens=draft_seq,
-                runtime=runtime, capacity_padded=bool(padded), query_tokens=q_tok,
+                runtime=Slot.of(runtime), capacity_padded=bool(padded), query_tokens=Slot.of(q_tok),
                 phase=phase,
             )
             draft[-1] += float(values.get("draft_kv", 0.0))
@@ -953,7 +1042,7 @@ def _explicit_page_group_batch_footprint(
 
 
 def batch_cache_footprint(
-    case: Any, *, requests: Sequence[Any], replica: int, phase: str,
+    case: Case, *, requests: Sequence[RequestView], replica: int, phase: str,
     padded: bool,
 ) -> BatchCacheFootprint:
     """Physical batch footprint for one DP replica and phase."""
@@ -961,21 +1050,21 @@ def batch_cache_footprint(
     model, parallel = case.model, case.runtime.parallel
     stages = max(1, int(parallel.pp))
     runtime = case.runtime
-    layer_stages = _layer_stages(model, parallel, runtime)
-    shared_mode = getattr(runtime, "prefix_cache_mode", "private") == "shared"
-    if dict(model.metadata).get("cache_allocator") == "paired_sfa":
+    layer_stages = _layer_stages(model, parallel, Slot.of(runtime))
+    shared_mode = runtime.prefix_cache_mode == "shared"
+    if entry_value(model.metadata, "cache_allocator").value_or("") == "paired_sfa":
         return _paired_sfa_batch_footprint(
             case, requests=requests, phase=phase, padded=padded,
             layer_stages=layer_stages, stages=stages, shared_mode=shared_mode,
         )
-    if padded and dict(getattr(runtime, "memory", ()) or ()).get("cache_page_groups"):
+    if padded and runtime.memory.get("cache_page_groups"):
         return _explicit_page_group_batch_footprint(
             case, requests=requests, phase=phase, padded=padded,
             stages=stages, shared_mode=shared_mode,
         )
-    block_size = max(1, int(getattr(runtime, "kv_block_size", DEFAULT_INTERLEAVE) or DEFAULT_INTERLEAVE))
-    interleave = cp_interleave(runtime)
-    draft_kind = _active_draft_kind(model, runtime)
+    block_size = max(1, (runtime.kv_block_size or DEFAULT_INTERLEAVE))
+    interleave = cp_interleave(Slot.of(runtime))
+    draft_kind = _active_draft_kind(model, Slot.of(runtime))
     if padded and requests:
         from mindie_agent.sim.catalog.cache_pools import (
             REGIME_UNIFORM_INDEPENDENT,
@@ -983,8 +1072,8 @@ def batch_cache_footprint(
         )
         eff_draft = draft_kind if str(phase) == "decode" else ""
         contract = resolve_pool_allocator_contract(
-            model, parallel, block_size=block_size, runtime=runtime,
-            draft_kind=eff_draft, phase=phase,
+            model, parallel, block_size=Slot.of(block_size), runtime=Slot.of(runtime),
+            draft_kind=Slot.of(eff_draft), phase=phase,
         )
         if contract.pool_regime != REGIME_UNIFORM_INDEPENDENT:
             return _hybrid_batch_footprint(
@@ -999,22 +1088,22 @@ def batch_cache_footprint(
     boundary = [0.0] * stages
     is_prefill = str(phase or "decode").strip().lower() == "prefill"
     for view in requests:
-        length = int(getattr(view, "kv_len", 0) or 0)
-        q_tok = 1 if is_prefill else max(1, int(getattr(view, "q_len", 1) or 1))
-        declared_prefix = max(0, min(int(getattr(view, "prefix_tokens", 0) or 0), length))
+        length = int(view.kv_len or 0)
+        q_tok = 1 if is_prefill else max(1, int(view.q_len or 1))
+        declared_prefix = max(0, min(int(view.prefix_tokens or 0), length))
         if shared_mode:
             from mindie_agent.sim.schema.runtime_features import canonical_prefix_cache_key
             key = canonical_prefix_cache_key(
-                "shared", getattr(view, "prefix_cache_key", ""))
+                "shared", view.prefix_cache_key)
         else:
-            key = f"private:{getattr(view, 'request_id', '')}"
-        generation = _view_generation(view)
+            key = f"private:{view.request_id}"
+        generation = view.prefix_identity.generation
         for layer in model.layer_plans:
             ranges = cache_component_ranges(
                 model, layer, parallel, sequence_tokens=length,
                 prefix_tokens=declared_prefix, interleave=interleave,
-                block_size=block_size, rank=None, capacity_padded=bool(padded),
-                runtime=runtime, query_tokens=q_tok, generation=generation,
+                block_size=Slot.of(block_size), rank=EMPTY_SLOT, capacity_padded=bool(padded),
+                runtime=Slot.of(runtime), query_tokens=Slot.of(q_tok), generation=generation,
                 phase=phase,
             )
             stage = layer_stages[int(layer.index)]
@@ -1031,11 +1120,11 @@ def batch_cache_footprint(
                     0.0, float(item.allocated_bytes) - float(item.valid_bytes))
                 if item.component in STATE_COMPONENTS:
                     state[stage] += float(item.valid_bytes)
-        if draft_kind and (str(phase) == "decode" or bool(getattr(view, "draft_prepare", False))):
-            draft_seq = _effective_draft_sequence_tokens(model, draft_kind, length, runtime)
+        if draft_kind and (str(phase) == "decode" or bool(view.draft_prepare)):
+            draft_seq = _effective_draft_sequence_tokens(model, draft_kind, length, Slot.of(runtime))
             values = draft_cache_components(
                 model, parallel, draft_kind=draft_kind, sequence_tokens=draft_seq,
-                runtime=runtime, capacity_padded=bool(padded), query_tokens=q_tok,
+                runtime=Slot.of(runtime), capacity_padded=bool(padded), query_tokens=Slot.of(q_tok),
                 phase=phase)
             draft[-1] += float(values.get("draft_kv", 0.0))
             state[-1] += float(values.get("draft_state", 0.0))

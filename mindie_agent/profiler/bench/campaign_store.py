@@ -50,7 +50,8 @@ from pathlib import Path
 from typing import Any
 
 from mindie_agent.contracts.digest import canonical_bytes, canonical_sha256
-from mindie_agent.core.io import atomic_write_text, read_text_utf8, sha256_file
+from mindie_agent.contracts.matrix import BENCH_PLAN_SCHEMA
+from mindie_agent.core.io import atomic_write_text, read_text_utf8_sig, sha256_file
 from mindie_agent.profiler.sources.events import ProfilerUsageError
 from mindie_agent.profiler.sources.storage_locks import exclusive_lock
 
@@ -62,10 +63,11 @@ from .env_fingerprint import (
     is_live_clock_source,
     validate_clock_band,
 )
+from .operators_common import require_declared_dtype
 from .profiles import profile_section
 from .qualify import require_silicon
 
-PLAN_V2_SCHEMA = "mindie-bench-plan/2"
+PLAN_V2_SCHEMA = BENCH_PLAN_SCHEMA
 CAMPAIGN_SCHEMA = "mindie-bench-campaign/1"
 BUCKET_INDEX_SCHEMA = "mindie-bench-bucket-index/1"
 CAMPAIGN_INDEX_SCHEMA = "mindie-bench-campaign-index/1"
@@ -373,7 +375,7 @@ def synthesize_canonical_key_from_v1_case(
         kind = "collective"
     else:
         kind = "operator"
-    dtype = str(primary.get("dtype") or case.get("dtype") or "bf16")
+    dtype = require_declared_dtype(primary if "dtype" in primary else case)
     layout = str(primary.get("layout") or shape.get("layout") or case.get("layout") or "ND")
     block_size = shape.get("block_size")
     group_ranks = case.get("group_ranks") or case.get("participants")
@@ -492,7 +494,7 @@ def load_training_manifest_freeze(
     else:
         path = Path(training_manifest)
         try:
-            payload = json.loads(read_text_utf8(path))
+            payload = json.loads(read_text_utf8_sig(path))
         except TimeoutError:
             raise
         except (OSError, ValueError) as exc:
@@ -532,8 +534,11 @@ class CampaignStore:
         self.root = Path(campaign_dir)
         self._lock_timeout_s = lock_timeout_s
         self.buckets_dir = self.root / "buckets"
-        self.root.mkdir(parents=True, exist_ok=True)
-        self.buckets_dir.mkdir(parents=True, exist_ok=True)
+        for path in (self.root, *self.root.parents):
+            if path.exists() or path.is_symlink():
+                if not path.is_dir():
+                    raise ProfilerUsageError(f"bench_campaign_not_directory: {path}")
+                break
 
     def bucket_dir(self, env_fingerprint_id: str) -> Path:
         return self.buckets_dir / str(env_fingerprint_id)
@@ -608,7 +613,7 @@ class CampaignStore:
                 raise ProfilerUsageError("bench_campaign_lock_unavailable")
             if index_path.exists():
                 try:
-                    catalog = json.loads(read_text_utf8(index_path))
+                    catalog = json.loads(read_text_utf8_sig(index_path))
                 except TimeoutError:
                     raise
                 except (OSError, ValueError):
@@ -644,7 +649,7 @@ class CampaignStore:
                 "entries": {},
             }
         try:
-            payload = json.loads(read_text_utf8(index_path))
+            payload = json.loads(read_text_utf8_sig(index_path))
         except TimeoutError:
             raise
         except (OSError, ValueError) as exc:
@@ -659,7 +664,7 @@ class CampaignStore:
         if not env_path.is_file():
             raise ProfilerUsageError(f"bench_bucket_not_found: {env_fingerprint_id}")
         try:
-            return dict(json.loads(read_text_utf8(env_path)))
+            return dict(json.loads(read_text_utf8_sig(env_path)))
         except TimeoutError:
             raise
         except (OSError, ValueError) as exc:

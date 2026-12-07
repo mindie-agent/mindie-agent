@@ -22,7 +22,7 @@ provenance:
   source_locator: vllm-project/vllm-ascend@175ef4d49c2072f9233619636f0309f4f88b4e2c:vllm_ascend/device/hardware_profile.py
   source_type: hardware_profile_specification
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L1
 title: Ascend SoC generation hardware profiles (A2/A3/A5/310P), vector-core scaling,
@@ -57,7 +57,7 @@ Applies to all `vllm-ascend` workloads executing on Atlas A2 (`Ascend910B1`..`As
 
 1. **SoC capability and dtype matrix (`vllm_ascend/device/hardware_profile.py`, `vllm_ascend/device/hardware.py`):**
    - **Atlas A2 (`Ascend910B`) and Atlas A3 (`Ascend910_93`):** Support `float16` and `bfloat16` compute, `HCCL` collectives, `ACLGraph` (`PIECEWISE` and `FULL_DECODE_ONLY`), `npugraph_ex` TorchAir FX fusion, and Triton Ascend vector-core kernels. A2/A3 vector-core counts are queried dynamically via `get_vectorcore_num()` (typically 48 vector cores on 910B1/B2/93, 40 on 910B3, 32 on 910B4).
-   - **Ascend 950 (`A5`):** Uses `DeviceOperatorA5` (`vllm_ascend/device/device_op.py`) with dedicated A5 operator bindings (`torch.ops._C_ascend.indexer_Select_...`, `float8_e4m3fn` indexer cache with `float32` scale, `float32` compressor `RMSNorm` weights, and UB/URMA device mounts `/dev/ummu`, `/dev/uburma`). Never dispatch A2/A3-specific `wkv`/`wgate` quantized compressor paths or TP-sharded index decode on `A5` when the kernel contract requires replicated index-K cache.
+   - **Ascend 950 (`A5`):** Selects `A5DeviceAdaptor` (`vllm_ascend/device/device_op.py`) with dedicated A5 operator bindings (`torch.ops._C_ascend.npu_quant_lightning_indexer_v2` via `indexer_select_dcp_candidates` and `torch.ops._C_ascend.npu_quant_lightning_indexer_local_candidates` via `indexer_select_local_candidates`, `float8_e4m3fn` indexer cache with `float32` scale, `float32` compressor `RMSNorm` weights, and UB/URMA device mounts `/dev/ummu`, `/dev/uburma`). Never dispatch A2/A3-specific `wkv`/`wgate` quantized compressor paths or TP-sharded index decode on `A5` when the kernel contract requires replicated index-K cache.
    - **Atlas 300I DUO (`Ascend310P`):** Supports `float16` only (`bfloat16` is unsupported in hardware). Inter-card communication uses `Gloo` (`init_device_distributed_environment` sets backend `"gloo"` on 310P) rather than HCCL. `weight_nz_mode` is forced to `FRACTAL_NZ` (`enable_weight_nz_layout`) for linear/MoE/attention weights, and Triton packages (`triton`, `triton-ascend`) must not be active on 310P.
 2. **Hardware profile dispatch (`HardwareProfile`):**
    - All SoC-dependent thresholds (default `block_size`, `max_capture_size`, `flashcomm` support, `mla_pa` support, and `DeviceOperator` class selection) must be resolved through `get_ascend_device_type()` and `HardwareProfile` rather than hardcoded chip-name substrings.

@@ -20,18 +20,23 @@ from __future__ import annotations
 
 import weakref
 from collections import OrderedDict
-from collections.abc import Hashable
+from collections.abc import Hashable, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from .engine_state import (
+    EngineStaticKey,
     _clear_engine_state_caches,
     _engine_static_key,
     _freeze_engine_dynamic,
     _freeze_engine_static,
 )
 from .snapshots import (
-    PeriodicContractError,
     _TEMPLATE_REPR_LIMIT,
+    FrozenNode,
+    PeriodicContractError,
+    StructuralTuple,
     _check_canonical_snapshot,
     _check_structural,
     _freeze_snapshot,
@@ -42,7 +47,6 @@ from .snapshots import (
     _structural_equal,
 )
 
-
 # Bounded process-local structural template cache.  Old generations are evicted;
 # the cache never grows with observation history.  Exact template equality is
 # required even on a fingerprint hit.
@@ -52,7 +56,7 @@ _DEFAULT_INTERNER_LIMIT = 64
 # whole 24/48 MiB host scope is available to one cache.
 _DEFAULT_INTERNER_BYTES = 8 * 1024 * 1024
 _TEMPLATE_OVERHEAD = 256
-_STATE_METRICS = {
+_METRIC_DEFAULTS = MappingProxyType({
     "canonical_frames": 0,
     "raw_frames": 0,
     "template_validations": 0,
@@ -65,19 +69,27 @@ _STATE_METRICS = {
     "dynamic_validations": 0,
     "dynamic_nodes": 0,
     "raw_nodes": 0,
-}
+})
+_STATE_METRICS: ContextVar[dict[str, int] | None] = ContextVar("interner_metrics", default=None)
 _STATE_VERSION = 0
 
 
 def reset_metrics() -> None:
-    """Reset process-local structural validation counters (diagnostics only)."""
-    for key in _STATE_METRICS:
-        _STATE_METRICS[key] = 0
+    """Start a fresh set of structural validation counters in this context."""
+    _STATE_METRICS.set(dict(_METRIC_DEFAULTS))
 
 
-def metrics() -> dict:
+def _state_metrics() -> dict[str, int]:
+    current = _STATE_METRICS.get()
+    if current is None:
+        current = dict(_METRIC_DEFAULTS)
+        _STATE_METRICS.set(current)
+    return current
+
+
+def metrics() -> dict[str, int]:
     """Return a copy of the structural validation counters."""
-    return dict(_STATE_METRICS)
+    return dict(_state_metrics())
 
 
 def _next_state_version() -> int:
@@ -86,13 +98,24 @@ def _next_state_version() -> int:
     return _STATE_VERSION
 
 
-def _template_cost(template: tuple, template_repr: str) -> int:
+def _template_cost(template: StructuralTuple, template_repr: str) -> int:
     """Admission cost for one cached template (tree + index/reference bookkeeping)."""
     return _measure_retained(template) + len(template_repr) + _TEMPLATE_OVERHEAD
 
 
 @dataclass(frozen=True)
-class TemplateRef:
+class _TemplateRefFields:
+    template_id: int
+    generation: Hashable
+    fingerprint: int
+    template: StructuralTuple
+    template_repr: str = ""
+    nodes: int = 0
+    retained_bytes: int = 0
+
+
+@dataclass(frozen=True)
+class TemplateRef(_TemplateRefFields):
     """Immutable validated invariant snapshot with a generation-scoped id.
 
     ``template`` is a deep-frozen typed canonical tree (lists become tagged
@@ -104,40 +127,33 @@ class TemplateRef:
     ``from_validated`` accepts only an already canonical internal tree.
     """
 
-    template_id: int
-    generation: Hashable
-    fingerprint: int
-    template: tuple
-    template_repr: str = ""
-    nodes: int = 0
-    retained_bytes: int = 0
-
     def __post_init__(self) -> None:
-        _require_int("template_id", self.template_id, minimum=1)
-        if not isinstance(self.generation, (int, str)) or isinstance(
-                self.generation, bool):
+        template_id = self.template_id
+        generation = self.generation
+        fingerprint = self.fingerprint
+        template = self.template
+        template_repr = self.template_repr
+        _require_int("template_id", template_id, minimum=1)
+        if not isinstance(generation, (int, str)) or isinstance(generation, bool):
             raise PeriodicContractError(
-                f"periodic_template_generation_invalid:{self.generation!r}")
-        if not _is_int(self.fingerprint):
+                f"periodic_template_generation_invalid:{generation!r}")
+        if not _is_int(fingerprint):
             raise PeriodicContractError(
-                f"periodic_template_fingerprint_invalid:{self.fingerprint!r}")
-        if not isinstance(self.template, tuple):
+                f"periodic_template_fingerprint_invalid:{fingerprint!r}")
+        if not isinstance(template, tuple):
             raise PeriodicContractError("periodic_template_must_be_tuple")
-        if not isinstance(self.template_repr, str):
+        if not isinstance(template_repr, str):
             raise PeriodicContractError("periodic_template_repr_invalid")
         counter = [0]
-        _check_structural(self.template, path="template", counter=counter)
-        representation = (
-            self.template_repr[:_TEMPLATE_REPR_LIMIT]
-            if self.template_repr else "")
-        snapshot = _freeze_snapshot(self.template, path="template")
-        object.__setattr__(self, "template", snapshot)
-        object.__setattr__(self, "template_repr", representation)
-        object.__setattr__(self, "nodes", counter[0])
-        object.__setattr__(
-            self, "retained_bytes", _template_cost(snapshot, representation))
-        _STATE_METRICS["template_validations"] += 1
-        _STATE_METRICS["template_nodes"] += counter[0]
+        _check_structural(template, path="template", counter=counter)
+        representation = template_repr[:_TEMPLATE_REPR_LIMIT] if template_repr else ""
+        snapshot = _freeze_snapshot(template, path="template")
+        _TemplateRefFields.__init__(
+            self, template_id, generation, fingerprint, snapshot, representation,
+            counter[0], _template_cost(snapshot, representation),
+        )
+        _state_metrics()["template_validations"] += 1
+        _state_metrics()["template_nodes"] += counter[0]
 
     @classmethod
     def from_validated(
@@ -145,11 +161,11 @@ class TemplateRef:
         template_id: int,
         generation: Hashable,
         fingerprint: int,
-        template: tuple,
+        template: StructuralTuple,
         template_repr: str,
         nodes: int,
         retained_bytes: int | None = None,
-    ) -> "TemplateRef":
+    ) -> TemplateRef:
         """Build a ref from an internal, already canonical snapshot only."""
         _require_int("template_id", template_id, minimum=1)
         if not isinstance(generation, (int, str)) or isinstance(generation, bool):
@@ -176,15 +192,12 @@ class TemplateRef:
                     "periodic_template_retained_bytes_mismatch")
         retained_bytes = computed_bytes
         obj = object.__new__(cls)
-        object.__setattr__(obj, "template_id", template_id)
-        object.__setattr__(obj, "generation", generation)
-        object.__setattr__(obj, "fingerprint", fingerprint)
-        object.__setattr__(obj, "template", template)
-        object.__setattr__(obj, "template_repr", template_repr)
-        object.__setattr__(obj, "nodes", nodes)
-        object.__setattr__(obj, "retained_bytes", retained_bytes)
-        _STATE_METRICS["template_validations"] += 1
-        _STATE_METRICS["template_nodes"] += nodes
+        _TemplateRefFields.__init__(
+            obj, template_id, generation, fingerprint, template, template_repr,
+            nodes, retained_bytes,
+        )
+        _state_metrics()["template_validations"] += 1
+        _state_metrics()["template_nodes"] += nodes
         return obj
 
     @classmethod
@@ -193,10 +206,10 @@ class TemplateRef:
         template_id: int,
         generation: Hashable,
         fingerprint: int,
-        snapshot: tuple,
+        snapshot: FrozenNode,
         nodes: int,
         measured_bytes: int | None = None,
-    ) -> "TemplateRef":
+    ) -> TemplateRef:
         """Build a ref directly from an internal ``_freeze_snapshot`` result."""
         retained_bytes = (
             _template_cost(snapshot, "")
@@ -204,15 +217,11 @@ class TemplateRef:
             else measured_bytes + _TEMPLATE_OVERHEAD
         )
         obj = object.__new__(cls)
-        object.__setattr__(obj, "template_id", template_id)
-        object.__setattr__(obj, "generation", generation)
-        object.__setattr__(obj, "fingerprint", fingerprint)
-        object.__setattr__(obj, "template", snapshot)
-        object.__setattr__(obj, "template_repr", "")
-        object.__setattr__(obj, "nodes", nodes)
-        object.__setattr__(obj, "retained_bytes", retained_bytes)
-        _STATE_METRICS["template_validations"] += 1
-        _STATE_METRICS["template_nodes"] += nodes
+        _TemplateRefFields.__init__(
+            obj, template_id, generation, fingerprint, snapshot, "", nodes, retained_bytes,
+        )
+        _state_metrics()["template_validations"] += 1
+        _state_metrics()["template_nodes"] += nodes
         return obj
 
 
@@ -239,14 +248,14 @@ class StateInterner:
         self.retained_bytes_limit = _require_int(
             "interner_retained_bytes_limit", retained_bytes_limit, minimum=1)
         self._buckets: dict[int, list[TemplateRef]] = {}
-        self._engine_buckets: dict[int, list[tuple[tuple, TemplateRef]]] = {}
+        self._engine_buckets: dict[int, list[tuple[EngineStaticKey, TemplateRef]]] = {}
         self._refs: dict[int, TemplateRef] = {}
         self._entry_bytes: dict[int, int] = {}
         self._order: OrderedDict[int, None] = OrderedDict()
         self._next_id = 1
         self._generation: Hashable | None = None
         self._retained_bytes = 0
-        self._live: weakref.WeakSet = weakref.WeakSet()
+        self._live: weakref.WeakSet[TemplateRef] = weakref.WeakSet()
         self.hits = 0
         self.misses = 0
         self.evictions = 0
@@ -316,7 +325,7 @@ class StateInterner:
 
     def intern(
         self,
-        template: tuple,
+        template: StructuralTuple,
         *,
         generation: Hashable = 0,
         fingerprint: int | None = None,
@@ -339,27 +348,25 @@ class StateInterner:
             raise PeriodicContractError(
                 f"periodic_intern_fingerprint_invalid:{fingerprint!r}")
         probes = 0
-        for ref in self._buckets.get(fingerprint, ()):
+        bucket: Sequence[TemplateRef] = self._buckets.get(fingerprint) or ()
+        for ref in bucket:
             probes += 1
             if ref.generation == generation and ref.template == snapshot:
-                _STATE_METRICS["template_hits"] += 1
-                _STATE_METRICS["template_hit_nodes"] += counter[0]
-                _STATE_METRICS["template_probes"] += probes
+                _state_metrics()["template_hits"] += 1
+                _state_metrics()["template_hit_nodes"] += counter[0]
+                _state_metrics()["template_probes"] += probes
                 self.hits += 1
                 self._touch(ref)
                 return ref
-        _STATE_METRICS["template_probes"] += probes
+        _state_metrics()["template_probes"] += probes
         self.misses += 1
-        _STATE_METRICS["template_builds"] += 1
-        _STATE_METRICS["template_build_nodes"] += counter[0]
+        _state_metrics()["template_builds"] += 1
+        _state_metrics()["template_build_nodes"] += counter[0]
         ref = TemplateRef.from_validated(
             self._next_id, generation, fingerprint, snapshot,
             "", counter[0])
         self._next_id += 1
-        try:
-            self._live.add(ref)
-        except TypeError:  # pragma: no cover - refs are weakref-able
-            pass
+        self._live.add(ref)
         if ref.retained_bytes > self.retained_bytes_limit:
             # A single item cannot be retained without exceeding the caller's
             # remaining byte budget.  It is still a valid live ref; it is just
@@ -378,7 +385,7 @@ class StateInterner:
 
     def intern_engine_static(
         self,
-        static: tuple,
+        static: StructuralTuple,
         *,
         generation: Hashable = 0,
     ) -> TemplateRef:
@@ -400,30 +407,28 @@ class StateInterner:
         key = _engine_static_key(static, counter)
         fingerprint = hash(key)
         probes = 0
-        for entry_key, ref in self._engine_buckets.get(fingerprint, ()):
+        bucket: Sequence[tuple[EngineStaticKey, TemplateRef]] = self._engine_buckets.get(fingerprint) or ()
+        for entry_key, ref in bucket:
             probes += 1
             if ref.generation == generation and entry_key == key:
-                _STATE_METRICS["template_hits"] += 1
-                _STATE_METRICS["template_hit_nodes"] += counter[0]
-                _STATE_METRICS["template_probes"] += probes
+                _state_metrics()["template_hits"] += 1
+                _state_metrics()["template_hit_nodes"] += counter[0]
+                _state_metrics()["template_probes"] += probes
                 self.hits += 1
                 self._touch(ref)
                 return ref
-        _STATE_METRICS["template_probes"] += probes
+        _state_metrics()["template_probes"] += probes
         self.misses += 1
         build_counter = [0]
         snapshot, measured_bytes, seen = _freeze_engine_static(static, build_counter)
-        _STATE_METRICS["template_builds"] += 1
-        _STATE_METRICS["template_build_nodes"] += build_counter[0]
+        _state_metrics()["template_builds"] += 1
+        _state_metrics()["template_build_nodes"] += build_counter[0]
         ref = TemplateRef._from_internal_frozen(
             self._next_id, generation, fingerprint, snapshot, build_counter[0],
             measured_bytes=measured_bytes,
         )
         self._next_id += 1
-        try:
-            self._live.add(ref)
-        except TypeError:  # pragma: no cover - refs are weakref-able
-            pass
+        self._live.add(ref)
         # Account for both the frozen template and the retained lookup key.
         admitted_bytes = ref.retained_bytes + _measure_retained(key, seen=seen)
         if admitted_bytes > self.retained_bytes_limit:
@@ -440,7 +445,7 @@ class StateInterner:
         self._evict_oldest()
         return ref
 
-    def stats(self) -> dict:
+    def stats(self) -> dict[str, int]:
         live = [ref for ref in self._live if ref is not None]
         return {
             "templates": self.templates,
@@ -459,7 +464,18 @@ class StateInterner:
 
 
 @dataclass(frozen=True)
-class CanonicalState:
+class _CanonicalStateFields:
+    template: TemplateRef
+    dynamic: FrozenNode
+    version: int = 0
+    origin: str = "trusted"
+    dynamic_fingerprint: int | None = None
+    nodes: int = 0
+    retained_bytes: int = 0
+
+
+@dataclass(frozen=True, init=False)
+class CanonicalState(_CanonicalStateFields):
     """Validated invariant template plus only the changed dynamic residue.
 
     ``template`` is already validated and interned; ``dynamic`` is validated
@@ -474,39 +490,38 @@ class CanonicalState:
     by ``_measure_retained`` at admission time.
     """
 
-    template: TemplateRef
-    dynamic: tuple
-    version: int = 0
-    origin: str = "trusted"
-    dynamic_fingerprint: int | None = None
-    nodes: int = 0
-    retained_bytes: int = 0
-
-    def __post_init__(self) -> None:
-        if not isinstance(self.template, TemplateRef):
+    def __init__(
+        self,
+        template: TemplateRef,
+        dynamic: StructuralTuple,
+        version: int = 0,
+        origin: str = "trusted",
+        dynamic_fingerprint: int | None = None,
+        nodes: int = 0,
+        retained_bytes: int = 0,
+    ) -> None:
+        if not isinstance(template, TemplateRef):
             raise PeriodicContractError("periodic_canonical_template_invalid")
-        if not isinstance(self.dynamic, tuple):
+        if not isinstance(dynamic, tuple):
             raise PeriodicContractError("periodic_canonical_dynamic_must_be_tuple")
         counter = [0]
-        sizes = [0] if self.origin == "engine" else None
-        if self.origin == "engine":
-            snapshot = _freeze_engine_dynamic(self.dynamic, counter, sizes)
+        snapshot: FrozenNode
+        if origin == "engine":
+            sizes = [0]
+            snapshot = _freeze_engine_dynamic(dynamic, counter, sizes)
+            retained_bytes = sizes[0]
         else:
-            _check_structural(self.dynamic, path="dynamic", counter=counter)
+            _check_structural(dynamic, path="dynamic", counter=counter)
             # Own the observed value: a later caller mutation of a shared
             # list/dict must not rewrite this historical frontier.
-            snapshot = _freeze_snapshot(
-                self.dynamic, path="dynamic", counter=counter)
-        object.__setattr__(self, "dynamic", snapshot)
-        object.__setattr__(self, "dynamic_fingerprint", hash(snapshot))
-        object.__setattr__(self, "nodes", counter[0])
-        if sizes is not None:
-            object.__setattr__(self, "retained_bytes", int(sizes[0]))
-        _require_int("canonical_version", self.version)
-        if self.origin not in {"engine", "trusted", "external"}:
-            raise PeriodicContractError(f"periodic_canonical_origin_invalid:{self.origin!r}")
-        _STATE_METRICS["dynamic_validations"] += 1
-        _STATE_METRICS["dynamic_nodes"] += counter[0]
+            snapshot = _freeze_snapshot(dynamic, path="dynamic", counter=counter)
+        fingerprint = hash(snapshot)
+        _require_int("canonical_version", version)
+        if origin not in {"engine", "trusted", "external"}:
+            raise PeriodicContractError(f"periodic_canonical_origin_invalid:{origin!r}")
+        super().__init__(template, snapshot, version, origin, fingerprint, counter[0], retained_bytes)
+        _state_metrics()["dynamic_validations"] += 1
+        _state_metrics()["dynamic_nodes"] += counter[0]
 
 
 _DEFAULT_INTERNER = StateInterner(
@@ -527,20 +542,15 @@ _ENGINE_TASK_DYNAMIC_ARITY = 4
 
 
 def _frozen_scalar_close(
-    left: tuple,
-    right: tuple,
+    left: FrozenNode,
+    right: FrozenNode,
     *,
     clock_scale: float = 0.0,
     rel_tol: float = 0.0,
 ) -> bool:
     if left == right:
         return True
-    if (
-        len(left) == 2
-        and len(right) == 2
-        and left[0] == "float"
-        and right[0] == "float"
-    ):
+    if left[0] == "float" and right[0] == "float":
         return _numeric_close(
             left[1], right[1], clock_scale=clock_scale, rel_tol=rel_tol,
         )
@@ -548,19 +558,14 @@ def _frozen_scalar_close(
 
 
 def _engine_dynamic_close(
-    first: tuple,
-    second: tuple,
+    first: FrozenNode,
+    second: FrozenNode,
     *,
     clock_scale: float,
     span: float,
 ) -> bool:
     """Compare frozen ``origin=='engine'`` dynamic trees allowing clock-scale ULP jitter."""
-    if (
-        len(first) != 2
-        or len(second) != 2
-        or first[0] != "tuple"
-        or second[0] != "tuple"
-    ):
+    if first[0] != "tuple" or second[0] != "tuple":
         return False
     f_body, s_body = first[1], second[1]
     if len(f_body) != _ENGINE_DYNAMIC_ARITY or len(s_body) != _ENGINE_DYNAMIC_ARITY:
@@ -573,9 +578,11 @@ def _engine_dynamic_close(
     if f_tasks != s_tasks:
         if f_tasks[0] != "tuple" or s_tasks[0] != "tuple" or len(f_tasks[1]) != len(s_tasks[1]):
             return False
-        for ft, st in zip(f_tasks[1], s_tasks[1]):
+        for ft, st in zip(f_tasks[1], s_tasks[1], strict=True):
             if ft == st:
                 continue
+            if ft[0] != "tuple" or st[0] != "tuple":
+                return False
             f_fields, s_fields = ft[1], st[1]
             if (
                 len(f_fields) != _ENGINE_TASK_DYNAMIC_ARITY
@@ -596,9 +603,11 @@ def _engine_dynamic_close(
     if f_rel != s_rel:
         if f_rel[0] != "tuple" or s_rel[0] != "tuple" or len(f_rel[1]) != len(s_rel[1]):
             return False
-        for fe, se in zip(f_rel[1], s_rel[1]):
+        for fe, se in zip(f_rel[1], s_rel[1], strict=True):
             if fe == se:
                 continue
+            if fe[0] not in ("tuple", "list", "set", "frozenset") or se[0] not in ("tuple", "list", "set", "frozenset"):
+                return False
             if len(fe[1]) != 2 or len(se[1]) != 2 or fe[1][1] != se[1][1]:
                 return False
             if not _frozen_scalar_close(fe[1][0], se[1][0], clock_scale=clock_scale):

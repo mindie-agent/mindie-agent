@@ -26,7 +26,7 @@ provenance:
   source_locator: cann/cann-recipes-infer@3c9266727c2a25bd17d503ad37d189a134ff364b:docs/models/qwen3_5/qwen3_5_moe_optimization.md
   source_type: code
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 summary: 'Unified optimization recipe for the Qwen family on Ascend NPU: Qwen Dense
   fused QKV/SwiGLU/aclgraph, Qwen3-MoE and Qwen3.5-MoE EP+GMM pipelines, and SGLang
@@ -61,7 +61,7 @@ triggers:
 2. **Core Operator Replacements**:
    - Per-head `q_norm` / `k_norm` (in Qwen3) + RoPE via `torch_npu.npu_rms_norm` and `torch_npu.npu_rotary_mul` (or `npu_apply_rotary_pos_emb`).
    - Residual + norm via `torch_npu.npu_add_rms_norm`.
-   - Static Paged/Contiguous KV Cache updated in-place via `torch_npu.scatter_update_` and evaluated with `torch_npu.npu_fused_infer_attention_score` (`FIA`).
+   - Static contiguous KV caches are updated in-place via `torch_npu.scatter_update_` (axis-indexed), while vLLM-Ascend paged slot-mapped KV caches route through `DeviceOperator.reshape_and_cache` (`vllm_ascend/device/device_op.py`, selecting `torch_npu.npu_scatter_pa_kv_cache` / layout-matched paged scatter on A2/A3/A5), and evaluated with `torch_npu.npu_fused_infer_attention_score` (`FIA`).
 
 ## 2. Qwen3-MoE & Qwen3.5-MoE Optimization (`qwen3_moe` & `qwen3_5_moe`)
 

@@ -8,8 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Public entry points for declared operator graphs and evaluated receipts."""
+"""Public entry point for declared operator graphs."""
 from ..prediction.structure_graph import build_structure_graph as export_op_structure
-from .receipt import export_evaluated_structure as export_evaluated_structure
 
-__all__ = ["export_evaluated_structure", "export_op_structure"]
+__all__ = ["export_op_structure"]

@@ -12,9 +12,11 @@
 
 from __future__ import annotations
 
+import json
+import shlex
 import sys
+import textwrap
 from pathlib import Path
-from typing import Any
 
 import pytest
 from mindie_agent.coord.api import LeaseRequest, MachineRecord
@@ -40,17 +42,86 @@ from mindie_agent.remote.api import (
     LeaseAttachment,
     RemoteError,
     RemoteJobRequest,
-    RpcResponse,
-    TargetSpec,
-    UncertainSubmissionError,
 )
 from mindie_agent.remote.ops_exec import _serialize_lease_attachment
-from mindie_agent.remote.ssh_pool import get_rpc_pool
 from mindie_agent.remote.target import machines_json_path
-from tests.remote.test_remote_ops import isolated_env as isolated_env
-from tests.remote.test_remote_ops import loopback_ssh as loopback_ssh
 
 LOOPBACK_HOST = "asc-custom"
+
+
+def install_rpc_ssh_relay(
+    ssh: Path, journal: Path, op: str, *, response_delay_s: float | None = None,
+) -> None:
+    """Relay serial RPCs to the real worker, then delay or drop one successful response."""
+    relay = ssh.with_name("rpc_ssh_relay.py")
+    relay.write_text(textwrap.dedent("""\
+        import json
+        import sys
+        import time
+        from pathlib import Path
+
+        repo_root, journal_path, observed_op, delay, command = sys.argv[1:]
+        sys.path.insert(0, repo_root)
+        from mindie_agent.core.process import SpawnSpec, spawn_owned
+        from mindie_agent.remote.api import RpcStreamType
+        from mindie_agent.remote.ssh_pool import decode_frame_from_stream, decode_frame_payload, encode_frame
+
+        client_in, client_out = sys.stdin.buffer, sys.stdout.buffer
+        journal = Path(journal_path)
+
+        def forward(stream, data):
+            stream.write(data)
+            stream.flush()
+
+        with spawn_owned(SpawnSpec(
+            argv=("/bin/sh", "-c", command), stderr_pipe=False,
+            start_new_session=False, kill_tree=False,
+        )) as worker:
+            # The worker's streamed bootstrap precedes the first MDRP frame.
+            if "src=zlib.decompress(rx(n))" in command:
+                size = client_in.read(4)
+                forward(worker.stdin, size + client_in.read(int.from_bytes(size, "big")))
+            forward(client_out, encode_frame(decode_frame_from_stream(worker.stdout)))
+            while True:
+                try:
+                    request = decode_frame_from_stream(client_in)
+                except EOFError:
+                    break
+                forward(worker.stdin, encode_frame(request))
+                if request.stream_type != RpcStreamType.RPC_REQ:
+                    continue
+                call, _ = decode_frame_payload(request)
+                response = decode_frame_from_stream(worker.stdout)
+                while response.req_id != request.req_id:
+                    forward(client_out, encode_frame(response))
+                    response = decode_frame_from_stream(worker.stdout)
+                body, _ = decode_frame_payload(response)
+                if call["op"] == observed_op and body["ok"] and not journal.exists():
+                    params = call["params"]
+                    journal.write_text(json.dumps({
+                        "job_id": params["job_id"],
+                        "yield_ms": params.get("yield_ms"),
+                        "timeout_ms": params.get("timeout_ms"),
+                    }), encoding="utf-8")
+                    if delay == "drop":
+                        continue
+                    time.sleep(float(delay))
+                forward(client_out, encode_frame(response))
+    """), encoding="utf-8")
+    relay_argv = shlex.join((
+        sys.executable, str(relay), str(Path(__file__).resolve().parents[2]), str(journal), op,
+        "drop" if response_delay_s is None else str(response_delay_s),
+    ))
+    ssh.write_text(
+        '#!/bin/sh\nfor arg do command=$arg; done\n'
+        'case "$command" in\n'
+        f'    *" -I -u -c "*) exec {relay_argv} "$command" ;;\n'
+        '    *) exec /bin/sh -c "$command" ;;\n'
+        'esac\n',
+        encoding="utf-8",
+    )
+
+
 _FOUR_CARD_A2_SMI = """\
 +------------------------------------------------------------------------------------------------+
 | NPU   Name                | Health        | Power(W)    Temp(C)           Hugepages-Usage(page)|
@@ -249,27 +320,21 @@ def test_auto_lease_rolls_back_after_failed_remote_preflight(
 
 
 @pytest.mark.tier1
+@pytest.mark.case_timeout(45)
 def test_auto_lease_preserves_active_lease_when_go_ack_is_lost(
-    tmp_path: Path, loopback_host_queue: HostQueueClient, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, loopback_host_queue: HostQueueClient, loopback_ssh: Path,
 ) -> None:
-    pool = get_rpc_pool()
-    call_builtin = pool.call_builtin
-
-    def drop_go_ack(target: TargetSpec, op: str, *args: Any, **kwargs: Any) -> RpcResponse:
-        response = call_builtin(target, op, *args, **kwargs)
-        if op == "subreaper.go" and response.ok:
-            raise UncertainSubmissionError("rpc_timeout", "Test lost the acknowledgement after go committed")
-        return response
-
-    monkeypatch.setattr(pool, "call_builtin", drop_go_ack)
+    journal = tmp_path / "go-ack.json"
+    install_rpc_ssh_relay(loopback_ssh, journal, "subreaper.go")
     policy = OffloadPolicy(WorkloadTier.T3, "exp", "capture", target=LOOPBACK_HOST, requires_npu_lease=True)
     receipt = execute_with_auto_lease(
-        policy, ["sleep", "30"], cwd=tmp_path, host_queue_client=loopback_host_queue,
+        policy, ["sleep", "60"], cwd=tmp_path, host_queue_client=loopback_host_queue,
     )
     assert receipt.remote_job_id is not None
     try:
         assert receipt.outcome is OutcomeState.UNKNOWN
         assert receipt.exit_code == ExitCode.UNCERTAIN and receipt.error_code == "rpc_timeout"
+        assert json.loads(journal.read_text(encoding="utf-8"))["job_id"] == receipt.remote_job_id
         assert receipt.decision.lease_injection is not None
         job = remote_job(RemoteJobRequest(JobAction.STATUS, LOOPBACK_HOST, receipt.remote_job_id))
         assert job.outcome is OutcomeState.SUCCEEDED and job.payload is not None

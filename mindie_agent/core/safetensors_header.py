@@ -24,6 +24,7 @@ import os
 import struct
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 __all__ = (
     "SafetensorsHeaderInfo",
@@ -71,7 +72,7 @@ def read_safetensors_header(
         prefix = fh.read(8)
         if len(prefix) < 8:
             raise ValueError(f"Truncated safetensors file (expected 8-byte prefix): {file_path}")
-        (header_len,) = struct.unpack("<Q", prefix)
+        (header_len,) = cast(tuple[int], struct.unpack("<Q", prefix))
         if header_len == 0:
             raise ValueError(f"Invalid safetensors header length 0: {file_path}")
         if header_len > max_header_bytes:
@@ -91,30 +92,32 @@ def read_safetensors_header(
             )
 
     try:
-        parsed = json.loads(raw_header.decode("utf-8"))
+        parsed: object = json.loads(raw_header.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"Invalid UTF-8 JSON safetensors header in {file_path}: {exc}") from exc
 
     if not isinstance(parsed, dict):
         raise ValueError(f"Safetensors header must be a JSON object: {file_path}")
+    header = cast(dict[str, object], parsed)
 
     metadata_items: list[tuple[str, str]] = []
-    raw_meta = parsed.get("__metadata__")
+    raw_meta = header.get("__metadata__")
     if raw_meta is not None:
         if not isinstance(raw_meta, dict):
             raise ValueError(f"__metadata__ must be a JSON object: {file_path}")
-        for k, v in raw_meta.items():
+        for k, v in cast(dict[str, object], raw_meta).items():
             metadata_items.append((str(k), str(v)))
 
     data_region_bytes = file_bytes - (8 + header_len)
     tensors: list[TensorMeta] = []
     total_tensor_bytes = 0
 
-    for name, entry in parsed.items():
+    for name, raw_entry in header.items():
         if name == "__metadata__":
             continue
-        if not isinstance(entry, dict):
+        if not isinstance(raw_entry, dict):
             raise ValueError(f"Tensor entry {name!r} must be a JSON object: {file_path}")
+        entry = cast(dict[str, object], raw_entry)
         dtype = entry.get("dtype")
         raw_shape = entry.get("shape")
         raw_offsets = entry.get("data_offsets")
@@ -122,13 +125,14 @@ def read_safetensors_header(
             raise ValueError(f"Tensor {name!r} has invalid dtype: {dtype!r}")
         if not isinstance(raw_shape, list):
             raise ValueError(f"Tensor {name!r} shape must be a list")
-        shape = tuple(_parse_int_not_bool(dim, f"{name}.shape") for dim in raw_shape)
+        shape = tuple(_parse_int_not_bool(dim, f"{name}.shape") for dim in cast(list[object], raw_shape))
         if any(dim < 0 for dim in shape):
             raise ValueError(f"Tensor {name!r} contains negative dimension in shape {shape}")
-        if not isinstance(raw_offsets, list) or len(raw_offsets) != 2:
+        if not isinstance(raw_offsets, list) or len(cast(list[object], raw_offsets)) != 2:
             raise ValueError(f"Tensor {name!r} data_offsets must be a 2-element list")
-        start = _parse_int_not_bool(raw_offsets[0], f"{name}.data_offsets[0]")
-        end = _parse_int_not_bool(raw_offsets[1], f"{name}.data_offsets[1]")
+        offsets = cast(list[object], raw_offsets)
+        start = _parse_int_not_bool(offsets[0], f"{name}.data_offsets[0]")
+        end = _parse_int_not_bool(offsets[1], f"{name}.data_offsets[1]")
         if start < 0 or end < start or end > data_region_bytes:
             raise ValueError(
                 f"Tensor {name!r} data_offsets {(start, end)} out of bounds "

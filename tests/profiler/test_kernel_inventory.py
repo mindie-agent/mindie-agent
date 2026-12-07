@@ -293,3 +293,25 @@ def test_legacy_catalogue_migration_rereads_unchanged_copy_outside_current_roots
         assert connection.execute(
             "SELECT COUNT(*) FROM events e JOIN sources s ON s.id=e.source "
             "WHERE s.path=?", (str(second.resolve()),)).fetchone()[0] > 0
+
+
+
+def test_bug94_kernels_cli_emits_pure_json_stdout_and_progress_to_stderr(tmp_path, capsys):
+    """BUG-94: `profiler kernels --root ... --output-dir ... --json` keeps stdout pure JSON while sending progress to stderr."""
+    from mindie_agent.profiler.cli import main as profiler_cli
+
+    root = tmp_path / "capture"
+    root.mkdir()
+    src_csv = FIXTURES / "a3_kernel_details.csv"
+    dst_csv = root / "kernel_details.csv"
+    dst_csv.write_bytes(src_csv.read_bytes())
+
+    out_dir = tmp_path / "out_inv"
+    rc = profiler_cli.run_cli(["kernels", "--root", str(root), "--output-dir", str(out_dir), "--json"])
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert "inventory 1/1" in captured.err
+    assert "inventory 1/1" not in captured.out
+    parsed = json.loads(captured.out)
+    assert isinstance(parsed, dict)
+    assert parsed["source_files"] == 1

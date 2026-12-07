@@ -34,13 +34,14 @@ import re
 import stat
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from enum import Enum
+from operator import attrgetter
 from pathlib import Path
-from typing import Any, NoReturn, TextIO
+from typing import NoReturn, Protocol, TextIO, TypeAlias, TypeVar, cast, overload
 
 from mindie_agent.core.io import atomic_write_bytes
-from mindie_agent.core.observability import generate_op_id
+from mindie_agent.core.observability import generate_op_id, record_degraded
 from mindie_agent.core.outcome import (
     EffectState,
     ExitCode,
@@ -50,6 +51,7 @@ from mindie_agent.core.outcome import (
     normalize_exit_code,
 )
 from mindie_agent.core.platform import resolve_data_home
+from mindie_agent.core.redact import redact_optional_text, redact_text_local
 from mindie_agent.core.result import (
     DegradedReason,
     InputRepairHint,
@@ -59,6 +61,24 @@ from mindie_agent.core.result import (
     attach_receipt_warning,
     build_error_result,
 )
+
+_JsonValue: TypeAlias = None | bool | int | float | str | list["_JsonValue"] | dict[str, "_JsonValue"]
+_NamespaceT = TypeVar("_NamespaceT")
+_PayloadT = TypeVar("_PayloadT")
+_SummaryInput = TypeVar("_SummaryInput")
+
+
+class _ReconfigureStream(Protocol):
+    def __call__(self, *, encoding: str, errors: str) -> None: ...
+
+
+class _ParserInitializer(Protocol):
+    def __call__(self, *args: object, **kwargs: object) -> None: ...
+
+
+class _InputBuffer(Protocol):
+    def read(self, size: int, /) -> str | bytes | bytearray | memoryview: ...
+
 
 __all__ = (
     "DEFAULT_MAX_INPUT_BYTES",
@@ -94,9 +114,11 @@ __all__ = (
     "write_parser_schema",
     "decode_output_object",
     "emit_error_result",
+    "emit_cli_completion_trace",
     "emit_tool_result",
     "fold_head_tail_text",
     "generic_summarize_payload",
+    "guard_cli_deliverable_path",
     "load_input_payload",
     "load_json_input_file",
     "normalize_exit_code",
@@ -205,13 +227,16 @@ def reconfigure_stdio_utf8(*, skip: bool = False) -> None:
         return
     os.environ.setdefault("PYTHONUTF8", "1")
     for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconf: object
         reconf = getattr(stream, "reconfigure", None)
-        if callable(reconf):
+        reconfigure = cast(object, reconf)
+        if callable(reconfigure):
             try:
-                reconf(encoding="utf-8", errors="replace")
+                cast(_ReconfigureStream, reconfigure)(encoding="utf-8", errors="replace")
             except TimeoutError:
                 raise
-            except (AttributeError, OSError, ValueError):
+            except (AttributeError, OSError, ValueError) as exc:
+                record_degraded("stdio_reconfigure_failed", f"{type(exc).__name__} (errno={exc.errno if isinstance(exc, OSError) else None})")
                 continue
 
 
@@ -231,10 +256,12 @@ def load_input_payload(
     raw_target = str(path_or_dash)
     if raw_target == "-":
         stream = sys.stdin if stdin is None else stdin
+        buf: object
         buf = getattr(stream, "buffer", None)
-        if buf is not None:
+        buffer = cast(_InputBuffer | None, buf)
+        if buffer is not None:
             try:
-                data = buf.read(max_bytes + 1)
+                data = buffer.read(max_bytes + 1)
             except TimeoutError:
                 raise
             except OSError as exc:
@@ -259,7 +286,7 @@ def load_input_payload(
                 ) from exc
 
         try:
-            text = stream.read(max_bytes + 1)
+            text = cast(str, stream.read(max_bytes + 1))
         except TimeoutError:
             raise
         except OSError as exc:
@@ -309,11 +336,11 @@ def load_json_input_file(
     *,
     max_bytes: int = DEFAULT_MAX_INPUT_BYTES,
     stdin: TextIO | None = None,
-) -> Any:
+) -> _JsonValue:
     """Read and parse a UTF-8 (or UTF-8-SIG with BOM) JSON payload from file or '-'."""
     text = load_input_payload(path_or_dash, max_bytes=max_bytes, stdin=stdin)
     try:
-        return json.loads(text)
+        return cast(_JsonValue, json.loads(text))
     except json.JSONDecodeError as exc:
         raise InputPayloadError(
             f"Invalid JSON in {path_or_dash}: {exc.msg} (line {exc.lineno}, col {exc.colno})",
@@ -322,55 +349,61 @@ def load_json_input_file(
         ) from exc
 
 
-def to_json_compatible(value: Any) -> Any:
+def _is_class(value: object) -> bool:
+    return isinstance(value, cast(type[object], type))
+
+
+def to_json_compatible(value: object) -> _JsonValue:
     """Recursively convert frozen dataclasses, Enums, Paths, and collections for JSON output."""
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, Enum):
-        return value.value
+        return cast(_JsonValue, value.value)
     if isinstance(value, Path):
         return str(value)
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+    if dataclasses.is_dataclass(value) and not _is_class(value):
         return {
-            f.name: to_json_compatible(getattr(value, f.name))
-            for f in dataclasses.fields(value)
+            f.name: to_json_compatible(cast(Callable[[object], object], attrgetter(f.name))(value))
+            for f in cast(tuple[dataclasses.Field[object], ...], dataclasses.fields(value))
         }
     if isinstance(value, Mapping):
-        return {str(k): to_json_compatible(v) for k, v in value.items()}
+        return {str(k): to_json_compatible(v) for k, v in cast(Mapping[object, object], value).items()}
     if isinstance(value, (list, tuple)):
-        return [to_json_compatible(item) for item in value]
+        return [to_json_compatible(item) for item in cast(Sequence[object], value)]
     if isinstance(value, (set, frozenset)):
-        return sorted((to_json_compatible(item) for item in value), key=str)
+        return sorted((to_json_compatible(item) for item in cast(Iterable[object], value)), key=str)
     return str(value)
 
 
 def _action_type_name(action: argparse.Action) -> str:
     if isinstance(action, (argparse._StoreTrueAction, argparse._StoreFalseAction)):
         return "boolean"
-    if action.type is int:
+    action_type = cast(object, action.type)
+    if action_type is int:
         return "integer"
-    if action.type is float:
+    if action_type is float:
         return "number"
     return "string"
 
 
-def build_parser_schema(parser: argparse.ArgumentParser) -> dict[str, Any]:
+def build_parser_schema(parser: argparse.ArgumentParser) -> dict[str, object]:
     """Build a compact zero-I/O `mindie-cli-schema/1` manifest omitting redundant defaults."""
-    options: list[dict[str, Any]] = []
-    positionals: list[dict[str, Any]] = []
+    options: list[dict[str, object]] = []
+    positionals: list[dict[str, object]] = []
     subcommands: list[str] = []
 
     for action in parser._actions:
+        choices = cast(Iterable[object] | None, action.choices)
         if isinstance(action, argparse._HelpAction):
             continue
         if isinstance(action, argparse._SubParsersAction):
-            if isinstance(action.choices, Mapping):
-                subcommands.extend(sorted(str(k) for k in action.choices))
+            if isinstance(choices, Mapping):
+                subcommands.extend(sorted(str(k) for k in cast(Mapping[object, object], choices)))
             continue
         if action.option_strings:
             primary = max(action.option_strings, key=len)
             implied_dest = primary.lstrip("-").replace("-", "_")
-            entry: dict[str, Any] = {
+            entry: dict[str, object] = {
                 "name": primary,
                 "type": _action_type_name(action),
             }
@@ -384,15 +417,16 @@ def build_parser_schema(parser: argparse.ArgumentParser) -> dict[str, Any]:
             }
         if bool(action.required):
             entry["required"] = True
-        if action.choices is not None:
-            entry["choices"] = [to_json_compatible(c) for c in action.choices]
+        if choices is not None:
+            entry["choices"] = [to_json_compatible(c) for c in choices]
+        default = cast(object, action.default)
         if (
-            action.default is not None
-            and action.default is not argparse.SUPPRESS
-            and action.default is not False
-            and action.default != []
+            default is not None
+            and default is not argparse.SUPPRESS
+            and default is not False
+            and default != []
         ):
-            entry["default"] = to_json_compatible(action.default)
+            entry["default"] = to_json_compatible(default)
         if action.help and action.help is not argparse.SUPPRESS:
             entry["help"] = action.help
         if action.option_strings:
@@ -414,6 +448,8 @@ def build_parser_schema(parser: argparse.ArgumentParser) -> dict[str, Any]:
 def resolve_subparser(
     parser: argparse.ArgumentParser,
     argv: Sequence[str],
+    *,
+    strict: bool = False,
 ) -> argparse.ArgumentParser:
     """Descend recursively into matching argparse subparsers for zero-I/O leaf `--schema`."""
     current = parser
@@ -429,16 +465,21 @@ def resolve_subparser(
                 continue
             idx += 1
             continue
-        sub_action = next(
+        sub_action: argparse.Action | None = next(
             (a for a in current._actions if isinstance(a, argparse._SubParsersAction)),
             None,
         )
-        if sub_action is not None and isinstance(sub_action.choices, Mapping) and tok in sub_action.choices:
-            child = sub_action.choices[tok]
-            if isinstance(child, argparse.ArgumentParser):
-                current = child
+        sub_choices = cast(object, sub_action.choices) if sub_action is not None else None
+        if isinstance(sub_choices, Mapping):
+            choice_map = cast(Mapping[object, object], sub_choices)
+            child = choice_map.get(tok)
+            if isinstance(child, cast(type[object], argparse.ArgumentParser)):
+                current = cast(argparse.ArgumentParser, child)
                 idx += 1
                 continue
+            if strict:
+                choices = ", ".join(repr(choice) for choice in choice_map)
+                raise argparse.ArgumentError(sub_action, f"invalid choice: {tok!r} (choose from {choices})")
         break
     return current
 
@@ -475,17 +516,17 @@ def build_cli_repair_hint(
     for action in parser._actions:
         if action.option_strings:
             all_flags.extend(action.option_strings)
-        elif action.choices is not None:
-            pos_choices[action.dest] = [str(c) for c in action.choices]
+        elif (action_choices := cast(Iterable[object] | None, action.choices)) is not None:
+            pos_choices[action.dest] = [str(c) for c in action_choices]
 
     arg_match = _ARG_NAME_RE.search(message)
     if field is not None:
         bad_flag = field
     elif arg_match:
-        raw_field = arg_match.group(1).split("/", 1)[0]
+        raw_field = cast(str, arg_match.group(1)).split("/", 1)[0]
         bad_flag = raw_field
     else:
-        matches = _FLAG_TOKEN_RE.findall(message)
+        matches = cast(list[str], _FLAG_TOKEN_RE.findall(message))
         bad_flag = matches[0] if matches else "arguments"
 
     if choices is not None:
@@ -496,7 +537,7 @@ def build_cli_repair_hint(
         expected_str = ", ".join(sorted(set(all_flags))[:12]) if all_flags else "valid arguments"
     elif bad_flag in pos_choices:
         quoted = re.search(r"invalid choice:\s*'([^']+)'", message)
-        bad_val = quoted.group(1) if quoted else ""
+        bad_val = cast(str, quoted.group(1)) if quoted else ""
         choices = pos_choices[bad_flag]
         closest = difflib.get_close_matches(bad_val, choices, n=3, cutoff=0.45) if bad_val else []
         expected_str = ", ".join(choices[:12])
@@ -520,17 +561,37 @@ def build_cli_repair_hint(
     )
 
 
+def sanitize_argument_error(message: str) -> str:
+    """Preserve the argument name and declared choices while masking rejected values."""
+    if message.startswith("unrecognized arguments:"):
+        _, _, raw = message.partition(":")
+        flags = [match.group(0) for word in raw.split() if (match := _FLAG_TOKEN_RE.match(word))]
+        message = f"unrecognized arguments: {' '.join(flags)}" if flags else "unrecognized arguments"
+    elif ": invalid " in message:
+        argument, _, detail = message.partition(": ")
+        kind, separator, values = detail.partition(": ")
+        if (
+            (argument.startswith("argument ") or _FLAG_TOKEN_RE.fullmatch(argument))
+            and separator and values.startswith(("'", '"'))
+        ):
+            message = f"{argument}: {kind}: [redacted]"
+            if kind == "invalid choice":
+                _, choices, known = values.rpartition(" (choose from ")
+                message += choices + known
+    return redact_text_local(message)
+
+
 class AgentArgumentParser(argparse.ArgumentParser):
     """Agent-First ArgumentParser supporting --json anywhere, zero-I/O --schema, and difflib repairs."""
 
     def __init__(
         self,
-        *args: Any,
+        *args: object,
         stdout: TextIO | None = None,
         stderr: TextIO | None = None,
-        **kwargs: Any,
+        **kwargs: object,
     ) -> None:
-        super().__init__(*args, **kwargs)
+        cast(_ParserInitializer, super().__init__)(*args, **kwargs)
         self._agent_stdout = stdout
         self._agent_stderr = stderr
         self._agent_json_mode = False
@@ -539,21 +600,43 @@ class AgentArgumentParser(argparse.ArgumentParser):
     def _effective_json_mode(self, argv: Sequence[str]) -> bool:
         return scan_cli_modes(argv)[0]
 
-    def parse_known_args(  # type: ignore[override]
-        self,
-        args: Sequence[str] | None = None,
-        namespace: argparse.Namespace | None = None,
-    ) -> tuple[argparse.Namespace, list[str]]:
+    @overload
+    def parse_known_args(
+        self, args: Iterable[str] | None = None, namespace: None = None,
+    ) -> tuple[argparse.Namespace, list[str]]: ...
+
+    @overload
+    def parse_known_args(
+        self, args: Iterable[str] | None, namespace: _NamespaceT,
+    ) -> tuple[_NamespaceT, list[str]]: ...
+
+    @overload
+    def parse_known_args(self, *, namespace: _NamespaceT) -> tuple[_NamespaceT, list[str]]: ...
+
+    def parse_known_args(
+        self, args: Iterable[str] | None = None, namespace: object = None,
+    ) -> tuple[object, list[str]]:
         raw_argv = list(sys.argv[1:] if args is None else args)
         self._agent_last_argv = tuple(raw_argv)
         self._agent_json_mode = self._agent_json_mode or self._effective_json_mode(raw_argv)
         return super().parse_known_args(raw_argv, namespace=namespace)
 
-    def parse_args(  # type: ignore[override]
-        self,
-        args: Sequence[str] | None = None,
-        namespace: argparse.Namespace | None = None,
-    ) -> argparse.Namespace:
+    @overload
+    def parse_args(
+        self, args: Iterable[str] | None = None, namespace: None = None,
+    ) -> argparse.Namespace: ...
+
+    @overload
+    def parse_args(
+        self, args: Iterable[str] | None, namespace: _NamespaceT,
+    ) -> _NamespaceT: ...
+
+    @overload
+    def parse_args(self, *, namespace: _NamespaceT) -> _NamespaceT: ...
+
+    def parse_args(
+        self, args: Iterable[str] | None = None, namespace: object = None,
+    ) -> object:
         raw_argv = list(sys.argv[1:] if args is None else args)
         self._agent_last_argv = tuple(raw_argv)
         _, has_schema = scan_cli_modes(raw_argv)
@@ -568,6 +651,7 @@ class AgentArgumentParser(argparse.ArgumentParser):
         return super().parse_args(raw_argv, namespace=namespace)
 
     def error(self, message: str) -> NoReturn:
+        message = sanitize_argument_error(message)
         if self._agent_json_mode:
             hint_parser = resolve_subparser(self, self._agent_last_argv) if self._agent_last_argv else self
             hint = build_cli_repair_hint(hint_parser, message)
@@ -599,7 +683,7 @@ class AgentArgumentParser(argparse.ArgumentParser):
 def apply_input_file_defaults(
     leaf_parser: argparse.ArgumentParser,
     namespace: argparse.Namespace,
-    payload_or_path: str | Path | Mapping[str, Any],
+    payload_or_path: str | Path | Mapping[str, object],
     *,
     cli_argv: Sequence[str] | None = None,
     stdin: TextIO | None = None,
@@ -614,7 +698,7 @@ def apply_input_file_defaults(
                 f"Expected JSON object in --input-file, got {type(loaded).__name__}",
                 error_code="INVALID_JSON_OBJECT",
             )
-        data = loaded
+        data = cast(dict[str, object], loaded)
 
     valid_dests: dict[str, argparse.Action] = {}
     flag_to_dest: dict[str, str] = {}
@@ -666,6 +750,16 @@ def _canonical_spill_dir(data_home: Path | None = None) -> Path:
     return base / "spills"
 
 
+def guard_cli_deliverable_path(path: str | Path) -> None:
+    """Keep caller-owned deliverables outside the maintenance spill namespace."""
+    destination = Path(path).expanduser()
+    if _EPHEMERAL_NAME.fullmatch(destination.name) and destination.resolve().parent == _canonical_spill_dir().resolve():
+        raise InputPayloadError(
+            "Choose a deliverable path outside the CLI spill namespace.",
+            error_code="ARTIFACT_PATH_COLLISION",
+        )
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class BoundedAgentText:
     text: str
@@ -711,13 +805,14 @@ def fold_head_tail_text(
     return preview, True, omitted
 
 
-def decode_output_object(text: str) -> dict[str, Any] | None:
+def decode_output_object(text: str) -> dict[str, _JsonValue] | None:
     """Decode a structured output object, if the text contains one."""
     if not text.lstrip().startswith("{"):
         return None
     try:
-        value = json.loads(text)
-    except (ValueError, RecursionError):
+        value = cast(_JsonValue, json.loads(text))
+    except (ValueError, RecursionError) as exc:
+        record_degraded("output_json_invalid", type(exc).__name__)
         return None
     return value if isinstance(value, dict) else None
 
@@ -726,6 +821,7 @@ def output_artifact_path(payload: object) -> str | None:
     """Find the published output path in a result or its payload envelope."""
     if not isinstance(payload, Mapping):
         return None
+    payload = cast(Mapping[object, object], payload)
     path = (
         payload.get("artifact_path")
         or payload.get("full_output_path")
@@ -742,7 +838,7 @@ def output_artifact_path(payload: object) -> str | None:
     if isinstance(path, (str, Path)) and path:
         return str(path)
     if isinstance(payload.get("content"), str) and isinstance(payload.get("path"), str):
-        return payload["path"] or None
+        return cast(str, payload["path"]) or None
     return (
         output_artifact_path(payload.get("payload"))
         or output_artifact_path(payload.get("details"))
@@ -813,7 +909,7 @@ def read_owned_spill(
     if max_bytes < 0:
         raise ValueError("max_bytes must be nonnegative")
     pointer = spill if isinstance(spill, SpillPointer) else None
-    path = _owned_spill_location(Path(pointer.path if pointer else spill))
+    path = _owned_spill_location(Path(pointer.path if pointer else cast(str | Path, spill)))
     if path.parent != _canonical_spill_dir(data_home).absolute() or not _EPHEMERAL_NAME.fullmatch(path.name):
         raise PermissionError(f"Path is outside owned spill storage: {path}")
     if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
@@ -839,12 +935,11 @@ def sweep_spill_dir(
     now = time.time()
     removed = 0
     directory = _canonical_spill_dir(data_home)
-    try:
-        if directory.is_symlink():
-            raise PermissionError(f"Spill directory is a symlink: {directory}")
-        entries = list(directory.iterdir())
-    except FileNotFoundError:
+    if directory.is_symlink():
+        raise PermissionError(f"Spill directory is a symlink: {directory}")
+    if not directory.exists():
         return 0
+    entries = list(directory.iterdir())
 
     kept: list[tuple[Path, float, int]] = []
     for entry in entries:
@@ -864,7 +959,10 @@ def sweep_spill_dir(
         except FileNotFoundError:
             continue
 
-    kept.sort(key=lambda item: item[1])
+    def spill_mtime(item: tuple[Path, float, int]) -> float:
+        return item[1]
+
+    kept.sort(key=spill_mtime)
     total_bytes = sum(item[2] for item in kept)
     count = len(kept)
     for entry, _, size in kept:
@@ -879,7 +977,9 @@ def sweep_spill_dir(
         total_bytes -= size
     return removed
 
-def _trim_value_for_summary(val: Any, *, max_list: int = 5, max_str: int = 256, depth: int = 0) -> Any:
+def _trim_value_for_summary(
+    val: object, *, max_list: int = 5, max_str: int = 256, depth: int = 0,
+) -> _JsonValue:
     if val is None or isinstance(val, (bool, int, float)):
         return val
     if isinstance(val, str):
@@ -888,17 +988,18 @@ def _trim_value_for_summary(val: Any, *, max_list: int = 5, max_str: int = 256, 
         if isinstance(val, list):
             return {"_truncated_list_len": len(val)}
         if isinstance(val, Mapping):
-            return {"_truncated_keys": list(val.keys())[:10]}
+            return {"_truncated_keys": list(cast(Mapping[_JsonValue, object], val).keys())[:10]}
         return str(val)[:max_str]
     if isinstance(val, list):
-        preview = [_trim_value_for_summary(x, max_list=max_list, max_str=max_str, depth=depth + 1) for x in val[:max_list]]
+        preview = [_trim_value_for_summary(x, max_list=max_list, max_str=max_str, depth=depth + 1) for x in cast(list[object], val)[:max_list]]
         if len(val) > max_list:
             return {"items_preview": preview, "total_items": len(val), "truncated": True}
         return preview
     if isinstance(val, Mapping):
-        out: dict[str, Any] = {}
-        for k in list(val.keys())[:16]:
-            out[str(k)] = _trim_value_for_summary(val[k], max_list=max_list, max_str=max_str, depth=depth + 1)
+        mapping = cast(Mapping[object, object], val)
+        out: dict[str, _JsonValue] = {}
+        for k in list(mapping.keys())[:16]:
+            out[str(k)] = _trim_value_for_summary(mapping[k], max_list=max_list, max_str=max_str, depth=depth + 1)
         if len(val) > 16:
             out["_omitted_keys"] = len(val) - 16
         return out
@@ -906,21 +1007,23 @@ def _trim_value_for_summary(val: Any, *, max_list: int = 5, max_str: int = 256, 
 
 
 def generic_summarize_payload(
-    payload_obj: Any,
+    payload_obj: object,
     *,
     max_bytes: int = SPILL_MAX_SUMMARY_BYTES,
-) -> tuple[Any, tuple[str, ...]]:
+) -> tuple[dict[str, _JsonValue], tuple[str, ...]]:
     """Build a bounded valid-JSON summary preserving domain summary & DFX keys."""
+    summary: dict[str, _JsonValue]
     if not isinstance(payload_obj, Mapping):
         trimmed = _trim_value_for_summary(payload_obj)
         summary = {"preview": trimmed, "spilled": True}
         return summary, ("preview",)
 
-    def size(value: Any) -> int:
+    def size(value: object) -> int:
         return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
     # Reserve space for each status and diagnostic field when retaining them verbatim would overflow.
-    summary = {key: payload_obj[key] for key in _PRESERVED_SUMMARY_KEYS if key in payload_obj}
+    payload = cast(Mapping[object, _JsonValue], payload_obj)
+    summary = {key: payload[key] for key in _PRESERVED_SUMMARY_KEYS if key in payload}
     if size(summary) > max_bytes:
         field_bytes = max_bytes // len(summary) - 32
         for key, val in summary.items():
@@ -932,12 +1035,12 @@ def generic_summarize_payload(
                 summary[key] = preview
 
     remaining = max_bytes - size(summary)
-    for key, val in payload_obj.items():
-        if key not in summary and remaining > 0:
+    for raw_key, val in payload.items():
+        if raw_key not in summary and remaining > 0:
             candidate = _trim_value_for_summary(val)
-            candidate_size = size({str(key): candidate}) - 1
+            candidate_size = size({str(raw_key): candidate}) - 1
             if candidate_size <= remaining:
-                summary[str(key)] = candidate
+                summary[str(raw_key)] = candidate
                 remaining -= candidate_size
     return summary, tuple(summary)
 
@@ -968,9 +1071,9 @@ def _write_spill_payload(
 
 
 def _serialize_tool_result(
-    result: ToolResult[Any],
-) -> dict[str, Any]:
-    data: dict[str, Any] = {
+    result: ToolResult[_PayloadT],
+) -> dict[str, _JsonValue]:
+    data: dict[str, _JsonValue] = {
         "schema": result.schema,
         "outcome": result.outcome.value,
         "op_id": result.op_id,
@@ -997,12 +1100,41 @@ def _serialize_tool_result(
     return data
 
 
+def _encode_cli_result(serialized: dict[str, _JsonValue]) -> str:
+    def encode() -> str:
+        return json.dumps(serialized, ensure_ascii=False, separators=(",", ":"))
+
+    text = encode()
+    payload = serialized.get("payload")
+    artifact_set = cast(Mapping[str, _JsonValue], payload).get("artifact_set") if isinstance(payload, Mapping) else None
+    if not isinstance(artifact_set, dict) or "envelope_bytes" not in artifact_set:
+        return text
+    while artifact_set["envelope_bytes"] != (size := len(text.encode("utf-8")) + 1):
+        artifact_set["envelope_bytes"] = size
+        text = encode()
+    return text
+
+
+def emit_cli_completion_trace(*, component: str, command: str, exit_code: int, elapsed_ms: float) -> None:
+    """Write a redacted process trace using the shared CLI sentinel format."""
+    from mindie_agent.core.dfx_trace import write_dfx_trace_sentinel
+
+    write_dfx_trace_sentinel({
+        "schema": "mindie-dfx-child/1",
+        "component": redact_text_local(component)[:64],
+        "command": redact_text_local(command)[:64],
+        "op_id": redact_text_local(os.environ.get("MINDIE_DFX_OP_ID", ""))[:64],
+        "exit_code": exit_code,
+        "phase_timings_ms": {"cli_total": round(elapsed_ms, 3)},
+    })
+
+
 def _bound_cli_json(
-    serialized: dict[str, Any],
+    serialized: dict[str, _JsonValue],
     text: str,
-    result: ToolResult[Any],
+    result: ToolResult[_PayloadT],
     *,
-    summary_builder: Callable[[Any], Any] | None,
+    summary_builder: Callable[[_SummaryInput], object] | None,
     spill_threshold_bytes: int,
     artifact_path: str | Path | None,
     read_only: bool,
@@ -1015,11 +1147,12 @@ def _bound_cli_json(
         payload_size > spill_threshold_bytes
         and len(text.encode("utf-8")) - payload_size <= SPILL_THRESHOLD_BYTES // 4
     )
+    summary: _JsonValue
     if summary_builder is None:
         summary, fields = generic_summarize_payload(payload, max_bytes=SPILL_MAX_SUMMARY_BYTES // 2)
     else:
-        summary = to_json_compatible(summary_builder(payload))
-        fields = tuple(summary)[:16] if isinstance(summary, Mapping) else ()
+        summary = to_json_compatible(summary_builder(cast(_SummaryInput, payload)))
+        fields = tuple(cast(Mapping[str, object], summary))[:16] if isinstance(summary, Mapping) else ()
 
     existing_spill = result.spill
     path = artifact_path or output_artifact_path(payload)
@@ -1046,7 +1179,7 @@ def _bound_cli_json(
                 impact="full output not persisted to spill file",
             ),
         )
-        serialized = _serialize_tool_result(result)
+        serialized.update(_serialize_tool_result(result))
         bounded = bound_agent_text_output(full_text, max_bytes=1024, read_only=True)
 
     spill = bounded.spill
@@ -1070,15 +1203,15 @@ def _bound_cli_json(
             if bounded.full_output_path is not None else "Use a narrower request for more detail."
         ),
     )
-    return json.dumps(serialized, ensure_ascii=False, separators=(",", ":"))
+    return _encode_cli_result(serialized)
 
 
 def emit_tool_result(
-    result: ToolResult[Any],
+    result: ToolResult[_PayloadT],
     *,
     as_json: bool,
-    text_renderer: Callable[[Any], str] | None = None,
-    summary_builder: Callable[[Any], Any] | None = None,
+    text_renderer: Callable[[_PayloadT], str] | None = None,
+    summary_builder: Callable[[_SummaryInput], object] | None = None,
     spill_threshold_bytes: int = SPILL_THRESHOLD_BYTES,
     artifact_path: str | Path | None = None,
     read_only: bool = False,
@@ -1090,15 +1223,38 @@ def emit_tool_result(
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
 
+    if result.is_error:
+        result = dataclasses.replace(
+            result,
+            message=redact_optional_text(result.message),
+            original_error=redact_optional_text(result.original_error),
+            remediation=redact_optional_text(result.remediation),
+            native_escape_hint=redact_optional_text(result.native_escape_hint),
+            reconcile_command=redact_optional_text(result.reconcile_command),
+        )
     if as_json:
         serialized = _serialize_tool_result(result)
-        text = json.dumps(serialized, ensure_ascii=False, separators=(",", ":"))
-        if len(text.encode("utf-8")) > spill_threshold_bytes:
+        text = _encode_cli_result(serialized)
+        if len(text.encode("utf-8")) + 1 > spill_threshold_bytes:
             text = _bound_cli_json(
                 serialized, text, result, summary_builder=summary_builder,
                 spill_threshold_bytes=spill_threshold_bytes, artifact_path=artifact_path,
                 read_only=read_only, data_home=data_home,
             )
+        if len(text.encode("utf-8")) + 1 > spill_threshold_bytes:
+            # A custom summary builder or oversized outer metadata can exceed the
+            # budget even after the first bounding pass.
+            for key in serialized:
+                if key not in {
+                    "schema", "op_id", "outcome", "submission", "is_error",
+                    "exit_code", "error_code", "effect_state", "retryable",
+                    "receipt_unconfirmed", "receipt_warning", "degraded", "degraded_reasons",
+                }:
+                    serialized[key] = None
+            serialized["input_repair"] = []
+            serialized["message"] = "Result exceeds the inline JSON budget."
+            serialized["truncated"] = True
+            text = _encode_cli_result(serialized)
         out.write(text + "\n")
     else:
         def _emit_text(stream: TextIO, text: str) -> None:
@@ -1157,7 +1313,8 @@ def parse_with_exit_guard(parser: argparse.ArgumentParser, argv: Sequence[str]) 
     try:
         return parser.parse_args(argv)
     except SystemExit as exc:
-        return normalize_exit_code(exc.code) if exc.code is None or isinstance(exc.code, int) else EXIT_USAGE_ERROR
+        code = cast(object, exc.code)
+        return normalize_exit_code(code) if code is None or isinstance(code, int) else EXIT_USAGE_ERROR
 
 
 def emit_raw_json(

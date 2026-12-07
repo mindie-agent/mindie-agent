@@ -15,24 +15,64 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.sim.compose import compose_case
-from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver
-from mindie_agent.sim.hub.evaluator import _memory, _typed_replay
+from mindie_agent.sim.hub.evaluator import build_typed_replay, evaluate_plan, leaf_occurrence
 from mindie_agent.sim.hub.feature_resolver import FeatureRequestOptions
+from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
-from mindie_agent.sim.hub.lowering import _kernel_spec, compile_plan
+from mindie_agent.sim.hub.lowering import _kernel_spec, _symmetric_receive_buffers
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir import DispatchEnvelopeSpec
+from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
 from mindie_agent.sim.ir.feature_plan import DiffusionFeatureConfig
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
     CaptureEligibility,
+    StreamEventHandle,
     StreamOverlapContract,
+    StreamWaitHandle,
+    TensorPortContract,
     TheoreticalLowerBound,
 )
-from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, LeafStageSpec, ResourceWorkTerms
+from mindie_agent.sim.ir.leaf_program import (
+    DirectionalHbmAccess,
+    LeafExecutionProgram,
+    LeafStageSpec,
+    MemoryFootprintDelta,
+    NativePeerProtocolSpec,
+    ResourceWorkTerms,
+)
+from mindie_agent.sim.ir.leaf_specs import (
+    AttentionKernelSpec,
+    MlaPrologParams,
+    MoeDispatchKernelSpec,
+    PagedAttentionParams,
+    SharedKvParams,
+)
 from mindie_agent.sim.ir.logical_graph import SpeculativeContract
-from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.ir.op_contracts import OpShardingContract, PeerTraffic, PeerTrafficRow
+from mindie_agent.sim.ir.op_domain_contracts import MoeTransportGeometry
+from mindie_agent.sim.ir.op_execution_contracts import (
+    NativeAttentionContract,
+    OpAttentionContract,
+    OpExecutionContract,
+    OpMoeContract,
+    OpRecurrentContract,
+)
+from mindie_agent.sim.ir.op_extended_contracts import (
+    CollectiveExecutionDeclaration,
+    KernelExecutionDeclarations,
+    MatrixExecutionDeclaration,
+    TransportExecutionDeclaration,
+)
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.capacity.ledger import project_memory_capacity
+from mindie_agent.sim.prediction.program.stages import NativeProgram
+from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
+from mindie_agent.sim.prediction.structure import parse_case
+from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
+from mindie_agent.sim.schema.operators import OpSpec, TensorPrecisionABI
+from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.step import StepRequest
 
 
@@ -40,12 +80,25 @@ def _case(model="qwen3-32b", **parallel):
     return compose_case(model, "A3", layers=1, prompt_tokens=16, output_tokens=2, **parallel)
 
 
-def _compile(case, request=None, **options):
-    spine = CanonicalOriginSpine(case, **options)
+class _ProjectionScope:
+    name = "admitted_projection_scope"
+
+    def apply(self, ops, base, /):
+        allowed = {op.op_id for op in ops if (op.family == "allreduce" and op.dtype) or op.op_id in {"s0.l0.norm1", "logits"}}
+        return tuple(replace(op, deps=tuple(dep for dep in op.deps if dep in allowed))
+                     for op in ops if op.op_id in allowed)
+
+
+def _compile(case, request=None, *, project=True, **options):
+    spine = CanonicalOriginSpine(parse_case(case), **options)
     step = request or StepRequest("decode", context=16, scope="model")
     env = spine.resolve_environment(step)
-    graph = spine.build_logical_graph(step, env)
-    return spine, env, graph, spine.compile_physical_plan(graph, env.hardware)
+    invocation = spine.resolve_invocation(step, environment=env)
+    graph = invocation.logical_graph
+    compiled = spine.compile_invocation(
+        invocation.program, invocation, rewrite_plan=(_ProjectionScope(),) if project else (),
+    )
+    return spine, env, graph, compiled.physical_plan, compiled
 
 
 @pytest.fixture(scope="module")
@@ -53,11 +106,11 @@ def compiled():
     return _compile(_case(tp=2))
 
 
-def _spec(compiled, family, shape, *, phase="decode", feature_plan=None, graph=None, **metadata):
-    _, _, base_graph, plan = compiled
+def _spec(compiled, family, shape, *, phase="decode", feature_plan=None, graph=None, **declarations):
+    _, _, base_graph, plan, _ = compiled
     abi = plan.kernels_by_rank[0][1][0].abi_binding
-    op = OpSpec(family, family, phase, 0, 0, (), shape, shape, shape, shape, dtype="bf16")
-    return _kernel_spec(op, metadata, graph or base_graph, abi, (), feature_plan=feature_plan)
+    op = OpSpec(family, family, phase, 0, 0, (), shape, shape, shape, shape, dtype="bf16", **declarations)
+    return _kernel_spec(op, graph or base_graph, abi, (), feature_plan=Slot.of(feature_plan) if feature_plan is not None else EMPTY_SLOT)
 
 
 def test_launch_environment_controls_collectives_and_memory():
@@ -67,40 +120,57 @@ def test_launch_environment_controls_collectives_and_memory():
         "HCCL_ALGO": "AllReduce:ring", "TASK_QUEUE_ENABLE": "1",
         "PYTORCH_NPU_ALLOC_CONF": "expandable_segments:False,max_split_size_mb:128",
     }
-    spine, env, _, plan = _compile(case)
-    runtime = env.hardware.runtime_env
+    spine, env, _, plan, _ = _compile(case, project=False)
+    runtime = env.hardware.runtime_env.value
     assert (runtime.hccl_op_expansion_mode, runtime.hccl_op_expansion_origin, runtime.task_queue_level) == (
         "HOST", "env_explicit", 1,
     )
     assert runtime.effective_buffsize_bytes("ep") == 47 * 1024**2
-    assert runtime.allocator_conf.max_split_size_mb == 128
+    assert runtime.allocator_conf.max_split_size_mb.value == 128
     assert runtime.allocator_conf.expandable_segments is False
-    modes = {op.abi_binding.hccl_expansion_mode for _, ops in plan.kernels_by_rank for op in ops if op.hccl_group}
+    modes = {op.abi_binding.hccl_expansion_mode.value for _, ops in plan.kernels_by_rank for op in ops if op.hccl_group.present}
     assert modes == {"HOST"}
     assert {op.spec.algorithm for _, ops in plan.kernels_by_rank for op in ops if op.family == "allreduce"} == {"ring"}
     assert spine.evaluate(plan, "model").memory.comm_buffer_bytes == 2 * 31 * 1024**2
 
 
 def test_varlen_conv_and_compact_recover_verify(compiled):
-    _, env, graph, _ = compiled
-    conv = _spec(compiled, "causal_conv", (11, 128), phase="prefill", seq_lengths=(8, 3))
-    assert conv.causal_conv.seq_lengths == conv.lengths == (8, 3)
+    _, env, graph, _, _ = compiled
+    conv = _spec(compiled, "causal_conv", (11, 128), phase="prefill", execution=OpExecutionContract(
+        attention=OpAttentionContract(sequence_tokens=(8, 3)),
+    ))
+    assert conv.causal_conv.value.seq_lengths == conv.lengths == (8, 3)
     graph = replace(graph, speculative=SpeculativeContract("mtp", 2, 1.0))
     features = replace(env.feature_plan, speculative=replace(
         env.feature_plan.speculative, method="mtp", num_speculative_tokens=2, recover_ssm_enabled=True,
     ))
     verify = _spec(compiled, "recurrent_scan", (3, 8, 64), graph=graph, feature_plan=features,
-                   recover_ssm_stage="verify_compact_record", hq=2, hk=2, hv=8, dk=64, dv=128)
+                   execution=OpExecutionContract(
+                       attention=OpAttentionContract(heads=Slot.of(8)),
+                       recurrent=OpRecurrentContract(operation=Slot.of("verify_compact_record"),
+                                                     recover_ssm=Slot.of(True), dk=Slot.of(64), dv=Slot.of(128)),
+                       kernels=Slot.of(KernelExecutionDeclarations(key_heads=Slot.of(2))),
+                   ))
     assert verify.variant == "recover_ssm_verify"
-    assert verify.speculative.recover_ssm_enabled
-    assert (verify.gdn.hq, verify.gdn.hk, verify.gdn.hv, verify.gdn.dk, verify.gdn.dv) == (2, 2, 8, 64, 128)
+    assert verify.speculative.value.recover_ssm_enabled
+    gdn = verify.gdn.value
+    assert (gdn.hq, gdn.hk, gdn.hv, gdn.dk, gdn.dv) == (2, 2, 8, 64, 128)
 
 
 def test_alltoallv_preserves_direction_with_identical_rank_totals(compiled):
     forward = ((0, 32, 0, 0), (0, 0, 32, 0), (0, 0, 0, 32), (32, 0, 0, 0))
-    specs = tuple(_spec(compiled, "alltoallv", (4, 16), group_axis="ep", payload_bytes=128, peer_traffic={
-        "kind": "matrix", "payload_bytes": forward, "direction": direction,
-    }, send_counts=(32,) * 4, recv_counts=(32,) * 4) for direction in ("forward", "transpose"))
+    specs = tuple(_spec(
+        compiled, "alltoallv", (4, 16), link_bytes=128,
+        sharding=OpShardingContract(group_axis=Slot.of(AxisName("ep")), peer_traffic=Slot.of(PeerTraffic(
+            rows=tuple(PeerTrafficRow(rank, row) for rank, row in enumerate(forward)),
+            model=Slot.of("matrix"), direction=direction,
+        ))),
+        execution=OpExecutionContract(transport=Slot.of(TransportExecutionDeclaration(
+            collective=Slot.of(CollectiveExecutionDeclaration(
+                send_split_sizes=Slot.of((32,) * 4), recv_split_sizes=Slot.of((32,) * 4),
+            )),
+        ))),
+    ) for direction in ("forward", "transpose"))
     assert specs[0].payload_matrix_bytes == forward
     assert specs[1].payload_matrix_bytes == tuple(zip(*forward, strict=True))
     assert specs[0].payload_bytes == specs[1].payload_bytes == 128
@@ -109,78 +179,116 @@ def test_alltoallv_preserves_direction_with_identical_rank_totals(compiled):
 
 
 def test_group_lists_and_int8_scale_packing_are_part_of_matrix_identity(compiled):
-    grouped = tuple(_spec(compiled, "grouped_moe", (96, 64, 128), grouped={"group_list": offsets})
+    grouped = tuple(_spec(compiled, "grouped_moe", (96, 64, 128), execution=OpExecutionContract(
+                        matrix=Slot.of(MatrixExecutionDeclaration(group_list_values=Slot.of(offsets))),
+                    ))
                     for offsets in ((0, 96), (24, 96)))
-    assert tuple(spec.grouped.group_list for spec in grouped) == ((0, 96), (24, 96))
-    assert tuple(spec.grouped.group_rows for spec in grouped) == ((0, 96), (24, 72))
-    matrix = tuple(_spec(compiled, "matrix", (96, 64, 128), weight_dtype="int8", scale_packing=mode,
-                         packed_scale_format="fp32") for mode in ("per_channel", "per_token"))
+    assert tuple(spec.grouped.value.group_list for spec in grouped) == ((0, 96), (24, 96))
+    assert tuple(spec.grouped.value.group_rows for spec in grouped) == ((0, 96), (24, 72))
+    matrix = tuple(_spec(compiled, "matrix", (96, 64, 128), precision_abi=Slot.of(TensorPrecisionABI(
+                             "w8a8", "bf16", "int8", weight_scale_dtype="fp32", act_scale_pack=mode,
+                         ))) for mode in ("per_channel", "per_token"))
     assert tuple(spec.activation_scale_pack for spec in matrix) == ("per_channel", "per_token")
     assert matrix[0].weight_scale_format == matrix[1].weight_scale_format == "fp32"
     assert matrix[0] != matrix[1]
 
 
 def test_paged_mla_and_sharedkv_preserve_physical_cache_geometry(compiled):
-    paged = tuple(_spec(compiled, "paged_mla", (1, 8, 8, 576), page_size=8,
-                        selected_tokens=8, bank_page_map=(pages,), query_page_counts=(len(pages),))
-                  for pages in ((0,), tuple(range(8))))
-    assert paged[0].paged.selected_tokens == paged[1].paged.selected_tokens == 8
-    assert tuple(spec.paged.page_touches for spec in paged) == ((1,), (8,))
-    assert paged[1].paged.bank_page_map == (tuple(range(8)),)
+    paged = tuple(_spec(
+        compiled, "paged_mla", (1, 8, 8, 576),
+        execution=OpExecutionContract(attention=OpAttentionContract(attention_contract=Slot.of(
+            NativeAttentionContract(SymbolName("PagedMLA"), AttentionKernelSpec(
+                variant="paged_mla", paged=Slot.of(PagedAttentionParams(
+                    page_size=8, selected_tokens=Slot.of(8), bank_page_map=(pages,),
+                    page_touches=(len(pages),), page_counts=(len(pages),),
+                )),
+            )),
+        ))),
+    ) for pages in ((0,), tuple(range(8))))
+    assert tuple(spec.paged.value.selected_tokens.value for spec in paged) == (8, 8)
+    assert tuple(spec.paged.value.page_touches for spec in paged) == ((1,), (8,))
+    assert paged[1].paged.value.bank_page_map == (tuple(range(8)),)
     assert paged[0].paged != paged[1].paged
-    shared = _spec(compiled, "sharedkv", (1, 32, 8, 512), sharedkv={"cmp_ratio": 4.5, "topk": 32})
-    assert shared.sharedkv.cmp_ratio == 4.5
+    shared = _spec(compiled, "sharedkv", (1, 32, 8, 512), execution=OpExecutionContract(
+        attention=OpAttentionContract(attention_contract=Slot.of(NativeAttentionContract(
+            SymbolName("SharedKV"), AttentionKernelSpec(
+                variant="sharedkv", sharedkv=Slot.of(SharedKvParams(0, 32, 1, cmp_ratio=4.5)),
+            ),
+        ))),
+    ))
+    assert shared.sharedkv.value.cmp_ratio == 4.5
 
 
-def test_diffusion_feature_config_controls_graph_and_leaf():
+def _rewritten_graph(case, request, **options):
+    spine = CanonicalOriginSpine(parse_case(case), **options)
+    env = spine.resolve_environment(request)
+    source = spine.resolve_invocation(request, environment=env)
+    graph = source.logical_graph
+    rewritten = spine._prediction.rewrite.rewrite_step_graphs(source.base, source.graphs, resource_fusion=False)
+    return env, graph, rewritten
+
+
+def test_diffusion_feature_config_controls_graph_and_leaf(compiled):
     case = compose_case("hunyuan-video-dit", "Ascend950DT_9582", tp=1, layers=1, num_devices=1)
     features = DiffusionFeatureConfig(infer_steps=3, sparse_attention_op="block_sparse",
                                       sparse_attention_block_size=16, sparse_attention_keep_blocks=2)
-    spine, _, _, plan = _compile(case, StepRequest("denoise_step", tokens=32, scope="model"),
-                                  feature_options=FeatureRequestOptions(diffusion=features))
-    graph = spine._physical[plan.physical_plan_sha256].rewritten.target_graphs
+    env, logical, rewritten = _rewritten_graph(case, StepRequest("denoise_step", tokens=32, scope="model"),
+                                              feature_options=Slot.of(FeatureRequestOptions(diffusion=Override.of(features))))
+    graph = rewritten.target_graphs
     assert graph.plan.computed_steps == (0, 1, 2)
     assert graph.plan.sparse_keep_blocks == 2
-    attention, = (op.spec for _, ops in plan.kernels_by_rank for op in ops if op.spec.kind == "diffusion")
-    assert attention.features == features
+    abi = compiled[3].kernels_by_rank[0][1][0].abi_binding
+    op, = (op for entry in rewritten.executable for op in entry.ops if op.execution.kernels.present and op.execution.kernels.value.block_shape.present)
+    attention = _kernel_spec(op, logical, abi, (), feature_plan=Slot.of(env.feature_plan))
+    assert attention.features.value == features
     assert attention.variant == "block_sparse"
-    assert (attention.sparse_attn.block_q, attention.sparse_attn.active_block_count) == (16, 36)
+    assert (attention.sparse_attn.value.block_q, attention.sparse_attn.value.active_block_count) == (16, 36)
 
 
 @pytest.mark.parametrize("sequences", (1, 2))
-def test_deepseek_dcp_decode_lowers_indexer_geometry(sequences):
-    _, _, _, plan = _compile(_case("deepseek-v3.2", tp=2, dcp=2),
-                             StepRequest("decode", context=4096, scope="model", sequences=sequences))
-    indexer, = (op.spec for _, ops in plan.kernels_by_rank for op in ops if op.spec.kind == "sparse_indexer")
+def test_deepseek_dcp_decode_lowers_indexer_geometry(sequences, compiled):
+    env, graph, rewritten = _rewritten_graph(_case("deepseek-v3.2", tp=2, dcp=2),
+                                            StepRequest("decode", context=4096, scope="model", sequences=sequences))
+    abi = compiled[3].kernels_by_rank[0][1][0].abi_binding
+    op, = (op for entry in rewritten.executable for op in entry.ops if op.family == "indexer")
+    requests = next(iter(rewritten.request_views.values()))
+    indexer = _kernel_spec(op, graph, abi, (), requests=requests, feature_plan=Slot.of(env.feature_plan))
+    assert any(node.semantic_kind == "dcp" for _, nodes in graph.nodes_by_rank for node in nodes)
     assert (indexer.scanned_rows, indexer.index_heads, indexer.index_dim, indexer.topk_items) == (2049, 64, 128, 2048)
     assert indexer.fused_topk
     assert indexer.request_spans == ((1, 4097),) * sequences
 
 
 def test_symmetric_buffer_billed_once_per_group_rank(compiled):
-    spine, env, graph, base_plan = compiled
-    step = spine._physical[base_plan.physical_plan_sha256]
-    entry, = step.rewritten.executable
-    buffers = iter((
-        ("mc2_protocol", ("symmetric_recv_buffer_bytes", 4096)),
-        ("mc2_protocol", ("symmetric_recv_buffer_bytes", 8192)),
-        ("grouped_gemm", ("megamoe_geometry", {"symmetric_recv_buffer_bytes": 8192, "tokens": 1, "hidden": 512})),
-    ))
-    ops = []
-    for op in entry.ops:
-        if op.family == "allreduce":
-            family, buffer = next(buffers)
-            op = replace(op, family=family, metadata=(*op.metadata, buffer))
-        ops.append(op)
-    rewritten = replace(step.rewritten, executable=(replace(entry, ops=tuple(ops)),))
-    plan = compile_plan(graph, rewritten, step.case, env.hardware, env.stack_policy, env.abi_snapshot,
-                        DefaultAbiCapabilityResolver(), resource_fusion=True, rewrite_names=(), feature_plan=env.feature_plan)
-    assert tuple((buf.rank, buf.layout.physical_bytes) for buf in plan.persistent_buffers) == ((0, 8192), (1, 8192))
-    assert "megamoe_fused" in {op.spec.variant for _, kernels in plan.kernels_by_rank for op in kernels
-                               if op.spec.kind == "moe_dispatch"}
-    result = _memory(step.case, graph, plan, rewritten.request_views)
-    baseline = _memory(step.case, graph, base_plan, rewritten.request_views)
-    assert all(die.persistent_buffers.megamoe_symbuf_bytes == 8192 for die in result.ledger.dies)
+    spine, env, graph, base_plan, step = compiled
+    kernel = next(op for _, ops in base_plan.kernels_by_rank for op in ops if op.family == "allreduce")
+    ops = next(entry.ops for entry in step.executable)
+    base = next(op for op in ops if op.op_id == kernel.occurrence_key[-1])
+    buffers = (
+        ("mc2_protocol", "mc2_dispatch", 4096),
+        ("mc2_protocol", "mc2_dispatch", 8192),
+        ("grouped_gemm", "megamoe_fused", 8192),
+    )
+    kernels = []
+    for family, variant, buffer_bytes in buffers:
+        execution = base.execution
+        op = replace(base, family=family, execution=replace(
+            execution,
+            moe=OpMoeContract(megamoe_geometry=Slot.of(MoeTransportGeometry()) if variant == "megamoe_fused" else EMPTY_SLOT),
+            transport=Slot.of(TransportExecutionDeclaration(moe_dispatch=Slot.of(MoeDispatchKernelSpec(
+                variant=variant, symmetric_recv_buffer_bytes=buffer_bytes, tokens=1, hidden_size=512,
+            )))),
+        ))
+        spec = _kernel_spec(op, graph, kernel.abi_binding, (), Slot.of(step.case),
+                            feature_plan=Slot.of(env.feature_plan), comm_group=kernel.hccl_group)
+        kernels.append(replace(kernel, family=family, spec=spec))
+    persistent = _symmetric_receive_buffers({kernel.occurrence_key[2]: kernels})
+    assert tuple((buf.rank, buf.layout.physical_bytes) for buf in persistent) == ((0, 8192), (1, 8192))
+    assert "megamoe_fused" in {op.spec.variant for op in kernels if op.spec.kind == "moe_dispatch"}
+    plan = replace(base_plan, persistent_buffers=persistent)
+    result = project_memory_capacity(CanonicalOriginSpine.Memory(step.case).resident_memory_ledger(graph, plan, base_plan.request_views))
+    baseline = project_memory_capacity(CanonicalOriginSpine.Memory(step.case).resident_memory_ledger(graph, base_plan, base_plan.request_views))
+    assert all(die.persistent_buffers.megamoe_symbuf_bytes == 8192 for die in result.ledger.value.dies)
     assert result.persistent_buffers_bytes == baseline.persistent_buffers_bytes + 8192
     assert result.total_used_bytes == baseline.total_used_bytes + 8192
 
@@ -194,66 +302,162 @@ class _Leaf:
         )
         work = ResourceWorkTerms(aiv_ops=dict(hw.vector_peaks_tflops)["vector"] * 5e6)
         return LeafExecutionProgram(op.occurrence_key, op.family, op.abi_binding.implementation_id, "dag", work,
-                                    lineage, op.stream_overlap, stages=(LeafStageSpec("vector", work),))
+                                    lineage, op.stream_overlap.value, stages=(LeafStageSpec("vector", work),))
 
 
-def test_canonical_registry_dispatches_aliases_in_mixed_replay():
-    registry = DefaultLeafFamilyRegistry((LeafKernelDescriptor(
-        "vector", frozenset({"vector_norm"}), frozenset({"rmsnorm_composite", "add_rmsnorm_quant_composite"}), _Leaf(),
-    ),))
-    case = _case(tp=2)
-    case["runtime"]["submission"] = {"kernel_launch_ms": 0.002, "graph_replay_ms": 0.001}
-    spine, _, _, plan = _compile(case, leaf_registry=registry)
-    result = spine.evaluate(plan, "model")
-    assert {op.family for op in result.kernels if op.traffic_basis == "executed_leaf"} == {"rmsnorm", "add_rmsnorm_quant"}
-    assert result.summary.host_dispatch_work_us == pytest.approx(1)
-    assert result.summary.exposed_host_bubble_us == pytest.approx(1)
-    assert result.step_capture_summary.capture_mode == "aclgraph_full"
-    assert result.step_capture_summary.capture_bucket == 1
-    assert result.step_capture_summary.graph_replay_count == 1
+def test_canonical_registry_rejects_unregistered_occurrences_before_lowering():
+    _, _, _, plan, _ = _compile(_case(tp=2), project=False)
+    embedding = next(op for _, ops in plan.kernels_by_rank for op in ops if op.family == "embedding")
+    default_registry = DefaultLeafFamilyRegistry()
+    registry = DefaultLeafFamilyRegistry((default_registry.lookup(leaf_occurrence(embedding, default_registry)),))
+
+    def unexpected_lower(op, hw):
+        pytest.fail(f"admission must complete before lowering {op.occurrence_key}")
+
+    with pytest.raises(ModelingError, match="leaf_implementation_unregistered.*embedding_allreduce.*allreduce"):
+        evaluate_plan(plan, "model", registry=registry, lower=unexpected_lower)
+
+
+def test_embedding_without_a_sealed_abi_fails_closed():
+    case = compose_case("qwen3-32b", "Ascend950DT_9581", tp=2, layers=1, prompt_tokens=16, output_tokens=2)
+    spine = CanonicalOriginSpine(parse_case(case))
+    request = StepRequest("decode", context=16, scope="model")
+    env = spine.resolve_environment(request)
+    env = replace(env, abi_snapshot=replace(env.abi_snapshot, available_symbols=frozenset()))
+    invocation = spine.resolve_invocation(request, environment=env)
+    with pytest.raises(
+        UnmodeledCapabilityError,
+        match="executable_abi_unavailable:embedding:embedding:.*symbol_unavailable:aclnnIndex",
+    ):
+        spine.compile_physical_plan(invocation.program, invocation)
 
 
 def test_collective_and_native_mla_bind_to_registered_owners(compiled):
-    spine, _, _, plan = compiled
+    spine, _, _, plan, _ = compiled
     collective = next(op for _, ops in plan.kernels_by_rank for op in ops if op.family == "allreduce")
-    prolog = _spec(compiled, "native_fusion", (2, 8, 576), prolog_v4_geometry={
-        "tokens": 2, "num_heads": 8, "hidden_size": 7168, "q_lora_rank": 1536, "kv_lora_rank": 512,
-        "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "weight_quant_mode": 2, "cache_mode": "PA_BSND",
-    })
-    assert (prolog.variant, prolog.query_tokens, prolog.prolog.hidden_size) == ("mla_prolog", 2, 7168)
+    prolog = _spec(compiled, "native_fusion", (2, 8, 576), execution=OpExecutionContract(
+        attention=OpAttentionContract(attention_contract=Slot.of(NativeAttentionContract(
+            SymbolName("aclnnMlaPrologV3WeightNz"), AttentionKernelSpec(
+                variant="mla_prolog", query_tokens=2, num_q_heads=8,
+                prolog=Slot.of(MlaPrologParams(7168, 1536, 512, 128, 64, weight_quant_mode=2)),
+            ),
+        ))),
+    ))
+    assert (prolog.variant, prolog.query_tokens, prolog.prolog.value.hidden_size) == ("mla_prolog", 2, 7168)
     storage = replace(collective, family="native_fusion", spec=prolog,
-                      abi_binding=replace(collective.abi_binding, implementation_id="mla_prolog_composite"))
+                      abi_binding=replace(collective.abi_binding, implementation_id="ascend_mla_prolog_v3", aclnn_symbol="aclnnMlaPrologV3WeightNz"))
     registry = DefaultLeafFamilyRegistry((
         LeafKernelDescriptor("collectives", frozenset({"collective"}),
                              frozenset({collective.abi_binding.implementation_id}), _Leaf()),
-        LeafKernelDescriptor("mla_prolog", frozenset({"attention"}), frozenset({"mla_prolog_composite"}), _Leaf()),
+        LeafKernelDescriptor("mla_prolog", frozenset({"attention"}), frozenset({"ascend_mla_prolog_v3"}), _Leaf()),
     ))
-    assert spine.lower_kernel(collective, plan.hardware_env, registry).source.family == "collectives"
-    assert spine.lower_kernel(storage, plan.hardware_env, registry).source.family == "mla_prolog"
+    assert spine.lower_kernel(collective, plan.hardware_env, Slot.of(registry)).source.family == "collectives"
+    assert spine.lower_kernel(storage, plan.hardware_env, Slot.of(registry)).source.family == "mla_prolog"
 
 
 @pytest.mark.parametrize(("mode", "host_work", "bubble", "replays", "updates"), (
-    ("eager", 4, 5, 0, 0), ("aclgraph_full", 1, 1, 1, 2), ("aclgraph_piecewise", 1, 1, 1, 2),
+    ("eager", 4, 7, 0, 0), ("aclgraph_full", 1, 0.75, 1, 2), ("aclgraph_piecewise", 1, 0.75, 1, 2),
 ))
 def test_typed_replay_overlaps_host_dispatch_and_batches_graph_launches(compiled, mode, host_work, bubble, replays, updates):
-    _, _, _, plan = compiled
+    _, _, _, plan, _ = compiled
     rank, base = plan.kernels_by_rank[0]
     vector, = (op for op in base if op.occurrence_key[-1] == "s0.l0.norm1")
     ops = tuple(replace(vector, occurrence_key=(0, 0, rank, f"v{i}"), capture_mode=mode, data_deps=(),
-                        control_deps=(), stream_overlap=StreamOverlapContract(0, "compute_main")) for i in range(2))
+                        control_deps=(), stream_overlap=Slot.of(StreamOverlapContract(0, "compute_main"))) for i in range(2))
     envelope = DispatchEnvelopeSpec(40, 20, False, 0.001, 0, 0, 0, 0, 0, 0, 0,
                                     host_submit_ms=0.003, host_submit_burst_ms=0.001,
                                     aiv_first_issue_ms=0.002, npugraph_issue_ms=0.0005,
                                     graph_task_update_ms=0.00025)
-    hw = replace(plan.hardware_env, primitive_binding=replace(plan.hardware_env.primitive_binding, dispatch_envelope=envelope))
+    # This synthetic leaf sizes work at the nominal vector rate for a 5 µs service time.
+    hw = replace(plan.hardware_env, rate_overlay=Slot(),
+                 primitive_binding=replace(plan.hardware_env.primitive_binding, dispatch_envelope=Slot.of(envelope)))
     registry = DefaultLeafFamilyRegistry((LeafKernelDescriptor(
-        "vector", frozenset({"vector_norm"}), frozenset({"rmsnorm_composite"}), _Leaf(),
+        "vector", frozenset({"vector_norm"}), frozenset({"torch_npu.npu_rms_norm"}), _Leaf(),
     ),))
-    spine = CanonicalOriginSpine(_case(tp=2), leaf_registry=registry)
-    replay = _typed_replay(replace(plan, hardware_env=hw, kernels_by_rank=((rank, ops),)), ops, spine.lower_kernel)
+    spine = CanonicalOriginSpine(parse_case(_case(tp=2)), leaf_registry=Slot.of(registry))
+    replay = build_typed_replay(replace(plan, hardware_env=hw, kernels_by_rank=((rank, ops),), replay_context=EMPTY_SLOT,
+                                        execution_envelope=EMPTY_SLOT), ops, spine.lower_kernel)
     assert replay.host_dispatch_work_us == pytest.approx(host_work)
     assert replay.exposed_host_bubble_us == pytest.approx(bubble)
     assert replay.duration_us == pytest.approx(10 + bubble)
     assert replay.capture.graph_replay_count == replays
     assert replay.capture.mutable_task_updates == updates
     assert replay.capture.graph_task_update_us == pytest.approx(updates * .25)
+
+
+def test_replay_moves_reused_versioned_port_reads_from_hbm_to_l2(compiled):
+    _, _, _, plan, _ = compiled
+    rank, base = plan.kernels_by_rank[0]
+    vector = next(op for op in base if op.family == "rmsnorm")
+    width = 1024
+    port = TensorPortContract("x", "ND", "uint8", (width,), (width,), width, width,
+                              producer_op_id="analysis_input", producer_port_name="output")
+    ops = tuple(replace(vector, occurrence_key=(0, 0, rank, f"reader{i}"), data_deps=(), control_deps=(),
+                        input_ports=(port,), stream_overlap=Slot.of(StreamOverlapContract(0, "compute_main"))) for i in range(2))
+
+    def lower(op, hw):
+        source = _Leaf().build_program(op, hw)
+        access = DirectionalHbmAccess(rank, "read", width, width, 0, width, hw.microarch.value.l2_sector_bytes,
+                                      width, "mte2_aiv")
+        source = replace(source, total_work=ResourceWorkTerms(hbm_read_bytes=width),
+                         stages=(LeafStageSpec("read", hbm_accesses=(access,)),),
+                         memory_delta=MemoryFootprintDelta(hbm_read_bytes=width, l2_miss_bytes=width))
+        return lower_leaf_program(source, hw)
+
+    plan = replace(plan, kernels_by_rank=((rank, ops),))
+    hw = resolve_hardware_env("Ascend910_9382")
+    replay = build_typed_replay(replace(plan, hardware_env=hw), ops, lower)
+    cold, warm = replay.kernels
+    assert (cold.hbm_read_bytes, cold.l2_hit_bytes, cold.l2_miss_bytes.value) == (width, 0, width)
+    assert (warm.hbm_read_bytes, warm.l2_hit_bytes, warm.l2_miss_bytes.value) == (0, width, 0)
+    arch = hw.microarch.value
+    arch = replace(
+        arch,
+        pipe_rate_entries=tuple(entry for entry in arch.pipe_rate_entries if entry.pipe.value != "l2"),
+        pipe_rate_scope_entries=tuple(entry for entry in arch.pipe_rate_scope_entries if entry.pipe.value != "l2"),
+    )
+    disabled = replace(hw, microarch=Slot.of(arch), rate_overlay=Slot(), primitive_binding=replace(hw.primitive_binding, mode="disabled"))
+    with pytest.raises(ModelingError, match="l2_service_rate_required.*reader1"):
+        build_typed_replay(replace(plan, hardware_env=disabled), ops, lower)
+
+
+def test_consumer_waits_for_native_cohort_publication(compiled, monkeypatch):
+    _, _, _, plan, _ = compiled
+    original = next(op for _, ops in plan.kernels_by_rank for op in ops if op.family == "rmsnorm")
+    signal = StreamEventHandle("peer-published", "peer0", 0, "compute_main")
+    wait = StreamWaitHandle(signal.event_id, 1, "compute_main")
+
+    def occurrence(replica, rank, name, stream, overlap):
+        return replace(original, occurrence_key=(replica, 0, rank, name), capture_mode="eager",
+                       data_deps=(), control_deps=(), stream_id=stream, stream_overlap=Slot.of(overlap))
+
+    peer0 = occurrence(0, 0, "peer0", 0, StreamOverlapContract(0, "compute_main", signal_events=(signal,)))
+    peer1 = occurrence(1, 1, "peer1", 0, StreamOverlapContract(0, "compute_main"))
+    consumer = occurrence(0, 0, "consumer", 1, StreamOverlapContract(1, "compute_main", wait_events=(wait,)))
+    plan = replace(plan, kernels_by_rank=((0, (peer0, consumer)), (1, (peer1,))))
+
+    def lower(op, hw):
+        source = _Leaf().build_program(op, hw)
+        leaf = lower_leaf_program(source, hw)
+        if op.occurrence_key[-1].startswith("peer"):
+            protocol = NativePeerProtocolSpec("hccl_collective", (0, 1), op.occurrence_key[2], 64, 1)
+            source = replace(source, execution_kind="native_peer", native_peer=Slot.of(protocol))
+            return lower_leaf_program(source, hw, bind_native_peer=lambda _source, _hw: NativeProgram(leaf.program, ()))
+        return leaf
+
+    def launch(engine, members, **kwargs):
+        assert len(members) == 2
+        dependencies = tuple(member["ready"] for member in members)
+        return {"parents": {
+            member["name"]: engine.submit(member["name"], after=dependencies, latency=0.01) for member in members
+        }}
+
+    monkeypatch.setattr("mindie_agent.sim.hub.evaluator.launch_native_cohort", launch)
+    replay = build_typed_replay(plan, (peer0, consumer, peer1), lower)
+    producer, downstream, remote = replay.kernels
+    assert producer.duration_us >= 10
+    assert remote.duration_us >= 10
+    assert downstream.start_us >= producer.start_us + producer.duration_us
+    edge, = replay.stream_sync_edges
+    assert (edge.src_occurrence_key, edge.dst_occurrence_key) == (producer.occurrence_key, downstream.occurrence_key)
+    assert edge.src_ts_ns == producer.end_ns <= edge.dst_ts_ns

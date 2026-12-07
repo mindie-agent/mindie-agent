@@ -17,16 +17,30 @@
 [Timeouts & Locks] O(layers + participants + sampled windows), no I/O or locks.
 [Side-Effect Policy] Read-only input metadata; no device or request execution.
 """
+from collections.abc import Callable, Iterable, Mapping
+from typing import TypeVar
+
 from mindie_agent.sim.prediction.capacity import Memory
 from mindie_agent.sim.prediction.execution.dispatch import cohorts
 from mindie_agent.sim.prediction.graph import GraphPolicy, _check_geometry
 from mindie_agent.sim.prediction.operator_analysis import cohort_sequence_counts
 from mindie_agent.sim.prediction.sharding.routing import cohort_padded_tokens
 from mindie_agent.sim.prediction.structure import parse_case
+from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.workload import RequestView
 
+_CaseField = TypeVar("_CaseField")
+_SequenceCounts = Callable[[int | list[int] | tuple[int, ...], tuple[int, ...]], dict[int, int]]
+_ProbeValue = (
+    str | bool | int | list[int] | dict[int, int] | dict[int, str]
+    | tuple[float, ...] | list[dict[str, int | float]] | list[dict[str, int | float | str]] | list[str]
+)
 
-def decode_windows(prompt_tokens, output_tokens, *, query_tokens=1, output_offsets=None):
+
+def decode_windows(
+    prompt_tokens: int, output_tokens: int, *, query_tokens: int = 1,
+    output_offsets: Iterable[int] | None = None,
+) -> tuple[dict[str, int], ...]:
     """Sample complete verification windows inside an explicit output horizon.
 
     ``generated_before`` is a declared cursor, not an acceptance estimate. For
@@ -39,7 +53,9 @@ def decode_windows(prompt_tokens, output_tokens, *, query_tokens=1, output_offse
     if query_tokens > output_tokens:
         raise ValueError("decode_query_exceeds_output_horizon")
     last = output_tokens - query_tokens
-    offsets = tuple(dict.fromkeys((0, last // 2, last) if output_offsets is None else output_offsets))
+    unique_offsets: dict[int, None] = dict.fromkeys(
+        (0, last // 2, last) if output_offsets is None else output_offsets)
+    offsets = tuple(unique_offsets)
     if not offsets or any(type(v) is not int or not 0 <= v <= last for v in offsets):
         raise ValueError("decode_window_cursor_outside_output_horizon")
     return tuple({"generated_before": offset, "context": prompt_tokens + offset,
@@ -47,8 +63,15 @@ def decode_windows(prompt_tokens, output_tokens, *, query_tokens=1, output_offse
                  for offset in offsets)
 
 
-def probe_capacity(case, *, context, tokens, sequences=1, phase="decode",
-                   padded_idle=False):
+def _limiting_pair_key(pair: tuple[float, float]) -> tuple[float, float]:
+    return pair[1] - pair[0], -pair[0]
+
+
+def probe_capacity(
+    case: Case | Mapping[str, _CaseField], *, context: int, tokens: int,
+    sequences: int | list[int] | tuple[int, ...] = 1, phase: str = "decode",
+    padded_idle: bool = False,
+) -> dict[str, _ProbeValue]:
     """Price resident weights/cache without running or gating a target graph.
 
     Like target_graphs, scalar sequences means *each* member of the first EP/DP
@@ -59,7 +82,8 @@ def probe_capacity(case, *, context, tokens, sequences=1, phase="decode",
     case = parse_case(case)
     _check_geometry(phase, tokens, 1, context, "body")
     participants = cohorts(case.runtime.parallel, case.machine)[0]
-    counts = cohort_sequence_counts(sequences, participants)
+    sequence_counts: _SequenceCounts = cohort_sequence_counts
+    counts = sequence_counts(sequences, participants)
     if not padded_idle:
         from mindie_agent.sim.prediction.graph import graph_padded_idle
         padded_idle = graph_padded_idle(case, phase, counts)
@@ -69,7 +93,7 @@ def probe_capacity(case, *, context, tokens, sequences=1, phase="decode",
 
     logical_views = {
         replica: tuple(
-            RequestView(f"capacity{replica}:{i}", tokens, context, False, phase)
+            RequestView.create(f"capacity{replica}:{i}", tokens, context, False, phase)
             for i in range(count))
         for replica, count in counts.items()
     }
@@ -109,35 +133,37 @@ def probe_capacity(case, *, context, tokens, sequences=1, phase="decode",
         fixed_non_cache = float(die.simultaneous_live_hbm_bytes) - die_cache
         die_cap = float(die.usable_hbm_bytes) - fixed_non_cache
         stage_die_pairs.setdefault((rep_i, stg_i), []).append((die_cache, die_cap))
-    violations, rows = [], []
+    violations: list[dict[str, int | float | str]] = []
+    rows: list[dict[str, int | float]] = []
     runtime = case.runtime
+    weights: list[float] = memory.weights
+    capacity: list[list[float]] = memory.capacity
+    workspace: list[float] = memory.workspace
     if context + tokens > runtime.max_model_len:
         violations.append({"constraint": "max_model_len", "required": context + tokens,
                            "available": runtime.max_model_len})
     for replica, count in counts.items():
-        for constraint, required, available in (
+        for constraint, required_count, available_count in (
                 ("max_num_seqs", count, runtime.max_num_seqs),
                 ("max_num_batched_tokens", count * tokens, runtime.max_num_batched_tokens)):
-            if required > available:
+            if required_count > available_count:
                 violations.append({"constraint": constraint, "replica": replica,
-                                   "required": required, "available": available})
+                                   "required": required_count, "available": available_count})
         for stage, per_request in enumerate(cache):
             pairs = stage_die_pairs.get((replica, stage))
             if pairs:
-                required, available = min(
-                    pairs, key=lambda pair: (pair[1] - pair[0], -pair[0]),
-                )
+                required, available = min(pairs, key=_limiting_pair_key)
             else:
                 required = per_request * count
-                available = memory.capacity[replica][stage]
-            resident = (memory.weights[stage] + memory.workspace[stage]
+                available = capacity[replica][stage]
+            resident = (weights[stage] + workspace[stage]
                         + memory.policy.reserved + required)
-            row = {"replica": replica, "stage": stage, "sequences": count,
+            row: dict[str, int | float] = {"replica": replica, "stage": stage, "sequences": count,
                    "cache_bytes": required, "cache_capacity_bytes": available,
                    "headroom_bytes": available - required,
                    "resident_bytes": resident,
-                   "weights_bytes": memory.weights[stage],
-                   "workspace_bytes": memory.workspace[stage],
+                   "weights_bytes": weights[stage],
+                   "workspace_bytes": workspace[stage],
                    "reserved_bytes": memory.policy.reserved}
             rows.append(row)
             if required > available:

@@ -21,7 +21,7 @@ provenance:
   source_locator: vllm-project/vllm-ascend@175ef4d49c2072f9233619636f0309f4f88b4e2c:vllm_ascend/core/dyntra_lb_scheduler.py
   source_type: architecture_and_runtime_guide
   supersedes: []
-revision: 2
+revision: 3
 schema: mindie-graded-unit/1
 tier: L3
 title: EPLB (Default/SwiftBalancer/FlashLB), DyntraLB intra-decoder DP balancing,
@@ -62,12 +62,11 @@ Use this workflow when eliminating cross-rank straggler bubbles across Data Para
    - Enable **only on Decode instances** via `--additional-config '{"scheduler_config": {"dyntra_lb_config": {"enabled": true, "mode": "dynamic"}}}'`. Never enable DyntraLB on Prefill nodes or combine it with `enable_balance_scheduling` or `profiling_chunk_config`.
    - DyntraLB pipelines decisions across two steps: all DP ranks all-gather running and admissible waiting KV-block counts, and the planner issues `In` (admit), `Out` (pause while keeping KV cache in HBM), and `Freeze` actions for the next step when imbalance exceeds `bubble_threshold` (default `5.0` KV blocks; `< 1.0` means normalized ratio `(max - avg) / max`) and a new request exceeds `long_req_block_threshold` (default `700` blocks).
 
-## Stage 2 — Configure EPLB policy (`Default`, `SwiftBalancer`, `FlashLB`) for MoE expert skew
+## Stage 2 — Configure EPLB policy (`stair` / `default` in current MRv2; historical `SwiftBalancer`/`FlashLB`)
 
-1. **Choose the EPLB policy (`vllm_ascend/eplb/core/policy/`):**
-   - **Hierarchical vs Global Default EPLB (`policy_default_eplb.py`):** Uses group-limited hierarchical node packing when `num_nodes` divides `num_expert_groups` (ideal for prefill with smaller EP), and global replication/packing for large-EP decode.
-   - **SwiftBalancer (`policy_swift_balancer.py`):** Minimizes the number of cross-device expert weight migrations per rebalance window—recommended on lower-interconnect-bandwidth A2 clusters.
-   - **FlashLB (`policy_flashlb.py`):** Applies layer-wise fluctuation thresholds to skip rebalancing layers whose expert heat drift is below threshold.
+1. **Choose the EPLB policy (`vllm_ascend/distributed/eplb/policy/factory.py`):**
+   - **Current upstream MRv2 (`--enable-eplb`):** The policy factory accepts `stair` (current STAIR policy) and `default` (`--eplb-config.policy default`).
+   - **Historical revision (`175ef4d49`, `vllm_ascend/eplb/core/policy/`):** Earlier revisions also exposed `SwiftBalancer` (`policy_swift_balancer.py`, minimizing cross-device expert weight migrations on A2) and `FlashLB` (`policy_flashlb.py`, skipping layers whose expert heat drift stayed below threshold); scope those policy names to that historical baseline.
 2. **Coordinate dynamic EPLB with model loaders:**
    - Note that `RFork` weight transfer (`--load-format rfork`) is incompatible with `dynamic_eplb=true` because live expert placement mutates after seed registration.
 

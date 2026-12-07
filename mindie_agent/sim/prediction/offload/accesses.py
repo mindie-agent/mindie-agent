@@ -17,19 +17,76 @@
 """
 from __future__ import annotations
 
-from collections import deque
-from collections.abc import Mapping
-from dataclasses import dataclass
 import math
-from typing import Any
+from collections import deque
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from hashlib import sha256
+from typing import TYPE_CHECKING, TypeAlias
+
+from mindie_agent.sim.ir.bindings import HBM, HOST_DRAM, SSD_NVME, StoragePoolId, domain_id_text
+from mindie_agent.sim.ir.op_semantics import AttentionSemantics
+from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.json_wire import JsonNull
+from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.structure_native import WireValue
 
 from .policy import OffloadPolicy
 
 
-_INDEX_POOL_TAIL_COMPONENT_BYTES = 4
+def _metadata_float(value: WireValue | None) -> float:
+    if isinstance(value, (int, float, str)):
+        return float(value)
+    raise ModelingError(f"operator_metadata_float_expected:{value!r}")
+
+
+def _metadata_int(value: WireValue | None) -> int:
+    if isinstance(value, (int, float, str)):
+        return int(value)
+    raise ModelingError(f"operator_metadata_int_expected:{value!r}")
+
+
+
+def _metadata_array(value: WireValue | None) -> Sequence[WireValue]:
+    if value is None or value is JsonNull.NULL:
+        return ()
+    if isinstance(value, (list, tuple)):
+        return value
+    raise ModelingError("offload_metadata_array_expected")
+
+
+def _access_text(value: WireValue | None) -> str:
+    if isinstance(value, str):
+        return value
+    raise ModelingError(f"state_access_text_expected:{value!r}")
+
+
+def _access_version(value: WireValue | None) -> int | None:
+    return None if value is None or value is JsonNull.NULL else _metadata_int(value)
+
+
+def _span_rows(value: WireValue | None) -> tuple[tuple[int, ...], ...]:
+    rows = []
+    for item in _metadata_array(value):
+        row = _metadata_array(item)
+        if any(isinstance(part, bool) for part in row):
+            raise ValueError("state_access_span_range_invalid")
+        rows.append(tuple(_metadata_int(part) for part in row))
+    return tuple(rows)
+
+
+if TYPE_CHECKING:
+    from mindie_agent.sim.schema.operators import IterationWork
+    from mindie_agent.sim.schema.workload import RequestView
+
+_AccessField: TypeAlias = str | float | bool | tuple[tuple[int, ...], ...] | None
+AccessRows: TypeAlias = Iterable["StateAccess | Mapping[str, WireValue | None]"]
+
+_BYTE_PAGE_SIZE = 4096
+_PAGE_SCALE = 1 << 64
+# Odd Weyl increment produces a deterministic, evenly spread page order.
+_PAGE_STRIDE = 0x9E3779B97F4A7C15
 _STRIDED_SPAN_ARITY = 4
-_RECURRENT_STATE_3D_RANK = 3
-_RECURRENT_STATE_4D_RANK = 4
 _CANONICAL_SPAN_EXPAND_LIMIT = 65536
 _PERIODIC_MIN_FULL_PERIODS = 3
 _SPAN_FORMATS = frozenset({"half_open", "start_count", "start_width_stride_count"})
@@ -41,7 +98,7 @@ _TRANSIENT_STORAGE_PREFIXES = (
 _TRANSIENT_STORAGE_SUFFIXES = (":staging", "@candidate", ":tmp", ":temp")
 
 
-def is_persistent_offload_access(access: "StateAccess") -> bool:
+def is_persistent_offload_access(access: StateAccess) -> bool:
     """True strictly for persistent cache/state storage eligible for DDR/SSD offload."""
     if access.temporary or not access.persistent:
         return False
@@ -50,9 +107,7 @@ def is_persistent_offload_access(access: "StateAccess") -> bool:
     storage = str(access.storage or "").strip().lower()
     if any(storage.startswith(prefix) for prefix in _TRANSIENT_STORAGE_PREFIXES):
         return False
-    if any(storage.endswith(suffix) for suffix in _TRANSIENT_STORAGE_SUFFIXES):
-        return False
-    return True
+    return not any(storage.endswith(suffix) for suffix in _TRANSIENT_STORAGE_SUFFIXES)
 
 
 def _canonical_span_format(normalized: tuple[tuple[int, ...], ...], fmt: str) -> str:
@@ -65,7 +120,7 @@ def _canonical_span_format(normalized: tuple[tuple[int, ...], ...], fmt: str) ->
 
 
 def _normalize_span(
-    value, *, span_format: str = "half_open",
+    value: Iterable[Iterable[int | float | str]] | None, *, span_format: str = "half_open",
 ) -> tuple[tuple[int, ...], ...]:
     """Stable hashable span identity across half_open, start_count, and strided forms.
 
@@ -264,7 +319,7 @@ def _coalesce_periodic_cluster(
         return None
     points = sorted({pt for run in cluster for pt in (run[0], _run_end(run))})
     emitted: list[tuple[int, int, int, int]] = []
-    for lo, hi in zip(points, points[1:]):
+    for lo, hi in zip(points, points[1:], strict=False):
         active = [run for run in cluster if run[0] < hi and _run_end(run) > lo]
         if not active:
             continue
@@ -311,7 +366,7 @@ def _coalesce_run_cluster(
             for idx in range(count)
         ]
         return _intervals_to_runs(_coalesce_intervals(intervals))
-    if all(_run_end(left) == right[0] for left, right in zip(cluster, cluster[1:])):
+    if all(_run_end(left) == right[0] for left, right in zip(cluster, cluster[1:], strict=False)):
         return _merge_boundary_touching(cluster)
     periodic = _coalesce_periodic_cluster(cluster)
     if periodic is not None:
@@ -388,16 +443,8 @@ def _canonical_span_key(
     return tuple(canonical)
 
 
-@dataclass(frozen=True)
-class StateAccess:
-    """Instance binding of one real state read/write/alias to an occurrence.
-
-    This is a private projection over existing OpSpec/TensorValue/StateEffect
-    data, not a new public IR.  ``bytes`` is the actual issued transfer volume
-    for this direction/span; ``read_bytes``/``write_bytes`` are retained for
-    callers that carry one record per direction.
-    """
-
+@dataclass(frozen=True, slots=True)
+class _StateAccessFields:
     occurrence: str
     producer: str
     request: str
@@ -424,28 +471,60 @@ class StateAccess:
     persistent: bool = True
     temporary: bool = False
 
-    def __post_init__(self):
-        fmt = str(self.span_format or "half_open")
-        norm_span = _normalize_span(self.span, span_format=fmt)
-        object.__setattr__(self, "span", norm_span)
-        object.__setattr__(self, "span_format", _canonical_span_format(norm_span, fmt))
-        bfmt = str(self.byte_span_format or "half_open")
-        norm_bspan = _normalize_span(self.byte_span, span_format=bfmt) if self.byte_span else ()
-        object.__setattr__(self, "byte_span", norm_bspan)
-        object.__setattr__(self, "byte_span_format", _canonical_span_format(norm_bspan, bfmt))
-        object.__setattr__(self, "span_unit", str(self.span_unit or ""))
-        object.__setattr__(self, "persistent", bool(self.persistent))
-        object.__setattr__(self, "temporary", bool(self.temporary))
-        if self.direction not in {"read", "write", "alias"}:
-            raise ValueError(f"state_access_direction_invalid:{self.direction}")
-        if not self.occurrence or not self.producer:
+
+@dataclass(frozen=True, slots=True, init=False)
+class StateAccess(_StateAccessFields):
+    """Instance binding of one real state read/write/alias to an occurrence.
+
+    This is a private projection over existing OpSpec/TensorValue/StateEffect
+    data, not a new public IR.  ``bytes`` is the actual issued transfer volume
+    for this direction/span; ``read_bytes``/``write_bytes`` are retained for
+    callers that carry one record per direction.
+    """
+
+    def __init__(
+        self, occurrence: str, producer: str, request: str, stage: int, layer: int, direction: str,
+        position: str = "cache", output: str = "", storage: str = "", state_version: int | None = None,
+        span: tuple[tuple[int, ...], ...] = (), rank: int | None = None, scope: str = "target",
+        bytes: float = 0.0, source: str = "", reader: str = "", grant: str = "", decision: str = "",
+        last_use: str = "", span_format: str = "half_open", byte_span: tuple[tuple[int, ...], ...] = (),
+        byte_span_format: str = "half_open", span_unit: str = "", persistent: bool = True, temporary: bool = False,
+    ) -> None:
+        if direction not in {"read", "write", "alias"}:
+            raise ValueError(f"state_access_direction_invalid:{direction}")
+        if not occurrence or not producer:
             raise ValueError("state_access_requires_occurrence_and_producer")
-        if isinstance(self.bytes, bool) or not math.isfinite(float(self.bytes)) or float(self.bytes) < 0:
+        if isinstance(bytes, bool) or not math.isfinite(float(bytes)) or float(bytes) < 0:
             raise ValueError("state_access_bytes_invalid")
-        object.__setattr__(self, "bytes", float(self.bytes))
+        fmt = str(span_format or "half_open")
+        bfmt = str(byte_span_format or "half_open")
+        span = _normalize_span(span, span_format=fmt)
+        byte_span = _normalize_span(byte_span, span_format=bfmt) if byte_span else ()
+        _StateAccessFields.__init__(
+            self, occurrence, producer, request, stage, layer, direction, position, output, storage,
+            state_version, span, rank, scope, float(bytes), source, reader, grant, decision, last_use,
+            _canonical_span_format(span, fmt), byte_span, _canonical_span_format(byte_span, bfmt),
+            str(span_unit or ""), bool(persistent), bool(temporary),
+        )
 
     @property
-    def key(self) -> tuple:
+    def key(
+        self,
+    ) -> tuple[
+        str,
+        str,
+        int,
+        str,
+        str,
+        int | None,
+        tuple[tuple[int, int, int, int], ...],
+        tuple[tuple[int, int, int, int], ...],
+        str,
+        str,
+        int | None,
+        str,
+        str,
+    ]:
         # One outer occurrence can carry several physical writers.  The
         # producer, stage, and exact byte coverage are part of the physical
         # access identity so disjoint slices within one cache line are never
@@ -457,7 +536,7 @@ class StateAccess:
                 self.span_unit, self.direction, self.rank, self.request,
                 self.scope)
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, _AccessField]:
         return {
             "occurrence": self.occurrence, "producer": self.producer,
             "request": self.request, "stage": self.stage, "layer": self.layer,
@@ -476,49 +555,63 @@ class StateAccess:
         }
 
 
-def _as_access(value: Any) -> StateAccess:
+_ACCESS_KEYS = frozenset((
+    "occurrence", "producer", "request", "stage", "layer", "direction", "position", "output",
+    "storage", "state_version", "span", "rank", "scope", "bytes", "read_bytes", "write_bytes",
+    "source", "reader", "grant", "decision", "last_use", "span_format", "byte_span",
+    "byte_span_format", "span_unit", "persistent", "temporary", "unit",
+))
+
+def _as_access(value: StateAccess | Mapping[str, WireValue | None]) -> StateAccess:
     if isinstance(value, StateAccess):
         return value
-    if isinstance(value, Mapping):
-        data = dict(value)
-        if "bytes" not in data:
-            data["bytes"] = data.get("write_bytes", data.get("read_bytes", 0.0))
-        data.pop("read_bytes", None)
-        data.pop("write_bytes", None)
-        data.setdefault("position", "cache")
-        data.setdefault("output", "")
-        data.setdefault("storage", "")
-        data.setdefault("scope", "target")
-        fmt = str(data.get("span_format") or "half_open")
-        norm_span = _normalize_span(data.get("span", ()), span_format=fmt)
-        data["span"] = norm_span
-        data["span_format"] = _canonical_span_format(norm_span, fmt)
-        raw_bspan = data.get("byte_span", ())
-        bfmt = str(data.get("byte_span_format") or fmt)
-        norm_bspan = _normalize_span(raw_bspan, span_format=bfmt) if raw_bspan else ()
-        data["byte_span"] = norm_bspan
-        data["byte_span_format"] = _canonical_span_format(norm_bspan, bfmt)
-        data["span_unit"] = str(data.get("span_unit") or data.pop("unit", "") or "")
-        temporary = bool(data.get("temporary", False))
-        raw_persistent = data.get("persistent")
-        data["temporary"] = temporary
-        data["persistent"] = (not temporary) if raw_persistent is None else bool(raw_persistent)
-        data.setdefault("rank", None)
-        data.setdefault("state_version", None)
-        data.setdefault("source", "")
-        data.setdefault("reader", "")
-        data.setdefault("grant", "")
-        data.setdefault("decision", "")
-        data.setdefault("last_use", "")
-        return StateAccess(**data)
-    raise TypeError("state_access_mapping_or_StateAccess_required")
+    data = dict(value)
+    extra = data.keys() - _ACCESS_KEYS
+    if extra:
+        raise TypeError(f"state_access_unexpected_fields:{sorted(extra)}")
+    size = data.get("bytes", data.get("write_bytes", data.get("read_bytes", 0.0)))
+    if isinstance(size, bool):
+        raise ValueError("state_access_bytes_invalid")
+    fmt = str(data.get("span_format") or "half_open")
+    bfmt = str(data.get("byte_span_format") or fmt)
+    temporary = bool(data.get("temporary", False))
+    persistent = data.get("persistent")
+    return StateAccess(
+        occurrence=_access_text(data["occurrence"]),
+        producer=_access_text(data["producer"]),
+        request=_access_text(data["request"]),
+        stage=_metadata_int(data["stage"]),
+        layer=_metadata_int(data["layer"]),
+        direction=_access_text(data["direction"]),
+        position=_access_text(data.get("position", "cache")),
+        output=_access_text(data.get("output", "")),
+        storage=_access_text(data.get("storage", "")),
+        state_version=_access_version(data.get("state_version")),
+        span=_span_rows(data.get("span")),
+        rank=_access_version(data.get("rank")),
+        scope=_access_text(data.get("scope", "target")),
+        bytes=_metadata_float(size),
+        source=_access_text(data.get("source", "")),
+        reader=_access_text(data.get("reader", "")),
+        grant=_access_text(data.get("grant", "")),
+        decision=_access_text(data.get("decision", "")),
+        last_use=_access_text(data.get("last_use", "")),
+        span_format=fmt,
+        byte_span=_span_rows(data.get("byte_span")),
+        byte_span_format=bfmt,
+        span_unit=str(data.get("span_unit") or data.get("unit") or ""),
+        persistent=not temporary if persistent is None else bool(persistent),
+        temporary=temporary,
+    )
 
 
-def _as_accesses(values) -> tuple[StateAccess, ...]:
+def _as_accesses(
+    values: AccessRows | None,
+) -> tuple[StateAccess, ...]:
     return tuple(_as_access(value) for value in (values or ()))
 
 
-def _unique_accesses(accesses) -> tuple[StateAccess, ...]:
+def _unique_accesses(accesses: Iterable[StateAccess]) -> tuple[StateAccess, ...]:
     seen = set()
     result = []
     for access in accesses:
@@ -529,187 +622,123 @@ def _unique_accesses(accesses) -> tuple[StateAccess, ...]:
     return tuple(result)
 
 
-def _access_bytes(accesses, direction: str) -> float:
+def _access_bytes(accesses: Iterable[StateAccess], direction: str) -> float:
     return float(sum(access.bytes for access in _unique_accesses(accesses)
                      if access.direction == direction))
 
 
-def _physical_producer_output(meta: Mapping, occurrence: str,
-                              default_output: str = "") -> tuple[str, str]:
-    """Read the producer/output port carried by the selected op.
-
-    Only producer-owned fields are consumed.  A generic metadata key named
-    ``producer`` is not guessed to be a state port; explicit lowering owners
-    supply ``state_producer``/``state_output`` or ``state_producer_output``.
-    When none is present the selected occurrence itself is the writer.
-    """
-    raw = meta.get("state_producer_output")
-    producer = ""
-    output = ""
-    if isinstance(raw, Mapping):
-        producer = str(raw.get("producer") or "")
-        output = str(raw.get("output") or "")
-    elif isinstance(raw, (tuple, list)) and len(raw) >= 2:
-        producer, output = str(raw[0] or ""), str(raw[1] or "")
-    producer = producer or str(
-        meta.get("state_producer") or meta.get("cache_producer") or "")
-    output = output or str(
-        meta.get("state_output") or meta.get("cache_output") or "")
-    return producer or occurrence, output or default_output
+def _physical_producer_output(op: OpSpec, default_output: str) -> tuple[str, str]:
+    """Read the producer-owned output identity carried by this occurrence."""
+    link = op.ports.producer_link
+    if link.present:
+        return link.value.producer.value, link.value.port.value
+    primary = op.ports.primary_output
+    return (domain_id_text(op.execution.attention.cache_producer, op.op_id),
+            primary.value.value if primary.present else default_output)
 
 
-def _accesses_from_ops(work: Any, physical_ops=None) -> tuple[StateAccess, ...]:
-    """Compatibility binding from real selected op metadata only.
+def _declared_memory_accesses(work: IterationWork, op: OpSpec) -> tuple[StateAccess, ...]:
+    """Attach an occurrence and a request owner to typed physical memory traffic."""
+    valid = tuple(view.request_id for view in work.plan.requests if not view.padding)
+    requests = op.requests
+    request = valid[0] if len(valid) == 1 else next(
+        (item for item in requests if item in valid), requests[0] if requests else "*",
+    )
+    scope = "draft" if op.capture_replay.producer_scope == "draft" else "target"
+    return tuple(
+        StateAccess(
+            occurrence=op.op_id, producer=op.op_id, request=request, stage=op.stage, layer=op.layer,
+            direction=direction, position=access.residency.value_or("local"), output=access.buffer,
+            storage=access.buffer, bytes=access.bytes, scope=scope,
+        )
+        for access in op.execution.memory.memory_accesses
+        for direction in (("read", "write") if access.direction == "readwrite" else (access.direction,))
+    )
 
-    It never walks the model layer list, a token total or a capacity delta.
-    Missing state-byte/output/storage bindings stay absent; the lowering owner
-    must supply them through the explicit ``state_accesses`` argument.
-    """
-    ops = (tuple(physical_ops) if physical_ops is not None
-           else tuple(getattr(work, "ops", ()) or ()))
-    if not ops:
-        return ()
-    all_ops = tuple(getattr(work, "ops", ()) or ()) or ops
-    cache_views_by_owner: dict[tuple[int, int, str], Mapping] = {}
-    for candidate in all_ops:
-        if str(getattr(candidate, "family", "")) != "cache_store":
-            continue
-        c_meta = dict(getattr(candidate, "metadata", ()) or ())
-        ctv = c_meta.get("cache_tensor_view")
-        if isinstance(ctv, Mapping):
-            c_scope = "draft" if c_meta.get("producer_scope") == "draft" else "target"
-            c_key = (int(getattr(candidate, "stage", 0)), int(getattr(candidate, "layer", -1)), c_scope)
-            cache_views_by_owner.setdefault(c_key, ctv)
-    plan = getattr(work, "plan", None)
-    plan_views = tuple(getattr(plan, "requests", ()) or ())
-    padding_ids = {str(view.request_id) for view in plan_views
-                   if getattr(view, "padding", False)}
-    views_by_id = {str(view.request_id): view for view in plan_views}
-    result = []
+
+def _accesses_from_ops(
+    work: IterationWork, physical_ops: Iterable[OpSpec] | None = None
+) -> tuple[StateAccess, ...]:
+    """Bind persistent accesses from selected typed operator declarations."""
+    ops = tuple(physical_ops) if physical_ops is not None else work.ops
+    views_by_id = {view.request_id: view for view in work.plan.requests}
+    padding_ids = {key for key, view in views_by_id.items() if view.padding}
+    result: list[StateAccess] = []
     for op in ops:
-        meta = dict(getattr(op, "metadata", ()) or ())
-        stage = int(getattr(op, "stage", 0))
-        layer = int(getattr(op, "layer", -1))
-        raw_requests = tuple(getattr(op, "requests", ()) or ("*",))
-        requests = tuple(request for request in raw_requests
-                         if str(request) not in padding_ids)
-        if not requests:
+        raw_requests = op.requests or ("*",)
+        requests = tuple(request for request in raw_requests if request not in padding_ids)
+        if not requests or op.execution.moe.shared_owner.value_or(False):
             continue
-        scope = "draft" if meta.get("producer_scope") == "draft" else "target"
-        occurrence = str(getattr(op, "op_id", ""))
-        kind = str(meta.get("cache_kind", ""))
-        producer, bound_output = _physical_producer_output(
-            meta, occurrence, kind)
-        if kind == "index_pool_tail":
-            retained = int(meta.get("retained_rows", 0) or 0)
-            width = int(meta.get("index_width", 0) or 0)
-            write = float(meta.get("write_bytes", 0.0) or 0.0)
-            if write <= 0 and retained and width:
-                write = float(retained * width * 2 * _INDEX_POOL_TAIL_COMPONENT_BYTES)
-            if write <= 0:
-                write = float(getattr(op, "mte3_bytes", 0.0) or 0.0)
-            if write > 0:
+        scope = "draft" if op.capture_replay.producer_scope == "draft" else "target"
+        kind = op.execution.attention.cache_kind.text_or("")
+        producer, bound_output = _physical_producer_output(op, kind)
+        if op.execution.memory.memory_accesses:
+            result.extend(_declared_memory_accesses(work, op))
+        elif kind == "index_pool_tail":
+            rows = op.execution.attention.tail_rows.value_or(0)
+            if op.mte3_bytes > 0:
                 result.append(StateAccess(
-                    occurrence=occurrence, producer=producer,
-                    request=requests[0] if requests else "*", stage=stage,
-                    layer=layer, direction="write", position="tail",
-                    output=bound_output or kind, storage=kind, bytes=write,
-                    span=((0, retained),) if retained else (),
+                    occurrence=op.op_id, producer=producer, request=requests[0], stage=op.stage,
+                    layer=op.layer, direction="write", position="tail", output=bound_output,
+                    storage=kind, bytes=op.mte3_bytes, span=((0, rows),) if rows else (),
                     scope=scope, source=producer,
                 ))
-            continue
-        if bool(meta.get("shared_owner", False)):
-            continue
-        if kind and str(getattr(op, "family", "")) == "cache_store":
+        elif kind and op.family == "cache_store":
             _append_cache_store_accesses(
-                result, op, meta, raw_requests, requests, views_by_id,
-                bound_output, kind, occurrence, producer, stage, layer, scope)
-            continue
-        sibling_ctv = cache_views_by_owner.get((stage, layer, scope))
-        gqa = meta.get("gqa_decode") or meta.get("gqa_prefill")
-        if not isinstance(gqa, Mapping):
-            gqa = _mixed_gqa_contract(op, meta, sibling_ctv)
-        if isinstance(gqa, Mapping):
-            _append_gqa_history_accesses(
-                result, meta, gqa, sibling_ctv, raw_requests, padding_ids,
-                bound_output, occurrence, producer, stage, layer, scope)
-            continue
-        contract = meta.get("gdn_state_contract")
-        if contract:
-            _append_gdn_state_accesses(
-                result, op, meta, contract, raw_requests, padding_ids,
-                bound_output, occurrence, producer, stage, layer, scope)
-            continue
-        read = float(meta.get("state_read_bytes", 0.0) or 0.0)
-        write = float(meta.get("state_write_bytes", 0.0) or 0.0)
-        if read > 0:
+                result, op, raw_requests, requests, views_by_id,
+                bound_output, kind, op.op_id, producer, op.stage, op.layer, scope,
+            )
+        elif op.semantics.present and isinstance(op.semantics.value, AttentionSemantics):
+            _append_gqa_history_accesses(result, op, raw_requests, padding_ids, bound_output, producer, scope)
+        else:
+            recurrent = op.execution.recurrent
+            write = recurrent.state_write_bytes.value_or(0.0)
+            if write <= 0:
+                continue
             for request in requests:
                 result.append(StateAccess(
-                    occurrence=occurrence, producer=producer,
-                    request=request, stage=stage, layer=layer,
-                    direction="read", position="state",
-                    output=bound_output,
-                    storage=str(meta.get("state_layout", "state")),
-                    state_version=(meta.get("state_read_versions") or (None,))[0]
-                    if isinstance(meta.get("state_read_versions"), (tuple, list)) else None,
-                    bytes=read / max(1, len(requests)), scope=scope,
-                    source=producer,
-                ))
-        if write > 0:
-            for request in requests:
-                result.append(StateAccess(
-                    occurrence=occurrence, producer=producer,
-                    request=request, stage=stage, layer=layer,
-                    direction="write", position="state",
-                    output=bound_output,
-                    storage=str(meta.get("state_layout", "state")),
-                    state_version=(meta.get("state_commit_versions") or (None,))[0]
-                    if isinstance(meta.get("state_commit_versions"), (tuple, list)) else None,
-                    bytes=write / max(1, len(requests)), scope=scope,
-                    source=producer,
+                    occurrence=op.op_id, producer=producer, request=request, stage=op.stage,
+                    layer=op.layer, direction="write", position="state", output=bound_output,
+                    storage=recurrent.state_layout.text_or("state"), bytes=write / len(requests),
+                    scope=scope, source=producer,
                 ))
     return tuple(result)
 
 
-def _request_cache_store_rows(view: Any, *, scope: str) -> int:
+def _request_cache_store_rows(view: RequestView, *, scope: str) -> int:
     """Logical rows written to KV cache by one request view (0 for padding)."""
-    if getattr(view, "padding", False):
+    if view.padding:
         return 0
-    logical = int(getattr(view, "logical_q_len", getattr(view, "q_len", 0)) or 0)
-    if scope == "target" and getattr(view, "draft_verify", True):
-        proposal = int(getattr(view, "draft_proposal_tokens", 0) or 0)
+    logical = view.logical_q_len
+    if scope == "target" and view.draft_verify:
+        proposal = view.draft_proposal_tokens
         if proposal > 0:
-            if getattr(view, "phase", "") == "decode":
+            if view.phase == "decode":
                 return max(logical, 1 + proposal)
             return logical + proposal
     return max(0, logical)
 
 
-def _draft_cache_store_rows(meta: Mapping) -> dict[str, int]:
-    """Extract per-request draft row counts attached by ``_tag_draft_ops``."""
-    raw = meta.get("draft_rows_by_request")
-    if isinstance(raw, Mapping):
-        return {str(req): max(0, int(cnt or 0)) for req, cnt in raw.items()}
-    if isinstance(raw, (tuple, list)):
-        rows: dict[str, int] = {}
-        for item in raw:
-            if isinstance(item, (tuple, list)) and len(item) >= 2:
-                rows[str(item[0])] = max(0, int(item[1] or 0))
-        return rows
-    return {}
-
-
 def _append_cache_store_accesses(
-    result, op, meta, raw_requests, requests, views_by_id,
-    bound_output, kind, occurrence, producer, stage, layer, scope,
-):
-    write = float(getattr(op, "mte3_bytes", 0.0) or 0.0)
-    if write <= 0.0:
-        write = float(getattr(op, "hbm_bytes", 0.0) or 0.0) / 2.0
-    ctv = meta.get("cache_tensor_view")
-    row_bytes = float(ctv.get("cache_row_bytes", 0.0) or 0.0) if isinstance(ctv, Mapping) else 0.0
+    result: list[StateAccess],
+    op: OpSpec,
+    raw_requests: tuple[str, ...],
+    requests: tuple[str, ...],
+    views_by_id: Mapping[str, RequestView],
+    bound_output: str,
+    kind: str,
+    occurrence: str,
+    producer: str,
+    stage: int,
+    layer: int,
+    scope: str,
+) -> None:
+    write = op.mte3_bytes if op.mte3_bytes > 0 else op.hbm_bytes / 2.0
+    row_bytes = op.execution.memory.cache_row_bytes.value_or(
+        float(sum(plane.row_bytes.value_or(0) for plane in op.ports.kv_ports)),
+    )
     if scope == "draft":
-        draft_rows = _draft_cache_store_rows(meta)
+        draft_rows = {row.request_id: row.tokens for row in op.execution.token_work.selected_tokens_by_request}
         if draft_rows:
             if row_bytes > 0.0:
                 for req in requests:
@@ -729,8 +758,8 @@ def _append_cache_store_accesses(
                     key = str(req)
                     if key in draft_rows:
                         total_draft += draft_rows[key]
-                    elif key in views_by_id and getattr(views_by_id[key], "padding", False):
-                        total_draft += max(0, int(getattr(views_by_id[key], "q_len", 0) or 0))
+                    elif key in views_by_id and views_by_id[key].padding:
+                        total_draft += max(0, views_by_id[key].q_len)
                 if total_draft > 0:
                     for req in requests:
                         req_bytes = write * (float(draft_rows.get(str(req), 0)) / float(total_draft))
@@ -766,8 +795,8 @@ def _append_cache_store_accesses(
         total_phys = 0
         for req in raw_requests:
             view = views_by_id[str(req)]
-            if getattr(view, "padding", False):
-                total_phys += max(0, int(getattr(view, "q_len", 0) or 0))
+            if view.padding:
+                total_phys += max(0, view.q_len)
             else:
                 total_phys += _request_cache_store_rows(view, scope=scope)
         if total_phys > 0:
@@ -798,386 +827,114 @@ def _append_cache_store_accesses(
         ))
 
 
-def _is_plain_gqa_cache_representations(reprs: Any) -> bool:
-    """True when ``cache_representations`` declares only plain unpacked rows."""
-    if not isinstance(reprs, Mapping):
-        return False
-    for cfg in reprs.values():
-        if not isinstance(cfg, Mapping):
-            return False
-        if int(cfg.get("group_size", 0) or 0) > 0:
-            return False
-        scale = str(cfg.get("scale_dtype", "none") or "none").strip().lower()
-        if scale not in {"", "none"}:
-            return False
-        if int(cfg.get("suffix_elements", 0) or 0) > 0:
-            return False
-        if int(cfg.get("packed_elements", 1) or 1) != 1:
-            return False
-        if int(cfg.get("alignment", 1) or 1) > 1:
-            return False
-        if str(cfg.get("dtype", "") or "").strip().lower() == "fp4_e2m1":
-            return False
-    return True
-
-
-def _plain_cache_tensor_row_bytes(ctv: Mapping | None) -> float | None:
-    """Return exact plain unpacked KV row bytes from a sibling ``cache_tensor_view``.
-
-    Returns ``None`` if ``ctv`` is absent, or ``0.0`` if ``ctv`` declares
-    packed, block-quantized, scaled, or padded rows that must stay gated.
-    """
-    if not isinstance(ctv, Mapping):
-        return None
-    if int(ctv.get("cache_group_size", 0) or 0) > 0:
-        return 0.0
-    scale = str(ctv.get("cache_scale_dtype", "none") or "none").strip().lower()
-    if scale not in {"", "none"}:
-        return 0.0
-    key_dtype = str(ctv.get("key_dtype") or "").strip().lower()
-    val_dtype = str(ctv.get("value_dtype") or "").strip().lower()
-    if not key_dtype or not val_dtype or "fp4_e2m1" in {key_dtype, val_dtype}:
-        return 0.0
-    key_shape = ctv.get("key_shape")
-    if not isinstance(key_shape, (tuple, list)) or len(key_shape) < _RECURRENT_STATE_3D_RANK:
-        return None
-    kv_heads = int(key_shape[1] or 0)
-    head_dim = int(key_shape[2] or 0)
-    if kv_heads <= 0 or head_dim <= 0:
-        return None
-    from mindie_agent.sim.schema.common import dtype_bytes
-    plain = float(kv_heads * head_dim) * (
-        float(dtype_bytes(key_dtype)) + float(dtype_bytes(val_dtype))
-    )
-    declared = float(ctv.get("cache_row_bytes", 0.0) or 0.0)
-    if declared > 0.0 and abs(declared - plain) > 1e-6:
-        return 0.0
-    return declared if declared > 0.0 else plain
-
-
-def _mixed_gqa_contract(
-    op: Any, meta: Mapping, sibling_ctv: Mapping | None,
-) -> dict[str, Any] | None:
-    """Build a plain GQA history contract for mixed prefill+decode attention ops."""
-    if str(getattr(op, "family", "")) != "attention":
-        return None
-    req_shapes = meta.get("request_shapes")
-    if not req_shapes:
-        return None
-    cp_pairs = meta.get("cp_per_rank_pairs") or ()
-    cp = len(cp_pairs) if isinstance(cp_pairs, (tuple, list)) and cp_pairs else 1
-    if cp > 1 or float(meta.get("selection_read_bytes", 0.0) or 0.0) > 0.0:
-        return None
-    if meta.get("prefix_shared_rows") or meta.get("prefix_read") or meta.get("sparse_prefix_unknown"):
-        return None
-    # Detect sliding-window truncation when local_shape records fewer rows than full causal kv_len.
-    local_shape = tuple(getattr(op, "local_shape", ()) or ())
-    full_rows = sum(
-        int(pair[0] or 0) + int(pair[1] or 0)
-        for pair in req_shapes
-        if isinstance(pair, (tuple, list)) and len(pair) >= 2
-    )
-    if len(local_shape) >= 2 and full_rows > 0 and int(local_shape[1] or 0) < full_rows:
-        return None
-    atv = meta.get("attention_tensor_view")
-    kv_heads = 0
-    head_dim = 0
-    if isinstance(atv, Mapping):
-        if str(atv.get("kv_storage") or "") == "none":
-            return None
-        kv_heads = int(atv.get("local_kv_heads", 0) or 0)
-        head_dim = int(atv.get("head_dim", 0) or 0)
-    if (kv_heads <= 0 or head_dim <= 0) and isinstance(sibling_ctv, Mapping):
-        key_shape = sibling_ctv.get("key_shape")
-        if isinstance(key_shape, (tuple, list)) and len(key_shape) >= _RECURRENT_STATE_3D_RANK:
-            kv_heads = int(key_shape[1] or 0)
-            head_dim = int(key_shape[2] or 0)
-    if kv_heads <= 0 or head_dim <= 0:
-        return None
-    return {
-        "requests": tuple(req_shapes),
-        "kv_heads": kv_heads,
-        "head_dim": head_dim,
-        "window": int(meta.get("window", 0) or 0),
-        "cp": cp,
-    }
-
-
 def _append_gqa_history_accesses(
-    result, meta, gqa, sibling_ctv, raw_requests, padding_ids, bound_output,
-    occurrence, producer, stage, layer, scope,
-):
-    """Bind plain dense/ragged GQA historical KV read spans from GQA contracts.
-
-    Packed/quantized K/V, shared prefixes, sliding windows, and CP ownership
-    bind through explicit physical ``memory_accesses``/``state_accesses`` emitted
-    by the attention lowering owner (``W2-OP01`` ``gqa_contracts.py``).
-    """
-    req_shapes = tuple(gqa.get("requests", ()) or ())
-    kv_heads = int(gqa.get("kv_heads", 0) or 0)
-    head_dim = int(gqa.get("head_dim", 0) or 0)
-    if not req_shapes or kv_heads <= 0 or head_dim <= 0:
+    result: list[StateAccess],
+    op: OpSpec,
+    raw_requests: tuple[str, ...],
+    padding_ids: set[str],
+    bound_output: str,
+    producer: str,
+    scope: str,
+) -> None:
+    """Bind dense, unquantized GQA history from its local sequence geometry."""
+    semantics = op.semantics.value
+    attention = op.execution.attention
+    if (not isinstance(semantics, AttentionSemantics) or semantics.variant != "mha_gqa"
+            or semantics.sliding_window.value_or(0) > 0 or semantics.cp_semantics.present
+            or op.sharding.cp.value_or(1) > 1 or op.sharding.dcp_degree.value_or(1) > 1
+            or semantics.mask_kind == "prefix_lm"):
         return
-    if int(gqa.get("window", 0) or 0) > 0 or int(gqa.get("cp", 1) or 1) > 1:
+    key, value = semantics.k_cache_plane, semantics.v_cache_plane
+    if any(plane.scheme != "unquantized" or plane.storage_dtype.value == "fp4_e2m1"
+           for plane in (key, value)):
         return
-    atv = meta.get("attention_tensor_view")
-    if isinstance(atv, Mapping) and atv.get("cache_representations"):
-        if not _is_plain_gqa_cache_representations(atv["cache_representations"]):
-            return
-    ctv_row_bytes = _plain_cache_tensor_row_bytes(sibling_ctv)
-    if ctv_row_bytes == 0.0:
+    row_bytes = semantics.kv_heads_local * (
+        (semantics.qk_nope_dim + semantics.qk_rope_dim) * dtype_bytes(key.storage_dtype.value)
+        + semantics.v_head_dim * dtype_bytes(value.storage_dtype.value)
+    )
+    sequences = attention.sequences
+    if not sequences and attention.attention_traffic_plan.present:
+        sequences = attention.attention_traffic_plan.value.sequences
+    external = attention.cert_kv_hbm_read_bytes
+    if external.present and external.value < sum(shape.context for shape in sequences) * row_bytes:
         return
-    from mindie_agent.sim.schema.common import dtype_bytes
-    if ctv_row_bytes is not None and ctv_row_bytes > 0.0:
-        row_bytes = ctv_row_bytes
-    elif isinstance(atv, Mapping) and atv.get("key_dtype") and atv.get("value_dtype"):
-        row_bytes = float(kv_heads * head_dim) * (
-            float(dtype_bytes(str(atv["key_dtype"])))
-            + float(dtype_bytes(str(atv["value_dtype"])))
-        )
-    else:
-        kv_dtype = str(gqa.get("kv_dtype") or "bf16")
-        row_bytes = float(2 * kv_heads * head_dim) * float(dtype_bytes(kv_dtype))
-    if row_bytes <= 0.0:
+    if not sequences:
         return
-    for slot, shape_pair in enumerate(req_shapes):
-        if not isinstance(shape_pair, (tuple, list)) or len(shape_pair) < 2:
-            continue
-        context = int(shape_pair[1] or 0)
-        if context <= 0:
-            continue
-        req = (
-            str(raw_requests[slot])
-            if slot < len(raw_requests)
-            else (str(raw_requests[0]) if len(raw_requests) == 1 else f"req:{slot}")
-        )
-        if req in padding_ids:
+    if len(raw_requests) != len(sequences):
+        raise ModelingError(f"gqa_history_sequence_count_mismatch:{op.op_id}")
+    for request, shape in zip(raw_requests, sequences, strict=True):
+        if request in padding_ids or shape.context <= 0 or row_bytes <= 0:
             continue
         result.append(StateAccess(
-            occurrence=occurrence, producer=producer,
-            request=req, stage=stage, layer=layer,
-            direction="read", position="cache",
-            output=bound_output or "gqa_kv", storage="gqa_kv",
-            span=((0, context),),
-            scope=scope, bytes=float(context) * row_bytes,
-            source=producer,
+            occurrence=op.op_id, producer=producer, request=request, stage=op.stage, layer=op.layer,
+            direction="read", position="cache", output=bound_output or "gqa_kv", storage="gqa_kv",
+            span=((0, shape.context),), scope=scope, bytes=float(shape.context) * row_bytes, source=producer,
         ))
 
 
-def _gdn_value_input_shapes(meta: Mapping, contract: Mapping) -> tuple[tuple[int, ...], ...]:
-    """Extract typed tensor layout shapes declared on a GDN state op."""
-    shapes: list[tuple[int, ...]] = []
-    for raw in (meta.get("state_value_inputs"), contract.get("value_inputs")):
-        if not isinstance(raw, (tuple, list)):
-            continue
-        for entry in raw:
-            if not isinstance(entry, Mapping):
-                continue
-            layout = entry.get("layout")
-            shape = layout.get("shape") if isinstance(layout, Mapping) else None
-            if isinstance(shape, (tuple, list)) and shape:
-                shapes.append(tuple(int(dim or 0) for dim in shape))
-    return tuple(shapes)
-
-
-def _gdn_conv_channels(op: Any, meta: Mapping, contract: Mapping) -> int:
-    """Resolve conv channel width without misreading flattened 1D ``local_shape``."""
-    for shape in _gdn_value_input_shapes(meta, contract):
-        if len(shape) >= 2 and shape[-1] > 0:
-            return int(shape[-1])
-    local_shape = tuple(getattr(op, "local_shape", ()) or ())
-    if len(local_shape) >= 2 and int(local_shape[-1] or 0) > 0:
-        return int(local_shape[-1])
-    return int(meta.get("channels", 0) or 0)
-
-
-def _gdn_recurrent_state_bytes(op: Any, meta: Mapping, contract: Mapping, element: float) -> float:
-    """Resolve per-request recurrent state bytes from contract dims or typed tensor shape."""
-    heads = int(meta.get("heads", contract.get("heads", 0)) or 0)
-    dk = int(meta.get("dk", contract.get("dk", 0)) or 0)
-    dv = int(meta.get("dv", contract.get("dv", 0)) or 0)
-    if heads > 0 and dk > 0 and dv > 0:
-        return float(heads * dk * dv) * element
-    local_shape = tuple(int(dim or 0) for dim in (getattr(op, "local_shape", ()) or ()))
-    candidates = (local_shape,) + _gdn_value_input_shapes(meta, contract)
-    for shape in candidates:
-        if len(shape) >= _RECURRENT_STATE_4D_RANK:
-            elems = shape[1] * shape[2] * shape[3]
-            if elems > 0:
-                return float(elems) * element
-        if len(shape) == _RECURRENT_STATE_3D_RANK:
-            elems = shape[0] * shape[1] * shape[2]
-            if elems > 0:
-                return float(elems) * element
-    return 0.0
-
-
-def _append_gdn_state_accesses(
-    result, op, meta, contract, raw_requests, padding_ids, bound_output,
-    occurrence, producer, stage, layer, scope,
-):
-    # The original-slot contract is the physical access authority.
-    # Local chunk banks carry scope="local" and never hit host cache tiers;
-    # gather/scatter split cache_read and cache_publish directions explicitly.
-    contract_scope = str(contract.get("scope") or "").strip().lower()
-    target_kind = str(contract.get("target_kind") or "").strip().lower()
-    if contract_scope == "local" or target_kind == "local":
-        return
-    allow_read = contract_scope != "cache_publish"
-    allow_write = contract_scope != "cache_read"
-
-    from mindie_agent.sim.schema.common import dtype_bytes
-    is_conv = (
-        target_kind == "conv"
-        or str(getattr(op, "family", "")) == "short_convolution"
-    )
-    if is_conv:
-        state_dtype = str(
-            meta.get("state_dtype") or contract.get("conv_state_dtype") or "bf16"
-        )
-        storage = str(
-            meta.get("state_layout")
-            or contract.get("conv_state_layout")
-            or contract.get("state_layout")
-            or "state"
-        )
-    else:
-        state_dtype = str(
-            contract.get("state_dtype") or meta.get("state_dtype") or "fp32"
-        )
-        storage = str(contract.get("state_layout", "state"))
-    element = float(meta.get("state_element_bytes", 0.0) or 0.0)
-    if not element:
-        element = float(dtype_bytes(state_dtype))
-    state_bytes = 0.0 if is_conv else _gdn_recurrent_state_bytes(op, meta, contract, element)
-    history_slots = int(meta.get("state_history_slots", contract.get("state_history_slots", 0)) or 0)
-    kernel_width = int(meta.get("kernel_width", contract.get("conv_kernel", 0)) or 0)
-    base_history = (kernel_width - 1) if kernel_width > 1 else history_slots
-    channels = _gdn_conv_channels(op, meta, contract) if is_conv else 0
-    conv_speculative = bool(meta.get("speculative", False))
-    conv_row_bytes = float(channels) * element if (is_conv and channels > 0 and base_history > 0) else 0.0
-    queries = tuple(contract.get("queries", ()) or meta.get("sequence_tokens", ()) or ())
-    read_versions = tuple(contract.get("read_versions", ()))
-    checkpoints = tuple(contract.get("checkpoints", ()))
-    targets = tuple(contract.get("targets", ()))
-    publish_versions = tuple(contract.get("publish_versions", ()))
-    slot_rows = []
-    for slot, request in enumerate(raw_requests):
-        if str(request) in padding_ids:
-            continue
-        slot_rows.append({
-            "slot": slot, "request": request,
-            "target": (targets[slot] if slot < len(targets)
-                       else (bound_output or "state")),
-            "read_version": (read_versions[slot]
-                             if slot < len(read_versions) else None),
-            "publish_version": (publish_versions[slot]
-                                if slot < len(publish_versions)
-                                else None),
-            "checkpoint": (int(checkpoints[slot])
-                           if slot < len(checkpoints) else 0),
-            "query": (int(queries[slot]) if slot < len(queries) else 1),
-        })
-    if conv_row_bytes > 0.0:
-        for row in slot_rows:
-            row["read"] = (
-                float(base_history) * conv_row_bytes
-                if (allow_read and row["read_version"] is not None) else 0.0
-            )
-            if allow_write and row["checkpoint"] > 0:
-                write_slots = (
-                    base_history + max(0, row["query"] - 1)
-                    if (conv_speculative and kernel_width > 1)
-                    else base_history
-                )
-                row["write"] = float(write_slots) * conv_row_bytes
-            else:
-                row["write"] = 0.0
-    else:
-        for row in slot_rows:
-            row["read"] = (
-                state_bytes
-                if (allow_read and state_bytes > 0.0 and row["read_version"] is not None)
-                else 0.0
-            )
-            row["write"] = (
-                state_bytes * row["checkpoint"]
-                if (allow_write and state_bytes > 0.0) else 0.0
-            )
-    aggregate_read = float(meta.get("state_read_bytes", 0.0) or 0.0)
-    aggregate_write = float(meta.get("state_write_bytes", 0.0) or 0.0)
-    if state_bytes > 0.0 or conv_row_bytes > 0.0:
-        contract_read = sum(row["read"] for row in slot_rows)
-        contract_write = sum(row["write"] for row in slot_rows)
-        checks = []
-        if allow_read:
-            checks.append(("read", aggregate_read, contract_read))
-        if allow_write:
-            checks.append(("write", aggregate_write, contract_write))
-        for direction, aggregate, total in checks:
-            if aggregate > 0.0 and abs(aggregate - total) > 1e-9:
-                raise ValueError(
-                    f"state_access_contract_total_mismatch:{direction}:"
-                    f"{aggregate}:{total}")
-    elif slot_rows:
-        if allow_read and aggregate_read > 0.0:
-            for row in slot_rows:
-                row["read"] = aggregate_read / len(slot_rows)
-        if allow_write and aggregate_write > 0.0:
-            for row in slot_rows:
-                row["write"] = aggregate_write / len(slot_rows)
-    for row in slot_rows:
-        if row["read"] > 0.0:
-            result.append(StateAccess(
-                occurrence=occurrence, producer=producer,
-                request=row["request"], stage=stage, layer=layer,
-                direction="read", position="state",
-                output=row["target"],
-                storage=storage,
-                state_version=row["read_version"], span=((0, 1),),
-                scope=scope, bytes=row["read"], source=producer))
-        if row["write"] > 0.0:
-            result.append(StateAccess(
-                occurrence=occurrence, producer=producer,
-                request=row["request"], stage=stage, layer=layer,
-                direction="write", position="state",
-                output=row["target"],
-                storage=storage,
-                state_version=row["publish_version"],
-                span=((0, 1),), scope=scope, bytes=row["write"],
-                source=producer, decision=producer))
+def _tier_bytes(access: StateAccess, policy: OffloadPolicy, *, discount_hit: bool) -> dict[StoragePoolId, int]:
+    """Assign every touched page to one tier using its stable storage coordinates."""
+    payload = round(access.bytes)
+    if payload <= 0 or access.direction == "alias":
+        return {}
+    if not discount_hit or not policy.mtp_kvc_hit_rate:
+        if policy.kvc_ssd_ratio == 1:
+            return {SSD_NVME: payload}
+        if policy.kvc_ddr_ratio == 1:
+            return {HOST_DRAM: payload}
+    spans = _canonical_span_key(access.span or access.byte_span) or ((0, 1, 1, 1),)
+    block_size = policy.kv_block_size if access.span or not access.byte_span else _BYTE_PAGE_SIZE
+    total = sum(width * count for _, width, _, count in spans)
+    identity = (access.request, access.scope, access.stage, access.layer, access.rank)
+    seed = sha256(str(identity).encode()).digest()
+    phase = int.from_bytes(seed[:8], "big")
+    hit_phase = int.from_bytes(seed[8:16], "big")
+    by_tier: dict[StoragePoolId, int] = {}
+    covered = billed = 0
+    for start, width, stride, count in spans:
+        for index in range(count):
+            lo = start + index * stride
+            end = lo + width
+            while lo < end:
+                page = lo // block_size
+                hi = min(end, (page + 1) * block_size)
+                covered += hi - lo
+                next_byte = (payload * covered) // total
+                draw = ((phase + page * _PAGE_STRIDE) % _PAGE_SCALE) / _PAGE_SCALE
+                hit = ((hit_phase + page * _PAGE_STRIDE) % _PAGE_SCALE) / _PAGE_SCALE
+                tier = HBM
+                if not discount_hit or hit >= policy.mtp_kvc_hit_rate:
+                    if draw < policy.kvc_ssd_ratio:
+                        tier = SSD_NVME
+                    elif draw < policy.kvc_ssd_ratio + policy.kvc_ddr_ratio:
+                        tier = HOST_DRAM
+                if next_byte > billed:
+                    by_tier[tier] = by_tier.get(tier, 0) + next_byte - billed
+                billed = next_byte
+                lo = hi
+    return by_tier
 
 
 def project_state_tiers(
-    accesses: Any, policy: OffloadPolicy, *, expected_bytes: float | None = None,
-) -> tuple[dict, ...]:
-    """Project persistent cache/state accesses into per-occurrence issued tier bytes.
-
-    Transient local activations (e.g. ``position="local"`` or ``moe.act:*``)
-    are excluded from host-tier offload projection while remaining intact in the
-    general execution memory ledger.
-    """
+    accesses: AccessRows | None, policy: OffloadPolicy, *, expected_bytes: float | None = None,
+) -> tuple[dict[str, _AccessField], ...]:
+    """Project persistent state accesses with the same page placement as scheduling."""
     bound = tuple(
         access for access in _unique_accesses(_as_accesses(accesses))
         if is_persistent_offload_access(access)
     )
     if expected_bytes is not None:
         if (isinstance(expected_bytes, bool)
-                or not isinstance(expected_bytes, (int, float))
-                or not math.isfinite(float(expected_bytes))
-                or float(expected_bytes) < 0.0):
+                or not math.isfinite(expected_bytes)
+                or expected_bytes < 0.0):
             raise ValueError("state_access_total_bytes_invalid")
-        if abs(float(expected_bytes) - sum(access.bytes for access in bound)) > 1e-9:
+        if abs(expected_bytes - sum(access.bytes for access in bound)) > 1e-9:
             raise ValueError("state_access_total_bytes_mismatch")
-    records = []
+    records: list[dict[str, _AccessField]] = []
     for access in bound:
-        if access.direction == "alias":
-            ddr = ssd = 0.0
-        else:
-            read = access.direction == "read"
-            scale = (1.0 - policy.mtp_kvc_hit_rate) if read else 1.0
-            ddr = access.bytes * policy.kvc_ddr_ratio * scale
-            ssd = access.bytes * policy.kvc_ssd_ratio * scale
+        tiers = _tier_bytes(access, policy, discount_hit=access.direction == "read")
+        ddr = tiers.get(HOST_DRAM, 0)
+        ssd = tiers.get(SSD_NVME, 0)
         records.append({
             **access.to_dict(),
             "ddr_bytes": ddr, "ssd_bytes": ssd, "hbm_bytes": ddr + ssd,

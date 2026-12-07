@@ -17,9 +17,12 @@
 [Timeouts & Locks] Bounded metadata arithmetic; no waits or locks.
 [Side-Effect Policy] Return new mappings; no device, file or network access.
 """
+from collections.abc import Mapping
 from copy import deepcopy
 
+from mindie_agent.sim.ir.total_values import JsonNull, JsonObject, JsonValue
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_wire import is_wire_null, wire_array, wire_mapping, wire_number
 
 
 _REVISION = "56500ea0dc219380f50f4a17ce73ef5264f830fc"
@@ -32,26 +35,28 @@ _SOURCES = (
 )
 
 
-def expand_instruction_presets(device, profile, sku):
+def expand_instruction_presets(device: JsonObject, profile: Mapping[str, JsonValue], sku: str) -> JsonObject:
     """Resolve selected source bounds after the final per-device override."""
-    arch = device.get("compute_arch", {})
-    presets = arch.get("presets", ())
-    if not presets:
+    arch = wire_mapping(device.get("compute_arch", {}), "ascend_compute_arch_invalid")
+    presets = arch.get("presets", [])
+    if is_wire_null(presets) or not presets:
         return device
     data = deepcopy(device)
-    arch = data["compute_arch"]
-    services = arch.setdefault("instruction_services", {})
-    clock = arch.get("clock_hz")
-    if clock is None:
-        clock = profile["source"]["declaration"]["configured_clock_mhz"] * 1e6
-        clock_source = {"kind": "sku_configuration", "sku": sku,
+    arch = wire_mapping(data["compute_arch"], "ascend_compute_arch_invalid")
+    services = wire_mapping(arch.setdefault("instruction_services", {}), "ascend_instruction_services_invalid")
+    clock = arch.get("clock_hz", JsonNull.NULL)
+    if is_wire_null(clock):
+        source = wire_mapping(profile["source"], "ascend_profile_source_invalid")
+        configured = wire_mapping(source["declaration"], "ascend_profile_declaration_invalid")
+        clock = wire_number(configured["configured_clock_mhz"], "configured_clock_mhz") * 1e6
+        clock_source: JsonObject = {"kind": "sku_configuration", "sku": sku,
                         "field": "source.declaration.configured_clock_mhz"}
     else:
         clock_source = {"kind": "explicit_configuration", "field": "compute_arch.clock_hz"}
-    for preset in arch.pop("presets"):
-        if preset != "ascend_sort32_spec" or profile["architecture"] not in {"A2", "A3", "A5"}:
-            raise ModelingError("instruction_service_preset_unknown:" + preset)
-        declaration = {
+    for preset in wire_array(arch.pop("presets"), "instruction_service_presets_invalid"):
+        if preset != "ascend_sort32_spec" or profile["architecture"] not in ("A2", "A3", "A5"):
+            raise ModelingError(f"instruction_service_preset_unknown:{preset}")
+        declaration: JsonObject = {
             "unit": "blocks32", "owner_axis": "vector", "resource": "vector",
             "cycles_per_unit": 16, "clock_hz": clock,
             "provenance": {
@@ -69,7 +74,7 @@ def expand_instruction_presets(device, profile, sku):
                             for name, digest in _SOURCES],
             },
         }
-        explicit = services.get("vbitsort32", {})
+        explicit = wire_mapping(services.get("vbitsort32", {}), "instruction_service_vbitsort32_invalid")
         if "per_owner_rate" in explicit or "issue_ns" in explicit:
             declaration.pop("cycles_per_unit")
             declaration.pop("clock_hz")

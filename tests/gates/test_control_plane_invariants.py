@@ -12,7 +12,8 @@
 
 Enforces:
 1. Zero `torch` / `torch_npu` top-level imports anywhere in `src/mindie_agent/**`.
-2. CLI `--version` cold start median <25ms (POSIX) / peak RSS <18 MiB over 10 real subprocess runs.
+2. CLI `--version` cold start median <25 ms (<50 ms on Windows) and peak RSS <18 MiB
+   (<22 MiB on Windows) over 10 real subprocess runs.
 3. `mindie_agent.core` acyclic internal import DAG and zero upward imports into any non-core subsystem.
 4. Whole-package module & subsystem import DAG acyclicity.
 5. On-demand `skills/mindie-optimize/SKILL.md` presence, frontmatter validity, and concise line budget.
@@ -21,9 +22,7 @@ Enforces:
 from __future__ import annotations
 
 import ast
-import os
 import statistics
-import subprocess
 import sys
 import time
 from collections import defaultdict
@@ -31,6 +30,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from mindie_agent.core.process import Deadline, ProcessSpec, run_owned
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_ROOT = REPO_ROOT / "src"
@@ -162,33 +162,78 @@ def test_core_acyclic_and_zero_upward_dependencies() -> None:
 
 @pytest.mark.tier1
 def test_control_plane_cli_cold_start_and_rss_invariant() -> None:
-    env = {**os.environ, "PYTHONPATH": str(SRC_ROOT)}
-    script = (
-        "import resource, sys; "
-        "from mindie_agent.cli import main; "
-        "rc = main(['--version']); "
-        "assert 'torch' not in sys.modules and 'torch_npu' not in sys.modules; "
-        "ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss; "
-        "ru = next((int(ln.split()[1]) for ln in open('/proc/self/status') if ln.startswith('VmHWM:')), ru) "
-        "if sys.platform.startswith('linux') else ru; "
-        "print(ru, file=sys.stderr); "
-        "raise SystemExit(rc)"
-    )
+    script = """
+import sys
+from time import perf_counter_ns
+from mindie_agent.cli import main
+
+rc = main(['--version'])
+version_finished_ns = perf_counter_ns()
+assert 'torch' not in sys.modules and 'torch_npu' not in sys.modules
+
+if sys.platform == 'win32':
+    import ctypes
+    from ctypes import wintypes
+
+    class ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [
+            ('cb', wintypes.DWORD),
+            ('PageFaultCount', wintypes.DWORD),
+            ('PeakWorkingSetSize', ctypes.c_size_t),
+            ('WorkingSetSize', ctypes.c_size_t),
+            ('QuotaPeakPagedPoolUsage', ctypes.c_size_t),
+            ('QuotaPagedPoolUsage', ctypes.c_size_t),
+            ('QuotaPeakNonPagedPoolUsage', ctypes.c_size_t),
+            ('QuotaNonPagedPoolUsage', ctypes.c_size_t),
+            ('PagefileUsage', ctypes.c_size_t),
+            ('PeakPagefileUsage', ctypes.c_size_t),
+        ]
+
+    current_process = ctypes.WinDLL('kernel32').GetCurrentProcess
+    current_process.argtypes = ()
+    current_process.restype = wintypes.HANDLE
+    memory_info = ctypes.WinDLL('psapi', use_last_error=True).GetProcessMemoryInfo
+    memory_info.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessMemoryCounters), wintypes.DWORD)
+    memory_info.restype = wintypes.BOOL
+    counters = ProcessMemoryCounters(cb=ctypes.sizeof(ProcessMemoryCounters))
+    if not memory_info(current_process(), ctypes.byref(counters), counters.cb):
+        raise ctypes.WinError(ctypes.get_last_error())
+    peak_bytes = counters.PeakWorkingSetSize
+elif sys.platform.startswith('linux'):
+    with open('/proc/self/status', encoding='ascii') as status:
+        peak_bytes = next(int(line.split()[1]) * 1024 for line in status if line.startswith('VmHWM:'))
+else:
+    import resource
+
+    max_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    peak_bytes = max_rss if sys.platform == 'darwin' else max_rss * 1024
+
+print(version_finished_ns, peak_bytes, file=sys.stderr)
+raise SystemExit(rc)
+"""
     times_ms: list[float] = []
     rss_mibs: list[float] = []
+    # Launch the same Python runtime directly, without the Windows venv redirector.
+    python = sys._base_executable
     for _ in range(10):
-        t0 = time.perf_counter()
-        proc = subprocess.run(
-            [sys.executable, "-c", script],
-            env=env,
-            capture_output=True,
-            text=True,
-            check=True,
+        spec = ProcessSpec(
+            (python, "-B", "-c", script),
+            Deadline.from_timeout(2.0),
+            cwd=REPO_ROOT,
+            env_overrides=(("PYTHONPATH", str(REPO_ROOT)),),
         )
-        times_ms.append((time.perf_counter() - t0) * 1000.0)
-        assert proc.stdout.strip() == "mindie-agent 0.2.0"
-        ru = int(proc.stderr.strip())
-        rss_mibs.append((ru / (1024 * 1024)) if sys.platform == "darwin" else (ru / 1024))
+        t0 = time.perf_counter_ns()
+        proc = run_owned(spec)
+        assert proc.exit_code == 0 and not proc.timed_out, proc.stderr
+        assert not proc.stdout_truncated and not proc.stderr_truncated
+        assert proc.stdout.strip() == b"mindie-agent 0.2.0"
+        # perf_counter uses the same clock in both processes. Measure through
+        # version dispatch, before the child loads any RSS measurement code.
+        version_finished_ns, peak_bytes = map(int, proc.stderr.split())
+        assert version_finished_ns > t0
+        times_ms.append((version_finished_ns - t0) / 1_000_000)
+        assert peak_bytes > 0, "Peak RSS must be an OS measurement"
+        rss_mibs.append(peak_bytes / (1024 * 1024))
 
     median_ms = statistics.median(times_ms)
     max_rss_mib = max(rss_mibs)

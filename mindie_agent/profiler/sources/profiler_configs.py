@@ -230,6 +230,7 @@ class ACLGraphLaunchConfig:
     event_sync_us: float = 1.5
     overlap_serial_pct: float = 5.0
     sq_cq_stream_capacity: int = 2048
+    documented_stream_limit: int = 1984
     max_dag_nodes: int = 10_000
     max_dag_edges: int = 100_000
 
@@ -240,7 +241,7 @@ class ACLGraphLaunchConfig:
         ):
             _req_float(field_name, getattr(self, field_name), minimum=0.0)
         _req_float("overlap_serial_pct", self.overlap_serial_pct, minimum=0.0, maximum=_MAX_PERCENT)
-        for int_name in ("sq_cq_stream_capacity", "max_dag_nodes", "max_dag_edges"):
+        for int_name in ("sq_cq_stream_capacity", "documented_stream_limit", "max_dag_nodes", "max_dag_edges"):
             _req_int(int_name, getattr(self, int_name), minimum=1)
 
 

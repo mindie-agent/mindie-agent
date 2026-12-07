@@ -246,3 +246,20 @@ def test_w4_dsh_valid_installed_is_healthy_and_doctor_ok(
     installed_index = (dsh_dir / "plugins" / "mindie-agent" / "index.mjs").read_text(encoding="utf-8")
     assert "return { server:" not in installed_index
     assert "hooksCount" not in installed_index
+
+
+    web_patch = dsh_dir / "profiles" / "web" / "cordis.patch.yml"
+    for path in (prof_patch, web_patch):
+        blocks = hosts._load_dsh_cordis_yaml(path.read_text(encoding="utf-8"))
+        ids = [item["id"] for block in blocks for item in block["insert"]]
+        assert ids == ["mindie-agent-skill", "mindie-agent-host"]
+
+    web_patch.write_text("[]\n", encoding="utf-8")
+    legacy = doctor.run_doctor_checks(config_home=cfg_dir, data_home=data_dir, host_installers=[drv])
+    assert legacy.ok
+    [health] = legacy.hosts
+    assert health.status == "healthy" and health.unregistered_profiles == ("web",)
+    assert health.remediation and "install --host dsh" in health.remediation
+    assert all(check.error_code != "HOST_MISCONFIGURED" for check in legacy.checks)
+    assert drv.apply(plan, deadline=Deadline.from_timeout(10)).verified
+    assert drv.verify_readonly(det).unregistered_profiles == ()

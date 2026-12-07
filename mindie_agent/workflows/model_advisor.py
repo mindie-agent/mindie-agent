@@ -8,27 +8,10 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Workflow 4 (`model-advisor`): pure-CPU blueprint, HBM budget, causal sim & launch sheets.
+"""Inspect checkpoint metadata and publish the canonical serving plan and launch bundle.
 
-[Role] Inspects local or remote SSH model checkpoints via `check.checkpoint.scan_checkpoint_headers`
-(0 tensor-payload I/O, <200 KiB wire cap), builds canonical `ModelBlueprint` (`mindie-model-blueprint/1`),
-computes exact per-rank HBM attribution (<= 0.90 hard filter), auto-upgrades from analytical
-roofline ranking to causal `mindie_sim` ranking via lazy `bridges.sim_bridge` (auto-discovering
-read-only `$MINDIE_DATA_HOME/calibrations/` bundles and routing heavy simulation via `offload.router`
-with bounded child-process isolation), and emits `<64 KiB` `advisor_report.v1.json` plus
-version-annotated `vllm-ascend` / `MindIE-LLM` / `SGLang` launch sheets via `CampaignKernel`.
-[Invariants]
-- Strictly zero direct `torch`, `torch_npu`, `safetensors`, or `mindie_sim` imports (CPU-only, 0 NPU leases).
-- Lazily imports `mindie_profiler.abi.hardware_presets`, `mindie_agent.integrations.{sim_bridge,engines}`, and
-  `mindie_agent.offload.{api,router,executor}` inside `def` only.
-- NEVER writes to package `_data/`; calibration bundles are applied read-only in memory.
-- Unrecognized SKUs without `--sku-memory-gb` and mismatched calibration SKUs without `--allow-cross-sku-overlay`
-  fail closed with `ExitCode.USAGE_ERROR` (2).
-- Every `except OSError:` is preceded by `except TimeoutError: raise`.
-[Timeouts & Locks] Pure-CPU pipeline with bounded worker timeout (`MINDIE_WORKFLOW_SIM_TIMEOUT_S`, default 60s);
-persistence serialized by `CampaignKernel` `campaign.lock`.
-[Side-Effect Policy] Zero disk writes on import, `--dry-run`, or usage/SKU validation errors; artifacts written
-atomically under `<state_dir>/<campaign_id>/` and optional `--out` directory.
+Simulation runs on CPU in a bounded local or remote worker. CampaignKernel
+persists checkpoint evidence, solver receipts, and verified launch artifacts.
 """
 
 from __future__ import annotations
@@ -42,7 +25,6 @@ import logging
 import math
 import os
 import re
-import shlex
 import signal
 import sys
 import tempfile
@@ -55,9 +37,8 @@ from types import MappingProxyType
 from typing import Any
 
 from mindie_agent.check.checkpoint import RemoteCheckpointRunner, scan_checkpoint_headers
-from mindie_agent.contracts.ascend_topology import is_a3_tp_width
 from mindie_agent.core.api import Deadline
-from mindie_agent.core.io import atomic_write_text
+from mindie_agent.core.io import atomic_write_text, sha256_file_with_size
 from mindie_agent.core.outcome import EffectState, ExitCode, MindieCoreError
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.core.result import rehydrate_worker_error, serialize_worker_error
@@ -65,11 +46,15 @@ from mindie_agent.workflows.api import (
     DEFAULT_WORKFLOW_REGISTRY,
     SUMMARY_MAX_BYTES,
     CalibrationSkuMismatchError,
+    CampaignCancelledError,
     CampaignError,
     CampaignNotFoundError,
     CampaignSpec,
     CampaignSpecMismatchError,
     CampaignSummary,
+    DomainResult,
+    DomainVerdict,
+    FailureClass,
     ModelBlueprint,
     StageSpec,
     UnitContext,
@@ -91,13 +76,17 @@ from mindie_agent.workflows.calibration_staging import (
 from mindie_agent.workflows.kernel import (
     CampaignKernel,
     _sealed_resume_metadata,
+    bind_sim_reproduction,
     inspect_campaign,
     resolve_campaigns_root,
     validate_workflow_model_target,
 )
 
 _LOGGER = logging.getLogger(__name__)
-_DEFAULT_SIM_WORKER_TIMEOUT_S: float = 60.0
+_DEFAULT_SIM_WORKER_TIMEOUT_S: float = 120.0 if os.name == "nt" else 60.0
+_SIM_WORKER_PUBLICATION_RESERVE_S = 5.0
+_SIM_WORKER_PUBLICATION_RESERVE_FRACTION = 0.1
+_SOLVER_RUNNER_UP_LIMIT = 3
 
 __all__ = (
     "ADVISOR_REPORT_SCHEMA",
@@ -106,7 +95,6 @@ __all__ = (
     "AdvisorUsageError",
     "SkuProfile",
     "build_model_advisor_campaign_spec",
-    "compute_hbm_budget",
     "inspect_model_blueprint",
     "rank_parallel_strategies",
     "render_launch_sheets",
@@ -120,22 +108,19 @@ WORKFLOW_TYPE: WorkflowType = WorkflowType.MODEL_ADVISOR
 MODEL_BLUEPRINT_SCHEMA: str = "mindie-model-blueprint/1"
 ADVISOR_REPORT_SCHEMA: str = "mindie-model-advisor-report/1"
 _WORKFLOW_SPEC_SCHEMA: str = "mindie-model-advisor-spec/1"
-_PROVENANCE_PHASE_A: str = "analytical-hbm-roofline"
 _PROVENANCE_SIM_BASELINE: str = "sim-builtin-baseline"
-_ENGINE_TIER_PHASE_A: str = "phase_a_analytical"
 _ENGINE_TIER_PHASE_B: str = "phase_b_sim_causal"
 _ENGINE_TIER_PHASE_B_INFEASIBLE: str = "phase_b_sim_infeasible"
-_PD_PREFILL_PORT: int = 8000
-_PD_DECODE_PORT: int = 8001
-_PD_PREFILL_DP_RPC_PORT: int = 13345
-_PD_DECODE_DP_RPC_PORT: int = 13346
-_PD_PREFILL_HCCL_BASE_PORT: int = 29500
-_PD_DECODE_HCCL_BASE_PORT: int = 29600
-_PD_PREFILL_KV_PORT: int = 20001
-_PD_DECODE_KV_PORT: int = 20002
+_ENGINE_TIER_PARTIAL: str = "sim_partial"
+_SERVING_PLAN_SCHEMA = "mindie-sim.serving-plan/2"
+_SOLVE_RECEIPT_FIELDS = (
+    "domain_outcome", "serving_plan", "infeasible_receipt", "coverage_receipt", "error_code",
+    "resolved_deployment_bindings", "bottleneck_roofline",
+)
 _VALID_DEPLOYMENT_MODES: frozenset[str] = frozenset(
     {"colocated", "pd_disaggregated", "pd_prefill", "pd_decode"}
 )
+_LAUNCH_DEPLOYMENT_MODES = frozenset({"colocated", "pd_disaggregated"})
 _VALID_SIM_SOLVE_MODES: frozenset[str] = frozenset({"simulation", "modeling"})
 _DEFAULT_TPOT_SLO_MS: float = 50.0
 _DEFAULT_TTFT_SLO_MS: float = 2000.0
@@ -144,25 +129,12 @@ _REMOTE_B64_ARG_CHUNK_BYTES: int = 65_536
 _MAX_REMOTE_PAYLOAD_B64_BYTES: int = 1_500_000
 _GIB: float = float(1024**3)
 _DEFAULT_HBM_SAFETY_CEILING: float = 0.90
-_SUPPORTED_STACKS: frozenset[str] = frozenset({"vllm-ascend", "mindie-llm", "sglang"})
 _SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
-_KV_DTYPE_BPE: Mapping[str, tuple[float, bool]] = MappingProxyType(
-    {
-        "bf16": (2.0, False),
-        "bfloat16": (2.0, False),
-        "fp16": (2.0, False),
-        "float16": (2.0, False),
-        "fp32": (4.0, False),
-        "float32": (4.0, False),
-        "int8": (1.0, True),
-        "c8": (1.0, True),
-        "fp8": (1.0, True),
-        "fp8_e4m3": (1.0, True),
-        "fp8_e5m2": (1.0, True),
-        "mxfp8": (1.0, True),
-    }
-)
+_KV_DTYPE_ALIASES = {
+    "bfloat16": "bf16", "float16": "fp16", "float32": "fp32", "c8": "int8", "fp8": "fp8_e4m3",
+}
+_KV_DTYPES = frozenset({"bf16", "fp16", "fp32", "int8", "fp8_e4m3", "fp8_e5m2", "mxfp8"})
 
 
 class AdvisorUsageError(CampaignError):
@@ -225,12 +197,14 @@ class SkuProfile:
     intra_node_bytes_per_s: float | None = None
     inter_node_bytes_per_s: float | None = None
     physical_ranks_per_node: int | None = None
+    catalog_hbm_capacity_gib: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "sku": self.sku,
             "architecture": self.architecture,
             "hbm_capacity_gib": self.hbm_capacity_gib,
+            "catalog_hbm_capacity_gib": self.catalog_hbm_capacity_gib,
             "hbm_capacity_source": self.hbm_capacity_source,
             "hbm_bytes_per_s": self.hbm_bytes_per_s,
             "vector_ops_per_s": self.vector_ops_per_s,
@@ -272,18 +246,29 @@ def _validate_optional_memory_gb(sku_memory_gb: float | None) -> float | None:
     return val
 
 
-def _normalize_stack_name(stack: str) -> str:
+def _normalize_stack_name(stack: str | None) -> str:
+    from mindie_agent.integrations.api import DEFAULT_SERVING_STACK
+    from mindie_agent.integrations.sim_adapter import normalize_serving_stack_id
+
+    if stack is None:
+        return DEFAULT_SERVING_STACK
     cleaned = stack.strip().lower() if isinstance(stack, str) else ""
-    if cleaned in ("vllm", "vllm-ascend", "vllm_ascend"):
-        return "vllm-ascend"
-    if cleaned in ("mindie", "mindie-llm", "mindie_llm"):
-        return "mindie-llm"
-    if cleaned == "sglang":
-        return "sglang"
-    raise AdvisorUsageError(
-        f"Unsupported stack {stack!r}; expected one of vllm-ascend, MindIE-LLM, SGLang.",
-        error_code="INVALID_STACK",
-    )
+    if not cleaned:
+        raise AdvisorUsageError("A serving stack is required.", error_code="INVALID_STACK")
+    return normalize_serving_stack_id(cleaned)
+
+
+@cache
+def _advisor_hardware_targets() -> Mapping[str, tuple[str, str | None]]:
+    bridge = _load_sim_bridge()
+    targets = {}
+    for row in bridge._execute_cli(Namespace(command="catalog", hardware=True))["hardware"]:
+        sku = row["sku"]
+        targets[sku.casefold()] = (sku, None)
+        for declaration in row["aliases"]:
+            alias, _, preset = declaration.partition(" (")
+            targets[alias] = (sku, preset.removesuffix(")") or None)
+    return MappingProxyType(targets)
 
 
 def resolve_sku_profile(
@@ -291,38 +276,39 @@ def resolve_sku_profile(
     *,
     sku_memory_gb: float | None = None,
 ) -> SkuProfile:
-    """Resolve calibrated preset peaks and per-die HBM capacity with strict provenance."""
+    """Read hardware inventory and topology metadata from Sim."""
     if not isinstance(sku, str) or not sku.strip():
-        raise AdvisorUsageError(
-            "Target --sku must be a non-empty Ascend SKU or alias.",
-            error_code="MISSING_SKU",
-        )
-    from mindie_agent.integrations.sim_adapter import list_sim_hardware_skus
-    from mindie_agent.workflows.model_ceiling import (
-        CeilingUsageError,
-        _materialized_workflow_hardware,
-        _resolve_hardware_target,
+        raise AdvisorUsageError("Target --sku must be a non-empty Ascend SKU or alias.", error_code="MISSING_SKU")
+    from mindie_agent.integrations.profiler_adapter import (
+        _sim_export_services,
+        resolve_hardware_sku,
     )
 
     override_gib = _validate_optional_memory_gb(sku_memory_gb)
     raw_sku = sku.strip()
-    try:
-        canonical_sku, topology = _resolve_hardware_target(raw_sku)
-    except CeilingUsageError:
-        canonical_sku, topology = None, None
-    if canonical_sku is not None:
-        default_topology = next(
-            row["default_topology_preset"] for row in list_sim_hardware_skus()
-            if row["sku"] == canonical_sku
-        )
-        topology = topology or default_topology
-        hw = _materialized_workflow_hardware(canonical_sku, topology)
+    token = "".join(raw_sku.casefold().split())
+    targets = _advisor_hardware_targets()
+    target = targets.get(token)
+    if target is None:
+        legacy_sku = resolve_hardware_sku(token)
+        if legacy_sku is not None:
+            target = targets.get(legacy_sku.casefold())
+    if target is not None:
+        canonical_sku, topology = target
+        inventory = _load_sim_bridge().list_sim_hardware_skus()
+        if topology is None:
+            topology = next((row["default_topology_preset"] for row in inventory if row["sku"] == canonical_sku), None)
+        hw = _sim_export_services().compose_case(
+            "qwen3-32b", canonical_sku, topology_preset=topology,
+            runtime_stack="raw-eager", va_recommended=False,
+        )["machine"]
         device = hw["device"]
         channels = hw["transfer_channels"]
         return SkuProfile(
             sku=canonical_sku,
             architecture=hw["architecture"],
             hbm_capacity_gib=override_gib or device["memory_bytes"] / _GIB,
+            catalog_hbm_capacity_gib=device["memory_bytes"] / _GIB,
             hbm_capacity_source="user_override(--sku-memory-gb)" if override_gib else "sim.device.memory_bytes",
             hbm_bytes_per_s=device["rates"]["hbm"],
             vector_ops_per_s=device["rates"]["vector"],
@@ -335,34 +321,31 @@ def resolve_sku_profile(
             inter_node_bytes_per_s=channels["d2d_inter_node"]["effective_uni_bw_gbps"] * 1e9,
             physical_ranks_per_node=hw["physical_ranks_per_node"],
         )
-
     if override_gib is None:
         raise AdvisorUsageError(
-            f"Unrecognized hardware SKU {raw_sku!r}; refusing to fabricate uncalibrated hardware parameters.",
+            f"Unrecognized hardware SKU {raw_sku!r}.",
             error_code="UNRECOGNIZED_SKU_MEMORY_REQUIRED",
-            remediation=(
-                "Pass a known Ascend SKU (e.g. Ascend910B4, Ascend910B4-1, Ascend910_9392, "
-                "Ascend950DT_9582) or provide explicit --sku-memory-gb <GiB>."
-            ),
+            remediation="Pass a canonical Ascend SKU.",
         )
-
     return SkuProfile(
-        sku=raw_sku,
-        architecture="custom",
-        hbm_capacity_gib=override_gib,
+        sku=raw_sku, architecture="custom", hbm_capacity_gib=override_gib,
         hbm_capacity_source="user_override(--sku-memory-gb)",
-        hbm_bytes_per_s=None,
-        vector_ops_per_s=None,
-        l2_bytes_per_die=None,
-        dies_per_package=1,
-        compute_peaks=MappingProxyType({}),
-        topology_preset=None,
-        calibrated=False,
-        warnings=(
-            "unrecognized_sku_no_calibrated_compute_peaks: HBM attribution honors --sku-memory-gb; "
-            "roofline compute/bandwidth metrics omitted rather than fabricated.",
-        ),
+        warnings=("unrecognized_sku_no_sim_hardware_preset",),
     )
+
+
+def _validate_solver_hardware(profile: SkuProfile, hbm_safety_ceiling: float) -> None:
+    if not profile.calibrated:
+        raise AdvisorUsageError(f"Unsupported simulation SKU {profile.sku!r}.", error_code="SIM_SKU_UNSUPPORTED")
+    if (
+        hbm_safety_ceiling != _DEFAULT_HBM_SAFETY_CEILING
+        or (profile.catalog_hbm_capacity_gib is not None and profile.hbm_capacity_gib > profile.catalog_hbm_capacity_gib)
+    ):
+        raise AdvisorUsageError(
+            "Advisor uses HBM capacity and reserves from the canonical solver hardware preset.",
+            error_code="SIM_HBM_OVERRIDE_UNSUPPORTED",
+            remediation="Select the SKU with the required canonical per-die HBM capacity.",
+        )
 
 
 def _derive_model_id(model: str | Path, config_json: Mapping[str, Any]) -> str:
@@ -504,21 +487,13 @@ def _weight_format_bits(fmt: str) -> int:
 
 
 def _catalog_weight_accounting(case: Mapping[str, Any]) -> dict[str, Any]:
-    from mindie_agent.workflows.model_ceiling import _sim_case_report
-
     model = case["model"]
     facts = model["catalog_facts"]
-    memory = _sim_case_report(case, "inspect")["memory"]
     total_params = int(facts["parameter_count_body"])
-    resident_bytes = int(memory["weights_bytes_per_stage_rank"][0])
-    scale_bytes = int(memory["weights_quant_metadata_bytes_per_stage_rank"][0])
-    inactive = sum(
-        3 * model["hidden_size"] * p["moe_intermediate_size"] * (p["num_experts"] - p["top_k"])
-        for p in model["layer_plans"] if p["num_experts"]
-    )
+    resident_bytes, scale_bytes = _load_sim_bridge().advisor_checkpoint_weight_bytes(case)
     return {
         "total_params": total_params,
-        "active_params_per_token": max(1, total_params - inactive),
+        "active_params_per_token": _load_sim_bridge().active_body_parameter_count(case, total_params),
         "total_bytes": resident_bytes,
         "by_category": {
             "quant_scales": {"bytes": scale_bytes, "shard_rule": "follows_parent_weight", "layer_scoped": True},
@@ -533,12 +508,15 @@ def resolve_model_spec(
     """Resolve an explicit checkpoint or a registered model to blueprint scan inputs."""
     from difflib import get_close_matches
 
-    from mindie_agent.integrations.sim_adapter import list_sim_catalog_model_identities, load_catalog_config
+    from mindie_agent.integrations.sim_adapter import (
+        list_sim_catalog_model_identities,
+        load_catalog_config,
+    )
 
     raw = str(model)
     path = Path(raw).expanduser()
     if host or isinstance(model, Path) or path.exists() or any(sep in raw for sep in ("/", "\\", ":")) or raw.endswith(".json"):
-        return scan_checkpoint_headers(model, host=host, remote_runner=remote_runner, max_shards=max_shards)
+        return scan_checkpoint_headers(model if host or ":" in raw else path, host=host, remote_runner=remote_runner, max_shards=max_shards)
     catalog = load_catalog_config(raw)
     if catalog is None:
         names = [row["key"] for row in list_sim_catalog_model_identities()]
@@ -772,6 +750,8 @@ def _normalize_launch_model_path(
                 parsed_host = parsed_host or prefix
                 candidate_path = rest
 
+    if src_model_path and not parsed_host:
+        candidate_path = src_model_path
     if candidate_path.endswith("/config.json") or candidate_path.endswith("\\config.json"):
         trimmed = candidate_path[: -len("config.json")].rstrip("/\\")
         candidate_path = trimmed or "/"
@@ -787,34 +767,6 @@ def _target_weight_recipe(bp: Mapping[str, Any], dtype: str, quant: str) -> tupl
     if not isinstance(source, str) or source.strip().lower() in {"", "auto", "unknown"}:
         raise AdvisorUsageError("Blueprint has no resolved weight recipe", error_code="INVALID_MODEL_EVIDENCE")
     return source.strip().upper(), False
-
-
-def _project_rank_weights(
-    bp: Mapping[str, Any], recipe: str | None, *, tp: int, pp: int, ep: int, dp: int,
-) -> tuple[float, int]:
-    from mindie_agent.workflows.model_ceiling import _sim_case_report
-
-    projection = bp["sim_config_projection"]
-    case = _compose_advisor_case(
-        projection.get("catalog_model") or projection["hf_config"],
-        tp=tp, pp=pp, ep=ep, dp=dp, quant=recipe,
-    )
-    weights = _sim_case_report(case, "inspect")["memory"]["weights_bytes_per_stage_rank"]
-    stage = max(range(len(weights)), key=weights.__getitem__)
-    return weights[stage], stage
-
-
-def _resolve_kv_bytes(kv_dtype: str, checkpoint_dtype: str) -> tuple[str, float, bool]:
-    raw = kv_dtype.strip().lower() if isinstance(kv_dtype, str) and kv_dtype.strip() else "auto"
-    if raw == "auto":
-        raw = checkpoint_dtype
-    if raw in _KV_DTYPE_BPE:
-        bpe, is_quant = _KV_DTYPE_BPE[raw]
-        return raw, bpe, is_quant
-    raise AdvisorUsageError(
-        f"Unsupported --kv-dtype {kv_dtype!r}; supported: auto, bf16, fp16, int8, fp8_e4m3, mxfp8.",
-        error_code="INVALID_KV_DTYPE",
-    )
 
 
 def _validated_blueprint_architecture(bp: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -842,394 +794,6 @@ def _validated_blueprint_architecture(bp: Mapping[str, Any]) -> Mapping[str, Any
         if moe["num_experts_per_tok"] > moe["n_routed_experts"]:
             raise AdvisorUsageError("MoE routing exceeds the expert count", error_code="INVALID_MODEL_EVIDENCE")
     return arch
-
-
-def compute_hbm_budget(
-    blueprint: ModelBlueprint | Mapping[str, Any],
-    sku_profile: SkuProfile,
-    *,
-    tp: int,
-    pp: int,
-    ep: int,
-    dp: int,
-    cp: int = 1,
-    max_model_len: int = 4096,
-    max_num_seqs: int = 64,
-    dtype: str = "auto",
-    quant: str = "auto",
-    kv_dtype: str = "auto",
-    hbm_safety_ceiling: float = _DEFAULT_HBM_SAFETY_CEILING,
-    role: str = "colocated",
-    mtp_tokens: int = 0,
-    enforce_eager: bool = False,
-    block_size: int = 128,
-) -> dict[str, Any]:
-    """[Cohesive-Pipeline] Compute exact worst-case per-rank HBM attribution and <= 0.90 feasibility filter."""
-    bp = _blueprint_dict(blueprint)
-    arch = _validated_blueprint_architecture(bp)
-    attn = arch["attention"]
-    moe = arch.get("moe")
-    by_cat = (bp.get("weight_accounting") or {}).get("by_category")
-    if not isinstance(by_cat, Mapping) or not by_cat:
-        raise AdvisorUsageError("Blueprint has no weight accounting", error_code="INVALID_MODEL_EVIDENCE")
-
-    tp = max(1, int(tp))
-    pp = max(1, int(pp))
-    ep = max(1, int(ep))
-    dp = max(1, int(dp))
-    cp = max(1, int(cp))
-    n_layers = arch["num_hidden_layers"]
-    hidden = arch["hidden_size"]
-    vocab = arch["vocab_size"]
-    inter = arch["intermediate_size"]
-    n_kv = attn["num_key_value_heads"]
-    head_dim = attn["head_dim"]
-
-    eff_recipe, overridden = _target_weight_recipe(bp, dtype, quant)
-    checkpoint_kv = bp["quantization"].get("kv_dtype")
-    if not isinstance(checkpoint_kv, str) or checkpoint_kv not in _KV_DTYPE_BPE:
-        raise AdvisorUsageError("Blueprint has no supported resolved KV dtype", error_code="INVALID_MODEL_EVIDENCE")
-    kv_name, kv_bpe, kv_is_quant = _resolve_kv_bytes(kv_dtype, checkpoint_kv)
-    config_only = (bp.get("source") or {}).get("inspection_mode") == "config_only"
-    weight_projection = "exact_header_bytes"
-    if config_only:
-        weight_projection = "config_only_theoretical"
-    if overridden:
-        weight_projection = "re_quantized_hypothetical"
-    model_projection = bp.get("sim_config_projection") or {}
-    representable_tp = math.gcd(attn["num_attention_heads"], tp)
-    if overridden and not (model_projection.get("catalog_model") or model_projection.get("hf_config")):
-        raise AdvisorUsageError("Weight override requires a model projection", error_code="INVALID_MODEL_EVIDENCE")
-    if (config_only and model_projection.get("catalog_model")) or overridden:
-        target = _map_quant_for_sim(bp, dtype, quant) if overridden else None
-        worst_stage_weight_b, worst_stage_idx = _project_rank_weights(
-            bp, target, tp=representable_tp, pp=pp, ep=ep, dp=dp * tp // representable_tp,
-        )
-    else:
-        embed_b = int((by_cat.get("embedding") or {}).get("bytes") or 0)
-        lm_head_b = int((by_cat.get("lm_head") or {}).get("bytes") or 0)
-        attn_b = int((by_cat.get("attn_projections") or {}).get("bytes") or 0)
-        lin_b = int((by_cat.get("linear_attn") or {}).get("bytes") or 0)
-        ffn_b = int((by_cat.get("ffn_dense") or {}).get("bytes") or 0)
-        routed_b = int((by_cat.get("moe_routed_experts") or {}).get("bytes") or 0)
-        shared_b = int((by_cat.get("moe_shared_experts") or {}).get("bytes") or 0)
-        gate_norm_b = int((by_cat.get("moe_gate_and_norms") or {}).get("bytes") or 0)
-        mtp_b = int((by_cat.get("mtp") or {}).get("bytes") or 0)
-        unclass_b = int((by_cat.get("unclassified") or {}).get("bytes") or 0)
-
-        scales_entry = by_cat.get("quant_scales") or {}
-        scale_total_b = scales_entry.get("bytes", 0)
-        scale_by_parent = scales_entry.get("by_parent", {})
-        if (
-            type(scale_total_b) is not int or scale_total_b < 0
-            or not isinstance(scale_by_parent, Mapping)
-            or any(parent not in by_cat or parent in {"quant_scales", "unclassified"} or type(size) is not int or size < 0
-                   for parent, size in scale_by_parent.items())
-            or sum(scale_by_parent.values()) != scale_total_b
-        ):
-            raise AdvisorUsageError(
-                "Quantization scale bytes do not reconcile to their checkpoint parent categories",
-                error_code="INVALID_SCALE_ATTRIBUTION",
-            )
-        embed_b += scale_by_parent.get("embedding", 0)
-        lm_head_b += scale_by_parent.get("lm_head", 0)
-        mtp_b += scale_by_parent.get("mtp", 0)
-        routed_b += scale_by_parent.get("moe_routed_experts", 0)
-        gate_norm_b += scale_by_parent.get("moe_gate_and_norms", 0)
-        unclass_b += scale_by_parent.get("vision", 0)
-        tp_scale_b = sum(scale_by_parent.get(parent, 0) for parent in (
-            "attn_projections", "linear_attn", "ffn_dense", "moe_shared_experts",
-        ))
-
-        # Worst-case PP stage accounting (stage 0 has embed; last stage has lm_head + mtp).
-        routed_div = ep if ep > 1 else tp
-        per_layer_sharded = (
-            (attn_b + lin_b + ffn_b + shared_b + tp_scale_b) / tp
-            + routed_b / routed_div
-            + gate_norm_b
-        ) / n_layers
-
-        worst_stage_weight_b = 0.0
-        worst_stage_idx = 0
-        base_layers_per_stage = n_layers // pp
-        rem_layers = n_layers % pp
-        for stage_idx in range(pp):
-            stage_layers = base_layers_per_stage + (1 if stage_idx < rem_layers else 0)
-            stage_b = stage_layers * per_layer_sharded + unclass_b
-            if stage_idx == 0:
-                stage_b += embed_b / tp
-            if stage_idx == pp - 1:
-                stage_b += (lm_head_b / tp) + (mtp_b / tp)
-            if stage_b >= worst_stage_weight_b:
-                worst_stage_weight_b = stage_b
-                worst_stage_idx = stage_idx
-
-    weights_gib = worst_stage_weight_b / _GIB
-
-    # KV cache + Hybrid-SSM recurrent state (worst-case PP stage layer count).
-    stage_layers_max = math.ceil(n_layers / pp)
-    full_ids = arch.get("full_attn_layer_ids") or []
-    lin_ids = arch.get("linear_attn_layer_ids") or []
-    total_tagged = len(full_ids) + len(lin_ids)
-    if total_tagged > 0:
-        l_full_stage = stage_layers_max * (len(full_ids) / total_tagged)
-        l_lin_stage = stage_layers_max * (len(lin_ids) / total_tagged)
-    else:
-        l_full_stage = float(stage_layers_max)
-        l_lin_stage = 0.0
-
-    batch_per_dp = max(1, math.ceil(max_num_seqs / dp))
-    f_page = (block_size / (2.0 * max(1, max_model_len))) + ((1.0 / 128.0) if kv_is_quant else 0.0)
-
-    mla = attn.get("mla")
-    kv_head_replicated = False
-    if mla is not None:
-        latent_dim = mla["kv_lora_rank"] + mla["qk_rope_head_dim"]
-        idx_dim = int(mla.get("index_head_dim") or 0)
-        kv_bytes_per_token_rank = (
-            l_full_stage * (latent_dim * kv_bpe + idx_dim * kv_bpe) * (1.0 + f_page) / cp
-        )
-    else:
-        kv_head_replicated = tp > n_kv
-        kv_heads_rank = 1.0 if tp >= n_kv else (n_kv / tp)
-        kv_bytes_per_token_rank = (
-            l_full_stage * 2.0 * kv_heads_rank * head_dim * kv_bpe * (1.0 + f_page) / cp
-        )
-
-    kv_cache_bytes = batch_per_dp * max_model_len * kv_bytes_per_token_rank
-
-    ssm_state_per_seq_bytes = 0.0
-    lin_attn = attn.get("linear_attention")
-    if lin_attn and "state_bytes_per_request" in lin_attn:
-        ssm_state_per_seq_bytes = lin_attn["state_bytes_per_request"] / (tp * pp)
-    elif l_lin_stage > 0 and lin_attn is not None:
-        lv_heads = max(1.0, float(lin_attn.get("linear_num_value_heads") or 16) / tp)
-        dk = int(lin_attn.get("linear_key_head_dim") or head_dim)
-        dv = int(lin_attn.get("linear_value_head_dim") or head_dim)
-        conv_k = int(lin_attn.get("conv_kernel") or 4)
-        inner_rank = lv_heads * dv
-        # Recurrent state FP32 (4B) + conv1d window BF16 (2B), strictly constant in max_model_len!
-        ssm_state_per_seq_bytes = l_lin_stage * (lv_heads * dk * dv * 4.0 + conv_k * inner_rank * 2.0)
-
-    ssm_state_bytes = batch_per_dp * ssm_state_per_seq_bytes
-    kv_total_bytes = kv_cache_bytes + ssm_state_bytes
-    kv_cache_gib = kv_total_bytes / _GIB
-    ssm_state_gib = ssm_state_bytes / _GIB
-
-    # Peak activations + MoE AllToAll/MC2 dispatch-combine staging buffers.
-    act_bpe = 2.0
-    if role == "pd_decode":
-        t_step = batch_per_dp * (1 + max(0, mtp_tokens))
-    else:
-        t_step = min(batch_per_dp * max_model_len, max(4096, batch_per_dp * 512))
-    act_dense_bytes = (
-        t_step * (6.0 * hidden + (2.0 * inter) / tp) * act_bpe
-        + batch_per_dp * (vocab / tp) * 4.0
-    )
-    act_moe_bytes = 0.0
-    if moe is not None:
-        top_k = moe["num_experts_per_tok"]
-        c_imbalance = 2.0 if ep > 1 else 1.0
-        act_moe_bytes = t_step * top_k * hidden * act_bpe * c_imbalance
-    activations_gib = (act_dense_bytes + act_moe_bytes) / _GIB
-
-    # Runtime reserves: ACLGraph capture + CANN/HCCL/allocator reserve.
-    graph_capture_gib = (
-        0.0
-        if enforce_eager or role == "pd_prefill"
-        else round(1.2 + min(2.3, 0.03 * min(batch_per_dp, 64)), 4)
-    )
-    comm_groups = int(tp > 1) + int(ep > 1) + int(pp > 1) + int(role != "colocated")
-    cann_hccl_gib = 1.5 + 0.25 * comm_groups + 0.05 * sku_profile.hbm_capacity_gib
-    runtime_overhead_gib = graph_capture_gib + cann_hccl_gib
-
-    total_gib = weights_gib + kv_cache_gib + activations_gib + runtime_overhead_gib
-    hbm_cap = sku_profile.hbm_capacity_gib
-    hbm_util = total_gib / hbm_cap
-    safe_budget_gib = hbm_cap * hbm_safety_ceiling
-    headroom_gib = safe_budget_gib - total_gib
-    fits_hbm = hbm_util <= hbm_safety_ceiling
-    feasible = fits_hbm and representable_tp == tp
-
-    buckets = {
-        "weights": weights_gib,
-        "kv_cache": kv_cache_gib,
-        "activations": activations_gib,
-        "runtime_overhead": runtime_overhead_gib,
-    }
-    overflow_bucket = None if fits_hbm else max(buckets, key=buckets.__getitem__)
-    infeasible_reason = None if feasible else "hbm_exceeded" if not fits_hbm else "heads_not_divisible_by_tp"
-
-    # Compute exact max_kv_tokens_per_rank and max_batch_hbm inside safe ceiling.
-    per_seq_kv_gib = (max_model_len * kv_bytes_per_token_rank + ssm_state_per_seq_bytes) / _GIB
-    per_seq_logit_gib = ((vocab / tp) * 4.0) / _GIB
-    fixed_non_kv_gib = weights_gib + runtime_overhead_gib + (act_dense_bytes + act_moe_bytes) / _GIB
-    available_for_kv_gib = max(0.0, safe_budget_gib - fixed_non_kv_gib)
-    max_kv_tokens_per_rank = (
-        int((available_for_kv_gib * _GIB) // kv_bytes_per_token_rank)
-        if kv_bytes_per_token_rank > 0
-        else 0
-    )
-    per_seq_total_gib = per_seq_kv_gib + per_seq_logit_gib
-    fixed_base_gib = weights_gib + runtime_overhead_gib
-    max_batch_hbm = (
-        int(max(0.0, safe_budget_gib - fixed_base_gib) // per_seq_total_gib)
-        if per_seq_total_gib > 0 and safe_budget_gib > fixed_base_gib
-        else 0
-    )
-
-    return {
-        "feasible": feasible,
-        "infeasible_reason": infeasible_reason,
-        "overflow_bucket": overflow_bucket,
-        "hbm_capacity_gib": round(hbm_cap, 4),
-        "hbm_capacity_source": sku_profile.hbm_capacity_source,
-        "hbm_safety_ceiling": round(hbm_safety_ceiling, 4),
-        "hbm_utilization": round(hbm_util, 4),
-        "total_gib": round(total_gib, 4),
-        "headroom_gib": round(headroom_gib, 4),
-        "weights_gib": round(weights_gib, 4),
-        "nz_pad_gib": 0.0,
-        "kv_cache_gib": round(kv_cache_gib, 4),
-        "ssm_state_gib": round(ssm_state_gib, 4),
-        "activations_gib": round(activations_gib, 4),
-        "graph_capture_gib": round(graph_capture_gib, 4),
-        "cann_hccl_gib": round(cann_hccl_gib, 4),
-        "runtime_overhead_gib": round(runtime_overhead_gib, 4),
-        "worst_pp_stage": worst_stage_idx,
-        "kv_head_replicated": kv_head_replicated,
-        "effective_weight_recipe": eff_recipe,
-        "weight_projection": weight_projection,
-        "kv_dtype": kv_name,
-        "batch_per_dp": batch_per_dp,
-        "max_batch_hbm": max_batch_hbm,
-        "max_kv_tokens_per_rank": max_kv_tokens_per_rank,
-    }
-
-
-def _divisors(n: int) -> list[int]:
-    out: list[int] = []
-    for k in range(1, int(math.isqrt(n)) + 1):
-        if n % k == 0:
-            out.append(k)
-            if k * k != n:
-                out.append(n // k)
-    return sorted(out)
-
-
-def _select_compute_peak_flops(sku_profile: SkuProfile, recipe: str) -> float | None:
-    if not sku_profile.calibrated or not sku_profile.compute_peaks:
-        return None
-    peaks = sku_profile.compute_peaks
-    up = recipe.upper()
-    candidates: tuple[str, ...]
-    if "FP8" in up or "MXFP8" in up:
-        candidates = ("fp8_e4m3", "int8", "bf16", "fp16")
-    elif "W4" in up or "INT4" in up or "AWQ" in up or "GPTQ" in up or "W8" in up or "INT8" in up:
-        candidates = ("int8", "bf16", "fp16")
-    elif "FP16" in up:
-        candidates = ("fp16", "bf16")
-    elif "FP32" in up:
-        candidates = ("fp32", "bf16")
-    else:
-        candidates = ("bf16", "fp16")
-    for key in candidates:
-        val = peaks.get(key)
-        if val is not None and val > 0:
-            return float(val)
-    return None
-
-
-def _estimate_analytical_roofline(
-    bp: Mapping[str, Any],
-    sku_profile: SkuProfile,
-    hbm: Mapping[str, Any],
-    *,
-    tp: int,
-    pp: int,
-    ep: int,
-    dp: int,
-    world_size: int,
-    ranks_per_node: int,
-    max_model_len: int,
-    cross_node_tp: bool,
-) -> dict[str, Any]:
-    """Compute Phase-A analytical roofline lower bounds using calibrated SKU peaks (never fabricated)."""
-    peak_flops = _select_compute_peak_flops(sku_profile, str(hbm["effective_weight_recipe"]))
-    hbm_bw = sku_profile.hbm_bytes_per_s
-    if peak_flops is None or hbm_bw is None or hbm_bw <= 0:
-        return {
-            "ttft_roofline_ms": None,
-            "tpot_roofline_ms": None,
-            "comm_overhead_ratio": None,
-            "goodput_roofline_tps_per_die": None,
-        }
-
-    arch = bp["architecture"]
-    n_layers = max(1, int(arch.get("num_hidden_layers") or 1))
-    hidden = max(1, int(arch.get("hidden_size") or 4096))
-    active_params = max(
-        1, int((bp.get("weight_accounting") or {}).get("active_params_per_token") or 1)
-    )
-    batch_per_dp = max(1, int(hbm["batch_per_dp"]))
-    prefill_tokens = min(max_model_len, max(512, int(max_model_len * 0.75)))
-    eff_flops_per_tok = 2.0 * active_params + 4.0 * n_layers * hidden * min(prefill_tokens, 8192)
-
-    weights_bytes_rank = float(hbm["weights_gib"]) * _GIB
-    kv_bytes_rank = float(hbm["kv_cache_gib"]) * _GIB
-
-    intra_bw = sku_profile.intra_node_bytes_per_s
-    inter_bw = sku_profile.inter_node_bytes_per_s
-    if intra_bw is None or inter_bw is None:
-        from mindie_agent.workflows.model_ceiling import _materialized_workflow_hardware
-
-        hardware = _materialized_workflow_hardware(sku_profile.sku, sku_profile.topology_preset)
-        channels = hardware["transfer_channels"]
-        intra_bw = channels["d2d_intra_node"]["effective_uni_bw_gbps"] * 1e9
-        inter_bw = channels["d2d_inter_node"]["effective_uni_bw_gbps"] * 1e9
-    tp_bw = inter_bw if cross_node_tp else intra_bw
-    ep_cross_node = ep > ranks_per_node
-    ep_bw = inter_bw if ep_cross_node else intra_bw
-
-    # Prefill roofline
-    prefill_comp_s = (prefill_tokens * eff_flops_per_tok) / max(1.0, tp * pp * peak_flops)
-    prefill_mem_s = weights_bytes_rank / hbm_bw
-    tp_allreduce_bytes_prefill = (
-        2.0 * n_layers * (2.0 * (tp - 1) / tp) * prefill_tokens * hidden * 2.0 if tp > 1 else 0.0
-    )
-    ep_comm_bytes_prefill = (
-        2.0 * n_layers * prefill_tokens * hidden * 2.0 * ((ep - 1) / ep) if ep > 1 else 0.0
-    )
-    pp_comm_bytes = 2.0 * (pp - 1) * prefill_tokens * hidden * 2.0 if pp > 1 else 0.0
-    prefill_comm_s = (
-        tp_allreduce_bytes_prefill / tp_bw
-        + ep_comm_bytes_prefill / ep_bw
-        + pp_comm_bytes / inter_bw
-    )
-    ttft_s = max(prefill_comp_s, prefill_mem_s) + prefill_comm_s
-
-    # Decode roofline (one step across batch_per_dp)
-    decode_comp_s = (batch_per_dp * 2.0 * active_params) / max(1.0, tp * pp * peak_flops)
-    decode_mem_s = (weights_bytes_rank + kv_bytes_rank) / hbm_bw
-    tp_allreduce_bytes_dec = (
-        2.0 * n_layers * (2.0 * (tp - 1) / tp) * batch_per_dp * hidden * 2.0 if tp > 1 else 0.0
-    )
-    ep_comm_bytes_dec = (
-        2.0 * n_layers * batch_per_dp * hidden * 2.0 * ((ep - 1) / ep) if ep > 1 else 0.0
-    )
-    decode_comm_s = tp_allreduce_bytes_dec / tp_bw + ep_comm_bytes_dec / ep_bw
-    # Add microsecond collective launch floor per layer when TP/EP > 1
-    decode_comm_s += n_layers * (12e-6 if tp > 1 else 0.0) + n_layers * (20e-6 if ep > 1 else 0.0)
-    tpot_s = max(decode_comp_s, decode_mem_s) + decode_comm_s
-    comm_ratio = decode_comm_s / max(1e-9, tpot_s)
-    goodput_tps_per_die = (batch_per_dp * dp / max(1e-9, tpot_s)) / max(1, world_size)
-
-    return {
-        "ttft_roofline_ms": round(ttft_s * 1000.0, 3),
-        "tpot_roofline_ms": round(tpot_s * 1000.0, 3),
-        "comm_overhead_ratio": round(comm_ratio, 4),
-        "goodput_roofline_tps_per_die": round(goodput_tps_per_die, 2),
-    }
 
 
 def _load_sim_bridge() -> Any:
@@ -1468,24 +1032,19 @@ def _map_quant_for_sim(bp_dict: Mapping[str, Any], dtype: str, quant: str) -> st
     key = recipe.lower()
     catalog = _sim_quant_catalog()
     canonical = catalog["aliases"].get(key, key)
-    if canonical not in catalog["presets"] or key == "c8":
+    if canonical not in catalog["presets"] or canonical.endswith("c8"):
         raise AdvisorUsageError(f"Unsupported Sim weight recipe {recipe!r}", error_code="INVALID_QUANT_RECIPE")
     return canonical
 
 
 def _map_kv_dtype_for_sim(kv_dtype: str) -> str | None:
-    raw = kv_dtype.strip().lower() if isinstance(kv_dtype, str) else ""
-    if not raw or raw == "auto":
+    raw = kv_dtype.strip().lower()
+    if raw in {"", "auto"}:
         return None
-    if raw == "c8":
-        return "int8"
-    if raw == "fp8":
-        return "fp8_e4m3"
-    if raw == "bfloat16":
-        return "bf16"
-    if raw == "float16":
-        return "fp16"
-    return raw
+    canonical = _KV_DTYPE_ALIASES.get(raw, raw)
+    if canonical not in _KV_DTYPES:
+        raise AdvisorUsageError(f"Unsupported --kv-dtype {kv_dtype!r}.", error_code="INVALID_KV_DTYPE")
+    return canonical
 
 
 def _resolve_sim_scenario_tokens(
@@ -1503,6 +1062,10 @@ def _resolve_sim_scenario_tokens(
     else:
         avail = max(1, max_model_len - eff_output)
         eff_prompt = max(1, min(avail, max(512, int(max_model_len * 0.75))))
+    if eff_prompt + eff_output > max_model_len:
+        raise AdvisorUsageError(
+            "prompt_tokens + output_tokens exceeds max_model_len.", error_code="INVALID_CONTEXT_LENGTH",
+        )
     return eff_prompt, eff_output
 
 
@@ -1531,6 +1094,11 @@ def _extract_parallel_tuple(cfg: Mapping[str, Any] | None) -> tuple[int, int, in
         max(1, int(par.get("ep") or 1)),
         max(1, int(par.get("dp") or 1)),
     )
+
+
+def _candidate_goodput(cfg: Mapping[str, Any]) -> float:
+    value = cfg.get("sustainable_tps_per_die") or cfg.get("decode_tps_per_die")
+    return float(value) if value is not None else -math.inf
 
 
 def _extract_sim_causal_metrics(cfg: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -1573,11 +1141,29 @@ def _extract_sim_causal_metrics(cfg: Mapping[str, Any] | None) -> dict[str, Any]
 
 
 def _extract_sim_efficiency_4d(solve_out: Mapping[str, Any]) -> dict[str, Any] | None:
-    br = solve_out.get("bottleneck_roofline")
-    if not isinstance(br, Mapping) or not br:
-        return None
-    rf = br.get("roofline") if isinstance(br.get("roofline"), Mapping) else {}
-    top_raw = br.get("top_families") if isinstance(br.get("top_families"), list) else []
+    projected = solve_out.get("efficiency_4d")
+    if isinstance(projected, Mapping) and "breakdown_by_family" in projected:
+        roofline = projected["roofline"]
+        metrics = projected["efficiency_4d"]
+        step_ms = roofline["realized_ms"]
+        top_raw = projected["breakdown_by_family"]
+    else:
+        # The winner roofline is available even when the optional efficiency report is omitted.
+        winner = solve_out.get("bottleneck_roofline")
+        if not isinstance(winner, Mapping) or not winner:
+            return None
+        winner_roofline = winner.get("roofline")
+        roofline = winner_roofline if isinstance(winner_roofline, Mapping) else {}
+        step_ms = winner.get("step_ms")
+        winner_families = winner.get("top_families")
+        top_raw = winner_families if isinstance(winner_families, list) else []
+        metrics = {
+            "compute_eff": roofline.get("cube_mfu"),
+            "vector_eff": roofline.get("vec_mfu"),
+            "memory_bw_eff": roofline.get("mbu"),
+            "link_util": roofline.get("link_util"),
+            "cv_overlap": roofline.get("cv_overlap"),
+        }
     top_families = [
         {
             "family": str(row.get("family") or ""),
@@ -1589,64 +1175,45 @@ def _extract_sim_efficiency_4d(solve_out: Mapping[str, Any]) -> dict[str, Any] |
         if isinstance(row, Mapping)
     ]
     return {
-        "step_ms": _safe_round_float(br.get("step_ms"), 4),
-        "compute_eff": _safe_round_float(rf.get("cube_mfu"), 4),
-        "vector_eff": _safe_round_float(rf.get("vec_mfu"), 4),
-        "memory_bw_eff": _safe_round_float(rf.get("mbu"), 4),
-        "link_util": _safe_round_float(rf.get("link_util"), 4),
-        "cv_overlap": _safe_round_float(rf.get("cv_overlap"), 4),
-        "roofline_efficiency": _safe_round_float(rf.get("roofline_efficiency"), 4),
+        "step_ms": _safe_round_float(step_ms, 4),
+        **{key: _safe_round_float(metrics[key], 4) for key in (
+            "compute_eff", "vector_eff", "memory_bw_eff", "link_util", "cv_overlap",
+        )},
+        "roofline_efficiency": _safe_round_float(roofline.get("roofline_efficiency"), 4),
         "top_families": top_families,
     }
 
 
-def _sim_out_has_feasible_winner(sim_out: Mapping[str, Any] | None) -> bool:
-    """Return True only when `mindie_sim` reports a feasible causal solution with a concrete winner."""
-    if not isinstance(sim_out, Mapping):
-        return False
-    solve_out = sim_out.get("solve") if isinstance(sim_out.get("solve"), Mapping) else {}
-    if solve_out.get("feasible") is False:
-        return False
-    rec_dep = (
-        solve_out.get("recommended_deployment")
-        if isinstance(solve_out.get("recommended_deployment"), Mapping)
-        else {}
-    )
-    if rec_dep.get("feasible") is False:
-        return False
-    best_cfg = (
-        rec_dep.get("best_configuration")
-        or rec_dep.get("best_colocated")
-        or rec_dep.get("best_pd")
-    )
-    if not isinstance(best_cfg, Mapping):
-        return False
-    return best_cfg.get("feasible") is not False
+def _solver_model(bp: Mapping[str, Any], *, remote_worker: bool) -> str | Mapping[str, Any]:
+    source = bp.get("source") or {}
+    model_path = source.get("model_path")
+    if isinstance(model_path, str) and (
+        source.get("kind") == "catalog_config" or (not remote_worker and not source.get("host"))
+    ):
+        return model_path
+    return bp
 
 
-def _extract_sim_infeasible_reason(sim_out: Mapping[str, Any] | None) -> str:
-    if not isinstance(sim_out, Mapping):
-        return "causal_solver_no_feasible_deployment"
-    solve_out = sim_out.get("solve") if isinstance(sim_out.get("solve"), Mapping) else {}
-    rec_dep = (
-        solve_out.get("recommended_deployment")
-        if isinstance(solve_out.get("recommended_deployment"), Mapping)
-        else {}
-    )
-    best_cfg = (
-        rec_dep.get("best_configuration")
-        or rec_dep.get("best_colocated")
-        or rec_dep.get("best_pd")
-    )
-    for container in (solve_out, rec_dep, best_cfg if isinstance(best_cfg, Mapping) else {}):
-        for key in ("infeasible_reason", "limiting_constraint", "reason"):
-            val = container.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-    ledger = solve_out.get("capacity_ledger")
-    if isinstance(ledger, Mapping) and ledger.get("feasible") is False:
-        return "hbm_capacity_exceeded"
-    return "causal_solver_no_feasible_deployment"
+def _validate_sim_result(result: Mapping[str, Any]) -> Mapping[str, Any]:
+    if result.get("dev_zero_ctx_verified") is not True or result.get("stack_representable_only") is not True:
+        raise AdvisorUsageError("Simulation result lacks required CPU or stack attestations.",
+                                error_code="SIM_ATTESTATION_MISSING")
+    solve = result.get("solve")
+    if isinstance(solve, Mapping):
+        domain = solve.get("domain_outcome")
+        if domain == "ok" and solve.get("feasible") is True:
+            plan = solve.get("serving_plan")
+            best = (solve.get("recommended_deployment") or {}).get("best_configuration")
+            if isinstance(plan, Mapping) and plan.get("schema") == _SERVING_PLAN_SCHEMA and isinstance(best, Mapping):
+                return solve
+        if isinstance(solve.get("error_code"), str):
+            if (domain == "infeasible" and solve.get("feasible") is False
+                    and isinstance(solve.get("infeasible_receipt"), Mapping)):
+                return solve
+            if domain == "partial" and isinstance(solve.get("coverage_receipt"), Mapping):
+                return solve
+    raise AdvisorUsageError("Simulation result lacks a canonical serving or failure receipt.",
+                            error_code="SIM_RANKING_INVALID")
 
 
 def _compact_sim_causal_ranking(
@@ -1656,24 +1223,17 @@ def _compact_sim_causal_ranking(
     solve_mode: str,
     provenance: str,
 ) -> dict[str, Any]:
-    solve_out = sim_out.get("solve") if isinstance(sim_out.get("solve"), Mapping) else {}
-    rec_dep = (
-        solve_out.get("recommended_deployment")
-        if isinstance(solve_out.get("recommended_deployment"), Mapping)
-        else {}
-    )
-    best_cfg = (
-        rec_dep.get("best_configuration")
-        or rec_dep.get("best_colocated")
-        or rec_dep.get("best_pd")
-    )
-    best_metrics = _extract_sim_causal_metrics(best_cfg if isinstance(best_cfg, Mapping) else None)
-    causal_feasible = _sim_out_has_feasible_winner(sim_out) and best_metrics is not None
-    effective_best = best_metrics if causal_feasible else None
+    solve_out = sim_out["solve"]
+    rec_dep = solve_out.get("recommended_deployment") or {}
+    best_cfg = rec_dep.get("best_configuration")
+    effective_best = _extract_sim_causal_metrics(best_cfg)
+    causal_feasible = solve_out["feasible"]
+    diagnostic = solve_out.get("infeasible_receipt") or {}
+    runner_rows = (row for row in rec_dep.get("runner_ups") or () if isinstance(row, Mapping))
     runner_ups = [
         m
-        for row in (rec_dep.get("runner_ups") or ())[:3]
-        if isinstance(row, Mapping) and (m := _extract_sim_causal_metrics(row)) is not None
+        for row in sorted(runner_rows, key=_candidate_goodput, reverse=True)[:_SOLVER_RUNNER_UP_LIMIT]
+        if (m := _extract_sim_causal_metrics(row)) is not None
     ]
     ledger_raw = (
         solve_out.get("capacity_ledger")
@@ -1701,8 +1261,8 @@ def _compact_sim_causal_ranking(
         "deployment_mode": str(sim_out.get("deployment_mode") or deployment_mode),
         "solve_mode": str(solve_out.get("mode") or solve_mode),
         "feasible": causal_feasible,
-        "infeasible_reason": None if causal_feasible else _extract_sim_infeasible_reason(sim_out),
-        "winner_mode": rec_dep.get("winner_mode") or solve_out.get("deployment_mode") or deployment_mode,
+        "infeasible_reason": diagnostic.get("reason") or solve_out.get("error_code"),
+        "winner_mode": rec_dep.get("winner_mode") if causal_feasible else None,
         "provenance": provenance,
         "dev_zero_ctx_verified": sim_out.get("dev_zero_ctx_verified") is True,
         "stack_representable_only": sim_out.get("stack_representable_only") is True,
@@ -1712,334 +1272,6 @@ def _compact_sim_causal_ranking(
         "capacity_ledger": ledger_compact,
         "runner_ups": runner_ups if causal_feasible else [],
     }
-
-
-def _merge_sim_winner_into_strategies(
-    feasible_list: list[dict[str, Any]],
-    *,
-    bp: Mapping[str, Any],
-    sku_profile: SkuProfile,
-    sim_out: Mapping[str, Any],
-    world_size: int,
-    ranks_per_node: int,
-    num_nodes: int,
-    max_model_len: int,
-    max_num_seqs: int,
-    dtype: str,
-    quant: str,
-    kv_dtype: str,
-    norm_stack: str,
-    hbm_safety_ceiling: float,
-    deployment_mode: str,
-) -> list[dict[str, Any]]:
-    """Promote the `mindie_sim` causal winner to rank 1 and attach causal metrics to matched strategies."""
-    solve_out = sim_out.get("solve") if isinstance(sim_out.get("solve"), Mapping) else {}
-    rec_dep = (
-        solve_out.get("recommended_deployment")
-        if isinstance(solve_out.get("recommended_deployment"), Mapping)
-        else {}
-    )
-    best_cfg = (
-        rec_dep.get("best_configuration")
-        or rec_dep.get("best_colocated")
-        or rec_dep.get("best_pd")
-    )
-
-    by_tuple: dict[tuple[int, int, int, int], dict[str, Any]] = {
-        (int(item["tp"]), int(item["pp"]), int(item["ep"]), int(item["dp"])): item
-        for item in feasible_list
-    }
-    for row in rec_dep.get("runner_ups") or ():
-        if not isinstance(row, Mapping):
-            continue
-        tup = _extract_parallel_tuple(row)
-        if tup is not None and tup in by_tuple:
-            by_tuple[tup]["sim_causal"] = _extract_sim_causal_metrics(row)
-
-    winner_entry: dict[str, Any] | None = None
-    if isinstance(best_cfg, Mapping):
-        best_metrics = _extract_sim_causal_metrics(best_cfg)
-        win_tup = _extract_parallel_tuple(best_cfg)
-        if win_tup is not None and win_tup in by_tuple:
-            winner_entry = by_tuple[win_tup]
-            winner_entry["sim_causal"] = best_metrics
-        elif win_tup is not None:
-            tp, pp, ep, dp = win_tup
-            node_domain = sku_profile.physical_ranks_per_node or ranks_per_node
-            cross_node_tp = (num_nodes > 1 and tp > ranks_per_node) or (tp > node_domain)
-            vllm_ep_ok = ep == 1 or ep == dp * tp
-            a3_aligned = sku_profile.architecture != "A3" or is_a3_tp_width(tp)
-            hbm_role = deployment_mode if deployment_mode in ("pd_prefill", "pd_decode") else "colocated"
-            hbm = compute_hbm_budget(
-                bp,
-                sku_profile,
-                tp=tp,
-                pp=pp,
-                ep=ep,
-                dp=dp,
-                max_model_len=max_model_len,
-                max_num_seqs=max_num_seqs,
-                dtype=dtype,
-                quant=quant,
-                kv_dtype=kv_dtype,
-                hbm_safety_ceiling=hbm_safety_ceiling,
-                role=hbm_role,
-            )
-            roofline = _estimate_analytical_roofline(
-                bp,
-                sku_profile,
-                hbm,
-                tp=tp,
-                pp=pp,
-                ep=ep,
-                dp=dp,
-                world_size=world_size,
-                ranks_per_node=ranks_per_node,
-                max_model_len=max_model_len,
-                cross_node_tp=cross_node_tp,
-            )
-            winner_entry = {
-                "strategy_id": f"tp{tp}_pp{pp}_ep{ep}_dp{dp}",
-                "tp": tp,
-                "pp": pp,
-                "ep": ep,
-                "dp": dp,
-                "world_size": world_size,
-                "cross_node_tp": cross_node_tp,
-                "vllm_ascend_ep_supported": vllm_ep_ok,
-                "stack_compatible": vllm_ep_ok if norm_stack == "vllm-ascend" else True,
-                "a3_dual_die_aligned": a3_aligned,
-                "hbm": hbm,
-                "roofline": roofline,
-                "sim_causal": best_metrics,
-                "warnings": [],
-            }
-
-    if not _sim_out_has_feasible_winner(sim_out):
-        return []
-
-    if winner_entry is not None:
-        ordered = [winner_entry] + [item for item in feasible_list if item is not winner_entry]
-    else:
-        return []
-    for rank_idx, item in enumerate(ordered, start=1):
-        item["rank"] = rank_idx
-    return ordered
-
-
-def _parallel_die_count(par: Mapping[str, Any] | None) -> int | None:
-    if not isinstance(par, Mapping):
-        return None
-    tp = max(1, int(par.get("tp") or 1))
-    dp = max(1, int(par.get("dp") or 1))
-    pp = max(1, int(par.get("pp") or 1))
-    return tp * dp * pp
-
-
-def _parse_p_to_d_ratio(raw: Any) -> tuple[int, int] | None:
-    if not isinstance(raw, str) or ":" not in raw:
-        return None
-    parts = raw.split(":", 1)
-    try:
-        p_w = max(1, int(parts[0].strip()))
-        d_w = max(1, int(parts[1].strip()))
-    except ValueError:
-        return None
-    return p_w, d_w
-
-
-def _compute_pd_placement(
-    best_cfg: Mapping[str, Any] | None,
-    *,
-    num_cards: int,
-    num_nodes: int,
-    model_path: str | None = None,
-) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
-    """Compute disjoint Prefill/Decode device & node pools plus non-colliding ports for PD launch scripts."""
-    cards = max(1, int(num_cards))
-    nodes = max(1, int(num_nodes))
-    world_size = cards * nodes
-    cfg = best_cfg if isinstance(best_cfg, Mapping) else {}
-    p_par = cfg.get("prefill_parallel") if isinstance(cfg.get("prefill_parallel"), Mapping) else None
-    d_par = cfg.get("decode_parallel") if isinstance(cfg.get("decode_parallel"), Mapping) else None
-    p_dies = _parallel_die_count(p_par)
-    d_dies = _parallel_die_count(d_par)
-    warnings: list[str] = []
-
-    if p_dies is None or d_dies is None:
-        ratio = _parse_p_to_d_ratio(cfg.get("p_to_d_ratio"))
-        if ratio is not None:
-            p_w, d_w = ratio
-            if world_size >= 2:
-                p_dies = max(1, min(world_size - 1, round(world_size * p_w / (p_w + d_w))))
-                d_dies = max(1, world_size - p_dies)
-            else:
-                p_dies, d_dies = 1, 1
-        elif world_size >= 2:
-            p_dies = world_size // 2
-            d_dies = world_size - p_dies
-        else:
-            p_dies, d_dies = 1, 1
-
-    if nodes == 1:
-        if cards >= 2:
-            if p_dies + d_dies <= cards:
-                p_count, d_count = p_dies, d_dies
-            else:
-                p_count = max(1, min(cards - 1, round(cards * p_dies / max(1, p_dies + d_dies))))
-                d_count = cards - p_count
-            p_devs = list(range(0, p_count))
-            d_devs = list(range(p_count, p_count + d_count))
-        else:
-            p_devs = [0]
-            d_devs = [0]
-            warnings.append("pd_single_card_cannot_partition_devices: num_cards=1 shares device 0 across PD roles")
-        p_nodes = [0]
-        d_nodes = [0]
-    else:
-        p_node_cnt = max(1, math.ceil(p_dies / cards))
-        d_node_cnt = max(1, math.ceil(d_dies / cards))
-        if p_dies + d_dies <= cards:
-            p_nodes = [0]
-            d_nodes = [1]
-            p_devs = list(range(0, p_dies))
-            d_devs = list(range(p_dies, p_dies + d_dies))
-        elif p_node_cnt + d_node_cnt <= nodes:
-            p_nodes = list(range(0, p_node_cnt))
-            d_nodes = list(range(p_node_cnt, p_node_cnt + d_node_cnt))
-            p_devs = list(range(0, min(cards, p_dies)))
-            d_devs = list(range(0, min(cards, d_dies)))
-        else:
-            eff_p = min(max(1, p_dies), max(1, world_size - 1))
-            eff_d = max(1, min(d_dies, world_size - eff_p))
-            p_global = list(range(0, eff_p))
-            d_global = list(range(eff_p, eff_p + eff_d))
-            p_nodes = sorted({g // cards for g in p_global})
-            d_nodes = sorted({g // cards for g in d_global})
-            # Local device indices on the lead node of each pool stay disjoint on any shared boundary node.
-            p_devs = sorted({g % cards for g in p_global if g // cards == p_nodes[0]})
-            d_devs = sorted({g % cards for g in d_global if g // cards == d_nodes[0]})
-
-    p_vis = ",".join(str(i) for i in p_devs)
-    d_vis = ",".join(str(i) for i in d_devs)
-    placement: dict[str, Any] = {
-        "prefill": {
-            "role": "prefill",
-            "node_ids": p_nodes,
-            "nnodes": len(p_nodes),
-            "ranks_per_node": len(p_devs),
-            "visible_devices": p_vis,
-            "device_ids": p_devs,
-            "port": _PD_PREFILL_PORT,
-            "data_parallel_rpc_port": _PD_PREFILL_DP_RPC_PORT,
-            "hccl_base_port": _PD_PREFILL_HCCL_BASE_PORT,
-            "kv_port": _PD_PREFILL_KV_PORT,
-        },
-        "decode": {
-            "role": "decode",
-            "node_ids": d_nodes,
-            "nnodes": len(d_nodes),
-            "ranks_per_node": len(d_devs),
-            "visible_devices": d_vis,
-            "device_ids": d_devs,
-            "port": _PD_DECODE_PORT,
-            "data_parallel_rpc_port": _PD_DECODE_DP_RPC_PORT,
-            "hccl_base_port": _PD_DECODE_HCCL_BASE_PORT,
-            "kv_port": _PD_DECODE_KV_PORT,
-        },
-    }
-    runtime_binding: dict[str, Any] = {
-        "prefill": {
-            "ascend_rt_visible_devices": p_vis,
-            "visible_devices": p_vis,
-            "port": _PD_PREFILL_PORT,
-            "nnodes": len(p_nodes),
-            "node_rank": 0,
-            "ranks_per_node": len(p_devs),
-            "data_parallel_rpc_port": _PD_PREFILL_DP_RPC_PORT,
-        },
-        "decode": {
-            "ascend_rt_visible_devices": d_vis,
-            "visible_devices": d_vis,
-            "port": _PD_DECODE_PORT,
-            "nnodes": len(d_nodes),
-            "node_rank": 0,
-            "ranks_per_node": len(d_devs),
-            "data_parallel_rpc_port": _PD_DECODE_DP_RPC_PORT,
-        },
-    }
-    if model_path:
-        runtime_binding["model_path"] = str(model_path)
-    return placement, runtime_binding, warnings
-
-
-_KV_XFER_FLAG_RE = re.compile(r"(--kv-transfer-config\s+')([^']+)(')")
-_DP_SIZE_FLAG_RE = re.compile(r"--data-parallel-size\s+(\d+)")
-_VISIBLE_DEV_LINE_RE = re.compile(r'^export ASCEND_RT_VISIBLE_DEVICES=.*$', re.MULTILINE)
-
-
-def _inject_pd_role_ports_and_comments(
-    script: str,
-    *,
-    role: str,
-    role_info: Mapping[str, Any],
-) -> str:
-    """Ensure a PD role script carries disjoint devices, non-colliding ports, and pool placement comments."""
-    vis = str(role_info["visible_devices"])
-    port = int(role_info["port"])
-    dp_rpc_port = int(role_info["data_parallel_rpc_port"])
-    hccl_port = int(role_info["hccl_base_port"])
-    kv_port = int(role_info["kv_port"])
-    node_ids = list(role_info.get("node_ids") or [0])
-
-    out = script
-    # Enforce exact disjoint ASCEND_RT_VISIBLE_DEVICES for this role.
-    if _VISIBLE_DEV_LINE_RE.search(out):
-        out = _VISIBLE_DEV_LINE_RE.sub(f'export ASCEND_RT_VISIBLE_DEVICES="{vis}"', out, count=1)
-
-    # Inject distinct kv_port into --kv-transfer-config JSON so producer/consumer never collide.
-    def _patch_kv_json(match: re.Match[str]) -> str:
-        prefix, raw_json, suffix = match.group(1), match.group(2), match.group(3)
-        try:
-            obj = json.loads(raw_json)
-        except ValueError:
-            return match.group(0)
-        if isinstance(obj, dict):
-            obj["kv_port"] = kv_port
-            return f"{prefix}{json.dumps(obj, separators=(',', ':'), sort_keys=True)}{suffix}"
-        return match.group(0)
-
-    out = _KV_XFER_FLAG_RE.sub(_patch_kv_json, out, count=1)
-
-    # Ensure --port and (when DP > 1) --data-parallel-rpc-port are explicitly non-colliding.
-    extra_cli: list[str] = []
-    if f"--port {port}" not in out and "--port " not in out:
-        extra_cli.append(f"  --port {port}")
-    dp_match = _DP_SIZE_FLAG_RE.search(out)
-    dp_size = int(dp_match.group(1)) if dp_match else 1
-    if (dp_size > 1 or int(role_info.get("nnodes") or 1) > 1) and "--data-parallel-rpc-port" not in out:
-        extra_cli.append(f"  --data-parallel-rpc-port {dp_rpc_port}")
-    if extra_cli:
-        stripped = out.rstrip()
-        if stripped.endswith("\\"):
-            out = stripped + "\n" + " \\\n".join(extra_cli) + "\n"
-        else:
-            out = stripped + " \\\n" + " \\\n".join(extra_cli) + "\n"
-
-    # Insert PD pool placement comment & distinct HCCL base port right after `set -euo pipefail`.
-    env_inject: list[str] = [
-        (
-            f"# PD Pool ({role}): nodes={node_ids} | visible_devices={vis} | "
-            f"port={port} | dp_rpc_port={dp_rpc_port} | hccl_base_port={hccl_port} | kv_port={kv_port}"
-        ),
-    ]
-    if "HCCL_IF_BASE_PORT=" not in out:
-        env_inject.append(f"export HCCL_IF_BASE_PORT={hccl_port}")
-    if "ASCEND_RT_VISIBLE_DEVICES=" not in out:
-        env_inject.append(f'export ASCEND_RT_VISIBLE_DEVICES="{vis}"')
-    marker = "set -euo pipefail\n"
-    block = "\n".join(env_inject) + "\n"
-    return out.replace(marker, marker + block, 1) if marker in out else block + out
 
 
 def _dedupe_strings(*groups: Any) -> list[str]:
@@ -2059,7 +1291,15 @@ def _dedupe_strings(*groups: Any) -> list[str]:
 class _SimWorkerError(MindieCoreError):
     """Raised when an isolated or offloaded causal simulation worker crashes or times out."""
 
-    def __init__(self, message: str, *, error_code: str, remediation: str | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str,
+        remediation: str | None = None,
+        retryable: bool | None = None,
+    ) -> None:
+        is_retryable = (error_code == "SIM_WORKER_TIMEOUT") if retryable is None else retryable
         super().__init__(
             message,
             error_code=error_code,
@@ -2067,28 +1307,32 @@ class _SimWorkerError(MindieCoreError):
                 remediation
                 if remediation is not None
                 else (
-                    "Pass `--analytical-only` for fast analytical HBM & roofline sizing, "
-                    "offload to a remote Linux/Ascend server via `--target <alias>`, "
+                    "Offload to a remote Linux/Ascend server via `--target <alias>` "
                     "or increase `MINDIE_WORKFLOW_SIM_TIMEOUT_S`."
                 )
             ),
             reportable=False,
             exit_code=ExitCode.RUNTIME_ERROR,
+            retryable=is_retryable,
         )
 
 
-def _resolve_sim_worker_timeout_s(explicit: float | None = None) -> float:
+def _resolve_sim_worker_timeout_s(explicit: float | None = None, *, world_size: int = 1) -> float:
     if explicit is not None and math.isfinite(float(explicit)) and float(explicit) > 0:
         return float(explicit)
-    raw_env = os.environ.get("MINDIE_WORKFLOW_SIM_TIMEOUT_S", "").strip()
-    if raw_env:
-        try:
-            parsed = float(raw_env)
-            if math.isfinite(parsed) and parsed > 0:
-                return parsed
-        except ValueError:
-            pass
-    return _DEFAULT_SIM_WORKER_TIMEOUT_S
+    env_name = "MINDIE_WORKFLOW_SIM_TIMEOUT_S"
+    raw_env = os.environ.get(env_name, "")
+    if not raw_env.strip():
+        # Larger fleets add both ranks per replay and additional parallel widths.
+        width_steps = max(1, world_size.bit_length() - 1)
+        return _DEFAULT_SIM_WORKER_TIMEOUT_S * world_size * width_steps
+    try:
+        timeout = float(raw_env)
+    except ValueError as exc:
+        raise ValueError(f"invalid_timeout_env:{env_name}={raw_env!r}") from exc
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"invalid_timeout_env:{env_name}={raw_env!r}")
+    return timeout
 
 
 def _describe_crash_exit(exit_code: int | None) -> str:
@@ -2134,6 +1378,7 @@ def _invoke_sim_rank_isolated(
     *,
     target_sku: str,
     timeout_s: float,
+    cancel_token=None,
 ) -> dict[str, Any]:
     """Run causal simulation ranking inside a bounded isolated child process (SIGSEGV/timeout safe)."""
     with tempfile.TemporaryDirectory(prefix="mindie-adv-sim-") as tmp_dir:
@@ -2154,10 +1399,13 @@ def _invoke_sim_rank_isolated(
                     str(resp_path),
                 ),
                 deadline=Deadline.from_timeout(timeout_s),
+                cancel_token=cancel_token,
                 env_overrides=_build_child_pythonpath_env(),
                 max_capture_bytes=4 * 1024 * 1024,
             )
         )
+        if outcome.cancelled:
+            raise CampaignCancelledError(None, "Advisor worker cancelled")
         if outcome.timed_out:
             raise _SimWorkerError(
                 f"Causal simulation worker timed out after {timeout_s:.1f}s.",
@@ -2244,6 +1492,20 @@ def _invoke_sim_rank_remote(
     )
 
 
+def _validate_role_slos(mode: str, ttft: float | None, tpot: float | None) -> None:
+    if mode == "pd_decode" and ttft is not None:
+        raise AdvisorUsageError(
+            "--ttft-slo-ms is unavailable for deployment mode 'pd_decode'",
+            error_code="pd_decode_ttft_unavailable",
+            remediation="Omit --ttft-slo-ms or select a deployment mode with a prefill role.",
+        )
+    if mode == "pd_prefill" and tpot is not None:
+        raise AdvisorUsageError(
+            "--tpot-slo-ms is unavailable for deployment mode 'pd_prefill'",
+            error_code="pd_prefill_rejects_decode_sla",
+            remediation="Omit --tpot-slo-ms or select a deployment mode with a decode role.",
+        )
+
 def rank_parallel_strategies(
     blueprint: ModelBlueprint | Mapping[str, Any],
     sku_profile: SkuProfile,
@@ -2255,7 +1517,7 @@ def rank_parallel_strategies(
     dtype: str = "auto",
     quant: str = "auto",
     kv_dtype: str = "auto",
-    stack: str = "vllm-ascend",
+    stack: str | None = None,
     hbm_safety_ceiling: float = _DEFAULT_HBM_SAFETY_CEILING,
     calibration_bundle: Path | str | Mapping[str, Any] | None = None,
     allow_cross_sku_overlay: bool = False,
@@ -2272,179 +1534,35 @@ def rank_parallel_strategies(
     offload_policy: Any = None,
     offload_remote_runner: Any = None,
     sim_timeout_s: float | None = None,
+    cancel_token=None,
 ) -> dict[str, Any]:
-    """[Cohesive-Pipeline] Enumerate valid TP/PP/EP/DP topologies, filter HBM <= 0.90, and rank."""
+    """Project one unpinned canonical solver result into the advisor report."""
     bp = _blueprint_dict(blueprint)
-    arch = _validated_blueprint_architecture(bp)
-    attn = arch["attention"]
-    moe = arch.get("moe")
+    _validated_blueprint_architecture(bp)
+    _validate_solver_hardware(sku_profile, hbm_safety_ceiling)
     norm_stack = _normalize_stack_name(stack)
     norm_dep_mode = _normalize_deployment_mode(deployment_mode)
     eff_use_sim = _validate_use_sim(use_sim)
     norm_solve_mode = _normalize_sim_solve_mode(sim_solve_mode)
+    if eff_use_sim is False:
+        norm_solve_mode = "modeling"
+    num_cards = _validate_positive_int(num_cards, "num_cards")
+    num_nodes = _validate_positive_int(num_nodes, "num_nodes")
+    max_model_len = _validate_positive_int(max_model_len, "max_model_len")
+    max_num_seqs = _validate_positive_int(max_num_seqs, "max_num_seqs")
     eff_prompt_opt = _validate_optional_positive_int(prompt_tokens, "prompt_tokens")
     eff_output_opt = _validate_optional_positive_int(output_tokens, "output_tokens")
     eff_ttft_opt = _validate_optional_positive_float(ttft_slo_ms, "ttft_slo_ms")
     eff_tpot_opt = _validate_optional_positive_float(tpot_slo_ms, "tpot_slo_ms")
-    eff_timeout_s = _resolve_sim_worker_timeout_s(sim_timeout_s)
-
+    _validate_role_slos(norm_dep_mode, eff_ttft_opt, eff_tpot_opt)
+    world_size = num_cards * num_nodes
+    eff_timeout_s = _resolve_sim_worker_timeout_s(sim_timeout_s, world_size=world_size)
     cal_overlay = _validate_and_load_calibration_bundle(
         calibration_bundle,
         sku_profile=sku_profile,
         allow_cross_sku_overlay=allow_cross_sku_overlay,
         auto_discovered=auto_discovered_calibration,
     )
-
-    world_size = num_cards * num_nodes
-    ranks_per_node = num_cards
-    n_heads = max(1, int(attn.get("num_attention_heads") or 1))
-    n_layers = max(1, int(arch.get("num_hidden_layers") or 1))
-    head_dim = max(1, int(attn.get("head_dim") or 128))
-    node_domain = sku_profile.physical_ranks_per_node or ranks_per_node
-    hbm_role = norm_dep_mode if norm_dep_mode in ("pd_prefill", "pd_decode") else "colocated"
-
-    tp_candidates = [d for d in _divisors(world_size) if d == 1 or n_heads % d == 0]
-    if not tp_candidates:
-        tp_candidates = [1]
-
-    n_routed = int(moe.get("n_routed_experts") or 0) if moe is not None else 0
-    feasible_list: list[dict[str, Any]] = []
-    infeasible_list: list[dict[str, Any]] = []
-
-    for tp in tp_candidates:
-        rem = world_size // tp
-        for pp in _divisors(rem):
-            if pp > n_layers:
-                continue
-            dp = rem // pp
-            ep_pool: list[int] = [1]
-            if moe is not None and n_routed > 1:
-                dp_tp = dp * tp
-                for ep_cand in _divisors(dp_tp):
-                    if ep_cand > 1 and n_routed % ep_cand == 0:
-                        ep_pool.append(ep_cand)
-
-            for ep in sorted(set(ep_pool)):
-                cross_node_tp = (num_nodes > 1 and tp > ranks_per_node) or (tp > node_domain)
-                vllm_ep_ok = ep == 1 or ep == dp * tp
-                a3_aligned = sku_profile.architecture != "A3" or is_a3_tp_width(tp)
-
-                hbm = compute_hbm_budget(
-                    bp,
-                    sku_profile,
-                    tp=tp,
-                    pp=pp,
-                    ep=ep,
-                    dp=dp,
-                    max_model_len=max_model_len,
-                    max_num_seqs=max_num_seqs,
-                    dtype=dtype,
-                    quant=quant,
-                    kv_dtype=kv_dtype,
-                    hbm_safety_ceiling=hbm_safety_ceiling,
-                    role=hbm_role,
-                )
-                roofline = _estimate_analytical_roofline(
-                    bp,
-                    sku_profile,
-                    hbm,
-                    tp=tp,
-                    pp=pp,
-                    ep=ep,
-                    dp=dp,
-                    world_size=world_size,
-                    ranks_per_node=ranks_per_node,
-                    max_model_len=max_model_len,
-                    cross_node_tp=cross_node_tp,
-                )
-
-                affinity_warnings: list[str] = []
-                if cross_node_tp:
-                    affinity_warnings.append("cross_node_tp_warning: TP spans inter-node interconnect")
-                if hbm["kv_head_replicated"]:
-                    affinity_warnings.append("kv_head_replicated: TP exceeds num_key_value_heads")
-                if not vllm_ep_ok:
-                    affinity_warnings.append(
-                        "unsupported_in_vllm_ascend_cli: vllm-ascend requires EP in {1, DP*TP}"
-                    )
-                if not a3_aligned:
-                    affinity_warnings.append("a3_odd_tp_warning: A3 dual-die favors even TP")
-                if (head_dim * 2) % 32 != 0:
-                    affinity_warnings.append("ascend_ub_32b_unaligned: head_dim*2 not 32B-aligned")
-
-                stack_compatible = vllm_ep_ok if norm_stack == "vllm-ascend" else True
-                entry = {
-                    "strategy_id": f"tp{tp}_pp{pp}_ep{ep}_dp{dp}",
-                    "tp": tp,
-                    "pp": pp,
-                    "ep": ep,
-                    "dp": dp,
-                    "world_size": world_size,
-                    "cross_node_tp": cross_node_tp,
-                    "vllm_ascend_ep_supported": vllm_ep_ok,
-                    "stack_compatible": stack_compatible,
-                    "a3_dual_die_aligned": a3_aligned,
-                    "hbm": hbm,
-                    "roofline": roofline,
-                    "warnings": affinity_warnings,
-                }
-                if hbm["feasible"]:
-                    feasible_list.append(entry)
-                else:
-                    infeasible_list.append(entry)
-
-    def _sort_key(item: dict[str, Any]) -> tuple[Any, ...]:
-        goodput = item["roofline"]["goodput_roofline_tps_per_die"]
-        return (
-            0 if not item["cross_node_tp"] else 1,
-            0 if item["stack_compatible"] else 1,
-            0 if not item["hbm"]["kv_head_replicated"] else 1,
-            0 if item["a3_dual_die_aligned"] else 1,
-            -(float(goodput) if goodput is not None else 0.0),
-            -float(item["hbm"]["headroom_gib"]),
-            item["pp"],
-            item["tp"],
-            -item["ep"],
-            item["dp"],
-        )
-
-    feasible_list.sort(key=_sort_key)
-    for rank_idx, item in enumerate(feasible_list, start=1):
-        item["rank"] = rank_idx
-
-    infeasible_list.sort(key=lambda item: (item["hbm"]["hbm_utilization"], item["strategy_id"]))
-
-    phase_a_result: dict[str, Any] = {
-        "engine_tier": _ENGINE_TIER_PHASE_A,
-        "provenance": _PROVENANCE_PHASE_A,
-        "deployment_mode": norm_dep_mode,
-        "feasible": bool(feasible_list),
-        "infeasible_reason": None if feasible_list else "no_hbm_feasible_strategy",
-        "dev_zero_ctx_verified": True,
-        "confidence_note": (
-            "Analytical HBM & roofline lower bound; run with causal simulation enabled "
-            "for operator/graph latency & 4D efficiency."
-        ),
-        "world_size": world_size,
-        "num_cards": num_cards,
-        "num_nodes": num_nodes,
-        "ranks_per_node": ranks_per_node,
-        "evaluated_count": len(feasible_list) + len(infeasible_list),
-        "feasible_count": len(feasible_list),
-        "infeasible_count": len(infeasible_list),
-        "recommended": feasible_list[0] if feasible_list else None,
-        "feasible_strategies": feasible_list,
-        "infeasible_sample": infeasible_list[:8],
-        "calibration_overlay": cal_overlay,
-        "sim_causal_ranking": None,
-        "sim_launch_config": None,
-        "sim_fallback_reason": None,
-        "warnings": list(cal_overlay.get("warnings") or ()),
-    }
-
-    if eff_use_sim is False:
-        return phase_a_result
-
     is_remote_offload = bool(
         offload_decision is not None
         and getattr(offload_decision, "location", "local") == "remote"
@@ -2456,15 +1574,8 @@ def rank_parallel_strategies(
         raise MindieCoreError(
             f"Causal simulation engine (mindie_sim) is required but unavailable: {reason}",
             error_code="SIM_ENGINE_UNAVAILABLE",
-            remediation="Verify installation with `mindie doctor` or pass `--analytical-only` for fast analytical ranking.",
+            remediation="Verify installation with `mindie doctor`.",
             exit_code=ExitCode.PRECONDITION_DENIED,
-        )
-
-    if not sku_profile.calibrated:
-        raise AdvisorUsageError(
-            f"Custom uncalibrated SKU {sku_profile.sku!r} cannot run causal simulation.",
-            error_code="SIM_SKU_UNSUPPORTED",
-            remediation="Pass a canonical Ascend SKU or `--analytical-only` for analytical HBM sizing.",
         )
 
     _load_sim_bridge().assert_dev_zero_ctx()
@@ -2487,13 +1598,18 @@ def rank_parallel_strategies(
     eff_granted_workers = _resolve_sim_granted_workers(offload_decision)
     sim_kwargs: dict[str, Any] = {
         "num_devices": world_size,
-        "ranks_per_node": ranks_per_node,
+        "ranks_per_node": num_cards,
         "prompt_tokens": eff_prompt,
         "output_tokens": eff_output,
         "tpot_slo_ms": eff_tpot_slo,
         "ttft_slo_ms": eff_ttft_slo,
         "mode": norm_solve_mode,
         "granted_workers": eff_granted_workers,
+        "budget_s": eff_timeout_s - min(
+            _SIM_WORKER_PUBLICATION_RESERVE_S, eff_timeout_s * _SIM_WORKER_PUBLICATION_RESERVE_FRACTION,
+        ),
+        # Keep the solved geometry so the worker can project the winning step directly.
+        "efficiency_options": {"phase": "prefill" if norm_dep_mode == "pd_prefill" else "decode"},
     }
     if sku_profile.topology_preset is not None:
         sim_kwargs["topology_preset"] = sku_profile.topology_preset
@@ -2502,42 +1618,26 @@ def rank_parallel_strategies(
         sim_quant = (bp["sim_config_projection"].get("catalog_model") or {}).get("quant")
     if sim_quant is not None:
         sim_kwargs["quant"] = sim_quant
-    resolved_kv, _, _ = _resolve_kv_bytes(kv_dtype, bp["quantization"]["kv_dtype"])
-    if sim_quant is not None or kv_dtype.strip().lower() not in {"", "auto"}:
-        sim_kwargs["kv_cache_dtype"] = _map_kv_dtype_for_sim(resolved_kv)
+    if (resolved_kv := _map_kv_dtype_for_sim(kv_dtype)) is not None:
+        sim_kwargs["kv_cache_dtype"] = resolved_kv
+    sim_kwargs["max_sequences_per_dp"] = max_num_seqs
 
-    top_phase_a = feasible_list[0] if feasible_list else None
-    if norm_dep_mode != "pd_disaggregated" and top_phase_a is not None:
-        # Prefer the highest-ranked stack-compatible PP=1 strategy when HBM-feasible to avoid
-        # unnecessary pipeline bubbles and enable homogeneous rank-0 graph reuse in mindie_sim.
-        pp1_candidates = [
-            item
-            for item in feasible_list
-            if int(item["pp"]) == 1 and bool(item["stack_compatible"])
-        ]
-        seed = pp1_candidates[0] if pp1_candidates else top_phase_a
-        sim_kwargs["pinned_parallel"] = {
-            "tp": int(seed["tp"]),
-            "dp": int(seed["dp"]),
-            "ep": int(seed["ep"]),
-            "pp": int(seed["pp"]),
-        }
-        sim_kwargs["max_sequences_per_dp"] = max(1, int(seed["hbm"]["batch_per_dp"]))
-    else:
-        sim_kwargs["max_sequences_per_dp"] = max(1, int(max_num_seqs))
-
-    if norm_dep_mode == "pd_disaggregated":
-        _, runtime_binding, _ = _compute_pd_placement(
-            None,
-            num_cards=ranks_per_node,
-            num_nodes=num_nodes,
-            model_path=model_path,
-        )
-    else:
-        visible_devices = ",".join(str(i) for i in range(max(1, ranks_per_node)))
-        runtime_binding = {"ascend_rt_visible_devices": visible_devices}
-        if model_path:
-            runtime_binding["model_path"] = str(model_path)
+    render_launch = norm_dep_mode in _LAUNCH_DEPLOYMENT_MODES
+    checkpoint = bp["source"]
+    recipe, overridden = _target_weight_recipe(bp, dtype, quant)
+    source_recipe = bp["quantization"]["recipe"]
+    checkpoint_verified = (
+        checkpoint.get("shard_count", 0) > 0 and checkpoint.get("tensor_count", 0) > 0
+        and (not overridden or recipe.casefold() == source_recipe.casefold())
+    )
+    runtime_binding = {
+        "model_path": model_path if checkpoint_verified and model_path else "/weights/<CHECKPOINT>",
+        "max_model_len": max_model_len,
+    }
+    memory_cap_bytes = (
+        int(sku_profile.hbm_capacity_gib * _GIB)
+        if sku_profile.hbm_capacity_source.startswith("user_override") else None
+    )
 
     serialized_cal_bundle: Any = None
     staged_cal_bundle: dict[str, Any] | None = None
@@ -2552,57 +1652,32 @@ def rank_parallel_strategies(
         else:
             serialized_cal_bundle = str(calibration_bundle)
 
-    def _invoke_sim_rank(call_kw: Mapping[str, Any]) -> dict[str, Any]:
-        req_payload = {
-            "blueprint": dict(bp),
-            "sku": sku_profile.sku,
-            "deployment_mode": norm_dep_mode,
-            "stack": norm_stack,
-            "calibration_bundle": serialized_cal_bundle,
-            "calibration_bundle_stage": staged_cal_bundle,
-            "allow_cross_sku_overlay": allow_cross_sku_overlay,
-            "stack_representable_only": (norm_stack == "vllm-ascend"),
-            "render_launch": True,
-            "runtime_binding": runtime_binding,
-            "sim_kwargs": dict(call_kw),
-        }
-        if is_remote_offload:
-            return _invoke_sim_rank_remote(
-                req_payload,
-                target_sku=sku_profile.sku,
-                offload_decision=offload_decision,
-                offload_policy=offload_policy,
-                offload_remote_runner=offload_remote_runner,
-                timeout_s=eff_timeout_s,
-            )
-        return _invoke_sim_rank_isolated(
-            req_payload,
-            target_sku=sku_profile.sku,
-            timeout_s=eff_timeout_s,
+    request = {
+        "model": _solver_model(bp, remote_worker=is_remote_offload),
+        "sku": sku_profile.sku,
+        "deployment_mode": norm_dep_mode,
+        "stack": norm_stack,
+        "calibration_bundle": serialized_cal_bundle,
+        "calibration_bundle_stage": staged_cal_bundle,
+        "allow_cross_sku_overlay": allow_cross_sku_overlay,
+        "stack_representable_only": True,
+        "render_launch": render_launch,
+        "runtime_binding": runtime_binding,
+        "sim_kwargs": sim_kwargs,
+        "max_model_len": max_model_len,
+        "memory_cap_bytes": memory_cap_bytes,
+    }
+    if is_remote_offload:
+        sim_out = _invoke_sim_rank_remote(
+            request, target_sku=sku_profile.sku, offload_decision=offload_decision,
+            offload_policy=offload_policy, offload_remote_runner=offload_remote_runner, timeout_s=eff_timeout_s,
         )
-
-    def require_sim_attestations(result: Mapping[str, Any]) -> None:
-        stack_attestation = result.get("stack_representable_only")
-        if (result.get("dev_zero_ctx_verified") is not True or type(stack_attestation) is not bool
-                or (norm_stack == "vllm-ascend" and stack_attestation is not True)):
-            raise AdvisorUsageError(
-                "Causal result lacks required CPU or stack attestations", error_code="SIM_ATTESTATION_MISSING",
-            )
-        solve = result.get("solve")
-        if not isinstance(solve, Mapping) or type(solve.get("feasible")) is not bool:
-            raise AdvisorUsageError("Causal result lacks a solve verdict", error_code="SIM_RANKING_INVALID")
-        if solve["feasible"] and not _sim_out_has_feasible_winner(result):
-            raise AdvisorUsageError("Feasible causal result lacks a winner", error_code="SIM_RANKING_INVALID")
-
-    sim_out = _invoke_sim_rank(sim_kwargs)
-    require_sim_attestations(sim_out)
-    if "pinned_parallel" in sim_kwargs and not _sim_out_has_feasible_winner(sim_out):
-        unpinned_kwargs = {k: v for k, v in sim_kwargs.items() if k != "pinned_parallel"}
-        unpinned_kwargs["max_sequences_per_dp"] = max(1, int(max_num_seqs))
-        unpinned_out = _invoke_sim_rank(unpinned_kwargs)
-        require_sim_attestations(unpinned_out)
-        if _sim_out_has_feasible_winner(unpinned_out):
-            sim_out = unpinned_out
+    else:
+        sim_out = _invoke_sim_rank_isolated(
+            request, target_sku=sku_profile.sku, timeout_s=eff_timeout_s,
+            **({"cancel_token": cancel_token} if cancel_token is not None else {}),
+        )
+    solve = _validate_sim_result(sim_out)
 
     sim_provenance = str(
         sim_out.get("provenance")
@@ -2648,23 +1723,6 @@ def rank_parallel_strategies(
     if not merged_cal_overlay["applied"]:
         sim_provenance = _PROVENANCE_SIM_BASELINE
 
-    ranked_feasible = _merge_sim_winner_into_strategies(
-        feasible_list,
-        bp=bp,
-        sku_profile=sku_profile,
-        sim_out=sim_out,
-        world_size=world_size,
-        ranks_per_node=ranks_per_node,
-        num_nodes=num_nodes,
-        max_model_len=max_model_len,
-        max_num_seqs=max_num_seqs,
-        dtype=dtype,
-        quant=quant,
-        kv_dtype=kv_dtype,
-        norm_stack=norm_stack,
-        hbm_safety_ceiling=hbm_safety_ceiling,
-        deployment_mode=norm_dep_mode,
-    )
     sim_causal = _compact_sim_causal_ranking(
         sim_out,
         deployment_mode=norm_dep_mode,
@@ -2678,543 +1736,104 @@ def rank_parallel_strategies(
         if isinstance(sim_out.get("launch_config"), Mapping)
         else (),
     )
-    sim_feasible = bool(sim_causal.get("feasible")) and bool(ranked_feasible)
-    if not sim_feasible:
-        infeas_reason = str(
-            sim_causal.get("infeasible_reason") or _extract_sim_infeasible_reason(sim_out)
-        )
-        infeas_warnings = _dedupe_strings(
-            sim_warnings,
-            [
-                f"phase_b_sim_infeasible:{infeas_reason}: causal solver found no feasible deployment; "
-                "launch sheet generation skipped."
-            ],
-        )
-        infeas_note = (
-            f"Causal mindie_sim solver reported no feasible deployment ({infeas_reason}, "
-            f"provenance={sim_provenance}, mode={norm_solve_mode}, deployment_mode={norm_dep_mode}); "
-            "launch generation skipped."
-        )
-        return {
-            "engine_tier": _ENGINE_TIER_PHASE_B_INFEASIBLE,
-            "provenance": sim_provenance,
-            "deployment_mode": norm_dep_mode,
-            "feasible": False,
-            "infeasible_reason": infeas_reason,
-            "dev_zero_ctx_verified": True,
-            "confidence_note": infeas_note,
-            "world_size": world_size,
-            "num_cards": num_cards,
-            "num_nodes": num_nodes,
-            "ranks_per_node": ranks_per_node,
-            "evaluated_count": len(feasible_list) + len(infeasible_list),
-            "feasible_count": 0,
-            "infeasible_count": len(feasible_list) + len(infeasible_list),
-            "recommended": None,
-            "feasible_strategies": [],
-            "infeasible_sample": infeasible_list[:8],
-            "calibration_overlay": merged_cal_overlay,
-            "sim_causal_ranking": sim_causal,
-            "sim_launch_config": None,
-            "sim_fallback_reason": None,
-            "effective_sim_workers": eff_granted_workers,
-            "warnings": infeas_warnings,
-        }
-
-    confidence_note = (
-        f"Causal mindie_sim ranking (provenance={sim_provenance}, mode={norm_solve_mode}, "
-        f"deployment_mode={norm_dep_mode}); CPU-only zero-device-context verified."
-    )
+    domain = solve["domain_outcome"]
+    feasible = solve["feasible"]
+    recommendation = solve.get("recommended_deployment") or {}
+    candidates = []
+    recommended = None
+    if feasible:
+        winner = recommendation["best_configuration"]
+        ordered = sorted((winner, *recommendation.get("runner_ups", ())), key=_candidate_goodput, reverse=True)
+        for rank, candidate in enumerate(ordered, 1):
+            tp, pp, ep, dp = _extract_parallel_tuple(candidate)
+            row = {
+                **(_extract_sim_causal_metrics(candidate) or {}),
+                "rank": rank, "strategy_id": f"tp{tp}_pp{pp}_ep{ep}_dp{dp}",
+                "tp": tp, "pp": pp, "ep": ep, "dp": dp,
+            }
+            if candidate is winner:
+                if domain == "ok":
+                    row["hbm"] = solve["capacity_ledger"]
+                    row["kpi_receipt"] = solve["serving_plan"]["kpi_receipt"]
+                recommended = row
+            candidates.append(row)
+    tier = {
+        "ok": _ENGINE_TIER_PHASE_B,
+        "infeasible": _ENGINE_TIER_PHASE_B_INFEASIBLE,
+        "partial": _ENGINE_TIER_PARTIAL,
+    }[domain]
+    search = recommendation.get("search_coverage") or {}
+    coverage = solve.get("coverage_receipt") or {}
+    evaluated = search.get("exact_evaluated")
+    exact = [row["disposition"] for row in coverage.get("candidate_results", ())
+             if row["disposition"] in {"exact_pass", "exact_fail"}]
+    feasible_count = search.get("feasible_count", exact.count("exact_pass") if len(exact) == evaluated else len(candidates))
+    infeasible_count = search.get("infeasible_count")
+    # Candidate receipts cover the exact evaluations. A short runner-up list
+    # also exposes the full feasible set for solvers without those receipts.
+    if (infeasible_count is None and coverage.get("status") == "complete" and evaluated is not None
+            and (len(exact) == evaluated or "feasible_count" in search
+                 or len(candidates) <= _SOLVER_RUNNER_UP_LIMIT or len(candidates) == evaluated)):
+        infeasible_count = evaluated - feasible_count
+    projected_efficiency = solve.get("efficiency_4d")
     return {
-        "engine_tier": _ENGINE_TIER_PHASE_B,
+        "schema": "mindie-model-advisor-ranked/1",
+        "mode": norm_solve_mode,
+        "modeled_target": {"scope": "model", "deployment_mode": norm_dep_mode, "solve_mode": norm_solve_mode},
+        "accelerator_use": (
+            projected_efficiency.get("accelerator_use") if isinstance(projected_efficiency, Mapping) else None
+        ),
+        "requested_quantization": {"weight": sim_quant, "kv_cache": resolved_kv},
+        "checkpoint_verified": checkpoint_verified,
+        **{key: solve[key] for key in _SOLVE_RECEIPT_FIELDS if key in solve},
+        "engine_tier": tier,
         "provenance": sim_provenance,
         "deployment_mode": norm_dep_mode,
-        "feasible": True,
-        "infeasible_reason": None,
+        "feasible": feasible,
+        "infeasible_reason": sim_causal["infeasible_reason"],
         "dev_zero_ctx_verified": True,
-        "confidence_note": confidence_note,
+        "confidence_note": f"Canonical CPU solver outcome: {domain} ({sim_provenance}, {norm_dep_mode}).",
         "world_size": world_size,
         "num_cards": num_cards,
         "num_nodes": num_nodes,
-        "ranks_per_node": ranks_per_node,
-        "evaluated_count": len(ranked_feasible) + len(infeasible_list),
-        "feasible_count": len(ranked_feasible),
-        "infeasible_count": len(infeasible_list),
-        "recommended": ranked_feasible[0],
-        "feasible_strategies": ranked_feasible,
-        "infeasible_sample": infeasible_list[:8],
+        "ranks_per_node": num_cards,
+        "evaluated_count": evaluated,
+        "feasible_count": feasible_count,
+        "infeasible_count": infeasible_count,
+        "recommended": recommended,
+        "feasible_strategies": candidates,
         "calibration_overlay": merged_cal_overlay,
         "sim_causal_ranking": sim_causal,
-        "sim_launch_config": (
-            dict(sim_out["launch_config"])
-            if isinstance(sim_out.get("launch_config"), Mapping)
-            else None
-        ),
-        "sim_fallback_reason": None,
+        "sim_launch_config": sim_out.get("launch_config") if feasible else None,
         "effective_sim_workers": eff_granted_workers,
         "warnings": sim_warnings,
     }
 
 
-def _quant_flag_for_vllm(recipe: str) -> str | None:
-    up = recipe.upper()
-    if up in ("BF16", "FP16", "FP32"):
-        return None
-    if "W8A8" in up or "W4A8" in up or "INT8" in up or "INT4" in up:
-        return "ascend"
-    if "FP8" in up:
-        return "fp8"
-    if "AWQ" in up:
-        return "awq"
-    if "GPTQ" in up:
-        return "gptq"
-    return None
-
-
-def _render_banner(
-    *,
-    framework: str,
-    version_pin: str,
-    provenance: str,
-    blueprint_sha256: str,
-    sku: str,
-    world_size: int,
-    verify_flags: tuple[str, ...],
-    target_host: str | None = None,
-) -> str:
-    lines = [
-        "#!/usr/bin/env bash",
-        f"# Generated by mindie workflow model-advisor (provenance={provenance}, blueprint_sha256={blueprint_sha256})",
-        f"# Target framework: {framework} ({version_pin}) | Target SKU: {sku} x {world_size}",
-    ]
-    if target_host:
-        lines.append(f"# Target host: {target_host}")
-    lines.extend(
-        [
-            f"# IMPORTANT: Verify version-sensitive flags ({', '.join(verify_flags)}) against `{framework} --help` on your target image before production rollout.",
-            "set -euo pipefail",
-        ]
-    )
-    return "\n".join(lines)
-
-
-_CODEC_PLACEHOLDER_MODEL_RE = re.compile(r'vllm serve "/weights/[^"]+"')
-
-
-def _wrap_codec_vllm_script(
-    banner: str,
-    raw_script: str,
-    *,
-    model_path: str | None = None,
-) -> str:
-    """Wrap a `mindie_sim` codec-rendered vllm-ascend script with our version-annotated advisor banner."""
-    body_lines: list[str] = []
-    for line in raw_script.splitlines():
-        stripped = line.strip()
-        if stripped in ("#!/usr/bin/env bash", "set -euo pipefail"):
-            continue
-        body_lines.append(line)
-    while body_lines and not body_lines[0].strip():
-        body_lines.pop(0)
-    parts = [banner]
-    if not any("VLLM_USE_V1" in ln for ln in body_lines):
-        parts.append("export VLLM_USE_V1=1")
-    if body_lines:
-        body_text = "\n".join(body_lines)
-        if model_path:
-            safe_model = model_path.replace('"', '\\"')
-            body_text = _CODEC_PLACEHOLDER_MODEL_RE.sub(
-                lambda _: f'vllm serve "{safe_model}"',
-                body_text,
-            )
-        parts.append(body_text)
-    return "\n".join(parts).rstrip() + "\n"
-
-
-def render_launch_sheets(
-    blueprint: ModelBlueprint | Mapping[str, Any],
-    sku_profile: SkuProfile,
-    strategy: Mapping[str, Any],
-    *,
-    model_path: str,
-    max_model_len: int,
-    max_num_seqs: int,
-    num_nodes: int = 1,
-    provenance: str = _PROVENANCE_PHASE_A,
-    deployment_mode: str = "colocated",
-    sim_launch_config: Mapping[str, Any] | None = None,
-    pd_placement: Mapping[str, Any] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """[Cohesive-Pipeline] Render version-annotated executable launch sheets for vllm-ascend, MindIE-LLM, and SGLang."""
-    bp = _blueprint_dict(blueprint)
-    model_path, target_host = _normalize_launch_model_path(model_path, bp)
-    arch = bp["architecture"]
-    attn = arch["attention"]
-    moe = arch.get("moe")
-    has_mla = attn.get("mla") is not None
-    has_moe = moe is not None
-    bp_sha = str(bp.get("blueprint_sha256") or "")
-    norm_dep_mode = _normalize_deployment_mode(deployment_mode)
-
-    tp = int(strategy["tp"])
-    pp = int(strategy["pp"])
-    ep = int(strategy["ep"])
-    dp = int(strategy["dp"])
-    world_size = int(strategy["world_size"])
-    ranks_per_node = min(world_size, max(1, world_size // max(1, num_nodes)))
-    hbm = strategy["hbm"]
-    batch_per_dp = int(hbm["batch_per_dp"])
-    eff_recipe = str(hbm["effective_weight_recipe"])
-    kv_dtype = str(hbm["kv_dtype"])
-    t_chunk = min(max_model_len, max(4096, batch_per_dp * 512))
-    visible_devices = ",".join(str(i) for i in range(ranks_per_node))
-    quoted_model = shlex.quote(model_path)
-
-    resolved_pd_placement: dict[str, Any] | None = None
-    if norm_dep_mode == "pd_disaggregated":
-        if isinstance(pd_placement, Mapping) and "prefill" in pd_placement and "decode" in pd_placement:
-            resolved_pd_placement = {
-                "prefill": dict(pd_placement["prefill"]),
-                "decode": dict(pd_placement["decode"]),
-            }
-        else:
-            sim_c = strategy.get("sim_causal") if isinstance(strategy.get("sim_causal"), Mapping) else None
-            resolved_pd_placement, _, _ = _compute_pd_placement(
-                sim_c,
-                num_cards=ranks_per_node,
-                num_nodes=num_nodes,
-                model_path=model_path,
-            )
-
-    # 1. vllm-ascend launch sheet (uses causal sim launch_codec when verified, else analytical renderer)
-    vllm_verify = ("--additional-config", "--compilation-config", "--kv-cache-dtype")
-    vllm_pin = "vllm-ascend>=0.11.x (V1 engine)"
-    vllm_banner = _render_banner(
-        framework="vllm-ascend",
-        version_pin=vllm_pin,
-        provenance=provenance,
-        blueprint_sha256=bp_sha,
-        sku=sku_profile.sku,
-        world_size=world_size,
-        verify_flags=vllm_verify,
-        target_host=target_host,
-    )
-    use_codec_vllm = (
-        isinstance(sim_launch_config, Mapping)
-        and str(sim_launch_config.get("stack") or "").strip().lower() in ("vllm-ascend", "vllm")
-        and isinstance(sim_launch_config.get("script"), str)
-        and bool(sim_launch_config["script"].strip())
-    )
-    vllm_codec_verified = False
-    vllm_extra_scripts: dict[str, str] | None = None
-    if use_codec_vllm and isinstance(sim_launch_config, Mapping):
-        vllm_script = _wrap_codec_vllm_script(
-            vllm_banner,
-            str(sim_launch_config["script"]),
-            model_path=model_path,
+def render_launch_sheets(launch_config: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Project the independently verified adapter output without editing any script."""
+    if not isinstance(launch_config, Mapping) or launch_config.get("codec_verified") is not True:
+        raise AdvisorUsageError("The serving plan lacks an independently verified launch bundle.",
+                                error_code="SIM_LAUNCH_UNVERIFIED")
+    artifacts = launch_config.get("artifacts")
+    status = launch_config.get("launch_status")
+    stack = launch_config.get("stack")
+    if (
+        status not in {"template", "verified"} or not isinstance(stack, str) or not stack
+        or not isinstance(artifacts, Mapping) or not artifacts
+        or any(
+            not isinstance(name, str) or not re.fullmatch(r"launch_[a-z0-9_]+\.sh", name)
+            or not isinstance(script, str) or not script
+            for name, script in artifacts.items()
         )
-        vllm_codec_verified = sim_launch_config.get("codec_verified") is True
-        raw_scripts = sim_launch_config.get("scripts")
-        if isinstance(raw_scripts, Mapping) and len(raw_scripts) > 1:
-            vllm_extra_scripts = {}
-            for role_key, role_script in raw_scripts.items():
-                if not isinstance(role_script, str) or not role_script.strip():
-                    continue
-                wrapped_role = _wrap_codec_vllm_script(
-                    vllm_banner,
-                    str(role_script),
-                    model_path=model_path,
-                )
-                role_str = str(role_key)
-                if resolved_pd_placement is not None and role_str in resolved_pd_placement:
-                    wrapped_role = _inject_pd_role_ports_and_comments(
-                        wrapped_role,
-                        role=role_str,
-                        role_info=resolved_pd_placement[role_str],
-                    )
-                vllm_extra_scripts[role_str] = wrapped_role
-            if vllm_extra_scripts and "prefill" in vllm_extra_scripts:
-                vllm_script = vllm_extra_scripts["prefill"]
-    else:
-        vllm_kv = "auto" if kv_dtype in ("bf16", "fp16") else kv_dtype
-        additional_cfg: dict[str, Any] = {}
-        if has_mla:
-            additional_cfg["enable_mlapo"] = True
-        # weight_nz_mode ONLY on A2/A3 integer quant, NEVER on A5!
-        vllm_quant = _quant_flag_for_vllm(eff_recipe)
-        if sku_profile.architecture in ("A2", "A3") and vllm_quant == "ascend" and "MXFP" not in eff_recipe:
-            additional_cfg["weight_nz_mode"] = True
-
-        def _render_analytical_vllm_script(
-            *,
-            role_vis: str,
-            role_tp: int,
-            role_dp: int,
-            role_ep: int,
-            role_pp: int,
-            pd_role: str | None = None,
-            role_info: Mapping[str, Any] | None = None,
-        ) -> str:
-            lines = [
-                vllm_banner,
-                "export VLLM_USE_V1=1",
-                f'export ASCEND_RT_VISIBLE_DEVICES="{role_vis}"',
-            ]
-            if role_tp > 1 or role_ep > 1:
-                from mindie_agent.integrations.context import default_hccl_expansion_mode
-
-                mode = default_hccl_expansion_mode(sku_profile.architecture)
-                lines.append(f"export HCCL_OP_EXPANSION_MODE={mode}")
-            cmd = [
-                f"vllm serve {quoted_model}",
-                f"  --tensor-parallel-size {role_tp}",
-                f"  --data-parallel-size {role_dp}",
-            ]
-            if role_pp > 1:
-                cmd.append(f"  --pipeline-parallel-size {role_pp}")
-            if has_moe and role_ep > 1 and role_ep == role_dp * role_tp:
-                cmd.append("  --enable-expert-parallel")
-            elif has_moe and role_ep > 1:
-                lines.append(
-                    f"# NOTE: Partial EP={role_ep} (DP*TP={role_dp * role_tp}) requires full EP in vllm-ascend CLI."
-                )
-            if role_info is not None:
-                cmd.append(f"  --port {int(role_info['port'])}")
-            if pd_role in ("prefill", "decode"):
-                kv_role = "kv_producer" if pd_role == "prefill" else "kv_consumer"
-                kv_cfg: dict[str, Any] = {
-                    "kv_connector": "MooncakeConnector",
-                    "kv_role": kv_role,
-                }
-                if role_info is not None:
-                    kv_cfg["kv_port"] = int(role_info["kv_port"])
-                cmd.append(f"  --kv-transfer-config '{json.dumps(kv_cfg, separators=(',', ':'), sort_keys=True)}'")
-            cmd.extend(
-                [
-                    f"  --max-model-len {max_model_len}",
-                    f"  --max-num-seqs {batch_per_dp}",
-                    f"  --max-num-batched-tokens {t_chunk}",
-                    "  --gpu-memory-utilization 0.90",
-                    f"  --kv-cache-dtype {vllm_kv}",
-                ]
-            )
-            if vllm_quant is not None:
-                cmd.append(f"  --quantization {vllm_quant}")
-            cmd.append("  --compilation-config '{\"cudagraph_mode\":\"FULL_DECODE_ONLY\"}'")
-            if additional_cfg:
-                add_json = json.dumps(additional_cfg, separators=(",", ":"), sort_keys=True)
-                cmd.append(f"  --additional-config '{add_json}'")
-            lines.append(" \\\n".join(cmd))
-            rendered_txt = "\n".join(lines) + "\n"
-            if pd_role is not None and role_info is not None:
-                return _inject_pd_role_ports_and_comments(rendered_txt, role=pd_role, role_info=role_info)
-            return rendered_txt
-
-        if norm_dep_mode == "pd_disaggregated" and resolved_pd_placement is not None:
-            vllm_extra_scripts = {}
-            for role_key in ("prefill", "decode"):
-                rinfo = resolved_pd_placement[role_key]
-                r_dies = max(1, int(rinfo["ranks_per_node"]) * int(rinfo["nnodes"]))
-                r_tp = min(tp, r_dies)
-                while r_tp > 1 and r_dies % r_tp != 0:
-                    r_tp -= 1
-                r_dp = max(1, r_dies // max(1, r_tp))
-                r_ep = r_dp * r_tp if (has_moe and ep > 1) else 1
-                vllm_extra_scripts[role_key] = _render_analytical_vllm_script(
-                    role_vis=str(rinfo["visible_devices"]),
-                    role_tp=r_tp,
-                    role_dp=r_dp,
-                    role_ep=r_ep,
-                    role_pp=1,
-                    pd_role=role_key,
-                    role_info=rinfo,
-                )
-            vllm_script = vllm_extra_scripts["prefill"]
-        else:
-            vllm_script = _render_analytical_vllm_script(
-                role_vis=visible_devices,
-                role_tp=tp,
-                role_dp=dp,
-                role_ep=ep,
-                role_pp=pp,
-                pd_role=(
-                    "prefill"
-                    if norm_dep_mode == "pd_prefill"
-                    else ("decode" if norm_dep_mode == "pd_decode" else None)
-                ),
-                role_info=None,
-            )
-
-    # 2. MindIE-LLM launch sheet (config JSON + shell launcher)
-    mindie_verify = (
-        ("ModelConfig.moe_ep", "ScheduleConfig.maxPrefillTokens", "ServerConfig.inferMode")
-        if has_moe
-        else ("ScheduleConfig.maxPrefillTokens", "ServerConfig.inferMode")
-    )
-    mindie_pin = "MindIE-LLM 2.x / CANN 8.x-9.x"
-    mindie_kv_quant = (
-        "FP8"
-        if sku_profile.architecture == "A5" and kv_dtype in ("fp8", "fp8_e4m3", "mxfp8")
-        else ("C8" if kv_dtype in ("int8", "c8") else "none")
-    )
-    model_cfg_entry: dict[str, Any] = {
-        "modelName": str(bp.get("model_id") or "custom-model"),
-        "modelWeightPath": model_path,
-        "worldSize": world_size,
-        "tp": tp,
-        "dp": dp,
-        "pp": pp,
-        "trustRemoteCode": False,
-        "kvCacheQuant": mindie_kv_quant,
-    }
-    if has_moe:
-        model_cfg_entry["moe_ep"] = ep
-    mindie_config: dict[str, Any] = {
-        "_advisor_meta": {
-            "provenance": provenance,
-            "deployment_mode": norm_dep_mode,
-            "blueprint_sha256": bp_sha,
-            "target_sku": sku_profile.sku,
-            "target_version_pin": mindie_pin,
-            "merge_target": "/usr/local/Ascend/mindie/latest/mindie-service/conf/config.json",
-        },
-        "BackendConfig": {
-            "npuDeviceIds": [[int(x) for x in visible_devices.split(",")]],
-            "multiNodesInferEnabled": num_nodes > 1,
-            "interNodeTLSEnable": True,
-        },
-        "ModelDeployConfig": {
-            "maxSeqLen": max_model_len,
-            "maxInputTokenLen": max(1, max_model_len - 128),
-            "trunc": False,
-            "ModelConfig": [model_cfg_entry],
-        },
-        "ScheduleConfig": {
-            "maxBatchSize": max_num_seqs,
-            "maxPrefillBatchSize": min(max_num_seqs, max(1, batch_per_dp)),
-            "maxPrefillTokens": t_chunk,
-            "supportSelectBatch": True,
-            "cacheBlockSize": 128,
-        },
-    }
-    if norm_dep_mode != "colocated":
-        mindie_config["ServerConfig"] = {
-            "inferMode": "dmi",
-            "deployRole": norm_dep_mode,
-        }
-    mindie_script = "\n".join(
-        [
-            _render_banner(
-                framework="MindIE-LLM",
-                version_pin=mindie_pin,
-                provenance=provenance,
-                blueprint_sha256=bp_sha,
-                sku=sku_profile.sku,
-                world_size=world_size,
-                verify_flags=mindie_verify,
-                target_host=target_host,
-            ),
-            "# Merge launch_mindie_llm_config.json into /usr/local/Ascend/mindie/latest/mindie-service/conf/config.json",
-            "export ATB_LLM_HCCL_ENABLE=1",
-            "export HCCL_DETERMINISTIC=false",
-            "export NPU_MEMORY_FRACTION=0.90",
-            f"export ASCEND_RT_VISIBLE_DEVICES={visible_devices}",
-            "mindieservice_daemon",
-            "",
-        ]
-    )
-
-    # 3. SGLang launch sheet
-    sglang_verify = (
-        ("--device npu", "--ep-size", "--kv-cache-dtype")
-        if has_moe and ep > 1
-        else ("--device npu", "--kv-cache-dtype")
-    )
-    sglang_pin = "sglang[ascend]>=0.4.x"
-    sglang_kv = "fp8_e4m3" if kv_dtype in ("fp8", "fp8_e4m3", "mxfp8") else "auto"
-    sglang_cmd = [
-        "python3 -m sglang.launch_server",
-        f"  --model-path {quoted_model}",
-        "  --device npu",
-        f"  --tp-size {tp}",
-    ]
-    if dp > 1:
-        sglang_cmd.append(f"  --dp-size {dp}")
-    if has_moe and ep > 1:
-        sglang_cmd.append(f"  --ep-size {ep}")
-    if pp > 1:
-        sglang_cmd.append(f"  --pp-size {pp}")
-    sglang_cmd.extend(
-        [
-            f"  --context-length {max_model_len}",
-            f"  --max-running-requests {batch_per_dp}",
-            f"  --chunked-prefill-size {t_chunk}",
-            "  --mem-fraction-static 0.88",
-            f"  --kv-cache-dtype {sglang_kv}",
-        ]
-    )
-    if dp > 1:
-        sglang_cmd.append("  --enable-dp-attention")
-    if norm_dep_mode in ("pd_prefill", "pd_decode"):
-        pd_role = "prefill" if norm_dep_mode == "pd_prefill" else "decode"
-        sglang_cmd.append(f"  --disaggregation-mode {pd_role}")
-        sglang_cmd.append("  --disaggregation-transfer-backend ascend")
-    sglang_script = "\n".join(
-        [
-            _render_banner(
-                framework="SGLang",
-                version_pin=sglang_pin,
-                provenance=provenance,
-                blueprint_sha256=bp_sha,
-                sku=sku_profile.sku,
-                world_size=world_size,
-                verify_flags=sglang_verify,
-                target_host=target_host,
-            ),
-            "export SGLANG_USE_MODELSCOPE=false",
-            f"export ASCEND_RT_VISIBLE_DEVICES={visible_devices}",
-            " \\\n".join(sglang_cmd),
-            "",
-        ]
-    )
-
-    vllm_entry: dict[str, Any] = {
-        "target_version_pin": vllm_pin,
-        "codec_verified": vllm_codec_verified,
-        "verify_flags": list(vllm_verify),
-        "filename": "launch_vllm_ascend.sh",
-        "script": vllm_script,
-    }
-    if vllm_extra_scripts:
-        script_filenames = {
-            role_key: f"launch_vllm_ascend_{_SLUG_RE.sub('_', role_key.lower()).strip('_') or 'role'}.sh"
-            for role_key in vllm_extra_scripts
-        }
-        vllm_entry["filename"] = script_filenames.get("prefill", next(iter(script_filenames.values())))
-        vllm_entry["scripts"] = vllm_extra_scripts
-        vllm_entry["script_filenames"] = script_filenames
-        if resolved_pd_placement is not None:
-            vllm_entry["pd_placement"] = resolved_pd_placement
-
-    return {
-        "vllm-ascend": vllm_entry,
-        "MindIE-LLM": {
-            "target_version_pin": mindie_pin,
-            "codec_verified": False,
-            "verify_flags": list(mindie_verify),
-            "filename": "launch_mindie_llm.sh",
-            "config_filename": "launch_mindie_llm_config.json",
-            "config_json": mindie_config,
-            "script": mindie_script,
-        },
-        "SGLang": {
-            "target_version_pin": sglang_pin,
-            "codec_verified": False,
-            "verify_flags": list(sglang_verify),
-            "filename": "launch_sglang.sh",
-            "script": sglang_script,
-        },
-    }
+    ):
+        raise AdvisorUsageError("The verified launch bundle has invalid artifact metadata.",
+                                error_code="SIM_LAUNCH_UNVERIFIED")
+    filename, script = next(iter(artifacts.items()))
+    return {stack: {
+        "filename": filename, "script": script,
+        "artifacts": dict(artifacts), "codec_verified": True, "launch_status": status,
+    }}
 
 
 def _bound_advisor_report_under_64k(report: dict[str, Any]) -> str:
@@ -3224,7 +1843,6 @@ def _bound_advisor_report_under_64k(report: dict[str, Any]) -> str:
         return encoded
     trimmed = dict(report)
     feasible = list(trimmed.get("feasible_strategies") or [])
-    trimmed["infeasible_sample"] = list(trimmed.get("infeasible_sample") or [])[:4]
     while len(feasible) > 1:
         feasible.pop()
         trimmed["feasible_strategies"] = feasible
@@ -3252,7 +1870,7 @@ def _find_upstream_artifact_path(
             for art in reversed(unit.get("artifacts") or ()):
                 if art.get("kind") == kind and not art.get("quarantined"):
                     art_path = Path(str(art["path"]))
-                    if art_path.is_file():
+                    if art_path.is_file() and sha256_file_with_size(art_path)[0] == art["sha256"]:
                         return art_path
     raise FileNotFoundError(
         f"Missing upstream artifact kind={kind!r} from unit {unit_id!r} in {campaign_dir}"
@@ -3304,7 +1922,7 @@ def build_model_advisor_campaign_spec(
     dtype: str = "auto",
     quant: str = "auto",
     kv_dtype: str = "auto",
-    stack: str = "vllm-ascend",
+    stack: str | None = None,
     out_dir: Path | str | None = None,
     calibration_bundle: Path | str | Mapping[str, Any] | None = None,
     allow_cross_sku_overlay: bool = False,
@@ -3322,7 +1940,7 @@ def build_model_advisor_campaign_spec(
     if not str(model).strip():
         raise AdvisorUsageError("Target --model path is required.", error_code="MISSING_MODEL")
     clean_host = host.strip() if isinstance(host, str) and host.strip() else None
-    validate_workflow_model_target(
+    target_model = validate_workflow_model_target(
         model,
         host=clean_host,
         allow_unverified_model=bool(allow_unverified_model),
@@ -3330,6 +1948,15 @@ def build_model_advisor_campaign_spec(
             msg, error_code=error_code, remediation=remediation
         ),
     )
+    model_digest = None
+    if target_model.resolved_path is not None:
+        model = target_model.resolved_path.resolve()
+        config_path = model / "config.json" if model.is_dir() else model
+        if not config_path.is_file():
+            raise AdvisorUsageError(f"Missing model config at {config_path}", error_code="MODEL_CONFIG_NOT_FOUND")
+        model_digest, _ = sha256_file_with_size(config_path)
+    elif target_model.catalog_entry is not None:
+        model = target_model.catalog_entry["key"]
     num_cards_i = _validate_positive_int(num_cards, "num_cards")
     num_nodes_i = _validate_positive_int(num_nodes, "num_nodes")
     max_len_i = _validate_positive_int(max_model_len, "max_model_len")
@@ -3343,7 +1970,15 @@ def build_model_advisor_campaign_spec(
     ttft_slo_opt = _validate_optional_positive_float(kwargs.get("ttft_slo_ms"), "ttft_slo_ms")
     tpot_slo_opt = _validate_optional_positive_float(kwargs.get("tpot_slo_ms"), "tpot_slo_ms")
     sku_prof = resolve_sku_profile(sku, sku_memory_gb=sku_memory_gb)
-    _resolve_kv_bytes(kv_dtype, "bf16")
+    _validate_role_slos(norm_dep_mode, ttft_slo_opt, tpot_slo_opt)
+    _resolve_sim_scenario_tokens(max_len_i, prompt_tokens_opt, output_tokens_opt)
+    quant = quant.strip().lower()
+    dtype = dtype.strip().lower()
+    if quant not in {"", "auto"}:
+        quant = _map_quant_for_sim({}, dtype, quant)
+    elif dtype not in {"", "auto"}:
+        dtype = _map_quant_for_sim({}, dtype, quant)
+    kv_dtype = _map_kv_dtype_for_sim(kv_dtype) or "auto"
 
     eff_bundle, auto_disc = _resolve_effective_calibration_bundle(
         calibration_bundle,
@@ -3367,11 +2002,7 @@ def build_model_advisor_campaign_spec(
     bundle_path_str = cal_overlay.get("bundle_path")
 
     hbm_ceiling = float(kwargs.get("hbm_safety_ceiling", _DEFAULT_HBM_SAFETY_CEILING))
-    if not math.isfinite(hbm_ceiling) or not (0.10 <= hbm_ceiling <= 1.0):
-        raise AdvisorUsageError(
-            f"hbm_safety_ceiling must be within [0.10, 1.0], got {hbm_ceiling!r}",
-            error_code="INVALID_HBM_CEILING",
-        )
+    _validate_solver_hardware(sku_prof, hbm_ceiling)
     max_shards = _validate_positive_int(kwargs.get("max_shards", 512), "max_shards")
     campaign_id = kwargs.get("campaign_id")
     clean_host = host.strip() if isinstance(host, str) and host.strip() else None
@@ -3387,13 +2018,13 @@ def build_model_advisor_campaign_spec(
             stage_id="hbm_and_rank",
             stage_order=1,
             depends_on=("inspect_blueprint",),
-            description="Per-rank HBM attribution (<= 0.90 filter) and causal topology ranking",
+            description="Canonical serving plan or infeasibility receipt",
         ),
         StageSpec(
             stage_id="launch_sheets",
             stage_order=2,
             depends_on=("hbm_and_rank",),
-            description="Emit <64 KiB advisor_report.v1.json and vllm-ascend/MindIE-LLM/SGLang sheets",
+            description="Publish advisor_report.v1.json and verified serving-stack launch artifacts",
         ),
     )
 
@@ -3453,6 +2084,7 @@ def build_model_advisor_campaign_spec(
                 "model": str(model),
                 "host": clean_host,
                 "max_shards": max_shards,
+                "model_config_sha256": model_digest,
             },
             target_host=clean_host,
             max_retries=1,
@@ -3524,100 +2156,13 @@ def build_model_advisor_campaign_spec(
     )
 
 
-def _resolve_phase_b_launch_config(
-    *,
-    bp_dict: Mapping[str, Any],
-    sku_profile: SkuProfile,
-    rec: Mapping[str, Any],
-    ranked: Mapping[str, Any],
-    model_path: str,
-    deployment_mode: str,
-    num_cards: int,
-    num_nodes: int = 1,
-    max_model_len: int,
-) -> tuple[Mapping[str, Any] | None, dict[str, Any] | None, list[str]]:
-    """Return codec-verified `vllm-ascend` launch config & PD placement via lazy `sim_bridge.render_sim_launch_config`."""
-    existing = ranked.get("sim_launch_config")
-    sim_causal = ranked.get("sim_causal_ranking")
-    best_base: dict[str, Any] = {}
-    if isinstance(sim_causal, Mapping) and isinstance(sim_causal.get("best_configuration"), Mapping):
-        best_base = dict(sim_causal["best_configuration"])
-
-    pd_placement: dict[str, Any] | None = None
-    placement_warnings: list[str] = []
-    if deployment_mode == "pd_disaggregated":
-        pd_placement, runtime_binding, placement_warnings = _compute_pd_placement(
-            best_base,
-            num_cards=num_cards,
-            num_nodes=num_nodes,
-            model_path=model_path,
-        )
-    else:
-        visible_devices = ",".join(str(i) for i in range(max(1, num_cards)))
-        runtime_binding = {
-            "model_path": model_path,
-            "ascend_rt_visible_devices": visible_devices,
-        }
-
-    sim_bridge = _load_sim_bridge()
-    hbm = rec.get("hbm") if isinstance(rec.get("hbm"), Mapping) else {}
-    batch_per_dp = int(hbm.get("batch_per_dp") or 1)
-    kv_dtype = str(hbm.get("kv_dtype") or "auto")
-    vllm_kv = "auto" if kv_dtype in ("bf16", "fp16") else kv_dtype
-
-    best_base.update(
-        {
-            "model_name": str(bp_dict.get("model_id") or "custom-model"),
-            "model_ref": model_path,
-            "sku": sku_profile.sku,
-            "deployment_mode": deployment_mode,
-            "max_model_len": int(max_model_len),
-            "max_num_seqs": batch_per_dp,
-            "kv_cache_dtype": vllm_kv,
-        }
+def _advisor_budget_exhausted() -> UnitExecutionResult:
+    message = "The advisor simulation budget expired. Retry the ranking with a longer budget."
+    return UnitExecutionResult(
+        state=UnitState.FAILED_RETRYABLE, failure_class=FailureClass.RETRYABLE_TRANSIENT,
+        error_code="SIM_BUDGET_EXHAUSTED", message=message,
+        domain_result=DomainResult(DomainVerdict.PARTIAL, ExitCode.DOMAIN_GATE_3, "SIM_BUDGET_EXHAUSTED", message),
     )
-    best_base.setdefault(
-        "parallel",
-        {
-            "tp": int(rec["tp"]),
-            "dp": int(rec["dp"]),
-            "ep": int(rec["ep"]),
-            "pp": int(rec["pp"]),
-        },
-    )
-    plan_payload: dict[str, Any] = {
-        "model": str(bp_dict.get("model_id") or "custom-model"),
-        "model_ref": model_path,
-        "sku": sku_profile.sku,
-        "deployment_mode": deployment_mode,
-        "max_model_len": int(max_model_len),
-        "max_num_seqs": batch_per_dp,
-        "kv_cache_dtype": vllm_kv,
-        "recommended_deployment": {"best_configuration": best_base},
-    }
-    try:
-        rendered = sim_bridge.render_sim_launch_config(
-            plan_payload,
-            stack="vllm-ascend",
-            runtime_binding=runtime_binding,
-        )
-        if isinstance(rendered, Mapping):
-            return rendered, pd_placement, [*placement_warnings, *list(rendered.get("warnings") or ())]
-    except TimeoutError:
-        raise
-    except MindieCoreError as exc:
-        if exc.error_code == "DEV_ZERO_CTX_VIOLATION":
-            raise
-        return (existing if isinstance(existing, Mapping) else None), pd_placement, [
-            *placement_warnings,
-            f"sim_launch_codec_fallback:{exc.error_code}:{exc}",
-        ]
-    except Exception as exc:
-        return (existing if isinstance(existing, Mapping) else None), pd_placement, [
-            *placement_warnings,
-            f"sim_launch_codec_fallback:{type(exc).__name__}:{exc}",
-        ]
-    return (existing if isinstance(existing, Mapping) else None), pd_placement, placement_warnings
 
 
 def _make_advisor_executor(
@@ -3631,6 +2176,7 @@ def _make_advisor_executor(
     offload_policy: Any = None,
     offload_remote_runner: Any = None,
     sim_timeout_s: float | None = None,
+    deadline: Deadline | None = None,
 ) -> Any:
     """[Cohesive-Pipeline] Build the 3-stage pure-CPU UnitExecutor for model-advisor campaigns."""
 
@@ -3674,36 +2220,59 @@ def _make_advisor_executor(
             )
             bp_dict = json.loads(bp_path.read_text(encoding="utf-8"))
             launch_model_path, _ = _normalize_launch_model_path(str(params.get("model") or ""), bp_dict)
-            ranked = rank_parallel_strategies(
-                bp_dict,
-                sku_profile,
-                num_cards=int(params["num_cards"]),
-                num_nodes=int(params["num_nodes"]),
-                max_model_len=int(params["max_model_len"]),
-                max_num_seqs=int(params["max_num_seqs"]),
-                dtype=str(params["dtype"]),
-                quant=str(params["quant"]),
-                kv_dtype=str(params["kv_dtype"]),
-                stack=str(params["stack"]),
-                hbm_safety_ceiling=float(params["hbm_safety_ceiling"]),
-                calibration_bundle=calibration_bundle,
-                allow_cross_sku_overlay=bool(params.get("allow_cross_sku_overlay", False)),
-                deployment_mode=str(params.get("deployment_mode", "colocated")),
-                use_sim=params.get("use_sim"),
-                prompt_tokens=params.get("prompt_tokens"),
-                output_tokens=params.get("output_tokens"),
-                ttft_slo_ms=params.get("ttft_slo_ms"),
-                tpot_slo_ms=params.get("tpot_slo_ms"),
-                sim_solve_mode=str(params.get("sim_solve_mode", "simulation")),
-                model_path=launch_model_path,
-                auto_discovered_calibration=bool(
-                    auto_discovered_calibration or params.get("calibration_bundle_auto_discovered", False)
-                ),
-                offload_decision=offload_decision,
-                offload_policy=offload_policy,
-                offload_remote_runner=offload_remote_runner,
-                sim_timeout_s=sim_timeout_s,
+            if bp_dict["source"]["kind"] == "catalog_config":
+                launch_model_path = None
+            remaining = deadline.remaining_s() if deadline is not None else None
+            if remaining == 0:
+                return _advisor_budget_exhausted()
+            worker_timeout = _resolve_sim_worker_timeout_s(
+                sim_timeout_s, world_size=int(params["num_cards"]) * int(params["num_nodes"]),
             )
+            if remaining is not None:
+                worker_timeout = min(worker_timeout, remaining)
+            try:
+                ranked = rank_parallel_strategies(
+                    bp_dict,
+                    sku_profile,
+                    num_cards=int(params["num_cards"]),
+                    num_nodes=int(params["num_nodes"]),
+                    max_model_len=int(params["max_model_len"]),
+                    max_num_seqs=int(params["max_num_seqs"]),
+                    dtype=str(params["dtype"]),
+                    quant=str(params["quant"]),
+                    kv_dtype=str(params["kv_dtype"]),
+                    stack=str(params["stack"]),
+                    hbm_safety_ceiling=float(params["hbm_safety_ceiling"]),
+                    calibration_bundle=calibration_bundle,
+                    allow_cross_sku_overlay=bool(params.get("allow_cross_sku_overlay", False)),
+                    deployment_mode=str(params.get("deployment_mode", "colocated")),
+                    use_sim=params.get("use_sim"),
+                    prompt_tokens=params.get("prompt_tokens"),
+                    output_tokens=params.get("output_tokens"),
+                    ttft_slo_ms=params.get("ttft_slo_ms"),
+                    tpot_slo_ms=params.get("tpot_slo_ms"),
+                    sim_solve_mode=str(params.get("sim_solve_mode", "simulation")),
+                    model_path=launch_model_path,
+                    auto_discovered_calibration=bool(
+                        auto_discovered_calibration or params.get("calibration_bundle_auto_discovered", False)
+                    ),
+                    offload_decision=offload_decision,
+                    offload_policy=offload_policy,
+                    offload_remote_runner=offload_remote_runner,
+                    sim_timeout_s=worker_timeout,
+                    cancel_token=ctx.cancel_token,
+                )
+            except _SimWorkerError as exc:
+                if deadline is not None and deadline.is_expired() and exc.error_code == "SIM_WORKER_TIMEOUT":
+                    return _advisor_budget_exhausted()
+                if exc.retryable:
+                    return UnitExecutionResult(
+                        state=UnitState.FAILED_RETRYABLE,
+                        failure_class=FailureClass.RETRYABLE_TRANSIENT,
+                        error_code=exc.error_code,
+                        message=str(exc),
+                    )
+                raise
             if offload_decision is not None:
                 raw_router_jobs = getattr(offload_decision, "resolved_jobs", 1)
                 router_jobs = (
@@ -3729,6 +2298,20 @@ def _make_advisor_executor(
                 notice_txt = getattr(offload_decision, "notice", None)
                 if notice_txt:
                     ranked["warnings"] = _dedupe_strings(ranked.get("warnings"), [str(notice_txt)])
+            config_artifacts = ()
+            if bp_dict["source"]["kind"] != "catalog_config" and (ranked.get("serving_plan") or ranked.get("infeasible_receipt")):
+                config_path = ctx.work_dir / "reproduction" / "config.json"
+                config = bp_dict["sim_config_projection"]["hf_config"]
+                atomic_write_text(config_path, json.dumps(config, ensure_ascii=False, sort_keys=True), mode=0o600)
+                config_artifact = ctx.register_artifact("config.json", config_path, kind="model_reproduction_config")
+                config_artifacts = (config_artifact,)
+                ranked["reproduction"] = {"config": str(config_path), "config_sha256": config_artifact.sha256}
+                precision = ranked["requested_quantization"]
+                for key, command in (("serving_plan", "repro_cmd"), ("infeasible_receipt", "suggested_cmd")):
+                    if receipt := ranked.get(key):
+                        ranked[key] = bind_sim_reproduction(
+                            receipt, command, config_path, weight_format=precision["weight"], kv_cache_dtype=precision["kv_cache"],
+                        )
             ranked_text = json.dumps(ranked, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
             ranked_path = ctx.work_dir / "ranked_strategies.v1.json"
             atomic_write_text(ranked_path, ranked_text, mode=0o600)
@@ -3739,9 +2322,16 @@ def _make_advisor_executor(
                 schema_version="mindie-model-advisor-ranked/1",
             )
             rec = ranked.get("recommended")
+            verdict = DomainVerdict(ranked["domain_outcome"])
             return UnitExecutionResult(
-                state=UnitState.SUCCEEDED,
-                artifacts=(art,),
+                state=UnitState.FAILED_RETRYABLE if verdict is DomainVerdict.PARTIAL else UnitState.SUCCEEDED,
+                failure_class=FailureClass.RETRYABLE_TRANSIENT if verdict is DomainVerdict.PARTIAL else None,
+                error_code=ranked.get("error_code"),
+                artifacts=(art, *config_artifacts),
+                domain_result=DomainResult(
+                    verdict, ExitCode.OK if verdict is DomainVerdict.OK else ExitCode.DOMAIN_GATE_3,
+                    ranked.get("error_code"), ranked["infeasible_reason"] or "",
+                ),
                 summary={
                     "engine_tier": ranked["engine_tier"],
                     "feasible_count": ranked["feasible_count"],
@@ -3766,120 +2356,27 @@ def _make_advisor_executor(
                 str(params["model"]), bp_dict
             )
             rec = ranked.get("recommended")
-            engine_tier = str(ranked.get("engine_tier") or _ENGINE_TIER_PHASE_A)
-            provenance = str(ranked.get("provenance") or _PROVENANCE_PHASE_A)
-            dep_mode = str(ranked.get("deployment_mode") or params.get("deployment_mode") or "colocated")
-            sim_causal = ranked.get("sim_causal_ranking")
-            causal_infeasible = (
-                engine_tier == _ENGINE_TIER_PHASE_B_INFEASIBLE
-                or ranked.get("feasible") is False
-                or (isinstance(sim_causal, Mapping) and sim_causal.get("feasible") is False)
-            )
-            if causal_infeasible:
-                rec = None
-                if engine_tier == _ENGINE_TIER_PHASE_B:
-                    engine_tier = _ENGINE_TIER_PHASE_B_INFEASIBLE
-            infeasible_reason = (
-                str(
-                    ranked.get("infeasible_reason")
-                    or (sim_causal.get("infeasible_reason") if isinstance(sim_causal, Mapping) else None)
-                    or "causal_solver_no_feasible_deployment"
-                )
-                if (causal_infeasible or rec is None)
-                else None
-            )
+            engine_tier = ranked["engine_tier"]
+            provenance = ranked["provenance"]
+            dep_mode = ranked["deployment_mode"]
+            if "domain_outcome" not in ranked:
+                raise AdvisorUsageError("The saved ranking predates canonical serving receipts.",
+                                        error_code="SIM_RANKING_INVALID")
+            report_feasible = ranked["feasible"]
+            infeasible_reason = ranked["infeasible_reason"]
             artifacts = []
-            launch_warnings: list[str] = []
             written_script_files: list[str] = []
-
-            sheets: dict[str, dict[str, Any]] = {}
-            if rec is not None and not causal_infeasible:
-                sim_launch_cfg: Mapping[str, Any] | None = None
-                pd_placement: dict[str, Any] | None = None
-                if engine_tier == _ENGINE_TIER_PHASE_B:
-                    sim_launch_cfg, pd_placement, launch_warnings = _resolve_phase_b_launch_config(
-                        bp_dict=bp_dict,
-                        sku_profile=sku_profile,
-                        rec=rec,
-                        ranked=ranked,
-                        model_path=launch_model_path,
-                        deployment_mode=dep_mode,
-                        num_cards=int(params["num_cards"]),
-                        num_nodes=int(params["num_nodes"]),
-                        max_model_len=int(params["max_model_len"]),
-                    )
-                sheets = render_launch_sheets(
-                    bp_dict,
-                    sku_profile,
-                    rec,
-                    model_path=launch_model_path,
-                    max_model_len=int(params["max_model_len"]),
-                    max_num_seqs=int(params["max_num_seqs"]),
-                    num_nodes=int(params["num_nodes"]),
-                    provenance=provenance,
-                    deployment_mode=dep_mode,
-                    sim_launch_config=sim_launch_cfg,
-                    pd_placement=pd_placement,
-                )
-                for fw_name, sheet in sheets.items():
-                    fw_slug = fw_name.lower().replace("-", "_")
-                    role_scripts = sheet.get("scripts")
-                    role_filenames = sheet.get("script_filenames")
-                    if (
-                        isinstance(role_scripts, Mapping)
-                        and isinstance(role_filenames, Mapping)
-                        and len(role_scripts) > 1
-                    ):
-                        script_paths_map: dict[str, str] = {}
-                        for role_key, role_text in role_scripts.items():
-                            role_str = str(role_key)
-                            fname = str(
-                                role_filenames.get(role_str)
-                                or f"launch_{fw_slug}_{_SLUG_RE.sub('_', role_str.lower()).strip('_') or 'role'}.sh"
-                            )
-                            spath = ctx.work_dir / fname
-                            atomic_write_text(spath, str(role_text), mode=0o755)
-                            _mirror_out_file(out_dir, fname, str(role_text), mode=0o755)
-                            written_script_files.append(fname)
-                            script_paths_map[role_str] = str((out_dir / fname) if out_dir is not None else spath)
-                            artifacts.append(
-                                ctx.register_artifact(
-                                    name=fname,
-                                    path=spath,
-                                    kind=f"launch_sheet_{fw_slug}_{role_str.lower()}",
-                                )
-                            )
-                        sheet["script_paths"] = script_paths_map
-                    else:
-                        script_name = str(sheet["filename"])
-                        script_text = str(sheet["script"])
-                        script_path = ctx.work_dir / script_name
-                        atomic_write_text(script_path, script_text, mode=0o755)
-                        _mirror_out_file(out_dir, script_name, script_text, mode=0o755)
-                        written_script_files.append(script_name)
-                        artifacts.append(
-                            ctx.register_artifact(
-                                name=script_name,
-                                path=script_path,
-                                kind=f"launch_sheet_{fw_slug}",
-                            )
-                        )
-                    if "config_json" in sheet and "config_filename" in sheet:
-                        cfg_name = str(sheet["config_filename"])
-                        cfg_text = (
-                            json.dumps(sheet["config_json"], indent=2, sort_keys=True, ensure_ascii=False)
-                            + "\n"
-                        )
-                        cfg_path = ctx.work_dir / cfg_name
-                        atomic_write_text(cfg_path, cfg_text, mode=0o600)
-                        _mirror_out_file(out_dir, cfg_name, cfg_text)
-                        artifacts.append(
-                            ctx.register_artifact(
-                                name=cfg_name,
-                                path=cfg_path,
-                                kind="launch_config_mindie_llm",
-                            )
-                        )
+            launch_mode_supported = dep_mode in _LAUNCH_DEPLOYMENT_MODES
+            sheets = (
+                render_launch_sheets(ranked.get("sim_launch_config")) if report_feasible and launch_mode_supported else {}
+            )
+            for sheet in sheets.values():
+                for filename, script in sheet["artifacts"].items():
+                    path = ctx.work_dir / filename
+                    atomic_write_text(path, script, mode=0o755)
+                    _mirror_out_file(out_dir, filename, script, mode=0o755)
+                    written_script_files.append(filename)
+                    artifacts.append(ctx.register_artifact(name=filename, path=path, kind="launch_sheet"))
 
             cal_overlay = ranked.get("calibration_overlay")
             if not isinstance(cal_overlay, Mapping):
@@ -3889,10 +2386,9 @@ def _make_advisor_executor(
                 sku_profile.warnings,
                 ranked.get("warnings"),
                 cal_overlay.get("warnings"),
-                launch_warnings,
             )
-            report_feasible = (rec is not None) and (not causal_infeasible)
             report: dict[str, Any] = {
+                **{key: ranked[key] for key in _SOLVE_RECEIPT_FIELDS if key in ranked},
                 "schema": ADVISOR_REPORT_SCHEMA,
                 "engine_tier": engine_tier,
                 "provenance": provenance,
@@ -3918,6 +2414,12 @@ def _make_advisor_executor(
                     "num_nodes": int(params["num_nodes"]),
                     "world_size": int(ranked["world_size"]),
                 },
+                "checkpoint_verified": ranked["checkpoint_verified"],
+                "mode": ranked["mode"],
+                "modeled_target": ranked["modeled_target"],
+                "accelerator_use": ranked["accelerator_use"],
+                "requested_quantization": ranked["requested_quantization"],
+                "reproduction": ranked.get("reproduction"),
                 "workload": {
                     "max_model_len": int(params["max_model_len"]),
                     "max_num_seqs": int(params["max_num_seqs"]),
@@ -3926,15 +2428,15 @@ def _make_advisor_executor(
                 "calibration_overlay": dict(cal_overlay),
                 "offload": ranked.get("offload"),
                 "sim_causal_ranking": ranked.get("sim_causal_ranking"),
-                "sim_fallback_reason": ranked.get("sim_fallback_reason"),
                 "evaluated_count": ranked["evaluated_count"],
                 "feasible_count": 0 if not report_feasible else ranked["feasible_count"],
                 "infeasible_count": ranked["infeasible_count"],
                 "recommended": rec,
                 "feasible_strategies": [] if not report_feasible else list(ranked.get("feasible_strategies") or [])[:8],
-                "infeasible_sample": list(ranked.get("infeasible_sample") or [])[:4],
                 "launch_sheets": sheets,
-                "launch_skipped_reason": infeasible_reason if not report_feasible else None,
+                "launch_skipped_reason": (
+                    infeasible_reason if not report_feasible else None if launch_mode_supported else "standalone_pd_role"
+                ),
                 "warnings": report_warnings,
             }
             report_text = _bound_advisor_report_under_64k(report)
@@ -3949,9 +2451,14 @@ def _make_advisor_executor(
                     schema_version=ADVISOR_REPORT_SCHEMA,
                 )
             )
+            verdict = DomainVerdict(ranked["domain_outcome"])
             return UnitExecutionResult(
                 state=UnitState.SUCCEEDED,
                 artifacts=tuple(artifacts),
+                domain_result=DomainResult(
+                    verdict, ExitCode.OK if verdict is DomainVerdict.OK else ExitCode.DOMAIN_GATE_3,
+                    ranked.get("error_code"), infeasible_reason or "",
+                ),
                 summary={
                     "engine_tier": engine_tier,
                     "feasible": report_feasible,
@@ -4007,7 +2514,7 @@ def run_model_advisor(
     dtype: str = "auto",
     quant: str = "auto",
     kv_dtype: str = "auto",
-    stack: str = "vllm-ascend",
+    stack: str | None = None,
     out_dir: Path | str | None = None,
     options: WorkflowRunOptions | None = None,
     kernel: CampaignKernel | None = None,
@@ -4030,11 +2537,6 @@ def run_model_advisor(
 ) -> CampaignSummary:
     """Run Workflow 4 (`model-advisor`) end-to-end through `CampaignKernel`."""
     resolved_out, opts = _resolve_out_dir_and_options(out_dir, options)
-    if (
-        not opts.dry_run and not host and isinstance(model, str) and not model.endswith(".json")
-        and not any(sep in model for sep in ("/", "\\", ":")) and not Path(model).exists()
-    ):
-        resolve_model_spec(model, host=host, remote_runner=remote_runner)
     eff_allow_cross = bool(allow_cross_sku_overlay or opts.allow_cross_sku_overlay)
     sku_prof = resolve_sku_profile(sku, sku_memory_gb=sku_memory_gb)
     norm_stack = _normalize_stack_name(stack)
@@ -4078,9 +2580,17 @@ def run_model_advisor(
         **kwargs,
     )
 
+    active_kernel = kernel if kernel is not None else CampaignKernel(opts.state_dir)
+    if opts.dry_run:
+        return active_kernel.preview(spec, opts)
+    if opts.resume:
+        active_kernel.preview(spec, opts)
+    budget_s = _validate_optional_positive_float(kwargs.get("budget_s"), "budget_s")
+    deadline = Deadline.from_timeout(budget_s) if budget_s is not None else None
+
     offload_policy: Any = None
     offload_decision: Any = None
-    if eff_use_sim is not False and not opts.dry_run:
+    if not opts.dry_run:
         from mindie_agent.offload.api import OffloadPolicy, WorkloadTier
         from mindie_agent.offload.router import route_workload
 
@@ -4091,7 +2601,10 @@ def run_model_advisor(
             target=str(target or "auto"),
             force_local=bool(force_local),
             work_units=4,
-            outer_timeout_s=max(_resolve_sim_worker_timeout_s(sim_timeout_s) + 15.0, 30.0),
+            requested_jobs=opts.workers,
+            outer_timeout_s=max(
+                _resolve_sim_worker_timeout_s(sim_timeout_s, world_size=num_cards * num_nodes) + 15.0, 30.0,
+            ),
         )
         offload_decision = route_workload(
             offload_policy,
@@ -4099,7 +2612,6 @@ def run_model_advisor(
             machines=offload_machines,
         )
 
-    active_kernel = kernel if kernel is not None else CampaignKernel(opts.state_dir)
     executor = _make_advisor_executor(
         sku_profile=sku_prof,
         out_dir=resolved_out,
@@ -4109,7 +2621,7 @@ def run_model_advisor(
         offload_decision=offload_decision,
         offload_policy=offload_policy,
         offload_remote_runner=offload_remote_runner,
-        sim_timeout_s=sim_timeout_s,
+        sim_timeout_s=sim_timeout_s, deadline=deadline,
     )
     return active_kernel.run(spec, executor, options=opts)
 
@@ -4178,7 +2690,9 @@ def resume_model_advisor(
         )
         or opts.allow_cross_sku_overlay
     )
-    dep_mode_val = str(kwargs.get("deployment_mode", meta["deployment_mode"]))
+    dep_mode_val = _normalize_deployment_mode(kwargs.get("deployment_mode", meta["deployment_mode"]))
+    if dep_mode_val != meta["deployment_mode"]:
+        raise CampaignSpecMismatchError(campaign_id, "deployment mode differs from the sealed campaign")
     use_sim_val = kwargs["use_sim"] if "use_sim" in kwargs else meta.get("use_sim")
     extra_kw: dict[str, Any] = {
         "hbm_safety_ceiling": float(meta["hbm_safety_ceiling"]),
@@ -4194,6 +2708,7 @@ def resume_model_advisor(
         "local_probe",
         "offload_remote_runner",
         "sim_timeout_s",
+        "budget_s",
         "calibration_data_home",
     ):
         if rt_key in kwargs:
@@ -4222,18 +2737,18 @@ def resume_model_advisor(
         state_dir=state_root,
     )
     return run_model_advisor(
-        model=str(meta["model"]),
-        host=meta.get("host"),
-        sku=meta["sku"],
-        sku_memory_gb=meta["sku_memory_gb"],
-        num_cards=meta["num_cards"],
-        num_nodes=meta["num_nodes"],
-        max_model_len=meta["max_model_len"],
-        max_num_seqs=meta["max_num_seqs"],
-        dtype=meta["dtype"],
-        quant=meta["quant"],
-        kv_dtype=meta["kv_dtype"],
-        stack=meta["stack"],
+        model=kwargs.get("model", meta["model"]),
+        host=kwargs.get("host", meta.get("host")),
+        sku=kwargs.get("sku", meta["sku"]),
+        sku_memory_gb=kwargs.get("sku_memory_gb", meta["sku_memory_gb"]),
+        num_cards=kwargs.get("num_cards", meta["num_cards"]),
+        num_nodes=kwargs.get("num_nodes", meta["num_nodes"]),
+        max_model_len=kwargs.get("max_model_len", meta["max_model_len"]),
+        max_num_seqs=kwargs.get("max_num_seqs", meta["max_num_seqs"]),
+        dtype=kwargs.get("dtype", meta["dtype"]),
+        quant=kwargs.get("quant", meta["quant"]),
+        kv_dtype=kwargs.get("kv_dtype", meta["kv_dtype"]),
+        stack=kwargs.get("stack", meta["stack"]),
         out_dir=out_dir_val,
         options=resume_opts,
         kernel=active_kernel,
@@ -4293,7 +2808,7 @@ def _registry_runner(options: WorkflowRunOptions, params: Mapping[str, Any]) -> 
         dtype=str(params.get("dtype", "auto")),
         quant=str(params.get("quant", "auto")),
         kv_dtype=str(params.get("kv_dtype", "auto")),
-        stack=str(params.get("stack", "vllm-ascend")),
+        stack=str(params["stack"]) if "stack" in params else None,
         out_dir=params.get("out_dir"),
         options=options,
         remote_runner=params.get("remote_runner"),
@@ -4343,8 +2858,13 @@ def _run_sim_rank_worker_cli(argv: list[str]) -> int:
                 effective_cal_bundle: Any = str(_extract_calibration_bundle_stage(cal_stage, stage_tmp))
             else:
                 effective_cal_bundle = req_doc.get("calibration_bundle")
+            if cap := req_doc.get("memory_cap_bytes"):
+                effective_cal_bundle = {"device_memory_cap_bytes": cap, "calibration_bundle": effective_cal_bundle}
+            runtime_binding = req_doc.get("runtime_binding")
+            if "max_model_len" in req_doc:
+                runtime_binding = {"max_model_len": req_doc["max_model_len"], **(runtime_binding or {})}
             result = sim_bridge.rank_sim_advisor_strategies(
-                req_doc["blueprint"],
+                req_doc["model"] if "model" in req_doc else req_doc["blueprint"],
                 sku=str(req_doc["sku"]),
                 deployment_mode=str(req_doc["deployment_mode"]),
                 stack=str(req_doc["stack"]),
@@ -4352,9 +2872,17 @@ def _run_sim_rank_worker_cli(argv: list[str]) -> int:
                 allow_cross_sku_overlay=bool(req_doc.get("allow_cross_sku_overlay", False)),
                 stack_representable_only=bool(req_doc.get("stack_representable_only", False)),
                 render_launch=bool(req_doc.get("render_launch", True)),
-                runtime_binding=req_doc.get("runtime_binding"),
+                runtime_binding=runtime_binding,
                 **sim_kw,
             )
+            if req_doc.get("memory_cap_bytes"):
+                overlay = result["calibration_overlay"]
+                if not overlay["bundle_sha256"] or not (
+                    overlay["applied_overrides"] or effective_cal_bundle["calibration_bundle"]
+                    and "calibration_overlay_no_applicable_parameters" not in overlay["warnings"]
+                ):
+                    overlay["applied"] = False
+                    result["provenance"] = result["solve"]["provenance"] = _PROVENANCE_SIM_BASELINE
         out_doc = {"ok": True, "result": result}
     except Exception as exc:
         fields = serialize_worker_error(exc)

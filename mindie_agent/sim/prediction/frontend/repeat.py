@@ -11,16 +11,17 @@
 """Homogeneous layer template lowering and reuse.
 
 [Role] Lower representative layers and reuse compatible operator and metadata templates.
-[Invariants] Each occurrence keeps its layer identity and causal predecessors.
-[Timeouts & Locks] Retains the latest graph and templates. No locks or I/O.
-[Side-Effect Policy] Updates frontend caches and seeds execution metadata keys.
 """
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, TypeGuard
 
+from mindie_agent.sim.ir.total_values import JsonValue, Slot
+from mindie_agent.sim.prediction.frontend import attnres_builders
+from mindie_agent.sim.prediction.frontend.attention_builders import supports_gbsa_metadata_reuse
 from mindie_agent.sim.prediction.frontend.body import (
     _build_representative_body,
     _representative_attention,
@@ -28,35 +29,57 @@ from mindie_agent.sim.prediction.frontend.body import (
 from mindie_agent.sim.prediction.frontend.iteration import (
     _append_service_tail,
     _finalize_repeated_selections,
+    _selection_json,
+    _SelectionCache,
+    _Selections,
     _without_service_fragments,
+)
+from mindie_agent.sim.prediction.frontend.sparse_builders import is_block_msa_indexer
+from mindie_agent.sim.prediction.fusion_regions import (
+    retarget_layer_bindings,
+    retarget_layer_operator,
 )
 from mindie_agent.sim.prediction.graph import annotate_geometry
 from mindie_agent.sim.prediction.implementation_selection import LoweringRegion, lower_regions
-from mindie_agent.sim.prediction.operators.hyper_connections import family_attnres
 from mindie_agent.sim.prediction.sharding import sequence_parallel
 from mindie_agent.sim.prediction.sharding.routing import RoutingRealization, select_realization
 from mindie_agent.sim.prediction.structure import stage_map
-from mindie_agent.sim.schema.operators import IterationWork
+from mindie_agent.sim.schema.json_codec import declared_field
+from mindie_agent.sim.schema.model import LayerPlan
+from mindie_agent.sim.schema.operators import IterationWork, OpSpec
 
-_META_LIST_EDITS = 3
-_META_LAYER_INDEX = 4
-_META_DICT_VALUE_EDITS = 5
-_META_DICT_KEY_AND_VALUE_EDITS = 6
+if TYPE_CHECKING:
+    from mindie_agent.sim.prediction.frontend.body import (
+        _AttentionState,
+        _FrontendBody,
+        _GbsaCache,
+        _RoutingRealization,
+    )
+    from mindie_agent.sim.prediction.frontend.features import FeatureConfig
+    from mindie_agent.sim.prediction.frontend.iteration import _AnnotateGeometry
+    from mindie_agent.sim.prediction.graph import GraphPolicy
+    from mindie_agent.sim.prediction.sharding.sequence_parallel import SequenceParallelPlan
+    from mindie_agent.sim.schema.case import Software
+    from mindie_agent.sim.schema.hardware import Hardware
+    from mindie_agent.sim.schema.model import ModelSpec
+    from mindie_agent.sim.schema.parallel import ParallelSpec
+    from mindie_agent.sim.schema.workload import IterationPlan, RequestView
+
 _LAYER_QUANT_INDEX_RE = re.compile(r"(?:^|[.:/_-])layers?[.:/_-]?(\d+)(?:$|[.:/_-])", re.IGNORECASE)
 
 
-def _layer_quant_signature(model, layer_index: int, *, native_layer_id: int = -1) -> tuple:
+def _layer_quant_signature(model: ModelSpec, layer_index: int, *, native_layer_id: int = -1) -> tuple[str, ...]:
     """Capture any per-layer quant exclusions/overrides targeting ``layer_index``."""
-    quant = getattr(model, "quant", None)
+    quant = model.quant.value if model.quant.present else None
     matched: list[str] = []
     if quant is not None:
-        for entry in getattr(quant, "exclusions", ()) or ():
+        for entry in quant.exclusions or ():
             text = str(entry)
             for m in _LAYER_QUANT_INDEX_RE.finditer(text):
                 if int(m.group(1)) == layer_index:
                     matched.append(f"excl:{text}")
                     break
-        overrides = getattr(quant, "category_overrides", ()) or ()
+        overrides = quant.category_overrides or ()
         items = overrides.items() if isinstance(overrides, Mapping) else overrides
         for key, val in items:
             text = str(key)
@@ -64,23 +87,18 @@ def _layer_quant_signature(model, layer_index: int, *, native_layer_id: int = -1
                 if int(m.group(1)) == layer_index:
                     matched.append(f"ovr:{text}={val!r}")
                     break
-        lq_overrides = (
-            quant.layer_quant_overrides_dict()
-            if hasattr(quant, "layer_quant_overrides_dict") else {}
-        )
+        lq_overrides: dict[str | int, JsonValue] = dict(quant.layer_quant_overrides_dict().items())
     else:
         lq_overrides = {}
-    raw_meta = getattr(model, "metadata", None)
-    meta_dict = dict(raw_meta) if raw_meta else {}
+    meta_dict = {name: value for name, value in model.metadata}
     meta_lq = meta_dict.get("layer_quant_overrides")
     if isinstance(meta_lq, Mapping) and meta_lq:
-        lq_overrides = {**lq_overrides, **meta_lq}
+        lq_overrides.update(meta_lq.items())
     if lq_overrides:
         str_idx = str(layer_index)
-        layers_map = (
-            lq_overrides.get("layers")
-            if isinstance(lq_overrides.get("layers"), Mapping)
-            else lq_overrides
+        nested_layers = lq_overrides.get("layers")
+        layers_map: Mapping[str | int, JsonValue] = (
+            dict(nested_layers.items()) if isinstance(nested_layers, Mapping) else lq_overrides
         )
         if str_idx in layers_map and layers_map[str_idx] is not None:
             matched.append(f"lqo:layer={layers_map[str_idx]!r}")
@@ -90,10 +108,11 @@ def _layer_quant_signature(model, layer_index: int, *, native_layer_id: int = -1
         nat_id = int(native_layer_id) if int(native_layer_id) >= 0 else int(layer_index)
         str_nat = str(nat_id)
         if isinstance(native, Mapping):
-            if str_nat in native and native[str_nat] is not None:
-                matched.append(f"lqo:native={native[str_nat]!r}")
-            elif nat_id in native and native[nat_id] is not None:
-                matched.append(f"lqo:native={native[nat_id]!r}")
+            native_layers: dict[str | int, JsonValue] = dict(native.items())
+            if str_nat in native_layers and native_layers[str_nat] is not None:
+                matched.append(f"lqo:native={native_layers[str_nat]!r}")
+            elif nat_id in native_layers and native_layers[nat_id] is not None:
+                matched.append(f"lqo:native={native_layers[nat_id]!r}")
         elif isinstance(native, (list, tuple, set, frozenset)) and (
             nat_id in native or str_nat in native
         ):
@@ -101,23 +120,19 @@ def _layer_quant_signature(model, layer_index: int, *, native_layer_id: int = -1
     return tuple(sorted(matched))
 
 
-def _gbsa_reuse_roles(layers, *, mode, local_views, runtime, machine) -> tuple[str, ...]:
+def _gbsa_reuse_roles(
+    layers: Sequence[LayerPlan], *, mode: str, local_views: _Views,
+    runtime: Software, machine: Hardware | None,
+) -> tuple[str, ...]:
     """Tag first producer vs reusing consumers when A3/A5 uniform decode reuses GBSA metadata."""
     from mindie_agent.sim.catalog.cache import local_kv_heads
-    from mindie_agent.sim.prediction.operators.attention.attention import (
-        _supports_gbsa_metadata_reuse,
-    )
-    from mindie_agent.sim.prediction.operators.sparse_indexer.gqa_indexer import (
-        is_block_msa_indexer,
-    )
-
-    non_pad = tuple(v for v in local_views if not getattr(v, "padding", False))
+    non_pad = tuple(v for v in local_views if not v.padding)
     reuse_active = (
         mode == "decode"
         and bool(non_pad)
         and len({int(v.q_len) for v in non_pad}) <= 1
         and all(v.phase == "decode" for v in non_pad)
-        and _supports_gbsa_metadata_reuse(runtime, machine)
+        and supports_gbsa_metadata_reuse(runtime, machine)
     )
     if not reuse_active:
         return ("",) * len(layers)
@@ -126,12 +141,12 @@ def _gbsa_reuse_roles(layers, *, mode, local_views, runtime, machine) -> tuple[s
     tp = runtime.parallel.tp
     for lyr in layers:
         if lyr.attention == "gqa" and is_block_msa_indexer(lyr):
-            cand_topk = int(getattr(lyr, "candidate_topk_blocks", 0) or 0)
-            eff_topk = int(getattr(lyr, "index_topk", 0) or 0)
+            cand_topk = int(lyr.candidate_topk_blocks or 0)
+            eff_topk = int(lyr.index_topk or 0)
             idx_ratio = max(
                 1,
-                int(getattr(lyr, "compress_ratio", 1) or 1),
-                int(getattr(lyr, "index_kpool", 1) or 1),
+                int(lyr.compress_ratio or 1),
+                int(lyr.index_kpool or 1),
             )
             sel_topk = (
                 cand_topk if cand_topk > 0
@@ -153,12 +168,60 @@ def _gbsa_reuse_roles(layers, *, mode, local_views, runtime, machine) -> tuple[s
     return tuple(roles)
 
 
+_Views: TypeAlias = "tuple[RequestView, ...]"
+_LayerArchetype: TypeAlias = "tuple[LayerPlan, _RoutingRealization | None, tuple[str, ...], str]"
+_LayerTemplate: TypeAlias = tuple[int, str, str, str, tuple[OpSpec, ...]]
+_DecodeSignature: TypeAlias = tuple[
+    tuple[tuple[str, int, int, bool, int, bool], ...],
+    tuple[tuple[str, int, int, bool], ...],
+    bool, str, _Selections,
+]
+_AttentionSplits: TypeAlias = tuple[
+    tuple[OpSpec, ...], tuple[int, ...],
+    dict[_LayerArchetype, tuple[OpSpec, str, tuple[OpSpec, ...]]],
+    tuple[OpSpec, ...],
+]
+_RepeatState: TypeAlias = tuple[
+    tuple[_LayerArchetype, ...], str, dict[_LayerArchetype, _LayerTemplate],
+    tuple[tuple[OpSpec, ...], ...], tuple[OpSpec, ...], tuple[OpSpec, ...],
+    _SelectionCache | None, _DecodeSignature | None, _AttentionSplits | Literal[False] | None,
+]
+
+_Archetypes: TypeAlias = "tuple[tuple[_LayerArchetype, ...], dict[_LayerArchetype, int], tuple[_RoutingRealization | None, ...]]"
+_EnvironmentKey: TypeAlias = tuple[
+    str, int, int, int | None, int | None, int, int | None, int | None,
+    "tuple[RequestView, ...] | tuple[tuple[int, int, bool], ...]", str,
+]
+_Environment: TypeAlias = "tuple[ModelSpec, Software, _EnvironmentKey, bool, _Archetypes | None]"
+_Templates: TypeAlias = dict[_LayerArchetype, _LayerTemplate]
+_RawAttention: TypeAlias = dict[_LayerArchetype, tuple[str, list[OpSpec], str]]
+if TYPE_CHECKING:
+    class _SequenceParallelSelector(Protocol):
+        def __call__(
+            self, runtime: Software, model: ModelSpec, views: _Views, /, *,
+            tokens: int, global_tokens: int | None,
+        ) -> SequenceParallelPlan | None: ...
+
+    class _AttentionResidualSelector(Protocol):
+        def __call__(
+            self, runtime: Software, /, *, model: ModelSpec, phase: str, machine: Hardware | None,
+        ) -> Mapping[str, JsonValue] | None: ...
+
+
 class _FrontendRepeat:
+    if TYPE_CHECKING:
+        graph: GraphPolicy
+
+    _prev_work_ops: tuple[OpSpec, ...] | None
+    _prev_arch_state: _RepeatState | None
+    _prev_homo_env: _Environment | None
+
     def _resolve_homogeneous_archetypes(
-        self, layers, *, model, runtime, mode, local_views, local_tokens, body_global_tokens,
-        routing_global_tokens, routing_views, replica, physical_rank, query_position,
-        machine=None,
-    ):
+        self, layers: Sequence[LayerPlan], *, model: ModelSpec, runtime: Software, mode: str,
+        local_views: _Views, local_tokens: int, body_global_tokens: int | None,
+        routing_global_tokens: int | None, routing_views: _Views, replica: int,
+        physical_rank: int | None, query_position: int | None, machine: Hardware | None = None,
+    ) -> _Archetypes | None:
         routing_tokens = (
             routing_global_tokens if routing_global_tokens is not None
             else body_global_tokens
@@ -168,7 +231,7 @@ class _FrontendRepeat:
         has_explicit_real = "realizations" in runtime.routing
         env_views = (
             routing_views if has_explicit_real
-            else tuple((v.q_len, v.logical_q_len, bool(getattr(v, "padding", False)))
+            else tuple((v.q_len, v.logical_q_len, bool(v.padding))
                        for v in local_views)
         )
         static_env_key = (
@@ -176,20 +239,18 @@ class _FrontendRepeat:
             routing_tokens, replica, physical_rank,
             query_position if has_explicit_real else None,
             env_views,
-            str(getattr(machine, "arch_family", "") or ""),
+            str((machine.arch_family if machine is not None else "") or ""),
         )
         prev_env = self._prev_homo_env
         if (prev_env is not None and prev_env[0] is model
                 and (prev_env[1] is runtime or prev_env[1] == runtime)
                 and prev_env[2] == static_env_key):
-            if not prev_env[3]:
-                return None
-            arch_for_layer, unique_archs, realizations = prev_env[4]
+            return prev_env[4] if prev_env[3] else None
         else:
             from mindie_agent.sim.prediction.frontend.body import _has_sandwich_norm
             for lyr in layers:
                 if (lyr.engram or lyr.hyper_connections or lyr.residual_block_size
-                        or getattr(lyr, "hc_lowrank", 0) > 0
+                        or lyr.hc_lowrank > 0
                         or _has_sandwich_norm(lyr, model)
                         or lyr.kv_owner_layer_id not in (-1, lyr.index)
                         or lyr.index_k_owner_layer_id not in (-1, lyr.index)
@@ -199,13 +260,15 @@ class _FrontendRepeat:
                         or lyr.native_layer_id not in (-1, lyr.index)):
                     self._prev_homo_env = (model, runtime, static_env_key, False, None)
                     return None
-            if sequence_parallel.select(
+            select_sp: _SequenceParallelSelector = sequence_parallel.select
+            if select_sp(
                     runtime, model, local_views, tokens=local_tokens,
                     global_tokens=body_global_tokens) is not None:
                 self._prev_homo_env = (model, runtime, static_env_key, False, None)
                 return None
+            select_attnres: _AttentionResidualSelector = attnres_builders.selection
             if (mode not in {"draft", "draft_prefill"}
-                    and family_attnres.selection(
+                    and select_attnres(
                         runtime, model=model, phase=mode, machine=machine) is not None):
                 self._prev_homo_env = (model, runtime, static_env_key, False, None)
                 return None
@@ -250,7 +313,7 @@ class _FrontendRepeat:
                     norm_lyr,
                     norm_real,
                     _layer_quant_signature(
-                        model, lyr.index, native_layer_id=int(getattr(lyr, "native_layer_id", -1)),
+                        model, lyr.index, native_layer_id=int(lyr.native_layer_id),
                     ),
                     gbsa_roles[idx],
                 )
@@ -270,23 +333,34 @@ class _FrontendRepeat:
         return arch_for_layer, unique_archs, realizations
 
     def _splice_repeated_attention(
-        self, *, prev_state, prev_tmpls_fast, reused_archs, unique_archs, arch_for_layer,
-        pre_ops, body_ready, layers, local_views, local_tokens, model, runtime, p, mode,
-        features, source_rows_by_replica, machine, valid, padded, assembly, scope,
-        resource_fusion, plan, bucket, decode_sig, metadata_key_helpers,
-    ):
-        prev_raw_pre, layer_offsets, prev_attn_splits, prev_final_ops = prev_state[8]
+        self, *, prev_state: _RepeatState, prev_tmpls_fast: _Templates,
+        reused_archs: _Templates, unique_archs: Mapping[_LayerArchetype, int],
+        arch_for_layer: tuple[_LayerArchetype, ...], pre_ops: tuple[OpSpec, ...],
+        body_ready: str, layers: Sequence[LayerPlan], local_views: _Views, local_tokens: int,
+        model: ModelSpec, runtime: Software, p: ParallelSpec, mode: str,
+        features: FeatureConfig | None, source_rows_by_replica: Sequence[int] | None,
+        machine: Hardware | None, valid: int, padded: int, assembly: str, scope: str,
+        resource_fusion: bool, plan: IterationPlan, bucket: int | None,
+        decode_sig: _DecodeSignature,
+    ) -> IterationWork | None:
+        splits = prev_state[8]
+        assert splits
+        prev_raw_pre, layer_offsets, prev_attn_splits, prev_final_ops = splits
         active_fast = [
             rep_idx for akey, rep_idx in unique_archs.items()
             if akey not in reused_archs
         ]
-        if not (self._prev_work_ops is prev_final_ops and pre_ops == prev_raw_pre
+        cached_ops = self._prev_work_ops
+        if not (cached_ops is not None and cached_ops is prev_final_ops and pre_ops == prev_raw_pre
                 and all(arch_for_layer[r] in prev_attn_splits for r in active_fast)):
             return None
         local_requests = tuple(v.request_id for v in local_views)
-        residual = self.residuals["plain"]
-        attention_state = ({}, {}, {}, {})
-        gbsa_metadata_cache: dict = {}
+        body = self
+        if TYPE_CHECKING:
+            assert _has_body_mixin(body)
+        residual = body.residuals["plain"]
+        attention_state: _AttentionState = ({}, {}, {}, {})
+        gbsa_metadata_cache: _GbsaCache = {}
         new_arch_templates = dict(prev_tmpls_fast)
         new_attn_splits = dict(prev_attn_splits)
         changed_by_arch = {}
@@ -296,7 +370,7 @@ class _FrontendRepeat:
             in_op, expected_done_id, prev_tmpl_attn = prev_attn_splits[akey]
             in_id = in_op.op_id
             attn_raw, done_id, _ = _representative_attention(
-                self, residual, layer=lyr, rep_idx=rep_idx, local_views=local_views,
+                body, residual, layer=lyr, rep_idx=rep_idx, local_views=local_views,
                 local_requests=local_requests, local_tokens=local_tokens, mode=mode,
                 model=model, runtime=runtime, parallel=p, features=features,
                 source_rows_by_replica=source_rows_by_replica, machine=machine,
@@ -304,7 +378,7 @@ class _FrontendRepeat:
                 gbsa_metadata_cache=gbsa_metadata_cache,
             )
             if (done_id != expected_done_id
-                    or any(dict(op.metadata).get("metadata_schedule") == "pre_forward"
+                    or any(_pre_forward_metadata(op)
                            for op in attn_raw)):
                 return None
             solo_attn = _lower_representative_attention(
@@ -322,7 +396,7 @@ class _FrontendRepeat:
                 if solo_attn[pos] != prev_tmpl_attn[pos]
             )
             (p_rep_idx, p_pfx, p_src_prev,
-             p_out_sfx, p_tmpl_ops, p_meta_plans) = prev_tmpls_fast[akey]
+             p_out_sfx, p_tmpl_ops) = prev_tmpls_fast[akey]
             if changed_pos:
                 merged_attn = tuple(
                     prev_tmpl_attn[pos] if solo_attn[pos] == prev_tmpl_attn[pos] else solo_attn[pos]
@@ -330,25 +404,24 @@ class _FrontendRepeat:
                 )
                 new_tmpl_ops = merged_attn + p_tmpl_ops[len(solo_attn):]
                 new_arch_templates[akey] = (
-                    p_rep_idx, p_pfx, p_src_prev, p_out_sfx, new_tmpl_ops, p_meta_plans,
+                    p_rep_idx, p_pfx, p_src_prev, p_out_sfx, new_tmpl_ops,
                 )
                 new_attn_splits[akey] = (in_op, expected_done_id, merged_attn)
                 changed_by_arch[akey] = (
                     p_rep_idx, p_pfx, p_src_prev, p_out_sfx,
-                    merged_attn, changed_pos, p_meta_plans,
+                    merged_attn, changed_pos,
                 )
         if not changed_by_arch:
             return IterationWork(
-                ops=prev_final_ops,
+                ops=cached_ops,
                 plan=plan, stage_count=runtime.parallel.pp,
-                valid_tokens=valid, padded_tokens=padded, graph_bucket=bucket, mode=mode,
+                valid_tokens=valid, padded_tokens=padded, graph_bucket=Slot.of(bucket) if bucket is not None else Slot(), mode=mode,
                 recipe="structural", replay_scope=scope,
                 implementation_selections=(),
             )
-        out_ops = list(prev_final_ops)
+        out_ops = list(cached_ops)
         new_layers_ops = list(prev_state[3])
         cur_prev = body_ready
-        step_meta_keys_fast = {}
         for idx in range(len(layers)):
             akey = arch_for_layer[idx]
             ch = changed_by_arch.get(akey)
@@ -356,7 +429,7 @@ class _FrontendRepeat:
                 cur_prev = f"s0.l{idx}." + new_arch_templates[akey][3]
                 continue
             (rep_idx, src_pfx, src_prev, out_sfx,
-             solo_attn, changed_pos, meta_plans) = ch
+             solo_attn, changed_pos) = ch
             dst_pfx = f"s0.l{idx}."
             base_off = layer_offsets[idx]
             lyr_list = list(new_layers_ops[idx])
@@ -365,11 +438,10 @@ class _FrontendRepeat:
                 if idx == rep_idx and cur_prev == src_prev:
                     retargeted = tmpl_op
                 else:
-                    retargeted = _retarget_operator(
-                        tmpl_op, akey=akey, pos=pos, meta_plans=meta_plans,
+                    retargeted = retarget_layer_operator(
+                        tmpl_op,
                         src_pfx=src_pfx, src_layer=rep_idx, src_prev=src_prev,
                         dst_pfx=dst_pfx, dst_layer=idx, dst_prev=cur_prev,
-                        step_meta_keys=step_meta_keys_fast, metadata_key_helpers=metadata_key_helpers,
                     )
                 out_ops[base_off + pos] = retargeted
                 lyr_list[pos] = retargeted
@@ -386,25 +458,32 @@ class _FrontendRepeat:
         return IterationWork(
             ops=final_ops,
             plan=plan, stage_count=runtime.parallel.pp,
-            valid_tokens=valid, padded_tokens=padded, graph_bucket=bucket, mode=mode,
+            valid_tokens=valid, padded_tokens=padded, graph_bucket=Slot.of(bucket) if bucket is not None else Slot(), mode=mode,
             recipe="structural", replay_scope=scope,
             implementation_selections=(),
         )
 
     def _lower_representative_templates(
-        self, *, pre_ops, reused_archs, unique_archs, arch_for_layer, layers, body_ready,
-        runtime, local_views, local_tokens, model, mode, features, realizations,
-        source_rows_by_replica, body_global_tokens, physical_rank, machine, p, views,
-        padded, plan, requests, valid, assembly, scope, entry, resource_fusion,
-    ):
-        # Lower the graph with one representative per active archetype.
+        self, *, pre_ops: tuple[OpSpec, ...], reused_archs: _Templates,
+        unique_archs: Mapping[_LayerArchetype, int], arch_for_layer: tuple[_LayerArchetype, ...],
+        layers: Sequence[LayerPlan], body_ready: str, runtime: Software, local_views: _Views,
+        local_tokens: int, model: ModelSpec, mode: str, features: FeatureConfig | None,
+        realizations: Sequence[_RoutingRealization | None], source_rows_by_replica: Sequence[int] | None,
+        body_global_tokens: int | None, physical_rank: int | None, machine: Hardware | None,
+        p: ParallelSpec, views: _Views, padded: int, plan: IterationPlan, requests: tuple[str, ...],
+        valid: int, assembly: str, scope: str, entry: OpSpec, resource_fusion: bool,
+    ) -> tuple[Sequence[OpSpec], tuple[OpSpec, ...], _RawAttention, list[OpSpec],
+               list[OpSpec], _Templates, str] | None:
         red_ops = list(pre_ops)
         active_rep_indices = [
             rep_idx for akey, rep_idx in unique_archs.items()
             if akey not in reused_archs
         ]
+        body = self
+        if TYPE_CHECKING:
+            assert _has_body_mixin(body)
         cur_prev, arch_input_id, arch_output_id, raw_attn_by_arch = _build_representative_body(
-            self, red_ops, active_rep_indices=active_rep_indices, layers=layers,
+            body, red_ops, active_rep_indices=active_rep_indices, layers=layers,
             arch_for_layer=arch_for_layer, body_ready=body_ready, runtime=runtime,
             local_views=local_views, local_tokens=local_tokens, model=model, mode=mode,
             features=features, realizations=realizations, source_rows_by_replica=source_rows_by_replica,
@@ -412,19 +491,20 @@ class _FrontendRepeat:
             parallel=p,
         )
 
-        if any(dict(op.metadata).get("metadata_schedule") == "pre_forward" for op in red_ops):
+        if any(_pre_forward_metadata(op) for op in red_ops):
             return None
 
         red_body_last = cur_prev
-        heads, post_prev = self.logits(
+        heads, post_prev = body.logits(
             model, runtime, views, red_body_last, mode=mode,
             input_tokens=padded, normalized=False,
         )
         red_ops.extend(heads)
         _append_service_tail(red_ops, plan, views, post_prev, stage=0, mode=mode, requests=requests)
 
-        red_ops = annotate_geometry(red_ops, active_rows=valid, physical_rows=padded)
-        regions = (LoweringRegion(tuple(red_ops), runtime, model.activation_dtype,
+        geometry: _AnnotateGeometry = annotate_geometry
+        annotated = geometry(red_ops, active_rows=valid, physical_rows=padded)
+        regions: tuple[LoweringRegion, ...] = (LoweringRegion(tuple(annotated), runtime, model.activation_dtype,
                                   local_tokens, ()),)
         if assembly == "model":
             regions = _without_service_fragments(regions)
@@ -433,10 +513,9 @@ class _FrontendRepeat:
             prefix=(entry,), resource_fusion=resource_fusion,
         )
 
-        # Partition lowered_red into pre_lowered, per-rep-layer templates, and post_lowered
         lowered_pre = []
         lowered_post = []
-        lowered_by_rep: dict[int, list] = {r: [] for r in active_rep_indices}
+        lowered_by_rep: dict[int, list[OpSpec]] = {r: [] for r in active_rep_indices}
         seen_body = False
         for op in lowered_red:
             if op.layer >= 0:
@@ -458,8 +537,13 @@ class _FrontendRepeat:
                 return None
             rep_pfx = f"s0.l{rep_idx}."
             src_prev_id = arch_input_id[akey]
+            # A repeated body can rebind its incoming activation. A fused
+            # cross-layer caller can also read another output of the previous
+            # layer, which this single-input template cannot rebind.
+            if any(dep.startswith("s0.l") and not dep.startswith(rep_pfx) and dep != src_prev_id
+                   for op in tmpl_ops for dep in op.deps):
+                return None
             out_id = arch_output_id[akey]
-            # Confirm the archetype's terminal output op_id survived lowering
             tmpl_ids = {op.op_id for op in tmpl_ops}
             if out_id not in tmpl_ids:
                 out_id = tmpl_ops[-1].op_id
@@ -467,32 +551,36 @@ class _FrontendRepeat:
                 return None
             arch_templates[akey] = (
                 rep_idx, rep_pfx, src_prev_id,
-                out_id[len(rep_pfx):], tmpl_ops, [False] * len(tmpl_ops),
+                out_id[len(rep_pfx):], tmpl_ops,
             )
 
-        # Verify lowered_red's last body output matches the last active rep's output
         if active_rep_indices:
             last_rep_akey = arch_for_layer[active_rep_indices[-1]]
-            _, last_rep_pfx, _, last_out_sfx, _, _ = arch_templates[last_rep_akey]
+            _, last_rep_pfx, _, last_out_sfx, _ = arch_templates[last_rep_akey]
             red_last_lowered_id = last_rep_pfx + last_out_sfx
         else:
             red_last_lowered_id = body_ready
-        return (red_ops, lowered_red, raw_attn_by_arch, lowered_pre, lowered_post,
+        return (annotated, lowered_red, raw_attn_by_arch, lowered_pre, lowered_post,
                 arch_templates, red_last_lowered_id)
 
     @staticmethod
     def _expand_layer_templates(
-        *, can_reuse_prev, prev_state, arch_templates, reused_archs, lowered_pre,
-        lowered_post, layers, arch_for_layer, body_ready, metadata_key_helpers,
-        red_last_lowered_id,
-    ):
+        *, can_reuse_prev: bool, prev_state: _RepeatState | None, arch_templates: _Templates,
+        reused_archs: _Templates, lowered_pre: list[OpSpec], lowered_post: list[OpSpec],
+        layers: Sequence[LayerPlan], arch_for_layer: tuple[_LayerArchetype, ...], body_ready: str,
+        red_last_lowered_id: str,
+    ) -> tuple[tuple[OpSpec, ...], list[tuple[OpSpec, ...]], list[OpSpec], list[OpSpec],
+               list[int], bool, _SelectionCache | None]:
         unchanged_by_arch = {}
-        prev_layers_ops = None
+        prev_layers_ops: tuple[tuple[OpSpec, ...], ...] = ()
+        prev_pre_ops: tuple[OpSpec, ...] = ()
+        prev_post_ops: tuple[OpSpec, ...] = ()
         prev_sel_cache = None
         if can_reuse_prev:
+            assert prev_state is not None
             (_, _, prev_tmpls, prev_layers_ops,
              prev_pre_ops, prev_post_ops, prev_sel_cache, _, _) = prev_state
-            for akey, (_, _, _, out_sfx, tmpl_ops, _) in arch_templates.items():
+            for akey, (_, _, _, out_sfx, tmpl_ops) in arch_templates.items():
                 if akey in reused_archs:
                     unchanged_by_arch[akey] = (True,) * len(tmpl_ops)
                     continue
@@ -502,24 +590,23 @@ class _FrontendRepeat:
                     prev_sel_cache = None
                     break
                 unchanged_by_arch[akey] = tuple(
-                    a == b for a, b in zip(tmpl_ops, p_entry[4])
+                    a == b for a, b in zip(tmpl_ops, p_entry[4], strict=True)
                 )
 
         if can_reuse_prev and len(lowered_pre) == len(prev_pre_ops):
             lowered_pre = [
                 p_op if p_op == n_op else n_op
-                for p_op, n_op in zip(prev_pre_ops, lowered_pre)
+                for p_op, n_op in zip(prev_pre_ops, lowered_pre, strict=True)
             ]
 
         expanded = list(lowered_pre)
         cur_layers_ops = []
         layer_offsets_list = []
         cur_prev = body_ready
-        step_meta_keys = {}
         for idx in range(len(layers)):
             layer_offsets_list.append(len(expanded))
             akey = arch_for_layer[idx]
-            rep_idx, src_pfx, src_prev, out_sfx, tmpl_ops, meta_plans = arch_templates[akey]
+            rep_idx, src_pfx, src_prev, out_sfx, tmpl_ops = arch_templates[akey]
             dst_pfx = f"s0.l{idx}."
             unchanged = unchanged_by_arch.get(akey) if can_reuse_prev else None
             if unchanged is not None and all(unchanged):
@@ -530,7 +617,7 @@ class _FrontendRepeat:
                 expanded.extend(tmpl_ops)
                 cur_layers_ops.append(tmpl_ops)
             else:
-                prev_lyr = prev_layers_ops[idx] if unchanged is not None else None
+                prev_lyr = prev_layers_ops[idx] if unchanged is not None else ()
                 built_lyr = []
                 for pos, tmpl_op in enumerate(tmpl_ops):
                     if unchanged is not None and unchanged[pos]:
@@ -539,11 +626,10 @@ class _FrontendRepeat:
                     if idx == rep_idx and cur_prev == src_prev:
                         built_lyr.append(tmpl_op)
                         continue
-                    built_lyr.append(_retarget_operator(
-                        tmpl_op, akey=akey, pos=pos, meta_plans=meta_plans,
+                    built_lyr.append(retarget_layer_operator(
+                        tmpl_op,
                         src_pfx=src_pfx, src_layer=rep_idx, src_prev=src_prev,
                         dst_pfx=dst_pfx, dst_layer=idx, dst_prev=cur_prev,
-                        step_meta_keys=step_meta_keys, metadata_key_helpers=metadata_key_helpers,
                     ))
                 lyr_tup = tuple(built_lyr)
                 expanded.extend(lyr_tup)
@@ -554,21 +640,22 @@ class _FrontendRepeat:
         if cur_prev == red_last_lowered_id:
             built_post = list(lowered_post)
         else:
+            dst_layer = len(layers) - 1
+            _, src_pfx, _, _, _ = arch_templates[arch_for_layer[dst_layer]]
+            dst_pfx = f"s0.l{dst_layer}."
             for post_op in lowered_post:
                 new_deps = tuple(
-                    cur_prev if d == red_last_lowered_id else d
+                    cur_prev if d == red_last_lowered_id else d.replace(src_pfx, dst_pfx)
                     for d in post_op.deps
                 )
-                new_meta = _retarget_id_only(
-                    post_op.metadata, red_last_lowered_id, cur_prev)
-                if new_deps != post_op.deps or new_meta is not post_op.metadata:
-                    built_post.append(replace(post_op, deps=new_deps, metadata=new_meta))
-                else:
-                    built_post.append(post_op)
+                retargeted = retarget_layer_bindings(post_op, src_pfx, dst_pfx, red_last_lowered_id, cur_prev)
+                if new_deps != post_op.deps:
+                    retargeted = replace(retargeted, deps=new_deps)
+                built_post.append(retargeted)
         if can_reuse_prev and len(built_post) == len(prev_post_ops):
             built_post = [
                 p_op if p_op == n_op else n_op
-                for p_op, n_op in zip(prev_post_ops, built_post)
+                for p_op, n_op in zip(prev_post_ops, built_post, strict=True)
             ]
         expanded.extend(built_post)
 
@@ -577,10 +664,13 @@ class _FrontendRepeat:
                 layer_offsets_list, can_reuse_prev, prev_sel_cache)
 
     def _verify_attention_splits(
-        self, *, prev_state, reused_archs, entry, red_ops, lowered_red,
-        raw_attn_by_arch, arch_templates, model, runtime, valid, padded,
-        local_tokens, assembly, scope, resource_fusion, pre_ops, layer_offsets_list, final_ops,
-    ):
+        self, *, prev_state: _RepeatState | None, reused_archs: _Templates,
+        entry: OpSpec, red_ops: Sequence[OpSpec], lowered_red: tuple[OpSpec, ...],
+        raw_attn_by_arch: _RawAttention, arch_templates: _Templates, model: ModelSpec,
+        runtime: Software, valid: int, padded: int, local_tokens: int, assembly: str, scope: str,
+        resource_fusion: bool, pre_ops: tuple[OpSpec, ...], layer_offsets_list: list[int],
+        final_ops: tuple[OpSpec, ...],
+    ) -> _AttentionSplits | Literal[False]:
         attn_split_info = {}
         prev_splits_old = (
             prev_state[8][2]
@@ -613,13 +703,11 @@ class _FrontendRepeat:
             cross_dep = any(
                 (d in internal_attn_ids) for fop in tmpl_ffn for d in fop.deps
             )
-            if not cross_dep and internal_attn_ids:
-                for fop in tmpl_ffn:
-                    if fop.metadata:
-                        s_meta = str(fop.metadata)
-                        if any(aid in s_meta for aid in internal_attn_ids):
-                            cross_dep = True
-                            break
+            if not cross_dep:
+                cross_dep = any(
+                    retarget_layer_bindings(fop, source, attn_done_id, source, attn_done_id) != fop
+                    for fop in tmpl_ffn for source in internal_attn_ids
+                )
             if cross_dep:
                 return False
             solo_attn = _lower_representative_attention(
@@ -634,25 +722,28 @@ class _FrontendRepeat:
         return pre_ops, tuple(layer_offsets_list), attn_split_info, final_ops
 
     def _try_lower_homogeneous(
-        self, *, entry, pre_ops, body_ready, plan, model, runtime,
-        views, local_views, valid, padded, local_tokens, bucket, scope,
-        mode, requests, selections, resource_fusion, assembly, replica,
-        features, body_global_tokens, source_rows_by_replica,
-        routing_global_tokens, routing_views, physical_rank,
-        query_position, before, has_after_draft, pcp_prefill,
-        dispatch_fast_step: bool = False, machine=None,
-    ):
+        self, *, entry: OpSpec, pre_ops: tuple[OpSpec, ...], body_ready: str,
+        plan: IterationPlan, model: ModelSpec, runtime: Software, views: _Views, local_views: _Views,
+        valid: int, padded: int, local_tokens: int, bucket: int | None, scope: str,
+        mode: str, requests: tuple[str, ...], selections: _Selections,
+        resource_fusion: bool, assembly: str, replica: int, features: FeatureConfig | None,
+        body_global_tokens: int | None, source_rows_by_replica: Sequence[int] | None,
+        routing_global_tokens: int | None, routing_views: _Views, physical_rank: int | None,
+        query_position: int | None, before: Sequence[LoweringRegion], has_after_draft: bool,
+        pcp_prefill: bool, dispatch_fast_step: bool = False, machine: Hardware | None = None,
+    ) -> IterationWork | None:
         layers = model.layer_plans
         p = runtime.parallel
         if (len(layers) <= 2 or local_tokens <= 0 or scope != "none"
                 or before or has_after_draft or pcp_prefill
-                or p.pp != 1 or p.cp_spans_dp or p.rank_table is not None):
+                or p.pp != 1 or p.cp_spans_dp or p.rank_table.present):
             return None
         fusions_cfg = runtime.kernels.get("fusions") or ()
+        if not isinstance(fusions_cfg, (list, tuple, dict, str)):
+            raise TypeError(f"argument of type '{type(fusions_cfg).__name__}' is not iterable")
         if "residual_norm" in fusions_cfg or runtime.kernels.get("force_eplb_source"):
             return None
-        rmeta = dict(runtime.metadata)
-        if "sparse_mla_metadata_groups" in rmeta:
+        if declared_field(runtime.metadata, "sparse_mla_metadata_groups").present:
             return None
         archetypes = self._resolve_homogeneous_archetypes(
             layers, model=model, runtime=runtime, mode=mode, local_views=local_views,
@@ -665,19 +756,13 @@ class _FrontendRepeat:
             return None
         arch_for_layer, unique_archs, realizations = archetypes
 
-        from mindie_agent.sim.prediction.execution.streams import (
-            meta_scan_flags,
-            op_meta_key_from_metadata,
-            seed_meta_id_key,
-        )
-        metadata_key_helpers = (op_meta_key_from_metadata, seed_meta_id_key)
         decode_sig = (
             (
                 tuple((v.request_id, v.q_len, v.logical_q_len, v.samples,
-                       v.draft_proposal_tokens, bool(getattr(v, "padding", False)))
+                       v.draft_proposal_tokens, bool(v.padding))
                       for v in views),
                 tuple((v.request_id, v.q_len, v.logical_q_len,
-                       bool(getattr(v, "padding", False)))
+                       bool(v.padding))
                       for v in local_views),
                 resource_fusion,
                 assembly,
@@ -693,24 +778,24 @@ class _FrontendRepeat:
             and prev_state[0] == arch_for_layer
             and prev_state[1] == body_ready
         )
-        reused_archs = {}
-        if (dispatch_fast_step and can_reuse_prev and decode_sig is not None
+        reused_archs: dict[_LayerArchetype, _LayerTemplate] = {}
+        if (dispatch_fast_step and can_reuse_prev and prev_state is not None and decode_sig is not None
                 and prev_state[7] == decode_sig):
             prev_tmpls_fast = prev_state[2]
             for akey in unique_archs:
                 if akey[0].attention in {"gdn", "kda", "projection_only", "unmodeled"}:
                     p_entry = prev_tmpls_fast.get(akey)
                     if p_entry is not None and not any(
-                            meta_scan_flags(op.metadata)[2] for op in p_entry[4]):
+                            op.execution.memory.memory_accesses or op.execution.memory.workspace.present for op in p_entry[4]):
                         reused_archs[akey] = p_entry
             if len(reused_archs) == len(unique_archs) and self._prev_work_ops is not None:
                 prev_sel_c = prev_state[6]
                 return IterationWork(
                     ops=self._prev_work_ops,
                     plan=plan, stage_count=runtime.parallel.pp,
-                    valid_tokens=valid, padded_tokens=padded, graph_bucket=bucket, mode=mode,
+                    valid_tokens=valid, padded_tokens=padded, graph_bucket=Slot.of(bucket) if bucket is not None else Slot(), mode=mode,
                     recipe="structural", replay_scope=scope,
-                    implementation_selections=(prev_sel_c[2] if prev_sel_c is not None else ()),
+                    implementation_selections=(_selection_json(prev_sel_c[2]) if prev_sel_c is not None else ()),
                 )
             if not selections and prev_state[8]:
                 spliced = self._splice_repeated_attention(
@@ -721,8 +806,7 @@ class _FrontendRepeat:
                     model=model, runtime=runtime, p=p, mode=mode, features=features,
                     source_rows_by_replica=source_rows_by_replica, machine=machine,
                     valid=valid, padded=padded, assembly=assembly, scope=scope,
-                    resource_fusion=resource_fusion, plan=plan, bucket=bucket,
-                    decode_sig=decode_sig, metadata_key_helpers=metadata_key_helpers,
+                    resource_fusion=resource_fusion, plan=plan, bucket=bucket, decode_sig=decode_sig,
                 )
                 if spliced is not None:
                     return spliced
@@ -747,12 +831,15 @@ class _FrontendRepeat:
             can_reuse_prev=can_reuse_prev, prev_state=prev_state, arch_templates=arch_templates,
             reused_archs=reused_archs, lowered_pre=lowered_pre, lowered_post=lowered_post,
             layers=layers, arch_for_layer=arch_for_layer, body_ready=body_ready,
-            metadata_key_helpers=metadata_key_helpers, red_last_lowered_id=red_last_lowered_id,
+            red_last_lowered_id=red_last_lowered_id,
         )
         split_pack = None
         if selections:
+            body = self
+            if TYPE_CHECKING:
+                assert _has_body_mixin(body)
             final_ops, final_selections, sel_cache = _finalize_repeated_selections(
-                self, raw_final_ops, selections, prev_sel_cache if can_reuse_prev else None)
+                body, raw_final_ops, selections, prev_sel_cache if can_reuse_prev else None)
         else:
             final_selections = ()
             final_ops = raw_final_ops
@@ -780,18 +867,26 @@ class _FrontendRepeat:
         return IterationWork(
             ops=final_ops,
             plan=plan, stage_count=runtime.parallel.pp,
-            valid_tokens=valid, padded_tokens=padded, graph_bucket=bucket, mode=mode,
+            valid_tokens=valid, padded_tokens=padded, graph_bucket=Slot.of(bucket) if bucket is not None else Slot(), mode=mode,
             recipe="structural", replay_scope=scope,
-            implementation_selections=final_selections,
+            implementation_selections=_selection_json(final_selections),
         )
 
 
+if TYPE_CHECKING:
+    def _has_body_mixin(frontend: _FrontendRepeat) -> TypeGuard[_FrontendBody]:
+        # Check the nominal body mixin without a runtime inheritance edge.
+        return isinstance(frontend, _FrontendBody)
+
+
 def _lower_representative_attention(
-    frontend, ops, *, in_op, model, runtime, valid, padded, local_tokens,
-    assembly, scope, resource_fusion,
-):
-    annotated = annotate_geometry(ops, active_rows=valid, physical_rows=padded)
-    regions = (LoweringRegion(tuple(annotated), runtime, model.activation_dtype, local_tokens, ()),)
+    frontend: _FrontendRepeat, ops: Sequence[OpSpec], *, in_op: OpSpec, model: ModelSpec,
+    runtime: Software, valid: int, padded: int, local_tokens: int, assembly: str,
+    scope: str, resource_fusion: bool,
+) -> tuple[OpSpec, ...]:
+    geometry: _AnnotateGeometry = annotate_geometry
+    annotated = geometry(ops, active_rows=valid, physical_rows=padded)
+    regions: tuple[LoweringRegion, ...] = (LoweringRegion(tuple(annotated), runtime, model.activation_dtype, local_tokens, ()),)
     if assembly == "model":
         regions = _without_service_fragments(regions)
     lowered, _ = lower_regions(
@@ -801,163 +896,5 @@ def _lower_representative_attention(
     return lowered[1:] if lowered and lowered[0].op_id == in_op.op_id else lowered
 
 
-def _retarget_operator(
-    op, *, akey, pos, meta_plans, src_pfx, src_layer, src_prev, dst_pfx,
-    dst_layer, dst_prev, step_meta_keys, metadata_key_helpers,
-):
-    op_meta_key_from_metadata, seed_meta_id_key = metadata_key_helpers
-    deps = tuple(
-        dst_prev if dep == src_prev else dep.replace(src_pfx, dst_pfx) if src_pfx in dep else dep
-        for dep in op.deps
-    )
-    plan = meta_plans[pos]
-    if plan is False:
-        plan = _compile_meta_plan(op.metadata, src_pfx, src_layer, src_prev)
-        meta_plans[pos] = plan
-    metadata = op.metadata
-    if plan is not None:
-        metadata = _apply_meta_plan(metadata, plan, src_pfx, dst_pfx, dst_layer, dst_prev)
-        if dst_layer > 0:
-            key_slot = (akey, pos)
-            key = step_meta_keys.get(key_slot)
-            if key is None:
-                key = op_meta_key_from_metadata(
-                    op.metadata if src_layer > 0 or not _plan_uses_prev_id(plan) else metadata)
-                step_meta_keys[key_slot] = key
-            seed_meta_id_key(metadata, key)
-    return replace(op, op_id=op.op_id.replace(src_pfx, dst_pfx), deps=deps,
-                   layer=dst_layer, metadata=metadata)
-
-
-def _plan_uses_prev_id(plan) -> bool:
-    if plan == 0:
-        return True
-    if isinstance(plan, int):
-        return False
-    kind = plan[0]
-    if kind in (2, _META_LIST_EDITS, _META_DICT_VALUE_EDITS):
-        return any(_plan_uses_prev_id(sub) for _, sub in plan[1])
-    return any(
-        (kp == 0) or (vp is not None and _plan_uses_prev_id(vp))
-        for _, kp, vp in plan[1]
-    )
-
-
-def _compile_meta_plan(val, src_pfx: str, src_layer: int, src_prev: str):
-    """Compile a pruned subtree retargeting plan touching only layer-dependent nodes."""
-    if isinstance(val, str):
-        if val == src_prev:
-            return 0
-        if src_pfx in val:
-            return 1
-        return None
-    if isinstance(val, tuple):
-        edits = []
-        for idx, item in enumerate(val):
-            sub = _compile_meta_plan(item, src_pfx, src_layer, src_prev)
-            if sub is not None:
-                edits.append((idx, sub))
-        return (2, tuple(edits)) if edits else None
-    if isinstance(val, list):
-        edits = []
-        for idx, item in enumerate(val):
-            sub = _compile_meta_plan(item, src_pfx, src_layer, src_prev)
-            if sub is not None:
-                edits.append((idx, sub))
-        return (_META_LIST_EDITS, tuple(edits)) if edits else None
-    if isinstance(val, dict):
-        key_edits = False
-        val_edits = []
-        kv_items = []
-        for k, v in val.items():
-            kp = None
-            if isinstance(k, str):
-                if k == src_prev:
-                    kp = 0
-                elif src_pfx in k:
-                    kp = 1
-            if k == "layer" and type(v) is int and v == src_layer:
-                vp = _META_LAYER_INDEX
-            else:
-                vp = _compile_meta_plan(v, src_pfx, src_layer, src_prev)
-            if kp is not None:
-                key_edits = True
-            if vp is not None:
-                val_edits.append((k, vp))
-            kv_items.append((k, kp, vp))
-        if not key_edits and not val_edits:
-            return None
-        if not key_edits:
-            return (_META_DICT_VALUE_EDITS, tuple(val_edits))
-        return (_META_DICT_KEY_AND_VALUE_EDITS, tuple(kv_items))
-    return None
-
-
-def _apply_meta_plan(val, plan, src_pfx: str, dst_pfx: str,
-                     dst_layer: int, dst_prev: str):
-    if plan == 0:
-        return dst_prev
-    if plan == 1:
-        return val.replace(src_pfx, dst_pfx)
-    if plan == _META_LAYER_INDEX:
-        return dst_layer
-    kind = plan[0]
-    if kind == 2:
-        out = list(val)
-        for idx, sub in plan[1]:
-            out[idx] = _apply_meta_plan(
-                val[idx], sub, src_pfx, dst_pfx, dst_layer, dst_prev)
-        return tuple(out)
-    if kind == _META_LIST_EDITS:
-        out = list(val)
-        for idx, sub in plan[1]:
-            out[idx] = _apply_meta_plan(
-                val[idx], sub, src_pfx, dst_pfx, dst_layer, dst_prev)
-        return out
-    if kind == _META_DICT_VALUE_EDITS:
-        out = val.copy()
-        for k, sub in plan[1]:
-            out[k] = _apply_meta_plan(
-                val[k], sub, src_pfx, dst_pfx, dst_layer, dst_prev)
-        return out
-    out = {}
-    for k, kp, vp in plan[1]:
-        nk = (dst_prev if kp == 0 else k.replace(src_pfx, dst_pfx)) if kp is not None else k
-        nv = (_apply_meta_plan(val[k], vp, src_pfx, dst_pfx, dst_layer, dst_prev)
-              if vp is not None else val[k])
-        out[nk] = nv
-    return out
-
-
-def _retarget_id_only(val, old_id: str, new_id: str):
-    if isinstance(val, str):
-        return new_id if val == old_id else val
-    if isinstance(val, tuple):
-        changed = False
-        out = []
-        for item in val:
-            new_item = _retarget_id_only(item, old_id, new_id)
-            if new_item is not item:
-                changed = True
-            out.append(new_item)
-        return tuple(out) if changed else val
-    if isinstance(val, list):
-        changed = False
-        out = []
-        for item in val:
-            new_item = _retarget_id_only(item, old_id, new_id)
-            if new_item is not item:
-                changed = True
-            out.append(new_item)
-        return out if changed else val
-    if isinstance(val, dict):
-        changed = False
-        out = {}
-        for k, v in val.items():
-            nk = new_id if k == old_id else k
-            nv = _retarget_id_only(v, old_id, new_id)
-            if nk is not k or nv is not v:
-                changed = True
-            out[nk] = nv
-        return out if changed else val
-    return val
+def _pre_forward_metadata(op: OpSpec) -> bool:
+    return op.execution.lowering.metadata_schedule == Slot.of("pre_forward")

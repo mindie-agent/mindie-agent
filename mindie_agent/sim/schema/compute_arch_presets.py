@@ -22,9 +22,12 @@
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
-from typing import Protocol
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from typing import Protocol, TypedDict
+
+from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
 
 from .compute_peak_aliases import canonical_format
 from .device_input import SubtileWaveSpec
@@ -50,12 +53,12 @@ class DataPath:
     roles: tuple[str, ...]
     unit: str = ""
     executor: str = ""
-    reach: tuple[str, ...] = ()
+    reach: tuple[str, ...] = field(default_factory=tuple)
     buffer: str = ""
     sync: str = "pipe"
     alignment_bytes: int = 1
     representations: tuple[str, ...] = ()
-    provenance: object = field(default_factory=dict)
+    provenance: JsonValue = field(default_factory=dict)
 
     @property
     def direction(self) -> str:
@@ -71,7 +74,7 @@ class DataPath:
             return False
         return bool(set(self.roles) & set(declared.roles))
 
-    def to_dict(self):
+    def to_dict(self) -> JsonObject:
         return {"source": self.source, "target": self.target,
                 "roles": list(self.roles),
                 **({"unit": self.unit} if self.unit else {}),
@@ -82,6 +85,22 @@ class DataPath:
                 **({"representations": list(self.representations)}
                    if self.representations else {}),
                 "provenance": self.provenance}
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "alignment_bytes": encode(self.alignment_bytes),
+            "buffer": encode(self.buffer),
+            "executor": encode(self.executor),
+            "name": encode(self.name),
+            "provenance": encode(self.provenance),
+            "reach": encode(self.reach),
+            "representations": encode(self.representations),
+            "roles": encode(self.roles),
+            "source": encode(self.source),
+            "sync": encode(self.sync),
+            "target": encode(self.target),
+            "unit": encode(self.unit),
+        }
 
 _NIBBLE_FORMAT_BITS = 4
 _BYTE_BITS = 8
@@ -102,7 +121,7 @@ _DIRECT_ROUTE_ALIGNMENT = {
 }
 
 
-def _prov(kind, architecture, basis, source):
+def _prov(kind: str, architecture: str, basis: str, source: str) -> JsonObject:
     return {"kind": kind, "architecture": architecture, "basis": basis,
             "source": source}
 
@@ -112,10 +131,11 @@ _3510_SOURCE = ("data/observations/sources/arch3510-physical-services/"
                 "platform-units/npu_arch_3510.md")
 
 
-def _storage_representations(architecture, source, *, fp8_operand,
-                            int4_operand):
+def _storage_representations(
+    architecture: str, source: str, *, fp8_operand: bool, int4_operand: bool,
+) -> JsonObject:
     """Payload formats every family stores/transfers; operand roles differ."""
-    result = {}
+    result: JsonObject = {}
     for name, bits, roles in (
         ("bf16", _HALFWORD_FORMAT_BITS, ("storage", "transfer", "operand", "accumulator")),
         ("fp16", _HALFWORD_FORMAT_BITS, ("storage", "transfer", "operand", "accumulator")),
@@ -156,8 +176,8 @@ def _storage_representations(architecture, source, *, fp8_operand,
     return result
 
 
-def _native_machine_modes(architecture, source, *, fp8, int4_operand):
-    modes = {}
+def _native_machine_modes(architecture: str, source: str, *, fp8: bool, int4_operand: bool) -> JsonObject:
+    modes: JsonObject = {}
     formats = [
         ("bf16", "fp32"), ("fp16", "fp32"), ("fp32", "fp32"),
         ("hf32", "fp32"), ("int8", "int32"),
@@ -189,7 +209,9 @@ def _native_machine_modes(architecture, source, *, fp8, int4_operand):
     return modes
 
 
-def _casts(architecture, source_ref, extra=()):
+def _casts(
+    architecture: str, source_ref: str, extra: tuple[tuple[str, str, bool], ...] = (),
+) -> JsonObject:
     return {
         f"{source_format}->{target}": {
             "source": source_format, "target": target,
@@ -207,31 +229,26 @@ def _casts(architecture, source_ref, extra=()):
     }
 
 
-def _path(source, target, roles, *, unit="", executor="", reach=(),
-          buffer="", sync="pipe", representation_provenance=None):
+def _path(
+    source: str, target: str, roles: tuple[str, ...], *, unit: str, executor: str,
+    reach: Sequence[str], buffer: str, representation_provenance: JsonObject, sync: str = "pipe",
+) -> DataPath:
     source_alignment = _DIRECT_ROUTE_ALIGNMENT[source]
     target_alignment = _DIRECT_ROUTE_ALIGNMENT[target]
-    item = {"source": source, "target": target, "roles": list(roles),
-            "sync": sync, "alignment_bytes": max(source_alignment, target_alignment)}
-    if unit:
-        item["unit"] = unit
-    if executor:
-        item["executor"] = executor
-    if reach:
-        item["reach"] = list(reach)
-    if buffer:
-        item["buffer"] = buffer
-    item["provenance"] = {
+    provenance: JsonObject = {
         **representation_provenance,
         "source_alignment_bytes": source_alignment, "target_alignment_bytes": target_alignment,
     }
-    return item
+    return DataPath(
+        f"{source}->{target}", source, target, roles, unit, executor, tuple(reach), buffer, sync,
+        max(source_alignment, target_alignment), provenance=provenance,
+    )
 
 
-def _paths_2201():
+def _paths_2201() -> JsonObject:
     source = _prov("directional_data_path", "npu_arch_2201",
                    "registration of the legacy direct-route set", _2201_SOURCE)
-    paths = {}
+    paths: JsonObject = {}
     for name, src, dst, roles, unit, executor, reach, buffer in (
         ("gm->l1", "gm", "l1", ("storage", "transfer"),
          "mte2_aic", "aic", ("aic",), "l1"),
@@ -254,15 +271,15 @@ def _paths_2201():
     ):
         paths[name] = _path(src, dst, roles, unit=unit, executor=executor,
                             reach=reach, buffer=buffer,
-                            representation_provenance=source)
+                            representation_provenance=source).to_dict()
     return paths
 
 
-def _paths_3510():
+def _paths_3510() -> JsonObject:
     source = _prov("directional_data_path", "npu_arch_3510",
                    "sourced L0C->UB and UB->L1 additions; GM->L0A/L0B and "
                    "L1->GM removed", _3510_SOURCE)
-    paths = {}
+    paths: JsonObject = {}
     for name, src, dst, roles, unit, executor, reach, buffer, sync in (
         ("gm->l1", "gm", "l1", ("storage", "transfer"),
          "mte2_aic", "aic", ("aic",), "l1", "pipe"),
@@ -287,50 +304,64 @@ def _paths_3510():
         ("ub->l1", "ub", "l1", ("storage", "transfer"),
          "mte3", "aiv", ("aic", "aiv"), "l1", "event"),
     ):
+        provenance = source
+        if name == "l1->ub":
+            provenance = {
+                **source,
+                "basis": ("sourced L1->UB PIPE_MTE1 128 B/cycle route; profile binds shared "
+                          "MTE1 mode mte1_l1_ub; final owner/sync/capacity remains T07"),
+            }
         paths[name] = _path(
             src, dst, roles, unit=unit, executor=executor, reach=reach,
-            buffer=buffer, sync=sync,
-            representation_provenance=source)
-    paths["l1->ub"]["provenance"]["basis"] = (
-        "sourced L1->UB PIPE_MTE1 128 B/cycle route; profile binds shared "
-        "MTE1 mode mte1_l1_ub; final owner/sync/capacity remains T07")
+            buffer=buffer, sync=sync, representation_provenance=provenance,
+        ).to_dict()
     return paths
 
 
-def _local_copy_paths(architecture, source, *, ub_rate):
+def _local_copy_paths(architecture: str, source: str, *, ub_rate: Slot[int]) -> dict[str, DataPath]:
     # The compute-arch interchange schema describes movement between distinct
     # storage domains. Datapath adds local copies and the dedicated BT/FB ports.
-    paths = {}
+    paths: dict[str, DataPath] = {}
+    bias_rate = Slot.of(_BIAS_FIXPIPE_BYTES_PER_CYCLE)
     for src, dst, unit, executor, pipe, rate in (
-        ("ub", "ub", "vector" if ub_rate is None else "ub_copy", "aiv", "PIPE_V", ub_rate),
-        ("l1", "bt", "mte1", "aic", "PIPE_MTE1", _BIAS_FIXPIPE_BYTES_PER_CYCLE),
-        ("l1", "fb", "fixpipe", "aic", "PIPE_FIX", _BIAS_FIXPIPE_BYTES_PER_CYCLE),
+        ("ub", "ub", "ub_copy" if ub_rate.present else "vector", "aiv", "PIPE_V", ub_rate),
+        ("l1", "bt", "mte1", "aic", "PIPE_MTE1", bias_rate),
+        ("l1", "fb", "fixpipe", "aic", "PIPE_FIX", bias_rate),
     ):
         name = f"{src}->{dst}"
         provenance = _prov("directional_data_path", architecture, pipe, source)
-        if rate is not None:
-            provenance["bytes_per_cycle"] = rate
+        if rate.present:
+            provenance["bytes_per_cycle"] = rate.value
         paths[name] = _path(src, dst, ("storage", "transfer"), unit=unit,
                             executor=executor, reach=(executor,), buffer=dst,
                             representation_provenance=provenance)
     return paths
 
 
-def _subtile_waves(*, fp32_cube_k, extra):
+def _subtile_waves(*, fp32_cube_k: int, extra: Mapping[str, int]) -> tuple[SubtileWaveSpec, ...]:
     sizes = {"bf16": _CUBE_DIM, "fp16": _CUBE_DIM, "int8": _BYTE_CUBE_K,
              "hf32": _HF32_CUBE_K, **extra}
     sizes["fp32"] = _HF32_CUBE_K
     return tuple(
-        SubtileWaveSpec.from_mapping({
-            "native_mode": mode, "tile_m": _CUBE_DIM, "tile_n": _CUBE_DIM, "tile_k": tile_k,
-            "independently_issuable_m": _CUBE_DIM, "owner_groups": 1,
-            "cube_k": fp32_cube_k if mode == "fp32" else tile_k,
-        })
+        SubtileWaveSpec(
+            native_mode=mode, tile_m=_CUBE_DIM, tile_n=_CUBE_DIM, tile_k=tile_k,
+            independently_issuable_m=_CUBE_DIM, owner_groups=1,
+            cube_k=Slot.of(fp32_cube_k if mode == "fp32" else tile_k),
+        )
         for mode, tile_k in sizes.items()
     )
 
 
-CAPABILITY_PRESETS: dict[str, dict] = {
+class _CapabilityPreset(TypedDict):
+    representations: JsonObject
+    native_compute: JsonObject
+    casts: JsonObject
+    paths: JsonObject
+    local_copy_paths: dict[str, DataPath]
+    subtile_waves: tuple[SubtileWaveSpec, ...]
+
+
+CAPABILITY_PRESETS: dict[str, _CapabilityPreset] = {
     "npu_arch_2201": {
         "representations": _storage_representations(
             "npu_arch_2201", _2201_SOURCE, fp8_operand=False,
@@ -339,7 +370,7 @@ CAPABILITY_PRESETS: dict[str, dict] = {
             "npu_arch_2201", _2201_SOURCE, fp8=False, int4_operand=True),
         "casts": _casts("npu_arch_2201", _2201_SOURCE),
         "paths": _paths_2201(),
-        "local_copy_paths": _local_copy_paths("npu_arch_2201", _2201_SOURCE, ub_rate=None),
+        "local_copy_paths": _local_copy_paths("npu_arch_2201", _2201_SOURCE, ub_rate=EMPTY_SLOT),
         "subtile_waves": _subtile_waves(fp32_cube_k=_DAV_2201_FP32_CUBE_K, extra={"int4": _NIBBLE_CUBE_K}),
     },
     "npu_arch_3510": {
@@ -355,7 +386,7 @@ CAPABILITY_PRESETS: dict[str, dict] = {
         )),
         "paths": _paths_3510(),
         "local_copy_paths": _local_copy_paths(
-            "npu_arch_3510", _3510_SOURCE, ub_rate=_DAV_3510_UB_COPY_BYTES_PER_CYCLE),
+            "npu_arch_3510", _3510_SOURCE, ub_rate=Slot.of(_DAV_3510_UB_COPY_BYTES_PER_CYCLE)),
         "subtile_waves": _subtile_waves(fp32_cube_k=_DAV_3510_FP32_CUBE_K, extra={
             "fp4_e2m1": _NIBBLE_CUBE_K, "mxfp4": _NIBBLE_CUBE_K, "hifloat8": _BYTE_CUBE_K,
             "mxfp8": _BYTE_CUBE_K, "fp8_e4m3": _BYTE_CUBE_K, "fp8_e5m2": _BYTE_CUBE_K,
@@ -364,18 +395,19 @@ CAPABILITY_PRESETS: dict[str, dict] = {
 }
 
 
-def preset_datapath_parts(preset_name, declared_waves):
+def preset_datapath_parts(
+    preset_name: str, declared_waves: Sequence[SubtileWaveSpec],
+) -> tuple[tuple[DataPath, ...], tuple[SubtileWaveSpec, ...]]:
     """Resolve the preset's local paths and fill omitted wave geometry."""
-    preset = CAPABILITY_PRESETS.get(preset_name, {})
-    paths = tuple(
-        DataPath(name, **{**path, "roles": tuple(path["roles"]), "reach": tuple(path["reach"])})
-        for name, path in preset.get("local_copy_paths", {}).items()
-    )
-    waves = {wave.native_mode: wave for wave in preset.get("subtile_waves", ())}
+    preset = CAPABILITY_PRESETS.get(preset_name)
+    paths = tuple(preset["local_copy_paths"].values()) if preset is not None else ()
+    preset_waves = preset["subtile_waves"] if preset is not None else ()
+    waves = {wave.native_mode: wave for wave in preset_waves}
     for wave in declared_waves:
-        cube_k = getattr(waves.get(wave.native_mode), "cube_k", None)
-        if (getattr(wave, "cube_k", None) is None and cube_k is not None
-                and wave.tile_k % cube_k == 0):
-            wave = SubtileWaveSpec.from_mapping({**wave.to_dict(), "cube_k": cube_k})
+        default_wave = waves.get(wave.native_mode)
+        if not wave.cube_k.present and default_wave is not None:
+            cube_k = default_wave.cube_k
+            if cube_k.present and wave.tile_k % cube_k.value == 0:
+                wave = replace(wave, cube_k=cube_k)
         waves[wave.native_mode] = wave
     return paths, tuple(waves.values())

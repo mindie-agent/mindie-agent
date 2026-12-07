@@ -34,6 +34,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 
+from mindie_agent.core.observability import record_degraded
 from mindie_agent.knowledge.api import (
     ApplicabilityResult,
     ApplicabilityState,
@@ -125,7 +126,8 @@ def _canonical_item_key(value: Any) -> str:
 def _parse_requirement_cached(text: str) -> Requirement | None:
     try:
         return Requirement(text)
-    except InvalidRequirement:
+    except InvalidRequirement as exc:
+        record_degraded("condition_requirement_invalid", type(exc).__name__)
         return None
 
 
@@ -133,7 +135,8 @@ def _parse_requirement_cached(text: str) -> Requirement | None:
 def _parse_specifier_set_cached(text: str) -> SpecifierSet | None:
     try:
         return SpecifierSet(text)
-    except InvalidSpecifier:
+    except InvalidSpecifier as exc:
+        record_degraded("condition_specifier_invalid", type(exc).__name__)
         return None
 
 
@@ -141,7 +144,8 @@ def _parse_specifier_set_cached(text: str) -> SpecifierSet | None:
 def _parse_version_cached(text: str) -> Version | None:
     try:
         return Version(text)
-    except InvalidVersion:
+    except InvalidVersion as exc:
+        record_degraded("condition_version_invalid", type(exc).__name__)
         return None
 
 

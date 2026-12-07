@@ -37,13 +37,13 @@ from mindie_agent.profiler.sources.values import bounded_sequence
 
 
 def _num(value: Any) -> float | None:
-    if isinstance(value, bool) or value is None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
         return None
     try:
-        number = float(value) if isinstance(value, (int, float)) else float(str(value).strip())
-        return number if math.isfinite(number) else None
-    except (TypeError, ValueError, OverflowError):
+        number = float(value)
+    except (ValueError, OverflowError):
         return None
+    return number if math.isfinite(number) else None
 
 
 def _strict_tokens(value: Any) -> int | None:

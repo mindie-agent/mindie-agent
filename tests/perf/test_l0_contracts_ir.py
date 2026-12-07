@@ -33,6 +33,7 @@ from mindie_agent.profiler.bench.profile_plans import build_calibration_plan
 from mindie_agent.profiler.sources.sources_csv import CsvSource, probe_csv
 from mindie_agent.sim import ir as sim_ir
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.program.stages import KernelProgram, NativeProgram
 from mindie_agent.sim.prediction.runtime.engine import Engine, Resource
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
@@ -177,8 +178,7 @@ def test_unique_leaf_discriminators_and_descriptor():
 def test_tensor_port_and_pd_cache_plane_keep_layout_and_scale_bytes():
     port = sim_ir.TensorPortContract(
         "activation", "MXFP8", "mxfp8", (2, 32), (2, 32), 64, 64,
-        scale_plane="e8m0_block1x32", scale_dtype="e8m0", scale_shape=(2, 1), scale_bytes=2,
-        scale_group_size=32, producer_op_id="norm", producer_port_name="quantized",
+        scales=sim_ir.ScalePlane("e8m0_block1x32", "e8m0", "", (2, 1), 2, 32), producer_op_id="norm", producer_port_name="quantized",
         quant_already_materialized=True, onchip_ub_resident=True,
     )
     transfer = sim_ir.CacheTransferContract(
@@ -203,7 +203,7 @@ def test_speculative_width_and_draft_routing_conservation(proposals, accepted):
     )
     routing = sim_ir.RoutingRealizationContract(
         "draft-routing", "skewed", 2, 4, 4, 0, 2, 6, 3, 4, (4, 0),
-        1, 3.0, 4, 4 / 3, (4, 0), is_draft_layer=True, verify_width=spec.verify_width, speculative=spec,
+        1, 3.0, 4, 4 / 3, (4, 0), is_draft_layer=True, verify_width=spec.verify_width, speculative=Slot.of(spec) if spec is not None else Slot.empty(),
     )
     assert routing.active_experts_per_rank == 1
     assert routing.max_rank_received_tokens == 4
@@ -382,7 +382,7 @@ def test_leaf_wave_packs_bounded_c11_plan_and_matches_python_engine():
                                deliveries=(sim_ir.DeliveryTerm("copy_bytes", 64),))
     drain = sim_ir.LeafStageSpec("drain", latency_ms=0.25)
     phase = sim_ir.WavePhaseSpec("tile", (copy,), repeat_count=4)
-    wave = sim_ir.TileWaveSpec(1, (0,), (phase,), sim_ir.WavePhaseSpec("end", (drain,), is_drain=True),
+    wave = sim_ir.TileWaveSpec(1, (0,), (phase,), Slot.of(sim_ir.WavePhaseSpec("end", (drain,), is_drain=True)),
                                slots_depth=3, wave_repeats=2)
     source = _leaf(execution_kind="periodic_waves", tile_waves=(wave,), use_c11_wave_accel=True)
     lowered = lower_leaf_program(source, hw)
@@ -427,13 +427,13 @@ def test_leaf_native_peer_passes_full_spec_to_cohort_binder():
     hw = resolve_hardware_env("Ascend950DT_9582")
     protocol = sim_ir.NativePeerProtocolSpec("shmem_direct_peer", (1, 2), 0, 4096, 4,
                                              hop_startup_ms=0.002, status_sync_bytes=16)
-    source = _leaf(execution_kind="native_peer", native_peer=protocol)
+    source = _leaf(execution_kind="native_peer", native_peer=Slot.of(protocol))
     with pytest.raises(ValueError, match="leaf_native_peer_requires_protocol_binder"):
         lower_leaf_program(source, hw)
     native = NativeProgram(KernelProgram(()), (("link_bytes", Fraction(4096)),))
 
     def bind(program, hardware):
-        assert program.native_peer is protocol and hardware is hw
+        assert program.native_peer.value is protocol and hardware is hw
         return native
 
     assert lower_leaf_program(source, hw, bind_native_peer=bind).program is native

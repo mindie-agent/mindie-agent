@@ -18,9 +18,8 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping
-from typing import Any
-from typing import Any as Event
+from collections.abc import Hashable, Iterable, Mapping
+from typing import Protocol, TypeVar, cast
 
 from .attention import (
     ATTENTION_CACHE_TYPES,
@@ -66,12 +65,36 @@ from .vocabulary import (
     _UNDEFINED_DTYPES,
     DTYPES,
     LAYOUT_BODY_TYPES,
+    ContractDiagnostic,
+    ObservedContract,
+    TensorCapture,
+    _is_list_or_tuple,
+    _is_mapping,
     _norm_dtype,
+    _optional_capture_field,
+    _slot_dtype_layout,
     layout_contract_diagnostic,
     layout_contract_scope,
     native_tensor_contract,
     observed_layout_contract,
 )
+
+
+class Event(Protocol):
+    """Raw shape, dtype and format lanes from a captured event."""
+
+    @property
+    def input_shapes(self) -> str | None: ...
+    @property
+    def output_shapes(self) -> str | None: ...
+    @property
+    def input_dtypes(self) -> str | None: ...
+    @property
+    def output_dtypes(self) -> str | None: ...
+    @property
+    def input_formats(self) -> str | None: ...
+    @property
+    def output_formats(self) -> str | None: ...
 
 
 def parse_paired_lanes(
@@ -144,8 +167,8 @@ def event_signature(
 
 def _match_role_shapes(
     *,
-    typed: Mapping[str, Any],
-    attrs: Mapping[str, Any],
+    typed: Mapping[str, object],
+    attrs: Mapping[str, object],
     coarse_shapes: Mapping[str, tuple[int, ...]],
     input_roles: Mapping[str, tuple[int, ...]],
     output_roles: Mapping[str, tuple[int, ...]],
@@ -159,6 +182,8 @@ def _match_role_shapes(
     is_attention_abi: bool,
 ) -> tuple[bool | None, bool]:
     """Validate input/output shape signatures; return ``(verdict, unresolved_order)``."""
+    if len(in_shapes) != len(in_dtypes) or len(out_shapes) != len(out_dtypes):
+        return False, False
     unresolved_order = False
     has_explicit_roles = bool(
         input_roles or output_roles or explicit_inputs is not None or explicit_outputs is not None
@@ -231,7 +256,7 @@ def _match_role_shapes(
         aux_skip = _ATTENTION_AUX_DTYPES - role_dt_vals
         obs_seq = tuple(
             (s, dt)
-            for s, dt in zip(in_shapes, in_dtypes, strict=False)
+            for s, dt in zip(in_shapes, in_dtypes, strict=True)
             if not (
                 is_attention_abi
                 and s not in untyped_aux_shapes
@@ -265,7 +290,7 @@ def _match_role_shapes(
     return True, unresolved_order
 
 
-def native_call_signature_match(binding: Mapping[str, Any], event: Event) -> bool | None:
+def native_call_signature_match(binding: Mapping[str, object], event: Event) -> bool | None:
     """True/False across role-matched input/output shapes, dtypes, and formats; None if unresolved."""
     in_status, in_shapes, in_dtypes, in_formats = parse_paired_lanes(
         event.input_shapes, event.input_dtypes, event.input_formats
@@ -275,11 +300,13 @@ def native_call_signature_match(binding: Mapping[str, Any], event: Event) -> boo
     )
     if in_status == "mismatch" or out_status == "mismatch":
         return False
+    if len(out_shapes) != len(out_dtypes):
+        return False
     if in_status != "ok" or out_status != "ok":
         return None
 
-    typed = binding.get("typed") or {}
-    attrs = typed.get("attrs") if isinstance(typed.get("attrs"), Mapping) else {}
+    typed = cast(Mapping[str, object], binding.get("typed")) or {}
+    attrs = cast(Mapping[str, object], typed.get("attrs")) if _is_mapping(typed.get("attrs")) else {}
     parsed_shapes = _parse_declared_shapes(typed.get("shapes"))
     if parsed_shapes is None:
         return False
@@ -323,7 +350,7 @@ def native_call_signature_match(binding: Mapping[str, Any], event: Event) -> boo
         unresolved_order = True
 
     explicit_out_dtypes = typed.get("output_dtypes")
-    if isinstance(explicit_out_dtypes, (list, tuple)):
+    if _is_list_or_tuple(explicit_out_dtypes):
         normed_out = [_norm_dtype(raw) for raw in explicit_out_dtypes]
         if not normed_out or any(dt is None for dt in normed_out):
             return None
@@ -333,22 +360,22 @@ def native_call_signature_match(binding: Mapping[str, Any], event: Event) -> boo
         target_out = declared_out_dtype or declared_dtype
         if target_out is not None:
             checked_out = (
-                tuple(dt for s, dt in zip(out_shapes, out_dtypes, strict=False) if s != ())
+                tuple(dt for s, dt in zip(out_shapes, out_dtypes, strict=True) if s != ())
                 if is_attention_abi
                 else out_dtypes
             )
             if out_dtypes[0] != target_out or any(dt != target_out for dt in checked_out):
                 return False
 
-    if isinstance(typed.get("input_formats"), (list, tuple)):
+    if _is_list_or_tuple(typed.get("input_formats")):
         if not in_formats:
             return None
-        if in_formats != tuple(str(x).strip().upper() for x in typed["input_formats"]):
+        if in_formats != tuple(str(x).strip().upper() for x in cast(Iterable[object], typed["input_formats"])):
             return False
-    if isinstance(typed.get("output_formats"), (list, tuple)):
+    if _is_list_or_tuple(typed.get("output_formats")):
         if not out_formats:
             return None
-        if out_formats != tuple(str(x).strip().upper() for x in typed["output_formats"]):
+        if out_formats != tuple(str(x).strip().upper() for x in cast(Iterable[object], typed["output_formats"])):
             return False
     layout = str(typed.get("layout") or "").strip().lower()
     if layout:
@@ -367,21 +394,24 @@ def native_call_signature_match(binding: Mapping[str, Any], event: Event) -> boo
 __all__ = ["event_signature", "native_call_signature_match", "parse_paired_lanes"]
 
 
-def _counter_leq(left: Counter[Any], right: Counter[Any]) -> bool:
+_CounterKey = TypeVar("_CounterKey", bound=Hashable)
+
+
+def _counter_leq(left: Counter[_CounterKey], right: Counter[_CounterKey]) -> bool:
     return all(left[key] <= right[key] for key in left)
 
 
-def _as_shape_tuple(value: Any) -> tuple[int, ...] | None:
+def _as_shape_tuple(value: object) -> tuple[int, ...] | None:
     if (
-        isinstance(value, (list, tuple))
+        _is_list_or_tuple(value)
         and value
         and all(isinstance(v, int) and not isinstance(v, bool) for v in value)
     ):
-        return tuple(value)
+        return cast(tuple[int, ...], tuple(value))
     return None
 
 
-def _lookup_dtype(typed: Mapping[str, Any], attrs: Mapping[str, Any], *keys: str) -> str | None:
+def _lookup_dtype(typed: Mapping[str, object], attrs: Mapping[str, object], *keys: str) -> str | None:
     for key in keys:
         raw = typed.get(key)
         if raw is None:
@@ -392,7 +422,7 @@ def _lookup_dtype(typed: Mapping[str, Any], attrs: Mapping[str, Any], *keys: str
 
 
 def _parse_declared_shapes(
-    shapes_field: Any,
+    shapes_field: object,
 ) -> tuple[
     dict[str, tuple[int, ...]],
     dict[str, tuple[int, ...]],
@@ -400,7 +430,7 @@ def _parse_declared_shapes(
     tuple[tuple[int, ...], ...] | None,
     tuple[tuple[int, ...], ...] | None,
 ] | None:
-    if not isinstance(shapes_field, Mapping) or not shapes_field:
+    if not _is_mapping(shapes_field) or not shapes_field:
         return None
     coarse: dict[str, tuple[int, ...]] = {}
     in_roles: dict[str, tuple[int, ...]] = {}
@@ -409,7 +439,7 @@ def _parse_declared_shapes(
     exp_out: tuple[tuple[int, ...], ...] | None = None
     for raw_key, raw_val in shapes_field.items():
         key = str(raw_key).strip().lower()
-        if key in {"inputs", "outputs"} and isinstance(raw_val, (list, tuple)):
+        if key in {"inputs", "outputs"} and _is_list_or_tuple(raw_val):
             parsed_seq = [_as_shape_tuple(item) for item in raw_val]
             if parsed_seq and all(item is not None for item in parsed_seq):
                 seq = tuple(item for item in parsed_seq if item is not None)
@@ -430,14 +460,18 @@ def _parse_declared_shapes(
 
 
 def _role_order_established(
-    roles: Mapping[str, Any], order_map: Mapping[str, int]
+    roles: Mapping[str, object], order_map: Mapping[str, int]
 ) -> list[str] | None:
     if any(k not in order_map for k in roles):
         return None
     ranks = [order_map[k] for k in roles]
     if len(set(ranks)) != len(ranks):
         return None
-    return sorted(roles, key=lambda k: order_map[k])
+
+    def role_rank(role: str) -> int:
+        return order_map[role]
+
+    return sorted(roles, key=role_rank)
 
 
 def _align_ordered_specs(
@@ -450,7 +484,7 @@ def _align_ordered_specs(
     if len(obs_pairs) != len(ordered_specs):
         return 0
     verdict = 2
-    for (obs_shape, obs_dt), (shape, exp_dt, is_tail) in zip(obs_pairs, ordered_specs, strict=False):
+    for (obs_shape, obs_dt), (shape, exp_dt, is_tail) in zip(obs_pairs, ordered_specs, strict=True):
         shape_ok = (
             len(obs_shape) == len(shape) + 1 and obs_shape[1:] == shape
             if is_tail
@@ -469,8 +503,8 @@ def _align_ordered_specs(
 
 def _match_input_dtypes(
     *,
-    typed: Mapping[str, Any],
-    attrs: Mapping[str, Any],
+    typed: Mapping[str, object],
+    attrs: Mapping[str, object],
     input_roles: Mapping[str, tuple[int, ...]],
     explicit_inputs: tuple[tuple[int, ...], ...] | None,
     in_shapes: tuple[tuple[int, ...], ...],
@@ -480,8 +514,10 @@ def _match_input_dtypes(
     is_attention_abi: bool,
     is_quantize_family: bool = False,
 ) -> bool | None:
+    if len(in_shapes) != len(in_dtypes):
+        return False
     explicit_in_dtypes = typed.get("input_dtypes")
-    if isinstance(explicit_in_dtypes, (list, tuple)):
+    if _is_list_or_tuple(explicit_in_dtypes):
         normed_in = [_norm_dtype(raw) for raw in explicit_in_dtypes]
         if not normed_in or any(dt is None for dt in normed_in):
             return None
@@ -507,7 +543,7 @@ def _match_input_dtypes(
             checked_in = (
                 tuple(
                     dt
-                    for s, dt in zip(in_shapes, in_dtypes, strict=False)
+                    for s, dt in zip(in_shapes, in_dtypes, strict=True)
                     if dt not in (_ATTENTION_AUX_DTYPES - allowed_pos) and s != ()
                 )
                 if is_attention_abi
@@ -555,7 +591,7 @@ def _match_input_dtypes(
     aux_skip = _ATTENTION_AUX_DTYPES - declared_dt_set
     obs_seq = tuple(
         (s, dt)
-        for s, dt in zip(in_shapes, in_dtypes, strict=False)
+        for s, dt in zip(in_shapes, in_dtypes, strict=True)
         if not (is_attention_abi and s not in untyped_aux_shapes and (dt in aux_skip or s == ()))
     )
     if input_roles.keys() & _PARTIAL_CACHE_ROLES:
@@ -573,7 +609,7 @@ def _match_input_dtypes(
         score = _align_ordered_specs(obs_seq, ordered_specs, ignore_dtype=False)
         return True if score == 2 else (None if score == 1 else False)
 
-    obs_pairs = Counter(obs_seq)
+    obs_pairs: Counter[tuple[tuple[int, ...], str | None]] = Counter(obs_seq)
     typed_pairs = Counter(
         (shape, role_dtypes[k]) for k, shape in input_roles.items() if role_dtypes[k] is not None
     )
@@ -609,11 +645,11 @@ CAUSAL_CONV_KERNEL_WIDTHS = {2, 3, 4}
 CAUSAL_CONV_SPECULATIVE_WIDTH = 4
 
 
-def _mx_quant_contract(row):
+def _mx_quant_contract(row: TensorCapture) -> ObservedContract | None:
     native = native_tensor_contract(row)
     if native is None:
         return None
-    inputs, outputs = native[2:]
+    _, _, inputs, outputs = native
     residual = row.kind == "AddRmsNormDynamicMxQuant"
     if len(inputs) != (3 if residual else 1) or len(outputs) not in (
         {3, 4} if residual else {2}
@@ -643,12 +679,12 @@ def _mx_quant_contract(row):
     return row.kind, shape, dtype, outputs[0][1], outputs[scale_index][0], "fp8_e8m0"
 
 
-def _moe_init_routing_contract(row):
+def _moe_init_routing_contract(row: TensorCapture) -> ObservedContract | None:
     """Verified BF16/INT32-to-E4M3/E8M0 local-expert routing signature."""
     native = native_tensor_contract(row)
     if native is None:
         return None
-    inputs, outputs = native[2:]
+    _, _, inputs, outputs = native
     if len(inputs) != MOE_INIT_INPUT_SLOTS or len(outputs) != MOE_INIT_OUTPUT_SLOTS:
         return None
     query, ids = inputs
@@ -665,7 +701,7 @@ def _moe_init_routing_contract(row):
     if (outputs[0] != ((rows, width), "fp8_e4m3", "ND")
             or outputs[1] != ((rows,), "int32", "ND")
             or len(experts) != 1 or experts[0] <= 0
-            or outputs[2][1:] != ("int64", "ND")
+            or _slot_dtype_layout(outputs[2]) != ("int64", "ND")
             or outputs[3] != ((rows, width // MOE_INIT_SCALE_GROUP),
                               "fp8_e8m0", "ND")):
         return None
@@ -675,7 +711,7 @@ def _moe_init_routing_contract(row):
     )
 
 
-def _native_causal_conv(row):
+def _native_causal_conv(row: TensorCapture) -> ObservedContract | None:
     native = native_tensor_contract(row)
     if native is None or len(native[2]) != 8:
         return None
@@ -684,12 +720,13 @@ def _native_causal_conv(row):
     if (len(x[0]) not in {2, 3} or min(x[0]) <= 0 or x[1] not in {"bf16", "fp16"}
             or x[2] != "ND" or len(weight[0]) != 2 or weight[0][-1] != x[0][-1]
             or weight[0][0] not in CAUSAL_CONV_KERNEL_WIDTHS
-            or weight[1:] != x[1:] or len(state[0]) != 3 or state[0][-1] != x[0][-1]
-            or state[1:] != x[1:] or native[3] != (state, x)
-            or bias not in {empty, ((x[0][-1],), *x[1:])}):
+            or _slot_dtype_layout(weight) != _slot_dtype_layout(x)
+            or len(state[0]) != 3 or state[0][-1] != x[0][-1]
+            or _slot_dtype_layout(state) != _slot_dtype_layout(x) or native[3] != (state, x)
+            or bias not in {empty, ((x[0][-1],), *_slot_dtype_layout(x))}):
         return None
     if len(x[0]) == 2:
-        if len(starts[0]) != 1 or starts[1:] != ("int32", "ND"):
+        if len(starts[0]) != 1 or _slot_dtype_layout(starts) != ("int32", "ND"):
             return None
         batch = starts[0][0] - 1
     else:
@@ -709,7 +746,7 @@ def _native_causal_conv(row):
     return native
 
 
-def _gdn_gating_contract(row):
+def _gdn_gating_contract(row: TensorCapture) -> ObservedContract | None:
     native = native_tensor_contract(row)
     if native is None or len(native[2]) not in {3, 4} or len(native[3]) != 2:
         return None
@@ -725,7 +762,7 @@ def _gdn_gating_contract(row):
     return ("gdn_gating", a[0], native[2], native[3])
 
 
-def observed_contract(row):
+def observed_contract(row: TensorCapture) -> ObservedContract | None:
     if row.kind in MOE_INIT_NATIVE_TYPES:
         return _moe_init_routing_contract(row)
     if row.kind in MATRIX_BODY_TYPES:
@@ -745,11 +782,11 @@ def observed_contract(row):
     inputs, outputs = row.input_shapes, row.output_shapes
     if not inputs or not outputs:
         return None
-    if len(row.input_dtypes) < len(inputs) or len(row.output_dtypes) < len(outputs):
+    if len(row.input_dtypes) != len(inputs) or len(row.output_dtypes) != len(outputs):
         return None
     if any(shape and dtype in {"", "N/A", "NULL", "DT_UNDEFINED"}
            for shapes, dtypes in ((inputs, row.input_dtypes), (outputs, row.output_dtypes))
-           for shape, dtype in zip(shapes, dtypes, strict=False)):
+           for shape, dtype in zip(shapes, dtypes, strict=True)):
         return None
     if row.kind in GDN_NATIVE_TYPES:
         return (row.kind, inputs, outputs, tuple(DTYPES.get(d, d) for d in row.input_dtypes),
@@ -768,7 +805,8 @@ def observed_contract(row):
         if len(inputs) < 2 or len(inputs[0]) != 2 or len(outputs) != 1 or len(outputs[0]) != 2:
             return None
         dtypes = tuple(DTYPES.get(value) for value in (*row.input_dtypes[:2], row.output_dtypes[0]))
-        if None in dtypes:
+        matrix_dtypes = cast(tuple[str | None, str | None, str | None], dtypes)
+        if None in matrix_dtypes:
             return None
         m, k = inputs[0]
         om, n = outputs[0]
@@ -783,19 +821,19 @@ def observed_contract(row):
             if (inputs[2] != (n,) or formats[2:] != ("ND",)
                     or bias_dtype is None):
                 return None
-            return ("matrix_bias", (m, n, k), *dtypes, inputs[2], bias_dtype)
+            return ("matrix_bias", (m, n, k), *matrix_dtypes, inputs[2], bias_dtype)
         scale = (), ""
-        return ("matrix", (m, n, k), *dtypes, *scale)
+        return ("matrix", (m, n, k), *matrix_dtypes, *scale)
     if row.kind == "fused_gdn_gating_kernel":
         return _gdn_gating_contract(row)
     if (row.kind == "Slice" and len(inputs[0]) in {2, 3}
             and len(outputs) == 1 and len(outputs[0]) == len(inputs[0])):
         # Captured geometry does not include index tensor values or source offsets.
         # Preserve rank so an equivalent-element view cannot become an exact match.
-        if any(out <= 0 or out > source for source, out in zip(inputs[0], outputs[0], strict=False)):
+        if any(out <= 0 or out > source for source, out in zip(inputs[0], outputs[0], strict=True)):
             return None
-        dtypes = DTYPES.get(row.input_dtypes[0]), DTYPES.get(row.output_dtypes[0])
-        return None if None in dtypes else ("slice_copy", inputs[0], outputs[0], *dtypes)
+        slice_dtypes = DTYPES.get(row.input_dtypes[0]), DTYPES.get(row.output_dtypes[0])
+        return None if None in slice_dtypes else ("slice_copy", inputs[0], outputs[0], *slice_dtypes)
     if row.kind in {"RmsNorm", "AddRmsNorm"}:
         residual = row.kind == "AddRmsNorm"
         base_inputs = 2 if residual else 1
@@ -835,13 +873,16 @@ def observed_contract(row):
     return None
 
 
-def observed_contract_diagnostic(row):
+def observed_contract_diagnostic(row: TensorCapture) -> ContractDiagnostic | None:
     """Explain evidence/support gaps without guessing a declaration or occurrence."""
-    missing, unparsed = [], []
-    event = getattr(row, "event", None)
-    for field in ("input_shapes", "output_shapes"):
-        if not getattr(row, field):
-            raw = str(getattr(event, field, "")).strip().strip('"')
+    missing: list[str] = []
+    unparsed: list[str] = []
+    event = _optional_capture_field(row, "event", None)
+    for direction in ("input", "output"):
+        shapes = row.input_shapes if direction == "input" else row.output_shapes
+        if not shapes:
+            field = f"{direction}_shapes"
+            raw = str(_optional_capture_field(event, field, "")).strip().strip('"')
             (missing if raw in _ABSENT else unparsed).append(field)
     if unparsed:
         return {
@@ -862,17 +903,17 @@ def observed_contract_diagnostic(row):
     if row.kind in ATTENTION_CACHE_TYPES:
         return attention_contract_diagnostic(row)
     for direction in ("input", "output"):
-        shapes = getattr(row, f"{direction}_shapes") or ()
-        dtypes = getattr(row, f"{direction}_dtypes")
-        if len(dtypes) < len(shapes) or any(
-                shape and dtype in _ABSENT for shape, dtype in zip(shapes, dtypes, strict=False)):
+        shapes = (row.input_shapes if direction == "input" else row.output_shapes) or ()
+        dtypes = row.input_dtypes if direction == "input" else row.output_dtypes
+        if len(dtypes) != len(shapes) or any(
+                shape and dtype in _ABSENT for shape, dtype in zip(shapes, dtypes, strict=True)):
             missing.append(f"{direction}_dtypes")
         if row.kind in MATRIX_TYPES | SWIGLU_TYPES | {
             "RmsNorm", "AddRmsNorm", "Relu", "DynamicMxQuant", "AddRmsNormDynamicMxQuant",
         }:
-            formats = getattr(row, f"{direction}_formats")
-            if len(formats) < len(shapes) or any(
-                    shape and layout in _ABSENT for shape, layout in zip(shapes, formats, strict=False)):
+            formats = row.input_formats if direction == "input" else row.output_formats
+            if len(formats) != len(shapes) or any(
+                    shape and layout in _ABSENT for shape, layout in zip(shapes, formats, strict=True)):
                 missing.append(f"{direction}_formats")
     if missing:
         return {
@@ -900,7 +941,7 @@ def observed_contract_diagnostic(row):
     }
 
 
-def observed_contract_scope(row):
+def observed_contract_scope(row: TensorCapture) -> dict[str, object] | None:
     """Expose the comparison boundary independently of successful attribution."""
     if row.kind in MATRIX_BODY_TYPES:
         return matrix_contract_scope(row)

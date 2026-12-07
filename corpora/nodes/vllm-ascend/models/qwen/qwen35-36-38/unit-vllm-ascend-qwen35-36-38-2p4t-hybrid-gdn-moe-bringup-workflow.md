@@ -25,7 +25,7 @@ provenance:
   source_locator: vllm-project/vllm-ascend@175ef4d49c2072f9233619636f0309f4f88b4e2c:docs/source/tutorials/models/Qwen3.8-2.4T-A95B.md
   source_type: model_deployment_tutorial
   supersedes: []
-revision: 1
+revision: 2
 schema: mindie-graded-unit/1
 tier: L3
 title: Qwen3.5 (Dense/397B-A17B), Qwen3.6 (35B-A3B), and Qwen3.8-2.4T-A95B ultra-scale
@@ -45,7 +45,7 @@ triggers:
   - qwen3_5_mtp
   - patch_qwen3_5
   - safetensors-load-strategy
-  - HCCL_BUFFSIZE_EP
+  - HCCL_BUFFSIZE
 ---
 # Qwen3.5 (Dense/397B-A17B), Qwen3.6 (35B-A3B), and Qwen3.8-2.4T-A95B ultra-scale hybrid GDN+MoE workflow
 
@@ -56,9 +56,9 @@ Use this workflow when bringing up and deploying the `Qwen3.5` (`Qwen3.5-27B`, `
 ## Stage 1 — Lazy Safetensors loading and HCCL EP buffer sizing for multi-TiB checkpoints
 
 1. **Prevent host I/O and RAM exhaustion on `Qwen3.8-2.4T-A95B-w8a8` (`2.33 TiB`) / `BF16` (`4.89 TB`):**
-   - Deploy `Qwen3.8-2.4T-A95B-w8a8` across **4 x Atlas 800 A3 (`64G x 16`) nodes** with topology `DP4 / TP16 / EP64` (`--data-parallel-size 4 -- data-parallel-size-local 1 --tensor-parallel-size 16 --enable-expert-parallel`).
+   - Deploy `Qwen3.8-2.4T-A95B-w8a8` across **4 x Atlas 800 A3 (`64G x 16`) nodes** with topology `DP4 / TP16 / EP64` (`--data-parallel-size 4 --data-parallel-size-local 1 --tensor-parallel-size 16 --enable-expert-parallel`).
    - Always pass `--safetensors-load-strategy lazy` so each rank mmaps and materializes only its own TP/EP shard instead of prefetching 2.33 TiB across shared storage.
-   - Set extended startup and execution timeouts: `VLLM_ENGINE_READY_TIMEOUT_S=7200`, `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000`, `HCCL_BUFFSIZE=1024`, `HCCL_BUFFSIZE_EP=2048`, `HCCL_INTRA_PCIE_ENABLE=1`, `HCCL_INTRA_ROCE_ENABLE=0`, `HCCL_OP_EXPANSION_MODE="AIV"`, and `VLLM_ASCEND_ENABLE_FUSED_MC2=1`.
+   - Set extended startup and execution timeouts: `VLLM_ENGINE_READY_TIMEOUT_S=7200`, `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000`, `HCCL_BUFFSIZE=1024` (or per-group `hccl_config['hccl_buffer_size']`; only set vendor-recipe `HCCL_BUFFSIZE_EP` when verified by the specific runtime build), `HCCL_INTRA_PCIE_ENABLE=1`, `HCCL_INTRA_ROCE_ENABLE=0`, and `HCCL_OP_EXPANSION_MODE="AIV"`. Configure fused MC2 via `--additional-config '{"enable_fused_mc2": 1}'` (see Stage 3).
 
 ## Stage 2 — Wire hybrid GatedDeltaNet + Full-Attention caches and `patch_qwen3_5.py`
 

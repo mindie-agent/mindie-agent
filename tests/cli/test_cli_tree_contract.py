@@ -22,7 +22,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import time
@@ -33,11 +32,10 @@ from typing import Any
 import pytest
 import yaml
 from mindie_agent.cli.main import _CANONICAL_ALIAS_MAP, SUBCOMMAND_ROUTES, main
-from mindie_agent.core.artifacts import RunArtifactRef, register_run_artifact
-from mindie_agent.exp.api import ExperimentFingerprint, LoadedNativeLib, TrialMeasurement
-from mindie_agent.exp.ledger import ExperimentLedger
 from mindie_agent.knowledge.api import UNIT_SCHEMA_VERSION
 from mindie_agent.knowledge.snapshot import build_snapshot, write_snapshot
+
+from .test_workflows import _seed_supported_experiment
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_SFA_DIR = REPO_ROOT / "tests" / "profiler" / "fixtures" / "r64_sfa_service"
@@ -191,11 +189,8 @@ def test_g1_recursive_cli_tree_help_fast_zero_gate_and_zero_writes(
         ("profiler", "capture", "http"),
         ("profiler", "profile"),
         ("profiler", "bench", "abi"),
-        ("profiler", "bench", "diff"),
         ("profiler", "aclgraph", "sq-budget"),
-        ("profiler", "memory", "weights"),
         ("profiler", "inspect-op-abi"),
-        ("profiler", "repro-op"),
         ("profiler", "doctor"),
         ("profiler", "version"),
         ("remote", "read"),
@@ -256,11 +251,9 @@ def test_g1_recursive_leaf_schema_unified_zero_io_and_leaf_specific(
         ("sim", "onboard-operator", "generate-cliff-plan"),
         ("profiler", "analyze"),
         ("profiler", "aclgraph", "sq-budget"),
-        ("profiler", "memory", "weights"),
         ("profiler", "capture", "http"),
         ("profiler", "bench", "abi"),
         ("profiler", "inspect-op-abi"),
-        ("profiler", "repro-op"),
         ("profiler", "sql"),
         ("profiler", "compare"),
         ("profiler", "doctor"),
@@ -331,7 +324,6 @@ def test_root_schema_lists_all_canonical_routes(
 @pytest.mark.parametrize(
     "argv",
     [
-        ["profiler", "memory", "/tmp", "--json"],  # RT-LIVE-017
         ["profiler", "capture", "--warmup-s", "notanumber", "--json"],
         ["profiler", "analyze", "--step-window", "--json"],
         ["profiler", "aclgraph", "sq-budget", "--op_count", "2400", "--json"],
@@ -475,58 +467,7 @@ def test_g1_aliases_uninstall_difflib_suggestions_dbg_text_kb_and_consent_hint(
     )
 
     # 5. P0-6: `exp promote-to-kb` consent denied remediation uses `mindie sharing allow-root <ws_root>`.
-    data_home = tmp_path / "exp_data"
-    db_path = data_home / "exp-ledger.sqlite3"
-    ledger = ExperimentLedger(db_path=db_path, data_home=data_home)
-    ledger.init_campaign(
-        "c-p06",
-        goal="cut tpot",
-        metric_name="tpot_ms",
-        direction="minimize",
-        min_speedup_ratio=1.05,
-        noise_margin=0.01,
-    )
-    fp = ExperimentFingerprint(
-        source_digest="sha256:" + "a" * 64,
-        git_head="b" * 40,
-        dirty=False,
-        config_key="k=1",
-        loaded_so_sha256=(LoadedNativeLib(path="/lib/a.so", sha256="c" * 64),),
-    )
-    trials = (
-        TrialMeasurement(round_index=1, order="AB", baseline_metric=20.0, candidate_metric=16.0, card_seconds=4.0),
-        TrialMeasurement(round_index=2, order="BA", baseline_metric=20.2, candidate_metric=16.1, card_seconds=4.0),
-        TrialMeasurement(round_index=3, order="AB", baseline_metric=19.9, candidate_metric=15.9, card_seconds=4.0),
-    )
-    rec = ledger.record_experiment(
-        "c-p06",
-        exp_id="exp-p06",
-        hypothesis="Enable fused kernel to cut decode TPOT",
-        fingerprint=fp,
-        trials=trials,
-        conditions={"soc": ["Ascend910_93"], "cann": ">=8.0"},
-        compile_ok=True,
-        oracle_passed=True,
-        generalization_ok=True,
-    )
-    assert rec.record.gate_verdict.distill_ready is True
-    art = tmp_path / "a.json"
-    art_bytes = b"{}\n"
-    art.write_bytes(art_bytes)
-    register_run_artifact(
-        "exp-p06",
-        RunArtifactRef(
-            "profiler_pr_ab",
-            "mindie-bench-pr-ab/1",
-            str(art),
-            hashlib.sha256(art_bytes).hexdigest(),
-            "2026-11-30T00:00:00Z",
-            "exp-p06",
-        ),
-        campaign_id="c-p06",
-        data_home=data_home,
-    )
-    ws_dir = tmp_path / "ws_p06"
+    data_home, db_path, _, ws_dir = _seed_supported_experiment(tmp_path, campaign_id="c-p06", exp_id="exp-p06")
     ws_dir.mkdir()
     cfg_dir = tmp_path / "cfg_p06"
     cfg_dir.mkdir()

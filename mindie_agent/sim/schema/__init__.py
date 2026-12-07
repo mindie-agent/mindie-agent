@@ -13,3 +13,5 @@
 [Timeouts & Locks] No waits or locks.
 [Side-Effect Policy] No I/O.
 """
+
+from .overrides import Override as Override

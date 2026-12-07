@@ -27,8 +27,6 @@
 
 from __future__ import annotations
 
-import fnmatch
-import posixpath
 from typing import Any
 
 from mindie_agent.core.api import (
@@ -46,6 +44,12 @@ from mindie_agent.remote.api import (
     RemoteError,
     RemoteGlobRequest,
     RemoteGrepRequest,
+)
+from mindie_agent.remote.artifact_stream import (
+    DEFAULT_SENSITIVE_PATTERNS as DEFAULT_SENSITIVE_PATTERNS,
+)
+from mindie_agent.remote.artifact_stream import (
+    is_sensitive_rel_path as is_sensitive_rel_path,
 )
 from mindie_agent.remote.ops_files import (
     ensure_rpc_pool,
@@ -65,40 +69,6 @@ __all__ = (
     "remote_glob",
     "remote_grep",
 )
-
-DEFAULT_SENSITIVE_PATTERNS: tuple[str, ...] = (
-    ".env",
-    ".env.*",
-    "*.pem",
-    "*.key",
-    "id_rsa",
-    "id_rsa.*",
-    "id_ed25519",
-    "id_ed25519.*",
-    ".aws",
-    ".aws/**",
-    ".gcp",
-    ".gcp/**",
-    "credentials.json",
-    ".netrc",
-)
-
-
-def is_sensitive_rel_path(rel_path: str) -> bool:
-    """Return True if a POSIX relative path matches default credential/key exclusion rules."""
-    norm = rel_path.lstrip("/")
-    parts = norm.split("/")
-    if ".aws" in parts or ".gcp" in parts:
-        return True
-    name = posixpath.basename(norm)
-    for pat in DEFAULT_SENSITIVE_PATTERNS:
-        if pat.endswith("/**"):
-            if pat[:-3] in parts:
-                return True
-        elif fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(norm, pat):
-            return True
-    return False
-
 
 def remote_glob(
     req: RemoteGlobRequest,
@@ -187,7 +157,7 @@ def remote_grep(
     deadline: Deadline | None = None,
     cancel_token: CancellationToken | None = None,
 ) -> ToolResult[dict[str, Any]]:
-    """Search with ripgrep and propagate incomplete remote coverage."""
+    """Search with ripgrep or Python regex and propagate incomplete coverage."""
     budget = deadline if deadline is not None else Deadline.from_timeout(90.0)
     with start_span("remote.grep") as span:
         op_id = span.op_id
@@ -243,9 +213,11 @@ def remote_grep(
         res = dict(resp.result)
         res["target_key"] = endpoint_key_for_target(spec)
         if res.get("incomplete"):
-            rg_rc = res.get("rg_exit_code")
-            stderr_diag = str(res.get("stderr") or "").strip()
-            detail = stderr_diag or f"rg exited with code {rg_rc}"
+            engine = res["engine"]
+            detail = (
+                str(res.get("stderr") or "").strip() or f"rg exited with code {res['rg_exit_code']}"
+                if engine == "rg" else str(res["coverage_errors"][0]["error"])
+            )
             return ToolResult(
                 outcome=OutcomeState.FAILED,
                 op_id=op_id,
@@ -254,13 +226,13 @@ def remote_grep(
                 is_error=True,
                 exit_code=ExitCode.RUNTIME_ERROR,
                 error_code="remote_grep_incomplete",
-                message=f"Remote grep incomplete (rg exit {rg_rc}): {detail}",
+                message=f"Remote grep incomplete ({engine}): {detail}",
                 reportable=False,
                 effect_state=EffectState.FAILED,
                 degraded=True,
                 degraded_reasons=(
                     DegradedReason(
-                        code="rg_search_incomplete",
+                        code=f"{engine}_search_incomplete",
                         component="remote.ops_search",
                         fallback_used="partial_results",
                         original_error=detail[:512],

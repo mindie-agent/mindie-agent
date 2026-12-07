@@ -41,14 +41,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from contextlib import ExitStack
+from dataclasses import dataclass, field
 from heapq import merge
 from itertools import pairwise
 from struct import Struct
 from tempfile import TemporaryFile
-
-from dataclasses import dataclass, field
-from typing import Sequence
 
 from .classify import ALL_BLOCKS, EVENT_BLOCKS
 
@@ -111,7 +110,7 @@ def subtract_length(intervals: Sequence[Interval], cover: Sequence[Interval]) ->
 def _gaps(merged: Sequence[Interval]) -> list[int]:
     return [
         right[0] - left[1]
-        for left, right in zip(merged[:-1], merged[1:])
+        for left, right in pairwise(merged)
         if right[0] > left[1]
     ]
 
@@ -204,14 +203,15 @@ class _IntervalUnion:
         if self.pending:
             previous_left, previous_right = self.pending[-1]
             if previous_left <= left <= previous_right:
-                self.pending[-1] = previous_left, max(previous_right, right)
+                if right > previous_right:
+                    self.pending[-1] = previous_left, right
                 return
         self.pending.append((left, right))
         if len(self.pending) >= _RUN_SIZE:
             self.pending = merge_intervals(self.pending)
             if len(self.pending) >= _RUN_SIZE // 2:
                 if self.file is None:
-                    self.file = self.resources.enter_context(TemporaryFile())
+                    self.file = self.resources.enter_context(TemporaryFile())  # noqa: SIM115 - owned by the window's ExitStack
                 data = b"".join(_INTERVAL.pack(*interval) for interval in self.pending)
                 self.file.write(data)
                 self.runs.append((self.pos, len(data)))
@@ -266,7 +266,6 @@ class WindowAccounting:
 
     def __init__(self, window, resources: ExitStack) -> None:
         self.window = window
-        self.all = _IntervalUnion(resources)
         self.comm = _IntervalUnion(resources)
         self.noncomm = _IntervalUnion(resources)
         self.aicpu = _IntervalUnion(resources)
@@ -280,7 +279,7 @@ class WindowAccounting:
         self.streams: set[str] = set()
         self.first_ns = self.last_ns = None
 
-    def add(self, event) -> None:
+    def add(self, event) -> tuple[int, bool] | None:
         clipped = event.clipped(self.window.start_ns, self.window.end_ns)
         if clipped is None:
             return
@@ -288,18 +287,20 @@ class WindowAccounting:
         duration = right - left
         self.event_count += 1
         self.activity_sum_ns += duration
-        self.all.add(left, right)
         if event.stream_id:
             self.streams.add(str(event.stream_id))
-        self.first_ns = left if self.first_ns is None else min(self.first_ns, left)
-        self.last_ns = right if self.last_ns is None else max(self.last_ns, right)
+        if self.first_ns is None or left < self.first_ns:
+            self.first_ns = left
+        if self.last_ns is None or right > self.last_ns:
+            self.last_ns = right
         block = event.block if event.block in self.block_intervals else "Unclassified"
         self.block_intervals[block].add(left, right)
         self.block_duration[block] += duration
         self.block_events[block] += 1
         if event.in_ffn_pattern:
             self.model_ffn_pattern_ns += duration
-        if event.complete_in(self.window.start_ns, self.window.end_ns):
+        complete = left == event.start_ns and right == event.end_ns
+        if complete:
             self.complete_count += 1
         else:
             self.clipped_count += 1
@@ -307,6 +308,7 @@ class WindowAccounting:
         (self.comm if event.is_comm else self.noncomm).add(left, right)
         self.aicpu_events += event.is_aicpu
         (self.aicpu if event.is_aicpu else self.non_aicpu).add(left, right)
+        return duration, complete
 
     def finish(self, *, request_wall_ns=None, host_dispatch_gap_ns=None) -> Accounting:
         base = Accounting(
@@ -329,7 +331,17 @@ class WindowAccounting:
         if not self.event_count or self.first_ns is None or self.last_ns is None:
             return base
 
-        busy_union_ns = self.all.length()
+        ordered = merge(self.comm.intervals(), self.noncomm.intervals())
+        left, right = next(ordered)
+        busy_union_ns = largest_bubble_ns = 0
+        for start, end in ordered:
+            if start > right:
+                busy_union_ns += right - left
+                largest_bubble_ns = max(largest_bubble_ns, start - right)
+                left, right = start, end
+            elif end > right:
+                right = end
+        busy_union_ns += right - left
         observed_span_ns = max(0, self.last_ns - self.first_ns)
         uncovered_ns = max(0, observed_span_ns - busy_union_ns)
         exposed_comm_ns = self.comm.exposed(self.noncomm)
@@ -365,7 +377,7 @@ class WindowAccounting:
         base.coverage_ratio = (
             round(observed_span_ns / self.window.span_ns, 6) if self.window.span_ns > 0 else None
         )
-        base.largest_internal_bubble_ns = max((right[0] - left[1] for left, right in pairwise(self.all.intervals())), default=0)
+        base.largest_internal_bubble_ns = largest_bubble_ns
         base.internal_bubble_total_ns = uncovered_ns
         base.first_event_ns = self.first_ns
         base.last_event_ns = self.last_ns
@@ -418,6 +430,10 @@ class HotspotAccounting:
         else:
             duration = event.duration_ns
             complete = True
+        self.add_occurrence(event, duration, complete)
+
+    def add_occurrence(self, event, duration: int, complete: bool) -> None:
+        """Accumulate an occurrence already clipped by the window accounting."""
         semantic_block = "FFN" if event.in_ffn_pattern else event.block
         key = variant_key(event, semantic_block=semantic_block)
         row = self.groups.get(key)
@@ -451,7 +467,8 @@ class HotspotAccounting:
         row["count"] += 1
         if complete:
             row["complete_count"] += 1
-            row["duration_max"] = max(row["duration_max"] or 0, duration)
+            if row["duration_max"] is None or duration > row["duration_max"]:
+                row["duration_max"] = duration
             if self.group_limit is None or len(row["durations"]) < 128:
                 row["durations"].append(duration)
         else:

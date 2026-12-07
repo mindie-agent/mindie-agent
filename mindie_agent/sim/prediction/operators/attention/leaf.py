@@ -10,12 +10,21 @@
 
 """Typed dense FIA and quantized GQA execution."""
 
-from collections import Counter
-from dataclasses import dataclass
-from math import prod
-from typing import cast
+from __future__ import annotations
 
+from collections import Counter, defaultdict
+from collections.abc import Iterable
+from dataclasses import dataclass, replace
+from itertools import groupby, pairwise
+from math import ceil, gcd, isfinite, lcm, log2, prod
+from typing import Protocol, runtime_checkable
+
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.contracts.abi_registry.cann_attention_mla import (
+    TEMPLATES as CANN_ATTENTION_TEMPLATES,
+)
 from mindie_agent.sim.ir import ResolvedHardwareEnv
+from mindie_agent.sim.ir.bindings import PortName
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -32,22 +41,510 @@ from mindie_agent.sim.ir.leaf_program import (
     LeafStageSpec,
     LowerBoundFloor,
     MemoryFootprintDelta,
+    PipeCapTerm,
+    PipeName,
+    PipePlacement,
     ResourceWorkTerms,
     SyncEdge,
+    TileWaveSpec,
+    WavePhaseSpec,
 )
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
-from mindie_agent.sim.schema.common import dtype_bytes
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
+from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError, dtype_bytes
+from mindie_agent.sim.schema.datapath import SourceRef
+
+from ..matrix.dense_leaf import fixpipe_transfer_rate
+from ..sharedkv.leaf import resolve_arch22_fia_gqa_tiling, resolve_arch35_fia_gqa_tiling
+
+
+def gqa_l0c_to_ub_legal(
+    *, tile_m: int, tile_n: int, output_bits: int, available_ub_bytes: int,
+    split_k: int, paired_mix: bool, inline_gm_post_ops: int,
+) -> bool:
+    """Check NZ2DN alignment, UB capacity, and the MIX publication contract."""
+    return (
+        tile_m > 0 and tile_n > 0 and output_bits > 0
+        and tile_m % 2 == 0 and (tile_m * output_bits) % (32 * 8) == 0
+        and tile_n % 32 == 0
+        and 0 < tile_m * tile_n * output_bits <= available_ub_bytes * 8
+        and split_k == 1
+        and paired_mix
+        and inline_gm_post_ops == 0
+    )
+
+
+FIA_ABI = cann_symbols.FusedInferAttentionScore
+FIA_V3_ABI = next(template.abi_id for template in CANN_ATTENTION_TEMPLATES
+                  if "FusedInferAttentionScoreV3" in template.aliases)
+FIA_ABIS = frozenset({FIA_ABI, FIA_V3_ABI})
+GBSA_ABI = cann_symbols.GenericBlockSparseAttention
+C8_ABI = cann_symbols.KvQuantSparseFlashAttentionV2
+C8_V1_ABI = cann_symbols.KvQuantSparseFlashAttention
+C8_CANN_OPERATOR_ABI = cann_symbols.KvQuantSparseFlashAttentionVllm
+SFA_V1_ABI = cann_symbols.SparseFlashAttention
+NOPE_ABI = cann_symbols.SparseFlashMla
+MINDIE_V1_ABI = "mindie_sd.block_sparse_attention_v1"
+MINDIE_V2_ABI = "mindie_sd.block_sparse_attention_v2"
+MINDIE_V3_ABI = "mindie_sd.block_sparse_attention_v3"
+MINDIE_ABIS = frozenset({MINDIE_V1_ABI, MINDIE_V2_ABI, MINDIE_V3_ABI})
+SUPPORTED_ABIS = frozenset({
+    GBSA_ABI, C8_ABI, C8_V1_ABI, C8_CANN_OPERATOR_ABI, SFA_V1_ABI, NOPE_ABI,
+}) | FIA_ABIS | MINDIE_ABIS
+QUANT_MODE_BF16 = 0
+QUANT_MODE_INT8_C8 = 1
+QUANT_MODE_MINDIE_FP8 = 1
+QUANT_MODE_MXFP4_OCP = 2
+QUANT_MODE_MXFP4_CX = 3
+QUANT_MODE_TQ4 = 3
+QUANT_MODE_FP8_C8 = 5
+QUANT_MODE_MXFP8 = 6
+SUPPORTED_QUANT_MODES = frozenset({
+    QUANT_MODE_BF16, QUANT_MODE_INT8_C8, QUANT_MODE_MXFP4_OCP, QUANT_MODE_TQ4,
+    QUANT_MODE_FP8_C8, QUANT_MODE_MXFP8,
+})
+C8_UPSTREAM_MODES = frozenset({QUANT_MODE_INT8_C8, QUANT_MODE_FP8_C8})
+MINDIE_V3_MODES = frozenset({
+    QUANT_MODE_BF16, QUANT_MODE_MINDIE_FP8, QUANT_MODE_MXFP4_OCP, QUANT_MODE_MXFP4_CX,
+})
+SFA_V1_MODES = frozenset({QUANT_MODE_BF16})
+TOKEN_MAJOR_LAYOUTS = frozenset({"BSH", "BSND", "PA_BLK_BSND", "TND"})
+PAGED_LAYOUTS = frozenset({"PA_BLK_BSND", "PA_BLK_BHSD"})
+KV_LAYOUTS = TOKEN_MAJOR_LAYOUTS | {"BNSD", "PA_BLK_BHSD"}
+RECTANGULAR_SEQUENCE_LAYOUTS = frozenset({"BSND", "BNSD", "BSH", "PA_BLK_BSND"})
+FIA_TILE = 128
+
+
+def unmodeled(code: str, detail: str) -> UnmodeledCapabilityError:
+    return UnmodeledCapabilityError(
+        capability="attention", entry="operators.attention.build", code=code, message=detail,
+        hints=({"schema": "mindie-unmodeled-structure-hint/1", "mechanism": "attention",
+                "required": detail},),
+    )
+
+
+COMPLETE_KV_SPARSE_PREFILL = "complete_kv_sparse_prefill"
+
+
+@runtime_checkable
+class _ContextParallelPlan(Protocol):
+    @property
+    def phase(self) -> str: ...
+
+    @property
+    def case(self) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _AttentionContractFields:
+    query_tokens: int
+    num_heads: int
+    num_kv_heads: int
+    head_dim: int
+    v_head_dim: int
+    selected_tokens: int | None = None
+    sequences: tuple[tuple[int, int], ...] = ()
+    phase: str = "decode"
+    causal: bool = False
+    window_size: int = 0
+    kv_layout: str = "BSH"
+    quant_mode: int = QUANT_MODE_BF16
+    abi: str = FIA_ABI
+    block_size: int = FIA_TILE
+    splits: int = 1
+    return_lse: bool = False
+    batch_size: int = 1
+    shared_prefix: bool = False
+    precompute_scale_addr: bool = False
+    ssmax: bool = False
+    metadata_reuse: bool = False
+    panel_mode: str = "shipping"
+    cp_plan: _ContextParallelPlan | tuple[_ContextParallelPlan, ...] | None = None
+    selection_lists: tuple[tuple[int, ...], ...] = ()
+    fia_template: FiaPanelPlan | None = None
+    kv_tensor_id: str = ""
+    kv_version: int = 0
+    query_block_size: int | None = None
+    dst_type_max: float = 0.0
+    block_table: tuple[tuple[int, ...], ...] = ()
+    sequence_query_spans: tuple[tuple[tuple[int, int], ...], ...] = ()
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class AttentionContract(_AttentionContractFields):
+    """Rank-local Q/K/V and selection geometry before architecture selection.
+
+    Each sequence is (query_count, total_kv_length). Causal queries are
+    end-aligned in that length. An explicit sparse list contains physical
+    byte addresses for one shared KV head, one list per query. For packed
+    KV, L2 reuse requires explicit addresses on a named backing allocation
+    at its declared producer version.
+    """
+
+    def __init__(
+        self,
+        query_tokens: int,
+        num_heads: int,
+        num_kv_heads: int,
+        head_dim: int,
+        v_head_dim: int,
+        selected_tokens: int | None = None,
+        sequences: tuple[tuple[int, int], ...] = (),
+        phase: str = "decode",
+        causal: bool = False,
+        window_size: int = 0,
+        kv_layout: str = "BSH",
+        quant_mode: int = QUANT_MODE_BF16,
+        abi: str = FIA_ABI,
+        block_size: int = FIA_TILE,
+        splits: int = 1,
+        return_lse: bool = False,
+        batch_size: int = 1,
+        shared_prefix: bool = False,
+        precompute_scale_addr: bool = False,
+        ssmax: bool = False,
+        metadata_reuse: bool = False,
+        panel_mode: str = "shipping",
+        cp_plan: _ContextParallelPlan | tuple[_ContextParallelPlan, ...] | None = None,
+        selection_lists: tuple[tuple[int, ...], ...] = (),
+        fia_template: FiaPanelPlan | None = None,
+        kv_tensor_id: str = "",
+        kv_version: int = 0,
+        query_block_size: int | None = None,
+        dst_type_max: float = 0.0,
+        block_table: tuple[tuple[int, ...], ...] | tuple[int, ...] = (),
+        sequence_query_spans: tuple[tuple[tuple[int, int], ...], ...] = (),
+    ) -> None:
+        if any(type(value) is not int or value < 1 for value in (
+            num_heads, num_kv_heads, head_dim, v_head_dim,
+            block_size, splits, batch_size,
+        )):
+            raise ModelingError("attention_positive_integer_geometry_required")
+        if (type(query_tokens) is not int or query_tokens < 0
+                or (not query_tokens and not sequences)):
+            raise ModelingError("attention_positive_integer_geometry_required")
+        if num_heads % num_kv_heads != 0:
+            raise ModelingError("attention_head_group_divisibility_required")
+        if (phase not in {"prefill", "decode"} or kv_layout not in KV_LAYOUTS
+                or window_size < 0 or panel_mode not in {"shipping", "tile_solver_candidate"}):
+            raise ModelingError("attention_phase_layout_window_or_panel_mode_invalid")
+        if abi == MINDIE_V3_ABI:
+            modes = MINDIE_V3_MODES
+        elif abi == SFA_V1_ABI:
+            modes = SFA_V1_MODES
+        elif abi == C8_CANN_OPERATOR_ABI:
+            modes = C8_UPSTREAM_MODES
+        else:
+            modes = SUPPORTED_QUANT_MODES
+        if abi not in SUPPORTED_ABIS or type(quant_mode) is not int or quant_mode not in modes:
+            raise unmodeled("attention_abi_or_quant_mode", f"Bind attention ABI {abi} and quantization {quant_mode}")
+        if (type(kv_version) is not int or kv_version < 0 or not isinstance(kv_tensor_id, str)
+                or (query_block_size is not None
+                    and (type(query_block_size) is not int or query_block_size < 1))
+                or not isfinite(dst_type_max) or dst_type_max < 0):
+            raise ModelingError("attention_invalid_storage_contract")
+        raw_sequences = tuple(tuple(pair) for pair in sequences)
+        rows: tuple[int | tuple[int, ...], ...] = tuple(block_table or ())
+        normalized_table: list[tuple[int, ...]] = []
+        try:
+            if rows and type(rows[0]) is int:
+                flat: list[int] = []
+                for block in rows:
+                    if type(block) is not int:
+                        raise ModelingError("attention_fia_block_table_invalid")
+                    flat.append(block)
+                normalized_table.append(tuple(flat))
+            else:
+                for row in rows:
+                    if isinstance(row, int):
+                        raise ModelingError("attention_fia_block_table_invalid")
+                    normalized_table.append(tuple(row))
+        except TypeError as exc:
+            raise ModelingError("attention_fia_block_table_invalid") from exc
+        table = tuple(normalized_table)
+        if table and (abi not in FIA_ABIS or kv_layout not in PAGED_LAYOUTS
+                      or any(type(block) is not int or block < 0 for row in table for block in row)):
+            raise ModelingError("attention_fia_block_table_invalid")
+        if any(len(pair) != 2 or any(type(n) is not int or n < 0 for n in pair) for pair in raw_sequences):
+            raise ModelingError("attention_sequence_geometry_invalid")
+        sequences = tuple((pair[0], pair[1]) for pair in raw_sequences)
+        if sequences and (any(causal and q > kv for q, kv in sequences) or sum(q for q, _ in sequences) != query_tokens):
+            raise ModelingError("attention_sequence_geometry_invalid")
+        if selected_tokens is not None and (type(selected_tokens) is not int or selected_tokens < 0):
+            raise ModelingError("attention_selected_tokens_invalid")
+        lists = tuple(tuple(rows) for rows in selection_lists)
+        if lists and (num_kv_heads != 1 or len(lists) != query_tokens
+                      or any(type(a) is not int or a < 0 for rows in lists for a in rows)):
+            raise ModelingError("attention_selection_list_geometry_invalid")
+        if not (sequences or lists or selected_tokens is not None):
+            raise ModelingError("attention_selection_geometry_required")
+        cp_plans = (cp_plan,) if isinstance(cp_plan, _ContextParallelPlan) else tuple(cp_plan or ())
+        if any(p.phase != phase or (p.case == COMPLETE_KV_SPARSE_PREFILL and return_lse)
+               for p in cp_plans):
+            raise ModelingError("attention_cp_consumer_contract_mismatch")
+        q_spans = tuple(
+            tuple(tuple(int(bound) for bound in span) for span in req_spans)
+            for req_spans in (sequence_query_spans or ())
+        )
+        if q_spans and (
+            not sequences or len(q_spans) != len(sequences)
+            or any(
+                len(span) != 2 or span[0] < 0 or span[1] < span[0] or span[1] > kv
+                for (_, kv), req_spans in zip(sequences, q_spans, strict=True)
+                for span in req_spans
+            )
+            or any(
+                req_spans and sum(hi - lo for lo, hi in req_spans) != q
+                for (q, _), req_spans in zip(sequences, q_spans, strict=True)
+            )
+        ):
+            raise ModelingError("attention_sequence_geometry_invalid")
+        _AttentionContractFields.__init__(
+            self,
+            query_tokens=query_tokens,
+            num_heads=num_heads,
+            num_kv_heads=num_kv_heads,
+            head_dim=head_dim,
+            v_head_dim=v_head_dim,
+            selected_tokens=selected_tokens,
+            sequences=sequences,
+            phase=phase,
+            causal=causal,
+            window_size=window_size,
+            kv_layout=kv_layout,
+            quant_mode=quant_mode,
+            abi=abi,
+            block_size=block_size,
+            splits=splits,
+            return_lse=return_lse,
+            batch_size=batch_size,
+            shared_prefix=shared_prefix,
+            precompute_scale_addr=precompute_scale_addr,
+            ssmax=ssmax,
+            metadata_reuse=metadata_reuse,
+            panel_mode=panel_mode,
+            cp_plan=cp_plans or None,
+            selection_lists=lists,
+            fia_template=fia_template,
+            kv_tensor_id=kv_tensor_id,
+            kv_version=kv_version,
+            query_block_size=query_block_size,
+            dst_type_max=dst_type_max,
+            block_table=table,
+            sequence_query_spans=tuple(tuple((span[0], span[1]) for span in row) for row in q_spans),
+        )
+
+    def _query_visible_count(self, pos: int, kv: int) -> int:
+        if self.sequences and self.causal:
+            visible = pos + 1
+            return min(visible, self.window_size) if self.window_size else visible
+        if self.sequences and self.window_size:
+            radius = self.window_size - 1
+            return max(0, min(kv, pos + self.window_size) - max(0, pos - radius))
+        if self.window_size:
+            band = self.window_size if self.causal else (2 * self.window_size - 1)
+            return min(kv, band)
+        return kv
+
+    def _selection_sequences(self) -> tuple[tuple[int, int], ...]:
+        if self.sequences:
+            return self.sequences
+        if self.selected_tokens is None:
+            raise ModelingError("attention_selection_geometry_required")
+        return ((self.query_tokens, self.selected_tokens),)
+
+    def row_counts(self) -> Iterable[int]:
+        """Yield the cardinality of each query's visible selection."""
+        if self.selection_lists:
+            yield from map(len, self.selection_lists)
+            return
+        for idx, (q, kv) in enumerate(self._selection_sequences()):
+            selected = kv if self.selected_tokens is None else self.selected_tokens
+            if self.sequences and idx < len(self.sequence_query_spans) and self.sequence_query_spans[idx]:
+                spans = self.sequence_query_spans[idx]
+            else:
+                spans = ((kv - q, kv),) if self.sequences else ((0, q),)
+            for lo, hi in spans:
+                for pos in range(lo, hi):
+                    yield min(self._query_visible_count(pos, kv), selected)
+
+    def _span_row_stats(self, lo: int, hi: int, kv: int, selected: int) -> tuple[int, int]:
+        """Exact ``(sum, max)`` of ``min(_query_visible_count(pos, kv), selected)`` over ``[lo, hi)``."""
+        if hi <= lo:
+            return 0, 0
+        if self.sequences and self.causal:
+            cap = min(selected, self.window_size) if self.window_size else selected
+            mid = min(hi, max(lo, cap))
+            n_ramp = mid - lo
+            n_flat = hi - mid
+            total = (n_ramp * (lo + mid + 1) // 2 if n_ramp > 0 else 0) + n_flat * cap
+            return total, min(hi, cap)
+        if self.sequences and self.window_size:
+            w = self.window_size
+            radius = w - 1
+            height = min(kv, 2 * w - 1, selected)
+            if height <= 0:
+                return 0, 0
+            plat_lo = height - w
+            plat_hi = kv + radius - height + 1
+            total = 0
+            r_lo = max(lo, 1 - w)
+            r_hi = min(hi, plat_lo)
+            if r_hi > r_lo:
+                total += (r_hi - r_lo) * (r_lo + r_hi - 1 + 2 * w) // 2
+            p_lo = max(lo, plat_lo)
+            p_hi = min(hi, plat_hi)
+            if p_hi > p_lo:
+                total += (p_hi - p_lo) * height
+            f_lo = max(lo, plat_hi)
+            f_hi = min(hi, kv + radius)
+            if f_hi > f_lo:
+                total += (f_hi - f_lo) * (2 * (kv + radius) - f_lo - f_hi + 1) // 2
+            if p_hi > p_lo:
+                span_max = height
+            elif hi <= plat_lo:
+                span_max = max(0, hi - 1 + w)
+            else:
+                span_max = max(0, kv + radius - lo)
+            return total, span_max
+        if self.window_size:
+            band = self.window_size if self.causal else (2 * self.window_size - 1)
+            val = min(kv, band, selected)
+            return (hi - lo) * val, val
+        val = min(kv, selected)
+        return (hi - lo) * val, val
+
+    def _row_count_summary(self) -> tuple[int, int]:
+        """Return exact ``(sum(row_counts()), max(row_counts(), default=0))`` in O(spans)."""
+        if self.selection_lists:
+            total = 0
+            maximum = 0
+            for rows in self.selection_lists:
+                count = len(rows)
+                total += count
+                if count > maximum:
+                    maximum = count
+            return total, maximum
+        total = 0
+        maximum = 0
+        for idx, (q, kv) in enumerate(self._selection_sequences()):
+            selected = kv if self.selected_tokens is None else self.selected_tokens
+            if self.sequences and idx < len(self.sequence_query_spans) and self.sequence_query_spans[idx]:
+                spans = self.sequence_query_spans[idx]
+            else:
+                spans = ((kv - q, kv),) if self.sequences else ((0, q),)
+            for lo, hi in spans:
+                if hi <= lo:
+                    continue
+                span_total, span_max = self._span_row_stats(lo, hi, kv, selected)
+                total += span_total
+                if span_max > maximum:
+                    maximum = span_max
+        return total, maximum
+
+    def total_row_counts(self) -> int:
+        """Exact sum of visible selection cardinalities across all queries."""
+        if self.selection_lists:
+            return sum(map(len, self.selection_lists))
+        return self._row_count_summary()[0]
+
+    def max_row_count(self) -> int:
+        """Exact maximum visible selection cardinality across all queries (0 if empty)."""
+        if self.selection_lists:
+            return max(map(len, self.selection_lists), default=0)
+        return self._row_count_summary()[1]
+
+    @property
+    def useful_flops(self) -> int:
+        return 2 * self.num_heads * self.total_row_counts() * (self.head_dim + self.v_head_dim)
+
+
+@dataclass(frozen=True, slots=True)
+class FiaPanelPlan:
+    """Physical BMM1 K panels, BMM2 output panels and independent slot depths."""
+
+    k_panels: tuple[int, ...]
+    v_panels: tuple[int, ...]
+    q_l1_slots: int
+    k_l1_slots: int
+    v_l1_slots: int
+    p_l1_slots: int
+    l0a_slots: int
+    l0b_slots: int
+    l0c_slots: int
+    tiling_key: str = ""
+    c2_via_gm: bool = False
+    ub_souter_rows: int = 0
+
+
+DEFAULT_QUERY_TILE: int = 128
+DEFAULT_RECURRENT_CHUNK: int = 64
+_FIA_PRECISIONS: dict[str, ComputePrecision] = {
+    "bf16": "bf16", "fp16": "fp16", "fp32": "fp32", "hf32": "hf32", "int8": "int8", "int4": "int4",
+    "fp8_e4m3": "fp8_e4m3", "fp8_e5m2": "fp8_e5m2", "hifloat8": "hifloat8", "fp4_e2m1": "fp4_e2m1",
+    "mxfp8": "mxfp8", "mxfp4": "mxfp4", "bfloat16": "bf16", "float16": "fp16", "w8a8": "int8",
+    "fp8": "fp8_e4m3",
+}
+
+
+@dataclass(frozen=True)
+class AttentionPolicy:
+    query_tile: int = DEFAULT_QUERY_TILE
+    reuse_kv_across_query_heads: bool = True
+    fused_batch: bool = True
+    recurrent_chunk: int = DEFAULT_RECURRENT_CHUNK
+    kv_storage: str = "auto"
+
+    def __post_init__(self) -> None:
+        if self.kv_storage not in {"auto", "paged"}:
+            raise ModelingError("attention_kv_storage_requires_auto_or_paged")
+
+
+# Caller citations used when projecting source evidence.
+_CALLER_ATTENTION_ATTENTION_C8_MXFP_PY = SourceRef('', '', 'vllm_ascend/attention/attention_c8_mxfp.py', '')
+_CALLER_ATTENTION_ATTENTION_V1_PY = SourceRef('', '', 'vllm_ascend/attention/attention_v1.py', '')
 
 _FIA_TILE = 128
 _QFA_SCALE_GROUP = 32
 _QFA_KERNEL_PAGE = 512
 _QFA_GROUP_QUERY_LIMIT = 80
 _PAGED = frozenset({"PA_BSND", "PA_BBND", "PA_NZ", "C8_MXFP"})
+_QFA_ABI = cann_symbols.QuantFlashAttn
+_QFA_IMPLEMENTATIONS = {"N2TGD": "qfa_mxfp8_n2tgd", "TND": "qfa_mxfp8_tnd"}
+_GATHER_IMPLEMENTATION = "gqa_int8_nz_gather_bf16_fia"
+_CUBE_FRACTAL = 16
+_CUBE_OPERAND_ROW_BYTES = 32
+_INDEX_BYTES = 4
+_FP32_BYTES = 4
+_FP32_BITS = 32
+_SCORE_UB_ALIGN = 32
+_S2_PIPELINE_SLOTS = 2
+_FIA_PREFILL_PRELOAD_SLOTS = 3
+_ARCH22_FIA_PREFILL_GROUP_ROWS = 512
+_FIA_DECODE_QUERY_LIMIT = 16
+_FIA_SEQUENCE_DESCRIPTOR_READS = 6  # Lengths, itinerary bounds, block table and workspace.
+_FIA_CV_TRANSITIONS = 3  # QK -> softmax -> PV -> output update.
+_FIA_COLD_DESCRIPTOR_CYCLES = 512
+_FIA_PAGE_INDEX_CYCLES = 32
+_S2_SHORT_PREFILL_Q_MAX = 8
+_ONLINE_STATE_SCALARS = 2
+_SPLIT_MERGE_SCALAR_OPS = 5
+_FIA_FP8_CACHE = frozenset({"fp8", "fp8_e4m3", "fp8_e4m3fn", "fp8_e5m2"})
+_FIA_GQA_WIDTH = 128
+_FIA_GQA_PFA_MERGE_ROWS = 64
+_ANTIQUANT_GQA_M_TILE = 16
+_ANTIQUANT_GQA_S2_TILE = 512
+_ARCH22_INT8_ANTIQUANT_CASTS = 3  # INT8 -> FP16 -> FP32 -> the cube operand.
+_MS_PER_SECOND = 1_000
 
 
 def _ceil_div(value: int, divisor: int) -> int:
     return (value + divisor - 1) // divisor
+
+
+def _align(value: int, quantum: int) -> int:
+    return _ceil_div(value, quantum) * quantum
 
 
 def qfa_query_scale(tokens: int, heads: int, kv_heads: int, width: int,
@@ -69,6 +566,14 @@ class _TileWork:
     fixpipe_output_bytes: int
     page_reads: int
     value_scale_groups: int
+    qk_cube_cells: int
+    pv_cube_cells: int
+    pv_accumulator_rows: int
+    rectangle_commands: tuple[tuple[int, int, int, int], ...]
+    score_tiles: frozenset[tuple[int, int]]
+    unique_kv_rows: int
+    unique_pages: int
+    unique_value_scale_groups: int
 
 
 def _visible(lo: int, hi: int, kv: int, window: int, causal: bool) -> tuple[int, int]:
@@ -78,21 +583,35 @@ def _visible(lo: int, hi: int, kv: int, window: int, causal: bool) -> tuple[int,
     return start, stop
 
 
-def _tiles(spec: AttentionKernelSpec, q: int, kv: int, *, page: int, s2: int) -> _TileWork:
+def _ramp_sum(start: int, stop: int, limit: int) -> int:
+    """Sum min(i, limit) for start <= i < stop."""
+    linear_end = max(start, min(stop, limit))
+    return (linear_end - start) * (start + linear_end - 1) // 2 + (stop - linear_end) * limit
+
+
+def _tiles(
+    spec: AttentionKernelSpec, q: int, kv: int, *, page: int, s2: int, reduction_quantum: int,
+    s1: int = _FIA_TILE, merge_group: bool = True,
+) -> _TileWork:
     """Collapse the inner S2 loop into interval lengths and tile counts."""
-    if not 0 < q <= kv:
+    if q <= 0 or kv < 0 or (q > kv and (spec.causal or spec.window_size)):
         raise ValueError(f"attention_sequence_geometry_invalid:{q}:{kv}")
-    group = spec.num_q_heads // spec.num_kv_heads
+    streams = spec.num_kv_heads if merge_group else spec.num_q_heads
+    group = spec.num_q_heads // streams
     useful = q * kv if not spec.causal else q * (2 * kv - q + 1) // 2
     if spec.window_size:
-        useful = sum(stop - start for start, stop in (
-            _visible(pos, pos + 1, kv, spec.window_size, spec.causal)
-            for pos in range(kv - q, kv)
-        ))
+        radius = spec.window_size - 1
+        useful = q + _ramp_sum(kv - q, kv, radius)
+        if not spec.causal:
+            useful += _ramp_sum(0, q, radius)
     issued = loaded = row_visits = scores = outputs = pages = value_scales = 0
+    qk_cells = pv_cells = pv_accumulator_rows = 0
+    rectangle_commands = []
+    score_tiles: set[tuple[int, int]] = set()
+    shared_boundary = lcm(page, s2) if page else 0
     # Each KV head addresses its own Q-head group. S1 rows may end mid-token.
-    for row in range(0, q * group, _FIA_TILE):
-        rows = min(_FIA_TILE, q * group - row)
+    for row in range(0, q * group, s1):
+        rows = min(s1, q * group - row)
         first_q = kv - q + row // group
         last_q = kv - q + _ceil_div(row + rows, group)
         lo, hi = _visible(first_q, last_q, kv, spec.window_size, spec.causal)
@@ -100,16 +619,171 @@ def _tiles(spec: AttentionKernelSpec, q: int, kv: int, *, page: int, s2: int) ->
         stop = min(kv, _ceil_div(hi, s2) * s2)
         tiles = _ceil_div(stop - start, s2)
         n = stop - start
+        full, tail = divmod(n, s2)
+        cube_m = _align(rows, _CUBE_FRACTAL)
+        pv_accumulator_rows += cube_m * tiles
+        qk_cells += cube_m * (full * _align(s2, _CUBE_FRACTAL) + _align(tail, _CUBE_FRACTAL))
+        pv_cells += cube_m * (full * _align(s2, reduction_quantum) + _align(tail, reduction_quantum))
+        if full:
+            score_tiles.add((cube_m, _align(s2, _CUBE_FRACTAL)))
+        if tail:
+            score_tiles.add((cube_m, _align(tail, _CUBE_FRACTAL)))
         issued += rows * n
         loaded += n
         row_visits += rows * tiles
-        scores += _ceil_div(rows, 2) * 2 * _ceil_div(n, 8) * 8 * 4
-        outputs += _ceil_div(rows, 2) * 2 * _ceil_div(spec.v_head_dim, 8) * 8 * 4 * tiles
-        pages += (_ceil_div(stop, page) - start // page) if page else 0
+        scores += _align(rows, 2) * (full * _align(s2, 8) + _align(tail, 8)) * 4
+        outputs += _align(rows, 2) * _align(spec.v_head_dim, 8) * 4 * tiles
+        commands = 0
+        if page:
+            touched = _ceil_div(stop, page) - start // page
+            # A page command ends at either boundary. Count coincident ends once.
+            shared_ends = (stop - 1) // shared_boundary - start // shared_boundary
+            commands = touched + tiles - 1 - shared_ends
+            pages += touched
+        rectangle_commands.append((tiles, commands, rows, rows * n))
         value_scales += _ceil_div(stop, _QFA_SCALE_GROUP) - start // _QFA_SCALE_GROUP
-    return _TileWork(useful * spec.num_q_heads, issued * spec.num_kv_heads,
-                     loaded, row_visits * spec.num_kv_heads,
-                     scores * spec.num_kv_heads, outputs * spec.num_kv_heads, pages, value_scales)
+    # Consecutive query rows have overlapping or adjacent visible intervals.
+    lo, hi = _visible(kv - q, kv, kv, spec.window_size, spec.causal)
+    union_start = lo // s2 * s2
+    union_end = min(kv, _align(hi, s2))
+    return _TileWork(useful * spec.num_q_heads, issued * streams,
+                     loaded, row_visits * streams,
+                     scores * streams, outputs * streams, pages, value_scales,
+                     qk_cells * streams, pv_cells * streams,
+                     pv_accumulator_rows * streams,
+                     tuple(rectangle_commands), frozenset(score_tiles),
+                     union_end - union_start,
+                     _ceil_div(union_end, page) - union_start // page if page else 0,
+                     _ceil_div(union_end, _QFA_SCALE_GROUP) - union_start // _QFA_SCALE_GROUP)
+
+
+def _command_depths(
+    tiled: tuple[tuple[int, _TileWork], ...], kv_heads: int, owners: int,
+) -> tuple[int, int, int]:
+    """Replay round-robin S1 ownership using one period per repeated shape."""
+    if not owners:
+        return 0, 0, 0
+    s2_by_owner = [0] * owners
+    page_by_owner = [0] * owners
+    cells_by_owner = [0] * owners
+    offset = 0
+    for requests, tile in tiled:
+        rectangles = len(tile.rectangle_commands)
+        repetitions = requests * kv_heads
+        period = owners // gcd(rectangles, owners)
+        full_periods, tail = divmod(repetitions, period)
+        for index in range(min(period, repetitions)):
+            repeats = full_periods + (index < tail)
+            for row, (s2, page, _, cells) in enumerate(tile.rectangle_commands):
+                owner = (offset + index * rectangles + row) % owners
+                s2_by_owner[owner] += repeats * s2
+                page_by_owner[owner] += repeats * page
+                cells_by_owner[owner] += repeats * cells
+        offset = (offset + repetitions * rectangles) % owners
+    return max(s2_by_owner), max(page_by_owner), max(cells_by_owner)
+
+
+def _split_s2(
+    tiled: tuple[tuple[int, _TileWork], ...], kv_heads: int, cores: int,
+) -> tuple[int, int, int, int]:
+    """Give idle owners contiguous S2 shards, starting with the deepest rectangle."""
+    commands = [command for count, tile in tiled for _ in range(count * kv_heads)
+                for command in tile.rectangle_commands]
+    shards = [1] * len(commands)
+    extra_rows = 0
+
+    def shard_depth(owner: int) -> int:
+        return _ceil_div(commands[owner][0], shards[owner])
+
+    for _ in range(min(cores, sum(tiles for tiles, _, _, _ in commands)) - len(commands)):
+        owner = max(range(len(commands)), key=shard_depth)
+        shards[owner] += 1
+        extra_rows += commands[owner][2]
+    depths = tuple((_ceil_div(tiles, count), _ceil_div(pages, count))
+                   for (tiles, pages, _, _), count in zip(commands, shards, strict=True))
+    return sum(shards), max(tiles for tiles, _ in depths), max(pages for _, pages in depths), extra_rows
+
+
+def _split_depths(
+    tiled: tuple[tuple[int, _TileWork], ...], kv_heads: int, owners: int,
+) -> tuple[int, int, int, int]:
+    """Cut the host's contiguous (request, N2, M, S2) itinerary across AICs."""
+    commands = tuple(command for count, tile in tiled for _ in range(count * kv_heads)
+                     for command in tile.rectangle_commands)
+    total_tiles = sum(tiles for tiles, _, _, _ in commands)
+    depth = _ceil_div(total_tiles, owners)
+    occupied = page_depth = pages_on_owner = split_rows = 0
+    for tiles, pages, rows, _ in commands:
+        remaining = tiles
+        while remaining:
+            take = min(remaining, depth - occupied)
+            # Page commands follow S2. A cut never combines commands from two tiles.
+            pages_on_owner += _ceil_div(pages * take, tiles)
+            occupied += take
+            remaining -= take
+            if occupied == depth:
+                page_depth = max(page_depth, pages_on_owner)
+                occupied = pages_on_owner = 0
+                if remaining:
+                    split_rows += rows
+    return _ceil_div(total_tiles, depth), depth, max(page_depth, pages_on_owner), split_rows
+
+
+def _strided_kv_rate(hw: ResolvedHardwareEnv, row_bytes: int, stride_bytes: int) -> float | None:
+    points = tuple(sorted(
+        (p.stride_bytes, p.bps_p50) for p in hw.primitive_binding.strided_cold_surface
+        if p.l2_cached and p.row_bytes == row_bytes
+    ))
+    if not points:
+        return None
+    if stride_bytes <= points[0][0]:
+        return points[0][1]
+    if stride_bytes >= points[-1][0]:
+        return points[-1][1]
+    for (lo, low_rate), (hi, high_rate) in pairwise(points):
+        if hi > lo and lo <= stride_bytes <= hi:
+            fraction = log2(stride_bytes / lo) / log2(hi / lo)
+            return low_rate + fraction * (high_rate - low_rate)
+    return points[-1][1]
+
+
+def _s2_batch(
+    stage: LeafStageSpec, start: int, stop: int, depth: int, *, periodic: bool = False,
+    work_partition: tuple[int, int, int] | None = None,
+) -> LeafStageSpec:
+    """Partition S2 work while preserving command setup and the byte ledger."""
+    lo, hi, total = work_partition if work_partition is not None else (start, stop, depth)
+
+    def share(amount: int | float) -> int:
+        if periodic:
+            unit, tail = divmod(int(amount), depth)
+            return unit + (tail if stop == depth else 0)
+        return int(amount) * hi // total - int(amount) * lo // total
+
+    work = stage.work
+    vector = share(work.aiv_ops)
+    accesses = []
+    for access in stage.hbm_accesses:
+        sector = access.sector_bytes
+        hit = share(access.hit_bytes // sector) * sector
+        miss = share(access.miss_bytes // sector) * sector
+        # Charge sector padding to the last batch with a transfer.
+        aligned = hit + miss
+        padding = access.aligned_bytes - access.logical_bytes if stop == depth else 0
+        if aligned:
+            accesses.append(replace(access, logical_bytes=aligned - padding, aligned_bytes=aligned,
+                                    hit_bytes=hit, miss_bytes=miss, dram_service_bytes=miss,
+                                    l2_hits_on_copy_pipe=access.l2_hits_on_copy_pipe and hit > 0))
+    return replace(stage, stage_id=f"{stage.stage_id}_next" if start and not periodic else stage.stage_id,
+                   hbm_accesses=tuple(accesses), latency_ms=stage.latency_ms * (stop - start) / depth,
+                   work=ResourceWorkTerms(
+                       aic_flops=tuple((dtype, share(flops)) for dtype, flops in work.aic_flops),
+                       aiv_ops=vector, aiv_ops_by_dtype=(("fp32", vector),) if vector else (),
+                       mte1_bytes=share(work.mte1_bytes), mte3_bytes=share(work.mte3_bytes),
+                       fixpipe_bytes=share(work.fixpipe_bytes),
+                       hbm_read_bytes=sum(a.miss_bytes for a in accesses if a.direction == "read"),
+                       hbm_write_bytes=sum(a.miss_bytes for a in accesses if a.direction == "write"),
+                   ))
 
 
 def _total(stages: list[LeafStageSpec], precision: ComputePrecision) -> ResourceWorkTerms:
@@ -133,29 +807,91 @@ def _total(stages: list[LeafStageSpec], precision: ComputePrecision) -> Resource
     )
 
 
+def _s2_stream_caps(stages: list[LeafStageSpec]) -> tuple[PipeCapTerm, ...]:
+    """Serialize demand on each shared pipe at its command-specific rates."""
+    capped_times: defaultdict[str, float] = defaultdict(float)
+    amounts: defaultdict[str, float] = defaultdict(float)
+    for stage in stages:
+        for cap in stage.caps:
+            amount: float = sum(
+                access.dram_service_bytes if cap.pipe == "hbm_r" else access.aligned_bytes
+                for access in stage.hbm_accesses
+                if (access.direction == "read" if cap.pipe == "hbm_r" else access.copy_pipe == cap.pipe)
+            )
+            if cap.pipe == "fixpipe":
+                amount += stage.work.fixpipe_bytes
+            amounts[cap.pipe] += amount
+            capped_times[cap.pipe] += amount / cap.max_rate
+    return tuple(PipeCapTerm(pipe, amount / capped_times[pipe]) for pipe, amount in amounts.items() if amount)
+
+
+def _prefill_s2_pipeline(
+    body: list[LeafStageSpec], depth: int, precision: ComputePrecision, *, critical_cells: int, tile_cells: int,
+) -> list[LeafStageSpec]:
+    """Represent the preload ring with a fill, steady state and drain."""
+    fill = _FIA_PREFILL_PRELOAD_SLOTS - 1
+    stop = depth - fill
+    # A partial S1 or S2 tile issues a command but occupies only part of a
+    # full slot's work. Size the prologue and epilogue in full-tile cells.
+    fill_cells = min(fill * tile_cells, critical_cells // 2)
+    stop_cells = critical_cells - fill_cells
+    warm = [_s2_batch(stage, 0, fill, depth, work_partition=(0, fill_cells, critical_cells)) for stage in body]
+    steady = [_s2_batch(stage, fill, stop, depth, work_partition=(fill_cells, stop_cells, critical_cells))
+              for stage in body]
+    drain = [_s2_batch(stage, stop, depth, depth, work_partition=(stop_cells, critical_cells, critical_cells))
+             for stage in body]
+    work = _total(steady, precision)
+    accesses = tuple(access for stage in steady for access in stage.hbm_accesses)
+    # C1 and C2 use the same Cube and Fixpipe, and Vec1 and Vec2 use the
+    # same AIVs. Their demand sums on each pipe while the pipes overlap.
+    pipeline = LeafStageSpec(
+        "s2_pipeline", replace(work, l2_bytes=0), hbm_accesses=accesses,
+        placement=tuple({place: None for stage in steady for place in stage.placement}),
+        caps=_s2_stream_caps(steady),
+        latency_ms=max(
+            sum(stage.latency_ms for stage in steady if stage.stage_id.endswith("_sync_next")),
+            sum(stage.latency_ms for stage in steady if stage.work.fixpipe_bytes
+                or any(access.copy_pipe == "fixpipe" for access in stage.hbm_accesses)),
+            max(stage.latency_ms for stage in steady),
+        ),
+        latency_from_first_service=True,
+    )
+    return warm + [pipeline] + drain
+
+
+def _operand_port(ports: tuple[TensorPortContract, ...], *names: str) -> Slot[PortName]:
+    return next((Slot.of(PortName(name)) for name in names if any(p.port_name == name for p in ports)), EMPTY_SLOT)
+
+
 class _AttentionPhysics:
     def build_program(self, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> LeafExecutionProgram:
         """[Cohesive-Pipeline] Account for the operands and stage their ordered FIA handoffs."""
         if op.spec.kind != "attention":
             raise ValueError("attention_kernel_spec_required")
         spec = op.spec
-        if any(item is not None for item in (spec.mla, spec.sharedkv, spec.prolog)):
+        if spec.mla.present or spec.sharedkv.present or spec.prolog.present:
             raise ValueError(f"attention_variant_requires_own_leaf:{spec.variant}")
         if min(spec.num_q_heads, spec.num_kv_heads, spec.head_dim, spec.v_head_dim) < 1:
             raise ValueError("attention_head_geometry_must_be_positive")
         if spec.num_q_heads % spec.num_kv_heads:
             raise ValueError("attention_query_heads_not_divisible_by_kv_heads")
-        abi = op.abi_binding
+        abi = op.validate_executable_abi()
+        implementation = abi.implementation_id
+        if implementation not in ATTENTION_LEAF_DESCRIPTOR.owned_implementation_ids:
+            raise ValueError(f"attention_implementation_unregistered:{implementation}")
         qfa = spec.fa_quant_mode == "mxfp8_qfa"
+        expected_symbols = {_QFA_ABI} if qfa else FIA_ABIS
+        if abi.aclnn_symbol not in expected_symbols or qfa != (implementation in _QFA_IMPLEMENTATIONS.values()):
+            raise ValueError(f"attention_abi_does_not_match_quant_mode:{implementation}:{spec.fa_quant_mode}")
         if spec.phase == "mixed" and not qfa and op.capture_mode == "eager" and hw.soc_arch == "A5":
             raise ValueError("attention_mixed_eager_requires_separate_fia_invocations")
         sequence_geometry = spec.sequences
         if not sequence_geometry and spec.query_tokens:
             raise ValueError("attention_rank_local_sequences_required")
-        active = tuple((q, kv) for q, kv in sequence_geometry if q)
+        active = tuple((q, kv) for q, kv in sequence_geometry if q and kv)
         max_query = max((q for q, _ in active), default=0)
-        gather = abi.implementation_id == "gqa_int8_nz_gather_bf16_fia"
-        paged = spec.paged
+        gather = implementation == _GATHER_IMPLEMENTATION
+        paged = spec.paged.value if spec.paged.present else None
         page = paged.page_size if paged is not None else (
             _QFA_KERNEL_PAGE if qfa else _FIA_TILE if spec.kv_layout in _PAGED else 0
         )
@@ -164,33 +900,134 @@ class _AttentionPhysics:
         if qfa:
             # The block table always addresses native QFA pages, even with a larger scheduler block.
             page = _QFA_KERNEL_PAGE
-        if paged is not None and (paged.selection_lists or paged.selected_tokens is not None):
+        if paged is not None and (paged.selection_lists or paged.selected_tokens.present):
             raise ValueError("attention_sparse_selection_requires_own_leaf")
         s2 = paged.s2_base_size if paged is not None and paged.s2_base_size else _FIA_TILE
-        counts = Counter(active)
-        tiled = tuple((q, kv, count, _tiles(spec, q, kv, page=page, s2=s2))
-                      for (q, kv), count in counts.items())
         dtype = "mxfp8" if qfa else "bf16" if gather else spec.query_dtype
-        precision = cast(ComputePrecision, {"bfloat16": "bf16", "float16": "fp16", "w8a8": "int8",
-                                            "fp8": "fp8_e4m3"}.get(dtype, dtype))
+        if dtype not in _FIA_PRECISIONS:
+            raise ModelingError(f"unsupported_dtype:{dtype}")
+        precision = _FIA_PRECISIONS[dtype]
         elem_bytes = 1 if qfa else 0.5 if precision == "mxfp4" else dtype_bytes(precision)
-        arch = hw.microarch
-        if arch is None:
+        reduction_quantum = int(_CUBE_OPERAND_ROW_BYTES / elem_bytes)
+        if not hw.microarch.present:
             raise ValueError("attention_microarchitecture_required")
+        arch = hw.microarch.value
         sector = arch.l2_sector_bytes
-        l2_capacity = int(arch.l2_bytes * arch.l2_effective_fraction) if any(
-            pipe == "l2" for pipe, _ in arch.pipe_rates_per_s
-        ) else 0
+        has_l2_service = any(pipe == "l2" for pipe, _ in arch.pipe_rates_per_s)
+        l2_capacity = int(arch.l2_bytes * arch.l2_effective_fraction) if has_l2_service else 0
         die = op.occurrence_key[2]
+        stream = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main"))
+        aics = stream.aic_core_partition or tuple(range(arch.aic_count))
+        aivs = stream.aiv_core_partition or tuple(range(arch.aiv_count))
+        native_c8 = (
+            spec.channel_quantization.present and spec.kv_dtype == "int8"
+            and spec.kv_layout == "PA_NZ" and not (gather or qfa)
+        )
+        antiquant = precision in {"bf16", "fp16"} and (
+            native_c8 or (hw.soc_arch == "A5" and spec.kv_dtype in _FIA_FP8_CACHE and not (gather or qfa))
+        )
+        native = None
+        legacy_s1 = False
+        merge_group = True
+        s1 = _FIA_TILE
+        # Arch22 nonquant TND tiling packs G and S1 in one M rectangle.
+        # Size the modeled QK/PV tile against the L0C accumulator capacity.
+        arch22_prefill = (
+            hw.soc_arch in {"A2", "A3"} and spec.phase == "prefill" and spec.kv_layout == "TND"
+            and spec.causal and not (spec.window_size or page or qfa or gather or antiquant)
+            and max_query >= _FIA_TILE and spec.num_q_heads >= spec.num_kv_heads
+            and spec.head_dim == spec.v_head_dim == _FIA_GQA_WIDTH and precision in {"bf16", "fp16"}
+            and spec.kv_dtype.casefold() in {"bf16", "fp16"}
+        )
+        if arch22_prefill:
+            s1 = min(_ARCH22_FIA_PREFILL_GROUP_ROWS, arch.l0c_bytes // (max(s2, spec.v_head_dim) * _FP32_BYTES))
+            s1 = max(_FIA_TILE, s1 // _CUBE_FRACTAL * _CUBE_FRACTAL)
+        decode_schedule = (spec.phase == "decode" and 0 < max_query <= _FIA_DECODE_QUERY_LIMIT
+                           and not (qfa or gather or antiquant))
+        if (active and not spec.window_size and max_query <= _S2_SHORT_PREFILL_Q_MAX
+                and spec.head_dim == spec.v_head_dim == _FIA_GQA_WIDTH
+                and precision in {"bf16", "fp16"} and not (gather or qfa or antiquant)
+                and page and not (paged and paged.s2_base_size)):
+            host = resolve_arch35_fia_gqa_tiling if hw.soc_arch == "A5" else resolve_arch22_fia_gqa_tiling
+            native = host(
+                sequences=active, num_heads=spec.num_q_heads, num_kv_heads=spec.num_kv_heads,
+                head_dim=spec.head_dim, v_head_dim=spec.v_head_dim,
+                block_size=page, paged=bool(page), aic_count=len(aics),
+                layout="TND", is_decode=True, causal=spec.causal, dtype=precision,
+                l1_bytes=arch.l1_bytes, l0c_bytes=arch.l0c_bytes, ub_bytes=arch.ub_bytes,
+                **({"l2_bytes": l2_capacity} if hw.soc_arch == "A5" else {}),
+            )
+            s1, s2 = native.m_tile, native.s2_tile
+            # The refactored host rejects L2 pressure before handing off to
+            # the legacy BN/GS1 kernel, including for causal PA.
+            if hw.soc_arch == "A5":
+                footprint = (min(len(active) * spec.num_kv_heads, arch.aic_count)
+                             * _align(max(kv for _, kv in active), page)
+                             * (spec.head_dim + spec.v_head_dim) * elem_bytes)
+                legacy_s1 = 2 * footprint >= arch.l2_bytes
+                if legacy_s1:
+                    merge_group = (
+                        spec.num_q_heads > spec.num_kv_heads
+                        and max_query * (spec.num_q_heads // spec.num_kv_heads) < _FIA_GQA_PFA_MERGE_ROWS
+                        and all(q == max_query for q, _ in active)
+                    )
+                    if not merge_group:
+                        s1 = s2 = _FIA_TILE
+        elif antiquant and page and spec.head_dim == spec.v_head_dim == _FIA_GQA_WIDTH:
+            # The PA antiquant host merges G and S1 only for single-query IFA.
+            merge_group = max_query == 1
+            s1 = _ANTIQUANT_GQA_M_TILE
+            if not (paged and paged.s2_base_size):
+                s2 = _ANTIQUANT_GQA_S2_TILE
+        streams = spec.num_kv_heads if merge_group else spec.num_q_heads
+        counts = ((shape, sum(1 for _ in run)) for shape, run in groupby(active)) if native else Counter(active).items()
+        tiled = tuple((count, _tiles(spec, q, kv, page=page, s2=s2, s1=s1,
+                                     reduction_quantum=reduction_quantum, merge_group=merge_group))
+                      for (q, kv), count in counts)
+        rectangles = sum(len(item.rectangle_commands) * count for count, item in tiled) * streams
+        split_rows = critical_cells = 0
+        if legacy_s1 and decode_schedule and merge_group and rectangles < len(aics):
+            # The merged BN rectangles can give idle owners contiguous S2
+            # shards. Their partial online states join in the epilogue.
+            owners, s2_depth, page_depth, split_rows = _split_s2(tiled, streams, len(aics))
+        elif legacy_s1 or (antiquant and not merge_group):
+            owners = min(len(aics), rectangles)
+            s2_depth, page_depth, _ = _command_depths(tiled, streams, owners)
+        elif native is not None and not native.s1_out_split:
+            owners = min(len(aics), native.used_cores)
+            if native.fd_enabled:
+                owners, s2_depth, page_depth, split_rows = _split_depths(tiled, spec.num_kv_heads, owners)
+            else:
+                owners = min(owners, rectangles)
+                s2_depth, page_depth, _ = _command_depths(tiled, spec.num_kv_heads, owners)
+        elif 0 < rectangles < len(aics) and (spec.phase == "decode" or spec.query_tokens <= _S2_SHORT_PREFILL_Q_MAX):
+            owners, s2_depth, page_depth, split_rows = _split_s2(tiled, spec.num_kv_heads, len(aics))
+        else:
+            owners = min(len(aics), rectangles)
+            s2_depth, page_depth, critical_cells = _command_depths(tiled, spec.num_kv_heads, owners)
+        aics = aics[:owners]
+        aiv_count = min(len(aivs), len(aics) * (arch.aiv_count // arch.aic_count))
+        paired_aivs = tuple(aiv for aiv in aivs if aiv // 2 in aics)
+        paired_mix = len(paired_aivs) == len(aics) * 2 and arch.has_l0c_to_ub
+        aivs = paired_aivs if paired_mix else aivs[:aiv_count]
+        long_prefill = (
+            hw.soc_arch == "A5" and spec.phase == "prefill" and spec.kv_layout == "TND"
+            and spec.causal and not spec.window_size and not (page or qfa or gather or antiquant)
+            and max_query >= s1 and spec.head_dim == spec.v_head_dim == _FIA_GQA_WIDTH
+            and precision in {"bf16", "fp16"} and paired_mix and arch.has_ub_to_l1
+        )
         q_rows = spec.query_tokens * spec.num_q_heads
-        q_payload = int(q_rows * spec.head_dim * elem_bytes)
+        q_operand_row = ceil(spec.head_dim * elem_bytes)
+        q_payload = q_rows * q_operand_row
         query_scale = 0
         if qfa:
             scale_layout, scale_shape = qfa_query_scale(spec.query_tokens, spec.num_q_heads,
                                                        spec.num_kv_heads, spec.head_dim, max_query)
+            if max_query and implementation != _QFA_IMPLEMENTATIONS[scale_layout]:
+                raise ValueError(f"attention_qfa_abi_does_not_match_query_layout:{implementation}:{scale_layout}")
             query_scale = prod(scale_shape)
             for port in op.input_ports:
-                if port.port_name == "query_scale" and (
+                if port.port_name in {"query_scale", "q_descale"} and (
                     port.storage_format != scale_layout or port.physical_shape != scale_shape
                 ):
                     raise ValueError("attention_qfa_query_scale_layout_mismatch")
@@ -199,121 +1036,493 @@ class _AttentionPhysics:
         q_bytes = q_payload + query_scale
         kv_width = spec.num_kv_heads * (spec.head_dim + spec.v_head_dim)
         kv_elem = 1 if gather or qfa else 0.5 if spec.kv_dtype == "mxfp4" else dtype_bytes(spec.kv_dtype)
-        kv_rows = sum(item.kv_rows * count for _, _, count, item in tiled)
-        visible_rows = sum(kv * count for _, kv, count, _ in tiled)
+        kv_rows = sum(item.kv_rows * count for count, item in tiled) * (streams // spec.num_kv_heads)
+        visible_rows = sum(item.unique_kv_rows * count for count, item in tiled)
         k_scale_row = spec.num_kv_heads * _ceil_div(spec.head_dim, _QFA_SCALE_GROUP)
         v_scale_row = spec.num_kv_heads * spec.v_head_dim
-        v_groups = sum(item.value_scale_groups * count for _, _, count, item in tiled)
-        v_unique = sum(_ceil_div(kv, _QFA_SCALE_GROUP) * count for _, kv, count, _ in tiled)
-        kv_scales = kv_rows * k_scale_row + v_groups * v_scale_row if qfa else 0
-        unique_scales = visible_rows * k_scale_row + v_unique * v_scale_row if qfa else 0
-        if precision == "mxfp4":
-            scale_row = k_scale_row + spec.num_kv_heads * _ceil_div(spec.v_head_dim, _QFA_SCALE_GROUP)
-            kv_scales, unique_scales = kv_rows * scale_row, visible_rows * scale_row
-        table_bytes = sum(item.page_reads * count for _, _, count, item in tiled) * 4
-        unique_table = sum(_ceil_div(kv, page) * count for _, kv, count, _ in tiled) * 4 if page else 0
-        raw_kv = int(kv_rows * kv_width * kv_elem) + kv_scales
-        unique_kv = min(raw_kv, int(visible_rows * kv_width * kv_elem) + unique_scales)
-        score = sum(item.fixpipe_score_bytes * count for _, _, count, item in tiled)
-        partial = sum(item.fixpipe_output_bytes * count for _, _, count, item in tiled)
-        pairs = sum(item.issued_pairs * count for _, _, count, item in tiled)
-        useful = sum(item.useful_pairs * count for _, _, count, item in tiled)
-        row_visits = sum(item.probability_rows * count for _, _, count, item in tiled)
+        v_groups = sum(item.value_scale_groups * count for count, item in tiled)
+        v_unique = sum(item.unique_value_scale_groups * count for count, item in tiled)
+        key_scales = kv_rows * k_scale_row if qfa else 0
+        value_scales = v_groups * v_scale_row if qfa else 0
+        unique_key_scales = visible_rows * k_scale_row if qfa else 0
+        unique_value_scales = v_unique * v_scale_row if qfa else 0
+        if spec.kv_dtype == "mxfp4":
+            value_scale_row = spec.num_kv_heads * _ceil_div(spec.v_head_dim, _QFA_SCALE_GROUP)
+            key_scales = kv_rows * k_scale_row
+            value_scales = kv_rows * value_scale_row
+            unique_key_scales = visible_rows * k_scale_row
+            unique_value_scales = visible_rows * value_scale_row
+        k_aq_row = ceil(spec.head_dim * elem_bytes)
+        v_aq_row = ceil(spec.v_head_dim * elem_bytes)
+        if native_c8:
+            key_binding, value_binding = spec.channel_quantization.value
+            k_aq_row, v_aq_row = (
+                ceil(prod(binding.parameter_shape) * dtype_bytes(binding.compute_dtype) / spec.num_kv_heads)
+                for binding in (key_binding, value_binding)
+            )
+        if antiquant:
+            # Each BN rectangle (or FD shard) loads its scales before traversing S2.
+            scale_loads = max(rectangles, owners)
+            key_scales = scale_loads * k_aq_row
+            value_scales = scale_loads * v_aq_row
+            unique_key_scales = min(owners, spec.num_kv_heads) * k_aq_row
+            unique_value_scales = min(owners, spec.num_kv_heads) * v_aq_row
+        table_bytes = sum(item.page_reads * count for count, item in tiled) * streams * _INDEX_BYTES
+        unique_table = sum(item.unique_pages * count for count, item in tiled) * _INDEX_BYTES
+        k_row_bytes = spec.num_kv_heads * ceil(spec.head_dim * kv_elem)
+        v_row_bytes = spec.num_kv_heads * ceil(spec.v_head_dim * kv_elem)
+        k_operand = kv_rows * k_row_bytes + key_scales
+        v_operand = kv_rows * v_row_bytes + value_scales
+        raw_kv = k_operand + v_operand
+        unique_key = visible_rows * k_row_bytes + unique_key_scales
+        unique_value = visible_rows * v_row_bytes + unique_value_scales
+        unique_kv = min(raw_kv, unique_key + unique_value)
+        # BN traverses the sibling Q heads of each KV head together. A full
+        # group on adjacent owners can reuse each page before advancing S2,
+        # even when retaining every page for the invocation would exceed L2.
+        group = spec.num_q_heads // spec.num_kv_heads
+        peers = min(len(active) * spec.num_kv_heads, owners // group)
+        tile_working_set = s2 * peers * ceil((spec.head_dim + spec.v_head_dim) * kv_elem) * _S2_PIPELINE_SLOTS
+        peer_reuse = (not merge_group and bool(owners) and owners % group == 0
+                      and len(set(active)) == 1
+                      and all(len(item.rectangle_commands) == 1 for _, item in tiled)
+                      and tile_working_set + unique_table <= l2_capacity)
+        score = sum(item.fixpipe_score_bytes * count for count, item in tiled)
+        partial = sum(item.fixpipe_output_bytes * count for count, item in tiled)
+        pairs = sum(item.issued_pairs * count for count, item in tiled)
+        useful = sum(item.useful_pairs * count for count, item in tiled)
+        row_visits = sum(item.probability_rows * count for count, item in tiled)
+        qk_cells = sum(item.qk_cube_cells * count for count, item in tiled)
+        pv_cells = sum(item.pv_cube_cells * count for count, item in tiled)
+        pv_accumulator_rows = sum(item.pv_accumulator_rows * count for count, item in tiled)
+        load_setup_ms = (hw.primitive_band("P02_load_data", "setup_ns").value_or(0.0)) / 1e6
+        fixpipe_setup_ms = (hw.primitive_band("P03_fixpipe", "setup_ns").value_or(0.0)) / 1e6
+        paired_sync_ms = (hw.primitive_band("P13_crosscore_sync", "mode2_paired_ns").value_or(0.0)) / 1e6
+        fixpipe_in = hw.primitive_band("P03_fixpipe", "fixpipe_in_bytes_per_s_per_aic").value_or(0.0)
+        fixpipe_out = hw.primitive_band("P03_fixpipe", "fixpipe_out_bytes_per_s_per_aic").value_or(0.0)
         out_bytes = int(q_rows * spec.v_head_dim * dtype_bytes(spec.output_dtype))
-        lse_bytes = q_rows * 4 if spec.return_lse else 0
+        lse_bytes = q_rows * _FP32_BYTES if spec.return_lse else 0
         stages: list[LeafStageSpec] = []
+        copy_hit_bps = hw.primitive_band("P01_datacopy", "mte2_aic_hit_bytes_per_s_per_core").value_or(0.0)
+        inputs = op.input_ports
+        query_port = _operand_port(inputs, "query", "q")
+        key_port = _operand_port(inputs, "key", "k", "key_cache")
+        value_port = _operand_port(inputs, "value", "v", "value_cache")
+        key_scale_port = _operand_port(inputs, "key_scale", "k_descale", "key_antiquant_scale")
+        value_scale_port = _operand_port(inputs, "value_scale", "v_descale", "value_antiquant_scale")
+        kv_port = _operand_port(inputs, "kv", "kv_cache")
+        table_port = _operand_port(inputs, "block_table", "blocktable", "blockTable")
+        output_port = _operand_port(op.output_ports, "output", "out", "attention_out", "attn_out")
+        lse_port = _operand_port(op.output_ports, "lse", "softmax_lse", "softmax_lse_out")
 
-        def compute(name: str, *, cube: int = 0, vector: int = 0, **pipes: float) -> None:
+        def placements(*uses: tuple[PipeName, tuple[int, ...]]) -> tuple[PipePlacement, ...]:
+            return tuple(PipePlacement(pipe, units) for pipe, units in uses if units)
+
+        def compute(
+            name: str, *, cube: int = 0, vector: int = 0, latency_ms: float = 0,
+            caps: tuple[PipeCapTerm, ...] = (), mte1_bytes: float = 0, fixpipe_bytes: float = 0,
+            mte3_bytes: float = 0, hccl_bytes: float = 0,
+        ) -> None:
+            placement = placements(
+                *((("aic", aics),) if cube else ()),
+                *((("aiv", aivs),) if vector else ()),
+                *((("mte1", aics),) if mte1_bytes else ()),
+                *((("fixpipe", aics),) if fixpipe_bytes else ()),
+                *((("mte3", aivs),) if mte3_bytes else ()),
+            )
             stages.append(LeafStageSpec(name, ResourceWorkTerms(
                 aic_flops=((precision, cube),) if cube else (), aiv_ops=vector,
-                aiv_ops_by_dtype=(("fp32", vector),) if vector else (), **pipes,
-            )))
+                aiv_ops_by_dtype=(("fp32", vector),) if vector else (),
+                mte1_bytes=mte1_bytes, fixpipe_bytes=fixpipe_bytes, mte3_bytes=mte3_bytes, hccl_bytes=hccl_bytes,
+            ), latency_ms=latency_ms, placement=placement, caps=caps))
 
         def memory(name: str, size: int, *, write: bool = False, hit: int = 0,
-                   vector: bool = False, fixpipe: bool = False) -> None:
+                   vector: bool = False, fixpipe: bool = False, latency_ms: float = 0,
+                   caps: tuple[PipeCapTerm, ...] = (), local_hits: bool = False,
+                   operand_port: Slot[PortName] = EMPTY_SLOT,
+                   parts: tuple[tuple[int, int, Slot[PortName]], ...] = ()) -> None:
             if not size:
                 return
-            aligned = _ceil_div(size, sector) * sector
-            miss = _ceil_div(size - hit, sector) * sector
-            hit = aligned - miss
-            pipe = "fixpipe" if fixpipe else "mte3" if write else "mte2_aiv" if vector else "mte2_aic"
-            access = DirectionalHbmAccess(die, "write" if write else "read", size, aligned, hit, miss,
-                                          sector, miss, pipe)
+            pipe: PipeName = "fixpipe" if fixpipe else "mte3" if write else "mte2_aiv" if vector else "mte2_aic"
+            amounts = tuple(
+                (logical, _align(logical, sector), _align(logical - hits, sector), port)
+                for logical, hits, port in parts or ((size, hit, operand_port),) if logical
+            )
+            if local_hits and pipe == "mte2_aic" and copy_hit_bps > 0 and any(
+                aligned > miss for _, aligned, miss, _ in amounts
+            ):
+                caps += (PipeCapTerm(pipe, copy_hit_bps * owners / _MS_PER_SECOND),)
+            copy_hits = local_hits and pipe in {"mte2_aic", "fixpipe"} and any(
+                cap.pipe == pipe for cap in caps
+            )
+            accesses = tuple(
+                DirectionalHbmAccess(die, "write" if write else "read", logical, aligned, aligned - miss,
+                                     miss, sector, miss, pipe, l2_hits_on_copy_pipe=copy_hits and aligned > miss,
+                                     operand_port=port)
+                for logical, aligned, miss, port in amounts
+            )
+            miss = sum(access.miss_bytes for access in accesses)
             stages.append(LeafStageSpec(name, ResourceWorkTerms(
                 hbm_read_bytes=0 if write else miss, hbm_write_bytes=miss if write else 0,
-            ), hbm_accesses=(access,)))
+            ), latency_ms=latency_ms, placement=placements((pipe, aivs if pipe in {"mte2_aiv", "mte3"} else aics)),
+                hbm_accesses=accesses, caps=caps))
 
+        def scaled_parts(
+            size: int, hit: int, scales: int, unique_scales: int,
+            payload_port: Slot[PortName], scale_port: Slot[PortName],
+        ) -> tuple[tuple[int, int, Slot[PortName]], ...]:
+            if not scale_port.present:
+                return ((size, hit, payload_port),)
+            payload = size - scales
+            scale_hits = min(hit, max(hit - payload, scales - unique_scales, 0))
+            return ((payload, hit - scale_hits, payload_port), (scales, scale_hits, scale_port))
+
+        def handoff(name: str, size: int, input_bytes: int, via_gm: bool, read_name: str) -> None:
+            if not size:
+                return
+            delivered = _align(size, sector) if via_gm else size
+            nominal = arch.chip_pipe_rate("fixpipe", active_units=Slot.of(bound_active_units) if (bound_active_units := len(aics)) is not None else Slot())
+            output_bps = min(nominal, fixpipe_out * len(aics)) if fixpipe_out else nominal
+            input_bps = fixpipe_in * len(aics) if fixpipe_in else 2 * output_bps
+            caps = (PipeCapTerm("fixpipe", fixpipe_transfer_rate(input_bytes, delivered, input_bps, output_bps)
+                                / 1000),)
+            setup = s2_depth * fixpipe_setup_ms
+            if via_gm:
+                memory(name, size, write=True, hit=size if workspace_fits_l2 else 0,
+                       fixpipe=True, latency_ms=setup, caps=caps, local_hits=arch22_prefill)
+            else:
+                compute(name, fixpipe_bytes=size, latency_ms=setup, caps=caps)
+            # GM publication needs the forward flag. A direct UB slot also needs its release flag.
+            sync_ms = s2_depth * paired_sync_ms * (0.5 if via_gm else 1)
+            if sync_ms:
+                compute(f"{name}_sync", latency_ms=sync_ms)
+            if via_gm:
+                memory(read_name, size, vector=True, hit=size if workspace_fits_l2 else 0)
+
+        decode_schedule = decode_schedule and bool(aivs)
+        barrier_ms = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value_or(0.0) / 1e6
+        if decode_schedule:
+            cycle_ms = _MS_PER_SECOND / arch.clock_hz
+            scalar_load_ms = _FIA_COLD_DESCRIPTOR_CYCLES * cycle_ms
+            descriptor_reads = _FIA_SEQUENCE_DESCRIPTOR_READS * _ceil_div(len(active) * streams, owners)
+            compute("fia_batch_schedule", vector=descriptor_reads * len(aivs),
+                    latency_ms=descriptor_reads * scalar_load_ms + barrier_ms)
+            flag_ms = hw.primitive_band("P13_crosscore_sync", "cv_flag_handshake_ns").value_or(paired_sync_ms * 1e6) / 1e6
+            # Fill and drain touch cold descriptors and wait for slot publication.
+            # Arch22 also releases the slots through GM before their first reuse.
+            prime = _FIA_CV_TRANSITIONS * (_FIA_PREFILL_PRELOAD_SLOTS + _S2_PIPELINE_SLOTS)
+            gm_workspace = not (paired_mix and arch.has_ub_to_l1)
+            cv_fill_ms = prime * (scalar_load_ms + flag_ms)
+            if gm_workspace:
+                cv_fill_ms += prime * flag_ms + barrier_ms
+            control_ops = _FIA_CV_TRANSITIONS * s2_depth + page_depth
+            # FFTS advances the ping-pong ring while the next page is fetched.
+            cv_steady_ms = s2_depth * flag_ms + control_ops * _FIA_PAGE_INDEX_CYCLES * cycle_ms
+            paired_sync_ms = 0.0
         if gather and kv_rows:
             blocks_per_sequence = paged.block_table_cols if paged is not None else 0
             blocks_per_sequence = blocks_per_sequence or max(_ceil_div(kv, page) for _, kv in active)
             nz_bytes = len(active) * blocks_per_sequence * page * kv_width
-            dense_bytes = visible_rows * kv_width * 2
-            memory("gather_block_table", len(active) * blocks_per_sequence * 4, vector=True)
-            memory("gather_int8_nz", nz_bytes, vector=True)
-            memory("antiquant_scales", kv_width * 2, vector=True)
-            compute("gather_dequant_bf16", vector=visible_rows * kv_width)
+            dense_rows = sum(kv for _, kv in active)
+            dense_bytes = dense_rows * kv_width * 2
+            memory("gather_block_table", len(active) * blocks_per_sequence * _INDEX_BYTES,
+                   vector=True, operand_port=table_port)
+            key_bytes = len(active) * blocks_per_sequence * page * spec.num_kv_heads * spec.head_dim
+            memory("gather_int8_nz", nz_bytes, vector=True, operand_port=kv_port,
+                   parts=((key_bytes, 0, key_port), (nz_bytes - key_bytes, 0, value_port))
+                   if key_port.present or value_port.present else ())
+            key_scale_bytes = spec.num_kv_heads * spec.head_dim * 2
+            memory("antiquant_scales", kv_width * 2, vector=True,
+                   operand_port=_operand_port(inputs, "antiquant_scale", "kv_scale"),
+                   parts=((key_scale_bytes, 0, key_scale_port), (kv_width * 2 - key_scale_bytes, 0, value_scale_port))
+                   if key_scale_port.present or value_scale_port.present else ())
+            compute("gather_dequant_bf16", vector=dense_rows * kv_width)
             memory("dense_kv_materialize", dense_bytes, write=True)
             dense_read = kv_rows * kv_width * 2
-            memory("dense_kv_read", dense_read, hit=dense_read if dense_bytes <= l2_capacity else 0)
-            operands = dense_read
+            memory("dense_kv_read", dense_read, hit=dense_read if dense_bytes <= l2_capacity else 0,
+                   latency_ms=2 * s2_depth * load_setup_ms)
+            k_operand = kv_rows * spec.num_kv_heads * spec.head_dim * 2
+            v_operand = dense_read - k_operand
+        elif antiquant or native is not None:
+            reuse = peer_reuse or unique_kv + unique_table <= l2_capacity
+            memory("block_table", table_bytes, vector=antiquant, operand_port=table_port,
+                   hit=max(0, table_bytes - unique_table) if reuse else 0)
         else:
             working_set = unique_kv + unique_table
             reuse = working_set <= l2_capacity
-            memory("block_table", table_bytes, vector=True, hit=table_bytes - unique_table if reuse else 0)
-            memory("kv_payload_and_scales", raw_kv, hit=raw_kv - unique_kv if reuse else 0)
-            operands = raw_kv
+            memory("block_table", table_bytes, vector=True, operand_port=table_port,
+                   hit=max(0, table_bytes - unique_table) if reuse else 0)
+            kv_hits_total = raw_kv - unique_kv if reuse else 0
+            key_hits = min(kv_hits_total, max(0, kv_hits_total - v_operand, k_operand - unique_key))
+            kv_parts: tuple[tuple[int, int, Slot[PortName]], ...] = ()
+            if any(port.present for port in (key_port, value_port, key_scale_port, value_scale_port)):
+                kv_parts = (
+                    *scaled_parts(k_operand, key_hits, key_scales, unique_key_scales, key_port, key_scale_port),
+                    *scaled_parts(v_operand, kv_hits_total - key_hits, value_scales, unique_value_scales,
+                                  value_port, value_scale_port),
+                )
+            memory("kv_payload_and_scales", raw_kv, hit=kv_hits_total, operand_port=kv_port,
+                   parts=kv_parts,
+                   latency_ms=2 * (page_depth if page else s2_depth) * load_setup_ms, local_hits=arch22_prefill)
+        kv_load = stages.pop() if kv_rows and not (antiquant or native is not None) else None
         for port in op.input_ports:
-            if port.port_name == "query" and port.onchip_ub_resident:
+            if query_port.present and port.port_name == query_port.value.value and port.onchip_ub_resident:
                 q_bytes = 0
-        memory("query", q_bytes)
+        query_scale_port = _operand_port(inputs, "query_scale", "q_descale")
+        memory("query", q_bytes, operand_port=query_port,
+               parts=((q_payload, 0, query_port), (query_scale, 0, query_scale_port))
+               if query_scale_port.present else ())
         for port in op.input_ports:
-            if port.port_name == "attention_mask" and spec.causal and (not qfa or max_query > 1):
-                memory("attention_mask", port.physical_bytes, vector=True)
-        k_operand = (operands * spec.head_dim) // (spec.head_dim + spec.v_head_dim)
-        compute("qk", cube=2 * pairs * spec.head_dim,
-                mte1_bytes=int(row_visits * spec.head_dim * elem_bytes) + k_operand)
-        # ARCH22 routes score, probability, and PV handoffs through a GM workspace.
-        gm_workspace = not arch.has_l0c_to_ub
-        probability = int(pairs * elem_bytes)
-        if gm_workspace:
-            score_tile = _FIA_TILE * s2 * 4
-            workspace_fits_l2 = arch.aic_count * score_tile * 2 <= l2_capacity
-            memory("score_fixpipe", score, write=True, hit=score if workspace_fits_l2 else 0, fixpipe=True)
-            memory("score_workspace_read", score, vector=True, hit=score if workspace_fits_l2 else 0)
-        else:
-            compute("score_fixpipe", fixpipe_bytes=score)
+            if port.port_name in {"attention_mask", "atten_mask"} and spec.causal and (not qfa or max_query > 1):
+                memory("attention_mask", port.physical_bytes, vector=True, operand_port=Slot.of(PortName(port.port_name)))
+        s2_start = len(stages)
+        phased_kv = antiquant or native is not None
+        command_setup_ms = (page_depth if page else s2_depth) * load_setup_ms
+        if page and hw.soc_arch != "A5":
+            # Arch22 serializes the block-table command ahead of each operand DMA.
+            command_setup_ms += page_depth * fixpipe_setup_ms
+
+        def kv_caps(width: int) -> tuple[PipeCapTerm, ...]:
+            if antiquant:
+                rate = hw.primitive_band("P01_datacopy", "mte2_aiv_hit_bytes_per_s_per_core").value_or(0.0)
+                return (PipeCapTerm("mte2_aiv", rate * len(aivs) / _MS_PER_SECOND),) if rate else ()
+            if spec.kv_layout != "PA_BSND" or spec.num_kv_heads == 1:
+                return ()
+            if decode_schedule and len(set(active)) == 1 and owners >= spec.num_kv_heads:
+                # All head slices of the page are in flight, so the bus sees the
+                # full stripe when the owners advance over the same S2 pages.
+                full_rate = hw.primitive_band("P01_datacopy", "hbm_read_bytes_per_s").value_or(0.0)
+                if full_rate:
+                    if hw.soc_arch == "A5" and owners > rectangles:
+                        # S2 shards on independent owners can consume different
+                        # pages, so those commands use the measured strided rate.
+                        row_bytes = ceil(width * kv_elem)
+                        full_rate = min(full_rate, _strided_kv_rate(hw, row_bytes, row_bytes * spec.num_kv_heads) or full_rate)
+                    return (PipeCapTerm("hbm_r", full_rate / _MS_PER_SECOND, rate_scope="chip_total"),)
+            # PA_BSND interleaves heads inside each row. When the legacy BN
+            # owners advance through the same pages, adjacent N2 slices cover
+            # a contiguous stripe within that row at the shared memory bus.
+            row_bytes = ceil(width * kv_elem)
+            stripe_heads = 1
+            if legacy_s1 and len(active) == 1 and rectangles == streams:
+                stripe_heads = min(spec.num_kv_heads, owners // (1 if merge_group else group)) or 1
+            stride = row_bytes * spec.num_kv_heads
+            stripe = row_bytes * stripe_heads
+            if stripe == stride:
+                band = hw.primitive_band("P01_datacopy", "hbm_read_bytes_per_s")
+                stripe_rate = band.value if band.found else None
+            else:
+                stripe_rate = _strided_kv_rate(hw, stripe, stride) or _strided_kv_rate(hw, row_bytes, stride)
+            if stripe_rate is None:
+                return ()
+            return (PipeCapTerm("hbm_r", stripe_rate * owners / (arch.aic_count * _MS_PER_SECOND)),)
+
+        def kv_hits(size: int, row_bytes: int, scales: int, scale_row_bytes: int) -> int:
+            if not reuse:
+                return 0
+            visits = size - visible_rows * row_bytes - scales
+            if antiquant:
+                # Per-channel scales stay in the producer UB across S2 for
+                # each BN rectangle. Other rectangles can still hit L2.
+                visits += scales - min(scales, spec.num_kv_heads * scale_row_bytes)
+            return max(0, visits)
+
+        # The AIV publishes each expanded operand into the shared L1 slot and
+        # reacquires that slot only after Cube consumes the preceding operand.
+        antiquant_sync_ms = s2_depth * paired_sync_ms
+        antiquant_via_gm = native_c8 and not arch.has_ub_to_l1
+        antiquant_workspace_in_l2 = (
+            len(aics) * s2 * (spec.head_dim + spec.v_head_dim) * elem_bytes * _S2_PIPELINE_SLOTS <= l2_capacity
+        )
+
+        def antiquant_operand(name: str, width: int) -> int:
+            elements = kv_rows * spec.num_kv_heads * width
+            expanded_bytes = ceil(elements * elem_bytes)
+            # Arch35 W8 NZ casts through FP16 for BF16 queries. Arch22
+            # DequantKV widens to FP32 for scale multiplication, then narrows.
+            casts = _ARCH22_INT8_ANTIQUANT_CASTS if antiquant_via_gm else 1 + (native_c8 and precision == "bf16")
+            compute(f"{name}_antiquant", vector=(casts + 1) * elements,
+                    mte3_bytes=0 if antiquant_via_gm else expanded_bytes, latency_ms=antiquant_sync_ms)
+            if antiquant_via_gm:
+                hits = expanded_bytes if antiquant_workspace_in_l2 else 0
+                memory(f"{name}_antiquant_workspace_write", expanded_bytes, write=True, hit=hits)
+                memory(f"{name}_antiquant_workspace_read", expanded_bytes, hit=hits)
+            return expanded_bytes
+
+        if phased_kv:
+            key_hits = kv_hits(k_operand, k_row_bytes, key_scales, k_aq_row)
+            memory("key_load", k_operand, vector=antiquant, latency_ms=command_setup_ms,
+                   parts=scaled_parts(k_operand, key_hits, key_scales,
+                                      unique_key_scales if antiquant else key_scales,
+                                      key_port if key_port.present else kv_port, key_scale_port),
+                   caps=kv_caps(spec.head_dim))
+            if antiquant:
+                k_operand = antiquant_operand("key", spec.head_dim)
+        if kv_load is not None:
+            stages.append(kv_load)
+        compute("qk", cube=2 * qk_cells * _align(spec.head_dim, reduction_quantum),
+                mte1_bytes=row_visits * q_operand_row + k_operand)
+        score_tiles = frozenset(tile for _, item in tiled for tile in item.score_tiles)
+        state_rows = max((m for m, _ in score_tiles), default=0)
+        state_bytes = state_rows * (spec.v_head_dim + _ONLINE_STATE_SCALARS) * _FP32_BYTES
+        ub_available = arch.ub_bytes - arch.simt_ub_carveout_bytes - state_bytes
+
+        def direct_ub(m: int, n: int) -> bool:
+            return gqa_l0c_to_ub_legal(
+                tile_m=m, tile_n=n, output_bits=_FP32_BITS, available_ub_bytes=ub_available,
+                split_k=1, paired_mix=paired_mix, inline_gm_post_ops=0,
+            )
+
+        # Fixpipe can publish a tail into a padded UB slot while softmax masks the unused lanes.
+        score_via_gm = not all(direct_ub(m, _align(n, _SCORE_UB_ALIGN)) for m, n in score_tiles)
+        v_width = _align(spec.v_head_dim, _CUBE_FRACTAL)
+        pv_via_gm = not all(direct_ub(m, v_width) for m, _ in score_tiles)
+        probability_via_gm = not arch.has_ub_to_l1
+        probability = ceil(pairs * elem_bytes)
+        workspace_bytes = arch.aic_count * _FIA_TILE * max(s2, v_width) * _FP32_BYTES
+        if arch22_prefill:
+            # Score, probability and PV occupy separate slots in the GM ring.
+            workspace_bytes = owners * s1 * ((s2 + v_width) * _FP32_BYTES + ceil(s2 * elem_bytes))
+        workspace_fits_l2 = workspace_bytes * _S2_PIPELINE_SLOTS <= l2_capacity
+        handoff("score_fixpipe", score, qk_cells * _FP32_BYTES, score_via_gm, "score_workspace_read")
         compute("online_softmax", vector=5 * pairs + 4 * row_visits)
-        if gm_workspace:
+        if probability_via_gm:
             memory("probability_workspace_write", probability, write=True,
                    hit=probability if workspace_fits_l2 else 0)
-            memory("probability_workspace_read", probability, hit=probability if workspace_fits_l2 else 0)
+            memory("probability_workspace_read", probability, hit=probability if workspace_fits_l2 else 0,
+                   local_hits=arch22_prefill)
         else:
             compute("probability_to_l1", mte3_bytes=probability)
-        compute("pv", cube=2 * pairs * spec.v_head_dim, mte1_bytes=probability + operands - k_operand)
-        if gm_workspace:
-            memory("pv_fixpipe", partial, write=True, hit=partial if workspace_fits_l2 else 0, fixpipe=True)
-            memory("partial_workspace_read", partial, vector=True, hit=partial if workspace_fits_l2 else 0)
-        else:
-            compute("pv_fixpipe", fixpipe_bytes=partial)
-        compute("normalize", vector=spec.v_head_dim * (2 * row_visits + q_rows))
-        memory("output", out_bytes + lse_bytes, write=True)
+        if phased_kv:
+            value_hits = kv_hits(v_operand, v_row_bytes, value_scales, v_aq_row)
+            memory("value_load", v_operand, vector=antiquant, latency_ms=command_setup_ms,
+                   parts=scaled_parts(v_operand, value_hits, value_scales,
+                                      unique_value_scales if antiquant else value_scales,
+                                      value_port if value_port.present else kv_port, value_scale_port),
+                   caps=kv_caps(spec.v_head_dim))
+            if antiquant:
+                v_operand = antiquant_operand("value", spec.v_head_dim)
+        compute("pv", cube=2 * pv_cells * v_width, mte1_bytes=probability + v_operand)
+        handoff("pv_fixpipe", partial, pv_accumulator_rows * v_width * _FP32_BYTES,
+                pv_via_gm, "partial_workspace_read")
+        if phased_kv or long_prefill or arch22_prefill:
+            compute("online_output", vector=2 * spec.v_head_dim * row_visits)
+        s2_end = len(stages)
+        compute("normalize", vector=spec.v_head_dim * (
+            q_rows + split_rows + (0 if phased_kv or long_prefill or arch22_prefill else 2 * row_visits)
+        ))
+        if split_rows:
+            partial_rows = q_rows + split_rows
+            partial_bytes = partial_rows * (spec.v_head_dim + _ONLINE_STATE_SCALARS) * _FP32_BYTES
+            memory("flashdecode_partials_write", partial_bytes, write=True,
+                   hit=partial_bytes if partial_bytes <= l2_capacity else 0)
+            compute("flashdecode_sync", latency_ms=barrier_ms)
+            memory("flashdecode_partials_read", partial_bytes, vector=True,
+                   hit=partial_bytes if partial_bytes <= l2_capacity else 0)
+            compute("flashdecode_merge", vector=partial_rows * (2 * spec.v_head_dim + _SPLIT_MERGE_SCALAR_OPS))
+        memory("output", out_bytes + lse_bytes, write=True,
+               parts=((out_bytes, 0, output_port), (lse_bytes, 0, lse_port)))
         comm = op.declared_work.hccl_bytes
         link_us = 0.0
         if comm:
-            group = op.hccl_group
-            if group is None or group.fabric_tier is None or group.effective_rank_peak_gbps <= 0:
+            if not op.hccl_group.present:
+                raise ValueError("attention_communication_requires_resolved_fabric_group")
+            comm_group = op.hccl_group.value
+            if comm_group.fabric_tier == "infer" or comm_group.effective_rank_peak_gbps <= 0:
                 raise ValueError("attention_communication_requires_resolved_fabric_group")
             compute("context_parallel_exchange", hccl_bytes=comm)
-            link_us = comm / (group.effective_rank_peak_gbps * 1000)
+            link_us = comm / (comm_group.effective_rank_peak_gbps * 1000)
         ports = op.output_ports or (TensorPortContract(
             "output", "TND", spec.output_dtype,
             (spec.query_tokens, spec.num_q_heads, spec.v_head_dim),
             (spec.query_tokens, spec.num_q_heads, spec.v_head_dim), out_bytes, out_bytes,
         ),)
-        if spec.return_lse and all(port.port_name != "lse" for port in ports):
+        if spec.return_lse and not lse_port.present:
             shape = (spec.query_tokens, spec.num_q_heads)
             ports += (TensorPortContract("lse", "ND", "fp32", shape, shape, lse_bytes, lse_bytes),)
-        total = _total(stages, precision)
+        edges = [SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(stages)]
+        if decode_schedule:
+            # The controller and stream join at normalization. A deep legacy
+            # S1 itinerary uses the same double-buffered service as FlashDecode.
+            compute("fia_cv_schedule", vector=(prime + control_ops) * len(aivs),
+                    latency_ms=max(cv_fill_ms, cv_steady_ms))
+            cv_edges = (SyncEdge("fia_batch_schedule", "fia_cv_schedule", "control"),
+                        SyncEdge("fia_cv_schedule", "normalize", "control"))
+        waves: tuple[TileWaveSpec, ...] = ()
+        stage_links = any(wait.wait_stage for wait in stream.wait_events) or any(
+            signal.signal_stage for signal in stream.signal_events)
+        total = None
+        if ((arch22_prefill or (long_prefill and not (score_via_gm or pv_via_gm))) and not stage_links
+                and s2_depth > 2 * (_FIA_PREFILL_PRELOAD_SLOTS - 1)):
+            total = _total(stages, precision)
+            stages[s2_start:s2_end] = _prefill_s2_pipeline(
+                stages[s2_start:s2_end], s2_depth, precision, critical_cells=critical_cells, tile_cells=s1 * s2,
+            )
+            edges = [SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(stages)]
+        elif decode_schedule and s2_depth >= _S2_PIPELINE_SLOTS and not stage_links:
+            total = _total(stages, precision)
+            body = stages[s2_start:s2_end]
+            work = _total(body, precision)
+            # The two slots overlap K/V DMA and Cube/Vector service. Sum
+            # commands on each pipe and expose one slot's setup at the head.
+            stages[s2_start:s2_end] = [LeafStageSpec(
+                "s2_decode_stream", replace(work, l2_bytes=0),
+                hbm_accesses=tuple(access for stage in body for access in stage.hbm_accesses),
+                placement=tuple({place: None for stage in body for place in stage.placement}),
+                caps=_s2_stream_caps(body),
+                latency_ms=max(stage.latency_ms for stage in body) / s2_depth,
+            )]
+            edges = [SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(stages[:-1])]
+        elif ((legacy_s1 or (antiquant and not merge_group)) and s2_depth >= _S2_PIPELINE_SLOTS
+              and not stage_links):
+            body = stages[s2_start:s2_end]
+            loop_edges = tuple(SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(body))
+            loop_edges += tuple(SyncEdge(stage.stage_id, stage.stage_id, "loop_lag", iteration_lag=1)
+                                for stage in body)
+            prefix, suffix = stages[:s2_start], stages[s2_end:]
+            phases = (
+                WavePhaseSpec("inputs", tuple(prefix),
+                              tuple(SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(prefix))),
+                WavePhaseSpec("s2_tiles", tuple(_s2_batch(s, 0, 1, s2_depth, periodic=True) for s in body),
+                              loop_edges, repeat_count=s2_depth - 1),
+                WavePhaseSpec("s2_tail", tuple(
+                    _s2_batch(s, s2_depth - 1, s2_depth, s2_depth, periodic=True) for s in body),
+                    loop_edges),
+            )
+            drain = WavePhaseSpec("output", tuple(suffix),
+                                  tuple(SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(suffix)),
+                                  is_drain=True)
+            waves = (TileWaveSpec(0, (0,), phases, drain_phase=Slot.of(drain) if drain is not None else Slot.empty(), slots_depth=_S2_PIPELINE_SLOTS),)
+        elif decode_schedule and s2_depth > _S2_PIPELINE_SLOTS and not stage_links:
+            body = stages[s2_start:s2_end]
+            work = _total(body, precision)
+            accesses = tuple(access for stage in body for access in stage.hbm_accesses)
+            # At steady state K and V keep the same memory pipe busy while the
+            # other slot advances through QK, softmax and PV.
+            stages[s2_start:s2_end] = [LeafStageSpec(
+                "s2_decode_stream", replace(work, l2_bytes=0), hbm_accesses=accesses,
+                placement=tuple({place: None for stage in body for place in stage.placement}),
+                caps=tuple({cap: None for stage in body for cap in stage.caps}),
+                latency_ms=max(stage.latency_ms for stage in body) / s2_depth,
+            )]
+            edges = [SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(stages)]
+        elif (spec.phase == "decode" or spec.query_tokens <= _S2_SHORT_PREFILL_Q_MAX) and s2_depth >= _S2_PIPELINE_SLOTS and not stage_links:
+            # Ping-pong S2 buffers let the next load and QK run during the preceding PV.
+            # Each pipe stage retains its own issue order, and the epilogue joins both batches.
+            middle = _ceil_div(s2_depth, _S2_PIPELINE_SLOTS)
+            body = stages[s2_start:s2_end]
+            next_batch = [_s2_batch(stage, middle, s2_depth, s2_depth) for stage in body]
+            stages[s2_start:s2_end] = [_s2_batch(stage, 0, middle, s2_depth) for stage in body] + next_batch
+            edges.extend(SyncEdge(a.stage_id, b.stage_id) for a, b in zip(body, next_batch, strict=True))
+            edges.extend(SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(next_batch))
+            # The same owners publish score and PV on one Fixpipe and reuse the paired flags.
+            edges.append(SyncEdge("pv_fixpipe", "score_fixpipe_next"))
+            if paired_sync_ms:
+                edges.append(SyncEdge("pv_fixpipe_sync", "score_fixpipe_sync_next", "paired_ffts"))
+            edges.append(SyncEdge(next_batch[-1].stage_id, "normalize"))
+        if decode_schedule:
+            edges.extend(cv_edges)
+        total = total if total is not None else _total(stages, precision)
         copied = tuple(access for stage in stages for access in stage.hbm_accesses)
         hits = sum(access.hit_bytes for access in copied)
         misses = sum(access.miss_bytes for access in copied)
@@ -321,17 +1530,28 @@ class _AttentionPhysics:
             workspace_peak_bytes=op.workspace_bytes, l2_hit_bytes=hits, l2_miss_bytes=misses,
             hbm_read_bytes=int(total.hbm_read_bytes), hbm_write_bytes=int(total.hbm_write_bytes),
         )
-        capture = op.capture_eligibility or CaptureEligibility(
+        capture = op.capture_eligibility.value_or(CaptureEligibility(
             op.capture_mode != "eager", op.capture_mode,
             "eager_host_dispatch" if op.capture_mode == "eager" else "aclgraph_replay",
-        )
-        setup_us = (hw.primitive_band("P02_load_data", "setup_ns") or 0.0) / 1000 if pairs else 0.0
+        ))
+        setup_us = (hw.primitive_band("P02_load_data", "setup_ns").value_or(0.0)) / 1000 if pairs else 0.0
         cube_us = total.total_aic_flops / (hw.native_cube_peak_tflops(precision) * 1e6) if pairs else 0.0
         vector_us = total.vector_time_us(dict(hw.vector_peaks_tflops))
         read_us = total.hbm_read_bytes / (arch.hbm_read_gbps * 1000)
         write_us = total.hbm_write_bytes / (arch.hbm_write_gbps * 1000)
         hbm_us = max(read_us + arch.hbm_rw_alpha * write_us, write_us + arch.hbm_rw_alpha * read_us)
-        compute_us = max(cube_us, vector_us)
+        pipe_us = max(
+            (amount * 1e6 / arch.chip_pipe_rate(pipe) for pipe, amount in (
+                ("mte1", total.mte1_bytes),
+                ("mte2_aic", total.mte2_aic_bytes),
+                ("mte2_aiv", total.mte2_aiv_bytes),
+                ("mte3", total.mte3_bytes),
+                ("fixpipe", total.fixpipe_bytes),
+                ("l2", sum(access.hit_bytes for access in copied if not access.l2_hits_on_copy_pipe)),
+            ) if amount),
+            default=0.0,
+        )
+        compute_us = max(cube_us, vector_us, pipe_us)
         bound = TheoreticalLowerBound(compute_us, hbm_us, link_us, setup_us,
                                       l_star_us=max(compute_us, hbm_us, link_us, setup_us))
         lineage = CaptureAndCalibrationLineage(
@@ -339,18 +1559,19 @@ class _AttentionPhysics:
             "MIX", capture, bound, hw.primitive_binding.manifest_sha256, abi.upstream_source_ref,
         )
         return LeafExecutionProgram(
-            op.occurrence_key, op.family, abi.implementation_id, "dag", total, lineage,
-            op.stream_overlap or StreamOverlapContract(op.stream_id, "compute_main"),
-            emitted_ports=ports, stages=tuple(stages),
-            sync_edges=tuple(SyncEdge(a.stage_id, b.stage_id) for a, b in zip(stages, stages[1:], strict=False)),
+            op.occurrence_key, op.family, abi.implementation_id, "periodic_waves" if waves else "dag", total, lineage,
+            stream,
+            emitted_ports=ports, stages=() if waves else tuple(stages),
+            sync_edges=() if waves else tuple(edges), tile_waves=waves, use_c11_wave_accel=bool(waves),
             floor=LowerBoundFloor(setup_ms=setup_us / 1000, provenance="hardware_invocation"),
-            memory_delta=memory_delta, useful_flops=((precision, 2 * useful * (spec.head_dim + spec.v_head_dim)),),
+            memory_delta=memory_delta, useful_flops=Metric.present(((precision, 2 * useful * (spec.head_dim + spec.v_head_dim)),)),
         )
 
 
 ATTENTION_LEAF_DESCRIPTOR = LeafKernelDescriptor(
     "attention", frozenset({"attention"}),
-    frozenset({"fused_infer_attention_score", "gqa_int8_nz_gather_bf16_fia", "qfa_mxfp8_tnd", "qfa_mxfp8_n2tgd"}),
+    frozenset({"fused_infer_attention_score", _GATHER_IMPLEMENTATION, *_QFA_IMPLEMENTATIONS.values()}),
     _AttentionPhysics(),
-    upstream_sources=("vllm_ascend/attention/attention_v1.py", "vllm_ascend/attention/attention_c8_mxfp.py"),
+    supports_periodic_waves=True,
+    upstream_sources=(_CALLER_ATTENTION_ATTENTION_V1_PY.relative_path, _CALLER_ATTENTION_ATTENTION_C8_MXFP_PY.relative_path),
 )

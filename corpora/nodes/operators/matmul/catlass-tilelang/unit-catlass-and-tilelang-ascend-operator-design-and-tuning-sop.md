@@ -1,7 +1,7 @@
 ---
 schema: mindie-graded-unit/1
 id: unit-catlass-and-tilelang-ascend-operator-design-and-tuning-sop
-revision: 1
+revision: 2
 tier: L2
 category: sop
 domain_path: matmul/catlass-tilelang
@@ -198,7 +198,7 @@ For TileLang CV fusion, use the platform's Developer or Expert CV pattern: `T.Sc
 
 ## 5. Verify correctness first, then Cube MAC utilization against the aclnn baseline
 
-Correctness comes before any `aic_mac_ratio` or speedup claim. Freeze a reference from `torch_npu.npu_matmul`, `aclnnMatmul`, or a CPU fp32 implementation whose numerical order matches the operator contract. For a quantized GEMM, use an independent golden that mirrors the scale/zero-point and accumulation order; a final magnitude match does not prove an exact integer dot.
+Correctness comes before any `aic_mac_ratio` or speedup claim. Freeze a reference from `torch.matmul(a, b)` on NPU tensors, `aclnnMatmul`, or a CPU fp32 implementation whose numerical order matches the operator contract. For a quantized GEMM, use an independent golden that mirrors the scale/zero-point and accumulation order; a final magnitude match does not prove an exact integer dot.
 
 Cover at least: an aligned `M,N,K` case, a small-M case, a prime/unaligned tail, the real-network shapes, every declared dtype/transpose/layout instance, a grouped-GEMM uneven group, and a fused epilogue case with `N` larger than one L1 N-tile. Require the exact output dtype, finiteness, max-abs/relative error inside tolerance, unchanged inputs and repeatability. For MLA/FlashAttention, also check the mask identity, the online-softmax rescale and `propagate_nan` behavior against the reference.
 

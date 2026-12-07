@@ -54,6 +54,7 @@ __all__ = (
     "parse_context_env",
     "serialize_context_env",
     "strip_context_for_public_issue",
+    "strip_issue_text",
 )
 
 ENV_CONTEXT_KEY = "MINDIE_DIAGNOSTICS_CONTEXT"
@@ -67,6 +68,12 @@ _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 ISSUE_STRIPPED_KEYS: frozenset[str] = frozenset(
     {
         "timestamp_utc",
+        "timestamp",
+        "root_cause_timestamp",
+        "incident_id",
+        "incident_ids",
+        "diagnostics_incident_id",
+        "local_incident_id",
         "correlation",
         "trace_id",
         "operation_id",
@@ -74,6 +81,8 @@ ISSUE_STRIPPED_KEYS: frozenset[str] = frozenset(
         "phase_id",
         "active_phases",
         "pid",
+        "ppid",
+        "process_id",
         "consent_scope_key",
         ENV_INVOCATION_TOKEN_KEY,
         ENV_INVOCATION_TOKEN_KEY.lower(),
@@ -81,6 +90,33 @@ ISSUE_STRIPPED_KEYS: frozenset[str] = frozenset(
         ENV_CONTEXT_KEY.lower(),
     }
 )
+_ISSUE_IDENTIFIER_KEYS = frozenset(
+    {"incident_id", "incident_ids", "diagnostics_incident_id", "local_incident_id",
+     "trace_id", "operation_id", "parent_operation_id", "phase_id"}
+)
+_CLOCK_TIME = r"\d{2}:\d{2}:\d{2}(?:\.\d+(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"
+_SYSLOG_TIMESTAMP = (
+    rf"^(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[ \t]+\d{{1,2}}[ \t]+{_CLOCK_TIME}"
+)
+_LOG_TIMESTAMP = rf"(?:{_SYSLOG_TIMESTAMP}|(?<!\d)\d{{4}}-\d{{2}}-\d{{2}}[-T ]{_CLOCK_TIME})"
+_ISSUE_LOCAL_TEXT = re.compile(
+    rf"{_LOG_TIMESTAMP}|(?<![\d:]){_CLOCK_TIME}(?!\d|:\d)"
+    r"""|\b(?:(?:ppid|pid|process[_ -]?id)["']?\s*(?:[:=]\s*|\s+)["']?\d+)"""
+    r"""\b|\b(?:(?:diagnostics|local)[_ -]?)?incident[_ -]?id["']?\s*[:=]\s*["']?[\w-]+""",
+    re.IGNORECASE | re.MULTILINE,
+)
+_LOG_HEADER_PID = re.compile(
+    r"(\[(?:ERROR|FATAL|CRITICAL|WARNING|WARN|INFO|DEBUG|EVENT)\]\s+\w+\(\s*)\d+(?=\s*,)"
+    rf"|({_LOG_TIMESTAMP}[ \t]+(?:(?:\[REDACTED:[A-Z0-9_]+\]|[\w.-]+)[ \t]+)?[\w.-]+\[)\d+(?=\]:)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_ISSUE_ID_TOKEN = re.compile(r"(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])", re.IGNORECASE)
+
+
+def strip_issue_text(text: str) -> str:
+    """Remove local timestamps and labeled process and incident IDs from issue text."""
+    text = _LOG_HEADER_PID.sub(r"\1\2[REDACTED:LOCAL_CONTEXT]", text)
+    return _ISSUE_LOCAL_TEXT.sub("[REDACTED:LOCAL_CONTEXT]", text)
 
 _TRACE_ID: ContextVar[str | None] = ContextVar("mindie_diag_trace_id", default=None)
 _OPERATION_ID: ContextVar[str | None] = ContextVar("mindie_diag_operation_id", default=None)
@@ -141,7 +177,8 @@ def parse_context_env(raw: str | None) -> CorrelationContext | None:
         return None
     try:
         raw_bytes = raw.encode("utf-8")
-    except UnicodeEncodeError:
+    except UnicodeEncodeError as exc:
+        record_degraded("diagnostic_context_encoding_invalid", type(exc).__name__)
         return None
     if len(raw_bytes) > MAX_CONTEXT_ENV_BYTES:
         return None
@@ -377,34 +414,62 @@ def child_env_with_context(
     return merged
 
 
-def _strip_value(value: object) -> object:
-    if isinstance(value, Mapping):
-        cleaned: dict[str, object] = {}
-        for k, v in value.items():
-            key_str = str(k)
-            if key_str in ISSUE_STRIPPED_KEYS or key_str.lower() in ISSUE_STRIPPED_KEYS:
-                continue
-            cleaned[key_str] = _strip_value(v)
-        return cleaned
-    if isinstance(value, list):
-        return [_strip_value(item) for item in value]
-    if isinstance(value, tuple):
-        return [_strip_value(item) for item in value]
-    return value
+def _issue_field(key: str) -> str:
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", key).replace("-", "_").lower()
+
+
+def _local_issue_ids(value: object, field: str = "") -> Iterator[str]:
+    match value:
+        case Mapping():
+            for key, child in value.items():
+                yield from _local_issue_ids(child, _issue_field(str(key)))
+        case list() | tuple():
+            for child in value:
+                match child:
+                    case [str() as key, item] if field == "attributes":
+                        yield from _local_issue_ids(item, _issue_field(key))
+                    case _:
+                        yield from _local_issue_ids(child, field)
+        case str() if field in _ISSUE_IDENTIFIER_KEYS and _ISSUE_ID_TOKEN.fullmatch(value):
+            yield value.lower()
 
 
 def strip_context_for_public_issue(record: Mapping[str, object]) -> dict[str, object]:
-    """Strip all local correlation, PID, timestamp, consent_scope_key, and env context fields."""
-    stripped = _strip_value(record)
-    assert isinstance(stripped, dict)
-    attrs = stripped.get("attributes")
-    if isinstance(attrs, list):
-        filtered_attrs: list[object] = []
-        for item in attrs:
-            if isinstance(item, list) and len(item) == 2 and isinstance(item[0], str):
-                key_l = item[0].lower()
-                if item[0] in ISSUE_STRIPPED_KEYS or key_l in ISSUE_STRIPPED_KEYS:
-                    continue
-            filtered_attrs.append(item)
-        stripped["attributes"] = filtered_attrs
-    return stripped
+    """Remove local identifiers and timestamps from structured fields and retained text."""
+    local_ids = frozenset(_local_issue_ids(record))
+
+    def clean_text(text: str) -> str:
+        return _ISSUE_ID_TOKEN.sub(
+            lambda match: "[REDACTED:LOCAL_CONTEXT]" if match.group().lower() in local_ids else match.group(),
+            strip_issue_text(text),
+        )
+
+    def clean_record(value: Mapping[str, object]) -> dict[str, object]:
+        return {
+            clean_text(key): clean(child, _issue_field(key))
+            for key, child in value.items()
+            if _issue_field(key) not in ISSUE_STRIPPED_KEYS
+        }
+
+    def clean(value: object, field: str = "") -> object:
+        match value:
+            case Mapping():
+                return clean_record(value)
+            case list() | tuple() if field == "attributes":
+                attrs: list[object] = []
+                for child in value:
+                    match child:
+                        case [str() as key, item]:
+                            if _issue_field(key) not in ISSUE_STRIPPED_KEYS:
+                                attrs.append([clean_text(key), clean(item)])
+                        case _:
+                            attrs.append(clean(child))
+                return attrs
+            case list() | tuple():
+                return [clean(child) for child in value]
+            case str():
+                return clean_text(value)
+            case _:
+                return value
+
+    return clean_record(record)

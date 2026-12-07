@@ -17,6 +17,7 @@ import dataclasses
 import hashlib
 import json
 import shutil
+import struct
 import sys
 import tempfile
 import time
@@ -25,7 +26,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from mindie_agent.integrations.api import SimScreenEntry, SimScreenResult
 from mindie_agent.coord.api import LeaseRequest, MachineRecord
 from mindie_agent.coord.host_queue_client import HostQueueClient, LocalHostQueueTransport
 from mindie_agent.core.api import (
@@ -37,14 +37,20 @@ from mindie_agent.core.api import (
     run_owned,
     spawn_owned,
 )
+from mindie_agent.core.artifacts import RunArtifactRef
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
-from mindie_agent.exp.api import TrialMeasurement
+from mindie_agent.exp.api import ExperimentFingerprint
 from mindie_agent.exp.evaluator import UnmeasuredCompositeSpeedupError, assess_stagnation
-from mindie_agent.exp.ledger import ExperimentLedger, build_experiment_fingerprint
-from mindie_agent.offload.api import OffloadDecision, OffloadPolicy, WorkloadTier
+from mindie_agent.exp.ledger import (
+    EvidenceIntent,
+    ExperimentLedger,
+    RecordCommitReceipt,
+    build_experiment_fingerprint,
+)
+from mindie_agent.integrations.api import SimScreenEntry, SimScreenResult
+from mindie_agent.offload.api import OffloadPolicy, WorkloadTier
 from mindie_agent.offload.executor import build_t3_start_spec, submit_t3_background_job
 from mindie_agent.offload.router import (
-    LocalProbeSnapshot,
     OffloadRoutingError,
     parse_lease_receipt,
     route_workload,
@@ -58,6 +64,8 @@ from mindie_agent.remote.api import (
     TargetSpec,
 )
 from mindie_agent.remote.subreaper_daemon import uds_call
+from tests.cli.test_workflows import pr_ab_artifact
+from tests.exp.test_ledger_custody import WORKLOAD, qualified_trials
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SUBREAPER_SCRIPT = REPO_ROOT / "mindie_agent" / "remote" / "subreaper_daemon.py"
@@ -110,7 +118,7 @@ def _running_subreaper(tmp_path: Path) -> Iterator[Path]:
     sock_path = run_dir / "daemon.sock"
     short_tmp_dir: Path | None = None
     if len(str(sock_path).encode("utf-8")) >= 98:
-        short_tmp_dir = Path(tempfile.mkdtemp(prefix="msr-t3-", dir="/tmp"))
+        short_tmp_dir = Path(tempfile.mkdtemp(prefix="msr-t3-", dir=None if sys.platform == "win32" else "/tmp"))
         run_dir = short_tmp_dir
         sock_path = run_dir / "daemon.sock"
 
@@ -218,30 +226,67 @@ def _run_mindie_cli(*args: str, cwd: Path | None = None) -> tuple[int, str, str]
     )
 
 
-def _ab_ba_trials(
-    baseline: float,
-    candidate: float,
+def _worker_load_evidence(library: Path, exp_id: str, run_id: str) -> tuple[EvidenceIntent, ...]:
+    elf_digest = hashlib.sha256(library.read_bytes()).hexdigest()
+    receipt = library.with_name(f"{exp_id}-worker-load.json")
+    receipt_schema = "mindie-worker-load-receipt/1"
+    content = json.dumps({
+        "schema": receipt_schema, "run_id": run_id, "worker_pid": 1234,
+        "loaded": True, "loaded_path": str(library), "elf_sha256": elf_digest,
+    }).encode("utf-8")
+    receipt.write_bytes(content)
+    created_at = "2026-11-29T00:00:00Z"
+    return (
+        EvidenceIntent(RunArtifactRef("loaded_so", "elf", str(library), elf_digest, created_at, exp_id)),
+        EvidenceIntent(RunArtifactRef(
+            "worker_load_receipt", receipt_schema, str(receipt), hashlib.sha256(content).hexdigest(),
+            created_at, exp_id, run_id,
+        )),
+    )
+
+
+def _record_ab_measurement(
+    ledger: ExperimentLedger,
+    campaign_id: str,
     *,
-    tag: str,
-    card_seconds: float = 12.0,
-) -> tuple[TrialMeasurement, ...]:
-    """Build 4 balanced AB/BA paired trials with distinct deterministic evidence digests."""
-    orders: tuple[tuple[int, str], ...] = ((1, "AB"), (2, "BA"), (3, "AB"), (4, "BA"))
-    out: list[TrialMeasurement] = []
-    for idx, order in orders:
-        jitter = 1.0 + (0.002 if idx % 2 == 1 else -0.002)
-        ev_sha = hashlib.sha256(f"{tag}:{idx}:{order}:{baseline}:{candidate}".encode()).hexdigest()
-        out.append(
-            TrialMeasurement(
-                round_index=idx,
-                order="AB" if order == "AB" else "BA",
-                baseline_metric=baseline,
-                candidate_metric=round(candidate * jitter, 4),
-                evidence_sha256=ev_sha,
-                card_seconds=card_seconds,
-            )
+    exp_id: str,
+    fingerprint: ExperimentFingerprint,
+    baseline_source_digest: str,
+    candidate_metric: float,
+    candidate_id: str | None = None,
+    unbalanced: bool = False,
+    thermal_throttled: bool = False,
+    worker_library: Path | None = None,
+    **record_options: Any,
+) -> RecordCommitReceipt:
+    trials = tuple(
+        dataclasses.replace(
+            trial, baseline_source_digest=baseline_source_digest, baseline_metric=1000.0,
+            candidate_metric=candidate_metric,
         )
-    return tuple(out)
+        for trial in qualified_trials(fingerprint, candidate_id or exp_id, card_seconds=12.0)
+    )
+    if unbalanced:
+        trials = tuple(dataclasses.replace(trial, order="AB") for trial in trials)
+    if thermal_throttled:
+        trials = (dataclasses.replace(trials[0], thermal_throttled=True), *trials[1:])
+    run_ids = tuple(trial.candidate_run_id for trial in trials if trial.candidate_run_id is not None)
+    measurement = pr_ab_artifact(ledger.db_path.with_name(f"{exp_id}-pr-ab.json"), exp_id, trials)
+    evidence = (measurement,)
+    if worker_library is not None:
+        evidence += _worker_load_evidence(worker_library, exp_id, run_ids[0])
+    if record_options.get("parent_exp_ids"):
+        record_options.setdefault("joint_measurement_digest", f"sha256:{measurement.ref.sha256}")
+
+    receipt = ledger.record_experiment(
+        campaign_id, exp_id=exp_id, fingerprint=fingerprint, baseline_source_digest=baseline_source_digest,
+        trials=trials, run_ids=run_ids, workload_id=WORKLOAD, candidate_id=candidate_id,
+        compile_ok=True, oracle_passed=True, generalization_ok=True, evidence=evidence,
+        require_loaded_so=worker_library is not None, **record_options,
+    )
+    verification = ledger.verify_experiment(campaign_id, exp_id)
+    assert not verification.problems, verification.problems
+    return receipt
 
 
 @pytest.mark.tier1
@@ -525,7 +570,13 @@ def test_sim_screen_to_exp_ledger_presubmit_and_ab_ba_gate_e2e(tmp_path: Path) -
 
     repo_dir = _init_git_repo(tmp_path / "work_repo")
     so_path = tmp_path / "libcustom_attn.so"
-    so_path.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"mindie-native-kernel-v1" * 16)
+    # Minimal AArch64 shared ELF fixture with load and dynamic segments.
+    elf = bytearray(64 + 2 * 56)
+    elf[:7] = b"\x7fELF\x02\x01\x01"
+    struct.pack_into("<HHIQQQIHHHHHH", elf, 16, 3, 183, 1, 0, 64, 0, 0, 64, 56, 2, 0, 0, 0)
+    struct.pack_into("<IIQQQQQQ", elf, 64, 1, 4, 0, 0, 0, len(elf), len(elf), 1)
+    struct.pack_into("<IIQQQQQQ", elf, 120, 2, 4, 120, 0, 0, 56, 56, 8)
+    so_path.write_bytes(elf)
 
     # 1. Compute genuine COOE-05 + COOE-06 fingerprint with real git + real .so SHA + secret redaction.
     fp_base = build_experiment_fingerprint(
@@ -556,7 +607,7 @@ def test_sim_screen_to_exp_ledger_presubmit_and_ab_ba_gate_e2e(tmp_path: Path) -
     )
     assert fp_cand.source_digest != fp_base.source_digest
 
-    # 2. Construct typed SimScreenResult (pass, OOM, worse-than-baseline, and 2 infra errors).
+    # 2. Construct typed SimScreenResult with feasible candidates, proved OOM, and two infra errors.
     with pytest.raises(ValueError, match="infra error"):
         SimScreenEntry(
             candidate_id="bad-infra-screened-out",
@@ -593,14 +644,13 @@ def test_sim_screen_to_exp_ledger_presubmit_and_ab_ba_gate_e2e(tmp_path: Path) -
             ),
             SimScreenEntry(
                 candidate_id="cand-worse",
-                status="screened_out",
+                status="pass",
                 hbm_feasible=True,
                 predicted_metric=860.0,
                 baseline_metric=1000.0,
                 predicted_ratio=0.86,
                 hbm_used_gib=32.0,
                 hbm_budget_gib=64.0,
-                reject_reason="predicted_worse_than_baseline",
             ),
             SimScreenEntry(
                 candidate_id="cand-infra-timeout",
@@ -664,11 +714,14 @@ def test_sim_screen_to_exp_ledger_presubmit_and_ab_ba_gate_e2e(tmp_path: Path) -
     assert rc_imp == 0, f"exp screen-import failed: stdout={out_imp} stderr={err_imp}"
     imp_payload = json.loads(out_imp)["payload"]
     assert imp_payload["imported_total"] == 5
-    assert imp_payload["queued_count"] == 1
-    assert imp_payload["screened_out_count"] == 2
+    assert imp_payload["queued_count"] == 2
+    assert imp_payload["screened_out_count"] == 1
     assert imp_payload["pending_preserved_count"] == 2
 
     # 4. Pre-submission gate CLI exit codes: 0=submit (pass & pending), 3=screened_out.
+    conditions = {"sku": "A3", "batch": "8"}
+    scope_file = tmp_path / "scope.json"
+    scope_file.write_text(json.dumps(conditions), encoding="utf-8")
     rc_pass, out_pass, _ = _run_mindie_cli(
         "exp",
         "gate",
@@ -682,10 +735,14 @@ def test_sim_screen_to_exp_ledger_presubmit_and_ab_ba_gate_e2e(tmp_path: Path) -
         "cand-pass",
         "--candidate-id",
         "cand-pass",
+        "--scope-json",
+        str(scope_file),
         "--json",
     )
     assert rc_pass == 0
-    assert json.loads(out_pass)["payload"]["decision"] == "submit"
+    pass_decision = json.loads(out_pass)["payload"]
+    assert pass_decision["decision"] == "submit"
+    supported_exp_id = pass_decision["exp_id"]
 
     rc_oom, out_oom, _ = _run_mindie_cli(
         "exp",
@@ -745,7 +802,7 @@ def test_sim_screen_to_exp_ledger_presubmit_and_ab_ba_gate_e2e(tmp_path: Path) -
     assert pend_dec["decision"] == "submit"
     assert "pending" in pend_dec["reason"].lower()
 
-    # 5. Seed a recovery block in PROGRESS.md, commit a 4-round AB/BA supported experiment, verify preservation.
+    # 5. Seed a recovery block in PROGRESS.md and verify it survives recording the five-block experiment.
     existing_progress = progress_md.read_text(encoding="utf-8")
     custom_inflight = (
         "<!-- mindie:in_flight_runs:start -->\n"
@@ -763,21 +820,23 @@ def test_sim_screen_to_exp_ledger_presubmit_and_ab_ba_gate_e2e(tmp_path: Path) -
     )
 
     ledger = ExperimentLedger(ledger_db, progress_path=progress_md)
-    rec_supported = ledger.record_experiment(
+    rec_supported = _record_ab_measurement(
+        ledger,
         campaign_id,
-        exp_id="exp-001-supported",
+        exp_id=supported_exp_id,
         hypothesis="Fused QK norm increases decode tok/s >= 25%",
         fingerprint=fp_cand,
         baseline_source_digest=fp_base.source_digest,
-        trials=_ab_ba_trials(1000.0, 1280.0, tag="exp-001"),
-        conditions={"sku": "A3", "batch": "8"},
+        candidate_metric=1280.0,
+        conditions=conditions,
         candidate_id="cand-pass",
-        require_loaded_so=True,
+        worker_library=so_path,
     )
     gv = rec_supported.record.gate_verdict
     assert gv.verdict == "supported"
     assert gv.outcome == "verified"
     assert gv.distill_ready is True
+    assert gv.independent_block_count == 5
     assert gv.speedup_ratio is not None and gv.speedup_ratio >= 1.25
     assert gv.ci_lower_ratio is not None and gv.ci_lower_ratio > 1.0
     assert rec_supported.progress_unconfirmed is False
@@ -785,7 +844,7 @@ def test_sim_screen_to_exp_ledger_presubmit_and_ab_ba_gate_e2e(tmp_path: Path) -
     # Verify PROGRESS.md preserved the in-flight recovery block & SQLite marked cand-pass measured.
     updated_progress = progress_md.read_text(encoding="utf-8")
     assert "active_job=t3_recovery_sentinel_42" in updated_progress
-    assert "exp-001-supported" in updated_progress
+    assert supported_exp_id in updated_progress
 
     conn = open_database(ledger_db, policy=SqlitePolicy(readonly=True, create=False))
     assert conn is not None
@@ -795,77 +854,71 @@ def test_sim_screen_to_exp_ledger_presubmit_and_ab_ba_gate_e2e(tmp_path: Path) -
             "WHERE campaign_id = ? AND candidate_id = ?",
             (campaign_id, "cand-pass"),
         ).fetchone()
-        assert row == ("measured", "exp-001-supported")
+        assert row == ("measured", supported_exp_id)
 
     # 6. Deduplication gate blocks re-running the identical settled fingerprint (exit 3).
     dup_gate = ledger.check_presubmit_gate(
         campaign_id,
         source_digest=fp_cand.source_digest,
         config_key="cand-pass",
-        conditions={"sku": "A3", "batch": "8"},
+        conditions=conditions,
     )
     assert dup_gate.decision == "duplicate"
-    assert dup_gate.prior_exp_id == "exp-001-supported"
+    assert dup_gate.prior_exp_id == supported_exp_id
     assert dup_gate.prior_verdict == "supported"
 
     # 7. AB/BA gate integrity checks: unbalanced AB-only, thermal throttle, identical source, guard regression.
-    unbalanced_trials = (
-        TrialMeasurement(round_index=1, order="AB", baseline_metric=1000.0, candidate_metric=1300.0),
-        TrialMeasurement(round_index=2, order="AB", baseline_metric=1000.0, candidate_metric=1310.0),
-    )
-    rec_unbal = ledger.record_experiment(
+    rec_unbal = _record_ab_measurement(
+        ledger,
         campaign_id,
         exp_id="exp-002-unbalanced",
         hypothesis="Unbalanced AB-only must be inconclusive",
         fingerprint=fp_cand,
         baseline_source_digest=fp_base.source_digest,
-        trials=unbalanced_trials,
+        candidate_metric=1300.0,
+        unbalanced=True,
         conditions={"sku": "A3", "batch": "16"},
     )
     assert rec_unbal.record.gate_verdict.verdict == "inconclusive"
     assert rec_unbal.record.gate_verdict.outcome == "measurement_invalid"
+    assert "unbalanced_ab_ba_order:expected_both_AB_and_BA" in rec_unbal.record.gate_verdict.problems
 
-    throttled_trials = (
-        TrialMeasurement(
-            round_index=1,
-            order="AB",
-            baseline_metric=1000.0,
-            candidate_metric=1300.0,
-            thermal_throttled=True,
-        ),
-        TrialMeasurement(round_index=2, order="BA", baseline_metric=1000.0, candidate_metric=1290.0),
-    )
-    rec_throt = ledger.record_experiment(
+    rec_throt = _record_ab_measurement(
+        ledger,
         campaign_id,
         exp_id="exp-003-throttled",
         hypothesis="Thermal throttle invalidates measurement",
         fingerprint=fp_cand,
         baseline_source_digest=fp_base.source_digest,
-        trials=throttled_trials,
+        candidate_metric=1300.0,
+        thermal_throttled=True,
         conditions={"sku": "A3", "batch": "32"},
     )
     assert rec_throt.record.gate_verdict.verdict == "inconclusive"
     assert rec_throt.record.gate_verdict.outcome == "measurement_invalid"
+    assert "round_1_thermal_throttled" in rec_throt.record.gate_verdict.problems
 
-    rec_same_src = ledger.record_experiment(
+    rec_same_src = _record_ab_measurement(
+        ledger,
         campaign_id,
         exp_id="exp-004-same-src",
         hypothesis="Identical source_digest vs baseline must fail Gate 2",
         fingerprint=fp_cand,
         baseline_source_digest=fp_cand.source_digest,
-        trials=_ab_ba_trials(1000.0, 1280.0, tag="same-src"),
+        candidate_metric=1280.0,
         conditions={"sku": "A3", "batch": "64"},
     )
     assert rec_same_src.record.gate_verdict.verdict == "inconclusive"
     assert "source_digest_identical_to_baseline" in rec_same_src.record.gate_verdict.problems
 
-    rec_guard = ledger.record_experiment(
+    rec_guard = _record_ab_measurement(
+        ledger,
         campaign_id,
         exp_id="exp-005-guard-reg",
         hypothesis="Guard workload regression must be refuted at Gate 3",
         fingerprint=fp_cand,
         baseline_source_digest=fp_base.source_digest,
-        trials=_ab_ba_trials(1000.0, 1300.0, tag="guard-reg"),
+        candidate_metric=1300.0,
         guard_workloads=[{"name": "prefill_8k", "speedup_ratio": 0.91}],
         conditions={"sku": "A3", "batch": "128"},
     )
@@ -896,7 +949,7 @@ def test_exp_ledger_anti_multiply_ban_and_har33_stagnation_e2e(tmp_path: Path) -
     repo_dir = _init_git_repo(tmp_path / "har33_repo")
     ledger = ExperimentLedger(tmp_path / "exp-ledger.sqlite3", progress_path=tmp_path / "PROGRESS.md")
 
-    def _next_commit_fp(label: str, config_key: str) -> Any:
+    def _next_commit_fp(label: str, config_key: str) -> ExperimentFingerprint:
         (repo_dir / "kernel.py").write_text(f"LABEL = {label!r}\n", encoding="utf-8")
         _git_commit(repo_dir, label)
         return build_experiment_fingerprint(repo_dir, config_key=config_key)
@@ -912,21 +965,23 @@ def test_exp_ledger_anti_multiply_ban_and_har33_stagnation_e2e(tmp_path: Path) -
     camp_comp = "camp-composite-guard"
     ledger.init_campaign(camp_comp, goal="Verify composite joint measurement gate", min_speedup_ratio=1.05)
 
-    p1_res = ledger.record_experiment(
+    p1_res = _record_ab_measurement(
+        ledger,
         camp_comp,
         exp_id="exp-p1",
         hypothesis="Opt 1 speeds up attention by 12%",
         fingerprint=fp_p1,
         baseline_source_digest=fp_base.source_digest,
-        trials=_ab_ba_trials(1000.0, 1120.0, tag="p1"),
+        candidate_metric=1120.0,
     )
-    p2_res = ledger.record_experiment(
+    p2_res = _record_ab_measurement(
+        ledger,
         camp_comp,
         exp_id="exp-p2",
         hypothesis="Opt 2 speeds up MoE routing by 10%",
         fingerprint=fp_p2,
         baseline_source_digest=fp_base.source_digest,
-        trials=_ab_ba_trials(1000.0, 1100.0, tag="p2"),
+        candidate_metric=1100.0,
     )
     assert p1_res.record.gate_verdict.verdict == "supported"
     assert p2_res.record.gate_verdict.verdict == "supported"
@@ -963,27 +1018,29 @@ def test_exp_ledger_anti_multiply_ban_and_har33_stagnation_e2e(tmp_path: Path) -
 
     # 3) Reusing parent measurement digest forbidden.
     with pytest.raises(UnmeasuredCompositeSpeedupError, match="reuses a parent measurement"):
-        ledger.record_experiment(
+        _record_ab_measurement(
+            ledger,
             camp_comp,
             exp_id="exp-bad-reused-digest",
             hypothesis="Reusing parent digest instead of fresh joint measurement",
             fingerprint=fp_stack,
             baseline_source_digest=fp_base.source_digest,
             parent_exp_ids=("exp-p1", "exp-p2"),
-            trials=_ab_ba_trials(1000.0, 1210.0, tag="bad-reuse"),
+            candidate_metric=1210.0,
             joint_measurement_digest=p1_digest,
         )
 
     # 4) All-zero joint_measurement_digest forbidden.
     with pytest.raises(UnmeasuredCompositeSpeedupError):
-        ledger.record_experiment(
+        _record_ab_measurement(
+            ledger,
             camp_comp,
             exp_id="exp-bad-zero-digest",
             hypothesis="All-zero fake joint digest",
             fingerprint=fp_stack,
             baseline_source_digest=fp_base.source_digest,
             parent_exp_ids=("exp-p1", "exp-p2"),
-            trials=_ab_ba_trials(1000.0, 1210.0, tag="bad-zero"),
+            candidate_metric=1210.0,
             joint_measurement_digest="sha256:" + "0" * 64,
         )
 
@@ -991,16 +1048,15 @@ def test_exp_ledger_anti_multiply_ban_and_har33_stagnation_e2e(tmp_path: Path) -
     assert len(ledger.list_experiments(camp_comp)) == 2
 
     # 5) Fresh joint AB/BA measurement + unique non-zero digest + ablation_retained=True succeeds.
-    fresh_joint_digest = "sha256:" + hashlib.sha256(b"fresh-joint-silicon-measurement-v1").hexdigest()
-    good_joint = ledger.record_experiment(
+    good_joint = _record_ab_measurement(
+        ledger,
         camp_comp,
         exp_id="exp-joint-verified",
         hypothesis="Fresh joint AB/BA of p1+p2 with ablation verified",
         fingerprint=fp_stack,
         baseline_source_digest=fp_base.source_digest,
         parent_exp_ids=("exp-p1", "exp-p2"),
-        trials=_ab_ba_trials(1000.0, 1220.0, tag="good-joint"),
-        joint_measurement_digest=fresh_joint_digest,
+        candidate_metric=1220.0,
         ablation_retained=True,
     )
     assert good_joint.record.gate_verdict.verdict == "supported"
@@ -1042,13 +1098,14 @@ def test_exp_ledger_anti_multiply_ban_and_har33_stagnation_e2e(tmp_path: Path) -
     fp_ref1 = _next_commit_fp("refuted_algo_1", "cfg-ref-1")
     fp_ref2 = _next_commit_fp("refuted_algo_2", "cfg-ref-2")
     for eid, fp_ref in (("exp-ref-1", fp_ref1), ("exp-ref-2", fp_ref2)):
-        res = ledger.record_experiment(
+        res = _record_ab_measurement(
+            ledger,
             camp_stag,
             exp_id=eid,
             hypothesis="Attempt that regresses throughput",
             fingerprint=fp_ref,
             baseline_source_digest=fp_base.source_digest,
-            trials=_ab_ba_trials(1000.0, 920.0, tag=eid),
+            candidate_metric=920.0,
         )
         assert res.record.gate_verdict.verdict == "refuted"
 
@@ -1060,13 +1117,14 @@ def test_exp_ledger_anti_multiply_ban_and_har33_stagnation_e2e(tmp_path: Path) -
     # Re-refuting the SAME source_digest with a different config must NOT push stalled_count to 3.
     fp_ref2_same_src = build_experiment_fingerprint(repo_dir, config_key="cfg-ref-2-alt")
     assert fp_ref2_same_src.source_digest == fp_ref2.source_digest
-    ledger.record_experiment(
+    _record_ab_measurement(
+        ledger,
         camp_stag,
         exp_id="exp-ref-2-dup-hash",
         hypothesis="Same commit with tweaked config still refuted",
         fingerprint=fp_ref2_same_src,
         baseline_source_digest=fp_base.source_digest,
-        trials=_ab_ba_trials(1000.0, 930.0, tag="ref-2-dup"),
+        candidate_metric=930.0,
     )
     st_dup = ledger.get_campaign_status(camp_stag)
     assert st_dup.stagnation.status == "monitoring"
@@ -1075,13 +1133,14 @@ def test_exp_ledger_anti_multiply_ban_and_har33_stagnation_e2e(tmp_path: Path) -
 
     # 3rd DISTINCT refuted source digest triggers HAR-33 algorithmic stagnation (`stalled`).
     fp_ref3 = _next_commit_fp("refuted_algo_3", "cfg-ref-3")
-    ledger.record_experiment(
+    _record_ab_measurement(
+        ledger,
         camp_stag,
         exp_id="exp-ref-3",
         hypothesis="Third distinct algorithmic attempt refuted",
         fingerprint=fp_ref3,
         baseline_source_digest=fp_base.source_digest,
-        trials=_ab_ba_trials(1000.0, 910.0, tag="ref-3"),
+        candidate_metric=910.0,
     )
     records_stalled = ledger.list_experiments(camp_stag)
     t0 = time.perf_counter()
@@ -1098,13 +1157,14 @@ def test_exp_ledger_anti_multiply_ban_and_har33_stagnation_e2e(tmp_path: Path) -
 
     # A new verified improvement resets the consecutive stagnation streak back to progressing.
     fp_breakthrough = _next_commit_fp("breakthrough_opt", "cfg-win")
-    win = ledger.record_experiment(
+    win = _record_ab_measurement(
+        ledger,
         camp_stag,
         exp_id="exp-win",
         hypothesis="Breakthrough kernel fusion beats baseline by 18%",
         fingerprint=fp_breakthrough,
         baseline_source_digest=fp_base.source_digest,
-        trials=_ab_ba_trials(1000.0, 1180.0, tag="win"),
+        candidate_metric=1180.0,
     )
     assert win.record.gate_verdict.verdict == "supported"
     st_prog = ledger.get_campaign_status(camp_stag)

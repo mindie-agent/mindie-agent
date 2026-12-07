@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from math import ceil
 from typing import Literal
 
@@ -22,9 +22,18 @@ from mindie_agent.sim.catalog.checkpoint_reader import (
     quant_spec_from_checkpoint_map,
     read_hf_quantization_config,
 )
+from mindie_agent.sim.catalog.hf_config import (
+    ExactQuantSpec,
+    canonical_kv_dtype,
+    exact_quant_format,
+    exact_quant_preset,
+    resolve_quant,
+)
 from mindie_agent.sim.catalog.loading import normalize_model
 from mindie_agent.sim.catalog.npu_checkpoints import (
     DEFAULT_NPU_CHECKPOINTS,
+    declared_kv_quant_tag,
+    dense_c8_channel_quantization,
     lookup_registered_checkpoint,
     normalize_hw_family,
     normalize_model_key,
@@ -35,14 +44,18 @@ from mindie_agent.sim.catalog.recurrent_cache import (
     resolve_recurrent_dtypes,
 )
 from mindie_agent.sim.ir import (
-    CacheStateABI,
+    CacheDtypeBinding,
     LayerQuantBinding,
     PostLoadWeightABI,
     ResolvedCheckpointQuant,
     ResolvedHardwareEnv,
     ResolvedWeightQuant,
 )
+from mindie_agent.sim.ir.bindings import CanonicalValueEncoder, canonical_sha256
 from mindie_agent.sim.ir.feature_plan import ResolvedFeaturePlan
+from mindie_agent.sim.ir.linear_sharding import QuantFormatSpec
+from mindie_agent.sim.ir.logical_graph import MixedActivationLayerQuantBinding
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError, _normalize_dtype
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import QuantSpec
@@ -53,18 +66,45 @@ _DEFAULT_PARALLEL = ParallelSpec()
 QuantOrigin = Literal["curated_checkpoint", "hf_config", "runtime_override", "stack_default"]
 
 
+@dataclass(frozen=True, slots=True)
+class ExactPostLoadWeightABI(PostLoadWeightABI):
+    quant_format: Slot[QuantFormatSpec] = EMPTY_SLOT
+    expert_overrides_sha256: str = ""
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        fields = PostLoadWeightABI.canonical_fields(self, encode)
+        fields["quant_format"] = encode(self.quant_format)
+        fields["expert_overrides_sha256"] = encode(self.expert_overrides_sha256)
+        return fields
+
+    def physical_matrix_bytes(self, rows: int, cols: int, elem_bits: int) -> tuple[int, int, int]:
+        payload, padding, aux = PostLoadWeightABI.physical_matrix_bytes(self, rows, cols, elem_bits)
+        if self.quant_format.present and rows > 0 and cols > 0:
+            _, scales, transforms = self.quant_format.value.physical_bytes((rows, cols))
+            aux = scales + transforms
+        return payload, padding, aux
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckpointQuant:
+    checkpoint_id: str
+    quant: QuantSpec
+
+
 def _checkpoint_quant(
-    model_id: str, hw: str, checkpoint_id: str | None,
-) -> tuple[str | None, QuantSpec | None]:
-    if checkpoint_id is None:
-        checkpoint = DEFAULT_NPU_CHECKPOINTS.get((model_id, hw))
+    model_id: str, hw: str, checkpoint_id: Slot[str],
+) -> Slot[_CheckpointQuant]:
+    if checkpoint_id.present:
+        checkpoint = lookup_registered_checkpoint(checkpoint_id.value, hw)
     else:
-        checkpoint = lookup_registered_checkpoint(checkpoint_id, hw)
-    if checkpoint is not None:
-        return checkpoint.repo_id, checkpoint.build_quant_spec()
-    if checkpoint_id is not None and (curated := lookup_curated_checkpoint(checkpoint_id)) is not None:
-        return curated.checkpoint_id, quant_spec_from_checkpoint_map(curated)
-    return None, None
+        default = DEFAULT_NPU_CHECKPOINTS.get((model_id, hw))
+        checkpoint = Slot.of(default) if default is not None else Slot()
+    if checkpoint.present:
+        spec = checkpoint.value
+        return Slot.of(_CheckpointQuant(spec.repo_id, spec.build_quant_spec()))
+    if checkpoint_id.present and (curated := lookup_curated_checkpoint(checkpoint_id.value)).present:
+        return Slot.of(_CheckpointQuant(curated.value.checkpoint_id, quant_spec_from_checkpoint_map(curated.value)))
+    return Slot()
 
 
 def _post_load_weight(
@@ -110,6 +150,30 @@ def _post_load_weight(
             8 if resident in {"fp32", "float32"} else 16
         )
         layout = replace(layout, storage_format="FRACTAL_NZ", nz_m_align=16, nz_k_align=align)
+    exact = spec.format_spec if isinstance(spec, ExactQuantSpec) else None
+    if exact is None:
+        match = exact_quant_format(spec.name)
+        exact = match.value if match.found else None
+    if exact is not None and (exact.kv_cache_applicable or resident in {"bf16", "fp16", "fp32"}):
+        exact = None
+    expert_digest = canonical_sha256((quant.expert_quant_count, quant.expert_quant_overrides)) if (
+        category == "routed_expert" and quant.expert_quant_overrides
+    ) else ""
+    if exact is not None or expert_digest:
+        if exact is not None:
+            exact = replace(exact, storage_layout=layout.storage_format if layout.storage_format != "INT4PACK" else "ND")
+            layout = replace(layout, scale_group_size=exact.group_shape[1], scale_elem_bytes=exact.scale_elem_bits // 8,
+                             scale_pair_padded=exact.scale_pack_multiple == 2)
+        return ExactPostLoadWeightABI(
+            role=layout.role, source_format=layout.source_format, resident_format=layout.resident_format,
+            storage_format=layout.storage_format, nz_m_align=layout.nz_m_align, nz_k_align=layout.nz_k_align,
+            aux_bytes_per_out_channel=layout.aux_bytes_per_out_channel,
+            aux_bytes_per_in_channel=layout.aux_bytes_per_in_channel,
+            aux_bytes_fixed_per_tensor=layout.aux_bytes_fixed_per_tensor, scale_group_size=layout.scale_group_size,
+            scale_elem_bytes=layout.scale_elem_bytes, scale_pair_padded=layout.scale_pair_padded,
+            pdmix_mode=layout.pdmix_mode, host_offloaded=layout.host_offloaded,
+            quant_format=Slot.of(exact) if exact is not None else Slot(), expert_overrides_sha256=expert_digest,
+        )
     return layout
 
 
@@ -122,36 +186,36 @@ def _layer_binding(
         "kda": ("kda.q", "kda.o"),
         "gdn": ("gdn", "gdn.o"),
     }.get(plan.attention, ("attn.qkv", "attn.o"))
-    return LayerQuantBinding(
-        layer_idx=plan.index,
-        attn_qkv_weight=layer.format_for(qkv),
-        attn_o_weight=layer.format_for(out),
-        ffn_routed_weight=layer.format_for("routed_expert"),
-        ffn_shared_weight=layer.format_for("shared_expert"),
-        activation_dtype=layer.for_category(qkv).activation_format,
-        quant_origin=origin,
-        post_load_weight_abi=_post_load_weight(qkv, apply_layer_quant_override(source, plan), layer, family),
+    qkv_activation = layer.for_category(qkv).activation_format
+    routed_activation = layer.for_category("routed_expert").activation_format
+    post_load = Slot.of(_post_load_weight(qkv, apply_layer_quant_override(source, plan), layer, family))
+    args = (
+        plan.index, layer.format_for(qkv), layer.format_for(out), layer.format_for("routed_expert"),
+        layer.format_for("shared_expert"), qkv_activation, origin, post_load,
     )
+    if plan.num_experts and routed_activation != qkv_activation:
+        return MixedActivationLayerQuantBinding(*args, routed_activation_dtype=routed_activation)
+    return LayerQuantBinding(*args)
 
 
 def _cache_abi(
     model: ModelSpec, quant: QuantSpec, baseline: QuantSpec, *,
-    family: str, kv_dtype: str | None, index_dtype: str | None, role: str,
+    family: str, kv_dtype: str, index_dtype: str, role: str,
     mamba_cache_dtype: str, mamba_ssm_cache_dtype: str,
     gdn_checkpoint: bool, mamba_cache_mode: str, parallel: ParallelSpec,
     use_ubatching: bool, has_kv_transfer: bool, legacy_eagle_block_drop: bool,
-    feature_plan: ResolvedFeaturePlan | None, weight_quant: ResolvedWeightQuant,
-    kv_block_size_tokens: int | None, fa_quant_layer_indices: tuple[int, ...] | None,
-) -> CacheStateABI:
-    raw_kv = (kv_dtype or "").strip().lower()
+    feature_plan: Slot[ResolvedFeaturePlan], weight_quant: ResolvedWeightQuant,
+    kv_block_size_tokens: Slot[int], fa_quant_layer_indices: Slot[tuple[int, ...]],
+) -> CacheDtypeBinding:
+    raw_kv = canonical_kv_dtype(kv_dtype)
     auto_kv = raw_kv in {"", "none", "auto"}
-    kv = quant.kv_dtype or baseline.kv_dtype if auto_kv else raw_kv
+    kv = canonical_kv_dtype(quant.kv_dtype or baseline.kv_dtype) if auto_kv else raw_kv
     kv = {"c8": "int8", "bfloat16": "bf16", "float16": "fp16", "fp8": "fp8_e4m3",
           "mx_fp8": "mxfp8", "mxfp8_e4m3": "mxfp8"}.get(kv, kv)
     turbo = kv == "turboquant_4bit_nc"
     if not turbo:
         kv = _normalize_dtype(kv, "invalid_kv_cache_dtype")
-    if auto_kv and dict(quant.source).get("kv_cache_tag") == "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL":
+    if auto_kv and next((value for key, value in reversed(quant.source) if key == "kv_cache_tag"), "") == "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL":
         kv = "mxfp8"
     has_mla = any(plan.attention == "mla" for plan in model.layer_plans)
     native = quant.native_format
@@ -159,17 +223,17 @@ def _cache_abi(
     producer = producer_dtype != kv
     recurrent = next((plan for plan in model.layer_plans if plan.recurrent_state_elements), None)
     ssm, conv = resolve_recurrent_dtypes(
-        recurrent, mamba_cache_dtype=mamba_cache_dtype, mamba_ssm_cache_dtype=mamba_ssm_cache_dtype,
+        Slot.of(recurrent) if recurrent is not None else Slot(), mamba_cache_dtype=mamba_cache_dtype, mamba_ssm_cache_dtype=mamba_ssm_cache_dtype,
     )
-    raw_index = (index_dtype or "").strip().lower()
+    raw_index = index_dtype.strip().lower()
     has_index_override = raw_index not in {"", "none", "auto"}
     index = None
     if has_index_override or any(plan.indexer for plan in model.layer_plans):
         index = raw_index if has_index_override else quant.index_dtype or baseline.index_dtype
         if not index or index == "auto" or (
-            not has_index_override and weight_quant.curated_checkpoint_id is None
-            and (dict(quant.source).get("index_dtype_source") == "unspecified"
-                 or (quant is model.quant and index == "int8" and family == "a5"))
+            not has_index_override and not weight_quant.curated_checkpoint_id.present
+            and (next((value for key, value in reversed(quant.source) if key == "index_dtype_source"), "") == "unspecified"
+                 or (quant is model.quant.value and index == "int8" and family == "a5"))
         ):
             index = "fp8" if family == "a5" else "int8"
         index = _normalize_dtype(index, "invalid_index_cache_dtype")
@@ -179,8 +243,9 @@ def _cache_abi(
         plan.attention == "mla" and plan.mla_variant == "latent_mqa"
         for plan in model.layer_plans
     )
+    layout: Literal["ND", "NZ", "PACKED_LATENT", "TURBOQUANT_V4", "TURBOQUANT_SFA", "C8_MXFP"]
     layout = "PACKED_LATENT" if has_mla else "ND"
-    mode = "none"
+    mode: Literal["none", "int8_c8", "mxfp8_qfa", "fp8", "turboquant_v4", "turboquant_sfa"] = "none"
     packed = 0
     if turbo:
         layout, mode, packed = ("TURBOQUANT_V4", "turboquant_v4", 258) if compressed_latent else (
@@ -192,39 +257,48 @@ def _cache_abi(
         mode, packed = "fp8", 608 if compressed_latent else 0
     elif kv == "int8" and not producer:
         mode = "int8_c8"
-    if feature_plan is not None and feature_plan.serving.enable_kv_nz and layout == "ND":
+    if feature_plan.present and feature_plan.value.serving.enable_kv_nz and layout == "ND":
         layout = "NZ"
-    fa_layers = ()
+    fa_layers: tuple[int, ...] = ()
     if mode == "int8_c8" and (not has_mla or family == "a5" or role == "pd_decode"):
-        scope = frozenset(fa_quant_layer_indices) if fa_quant_layer_indices is not None else None
+        scope = frozenset(fa_quant_layer_indices.value) if fa_quant_layer_indices.present else frozenset()
         fa_layers = tuple(
             plan.index for plan in model.layer_plans
             if plan.attention not in {"gdn", "kda"} and plan.cache_kind != "none"
-            and (scope is None or plan.index in scope)
+            and (not fa_quant_layer_indices.present or plan.index in scope)
             and (not auto_kv or apply_layer_quant_override(quant, plan).kv_dtype in {"int8", "c8"})
         )
     local_heads = max(1, ceil((model.num_kv_heads or model.num_heads) / parallel.tp))
+    block_size = kv_block_size_tokens.value_or(512 if mxfp else 128)
+    if layout in {"ND", "NZ"} and fa_layers and all(
+        dense_c8_channel_quantization(
+            plan, declared_kv_quant_tag(quant, plan), model.activation_dtype, local_heads, block_size,
+        ) is not None
+        for plan in model.layer_plans if plan.index in fa_layers
+    ):
+        layout = "NZ"
     static_scale_bytes = 0
     if mxfp and not has_mla:
         static_scale_bytes = 8 * local_heads * ceil(model.head_dim / 32)
     elif fa_layers:
         static_scale_bytes = 8 * (max(plan.kv_lora_rank + plan.qk_rope_head_dim for plan in model.layer_plans if plan.attention == "mla")
                                   if has_mla else local_heads * model.head_dim)
-    proposals = feature_plan.speculative.num_speculative_tokens if feature_plan is not None else 0
+    proposals = feature_plan.value.speculative.num_speculative_tokens if feature_plan.present else 0
     pool_ratio = max((plan.index_kpool for plan in model.layer_plans if plan.index_kpool > 1), default=0)
-    owners = ()
-    residency = "hbm" if model.engram is not None else "none"
-    if feature_plan is not None:
-        if "enable_kvpp" in feature_plan.enabled_feature_ids and (group := parallel.tp * parallel.pcp) > 1:
+    owners: tuple[int, ...] = ()
+    residency: Literal["none", "hbm", "host_pinned", "host_uva"] = "hbm" if model.engram.present else "none"
+    if feature_plan.present:
+        features = feature_plan.value
+        if "enable_kvpp" in features.enabled_feature_ids and (group := parallel.tp * parallel.pcp) > 1:
             layers = len(model.layer_plans)
             owners = tuple(min(group - 1, number * group // layers) for number in range(layers))
-        offload = feature_plan.serving.offload_policy
-        if model.engram is not None and offload.engram_cpu_offload:
+        offload = features.serving.offload_policy
+        if model.engram.present and offload.engram_cpu_offload:
             residency = "host_pinned" if offload.engram_transfer_mode == "pinned_staging" else "host_uva"
-    return CacheStateABI(
+    return CacheDtypeBinding(
         main_kv_dtype=producer_dtype,
-        prefill_kv_handoff_dtype=kv if producer else None,
-        index_cache_dtype=index,
+        prefill_kv_handoff_dtype=Slot.of(kv) if producer else Slot(),
+        index_cache_dtype=Slot.of(index) if index is not None else Slot(),
         mamba_ssm_state_dtype=ssm,
         mamba_conv_state_dtype=conv,
         gdn_prefill_checkpoint_enabled=gdn_checkpoint and any(
@@ -238,8 +312,8 @@ def _cache_abi(
         ),
         kv_layout=layout,
         fa_quant_mode=mode,
-        kv_block_size_tokens=kv_block_size_tokens if kv_block_size_tokens is not None else (512 if mxfp else 128),
-        index_scale_dtype="fp32" if index in {"fp8", "fp8_e4m3", "fp8_e5m2"} else "fp16" if index == "int8" else None,
+        kv_block_size_tokens=block_size,
+        index_scale_dtype=Slot.of(bound_index_scale_dtype) if (bound_index_scale_dtype := "fp32" if index in {"fp8", "fp8_e4m3", "fp8_e5m2"} else "fp16" if index == "int8" else None) is not None else Slot(),
         fa_quant_layer_indices=fa_layers,
         packed_row_bytes_override=packed,
         kpool_tail_rows=pool_ratio + proposals if pool_ratio else 0,
@@ -251,81 +325,105 @@ def _cache_abi(
 
 
 def _quant_inputs(
-    model: ModelSpec, family: str, model_id: str | None, checkpoint_id: str | None,
-    hf_config: Mapping[str, object] | None, runtime_quant: QuantSpec | str | None,
-    stack_default: QuantSpec | str | None,
-) -> tuple[str, str | None, QuantSpec, QuantSpec, QuantOrigin]:
+    model: ModelSpec, family: str, model_id: str, checkpoint_id: Slot[str],
+    hf_config: Slot[Mapping[str, JsonValue]], runtime_quant: Slot[QuantSpec | str],
+    stack_default: Slot[QuantSpec | str],
+) -> tuple[str, Slot[str], QuantSpec, QuantSpec, QuantOrigin]:
     identity = model_id or model.name
     canonical = normalize_model_key(identity)
-    if checkpoint_id is None and "/" in identity:
-        checkpoint_id = identity
-    curated_id, curated = _checkpoint_quant(canonical, family, checkpoint_id)
-    source = curated
-    if source is None and hf_config is not None:
-        checkpoint = read_hf_quantization_config(hf_config, checkpoint_id=identity, base_config=hf_config)
-        source = quant_spec_from_checkpoint_map(checkpoint, base_config=hf_config)
-    if runtime_quant is not None:
-        quant = quant_preset(runtime_quant, model=model) if isinstance(runtime_quant, str) else runtime_quant
-        return canonical, curated_id, quant, source or model.quant, "runtime_override"
-    if source is not None:
-        return canonical, curated_id, source, source, "curated_checkpoint" if curated is not None else "hf_config"
-    default = quant_preset(stack_default, model=model) if isinstance(stack_default, str) else stack_default
-    return canonical, curated_id, default or model.quant, model.quant, "stack_default"
+    if not checkpoint_id.present and "/" in identity:
+        checkpoint_id = Slot.of(identity)
+    curated = _checkpoint_quant(canonical, family, checkpoint_id)
+    curated_id = Slot.of(curated.value.checkpoint_id) if curated.present else Slot[str]()
+    source = Slot.of(curated.value.quant) if curated.present else Slot[QuantSpec]()
+    if not source.present and hf_config.present:
+        config = hf_config.value
+        if checkpoint_id.present:
+            repo_id = checkpoint_id.value
+            declared_ids = (model_id, config.get("_name_or_path"), model.checkpoint_repo_id)
+            if not any(isinstance(value, str) and value.strip().casefold() == repo_id.casefold()
+                       for value in declared_ids):
+                raise ModelingError(f"checkpoint_quantization_unresolved:{repo_id}:{family}")
+        evidence_id = checkpoint_id.value_or(identity)
+        try:
+            declared, gaps = resolve_quant(config)
+            if isinstance(declared, ExactQuantSpec) and declared.format_spec is not None and not gaps:
+                source = Slot.of(declared)
+            else:
+                checkpoint = read_hf_quantization_config(config, checkpoint_id=evidence_id)
+                source = Slot.of(quant_spec_from_checkpoint_map(checkpoint, base_config=config))
+        except ModelingError as exc:
+            raise ModelingError(f"checkpoint_quantization_unresolved:{evidence_id}:{family}:{exc}") from exc
+    if checkpoint_id.present and not source.present:
+        raise ModelingError(f"checkpoint_quantization_unresolved:{checkpoint_id.value}:{family}")
+    baseline = source.value_or(model.quant.value)
+    if runtime_quant.present:
+        requested = runtime_quant.value
+        quant = (exact_quant_preset(requested, baseline) or quant_preset(requested, model=Slot.of(model))
+                 if isinstance(requested, str) else requested)
+        return canonical, curated_id, quant, baseline, "runtime_override"
+    if source.present:
+        return canonical, curated_id, baseline, baseline, "curated_checkpoint" if curated.present else "hf_config"
+    default = stack_default.value_or(baseline)
+    if isinstance(default, str):
+        default = exact_quant_preset(default, baseline) or quant_preset(default, model=Slot.of(model))
+    return canonical, curated_id, default, baseline, "stack_default"
 
 
 def _weight_binding(
-    model: ModelSpec, family: str, canonical: str, curated_id: str | None,
+    model: ModelSpec, family: str, canonical: str, curated_id: Slot[str],
     quant: QuantSpec, source: QuantSpec, origin: QuantOrigin,
 ) -> ResolvedWeightQuant:
-    role = "engram_table" if model.engram is not None else "routed_expert" if model.num_experts else "attn.qkv"
+    role = "engram_table" if model.engram.present else "routed_expert" if model.num_experts else "attn.qkv"
     return ResolvedWeightQuant(
         canonical, curated_id,
         tuple(_layer_binding(plan, quant, source, origin, family) for plan in model.layer_plans),
-        _post_load_weight(role, source, quant, family),
+        Slot.of(_post_load_weight(role, source, quant, family)),
     )
 
 
 def resolve_checkpoint_weight_quant(
-    model: ModelSpec, *, hw: ResolvedHardwareEnv | None = None, hw_family: str | None = None,
-    model_id: str | None = None, checkpoint_id: str | None = None, hf_config: Mapping[str, object] | None = None,
-    runtime_quant: QuantSpec | str | None = None, stack_default: QuantSpec | str | None = None,
+    model: ModelSpec, *, hw: Slot[ResolvedHardwareEnv] = EMPTY_SLOT, hw_family: str = "",
+    model_id: str = "", checkpoint_id: Slot[str] = EMPTY_SLOT, hf_config: Slot[Mapping[str, JsonValue]] = EMPTY_SLOT,
+    runtime_quant: Slot[QuantSpec | str] = EMPTY_SLOT, stack_default: Slot[QuantSpec | str] = EMPTY_SLOT,
 ) -> ResolvedWeightQuant:
     """Resolve checkpoint identity and post-load weight facts before feature selection."""
     model = normalize_model(model)
-    family = normalize_hw_family(hw.soc_arch if hw is not None else hw_family or "")
+    family = normalize_hw_family(hw.value.soc_arch if hw.present else hw_family)
     return _weight_binding(model, family, *_quant_inputs(model, family, model_id, checkpoint_id,
                                                         hf_config, runtime_quant, stack_default))
 
 
 def resolve_cache_state_abi(
-    model: ModelSpec, *, weight_quant: ResolvedWeightQuant, feature_plan: ResolvedFeaturePlan | None = None,
-    hw: ResolvedHardwareEnv | None = None, hw_family: str | None = None, cache_quant: QuantSpec | None = None,
+    model: ModelSpec, *, weight_quant: ResolvedWeightQuant, feature_plan: Slot[ResolvedFeaturePlan] = EMPTY_SLOT,
+    hw: Slot[ResolvedHardwareEnv] = EMPTY_SLOT, hw_family: str = "", cache_quant: Slot[QuantSpec] = EMPTY_SLOT,
     role: Literal["colocated", "pd_prefill", "pd_decode"] = "colocated",
-    kv_cache_dtype: str | None = None, index_cache_dtype: str | None = None,
+    kv_cache_dtype: str = "", index_cache_dtype: str = "",
     mamba_cache_dtype: str = "auto", mamba_ssm_cache_dtype: str = "auto", mamba_cache_mode: str = "none",
     gdn_internal_prefill_checkpoints: bool = False, parallel: ParallelSpec = _DEFAULT_PARALLEL,
     use_ubatching: bool = False, has_kv_transfer: bool = False, legacy_eagle_block_drop: bool = False,
-    kv_block_size_tokens: int | None = None, fa_quant_layer_indices: tuple[int, ...] | None = None,
-) -> CacheStateABI:
+    kv_block_size_tokens: Slot[int] = EMPTY_SLOT, fa_quant_layer_indices: Slot[tuple[int, ...]] = EMPTY_SLOT,
+) -> CacheDtypeBinding:
     """Bind cache planes after the runtime has selected its serving features."""
     model = normalize_model(model)
-    family = normalize_hw_family(hw.soc_arch if hw is not None else hw_family or "")
-    _, curated = _checkpoint_quant(weight_quant.model_id, family, weight_quant.curated_checkpoint_id)
-    baseline = curated or model.quant
-    if feature_plan is not None:
-        role = feature_plan.role
-        spec = feature_plan.speculative
+    family = normalize_hw_family(hw.value.soc_arch if hw.present else hw_family)
+    curated = _checkpoint_quant(weight_quant.model_id, family, weight_quant.curated_checkpoint_id)
+    baseline = curated.value.quant if curated.present else model.quant.value
+    if feature_plan.present:
+        features = feature_plan.value
+        role = features.role
+        spec = features.speculative
         mamba_cache_dtype = spec.mamba_cache_dtype
         mamba_ssm_cache_dtype = spec.mamba_ssm_cache_dtype
         mamba_cache_mode = spec.mamba_cache_mode
         gdn_internal_prefill_checkpoints = spec.gdn_internal_prefill_checkpoints
-        use_ubatching = feature_plan.serving.use_ubatching
-        has_kv_transfer = feature_plan.serving.kv_transfer_connector != "none"
+        use_ubatching = features.serving.use_ubatching
+        has_kv_transfer = features.serving.kv_transfer_connector != "none"
         legacy_eagle_block_drop = spec.use_eagle_block_drop and not spec.num_hash_lookahead_tokens
-    if kv_block_size_tokens is not None and kv_block_size_tokens <= 0:
+    if kv_block_size_tokens.present and kv_block_size_tokens.value <= 0:
         raise ModelingError("kv_block_size_tokens_must_be_positive")
     return _cache_abi(
-        model, cache_quant or baseline, baseline, family=family, kv_dtype=kv_cache_dtype,
+        model, cache_quant.value_or(baseline), baseline, family=family, kv_dtype=kv_cache_dtype,
         index_dtype=index_cache_dtype, role=role, mamba_cache_dtype=mamba_cache_dtype,
         mamba_ssm_cache_dtype=mamba_ssm_cache_dtype, gdn_checkpoint=gdn_internal_prefill_checkpoints,
         mamba_cache_mode=mamba_cache_mode, parallel=parallel, use_ubatching=use_ubatching,
@@ -338,17 +436,17 @@ def resolve_cache_state_abi(
 def resolve_checkpoint_quant(
     model: ModelSpec,
     *,
-    hw_family: str | None = None,
-    hw: ResolvedHardwareEnv | None = None,
-    feature_plan: ResolvedFeaturePlan | None = None,
-    model_id: str | None = None,
-    checkpoint_id: str | None = None,
-    hf_config: Mapping[str, object] | None = None,
-    runtime_quant: QuantSpec | str | None = None,
-    stack_default: QuantSpec | str | None = None,
+    hw_family: str = "",
+    hw: Slot[ResolvedHardwareEnv] = EMPTY_SLOT,
+    feature_plan: Slot[ResolvedFeaturePlan] = EMPTY_SLOT,
+    model_id: str = "",
+    checkpoint_id: Slot[str] = EMPTY_SLOT,
+    hf_config: Slot[Mapping[str, JsonValue]] = EMPTY_SLOT,
+    runtime_quant: Slot[QuantSpec | str] = EMPTY_SLOT,
+    stack_default: Slot[QuantSpec | str] = EMPTY_SLOT,
     role: Literal["colocated", "pd_prefill", "pd_decode"] = "colocated",
-    kv_cache_dtype: str | None = None,
-    index_cache_dtype: str | None = None,
+    kv_cache_dtype: str = "",
+    index_cache_dtype: str = "",
     mamba_cache_dtype: str = "auto",
     mamba_ssm_cache_dtype: str = "auto",
     mamba_cache_mode: str = "none",
@@ -357,8 +455,8 @@ def resolve_checkpoint_quant(
     use_ubatching: bool = False,
     has_kv_transfer: bool = False,
     legacy_eagle_block_drop: bool = False,
-    kv_block_size_tokens: int | None = None,
-    fa_quant_layer_indices: tuple[int, ...] | None = None,
+    kv_block_size_tokens: Slot[int] = EMPTY_SLOT,
+    fa_quant_layer_indices: Slot[tuple[int, ...]] = EMPTY_SLOT,
 ) -> ResolvedCheckpointQuant:
     """Resolve runtime pins, curated checkpoint, HF config, then stack defaults.
 
@@ -366,11 +464,11 @@ def resolve_checkpoint_quant(
     The resolver consumes in-memory HF config and packaged checkpoint descriptors.
     """
     model = normalize_model(model)
-    family = normalize_hw_family(hw.soc_arch if hw is not None else hw_family or "")
+    family = normalize_hw_family(hw.value.soc_arch if hw.present else hw_family)
     inputs = _quant_inputs(model, family, model_id, checkpoint_id, hf_config, runtime_quant, stack_default)
     weights = _weight_binding(model, family, *inputs)
     cache = resolve_cache_state_abi(
-        model, weight_quant=weights, feature_plan=feature_plan, hw_family=family, cache_quant=inputs[2],
+        model, weight_quant=weights, feature_plan=feature_plan, hw_family=family, cache_quant=Slot.of(inputs[2]),
         kv_cache_dtype=kv_cache_dtype, index_cache_dtype=index_cache_dtype, role=role,
         mamba_cache_dtype=mamba_cache_dtype, mamba_ssm_cache_dtype=mamba_ssm_cache_dtype,
         mamba_cache_mode=mamba_cache_mode, gdn_internal_prefill_checkpoints=gdn_internal_prefill_checkpoints,
@@ -379,6 +477,6 @@ def resolve_checkpoint_quant(
         fa_quant_layer_indices=fa_quant_layer_indices,
     )
     post_load = weights.post_load_weight_abi
-    if post_load is not None and post_load.role == "engram_table" and feature_plan is not None:
-        post_load = replace(post_load, host_offloaded=cache.engram_residency in {"host_uva", "host_pinned"})
+    if post_load.present and post_load.value.role == "engram_table" and feature_plan.present:
+        post_load = Slot.of(replace(post_load.value, host_offloaded=cache.engram_residency in {"host_uva", "host_pinned"}))
     return ResolvedCheckpointQuant(weights.model_id, weights.curated_checkpoint_id, weights.layer_bindings, cache, post_load)

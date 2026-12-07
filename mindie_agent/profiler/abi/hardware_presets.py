@@ -37,14 +37,16 @@ from __future__ import annotations
 import json
 import math
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Mapping
+from types import MappingProxyType
+from typing import Any
 
 from mindie_agent.contracts.ascend_identity import HARDWARE_TOPOLOGY_ALIASES, resolve_ascend_sku
-from mindie_agent.profiler.memory.memory_units import _is_number
 from mindie_agent.profiler.sources.errors import ProfilerSchemaError, ProfilerUsageError
+from mindie_agent.profiler.sources.values import is_finite_number as _is_number
 
 
 @dataclass(frozen=True)
@@ -66,7 +68,7 @@ class HardwareSpec:
         return tuple(errors)
 
     @classmethod
-    def from_sku(cls, sku_or_alias: str, *, dtype: str = "bf16") -> "HardwareSpec":
+    def from_sku(cls, sku_or_alias: str, *, dtype: str = "bf16") -> HardwareSpec:
         """Resolve a declared Ascend SKU/alias to peaks for one execution dtype."""
         return resolve_hardware_preset(sku_or_alias, dtype=dtype)
 
@@ -93,14 +95,26 @@ _DTYPE_PEAK_KEYS = {
 }
 #: One TFLOPS expressed in FLOPS; unit tokens stay explicit for numeric hygiene.
 FLOPS_PER_TFLOPS = 1000000000 * 1000
+_PRESET_SCHEMA = "mindie-profiler-hardware-presets/1"
 _PRESETS_PATH = Path(__file__).resolve().parents[1] / "data" / "ascend_hardware_presets.json"
 
 
 @lru_cache(maxsize=1)
 def _preset_payload() -> Mapping[str, Any]:
-    payload = json.loads(_PRESETS_PATH.read_text(encoding="utf-8"))
-    for sku, profile in payload["skus"].items():
-        _validate_topology_fields(sku, profile)
+    try:
+        payload = json.loads(_PRESETS_PATH.read_text(encoding="utf-8"))
+        schema = payload.get("schema_version") if isinstance(payload, Mapping) else None
+        if schema != _PRESET_SCHEMA or not isinstance(payload.get("skus"), Mapping):
+            raise ProfilerSchemaError(f"Invalid hardware preset envelope schema={schema!r}; expected {_PRESET_SCHEMA}")
+        if not isinstance(payload.get("aliases"), Mapping) or not payload["skus"]:
+            raise ProfilerSchemaError(f"Invalid hardware preset envelope schema={schema!r}; expected aliases and SKUs")
+        for sku, profile in payload["skus"].items():
+            try:
+                _validate_topology_fields(sku, profile)
+            except ProfilerSchemaError as exc:
+                raise ProfilerSchemaError(f"Invalid hardware preset schema={schema!r}, SKU={sku}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise ProfilerSchemaError(f"Invalid hardware preset JSON; expected {_PRESET_SCHEMA}: {exc}") from exc
     return payload
 
 
@@ -132,7 +146,7 @@ def __getattr__(name: str) -> Any:
     return value
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ChipTopologySpec:
     """Declared chip topology independent of any modeled execution dtype."""
 
@@ -148,6 +162,11 @@ class ChipTopologySpec:
     vector_tflops_bf16: float = 0.0
     source: str = 'mindie_agent.profiler.knowledge.ascend_hardware_presets'
     assumptions: tuple[str, ...] = ()
+    memory_bytes: int | None = None
+    topology_preset: str | None = None
+    compute_peaks: Mapping[str, float] = field(default_factory=dict)
+    hbm_bytes_per_s: float = 0.0
+    vector_ops_per_s: float = 0.0
 
 
 def _positive_number(value: Any) -> bool:
@@ -185,23 +204,20 @@ def _compute_table(sku: str, profile: Mapping[str, Any]) -> Mapping[str, Any]:
 
 def _topology_from_profile(sku: str, profile: Mapping[str, Any]) -> ChipTopologySpec:
     _validate_topology_fields(sku, profile)
-    peaks = _compute_table(sku, profile)
+    peaks = {
+        key: _required_peak(sku, f"compute_peaks.{key}", value)
+        for key, value in _compute_table(sku, profile).items()
+    }
+    hbm = _required_peak(sku, "hbm_bytes_per_s", profile.get("hbm_bytes_per_s"))
+    vector = _required_peak(sku, "vector_ops_per_s", profile.get("vector_ops_per_s"))
     return ChipTopologySpec(
-        sku=sku,
-        arch=profile["architecture"],
-        aic_cores=profile["aic_cores"],
-        aiv_cores=profile["aiv_cores"],
-        dies_per_package=profile["dies_per_package"],
-        clock_mhz=float(profile["clock_mhz"]),
-        l2_bytes_per_die=profile["l2_bytes_per_die"],
-        hbm_gbps=_required_peak(sku, "hbm_bytes_per_s", profile.get("hbm_bytes_per_s")) / 1e9,
-        cube_tflops_by_dtype={
-            key: _required_peak(sku, f"compute_peaks.{key}", value) / FLOPS_PER_TFLOPS
-            for key, value in peaks.items()
-        },
-        vector_tflops_bf16=(
-            _required_peak(sku, "vector_ops_per_s", profile.get("vector_ops_per_s")) / FLOPS_PER_TFLOPS
-        ),
+        sku=sku, arch=profile["architecture"], aic_cores=profile["aic_cores"],
+        aiv_cores=profile["aiv_cores"], dies_per_package=profile["dies_per_package"],
+        clock_mhz=float(profile["clock_mhz"]), l2_bytes_per_die=profile["l2_bytes_per_die"],
+        hbm_gbps=hbm / 1e9, cube_tflops_by_dtype={key: value / FLOPS_PER_TFLOPS for key, value in peaks.items()},
+        vector_tflops_bf16=vector / FLOPS_PER_TFLOPS, memory_bytes=profile.get("memory_bytes"),
+        topology_preset=profile.get("topology_preset"), compute_peaks=MappingProxyType(peaks),
+        hbm_bytes_per_s=hbm, vector_ops_per_s=vector,
     )
 
 
@@ -254,9 +270,11 @@ def resolve_hardware_peaks(sku_or_alias: str) -> dict[str, Any]:
 
 def resolve_hardware_preset(sku_or_alias: str, *, dtype: str = "bf16") -> HardwareSpec:
     """Return the compute/HBM peaks for one SKU and one execution dtype."""
+    if not isinstance(dtype, str) or not dtype.strip():
+        raise ValueError("hardware_preset_dtype_required")
     sku = resolve_hardware_sku(sku_or_alias)
     profile = _profiles()[sku]
-    folded = str(dtype or "bf16").strip().lower().replace("-", "_")
+    folded = dtype.strip().lower().replace("-", "_")
     key = _DTYPE_PEAK_KEYS.get(folded, folded)
     peaks = _compute_table(sku, profile)
     if key not in peaks:

@@ -20,7 +20,7 @@ provenance:
   source_locator: docs/archive/material-v1/85ab134f333b06ac3873df6affbf3bf6ec71978c/tasks/50809f1fefde44f4671b682248b8a55c32debd931359dd887585022e0a68fa79/index.md
   source_type: session_distill
   supersedes: []
-revision: 4
+revision: 5
 schema: mindie-graded-unit/1
 tier: L2
 title: DeepSeek-V4/V4.1 SparseMLA service configuration, C8 latent scale, and MTP
@@ -55,4 +55,4 @@ Use this procedure when a `vllm-ascend` DSV4/V4.1 model runs SparseMLA with opti
    - Only the 512-wide latent is stored as int8 under C8 (`page_size_bytes` 584 B or 656 B).
 
 3. **Gate end-to-end service launch.**
-   Start `vllm serve` with `--max-model-len 131072 --tensor-parallel-size 8 --quantization ascend --kv-cache-dtype int8 --trust-remote-code`.
+   Configure attention KV cache and Lightning Indexer cache separately per model/SKU (`DeepSeek-V4-Flash.md`, `DeepSeek-V4.1-Flash.md`): e.g. pass `--attention_config.indexer_kv_dtype int8` for INT8 indexer quantization alongside the target attention KV dtype, or on supported Ascend 950 (`A5`) FP8 deployments pass `--kv-cache-dtype fp8 --attention_config.indexer_kv_dtype fp8` with `--max-model-len 131072 --tensor-parallel-size 8 --quantization ascend --trust-remote-code`.

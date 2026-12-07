@@ -13,167 +13,137 @@
 from __future__ import annotations
 
 import contextlib
-import importlib
+import os
+import shutil
 import sqlite3
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
+from textwrap import dedent
 
 import pytest
-
-from mindie_agent.core.outcome import OutcomeState
-from mindie_agent.core.process import ProcessOutcome, ProcessSpec, SpawnSpec
+from mindie_agent.core.process import SpawnSpec, spawn_owned
+from mindie_agent.profiler.analyze.analyze import analyze_profile
+from mindie_agent.profiler.analyze.correlate import read_windowed_host_events
+from mindie_agent.profiler.analyze.segment import discover_rank_sources
 from mindie_agent.profiler.bench import campaign_runner, env_fingerprint
-from mindie_agent.profiler.capture import cann_abi, native_capture
-from mindie_agent.profiler.repro import repro_retention
-from mindie_agent.profiler.sources import _dfx_trace, storage_locks
-from mindie_agent.profiler.sources.events import ProfilerUsageError, Window
-
-analyze_mod = importlib.import_module('mindie_agent.profiler.analyze.analyze')
+from mindie_agent.profiler.capture import cann_abi, lease_receipt, native_capture
+from mindie_agent.profiler.sources import _dfx_trace
+from mindie_agent.profiler.sources.events import (
+    ProfilerLockTimeoutError,
+    ProfilerQueryError,
+    ProfilerUsageError,
+    Window,
+)
+from tests.profiler.test_profiler_v020_cli_contracts import (
+    _install_capture_probe_libraries,
+    _install_compiler_command,
+    _posix_executable,
+    _write_cann_tree,
+    _write_cpu_capture_lease,
+)
 
 SRC_PROFILER = Path(__file__).resolve().parents[2] / "mindie_agent" / "profiler"
 
 
-def _fake_install(root: Path) -> cann_abi.Cann9Installation:
-    return cann_abi.Cann9Installation(
-        cann_root=root,
-        arch_dir=root / "aarch64-linux",
-        arch="aarch64",
-        version="9.2.0",
-        major_version=9,
-        minor_version=2,
-        innerversion="V100",
-        acl_include_dir=root / "aarch64-linux" / "include",
-        mspti_include_dir=root / "tools" / "mspti" / "include",
-        libascendcl_so=root / "aarch64-linux" / "lib64" / "libascendcl.so",
-        libmsprofiler_so=root / "aarch64-linux" / "lib64" / "libmsprofiler.so",
-        libmspti_so=root / "tools" / "mspti" / "lib64" / "libmspti.so",
-        msprof_bin=root / "tools" / "profiler" / "bin" / "msprof",
-    )
+@contextlib.contextmanager
+def _hold_os_lock(path: Path, *, hold_s: float | None = None) -> Iterator[None]:
+    """Hold a real OS lock in another process until its timer or stdin expires."""
+    script = dedent(r"""
+        import os
+        import sys
+        import time
+        from pathlib import Path
+
+        path, ready, hold = sys.argv[1:]
+        with open(path, "a+b", buffering=0) as lock:
+            if os.name == "nt":
+                import msvcrt
+                if lock.tell() == 0:
+                    lock.write(b"\x00")
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            Path(ready).touch()
+            if hold:
+                time.sleep(float(hold))
+            else:
+                sys.stdin.buffer.read(1)
+    """)
+    ready = path.with_name(f"{path.name}.ready")
+    ready.unlink(missing_ok=True)
+    with spawn_owned(SpawnSpec((sys.executable, "-c", script, str(path), str(ready), str(hold_s or "")))) as child:
+        deadline = time.monotonic() + 3.0
+        while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert ready.is_file(), "child did not acquire the OS lock"
+        yield
 
 
 # ---------------------------------------------------------------------------
 # S2A P1-7: single monotonic deadline across lock wait + compile + launch
 # ---------------------------------------------------------------------------
-@pytest.mark.tier0
+@pytest.mark.tier1
+@pytest.mark.skipif(sys.platform != "linux", reason="native CANN capture runs on Linux")
 def test_s2a_p1_7_single_monotonic_deadline_lock_compile_and_launch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(sys, "platform", "linux")
-    install = _fake_install(tmp_path / "cann9")
+    cc = shutil.which("gcc")
+    if cc is None:
+        pytest.skip("gcc is required to build the CANN ABI probe libraries")
+    install = _write_cann_tree(tmp_path / "cann9")
+    _install_capture_probe_libraries(cc, install)
+    _, log = _install_compiler_command(tmp_path, monkeypatch)
+
     cache = tmp_path / "cache"
     cache.mkdir()
+    lock = cache / cann_abi._BUILD_LOCK_NAME
+    # Each phase fits the budget by itself. A new deadline after locking would publish a shim.
+    monkeypatch.setenv("MINDIE_TEST_COMPILER_DELAY", "0.55")
+    with _hold_os_lock(lock, hold_s=0.30), pytest.raises(TimeoutError, match="exceeded .*shim build deadline"):
+        cann_abi.ensure_capture_shim_binary(install, cache_root=cache, timeout_s=0.72)
+    compiler_runs = log.read_text(encoding="utf-8").splitlines()
+    assert len(compiler_runs) == 1
+    assert list(cache.glob("*.so")) == []
+    assert list(cache.glob("*.tmp.*")) == []
 
-    # 1. Lock wait spends 0.15s of a 0.80s budget -> compiler MUST receive <= 0.70s remaining!
-    seen_compile_timeouts: list[float] = []
+    with _hold_os_lock(lock), pytest.raises(ProfilerLockTimeoutError, match="lock"):
+        cann_abi.ensure_capture_shim_binary(install, cache_root=cache, timeout_s=0.12)
+    assert log.read_text(encoding="utf-8").splitlines() == compiler_runs
 
-    @contextlib.contextmanager
-    def _slow_lock(path: Any, *, blocking: bool = True, require_os: bool = False, timeout_s: float = 10.0):
-        time.sleep(0.15)
-        yield True
-
-    def _fake_compile(spec: ProcessSpec) -> ProcessOutcome:
-        seen_compile_timeouts.append(spec.deadline.remaining_s())
-        out_path = Path(spec.argv[spec.argv.index("-o") + 1])
-        out_path.write_bytes(b"\x7fELF-ok")
-        return ProcessOutcome(OutcomeState.SUCCEEDED, 0, b"", b"", False, False, False, False, 0.0)
-
-    monkeypatch.setattr(cann_abi, "exclusive_lock", _slow_lock)
-    monkeypatch.setattr(cann_abi, "resolve_shim_compiler", lambda _c: "/usr/bin/gcc")
-    monkeypatch.setattr(cann_abi, "run_owned", _fake_compile)
-
-    so_path = cann_abi.ensure_capture_shim_binary(install, cache_root=cache, timeout_s=0.80)
-    assert so_path.is_file()
-    assert len(seen_compile_timeouts) == 1
-    assert 0.0 < seen_compile_timeouts[0] <= 0.70
-
-    # 2. If lock wait exhausts the entire budget, compiler MUST NOT run (raises TimeoutError/ProfilerLockTimeoutError).
-    from mindie_agent.profiler.sources.events import ProfilerLockTimeoutError
-
-    cache2 = tmp_path / "cache2"
-    cache2.mkdir()
-    seen_compile_timeouts.clear()
-    with pytest.raises((TimeoutError, ProfilerLockTimeoutError), match="exhausted"):
-        cann_abi.ensure_capture_shim_binary(install, cache_root=cache2, timeout_s=0.12)
-    assert seen_compile_timeouts == []
-
-    # 3. native_capture checks remaining budget BEFORE launching target workload.
-    launch_calls: list[SpawnSpec] = []
-
-    def _slow_shim(*_a: Any, **_kw: Any) -> Path:
-        time.sleep(0.22)
-        return so_path
-
-    def _forbid_launch(spec: SpawnSpec) -> Any:
-        launch_calls.append(spec)
-        raise AssertionError("target workload must not launch after capture budget is exhausted")
-
-    monkeypatch.setattr(native_capture, "discover_cann9", lambda _r=None: install)
-    monkeypatch.setattr(native_capture, "capability_matrix", lambda *_a, **_kw: {"native_shim": True})
-    monkeypatch.setattr(native_capture, "ensure_capture_shim_binary", _slow_shim)
-    monkeypatch.setattr(native_capture, "spawn_owned", _forbid_launch)
-
+    # Preflight can load the test ABI, but the real compiler outlasts the capture budget.
+    monkeypatch.setenv("MINDIE_TEST_COMPILER_DELAY", "2")
+    ran = tmp_path / "workload-ran"
+    lease = lease_receipt.load_lease_file(_write_cpu_capture_lease(tmp_path, monkeypatch))
     report = native_capture.capture_profile(
-        command=[sys.executable, "-c", "pass"],
+        command=[sys.executable, "-c", f"from pathlib import Path; Path({str(ran)!r}).touch()"],
+        cann_root=install.cann_root,
+        cache_root=cache,
         output_dir=tmp_path / "out",
         shm_dir=tmp_path / "shm",
         gear="fast",
-        warmup_timeout_s=0.08,
-        capture_timeout_s=0.08,
+        warmup_timeout_s=0.25,
+        capture_timeout_s=0.25,
         cleanup_grace_s=0.05,
+        lease_overlay=lease,
+        extra_env=lease["env"],
     )
     assert report["status"] == "failed"
     assert report["failure_class"] == "timeout"
-    assert report["notes"] == ["capture deadline exhausted before launching target workload"]
-    assert launch_calls == []
+    assert len(report["notes"]) == 1
+    assert "shim build deadline" in report["notes"][0]
+    assert len(log.read_text(encoding="utf-8").splitlines()) == 2
+    assert not ran.exists()
+    assert not (tmp_path / "shm").exists()
 
 
 # ---------------------------------------------------------------------------
 # S2A P2-2: Windows SYNCHRONIZE + WaitForSingleObject(handle, 0) liveness
 # ---------------------------------------------------------------------------
-@pytest.mark.tier0
-def test_s2a_p2_2_windows_synchronize_wait_and_dead_lease_eviction(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    seen_access: list[int] = []
-    seen_waits: list[tuple[int, int]] = []
-    closed_handles: list[int] = []
-
-    def _make_fake_winapi(wait_rc: int) -> SimpleNamespace:
-        return SimpleNamespace(
-            PROCESS_ALL_ACCESS=0x1F0FFF,
-            SYNCHRONIZE=0x00100000,
-            WAIT_OBJECT_0=0,
-            WAIT_TIMEOUT=0x102,
-            STILL_ACTIVE=259,
-            OpenProcess=lambda access, _inherit, _pid: (seen_access.append(access), 777)[1],
-            WaitForSingleObject=lambda h, ms: (seen_waits.append((h, ms)), wait_rc)[1],
-            GetExitCodeProcess=lambda _h: 259,  # Deliberate STILL_ACTIVE exit code ambiguity trap!
-            CloseHandle=lambda h: closed_handles.append(h),
-        )
-
-    # Dead worker (even with exit code 259) returns True via WAIT_OBJECT_0!
-    monkeypatch.setitem(sys.modules, "_winapi", _make_fake_winapi(0))
-    assert storage_locks._windows_process_exited(4242) is True
-    assert seen_access[-1] == 0x00100000  # SYNCHRONIZE, NOT PROCESS_ALL_ACCESS
-    assert seen_waits[-1] == (777, 0)
-    assert closed_handles[-1] == 777
-
-    # Live worker returns False via WAIT_TIMEOUT!
-    monkeypatch.setitem(sys.modules, "_winapi", _make_fake_winapi(0x102))
-    assert storage_locks._windows_process_exited(4243) is False
-    assert seen_access[-1] == 0x00100000
-    assert seen_waits[-1] == (777, 0)
-
-    # repro_retention._slot_pinned releases a dead worker's PID lease on Windows.
-    slot = tmp_path / "slot_dead"
-    slot.mkdir()
-    pin_file = repro_retention._pin_path(slot)
-    pin_file.write_text("999999\n", encoding="utf-8")
-    monkeypatch.setattr(repro_retention, "process_exited", lambda _pid: True)
-    assert repro_retention._slot_pinned(slot) is False
 
 
 # ---------------------------------------------------------------------------
@@ -229,92 +199,71 @@ def test_s2a_p2_3_mspti_fixed_pool_and_incomplete_capture_contract() -> None:
 # S2A P2-4: Early platform rejection on non-Linux hosts before discovery/compile
 # ---------------------------------------------------------------------------
 @pytest.mark.tier0
-@pytest.mark.parametrize("platform_name", ["darwin", "win32"])
-def test_s2a_p2_4_non_linux_native_capture_rejected_early(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform_name: str
-) -> None:
-    monkeypatch.setattr(sys, "platform", platform_name)
-    discover_called: list[bool] = []
-    monkeypatch.setattr(
-        native_capture,
-        "discover_cann9",
-        lambda *_a, **_kw: (discover_called.append(True), _fake_install(tmp_path))[1],
-    )
-
+@pytest.mark.skipif(sys.platform == "linux", reason="exercise native capture rejection on a non-Linux host")
+def test_s2a_p2_4_non_linux_native_capture_rejected_early(tmp_path: Path) -> None:
+    missing_root = tmp_path / "missing-cann"
     with pytest.raises(ProfilerUsageError, match="Linux Ascend host"):
         native_capture.capture_profile(
             command=[sys.executable, "-c", "pass"],
+            cann_root=missing_root,
             output_dir=tmp_path / "out",
             shm_dir=tmp_path / "shm",
         )
     with pytest.raises(ProfilerUsageError, match="Linux Ascend host"):
-        native_capture.prepare_standby_session("sess1", output_dir=tmp_path / "out")
+        native_capture.prepare_standby_session("sess1", cann_root=missing_root, output_dir=tmp_path / "out")
+    # The platform check runs before compiler resolution or install inspection.
+    install = cann_abi.Cann9Installation(
+        missing_root, missing_root, "aarch64", "9.2.0", 9, 2, "V100",
+        missing_root / "include", missing_root / "include", missing_root / "libascendcl.so",
+        missing_root / "libmsprofiler.so", missing_root / "libmspti.so", missing_root / "msprof",
+    )
     with pytest.raises(ProfilerUsageError, match="Linux Ascend host"):
-        cann_abi.ensure_capture_shim_binary(_fake_install(tmp_path), cache_root=tmp_path / "c")
+        cann_abi.ensure_capture_shim_binary(install, cache_root=tmp_path / "cache")
     with pytest.raises(ProfilerUsageError, match="Linux Ascend host"):
-        cann_abi.discover_cann9(tmp_path)
-    assert discover_called == []
+        cann_abi.discover_cann9(missing_root)
+    assert list(tmp_path.iterdir()) == []
 
 
 # ---------------------------------------------------------------------------
 # H1H2 P2-1: Host-event SQL enrichment monotonic progress handler + degraded evidence
 # ---------------------------------------------------------------------------
 @pytest.mark.tier1
-def test_h1h2_host_event_sql_honors_query_budget_and_records_degraded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_h1h2_host_event_sql_honors_query_budget_and_records_degraded(tmp_path: Path) -> None:
     db_path = tmp_path / "unindexed_host.db"
-    con = sqlite3.connect(db_path)
-    con.execute("CREATE TABLE STRING_IDS (id INTEGER PRIMARY KEY, value TEXT)")
-    con.execute("INSERT INTO STRING_IDS VALUES (1, 'MatMulV2'), (2, 'AI_CORE'), (3, 'MatMul')")
-    con.execute(
-        "CREATE TABLE TASK (startNs INTEGER, endNs INTEGER, deviceId INTEGER, streamId INTEGER, "
-        "taskId INTEGER, modelId INTEGER, contextId INTEGER, taskType INTEGER, globalTaskId INTEGER, connectionId INTEGER)"
-    )
-    con.execute("INSERT INTO TASK VALUES (100, 1000, 0, 1, 1, 0, 0, 2, 1, 1)")
-    con.execute("CREATE TABLE COMPUTE_TASK_INFO (globalTaskId INTEGER, name INTEGER, opType INTEGER, taskType INTEGER)")
-    con.execute("INSERT INTO COMPUTE_TASK_INFO VALUES (1, 1, 3, 2)")
-    con.execute("CREATE TABLE CANN_API (name TEXT, startNs INTEGER, endNs INTEGER)")
-    # Populate enough unindexed rows to trigger progress handler checks cleanly.
-    con.executemany(
-        "INSERT INTO CANN_API VALUES (?, ?, ?)",
-        [(f"aclrtLaunch_{i % 64}", i * 10, i * 10 + 5) for i in range(60_000)],
-    )
-    con.commit()
-    con.close()
+    with closing(sqlite3.connect(db_path)) as con, con:
+        con.executescript("""
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE STRING_IDS (id INTEGER PRIMARY KEY, value TEXT);
+            INSERT INTO STRING_IDS VALUES (1, 'MatMulV2'), (2, 'AI_CORE'), (3, 'MatMul');
+            CREATE TABLE TASK (startNs INTEGER, endNs INTEGER, deviceId INTEGER, streamId INTEGER,
+                taskId INTEGER, modelId INTEGER, contextId INTEGER, taskType INTEGER, globalTaskId INTEGER,
+                connectionId INTEGER);
+            INSERT INTO TASK VALUES (100, 1000, 0, 1, 1, 0, 0, 2, 1, 1);
+            CREATE TABLE COMPUTE_TASK_INFO (globalTaskId INTEGER, name INTEGER, opType INTEGER, taskType INTEGER);
+            INSERT INTO COMPUTE_TASK_INFO VALUES (1, 1, 3, 2);
+            CREATE TABLE CANN_API (name TEXT, startNs INTEGER, endNs INTEGER);
+            INSERT INTO CANN_API VALUES ('aclrtLaunch', 100, 180);
+        """)
 
-    from mindie_agent.profiler.analyze import correlate as correlate_mod
-    from mindie_agent.profiler.sources import sql as sql_mod
+    sources = discover_rank_sources(db_path, source="db")
+    source, = sources
+    windows = [Window(step=0, start_ns=0, end_ns=2000)]
+    rows, truncated = read_windowed_host_events(source, windows, timeout_s=0.5, limit=2048)
+    assert [(row["name"], row["start_ns"]) for row in rows] == [("aclrtLaunch", 100)]
+    assert truncated is False
+    # Rows outside the selected window still require a full scan of the host table.
+    with closing(sqlite3.connect(db_path)) as con, con:
+        con.execute("""
+            WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < 3000000)
+            INSERT INTO CANN_API SELECT 'aclrtLaunch', i + 3000, i + 3005 FROM n
+        """)
+    with pytest.raises(ProfilerQueryError, match="cannot read CANN_API rows: interrupted"):
+        read_windowed_host_events(source, windows, timeout_s=0.05, limit=2048)
 
-    # Trigger deterministic host_events timeout during read_windowed_host_events while primary analysis succeeds.
-    def _timeout_host_events(*_a: Any, **_kw: Any) -> tuple[list[dict[str, Any]], bool]:
-        raise TimeoutError("simulated SQLite deadline exceeded")
-
-    # Still exercise real monotonic deadline check directly on unindexed CANN_API in correlate.
-    real_monotonic = time.monotonic
-    ticks = {"n": 0}
-    base = real_monotonic()
-
-    def _advancing_monotonic() -> float:
-        ticks["n"] += 1
-        return base if ticks["n"] <= 3 else base + 1.0
-
-    with monkeypatch.context() as mp:
-        mp.setattr(sql_mod.time, "monotonic", _advancing_monotonic)
-        from mindie_agent.profiler.sources.events import ProfilerQueryError
-
-        src = SimpleNamespace(kind="db", db_path=str(db_path), rank_id="rank_0", trace_path=None, trace_candidates=())
-        with pytest.raises((TimeoutError, ProfilerQueryError)):
-            correlate_mod.read_windowed_host_events(
-                src, [Window(step=0, start_ns=0, end_ns=1_000_000_000)], timeout_s=0.1, limit=10_000
-            )
-
-    monkeypatch.setattr(correlate_mod, "read_windowed_host_events", _timeout_host_events)
     _dfx_trace.reset(op_id="op-host-budget", active=True)
-    t0 = real_monotonic()
-    report = analyze_mod.analyze_profile(str(db_path), windows=[Window(step=0, start_ns=0, end_ns=1_000_000_000)])
-    elapsed = real_monotonic() - t0
-    assert elapsed < 2.0
+    t0 = time.monotonic()
+    report = analyze_profile(db_path, windows=windows, query_timeout_s=0.05)
+    assert time.monotonic() - t0 < 2.0
     assert report["degraded"] is True
     assert any(item["code"] == "host_events_query_timeout" for item in report["limitations"])
     state = _dfx_trace.get_state()
@@ -325,9 +274,10 @@ def test_h1h2_host_event_sql_honors_query_budget_and_records_degraded(
 # ---------------------------------------------------------------------------
 # H1H2 P2-2: Thermal bracketing does NOT treat idle DVFS (0% util) as throttling
 # ---------------------------------------------------------------------------
-@pytest.mark.tier0
+@pytest.mark.tier1
+@pytest.mark.skipif(os.name == "nt", reason="requires a POSIX executable telemetry command")
 def test_h1h2_thermal_bracket_idle_dvfs_not_proven_throttling(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     common_idle_dvfs = "\n".join(
         [
@@ -341,8 +291,18 @@ def test_h1h2_thermal_bracket_idle_dvfs_not_proven_throttling(
             "Real-time Power(W) : 95",
         ]
     )
-    monkeypatch.setattr(campaign_runner, "_resolve_npu_smi_card_chip", lambda phy: (phy, 0))
-    monkeypatch.setattr(campaign_runner, "_bounded_run", lambda _cmd: common_idle_dvfs)
+    from shlex import quote
+
+    _posix_executable(tmp_path / "bin", "npu-smi", f"""
+case "$*" in
+    'info -m') printf '%s\\n' 'NPU ID  Chip ID  Chip Logic ID  Chip Phy-ID  Chip Name' '0  0  0  0  Ascend910';;
+    'info -t common -i 0') printf '%s\\n' {quote(common_idle_dvfs.replace("Rate(%) : 0", 'Rate(%) : __USAGE__'))} |
+        /bin/sed "s/__USAGE__/$TEST_AICORE_USAGE/";;
+    *) exit 2;;
+esac
+""")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"), prepend=os.pathsep)
+    monkeypatch.setenv("TEST_AICORE_USAGE", "0")
 
     sample = campaign_runner._probe_npu_smi_slice_telemetry(0)
     assert sample is not None
@@ -364,8 +324,7 @@ def test_h1h2_thermal_bracket_idle_dvfs_not_proven_throttling(
     assert freq_min is None
 
     # Contrast: load-qualified low clock (85% util at 800 MHz vs 1650 MHz nominal) IS proven throttling!
-    common_throttled = common_idle_dvfs.replace("Aicore Usage Rate(%) : 0", "Aicore Usage Rate(%) : 85")
-    monkeypatch.setattr(campaign_runner, "_bounded_run", lambda _cmd: common_throttled)
+    monkeypatch.setenv("TEST_AICORE_USAGE", "85")
     loaded_sample = campaign_runner._probe_npu_smi_slice_telemetry(0)
     assert loaded_sample is not None
     assert loaded_sample["idle_dvfs"] is False

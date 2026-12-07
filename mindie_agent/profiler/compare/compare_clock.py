@@ -23,10 +23,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterable, Mapping
 from statistics import median
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
+
 from mindie_agent.profiler.analyze.classify import EVENT_BLOCKS
-from .compare_metric import metric as _metric, num as _num
+from mindie_agent.profiler.sources import _dfx_trace
+
+from .compare_metric import num as _num
 
 SUMMARY_SCHEMA = "mindie-profile-summary/1"
 
@@ -281,7 +285,6 @@ def _clock_coverage_evidence(
             "reference_domains": sorted(refs),
             "gaps": unique_gaps,
         })
-    statuses = {item.get("status") for item in records}
     event_total = sum(item.get("event_count") or 0 for item in records)
     comparable_total = sum(item.get("comparable_event_count") or 0 for item in records)
 
@@ -317,9 +320,7 @@ def _clock_coverage_evidence(
         or mapped_window_total != 2 * len(records)
         or (total_endpoint_total is not None
             and mapped_endpoint_total != total_endpoint_total)
-    ):
-        reason = "clock_coverage_incomplete"
-    elif any(item.get("status") not in {"available"} for item in records):
+    ) or any(item.get("status") not in {"available"} for item in records):
         reason = "clock_coverage_incomplete"
     elif "unknown" in all_domains:
         reason = "clock_coverage_unknown_domain"
@@ -348,7 +349,8 @@ def _clock_coverage_evidence(
 def _canon(value: Any) -> str | None:
     try:
         return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        _dfx_trace.record_degraded("clock_comparison_canonicalization_failed", str(exc))
         return None
 
 def _hash(value: Any) -> str | None:

@@ -36,9 +36,10 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, field
+from typing import TypedDict
 
+from mindie_agent.sim.ir.total_values import JsonNull, JsonObject
 from mindie_agent.sim.schema.common import ModelingError
 
 FULL_PERCENT: float = 100.0
@@ -159,10 +160,16 @@ def _residual_bucket(values: Mapping[str, float]) -> str:
     return BUCKETS[0]
 
 
+class ExposedBreakdown(TypedDict):
+    exposed_breakdown_ms: dict[str, float]
+    exposed_breakdown_pct: dict[str, float]
+    exposed_breakdown_basis: JsonObject
+
+
 def finish_breakdown(
     clocks: ExposedClocks, *, duration_ms: float, boundary: str,
     control_ms: float = 0.0, opaque_control_ms: float = 0.0,
-) -> dict[str, Any]:
+) -> ExposedBreakdown:
     """Reduce terminal clocks to the public conserving breakdown."""
     duration = float(duration_ms)
     if not math.isfinite(duration) or duration < 0.0:
@@ -228,7 +235,7 @@ def finish_breakdown(
         raise ModelingError(
             f"exposed_attribution_clock_mismatch:{total}!={duration}")
     if residual_gap:
-        dominant = max(BUCKETS, key=lambda name: values[name])
+        dominant = max(BUCKETS, key=values.__getitem__)
         values[dominant] = max(0.0, values[dominant] + residual_gap)
     vector = values["vector"]
     control = min(max(0.0, float(control_ms)), vector)
@@ -259,20 +266,20 @@ def finish_breakdown(
     }
 
 
-def unavailable_breakdown(reason: str, *, boundary: str) -> dict[str, Any]:
+def unavailable_breakdown(reason: str, *, boundary: str) -> JsonObject:
     """Operator-only report without an executed positive device-step boundary."""
     return {
-        "exposed_breakdown_ms": None,
-        "exposed_breakdown_pct": None,
+        "exposed_breakdown_ms": JsonNull.NULL,
+        "exposed_breakdown_pct": JsonNull.NULL,
         "exposed_breakdown_basis": {
             "method": METHOD,
             "available": False,
             "reason": str(reason),
             "boundary": str(boundary),
-            "duration_ms": None,
+            "duration_ms": JsonNull.NULL,
             "overlap_priority": list(OVERLAP_PRIORITY),
-            "vector_control_ms": None,
-            "opaque_control_ms": None,
+            "vector_control_ms": JsonNull.NULL,
+            "opaque_control_ms": JsonNull.NULL,
             "counterfactual_speedup": False,
         },
     }
@@ -300,7 +307,7 @@ class StageDescriptor:
     communication_ms: float = 0.0
     control_ms: float = 0.0
     opaque_control_ms: float = 0.0
-    serial_after: tuple[str, ...] = ()
+    serial_after: tuple[str, ...] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
         if self.role not in ROLES:

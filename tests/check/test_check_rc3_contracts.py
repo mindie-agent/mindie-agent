@@ -15,11 +15,14 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import shlex
 import stat
 import struct
 import subprocess
 import sys
+from collections.abc import Iterator
 from pathlib import Path
+from textwrap import dedent
 from typing import Any
 
 import pytest
@@ -28,8 +31,10 @@ from mindie_agent.check.cli import cmd_checkpoint, cmd_env
 from mindie_agent.check.cli import main as check_cli_main
 from mindie_agent.check.env_check import build_remote_env_script, check_env
 from mindie_agent.check.hccl_shm import inspect_stale_hccl_shm
-from mindie_agent.core.ascend_env import filter_allowed_env
 from mindie_agent.core.outcome import EffectState, MindieCoreError
+from mindie_agent.core.platform import resolve_machines_path
+from mindie_agent.remote.ops_files import get_rpc_worker_source
+from mindie_agent.remote.ssh_pool import build_remote_worker_bootstrap, get_rpc_pool
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REQUIRED_ENVELOPE_KEYS: frozenset[str] = frozenset(
@@ -99,6 +104,79 @@ def _isolate_mindie_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
     monkeypatch.setenv("MINDIE_CONFIG_HOME", str(tmp_path / "cfg"))
     monkeypatch.setenv("MINDIE_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.setenv("MINDIE_DIAGNOSTICS_ROOT", str(tmp_path / "diag"))
+
+
+@pytest.fixture
+def ssh_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Serve file-backed hardware observations over the normal remote Python transport."""
+    if os.name != "posix":
+        pytest.skip("SSH probe fixture uses a POSIX executable script")
+
+    host = "192.0.2.10"
+    machines_path = resolve_machines_path()
+    machines_path.parent.mkdir(parents=True)
+    machines_path.write_text(json.dumps({
+        "schema_version": "mindie-machines/2",
+        "machines": {
+            "worker": {"ssh_host": host, "ssh_user": "operator", "default_python": sys.executable},
+        },
+    }), encoding="utf-8")
+
+    observations = tmp_path / "probe.json"
+    command, bootstrap = build_remote_worker_bootstrap(get_rpc_worker_source(), python_bin=sys.executable)
+    script = dedent(f"""\
+        import json
+        import sys
+        from pathlib import Path
+
+        from mindie_agent.remote.api import RpcStreamType
+        from mindie_agent.remote.ssh_pool import decode_frame_from_stream, decode_frame_payload, encode_json_frame
+
+        def send(kind, req_id, body):
+            sys.stdout.buffer.write(encode_json_frame(kind, req_id, body))
+            sys.stdout.buffer.flush()
+
+        assert sys.argv[-2:] == [{host!r}, {command!r}]
+        stream = sys.stdin.buffer
+        assert len(stream.read({len(bootstrap or b'')})) == {len(bootstrap or b'')}
+        send(RpcStreamType.EVENT_WAKE, 0, {{"event": "ready"}})
+        while stream.peek(1):
+            request = decode_frame_from_stream(stream)
+            meta, _ = decode_frame_payload(request)
+            assert request.stream_type is RpcStreamType.RPC_REQ and meta["op"] == "python"
+            args = meta["params"]["args"]
+            assert "mindie-remote-env-probe/2" in args["script"]
+            payload = args["payload"]
+            facts = json.loads(Path({str(observations)!r}).read_text(encoding="utf-8"))
+            probe = {{
+                "schema": "mindie-remote-env-probe/2",
+                "env": facts["env"],
+                "env_truncated": False,
+                "host_probe": {{
+                    "is_container": False, "container_cgroup": "", "cann_version_files": [],
+                    "davinci_devices": facts["davinci_devices"],
+                    "shm_statvfs": [4096, 262144, 131072] if payload.get("observe_shm_capacity", True) else None,
+                    "ulimit_nofile_soft": 65535, "ulimit_memlock_bytes": 65536 * 1024, "rlim_infinity": -1,
+                }},
+                "network_inventory": facts["network_inventory"] if payload.get("check_network") else None,
+                "shm_rows": [], "shm_observed_at": 0, "shm_entries_scanned": 0,
+                "shm_enumeration_status": "ok" if payload["check_shm"] else "not_requested",
+                "shm_truncated": False, "deletion_authorized": False,
+            }}
+            send(RpcStreamType.RPC_RESP, request.req_id, {{
+                "ok": True, "result": {{"exit_code": 0, "stdout": json.dumps(probe)}},
+            }})
+        """)
+    ssh = tmp_path / "bin" / "ssh"
+    ssh.parent.mkdir()
+    ssh.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -c {shlex.quote(script)} "$@"\n', encoding="utf-8")
+    ssh.chmod(0o700)
+    monkeypatch.setenv("PATH", str(ssh.parent))
+    monkeypatch.setenv("PYTHONPATH", str(REPO_ROOT))
+    try:
+        yield observations
+    finally:
+        get_rpc_pool().close_all()
 
 
 @pytest.mark.tier1
@@ -271,29 +349,25 @@ def test_hccl_shm_ma_p1_03_loud_fail_on_scan_error(
             unreadable.chmod(stat.S_IRWXU)
 
     # CLI must Loud Fail with mindie.result/1 error envelope on stdout and empty stderr.
-    rc = cmd_env(["--check-shm", "--shm-dir", str(not_a_dir), "--json"])
-    captured = capsys.readouterr()
-    assert rc in (1, 10), f"Expected Loud Fail exit code (1 or 10), got {rc}"
-    assert captured.err == "", f"Expected zero raw stderr under --json, got: {captured.err!r}"
-    env_doc = json.loads(captured.out)
-    assert env_doc["schema"] == "mindie.result/1"
-    assert env_doc["outcome"] == "failed"
-    assert env_doc["is_error"] is True
-    assert env_doc["original_error"]
+    for invalid_dir in (missing_dir, not_a_dir):
+        rc = cmd_env(["--check-shm", "--shm-dir", str(invalid_dir), "--json"])
+        captured = capsys.readouterr()
+        assert rc == 1, f"Expected Loud Fail exit code 1, got {rc}"
+        assert captured.err == "", f"Expected zero raw stderr under --json, got: {captured.err!r}"
+        env_doc = json.loads(captured.out)
+        assert env_doc["schema"] == "mindie.result/1"
+        assert env_doc["outcome"] == "failed"
+        assert env_doc["is_error"] is True
+        assert env_doc["original_error"]
 
 
 @pytest.mark.tier0
 def test_check_cli_migrated_to_cli_kit_envelope_schema_input_file_and_exit_codes(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
-    monkeypatch: pytest.MonkeyPatch,
+    ssh_probe: Path,
 ) -> None:
     """check/cli.py uses core/cli_kit.py: mindie.result/1, 0 stderr on --json, --schema, --input-file, exit codes."""
-    _isolate_mindie_env(monkeypatch, tmp_path)
-    for key in filter_allowed_env(os.environ):
-        if key.startswith(("ASCEND_", "HCCL_", "VLLM_", "PYTORCH_NPU_", "TORCH_NPU_", "COMPILE_CUSTOM_")):
-            monkeypatch.delenv(key)
-
     model_dir = tmp_path / "model"
     model_dir.mkdir()
     (model_dir / "config.json").write_text(
@@ -318,18 +392,21 @@ def test_check_cli_migrated_to_cli_kit_envelope_schema_input_file_and_exit_codes
     assert ckpt_env["payload"]["valid"] is True
 
     # 2. Leading --json before subcommand works cleanly.
-    monkeypatch.setenv("ASCEND_LAUNCH_BLOCKING", "0")
-    rc_lead = check_cli_main(["--json", "env"])
+    facts = {"env": {"ASCEND_LAUNCH_BLOCKING": "0"}, "davinci_devices": ["/dev/davinci0"]}
+    ssh_probe.write_text(json.dumps(facts), encoding="utf-8")
+    rc_lead = check_cli_main(["--json", "env", "worker"])
     cap_lead = capsys.readouterr()
     assert rc_lead == 0
     assert cap_lead.err == ""
     lead_env = json.loads(cap_lead.out)
     assert lead_env["schema"] == "mindie.result/1"
     assert lead_env["payload"]["schema"] == "mindie-env-preflight/1"
+    assert lead_env["payload"]["executed_remotely"] is True
 
     # 3. Domain conflict maps to unified EXIT_DOMAIN_GATE_3 (3), NOT legacy exit 1.
-    monkeypatch.setenv("ASCEND_LAUNCH_BLOCKING", "1")
-    rc_conflict = cmd_env(["--json"])
+    facts["env"]["ASCEND_LAUNCH_BLOCKING"] = "1"
+    ssh_probe.write_text(json.dumps(facts), encoding="utf-8")
+    rc_conflict = cmd_env(["worker", "--json"])
     cap_conflict = capsys.readouterr()
     assert rc_conflict == 3, f"Expected unified exit 3 (DOMAIN_GATE_3) on env conflict, got {rc_conflict}"
     assert cap_conflict.err == ""
@@ -358,7 +435,7 @@ def test_check_cli_migrated_to_cli_kit_envelope_schema_input_file_and_exit_codes
     assert unk_env["exit_code"] == 2
 
     # 5. --schema emits zero-I/O mindie-cli-schema/1 manifest across subcommands.
-    for argv in (["--schema"], ["env", "--schema"], ["checkpoint", "--schema"], ["preflight", "--schema"]):
+    for argv in (["--schema"], ["env", "--schema"], ["checkpoint", "--schema"], ["comm", "--schema"], ["preflight", "--schema"]):
         rc_sch = check_cli_main(argv)
         cap_sch = capsys.readouterr()
         assert rc_sch == 0, f"--schema failed for {argv}: {cap_sch.err}"
@@ -370,7 +447,7 @@ def test_check_cli_migrated_to_cli_kit_envelope_schema_input_file_and_exit_codes
     # 6. --input-file (with UTF-8 BOM) applies JSON defaults, CLI flags override, unknown key rejects.
     inp_ok = tmp_path / "env_in.json"
     inp_ok.write_bytes(b"\xef\xbb\xbf" + json.dumps({"enforce_eager": True}).encode("utf-8"))
-    rc_inp = cmd_env(["--input-file", str(inp_ok), "--json"])
+    rc_inp = cmd_env(["worker", "--input-file", str(inp_ok), "--json"])
     cap_inp = capsys.readouterr()
     assert rc_inp == 0, f"enforce_eager=True via --input-file should clear blocking conflict: {cap_inp.out}"
     assert cap_inp.err == ""

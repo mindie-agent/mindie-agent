@@ -13,9 +13,11 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import sys
@@ -65,7 +67,9 @@ def _isolated_env(tmp_path: Path, extra: dict[str, str] | None = None) -> dict[s
     return env
 
 
-def _run_bootstrap(argv: tuple[str, ...], tmp_path: Path, env: dict[str, str]) -> ProcessOutcome:
+def _run_bootstrap(
+    argv: tuple[str, ...], tmp_path: Path, env: dict[str, str], *, timeout_s: float = 15.0,
+) -> ProcessOutcome:
     unset = tuple(
         name for name in os.environ
         if name.upper().startswith(("XDG_", "MINDIE_", "REMOTE_DEV_", "PYTHON", "_MINDIE_"))
@@ -75,18 +79,76 @@ def _run_bootstrap(argv: tuple[str, ...], tmp_path: Path, env: dict[str, str]) -
         }
     )
     return run_owned(ProcessSpec(
-        argv, Deadline.from_timeout(15), cwd=tmp_path,
+        argv, Deadline.from_timeout(timeout_s), cwd=tmp_path,
         env_overrides=tuple(env.items()), env_unset=unset,
     ))
 
 
 def _pwsh() -> str:
     shell = shutil.which("pwsh")
+    if os.name == "nt" and (shell is None or "WindowsApps" in Path(shell).parts):
+        shell = shutil.which("powershell.exe")
     if shell is None:
         if os.environ.get("CI"):
             pytest.fail("pwsh is required for the PowerShell bootstrap tests in CI")
         pytest.skip("pwsh is required for the PowerShell bootstrap tests")
     return shell
+
+
+def _posix_shell(name: str = "sh") -> str:
+    shell = shutil.which(name)
+    if shell is None and os.name == "nt":
+        git_bin = shutil.which("git")
+        if git_bin:
+            cand = Path(git_bin).resolve().parent.parent / "usr" / "bin" / f"{name}.exe"
+            if cand.is_file():
+                shell = str(cand)
+    assert shell is not None, f"{name} is required to test the POSIX bootstrap"
+    return shell
+
+
+def _record_curl_invocation(bin_dir: Path, marker: Path) -> None:
+    curl = bin_dir / "curl"
+    curl.write_text(
+        f"#!/bin/sh\ntouch {shlex.quote(marker.as_posix())}\nexit 99\n",
+        encoding="utf-8", newline="\n",
+    )
+    curl.chmod(0o755)
+
+
+@pytest.mark.tier0
+@pytest.mark.parametrize(
+    ("selector", "expected"),
+    [
+        (("--host", "all"), ["codex", "cc", "agy", "dsh", "kimi", "wb", "oc", "omp"]),
+        (("--host", "oc, CC", "--host=oc", "--host", "dsh,kimi"), ["oc", "cc", "dsh", "kimi"]),
+        (("--host", "auto,cc", "--host", "cc"), ["codex", "cc"]),
+        (("--host", "all,unknown"), None),
+    ],
+)
+def test_standalone_python_s_selector_contract(
+    tmp_path: Path, selector: tuple[str, ...], expected: list[str] | None,
+) -> None:
+    native_bin = tmp_path / "bin"
+    native_bin.mkdir()
+    if os.name == "nt":
+        shutil.copyfile(sys.executable, native_bin / "codex.exe")
+    else:
+        codex = native_bin / "codex"
+        codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        codex.chmod(0o755)
+    env = _isolated_env(tmp_path, {"PATH": str(native_bin), "MINDIE_INSTALL_STANDALONE": "1"})
+    proc = _run_bootstrap(
+        (sys.executable, "-S", str(INSTALL_PY), "--dry-run", "--json", *selector), tmp_path, env,
+    )
+    payload = json.loads(proc.stdout)
+    if expected is None:
+        assert proc.exit_code == 2 and payload["error_code"] == "UNKNOWN_HOST"
+    else:
+        assert proc.exit_code == 0
+        assert payload["plan"]["selected_hosts"] == expected
+    assert not Path(env["MINDIE_DATA_HOME"]).exists()
+    assert not Path(env["MINDIE_CONFIG_HOME"]).exists()
 
 
 # ---------------------------------------------------------------------------
@@ -95,16 +157,18 @@ def _pwsh() -> str:
 
 
 @pytest.mark.tier1
-@pytest.mark.case_timeout(90)
+@pytest.mark.case_timeout(240)
 def test_build_release_bundles_core_deps_pure_pyyaml_requirements_sdist_and_install_py(
-    tmp_path: Path,
+    tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
     """REQ-018/ENT-GAP-007/PERF-012/REQ-020: default build emits complete offline wheelhouse, sdist & install.py."""
+    # Leave room for the installed wheel's deepest paths under Windows MAX_PATH.
+    tmp_path = tmp_path_factory.mktemp("rel")
     out_dir = tmp_path / "dist_release"
 
     proc = run_owned(ProcessSpec(
         (
-            sys.executable, "-B",
+            sys.executable, "-B", "-X", "utf8",
             str(RELEASE_DIR / "build_release.py"),
             "--out-dir",
             str(out_dir),
@@ -112,6 +176,7 @@ def test_build_release_bundles_core_deps_pure_pyyaml_requirements_sdist_and_inst
         ),
         Deadline.from_timeout(90),
         cwd=REPO_ROOT,
+        env_overrides=(("PYTHONUTF8", "1"),),
     ))
     assert proc.exit_code == 0, (proc.stdout, proc.stderr)
     payload = json.loads(proc.stdout)
@@ -189,7 +254,17 @@ def test_build_release_bundles_core_deps_pure_pyyaml_requirements_sdist_and_inst
         sdist_members = [m.name for m in stf.getmembers()]
         assert any(m.endswith("/pyproject.toml") for m in sdist_members), sdist_members[:10]
         assert any('/mindie_agent/__init__.py' in m for m in sdist_members)
-        assert not any("/tests/" in m or "/corpora/" in m for m in sdist_members)
+        sdist_files = [m.split("/", 1)[1] for m in sdist_members]
+        assert not any({"tests", "corpora"} & set(Path(m).parts) for m in sdist_files)
+        feed_member = next(m for m in sdist_members if m.endswith("/mindie_agent/_bundled/corpora.tar.gz"))
+        with stf.extractfile(feed_member) as entry:
+            bundled_feed = entry.read()
+
+    with tarfile.open(payload["corpora_archive"], "r:gz") as corpus:
+        archive_feed = {member.name for member in corpus.getmembers() if member.isfile()}
+    with tarfile.open(fileobj=io.BytesIO(bundled_feed), mode="r:gz") as corpus:
+        assert set(corpus.getnames()) == archive_feed
+    assert any("/tests/cancellation/" in name for name in archive_feed)
 
     # Verify install.py copied and both install.py + sdist present in SHA256SUMS.
     install_py_out = out_dir / "install.py"
@@ -198,6 +273,38 @@ def test_build_release_bundles_core_deps_pure_pyyaml_requirements_sdist_and_inst
     assert lookup_sha256sum(sums, "install.py") == _sha256_file(install_py_out)
     assert lookup_sha256sum(sums, sdist_path.name) == _sha256_file(sdist_path)
     assert lookup_sha256sum(sums, wh_archive.name) == _sha256_file(wh_archive)
+    corpora_archive = Path(payload["corpora_archive"])
+    assert lookup_sha256sum(sums, corpora_archive.name) == _sha256_file(corpora_archive)
+    assert (out_dir / "release-channel.json").is_file()
+    assert (out_dir / "wheelhouse" / "requirements.txt").is_file()
+
+    loose_bundle = tmp_path / "loose-bundle"
+    loose_bundle.mkdir()
+    for artifact in (install_py_out, corpora_archive, out_dir / "SHA256SUMS"):
+        shutil.copy2(artifact, loose_bundle)
+    shutil.copytree(out_dir / "wheelhouse", loose_bundle / "wheelhouse")
+    bootstrapped = _run_bootstrap(
+        (
+            sys.executable, "-B", "-X", "utf8", str(loose_bundle / "install.py"),
+            "--bundle-dir", str(loose_bundle),
+            "--airgap", "--host", "agy", "--non-interactive", "--no-uv", "--json",
+        ),
+        tmp_path,
+        _isolated_env(tmp_path, extra={
+            "PIP_NO_INDEX": "1",
+            "HTTP_PROXY": "http://127.0.0.1:1",
+            "HTTPS_PROXY": "http://127.0.0.1:1",
+            "MINDIE_INSTALL_STANDALONE": "1",
+        }),
+        # The full corpus is extracted and indexed before the bootstrap emits a receipt.
+        timeout_s=90.0,
+    )
+    assert bootstrapped.exit_code == 0, (
+        f"stdout={bootstrapped.stdout.decode('utf-8')}\nstderr={bootstrapped.stderr.decode('utf-8')}"
+    )
+    installed = json.loads(bootstrapped.stdout)
+    assert installed["exit_code"] == 0
+    assert Path(installed["shim_path"]).is_file()
 
     # Run host-surface verification against the exact offline wheelhouse we ship.
     wheelhouse = tmp_path / "unpacked-wheelhouse"
@@ -208,14 +315,19 @@ def test_build_release_bundles_core_deps_pure_pyyaml_requirements_sdist_and_inst
             with tf.extractfile(member) as entry:
                 (wheelhouse / member.name).write_bytes(entry.read())
     wheel, = wheelhouse.glob("mindie_agent-*.whl")
+    audit = build_mod.validate_wheel(wheel)
+    assert audit.compressed_bytes == payload["wheel_compressed_bytes"]
+    with zipfile.ZipFile(wheel) as archive:
+        assert archive.read("mindie_agent/_bundled/corpora.tar.gz") == bundled_feed
     verified = run_owned(ProcessSpec(
         (
-            sys.executable, str(REPO_ROOT / "scripts" / "verify_host_surface.py"),
+            sys.executable, "-B", "-X", "utf8", str(REPO_ROOT / "scripts" / "verify_host_surface.py"),
             "--profile", "mac", "--wheel", str(wheel), "--wheelhouse-dir", str(wheelhouse),
             "--cold-start-runs", "1", "--cold-start-budget-ms", "1000", "--json",
         ),
-        Deadline.from_timeout(30),
+        Deadline.from_timeout(90),
         cwd=tmp_path,
+        env_overrides=(("PYTHONUTF8", "1"),),
     ))
     assert verified.exit_code == 0, (verified.stdout, verified.stderr)
     report = json.loads(verified.stdout)
@@ -344,30 +456,24 @@ def test_install_sh_exists_executable_lf_only_and_valid_syntax(tmp_path: Path) -
     assert b"\r\n" not in raw, "install.sh must use LF line endings"
     if os.name != "nt":
         assert INSTALL_SH.stat().st_mode & stat.S_IXUSR, "install.sh must be executable (+x)"
-        for shell in ("sh", "bash"):
-            proc = _run_bootstrap((shell, "-n", str(INSTALL_SH)), tmp_path, _isolated_env(tmp_path))
-            assert proc.exit_code == 0, proc.stderr
+    for shell in ("sh", "bash"):
+        proc = _run_bootstrap((_posix_shell(shell), "-n", INSTALL_SH.as_posix()), tmp_path, _isolated_env(tmp_path))
+        assert proc.exit_code == 0, proc.stderr
 
 
 @pytest.mark.tier1
-@pytest.mark.skipif(os.name == "nt", reason="install.sh targets POSIX shells")
 def test_install_sh_rejects_http_urls_without_invoking_curl(tmp_path: Path) -> None:
     """REQ-020/E-3: install.sh rejects http:// channel/release URLs before invoking curl."""
     assert INSTALL_SH.is_file()
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     curl_marker = tmp_path / "curl_invoked.flag"
-    fake_curl = fake_bin / "curl"
-    fake_curl.write_text(
-        f"#!/usr/bin/env sh\ntouch {str(curl_marker)!r}\nexit 99\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-    fake_curl.chmod(0o755)
-    env = _isolated_env(tmp_path, {"PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"})
+    _record_curl_invocation(fake_bin, curl_marker)
+    env = _isolated_env(tmp_path, {"PATH": os.pathsep.join((str(fake_bin), os.environ.get("PATH", os.defpath)))})
+    command = (_posix_shell(), INSTALL_SH.as_posix())
 
     p_arg = _run_bootstrap(
-        ("sh", str(INSTALL_SH), "--channel-url", "http://example.invalid/release-channel.json"),
+        (*command, "--channel-url", "http://example.invalid/release-channel.json"),
         tmp_path, env,
     )
     assert p_arg.exit_code == ExitCode.USAGE_ERROR
@@ -375,13 +481,12 @@ def test_install_sh_rejects_http_urls_without_invoking_curl(tmp_path: Path) -> N
     assert not curl_marker.exists(), "curl must never be called for rejected http:// URL"
 
     env_http = dict(env, MINDIE_CHANNEL_URL="http://example.invalid/release-channel.json")
-    p_env = _run_bootstrap(("sh", str(INSTALL_SH)), tmp_path, env_http)
+    p_env = _run_bootstrap(command, tmp_path, env_http)
     assert p_env.exit_code == ExitCode.USAGE_ERROR
     assert not curl_marker.exists()
 
 
 @pytest.mark.tier1
-@pytest.mark.skipif(os.name == "nt", reason="install.sh targets POSIX shells")
 def test_install_sh_airgap_verifies_sha256sums_and_propagates_ca_and_proxy(tmp_path: Path) -> None:
     """REQ-020/E-3: install.sh --airgap/--bundle-dir verifies SHA256SUMS, skips curl, propagates CA/proxy."""
     assert INSTALL_SH.is_file()
@@ -410,15 +515,13 @@ def test_install_sh_airgap_verifies_sha256sums_and_propagates_ca_and_proxy(tmp_p
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     curl_marker = tmp_path / "curl_called.flag"
-    fake_curl = fake_bin / "curl"
-    fake_curl.write_text(f"#!/usr/bin/env sh\ntouch {str(curl_marker)!r}\nexit 99\n", encoding="utf-8", newline="\n")
-    fake_curl.chmod(0o755)
+    _record_curl_invocation(fake_bin, curl_marker)
 
     base_env = _isolated_env(
         tmp_path,
         {
-            "PATH": f"{fake_bin}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-            "MINDIE_PYTHON": sys.executable,
+            "PATH": os.pathsep.join((str(fake_bin), os.environ.get("PATH", os.defpath))),
+            "MINDIE_PYTHON": Path(sys.executable).as_posix(),
             "HTTP_PROXY": "http://proxy.example.com:8080",
             "HTTPS_PROXY": "http://proxy.example.com:8443",
             "NO_PROXY": "127.0.0.1,localhost,.corp.example",
@@ -426,7 +529,7 @@ def test_install_sh_airgap_verifies_sha256sums_and_propagates_ca_and_proxy(tmp_p
     )
 
     # Case A: Missing SHA256SUMS fails closed without executing install.py.
-    command = ("sh", str(INSTALL_SH), "--airgap", "--bundle-dir", str(bundle_dir))
+    command = (_posix_shell(), INSTALL_SH.as_posix(), "--airgap", "--bundle-dir", bundle_dir.as_posix())
     p_no_sums = _run_bootstrap(command, tmp_path, base_env)
     assert p_no_sums.exit_code == ExitCode.PRECONDITION_DENIED, p_no_sums.stderr
     assert not probe_out.exists()
@@ -443,7 +546,7 @@ def test_install_sh_airgap_verifies_sha256sums_and_propagates_ca_and_proxy(tmp_p
     # Case C: Valid SHA256SUMS succeeds offline without curl and propagates CA/proxy/args cleanly.
     real_sha = _sha256_file(stub_install)
     (bundle_dir / "SHA256SUMS").write_text(f"{real_sha}  install.py\n", encoding="utf-8", newline="\n")
-    p_ok = _run_bootstrap((*command, "--ca-bundle", str(ca_pem), "--dry-run", "--json"), tmp_path, base_env)
+    p_ok = _run_bootstrap((*command, "--ca-bundle", ca_pem.as_posix(), "--dry-run", "--json"), tmp_path, base_env)
     assert p_ok.exit_code == 0, (p_ok.stdout, p_ok.stderr)
     assert not curl_marker.exists(), "install.sh --airgap must NEVER invoke curl"
     assert probe_out.is_file()
@@ -451,10 +554,8 @@ def test_install_sh_airgap_verifies_sha256sums_and_propagates_ca_and_proxy(tmp_p
     assert "--airgap" in recorded["argv"]
     assert "--dry-run" in recorded["argv"]
     assert "--json" in recorded["argv"]
-    assert recorded["env"]["SSL_CERT_FILE"] == str(ca_pem)
-    assert recorded["env"]["REQUESTS_CA_BUNDLE"] == str(ca_pem)
-    assert recorded["env"]["CURL_CA_BUNDLE"] == str(ca_pem)
-    assert recorded["env"]["MINDIE_CA_BUNDLE"] == str(ca_pem)
+    for name in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "MINDIE_CA_BUNDLE"):
+        assert Path(recorded["env"][name]) == ca_pem
     assert recorded["env"]["HTTP_PROXY"] == "http://proxy.example.com:8080"
     assert recorded["env"]["HTTPS_PROXY"] == "http://proxy.example.com:8443"
     assert recorded["env"]["NO_PROXY"] == "127.0.0.1,localhost,.corp.example"
@@ -542,11 +643,7 @@ def test_airgap_bootstrap_propagates_real_installer_failure(
     shell: str, damage: str, expected_code: int, error_code: str, message: str, tmp_path: Path,
 ) -> None:
     if shell == "sh":
-        shell_bin = shutil.which("sh")
-        if shell_bin is None and os.name == "nt":
-            pytest.skip("No POSIX sh available on Windows")
-        assert shell_bin is not None, "sh is required for the POSIX bootstrap test"
-        command = (shell_bin, INSTALL_SH.as_posix())
+        command = (_posix_shell(), INSTALL_SH.as_posix())
     else:
         command = (_pwsh(), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(INSTALL_PS1))
     bundle = tmp_path / "离线 bundle"

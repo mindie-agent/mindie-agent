@@ -17,19 +17,27 @@ honesty, aclgraph accounting).  All work is in-memory or tempfile scoped.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
+import shutil
+import socket
 import sqlite3
-from dataclasses import replace
+import sys
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from pathlib import Path as _ArchivePath
-from types import SimpleNamespace
+from threading import Event as ThreadEvent
+from threading import Thread
 
 import pytest
-import pytest as _archive_pytest
-
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.integrations.profiler_adapter import _sim_export_services
 from mindie_agent.profiler.analyze.aclgraph_multistream import ParallelRegion, diagnose_region
 from mindie_agent.profiler.analyze.advisor_rules_scanners import _canon_op_token
+from mindie_agent.profiler.analyze.anomaly_discovery import KernelEvent
 from mindie_agent.profiler.analyze.classify import classify_event
 from mindie_agent.profiler.analyze.segment import (
     discover_rank_sources,
@@ -45,6 +53,7 @@ from mindie_agent.profiler.analyze.sim_structure_ingress import (
     subgraph_efficiency_summary,
 )
 from mindie_agent.profiler.analyze.structure_cohorts import CohortAccumulator
+from mindie_agent.profiler.analyze.structure_subgraphs import StructureTargets
 from mindie_agent.profiler.analyze.wait_provenance import WaitOverlapIndex
 from mindie_agent.profiler.capture import collect
 from mindie_agent.profiler.capture.collect import (
@@ -54,7 +63,15 @@ from mindie_agent.profiler.capture.collect import (
 )
 from mindie_agent.profiler.sim_export import use_sim_export_services
 from mindie_agent.profiler.sim_export.sim_bridge_catalog import _resolve_hw_token
-from mindie_agent.profiler.sources.events import ProfilerQueryError, ProfilerUsageError
+from mindie_agent.profiler.sources.events import (
+    Event,
+    Observation,
+    ProfilerQueryError,
+    ProfilerUsageError,
+    QueryStats,
+    SourceRef,
+    Window,
+)
 from mindie_agent.profiler.sources.sources_trace_stream import _ns_from_us, iter_trace_events
 from mindie_agent.profiler.sources.sql import open_readonly, string_ids_map
 
@@ -65,27 +82,6 @@ def test_qualified_sku_beats_family_alias_and_unknown_stays_unknown():
     assert _resolve_hw_token("950PR", strict=True) == "Ascend950PR_9579"
     with pytest.raises(ProfilerUsageError, match="unsupported or unrecognized"):
         _resolve_hw_token("Ascend950PR_9999", strict=True)
-
-
-@_archive_pytest.mark.archive_integration
-@_archive_pytest.mark.skipif(not (_ArchivePath(__file__).resolve().parents[2] / "examples" / "structure").exists(), reason='stripped Tier-3 archive fixture: examples/structure')
-def test_predict_cell_failure_is_not_a_formal_zero_timing_point(
-        monkeypatch, tmp_path):
-    import importlib
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples" / "structure"))
-    cells = importlib.import_module("hf_benchmark_cells")
-
-    case = tmp_path / "case.json"
-    case.write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(
-        cells, "raw_case_for_cell",
-        lambda _spec: (_ for _ in ()).throw(RuntimeError("unmodeled")))
-    result = cells.predict_cell(cells.CellSpec(model_case=case))
-    assert result["formal_point"] is False
-    assert result["body_ms"] is None
-    assert result["prefill_body_ms"] is None
-    assert result["decode_body_ms"] is None
-    assert result["error"]["code"] == "canonical_predict_error"
 
 
 def test_cann921_attention_names_and_fused_advisor_tokens():
@@ -118,18 +114,18 @@ def test_case_accepts_three_required_keys_and_propagates_draft_prepare():
         declared={"draft_prepare": True})
     assert geometry["draft_prepare"] is True
 
-    seen = {}
-
-    def fake_export(case_doc, **kwargs):
-        seen.update(kwargs)
-        return {"ok": True}
-
-    services = replace(_sim_export_services(), export_structure=fake_export)
+    services = _sim_export_services()
+    case = services.compose_case(
+        "deepseek-v3.2", "a3", tp=8, ep=8, prompt_tokens=64, output_tokens=4,
+        layers=4, mtp_proposal_tokens=1,
+    )
     with use_sim_export_services(services):
-        _export_structure(raw, {
-            "phase": "prefill", "tokens": 4, "context": 0, "sequences": 1,
-            "scope": "model", "draft_prepare": True})
-    assert seen["draft_prepare"] is True
+        structure = _export_structure(case, geometry)
+    assert structure["execution"]["draft_prepare"] is True
+    assert any(
+        node["op_id"].startswith("draft_prefill.") and node.get("contract")
+        for node in structure["nodes"]
+    )
 
 
 def test_standalone_subgraph_efficiency_summary_and_stage_peaks():
@@ -201,46 +197,34 @@ def test_standalone_subgraph_efficiency_summary_and_stage_peaks():
 
 def test_busy_union_uses_complete_events_only():
     target = "rank:0/subgraph:s0"
+    node_id = "rank:0/node:mm"
+    placement = {"replica": 0, "stage": 0, "phase": "decode", "layer": 0}
     row = {
+        **placement, "subgraph_id": target, "node_ids": [node_id],
         "physical_signature": "sig", "physical_work": {"hbm_bytes": 10},
-        "contract": {"shape": [1]}, "replica": 0, "stage": 0,
-        "phase": "decode", "layer": 0, "layer_ids": [0],
+        "contract": {"shape": [1]}, "layer_ids": [0],
         "coverage": {"kind": "complete_subgraph"},
     }
-
-    class Targets:
-        all = {target: row}
-        subgraphs = {target}
-
-        @staticmethod
-        def classify(_ids):
-            return {"common": {}}
-
-        @staticmethod
-        def members(_item):
-            return {_item}
-
-    class Event:
-        op_type = "MatMul"
-        device_id = "0"
-        rank_id = "rank_0"
-        start_ns = 100
-        end_ns = 200
-
-        def complete_in(self, start_ns, end_ns):
-            return self.start_ns >= start_ns and self.end_ns <= end_ns
-
-    observation = SimpleNamespace(
-        rank_id="rank_0", window=SimpleNamespace(start_ns=50, end_ns=400))
-    accumulator = CohortAccumulator("g", Targets(), observation)
-    accumulator.add(
-        Event(), (0, 100), status="bound", ids=[target], candidates=[target],
-        basis="tensor_contract_only", contract={"shape": [1]})
-    clipped = Event()
-    clipped.start_ns, clipped.end_ns = -50, 50
-    accumulator.add(
-        clipped, (-50, 50), status="bound", ids=[target], candidates=[target],
-        basis="tensor_contract_only", contract={"shape": [1]})
+    targets = StructureTargets({node_id: placement}, [row])
+    event_fields = {
+        "rank_id": "rank_0", "rank_index": 0, "name": "MatMul",
+        "op_type": "MatMul", "task_type": "kernel", "core": "AI_CORE",
+        "stream_id": "1", "device_id": "0", "source_kind": "db", "table": "TASK",
+    }
+    complete = Event(start_ns=100, end_ns=200, task_id="1", **event_fields)
+    clipped = Event(start_ns=-50, end_ns=50, task_id="2", **event_fields)
+    source = SourceRef("rank_0", 0, "db", "profile.db", "profile.db",
+                       None, 0, "msprof", "task")
+    observation = Observation(
+        "rank_0", 0, Window(50, 400), None, [complete, clipped], source,
+        QueryStats("rank_0", "decode"),
+    )
+    accumulator = CohortAccumulator("g", targets, observation)
+    for event, interval in ((complete, (0, 100)), (clipped, (-50, 50))):
+        accumulator.add(
+            event, interval, status="bound", ids=[target], candidates=[target],
+            basis="tensor_contract_only", contract={"shape": [1]},
+        )
     [record] = accumulator.finish()
     assert record["complete_event_count"] == 1
     assert record["clipped_event_count"] == 1
@@ -248,38 +232,71 @@ def test_busy_union_uses_complete_events_only():
     assert record["all_event_busy_union_ns"] == 150
     assert record["busy_union_basis"] == "complete_events_only"
 
-
 # ---------------------------------------------------------------- Seam 5B
-def test_receipt_state_is_restored_before_persist_and_stop_is_sent(
-        monkeypatch, tmp_path):
-    receipt = tmp_path / "receipt.json"
-    injection = ProfileWindowInjection(
-        enabled=True, framework="vllm", profiler="torch", profile_dir="/tmp/p",
-        endpoint="http://127.0.0.1:9", execution_id="exec", source="cli")
-    controller = ProfileController(injection, receipt_path=receipt)
-    controller.state = "open"
-    controller.actions = [{"action": "start_profile", "status": "ok"}]
-    controller._persist()
+@contextmanager
+def _profile_http_server(*, response="ack", on_post=None):
+    requests = []
 
-    restored = ProfileController.from_receipt(receipt)
-    assert restored.state == "open"
-    assert json.loads(receipt.read_text())["state"] == "open"
+    class ProfileHandler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            requests.append((self.command, self.path, self.headers["Content-Type"]))
+            if on_post is not None:
+                on_post(self.path)
+            if response == "disconnect":
+                self.close_connection = True
+                return
+            body = b'{"status":"ok"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
 
-    calls = []
+        def log_message(self, _format, *_args):
+            return
 
-    def fake_action(endpoint, action, **kwargs):
-        calls.append(action)
-        return {"action": action, "status": "ok",
-                "endpoint": endpoint, "execution_id": kwargs["execution_id"]}
+    with ThreadingHTTPServer(("127.0.0.1", 0), ProfileHandler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", requests
+        finally:
+            server.shutdown()
+            thread.join()
 
-    monkeypatch.setattr(collect, "post_profile_action", fake_action)
+
+def _window(endpoint, profile_dir):
+    return ProfileWindowInjection(
+        enabled=True, framework="vllm", profiler="torch", profile_dir=str(profile_dir),
+        endpoint=endpoint, execution_id="exec", source="cli",
+    )
+
+
+def test_receipt_state_is_restored_before_persist_and_stop_is_sent(tmp_path):
     from mindie_agent.profiler.cli import capture as cli_capture
 
-    monkeypatch.setattr(cli_capture, "post_profile_action", fake_action)
-    assert cli_capture.main([
-        "http", "stop", "--endpoint", injection.endpoint, "--execution-id", "exec",
-        "--profile-dir", "/tmp/p", "--receipt", str(receipt)]) == 0
-    assert calls == ["stop_profile"]
+    receipt = tmp_path / "receipt.json"
+    with _profile_http_server() as (endpoint, requests):
+        controller = ProfileController(_window(endpoint, tmp_path), receipt_path=receipt)
+        started = controller.start()
+        assert started["http_status"] == 200
+        assert started["external_effect"] == "acknowledged"
+
+        restored = ProfileController.from_receipt(receipt)
+        assert restored.state == "open"
+        assert collect.load_receipt(receipt)["state"] == "open"
+        assert cli_capture.main([
+            "http", "stop", "--endpoint", endpoint, "--execution-id", "exec",
+            "--profile-dir", str(tmp_path), "--receipt", str(receipt),
+        ]) == 0
+
+    assert requests == [
+        ("POST", "/start_profile", "application/json"),
+        ("POST", "/stop_profile", "application/json"),
+    ]
+    saved = collect.load_receipt(receipt)
+    assert saved["state"] == "closed"
+    assert [action["action"] for action in saved["actions"]] == ["start_profile", "stop_profile"]
 
 
 def test_receipt_mismatch_is_explicit(tmp_path):
@@ -300,32 +317,15 @@ def test_receipt_mismatch_is_explicit(tmp_path):
             "--profile-dir", "/tmp/p", "--receipt", str(receipt)])
 
 
-def test_lost_response_after_send_is_unknown(monkeypatch):
-    import http.client
-
-    class Aborted:
-        def __init__(self, *_args, **_kwargs):
-            pass
-
-        def connect(self):
-            pass
-
-        def request(self, *_args, **_kwargs):
-            pass
-
-        def getresponse(self):
-            raise ConnectionAbortedError("peer closed after request")
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(http.client, "HTTPConnection", Aborted)
-    result = post_profile_action(
-        "http://127.0.0.1:9", "start_profile", execution_id="exec", timeout=1)
+def test_lost_response_after_send_is_unknown():
+    with _profile_http_server(response="disconnect") as (endpoint, requests):
+        result = post_profile_action(endpoint, "start_profile", execution_id="exec", timeout=1)
+    assert requests == [("POST", "/start_profile", "application/json")]
     assert result["status"] == "unknown"
     assert result["sent"] is True
     assert result["external_effect"] == "unknown"
     assert result["error"]["code"] == "response_lost"
+    assert "RemoteDisconnected" in result["error"]["message"]
     assert result["reconcile"]["request_id"] == result["request_id"]
 
 
@@ -386,38 +386,55 @@ def test_sql_interrupt_is_not_an_empty_string_map():
     con.close()
 
 
-def test_sealed_db_retries_with_immutable_open(monkeypatch, tmp_path):
-    db = tmp_path / "analysis.db"
-    sqlite3.connect(db).close()
-    calls = []
-    real_connect = sqlite3.connect
+def _sealed_wal_snapshot(directory):
+    db = directory / "analysis.db"
+    live = directory / "live.db"
+    with closing(sqlite3.connect(live)) as writer:
+        writer.execute("CREATE TABLE measurement(value INTEGER)")
+        writer.execute("INSERT INTO measurement VALUES (42)")
+        writer.commit()
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        shutil.copyfile(live, db)
+        writer.execute("INSERT INTO measurement VALUES (99)")
+        writer.commit()
+        assert Path(f"{live}-wal").stat().st_size > 32
+    return db
 
-    def fake_connect(database, **kwargs):
-        calls.append(database)
-        if len(calls) == 1:
-            raise sqlite3.OperationalError("unable to open database file")
-        return real_connect(":memory:")
 
-    monkeypatch.setattr(sqlite3, "connect", fake_connect)
-    con = open_readonly(db)
-    con.close()
-    assert len(calls) == 2 and "immutable=1" in calls[1]
+@pytest.mark.skipif(os.name != "posix", reason="the WAL fixture uses a dangling symlink")
+def test_sealed_db_retries_with_immutable_open(tmp_path):
+    db = _sealed_wal_snapshot(tmp_path)
+    wal = Path(f"{db}-wal")
+    # A dangling link cannot be opened/created as a WAL even as root, while
+    # the sidecar has no file backing that could contain uncheckpointed data.
+    wal.symlink_to(tmp_path / "unavailable" / "journal")
+    assert not wal.exists()
+    assert not Path(f"{db}-shm").exists()
+
+    with (
+        closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as ordinary,
+        pytest.raises(sqlite3.OperationalError, match="unable to open database file") as error,
+    ):
+        ordinary.execute("SELECT value FROM measurement").fetchall()
+    assert error.value.sqlite_errorcode == sqlite3.SQLITE_CANTOPEN
+
+    with closing(open_readonly(db, allow_pragma=True)) as immutable:
+        assert immutable.execute("SELECT value FROM measurement").fetchall() == [(42,)]
+        assert immutable.execute("PRAGMA query_only").fetchone() == (1,)
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            immutable.execute("INSERT INTO measurement VALUES (7)")
 
 
 def test_wait_overlap_index_reads_incoming_correlations():
     scope = {"observation_id": "obs", "window_start_ns": 0,
-             "window_end_ns": 1_000_000, "step": 1, "rank": "rank_0",
-             "device_id": "2", "stream_id": 7}
-    anchor = SimpleNamespace(
-        event_id="anchor", start_us=100.0, end_us=200.0,
-        related_event_ids=(), **scope)
-    peer = SimpleNamespace(
-        event_id="peer", start_us=100.0, end_us=200.0,
-        related_event_ids=("anchor",),
-        **{**scope, "stream_id": 8})
+             "window_end_ns": 1_000_000, "step": 1, "rank": 0, "device_id": "2"}
+    anchor = KernelEvent("anchor", start_us=100.0, duration_us=100.0,
+                         stream_id=7, event_id="anchor", **scope)
+    peer = KernelEvent("peer", start_us=100.0, duration_us=100.0, stream_id=8,
+                       event_id="peer", related_event_ids=("anchor",), **scope)
     index = WaitOverlapIndex([anchor, peer])
-    found = index.find(anchor, (100.0, 200.0), min_overlap_ratio=0.5)
-    assert found is not None and found[0] is peer and found[2] == 100_000
+    assert WaitOverlapIndex([anchor]).find(anchor, (100.0, 200.0), min_overlap_ratio=0.5) is None
+    assert index.find(anchor, (100.0, 200.0), min_overlap_ratio=0.5) == (peer, 1.0, 100_000)
 
 
 def test_zero_duration_join_after_idle_gap_keeps_true_overlap():
@@ -435,29 +452,116 @@ def test_zero_duration_join_after_idle_gap_keeps_true_overlap():
         assert diagnostic.overlap_pct == 100.0
 
 
-def test_native_capture_caps_cold_shim_build_to_remaining_budget(monkeypatch):
-    import sys as _sys
+@pytest.fixture
+def cann_cpu_layout(tmp_path, monkeypatch):
+    from mindie_agent.core.ascend_env import preferred_cann_arch_dirs
+    from mindie_agent.profiler.capture.cann_abi import _INJECTION_SYMBOLS, _PROFILER_SYMBOLS
 
-    from mindie_agent.profiler.capture import native_capture
+    if not (cc := shutil.which("cc") or shutil.which("gcc")):
+        pytest.skip("a C compiler is required for the native ABI probe")
 
-    monkeypatch.setattr(_sys, "platform", "linux")
+    root = tmp_path / "cann"
+    arch = root / preferred_cann_arch_dirs()[0]
+    headers = arch / "include" / "acl"
+    headers.mkdir(parents=True)
+    libraries = arch / "lib64"
+    libraries.mkdir()
+    (arch / "ascend_toolkit_install.info").write_text("version=9.2.1\n", encoding="utf-8")
+    for header in (headers / "acl_rt.h", headers / "acl_prof.h", headers.parent / "mspti.h"):
+        header.write_text("/* CPU ABI discovery fixture */\n", encoding="utf-8")
+    source = tmp_path / "symbols.c"
+    source.write_text(
+        "".join(f"void {symbol}(void) {{}}\n" for symbol in (*_INJECTION_SYMBOLS, *_PROFILER_SYMBOLS["fast"])),
+        encoding="utf-8",
+    )
+    library = libraries / "libascendcl.so"
+    build = run_owned(ProcessSpec(
+        (cc, "-shared", "-fPIC", str(source), "-o", str(library)), Deadline.from_timeout(10),
+    ))
+    assert build.exit_code == 0, build.stderr.decode()
+    os.link(library, libraries / "libmspti.so")
 
-    seen = {}
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", str(bin_dir), prepend=os.pathsep)
+    return root, bin_dir / "gcc", cc
 
-    monkeypatch.setattr(native_capture, "discover_cann9", lambda _root: object())
-    monkeypatch.setattr(native_capture, "capability_matrix", lambda *_a, **_kw: {"native_shim": True})
 
-    def fake_shim(_install, **kwargs):
-        seen["build_budget"] = kwargs["deadline"].remaining_s()
-        raise RuntimeError("shim stop")
+@pytest.fixture
+def capture_cpu_lease(cann_cpu_layout, monkeypatch):
+    from mindie_agent.profiler.capture.lease_receipt import parse_lease_receipt
 
-    monkeypatch.setattr(native_capture, "ensure_capture_shim_binary", fake_shim)
-    with pytest.raises(RuntimeError, match="shim stop"):
-        native_capture.capture_profile(
-            command=["true"], warmup_timeout_s=0.01, capture_timeout_s=0.01,
-            export_timeout_s=0.0, cleanup_grace_s=0.02, outer_timeout_s=0.05)
-    assert 0 < seen["build_budget"] <= 0.05
+    _root, compiler, _cc = cann_cpu_layout
+    # The controller runs the real npu-smi command boundary against a CPU
+    # fixture with the same format as the vendor inventory.
+    npu_smi = compiler.with_name("npu-smi")
+    npu_smi.write_text("""#!/bin/sh
+case "$*" in
+    info)
+        cat <<'INVENTORY'
+| NPU Name    | Health       | Power(W) Temp(C) |
+| Chip Phy-ID | Bus-Id       | AICore(%) Memory-Usage(MB) HBM-Usage(MB) |
++===+===+===+
+| 0 910C      | OK           | 82.5 40                |
+| 0 0         | 0000:C1:00.0 | 0 0/0 20/65536         |
+| No running processes found in NPU 0 |
+INVENTORY
+        ;;
+    *) exit 2 ;;
+esac
+""", encoding="utf-8")
+    npu_smi.chmod(0o755)
+    monkeypatch.delenv("ASCEND_RT_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("MINDIE_LEASE_OWNER", "profiler-test")
+    expires = datetime.now(UTC) + timedelta(minutes=2)
+    return parse_lease_receipt({
+        "schema_version": "mindie-lease-receipt/1", "lease_id": "test-profiler-cpu",
+        "owner": "profiler-test", "state": "active", "receipt_unconfirmed": False,
+        "resources_released": False, "expires_at": expires.isoformat(),
+        "fence_token": 1, "coordination_epoch": 1,
+        "allowed_phy_ids": [0], "ascend_rt_visible_devices": "0",
+    })
 
+
+def _preload_compiler(path, program):
+    path.write_text(f"#!{sys.executable}\n" + program, encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _assert_cold_build_timeout(tmp_path, cann_cpu_layout, capture_cpu_lease, *,
+                               requested_outer_s, upper_wall_s):
+    from mindie_agent.profiler.capture.native_capture import capture_profile
+
+    cann_root, compiler, _cc = cann_cpu_layout
+    started_file, finished_file = tmp_path / "started", tmp_path / "finished"
+    _preload_compiler(compiler,
+        "from pathlib import Path\nimport sys, time\n"
+        f"Path({str(started_file)!r}).write_text(' '.join(sys.argv[1:]))\n"
+        f"time.sleep(3)\nPath({str(finished_file)!r}).touch()\n")
+    cache = tmp_path / "cache"
+    command_started = tmp_path / "command-started"
+    report = capture_profile(
+        command=[sys.executable, "-c", f"from pathlib import Path; Path({str(command_started)!r}).touch()"],
+        cann_root=cann_root, cache_root=cache, output_dir=tmp_path / "capture", gear="fast",
+        warmup_timeout_s=0.15, capture_timeout_s=0.15, export_timeout_s=0.0,
+        cleanup_grace_s=0.1, outer_timeout_s=requested_outer_s,
+        lease_overlay=capture_cpu_lease, extra_env=capture_cpu_lease["env"],
+    )
+    assert report["status"] == "failed"
+    assert report["failure_class"] == "timeout"
+    assert "shim build deadline" in report["notes"][0]
+    assert "-DMINDIE_CAPTURE_MSPTI_ONLY" in started_file.read_text()
+    assert not finished_file.exists()
+    assert not command_started.exists()
+    assert not list(cache.glob("*.so"))
+    assert report["elapsed_ms"] < 1000 * upper_wall_s
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="native CANN ABI discovery requires Linux")
+def test_native_capture_caps_cold_shim_build_to_remaining_budget(tmp_path, cann_cpu_layout, capture_cpu_lease):
+    _assert_cold_build_timeout(
+        tmp_path, cann_cpu_layout, capture_cpu_lease, requested_outer_s=0.5, upper_wall_s=0.95,
+    )
 
 # ------------------------------------------------- Round-2 final audit closure
 def test_compact_ascend_sku_normalizes_before_qualified_lookup():
@@ -483,50 +587,40 @@ def test_compact_ascend_sku_normalizes_before_qualified_lookup():
         _resolve_hw_token("Ascend9109999", strict=True)
 
 
-def test_draft_prepare_export_never_falls_back_to_target_only():
-    calls = []
+def test_post_send_connection_refused_is_unknown():
+    # A refusal from TCP connect is pre-send. A peer closing after receiving a
+    # request, including a truncated response, cannot establish its effect.
+    with socket.socket() as unopened:
+        unopened.bind(("127.0.0.1", 0))
+        refused_endpoint = f"http://127.0.0.1:{unopened.getsockname()[1]}"
+        refused = post_profile_action(refused_endpoint, "start_profile", execution_id="exec", timeout=1)
+    assert refused["sent"] is False
+    assert refused["status"] == "failed"
+    assert refused["error"]["code"] == "connect_failed"
+    assert refused["reconcile"] is None
 
-    def fake_export(case_doc, **kwargs):
-        calls.append(kwargs)
-        if kwargs.get("draft_prepare"):
-            raise TypeError(
-                "export_structure() got an unexpected keyword argument "
-                "'draft_prepare'")
-        return {"target_only": True}
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(2)
+        endpoint = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        requests = []
 
-    services = replace(_sim_export_services(), export_structure=fake_export)
-    with (
-        use_sim_export_services(services),
-        pytest.raises(ProfilerUsageError, match="cannot regenerate draft_prepare"),
-    ):
-        _export_structure({"machine": {}, "model": {}, "runtime": {}}, {
-            "phase": "prefill", "tokens": 4, "context": 0, "sequences": 1,
-            "scope": "model", "draft_prepare": True})
-    assert len(calls) == 1 and calls[0]["draft_prepare"] is True
+        def send_partial_response():
+            with listener.accept()[0] as conn, conn.makefile("rb") as request:
+                conn.settimeout(2)
+                requests.append(request.readline())
+                while request.readline() not in (b"\r\n", b""):
+                    pass
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{}")
 
-
-def test_post_send_connection_refused_is_unknown(monkeypatch):
-    import http.client
-
-    class RefusedAfterSend:
-        def __init__(self, *_args, **_kwargs):
-            pass
-
-        def connect(self):
-            pass
-
-        def request(self, *_args, **_kwargs):
-            pass
-
-        def getresponse(self):
-            raise ConnectionRefusedError(111, "Connection refused")
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(http.client, "HTTPConnection", RefusedAfterSend)
-    result = post_profile_action(
-        "http://127.0.0.1:9", "start_profile", execution_id="exec", timeout=1)
+        peer = Thread(target=send_partial_response)
+        peer.start()
+        try:
+            result = post_profile_action(endpoint, "start_profile", execution_id="exec", timeout=1)
+        finally:
+            peer.join(timeout=3)
+    assert requests == [b"POST /start_profile HTTP/1.1\r\n"]
     assert result["sent"] is True
     assert result["status"] == "unknown"
     assert result["external_effect"] == "unknown"
@@ -534,77 +628,65 @@ def test_post_send_connection_refused_is_unknown(monkeypatch):
     assert result["reconcile"]["request_id"] == result["request_id"]
 
 
-def test_multi_window_pmu_cache_is_released_per_window(tmp_path, monkeypatch):
-    from test_profiler_review_r1_contracts import (
-        _create_db,
-        _Ids,
-        _insert_pmu,
-        _insert_task,
-    )
-
-    from mindie_agent.profiler.sources.events import Window
+def test_multi_window_pmu_cache_is_released_per_window(tmp_path):
     from mindie_agent.profiler.sources.sources_db import DbSource, probe_db
+    from test_profiler_review_r1_contracts import _create_db, _Ids, _insert_pmu, _insert_task
 
     db_path = tmp_path / "multi_window_pmu.db"
     _create_db(db_path, indexed=False)
-    con = sqlite3.connect(db_path)
-    try:
+    with closing(sqlite3.connect(db_path)) as con:
         ids = _Ids(con)
         _insert_task(con, ids, 1, 1_000, 2_000)
         _insert_task(con, ids, 2, 101_000, 102_000)
         _insert_pmu(con, 1, ids("aic_mac_ratio"), 0.25)
         _insert_pmu(con, 2, ids("aic_mac_ratio"), 0.50)
         con.commit()
-    finally:
-        con.close()
 
     source = DbSource(probe_db(db_path))
     windows = [Window(0, 3_000, step=0, label="0"),
                Window(100_000, 103_000, step=1, label="1")]
     cached_ids = []
-    real_iter = DbSource.iter_window
+    iter_code = DbSource.iter_window.__code__
 
-    def observed(self, window, **kwargs):
-        cached_ids.append(set(self._pmu_cache or {}))
-        return real_iter(self, window, **kwargs)
+    def observe_bind(frame, event, _arg):
+        if event == "call" and frame.f_code is iter_code and frame.f_locals["self"] is source:
+            cached_ids.append(set(source._pmu_cache or {}))
 
-    monkeypatch.setattr(DbSource, "iter_window", observed)
-    rows = source.iter_windows(windows, max_rows=500)
+    previous = sys.getprofile()
+    sys.setprofile(observe_bind)
+    try:
+        rows = source.iter_windows(windows, max_rows=500)
+    finally:
+        sys.setprofile(previous)
     assert cached_ids == [{1}, {2}]
     assert source._pmu_cache is None
     assert [stats.pmu_rows for _events, stats in rows] == [1, 1]
+    assert [dict(ev.pmu) for events, _stats in rows for ev in events] == [
+        {"aic_mac_ratio": 0.25}, {"aic_mac_ratio": 0.50},
+    ]
 
 
-def test_deferred_sqlite_open_probe_retries_immutable(monkeypatch, tmp_path):
-    db = tmp_path / "analysis.db"
-    db.write_bytes(b"")
-    calls = []
-    real_connect = sqlite3.connect
+@pytest.mark.skipif(os.name != "posix", reason="the WAL fixture uses a dangling symlink")
+def test_deferred_sqlite_open_probe_retries_immutable(tmp_path):
+    db = _sealed_wal_snapshot(tmp_path)
+    wal = Path(f"{db}-wal")
+    wal.mkdir()  # SQLite cannot open a directory as a WAL file.
+    with (
+        closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as deferred,
+        pytest.raises(sqlite3.OperationalError, match="unable to open database file") as original,
+    ):
+        deferred.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+    assert original.value.sqlite_errorcode == sqlite3.SQLITE_CANTOPEN
 
-    class DeferredFailure:
-        def execute(self, _sql):
-            raise sqlite3.OperationalError("unable to open database file")
-
-        def close(self):
-            pass
-
-    def fake_connect(database, **kwargs):
-        calls.append(database)
-        if len(calls) == 1:
-            return DeferredFailure()
-        return real_connect(":memory:")
-
-    monkeypatch.setattr(sqlite3, "connect", fake_connect)
-    con = open_readonly(db)
-    con.close()
-    assert len(calls) == 2 and "immutable=1" in calls[1]
-
-    # A sidecar-bearing DB is not sealed: a deferred open failure must not
-    # silently switch to immutable reads.
-    calls.clear()
-    Path(f"{db.resolve()}-wal").write_bytes(b"")
-    with pytest.raises(ProfilerQueryError, match="cannot open profiler db"):
+    with pytest.raises(ProfilerQueryError, match="cannot open profiler db") as refused:
         open_readonly(db)
+    assert refused.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_CANTOPEN
+
+    wal.rmdir()
+    wal.symlink_to(tmp_path / "unavailable" / "journal")
+    with closing(open_readonly(db)) as reopened:
+        assert reopened.execute("SELECT value FROM measurement").fetchone() == (42,)
+    assert not wal.exists()
 
 
 def test_idle_join_keeps_ok_but_event_wait_consuming_gain_is_a4():
@@ -650,112 +732,98 @@ def test_msprof_db_inside_mindstudio_output_is_a_single_prof_rank(tmp_path):
     assert Path(source.db_path).name == "msprof_20260427201914.db"
 
 
-def test_worker_warmup_clock_starts_when_session_is_armed(monkeypatch, tmp_path):
-    import sys as _sys
-
-    from mindie_agent.profiler.capture import native_capture
-
-    monkeypatch.setattr(_sys, "platform", "linux")
-
-    class Clock:
-        now = 0.0
-
-        def monotonic(self):
-            return self.now
-
-        def sleep(self, seconds):
-            self.now += max(float(seconds), 0.01)
-
-    class Session:
-        slot_overflow_count = 0
-        view = SimpleNamespace(
-            header=SimpleNamespace(gear=1, generation=0))
-
-        def __init__(self, *_args, **_kwargs):
-            pass
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_exc):
-            return False
-
-        def configure_run(self, **_kwargs):
-            clock.now = 5.0  # cold C shim compilation preceded the arm
-            return 1
-
-        def snapshot_workers(self, **_kwargs):
-            snapshots.append(clock.now)
-            return []
-
-        def set_phase(self, _phase):
-            pass
-
-    clock = Clock()
-    snapshots = []
-    fake_time = SimpleNamespace(
-        monotonic=clock.monotonic, sleep=clock.sleep)
-    install = SimpleNamespace(
-        libmsprofiler_so="/fake/libmsprofiler.so",
-        as_dict=lambda: {"root": "/fake"})
-    from mindie_agent.core import outcome
-
-    monkeypatch.setattr(native_capture, "time", fake_time)
-    monkeypatch.setattr(outcome, "time", fake_time)
-    monkeypatch.setattr(native_capture, "discover_cann9", lambda _root: install)
-    monkeypatch.setattr(native_capture, "capability_matrix", lambda *_a, **_kw: {"native_shim": True})
-    monkeypatch.setattr(
-        native_capture, "ensure_capture_shim_binary",
-        lambda _install, **_kwargs: "/fake/shim.so")
-    monkeypatch.setattr(
-        native_capture, "resolve_shm_backing_path",
-        lambda *_args, **_kwargs: tmp_path / "shm")
-    monkeypatch.setattr(native_capture, "CaptureShmSession", Session)
-    report = native_capture.capture_profile(
-        attach_session_id="cap_test", output_dir=tmp_path / "capture",
-        warmup_timeout_s=0.5, capture_timeout_s=0.1, export_timeout_s=0.0,
-        cleanup_grace_s=0.02, outer_timeout_s=10.0)
-    assert any(note.startswith("warmup_timeout_exceeded")
-               for note in report["notes"])
-    # The pre-arm cold build consumed 5 s; warmup still ran for its full
-    # 0.5 s window instead of expiring before the first poll.
-    assert max(snapshots) >= 5.4
-
-
-def test_oversized_pmu_window_streams_instead_of_retaining_raw_rows(
-        tmp_path, monkeypatch):
-    from test_profiler_review_r1_contracts import (
-        _create_db,
-        _Ids,
-        _insert_pmu,
-        _insert_task,
+@pytest.mark.skipif(sys.platform != "linux", reason="native CANN ABI discovery requires Linux")
+def test_worker_warmup_clock_starts_when_session_is_armed(tmp_path, cann_cpu_layout, capture_cpu_lease):
+    from mindie_agent.profiler.capture.native_capture import capture_profile
+    from mindie_agent.profiler.capture.native_capture_shm import (
+        GEAR_FAST_MSPTI,
+        PHASE_STOP_NOW,
+        CaptureShmSession,
+        resolve_shm_backing_path,
     )
 
-    from mindie_agent.profiler.sources import sources_db
-    from mindie_agent.profiler.sources.events import Window
-    from mindie_agent.profiler.sources.sources_db import DbSource, probe_db
+    cann_root, compiler, cc = cann_cpu_layout
+    ended = tmp_path / "compiler-finished"
+    source = tmp_path / "capture-probe.c"
+    source.write_text("void cpu_capture_probe(void) {}\n", encoding="utf-8")
+    _preload_compiler(compiler,
+        "from pathlib import Path\nimport subprocess, sys, time\n"
+        "time.sleep(0.25)\n"
+        f"subprocess.run([{cc!r}, '-shared', '-fPIC', {str(source)!r}, "
+        "sys.argv[sys.argv.index('-o')], sys.argv[sys.argv.index('-o') + 1]], check=True)\n"
+        f"Path({str(ended)!r}).write_text(str(time.monotonic_ns()))\n")
+    session_id = "cap_warmup"
+    shm = resolve_shm_backing_path(session_id, shm_dir=tmp_path)
+    finished = ThreadEvent()
+    stopped_at = []
+    with CaptureShmSession(shm, create=True, unlink_on_close=True) as standby:
+        standby.view.header.gear = GEAR_FAST_MSPTI
+
+        def observe_stop():
+            while not finished.is_set():
+                if standby.view.header.desired_phase == PHASE_STOP_NOW:
+                    stopped_at.append(standby.view.header.controller_stop_mono_ns)
+                    return
+                finished.wait(0.001)
+
+        observer = Thread(target=observe_stop)
+        observer.start()
+        try:
+            report = capture_profile(
+                attach_session_id=session_id, cann_root=cann_root, shm_dir=tmp_path,
+                cache_root=tmp_path / "cache", output_dir=tmp_path / "capture",
+                warmup_timeout_s=0.2, capture_timeout_s=0.1, export_timeout_s=0,
+                cleanup_grace_s=0.05, outer_timeout_s=2,
+                lease_overlay=capture_cpu_lease, extra_env=capture_cpu_lease["env"],
+            )
+        finally:
+            finished.set()
+            observer.join()
+        armed_at = standby.view.header.controller_arm_mono_ns
+        assert standby.view.header.generation == 1
+    [stop_at] = stopped_at
+    assert int(ended.read_text()) < armed_at
+    assert stop_at - armed_at >= 200_000_000
+    assert report["cleanup_observed"] is True
+    assert report["status"] == "failed"
+    assert report["failure_class"] == "no_steps_detected"
+    assert report["worker_count"] == 0
+    assert "warmup_timeout_exceeded:0.2s" in report["notes"]
+
+
+def test_oversized_pmu_window_streams_instead_of_retaining_raw_rows(tmp_path):
+    from mindie_agent.profiler.sources.sources_db import _PMU_PRIME_ROW_CAP, DbSource, probe_db
+    from test_profiler_review_r1_contracts import _create_db, _Ids, _insert_pmu, _insert_task
 
     db_path = tmp_path / "oversized_pmu.db"
     _create_db(db_path, indexed=False)
-    con = sqlite3.connect(db_path)
-    try:
+    with closing(sqlite3.connect(db_path)) as con:
         ids = _Ids(con)
         _insert_task(con, ids, 1, 1_000, 2_000)
+        _insert_task(con, ids, 2, 2_000, 2_500)
         _insert_pmu(con, 1, ids("aic_mac_ratio"), 0.25)
         _insert_pmu(con, 1, ids("aic_mte2_ratio"), 0.50)
+        repeated_metric = ids("aic_mac_ratio")
+        con.executemany("INSERT INTO TASK_PMU_INFO VALUES (?, ?, ?)",
+                        ((2, repeated_metric, 0.75) for _ in range(_PMU_PRIME_ROW_CAP - 1)))
         con.commit()
-    finally:
-        con.close()
 
-    monkeypatch.setattr(sources_db, "_PMU_PRIME_ROW_CAP", 1)
     source = DbSource(probe_db(db_path))
-    [(events, stats)] = source.iter_windows(
-        [Window(0, 3_000, step=0, label="0")], max_rows=500)
+    window = Window(0, 3_000, step=0, label="0")
+    max_rows = _PMU_PRIME_ROW_CAP
+    with closing(open_readonly(db_path, allow_pragma=True)) as con:
+        source._prime_pmu_cache(con, [window], max_rows=max_rows)
     assert source._pmu_cache is None
-    assert stats.pmu_rows == 2
-    assert events[0].pmu_status == "bound"
-    assert dict(events[0].pmu) == {
-        "aic_mac_ratio": 0.25, "aic_mte2_ratio": 0.5}
+
+    [(events, stats)] = source.iter_windows([window], max_rows=max_rows)
+    assert source._pmu_cache is None
+    assert stats.pmu_rows == _PMU_PRIME_ROW_CAP + 1
+    event, repeated = sorted(events, key=lambda item: item.start_ns)
+    assert event.pmu_status == "bound"
+    assert dict(event.pmu) == {"aic_mac_ratio": 0.25, "aic_mte2_ratio": 0.5}
+    assert repeated.pmu_status == "duplicate_metric_rows"
+    assert repeated.pmu == ()
+    assert repeated.pmu_provenance["raw_rows"] == _PMU_PRIME_ROW_CAP - 1
 
 
 def test_r2_compact_sku_inside_hostname_resolves_exact_profile():
@@ -766,15 +834,13 @@ def test_r2_compact_sku_inside_hostname_resolves_exact_profile():
 def test_r2_concurrent_iter_windows_share_dbsource_without_pmu_steal(tmp_path):
     from concurrent.futures import ThreadPoolExecutor
 
+    from mindie_agent.profiler.sources.sources_db import DbSource, probe_db
     from test_profiler_review_r1_contracts import (
         _create_db,
         _Ids,
         _insert_pmu,
         _insert_task,
     )
-
-    from mindie_agent.profiler.sources.events import Window
-    from mindie_agent.profiler.sources.sources_db import DbSource, probe_db
 
     db_path = tmp_path / "concurrent_pmu.db"
     _create_db(db_path, indexed=False)
@@ -878,87 +944,97 @@ def test_r3_hardware_spec_rejects_unimplemented_fp8_on_a3():
     assert a5_fp8.peak_flops_per_s > 0
 
 
-def test_r3_enospc_after_start_and_on_from_receipt_preserves_stop_path(
-        monkeypatch, tmp_path):
-    import errno
+@pytest.mark.skipif(os.name != "posix", reason="receipt write failure uses POSIX RLIMIT_FSIZE")
+def test_r3_enospc_after_start_and_on_from_receipt_preserves_stop_path(tmp_path):
+    import resource
 
     receipt = tmp_path / "receipt.json"
-    injection = ProfileWindowInjection(
-        enabled=True, framework="vllm", profiler="torch", profile_dir="/tmp/p",
-        endpoint="http://127.0.0.1:9", execution_id="exec", source="cli",
-    )
-    controller = ProfileController(injection, receipt_path=receipt)
     open_receipt = tmp_path / "open_receipt.json"
-    open_ctrl = ProfileController(injection, receipt_path=open_receipt)
-    open_ctrl.state = "open"
-    open_ctrl._persist()
+    limits = resource.getrlimit(resource.RLIMIT_FSIZE)
 
-    calls: list[str] = []
+    def cap_receipt_after_post(path):
+        if path == "/start_profile":
+            # The pending receipt is already durable when the POST arrives.
+            # Bound the next atomic write using the OS rather than the writer.
+            resource.setrlimit(resource.RLIMIT_FSIZE, (512, limits[1]))
 
-    def fake_action(endpoint, action, **kwargs):
-        calls.append(action)
-        return {
-            "action": action, "status": "ok", "sent": True,
-            "endpoint": endpoint, "execution_id": kwargs["execution_id"],
-        }
+    with _profile_http_server(on_post=cap_receipt_after_post) as (endpoint, requests):
+        injection = _window(endpoint, tmp_path)
+        controller = ProfileController(injection, receipt_path=receipt)
+        try:
+            started = controller.start()
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, limits)
 
-    write_receipt = collect._write_json_atomic
+        assert started["status"] == "ok"
+        assert started["receipt_unconfirmed"] is True
+        assert os.strerror(errno.EFBIG) in started["receipt_warning"]
+        assert controller.state == "open"
+        persisted = collect.load_receipt(receipt)
+        assert persisted["state"] == "unknown"
+        assert persisted["pending_unknown"]["request_id"] == started["request_id"]
+        assert not list(tmp_path.glob(".receipt.json.*.tmp"))
 
-    def enospc(*args, **kwargs):
-        if calls:
-            raise OSError(errno.ENOSPC, "No space left on device")
-        write_receipt(*args, **kwargs)
-
-    monkeypatch.setattr(collect, "post_profile_action", fake_action)
-    monkeypatch.setattr(collect, "_write_json_atomic", enospc)
-
-    started = controller.start()
-    assert started["status"] == "ok"
-    assert started["receipt_unconfirmed"] is True
-    assert "receipt_warning" in started
-    assert controller.state == "open"
-    assert collect.load_receipt(receipt)["state"] == "unknown"
-    stopped = controller.stop()
-    assert stopped["status"] == "ok"
-    assert calls == ["start_profile", "stop_profile"]
-
-    restored = ProfileController.from_receipt(open_receipt)
-    assert restored.state == "open"
-    stopped2 = restored.stop()
-    assert stopped2["status"] == "ok"
-    assert calls == ["start_profile", "stop_profile", "stop_profile"]
+        open_receipt.write_text(json.dumps({
+            **persisted, "state": "open", "pending_unknown": None, "actions": [started],
+        }), encoding="utf-8")
+        stopped = controller.stop()
+        assert stopped["status"] == "ok"
+        assert collect.load_receipt(receipt)["state"] == "closed"
+        restored = ProfileController.from_receipt(open_receipt)
+        assert restored.state == "open"
+        stopped2 = restored.stop()
+        assert stopped2["status"] == "ok"
+        assert collect.load_receipt(open_receipt)["state"] == "closed"
+    assert [path for _method, path, _content_type in requests] == [
+        "/start_profile", "/stop_profile", "/stop_profile",
+    ]
 
 
-def test_r3_sidecar_published_during_first_cantopen_blocks_immutable_retry(
-        monkeypatch, tmp_path):
-    db = tmp_path / "race.db"
-    db.write_bytes(b"")
-    uris: list[str] = []
+def test_r3_sidecar_published_during_first_cantopen_blocks_immutable_retry(tmp_path):
+    db = _sealed_wal_snapshot(tmp_path)
+    result = run_owned(ProcessSpec(
+        (sys.executable, "-B", "-c", """
+import json
+import sqlite3
+import sys
+from pathlib import Path
 
-    class PublishWalThenFail:
-        def execute(self, _sql):
-            Path(f"{db.resolve()}-wal").write_bytes(b"live")
-            Path(f"{db.resolve()}-shm").write_bytes(b"live")
-            raise sqlite3.OperationalError("unable to open database file")
+from mindie_agent.profiler.sources.events import ProfilerQueryError
+from mindie_agent.profiler.sources.sql import open_readonly
 
-        def close(self):
-            pass
+db = Path(sys.argv[1])
+wal = Path(f"{db}-wal")
+attempts = []
 
-    def fake_connect(database, **kwargs):
-        uris.append(database)
-        return PublishWalThenFail()
+def publish_sidecar(event, args):
+    if event == "sqlite3.connect":
+        attempts.append(args[0])
+        if len(attempts) == 1:
+            wal.mkdir()
 
-    monkeypatch.setattr(sqlite3, "connect", fake_connect)
-    with pytest.raises(ProfilerQueryError, match="cannot open profiler db"):
-        open_readonly(db)
-    assert len(uris) == 1 and "immutable=1" not in uris[0]
+# Observe the first real connect, after the sealed check and before SQLite
+# reads the schema with the newly published WAL path.
+sys.addaudithook(publish_sidecar)
+try:
+    open_readonly(db).close()
+except ProfilerQueryError as exc:
+    print(json.dumps({"code": exc.__cause__.sqlite_errorcode, "attempts": attempts}))
+else:
+    raise AssertionError("a newly published sidecar must prevent immutable access")
+""", str(db)),
+        Deadline.from_timeout(5),
+    ))
+    assert result.exit_code == 0, result.stderr.decode()
+    outcome = json.loads(result.stdout)
+    assert outcome["code"] == sqlite3.SQLITE_CANTOPEN
+    assert outcome["attempts"] == [db.resolve().as_uri() + "?mode=ro"]
+    assert Path(f"{db}-wal").is_dir()
 
 
 def test_r3_comm_schedule_row_retains_single_task_occurrence_count(tmp_path):
-    from test_profiler_review_r1_contracts import _create_db, _Ids
-
-    from mindie_agent.profiler.sources.events import Window
     from mindie_agent.profiler.sources.sources_db import DbSource, probe_db
+    from test_profiler_review_r1_contracts import _create_db, _Ids
 
     db_path = tmp_path / "comm_sched_single.db"
     _create_db(db_path, indexed=False)
@@ -1068,29 +1144,61 @@ def test_r3_trace_instant_zero_dur_and_nan_decimal_timestamp(tmp_path):
     assert _ns_from_us(rows[1]["ts"]) == 1794498607945364529
 
 
-def test_r3_derived_outer_timeout_caps_cold_shim_compilation(monkeypatch):
-    import sys as _sys
+@pytest.mark.skipif(sys.platform != "linux", reason="native CANN ABI discovery requires Linux")
+def test_r3_derived_outer_timeout_caps_cold_shim_compilation(tmp_path, cann_cpu_layout, capture_cpu_lease):
+    _assert_cold_build_timeout(
+        tmp_path, cann_cpu_layout, capture_cpu_lease, requested_outer_s=None, upper_wall_s=0.85,
+    )
 
-    from mindie_agent.profiler.capture import native_capture
 
-    monkeypatch.setattr(_sys, "platform", "linux")
+@pytest.mark.skipif(sys.platform != "linux", reason="native compilation uses Linux process signals")
+def test_native_capture_preserves_caller_deadline_during_shim_build(tmp_path, cann_cpu_layout, capture_cpu_lease):
+    cann_root, compiler, _cc = cann_cpu_layout
+    started = tmp_path / "compiler-was-running"
+    # Deliver the caller deadline after the compiler has started. The tiny
+    # compiler process then exits on its own even if its caller unwinds.
+    _preload_compiler(compiler,
+        "import os, signal, time\nfrom pathlib import Path\n"
+        f"Path({str(started)!r}).touch()\n"
+        "os.kill(os.getppid(), signal.SIGUSR1)\n"
+        "time.sleep(0.05)\n")
+    proc = run_owned(ProcessSpec(
+        (sys.executable, "-B", "-c", """
+import json
+import signal
+import sys
+from pathlib import Path
 
-    seen = {}
-    monkeypatch.setattr(native_capture, "discover_cann9", lambda _root: object())
-    monkeypatch.setattr(native_capture, "capability_matrix", lambda *_a, **_kw: {"native_shim": True})
+from mindie_agent.profiler.capture.native_capture import capture_profile
 
-    def fake_shim(_install, **kwargs):
-        seen["build_budget"] = kwargs["deadline"].remaining_s()
-        raise RuntimeError("shim stop")
+deadline = TimeoutError("caller deadline expired while compiling the shim")
 
-    monkeypatch.setattr(native_capture, "ensure_capture_shim_binary", fake_shim)
-    with pytest.raises(RuntimeError, match="shim stop"):
-        native_capture.capture_profile(
-            command=["true"], gear="fast",
-            warmup_timeout_s=2.0, capture_timeout_s=3.0, cleanup_grace_s=1.0,
-        )
-    assert 0 < seen["build_budget"] <= 5.0
+def expire(_signum, _frame):
+    raise deadline
 
+signal.signal(signal.SIGUSR1, expire)
+root = Path(sys.argv[1])
+lease = json.loads(sys.argv[2])
+try:
+    report = capture_profile(
+        command=[sys.executable, "-c", "raise AssertionError('unexpected workload launch')"],
+        cann_root=sys.argv[3], cache_root=root / "cache", output_dir=root / "capture",
+        lease_overlay=lease, extra_env=lease["env"],
+        warmup_timeout_s=0.25, capture_timeout_s=0.25, cleanup_grace_s=0.1,
+        outer_timeout_s=2.0,
+    )
+except TimeoutError as exc:
+    assert exc is deadline
+    print("original caller timeout propagated")
+else:
+    failure = {field: report[field] for field in ("status", "failure_class", "notes")}
+    raise AssertionError(f"caller TimeoutError was converted into a capture receipt: {failure}")
+""", str(tmp_path), json.dumps(capture_cpu_lease), str(cann_root)),
+        Deadline.from_timeout(5),
+    ))
+    assert started.is_file(), proc.stderr.decode()
+    assert proc.exit_code == 0, proc.stderr.decode()
+    assert proc.stdout == b"original caller timeout propagated\n"
 
 # ------------------------------------------------- Round-4 over-correction fixes
 def test_r4_sku_prefix_digit_host_and_token_range_description():
@@ -1168,13 +1276,8 @@ def test_r4_batched_matmul_groups_and_qbmm_scale_epilogue():
     })
     assert err is None and plan is not None
     op = plan.ops[0]
-    meta = dict(op.metadata)
-    ep = meta["matrix_epilogue"]
-    assert ep["row_scale_bytes"] == pytest.approx(16.0)
-    assert ep["column_scale_bytes"] == pytest.approx(128.0)
+    ep = op.quant.matrix_epilogue.value
+    assert ep.row_scale_bytes == pytest.approx(16.0)
+    assert ep.column_scale_bytes == pytest.approx(128.0)
     assert op.mte2_bytes == pytest.approx(4 * 64 + 64 * 64 + 16 + 128)
     assert op.mte3_bytes == pytest.approx(4 * 64 * 2)
-
-
-
-

@@ -50,6 +50,7 @@ from mindie_agent.contracts.digest import canonical_bytes
 from mindie_agent.core.io import safe_read_bounded
 from mindie_agent.core.outcome import PreconditionError
 from mindie_agent.profiler.abi.hardware_presets import efficiency_tolerances, resolve_hardware_peaks
+from mindie_agent.profiler.sources import _dfx_trace
 from mindie_agent.profiler.sources.events import ProfilerUsageError
 
 from .sim_draft_geometry import (
@@ -77,7 +78,7 @@ def _load_document(value: Any, label: str) -> Any:
         read = safe_read_bounded(path, root=path.parent, max_bytes=MAX_DOCUMENT_BYTES)
         if read.truncated:
             raise ProfilerUsageError(f"{label} exceeds the 50 MiB metadata budget: {path}")
-        return json.loads(read.data.decode("utf-8"))
+        return json.loads(read.data.decode("utf-8-sig"))
     except ProfilerUsageError:
         raise
     except TimeoutError:
@@ -310,7 +311,8 @@ def _peaks_from_machine(machine: Mapping[str, Any]) -> dict[str, Any] | None:
         try:
             resolved = resolve_ascend_sku(sku)
             return resolve_hardware_peaks(resolved[0] if resolved else sku.strip())
-        except ProfilerUsageError:
+        except ProfilerUsageError as exc:
+            _dfx_trace.record_degraded("hardware_peaks_unavailable", str(exc))
             return None
     return None
 

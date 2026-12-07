@@ -23,32 +23,201 @@ from __future__ import annotations
 
 import inspect
 import math
-from collections.abc import Mapping as _AbcMapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict, TypeGuard, Unpack
 
-from mindie_agent.sim.schema.workload import IterationPlan
+from mindie_agent.core.memo_scope import ScopedMemo, memoized_operation
+from mindie_agent.sim.ir.feature_plan import MicrobatchSchedulePolicy
+from mindie_agent.sim.ir.linear_sharding import PerLinearShardingPolicy
+from mindie_agent.sim.ir.total_values import JsonObject, JsonValue
+from mindie_agent.sim.schema.case import Case, Software
+from mindie_agent.sim.schema.hardware import Hardware
+from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.operators import (
+    IterationWork,
+    OpSpec,
+)
+from mindie_agent.sim.schema.parallel import ParallelSpec
+from mindie_agent.sim.schema.workload import IterationPlan, RequestView
+
+from ..scheduler.progress import Progress, microbatch_policy
+
+if TYPE_CHECKING:
+    from ..frontend.driver import Frontend
+    from ..implementation_selection import SelectionSummary
+    from ..offload import StateAccess
+    from ..offload.policy import OffloadPolicy
+    from ..runtime.engine import Engine, Event
+    from ..runtime.host_submission import ScheduledIteration
+    from ..sharding.sequence_parallel import SequenceParallelPlan
+    from .cohort_reuse import PreparedCohort
 
 
-@dataclass(frozen=True)
-class BatchBinding:
-    """One real PP/EP microbatch's original scheduler slots and versions."""
+_StateBindingValue: TypeAlias = (
+    "JsonValue | Event | None | Mapping[str, _StateBindingValue] | tuple[_StateBindingValue, ...]"
+)
+_StateAccessRow: TypeAlias = "StateAccess | Mapping[str, _StateBindingValue]"
+_StateAccessRows: TypeAlias = "Iterable[_StateAccessRow] | Mapping[str, Iterable[_StateAccessRow] | None]"
+_MemoryBindingInput: TypeAlias = "Mapping[str, _StateBindingValue] | Iterable[_StateBindingValue]"
+_MemoryBindingRows: TypeAlias = dict[str, dict[str, _StateBindingValue]]
+class _GroupOptions(TypedDict, total=False):
+    external_inputs: Mapping[int, Mapping[str, Event]] | None
+    emitted_tokens: Mapping[int, Mapping[str, int]] | None
+    memory_bindings: _MemoryBindingInput | Mapping[int, _MemoryBindingInput] | None
+    state_accesses: _StateAccessRows | Mapping[int, _StateAccessRows] | None
 
+
+class _LoweringContext(TypedDict, total=False):
+    global_views: tuple[RequestView, ...]
+    global_tokens: int
+    routing_global_tokens: int
+    source_rows_by_replica: tuple[int, ...]
+    routing_views: tuple[RequestView, ...]
+    cohort_views_by_replica: dict[int, tuple[RequestView, ...]]
+    replica: int
+
+
+_LoweringValue: TypeAlias = "int | tuple[RequestView, ...] | tuple[int, ...] | dict[int, tuple[RequestView, ...]] | BatchBinding"
+
+
+class _Lower(Protocol):
+    def __call__(
+        self, plan: IterationPlan, model: ModelSpec, runtime: Software, machine: Hardware, /,
+        **context: _LoweringValue,
+    ) -> IterationWork: ...
+
+
+class _Scheduler(Protocol):
+    iteration: int
+    by_id: dict[str, Progress]
+    successors: dict[str, Progress]
+    states: list[Progress]
+    handoff_after_prefill: bool
+    eligible: Callable[[Progress], bool]
+
+    def next_runtime(self, plan: IterationPlan) -> Software: ...
+    def emissions(self, plan: IterationPlan) -> dict[str, int]: ...
+
+
+class _DeliveryPolicy(Protocol):
+    enabled: bool
+    client_delivery_ms: float | None
+    client_tails: dict[str, Event]
+
+
+class _Execution(Protocol):
+    engine: Engine
+    namespace: str
+    lazy_frontier: bool
+    _prev_add_topology: Sequence[OpSpec] | None
+    offload_policy: OffloadPolicy | None
+    readiness_report: JsonValue
+    on_operator: Callable[[OpSpec, int, str, Event, Event], None] | None
+    serving_io: _DeliveryPolicy
+
+    @property
+    def legacy_diagnostics(self) -> bool: ...
+
+    def add(
+        self, work: IterationWork, replica: int, release_ms: float, /, *,
+        emitted_tokens: Mapping[str, int], state_accesses: _StateAccessRows | None,
+        memory_bindings: _MemoryBindingInput | None,
+    ) -> ScheduledIteration: ...
+
+    def add_group(
+        self, works: Mapping[int, IterationWork], release_ms: float, /, **options: Unpack[_GroupOptions],
+    ) -> dict[int, ScheduledIteration]: ...
+
+    def prepare_next(self, replica: int) -> None: ...
+
+
+class _SelectSP(Protocol):
+    def __call__(
+        self, runtime: Software, model: ModelSpec, views: tuple[RequestView, ...], /,
+        *, tokens: int, global_tokens: int,
+    ) -> SequenceParallelPlan | None: ...
+
+
+class _BindingRecord(TypedDict):
     replica: int
     microbatch: int
     microbatches: int
     original_iteration: int
     plan_iteration: int
-    slots: tuple[tuple[str, int], ...]
-    state_versions: tuple[tuple[str, int | None], ...]
+    slots: dict[str, int]
+    state_versions: dict[str, _NullableVersion]
+
+
+_NullableVersion = int | None
+_Plan = IterationPlan | None
+@dataclass(frozen=True, slots=True)
+class _RequestSlot:
+    request_id: str
+    slot: int
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestStateVersion:
+    request_id: str
+    version: _NullableVersion
+
+
+@dataclass(frozen=True, slots=True)
+class _BatchBindingFields:
+    replica: int
+    microbatch: int
+    microbatches: int
+    original_iteration: int
+    plan_iteration: int
+    request_slots: tuple[_RequestSlot, ...]
+    request_versions: tuple[_RequestStateVersion, ...]
+
+
+class BatchBinding(_BatchBindingFields):
+    """One real PP/EP microbatch's original scheduler slots and versions."""
+
+    __slots__ = ()
+
+    def __init__(
+        self,
+        replica: int,
+        microbatch: int,
+        microbatches: int,
+        original_iteration: int,
+        plan_iteration: int,
+        slots: tuple[tuple[str, int], ...] | None = None,
+        state_versions: tuple[tuple[str, _NullableVersion], ...] | None = None,
+        *,
+        request_slots: tuple[_RequestSlot, ...] = (),
+        request_versions: tuple[_RequestStateVersion, ...] = (),
+    ) -> None:
+        if slots is not None:
+            request_slots = tuple(_RequestSlot(request_id, slot) for request_id, slot in slots)
+        if state_versions is not None:
+            request_versions = tuple(_RequestStateVersion(request_id, version) for request_id, version in state_versions)
+        _BatchBindingFields.__init__(
+            self, replica, microbatch, microbatches, original_iteration, plan_iteration, request_slots,
+            request_versions,
+        )
+
+    @property
+    def slots(self) -> tuple[tuple[str, int], ...]:
+        return tuple((row.request_id, row.slot) for row in self.request_slots)
+
+    @property
+    def state_versions(self) -> tuple[tuple[str, _NullableVersion], ...]:
+        return tuple((row.request_id, row.version) for row in self.request_versions)
 
     def slot_of(self, request_id: str) -> int | None:
-        return dict(self.slots).get(str(request_id))
+        slots = dict(self.slots)
+        return slots.get(str(request_id))
 
     def version_of(self, request_id: str) -> int | None:
-        return dict(self.state_versions).get(str(request_id))
+        versions = dict(self.state_versions)
+        return versions.get(str(request_id))
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> _BindingRecord:
         return {
             "replica": self.replica,
             "microbatch": self.microbatch,
@@ -61,48 +230,81 @@ class BatchBinding:
         }
 
 
-def cohorts(parallel, machine=None):
+def cohorts(
+    parallel: ParallelSpec, machine: Hardware | None = None, *,
+    sharding: PerLinearShardingPolicy | None = None,
+) -> list[tuple[int, ...]]:
     if machine is not None:
         from mindie_agent.sim.prediction.sharding.local_tp import (
             local_tp_replica_cohorts,
             local_tp_spans_dp,
         )
-        if local_tp_spans_dp(parallel) or (
-            int(parallel.dp) > 1 and bool(getattr(parallel, "has_local_tp", False))
+        if sharding is not None or local_tp_spans_dp(parallel) or (
+            int(parallel.dp) > 1 and parallel.linear_sharding.placements
         ):
             from mindie_agent.sim.prediction.execution.rank_ledger import replica_cohorts
-            return replica_cohorts(machine, parallel, list(local_tp_replica_cohorts(machine, parallel)))
-    width = 1 if parallel.rank_table is not None else parallel.ep_dp_width
-    if bool(getattr(parallel, "cp_spans_dp", False)):
+            return replica_cohorts(
+                machine, parallel, list(local_tp_replica_cohorts(machine, parallel, policy=sharding)),
+            )
+    width = 1 if parallel.rank_table.present else parallel.ep_dp_width
+    if bool(parallel.cp_spans_dp):
         combined = math.lcm(width, int(parallel.dcp_dp_width))
         if int(parallel.dp) % combined == 0:
             width = combined
-    from mindie_agent.sim.schema.runtime_features import LOCAL_TP_AXIS_NAMES
-    tp = max(1, int(parallel.tp))
-    for axis in LOCAL_TP_AXIS_NAMES:
-        candidate = max(1, int(getattr(parallel, axis, 1) or 1))
-        if axis == "lm_head_tp":
-            factor = candidate if candidate > 1 else 1
-        elif candidate > tp and candidate % tp == 0:
-            factor = candidate // tp
-        else:
-            factor = 1
-        if factor > 1:
-            combined = math.lcm(width, factor)
-            if int(parallel.dp) % combined == 0:
-                width = combined
+    plan = parallel.linear_sharding
+    projection_factors = (
+        degree // parallel.tp for degree in plan.widths(include_logits=False)
+        if degree > parallel.tp and degree % parallel.tp == 0
+    )
+    for factor in (plan.width("logits"), *projection_factors):
+        combined = math.lcm(width, factor)
+        if parallel.dp % combined == 0:
+            width = combined
     from mindie_agent.sim.prediction.execution.rank_ledger import replica_cohorts
     groups = [tuple(range(first, first + width)) for first in range(0, parallel.dp, width)]
     return replica_cohorts(machine, parallel, groups)
 
 
-_CALLABLE_BINDING_CACHE: dict[Any, tuple[Any, str | None]] = {}
+_BindingKeyword = str | None
+_CALLABLE_BINDING_CACHE: ScopedMemo[int, tuple[_Lower, _BindingKeyword]] = ScopedMemo()
 
 
 NOT_IN_INVENTORY_REASON = "phase_scoped_default_not_in_serving_recipe_inventory"
 
 
-def _serving_declaration(case, base, views):
+def _is_kernel_mapping(value: JsonValue | None) -> TypeGuard[Mapping[str, JsonValue]]:
+    return isinstance(value, Mapping)
+
+
+def _kernel_fields(kernels: JsonObject, key: str) -> JsonObject:
+    fields = kernels.get(key)
+    if not fields:
+        return {}
+    if _is_kernel_mapping(fields):
+        return dict(fields)
+    if isinstance(fields, list):
+        pairs: list[tuple[str, JsonValue]] = []
+        for pair in fields:
+            if not isinstance(pair, (list, tuple)):
+                raise TypeError(f"kernel_declaration_pair_invalid:{key}")
+            name, value = pair
+            if not isinstance(name, str):
+                raise TypeError(f"kernel_declaration_key_invalid:{key}")
+            pairs.append((name, value))
+        return dict(pairs)
+    raise TypeError(f"kernel_declaration_not_mapping:{key}")
+
+
+def _sequence_parallel_padding(runtime: Software) -> JsonValue | None:
+    declaration = runtime.kernels.get("sequence_parallel", {})
+    if not _is_kernel_mapping(declaration):
+        raise AttributeError(f"'{type(declaration).__name__}' has no attribute 'get'")
+    return declaration.get("padding")
+
+
+def _serving_declaration(
+    case: Case, base: Software, views: Sequence[RequestView],
+) -> tuple[Software, ModelSpec, Hardware, SelectionSummary]:
     """Resolve this iteration's own effective implementation declaration.
 
     Serving dispatches one scheduled iteration at a time; a decode-only default
@@ -111,12 +313,10 @@ def _serving_declaration(case, base, views):
     frontend that lowers it. The frontend then resolves every declared policy
     against this iteration's exact geometry and reports the decisions.
     """
-    from dataclasses import replace as _replace
-
     from mindie_agent.sim.prediction.body_defaults import effective_body_declaration
     from mindie_agent.sim.prediction.implementation_selection import (
         combine_summaries,
-        fallback_note,
+        records_summary,
     )
     views = tuple(views)
     phase = next((view.phase for view in views), "decode")
@@ -126,10 +326,10 @@ def _serving_declaration(case, base, views):
     # The run-wide recipe book is a static inventory. A phase-scoped default
     # that the inventory does not carry (a decode-only scalar caller) is not
     # installed for this iteration; it is reported instead of silently used.
-    inventory = dict(base.kernels.get("lowerings") or {})
-    declared = dict(case.runtime.kernels.get("lowerings") or {})
+    inventory = _kernel_fields(base.kernels, "lowerings")
+    declared = _kernel_fields(case.runtime.kernels, "lowerings")
     allowed, dropped = {}, []
-    for selector, value in dict(effective.runtime.kernels.get("lowerings") or {}).items():
+    for selector, value in _kernel_fields(effective.runtime.kernels, "lowerings").items():
         if selector in inventory or selector in declared:
             allowed[selector] = value
         else:
@@ -137,24 +337,26 @@ def _serving_declaration(case, base, views):
     kernels = {**base.kernels, **effective.runtime.kernels, "lowerings": allowed}
     # Per-iteration state (draft tail) lives on the scheduled runtime; the
     # declaration only adds keys and overrides its own.
-    metadata = {**dict(base.metadata), **dict(effective.runtime.metadata)}
-    runtime = _replace(base, kernels=kernels, metadata=tuple(metadata.items()))
-    summary = combine_summaries([
-        selection.get("operator_selection_summary"),
-        {"arch_family": str(effective.machine.arch_family), "phase": phase,
-         "degraded_fallbacks": [fallback_note(selector, NOT_IN_INVENTORY_REASON)
-                                for selector in dropped]},
-    ])
+    runtime_fields = {key: value for fields in (base, effective.runtime) for key, value in fields.metadata}
+    runtime = replace(base, kernels=kernels, metadata=tuple(runtime_fields.items()))
+    inventory_notes = records_summary(
+        arch_family=str(effective.machine.arch_family), phase=phase,
+        records=[
+            {"family": selector, "reason": NOT_IN_INVENTORY_REASON}
+            for selector in dropped
+        ],
+    )
+    summary = combine_summaries([selection.get("operator_selection_summary"), inventory_notes])
     return runtime, effective.model, effective.machine, summary
 
 
-def _iteration_summary(declaration, work):
+def _iteration_summary(declaration: SelectionSummary, work: IterationWork) -> SelectionSummary:
     """Combine the resolved declaration with this call's actual selections."""
     from mindie_agent.sim.prediction.implementation_selection import (
         combine_summaries,
         records_summary,
     )
-    records = tuple(getattr(work, "implementation_selections", ()) or ())
+    records = tuple(work.implementation_selections or ())
     arch = str((declaration or {}).get("arch_family") or "")
     phase = str((declaration or {}).get("phase") or "")
     return combine_summaries([
@@ -163,23 +365,27 @@ def _iteration_summary(declaration, work):
     ])
 
 
-def _lower_with_binding(lower, plan, model, runtime, machine, context,
-                        binding: BatchBinding, *, fast_step: bool = False):
+def _lower_with_binding(
+    lower: _Lower | Frontend, plan: IterationPlan, model: ModelSpec, runtime: Software, machine: Hardware,
+    context: _LoweringContext, binding: BatchBinding, *, fast_step: bool = False,
+) -> IterationWork:
     """Pass the microbatch binding only to a producer that declares it.
 
     A cached template owner asks for this keyword explicitly; an unrelated
     custom lower keeps its existing callable contract and is never called with
     an unexpected argument.
     """
+    callable_bindings = _CALLABLE_BINDING_CACHE.table()
     from mindie_agent.sim.prediction.frontend.driver import Frontend
     if isinstance(lower, Frontend):
         return lower(plan, model, runtime, machine, **context,
                      dispatch_binding=binding, dispatch_fast_step=fast_step)
     cache_id = id(lower)
-    cached = _CALLABLE_BINDING_CACHE.get(cache_id)
+    cached = callable_bindings.get(cache_id)
     if cached is not None and cached[0] is lower:
         keyword = cached[1]
     else:
+        parameters: Iterable[inspect.Parameter]
         try:
             parameters = inspect.signature(lower).parameters.values()
         except (TypeError, ValueError):
@@ -190,152 +396,96 @@ def _lower_with_binding(lower, plan, model, runtime, machine, context,
             if parameter.name in {"dispatch_binding", "batch_binding"}:
                 keyword = parameter.name
                 break
-            if parameter.kind is inspect.Parameter.VAR_KEYWORD:
+            if parameter.kind is parameter.VAR_KEYWORD:
                 variadic = True
         if keyword is None and variadic:
             keyword = "dispatch_binding"
-        if len(_CALLABLE_BINDING_CACHE) >= 64:
-            _CALLABLE_BINDING_CACHE.clear()
-        _CALLABLE_BINDING_CACHE[cache_id] = (lower, keyword)
+        if len(callable_bindings) >= 64:
+            callable_bindings.clear()
+        callable_bindings[cache_id] = (lower, keyword)
     if keyword is not None:
-        context = {**context, keyword: binding}
+        return lower(plan, model, runtime, machine, **context, **{keyword: binding})
     return lower(plan, model, runtime, machine, **context)
 
 
-def _record_binding(record, op, binding: BatchBinding, scheduler) -> Mapping:
-    if not isinstance(record, _AbcMapping):
-        return record
-    data = dict(record)
-    op_requests = tuple(
-        str(item) for item in getattr(op, "requests", ()) or ()
-        if not str(item).endswith(":padding"))
-    request = op_requests[0] if len(op_requests) == 1 else str(
-        data.get("request") or "")
-    slot = binding.slot_of(request)
-    if slot is None:
-        return record
-    version = binding.version_of(request)
-    stale = data.get("request_slot") not in (None, slot)
-    data["request_slot"] = slot
-    data["microbatch"] = binding.microbatch
-    data["microbatches"] = binding.microbatches
-    data["replica"] = binding.replica
-    data.setdefault("stage", int(getattr(op, "stage", 0)))
-    data["request"] = request
-    if version is not None:
-        # A template hit carries a previous round's slot/version. Rebind the
-        # current round; an actual producer that already names this slot and
-        # version keeps its own explicit binding.
-        template = (bool(data.get("template"))
-                    or str(data.get("binding") or "") == "template")
-        if template:
-            data["occurrence"] = str(op.op_id)
-            if str(data.get("direction") or "read") == "read":
-                data["reader"] = str(op.op_id)
-            else:
-                data["output"] = str(op.op_id)
-        if template or data.get("state_version") is None or stale:
-            data["state_version"] = version
-        data.setdefault("request_version", version)
-    return data
+_LAST_NO_REV_OPS: ScopedMemo[str, tuple[OpSpec, ...]] = ScopedMemo()
 
 
-_LAST_NO_MB_OPS: list[tuple] = [()]
-_LAST_NO_REV_OPS: list[tuple] = [()]
+def _rebind_work(
+    work: IterationWork, binding: BatchBinding, *, fast_step: bool = False,
+) -> _StateAccessRows | None:
+    """Bind typed physical accesses to the current scheduler state version."""
+    if fast_step:
+        return None
 
+    from mindie_agent.sim.prediction.offload.accesses import (
+        _declared_memory_accesses,
+        is_persistent_offload_access,
+    )
 
-def _rebind_work(work, binding: BatchBinding, scheduler, *,
-                 fast_step: bool = False):
-    """Bind this microbatch's actual occurrences to original slot/version.
-
-    Returns the rebound work plus the exact per-occurrence maps passed through
-    ``Execution.add``/``add_group``. Only producer-declared accesses are
-    rebound; T14 never fabricates a state read/write.
-    """
-    from mindie_agent.sim.prediction.execution.streams import inherit_meta_id_key, meta_scan_flags
-    use_fast = fast_step and work.replay_scope == "none" and work.graph_bucket is None
-    if use_fast:
-        prev_nomb = _LAST_NO_MB_OPS[0]
-        if len(prev_nomb) == len(work.ops):
-            all_nomb = True
-            for op, pop in zip(work.ops, prev_nomb):
-                if op is pop:
-                    continue
-                rm = op.metadata
-                if rm and meta_scan_flags(rm)[2]:
-                    all_nomb = False
-                    break
-            if all_nomb:
-                _LAST_NO_MB_OPS[0] = work.ops
-                return work, None, None
-    ops = None
-    state_accesses: dict[str, tuple] = {}
-    memory_rows: list[dict] = []
-    for index, op in enumerate(work.ops):
-        raw_meta = op.metadata
-        if not raw_meta:
-            if ops is not None:
-                ops.append(op)
+    rebound: dict[str, tuple[_StateAccessRow, ...]] = {}
+    for op in work.ops:
+        if not op.execution.memory.memory_accesses:
             continue
-        flags = meta_scan_flags(raw_meta)
-        if not (flags[2] if use_fast else flags[0]):
-            if ops is not None:
-                ops.append(op)
-            continue
-        metadata = dict(raw_meta)
-        op_changed = False
-        mem_bind_changed = False
-        if not use_fast:
-            for key in ("state_accesses", "memory_accesses"):
-                if key not in metadata:
-                    continue
-                records = tuple(metadata.get(key) or ())
-                rebound = tuple(
-                    _record_binding(record, op, binding, scheduler)
-                    for record in records)
-                metadata[key] = rebound
-                state_accesses[str(op.op_id)] = rebound
-                op_changed = True
-        for key in ("memory_bindings", "memory_binding"):
-            raw = metadata.get(key)
-            if not isinstance(raw, _AbcMapping):
-                continue
-            rebound = {
-                str(name): _record_binding(value, op, binding, scheduler)
-                for name, value in raw.items()
-            }
-            metadata[key] = rebound
-            for name, value in rebound.items():
-                if isinstance(value, _AbcMapping):
-                    memory_rows.append({
-                        "occurrence": str(op.op_id), "allocation": str(name),
-                        **dict(value)})
-            op_changed = True
-            mem_bind_changed = True
-        if op_changed:
-            if ops is None:
-                ops = list(work.ops[:index])
-            rebound_meta = tuple(metadata.items())
-            if not mem_bind_changed:
-                inherit_meta_id_key(raw_meta, rebound_meta)
-            op = replace(op, metadata=rebound_meta)
-        if ops is not None:
-            ops.append(op)
-    if ops is None:
-        if use_fast and work.ops.__class__ is tuple:
-            _LAST_NO_MB_OPS[0] = work.ops
-        return work, None, None
-    return (replace(work, ops=tuple(ops)),
-            (state_accesses or None),
-            (memory_rows or None))
+        rows: list[_StateAccessRow] = []
+        for access in _declared_memory_accesses(work, op):
+            version = binding.version_of(access.request)
+            if is_persistent_offload_access(access) and access.state_version is None and version is not None:
+                access = replace(access, state_version=version)
+            rows.append(access)
+        rebound[op.op_id] = tuple(rows)
+    return rebound or None
 
 
-def _microbatch_plans(schedulers, plans, microbatch, count, bindings_out):
+def _partition_microbatches(
+    requests: Sequence[RequestView], count: int, policy: MicrobatchSchedulePolicy,
+) -> tuple[tuple[int, ...], ...]:
+    if count == 1:
+        return (tuple(range(len(requests))),)
+    if policy.pp_partition_policy == "fifo":
+        return tuple(tuple(range(len(requests) * index // count, len(requests) * (index + 1) // count))
+                     for index in range(count))
+    costs = tuple(max(1, view.q_len) for view in requests)
+    bins: list[list[int]] = [[] for _ in range(count)]
+    loads = [0] * count
+    ratios = policy.pp_microbatch_token_ratios[:count]
+    if len(ratios) != count or not any(ratios):
+        ratios = (1.0,) * count
+    if policy.pp_partition_policy == "chunk_split":
+        target = sum(costs) / sum(ratios)
+        index = 0
+        for slot, cost in enumerate(costs):
+            if bins[index] and index + 1 < count and loads[index] + cost > target * ratios[index]:
+                index += 1
+            bins[index].append(slot)
+            loads[index] += cost
+    else:
+        def slot_order(slot: int) -> tuple[int, int]:
+            return -costs[slot], slot
+
+        def partition_order(index: int) -> tuple[bool, bool, float, int]:
+            return (
+                ratios[index] <= 0, bool(bins[index]),
+                (loads[index] + costs[slot]) / ratios[index] if ratios[index] > 0 else math.inf,
+                index,
+            )
+
+        for slot in sorted(range(len(requests)), key=slot_order):
+            index = min(range(count), key=partition_order)
+            bins[index].append(slot)
+            loads[index] += costs[slot]
+    return tuple(tuple(sorted(slots)) for slots in bins)
+
+
+def _microbatch_plans(
+    schedulers: Mapping[int, _Scheduler], plans: Mapping[int, _Plan], microbatch: int, count: int,
+    bindings_out: list[_BindingRecord] | None, *, partitions: Mapping[int, tuple[tuple[int, ...], ...]],
+) -> tuple[dict[int, IterationPlan], dict[int, BatchBinding]]:
     local = {}
     batch_bindings = {}
     for replica, plan in plans.items():
         if plan:
-            indexes = tuple(range(microbatch, len(plan.requests), count))
+            indexes = partitions[replica][microbatch]
             requests = tuple(plan.requests[index] for index in indexes)
             slots = tuple(
                 (view.request_id, index)
@@ -361,10 +511,8 @@ def _microbatch_plans(schedulers, plans, microbatch, count, bindings_out):
             binding = BatchBinding(
                 replica=replica, microbatch=microbatch,
                 microbatches=count,
-                original_iteration=int(getattr(
-                    schedulers[replica], "iteration", 0)),
-                plan_iteration=int(getattr(
-                    schedulers[replica], "iteration", 0)),
+                original_iteration=int(schedulers[replica].iteration),
+                plan_iteration=int(schedulers[replica].iteration),
                 slots=(), state_versions=())
             local[replica] = IterationPlan(
                 (), iteration=binding.plan_iteration)
@@ -374,7 +522,9 @@ def _microbatch_plans(schedulers, plans, microbatch, count, bindings_out):
     return local, batch_bindings
 
 
-def _cohort_lowering_context(case, schedulers, local, *, is_frontend):
+def _cohort_lowering_context(
+    case: Case, schedulers: Mapping[int, _Scheduler], local: dict[int, IterationPlan], *, is_frontend: bool,
+) -> tuple[dict[int, IterationPlan], _LoweringContext]:
     logical_local = dict(local)
     phase = next((view.phase for plan in local.values()
                   for view in plan.requests), "decode")
@@ -399,11 +549,11 @@ def _cohort_lowering_context(case, schedulers, local, *, is_frontend):
             if reqs != local[replica].requests:
                 local[replica] = replace(local[replica], requests=reqs)
     global_views = tuple(view for plan in local.values() for view in plan.requests)
-    context = ({"global_views": global_views, "global_tokens": (
+    context: _LoweringContext = ({"global_views": global_views, "global_tokens": (
         allgather_padded if allgather_padded is not None
         else sum(view.q_len + view.draft_proposal_tokens for view in global_views)
     )} if len(local) > 1 else {})
-    sp_padding = case.runtime.kernels.get("sequence_parallel", {}).get("padding")
+    sp_padding = _sequence_parallel_padding(case.runtime)
     if len(local) > 1 and (case.runtime.routing.get("policy") == "balanced"
                            or sp_padding == "right_to_tp"):
         from mindie_agent.sim.prediction.sharding.routing import cohort_padded_tokens
@@ -422,10 +572,11 @@ def _cohort_lowering_context(case, schedulers, local, *, is_frontend):
         valid_global = sum(source_rows_by_replica)
         context["routing_global_tokens"] = valid_global
         if (len(local) > 1 and "sequence_parallel" in case.runtime.kernels
-                and case.runtime.parallel.rank_table is None):
+                and not case.runtime.parallel.rank_table.present):
             from mindie_agent.sim.prediction.graph import GraphPolicy
             from mindie_agent.sim.prediction.sharding.sequence_parallel import select as select_sp
-            physical_rows = []
+            select_plan: _SelectSP = select_sp
+            physical_rows: list[int] = []
             for replica, plan in local.items():
                 # Serving consumes the same proposal-expanded views and
                 # capture bucket the target graph lowers.  Passing the
@@ -435,14 +586,13 @@ def _cohort_lowering_context(case, schedulers, local, *, is_frontend):
                     replace(view, q_len=view.q_len + view.draft_proposal_tokens)
                     for view in logical_local[replica].requests)
                 rows = sum(view.q_len for view in expanded)
-                declared = dict(case.runtime.kernels.get(
-                    "sequence_parallel") or {})
+                declared = _kernel_fields(case.runtime.kernels, "sequence_parallel")
                 padded = rows
                 if declared.get("padding") == "right_to_tp" and expanded:
                     bucket, _ = GraphPolicy().select(expanded, case.runtime)
                     padded = max(rows, int(bucket or 0))
                 runtime = schedulers[replica].next_runtime(plan)
-                sp = select_sp(
+                sp = select_plan(
                     runtime, case.model, expanded,
                     tokens=padded, global_tokens=valid_global)
                 if sp is not None:
@@ -452,22 +602,24 @@ def _cohort_lowering_context(case, schedulers, local, *, is_frontend):
         context["source_rows_by_replica"] = source_rows_by_replica
     cohort_views = tuple(
         view for replica in logical_local for view in logical_local[replica].requests)
-    route_context = ({"routing_views": cohort_views,
-                      "cohort_views_by_replica": {
-                          r: plan.requests for r, plan in logical_local.items()}}
-                     if is_frontend else {})
-    return logical_local, {**context, **route_context}
+    if is_frontend:
+        context["routing_views"] = cohort_views
+        context["cohort_views_by_replica"] = {r: plan.requests for r, plan in logical_local.items()}
+    return logical_local, context
 
 
-def _ep_scoped_context(case, schedulers, local, logical_local, base_context, replica):
+def _ep_scoped_context(
+    case: Case, schedulers: Mapping[int, _Scheduler], local: Mapping[int, IterationPlan],
+    logical_local: Mapping[int, IterationPlan], base_context: _LoweringContext, replica: int,
+) -> _LoweringContext:
     """Scope EP routing totals to ``replica``'s physical EP group inside a wider cohort."""
     from mindie_agent.sim.prediction.execution.rank_ledger import ep_replica_group
 
     cohort_reps = tuple(local)
     ep_reps = ep_replica_group(case.runtime.parallel, case.machine, cohort_reps, replica)
     if ep_reps == cohort_reps:
-        return dict(base_context)
-    call_context = dict(base_context)
+        return base_context.copy()
+    call_context = base_context.copy()
     if len(ep_reps) <= 1:
         call_context.pop("global_tokens", None)
         call_context.pop("routing_global_tokens", None)
@@ -482,7 +634,7 @@ def _ep_scoped_context(case, schedulers, local, logical_local, base_context, rep
         for r in ep_reps
     )
     valid_ep = sum(ep_source)
-    sp_padding = case.runtime.kernels.get("sequence_parallel", {}).get("padding")
+    sp_padding = _sequence_parallel_padding(case.runtime)
     if case.runtime.routing.get("policy") == "balanced" or sp_padding == "right_to_tp":
         from mindie_agent.sim.prediction.sharding.routing import cohort_padded_tokens
         ep_global_tokens = cohort_padded_tokens(
@@ -494,10 +646,11 @@ def _ep_scoped_context(case, schedulers, local, logical_local, base_context, rep
         )
     call_context["global_tokens"] = ep_global_tokens
     call_context["routing_global_tokens"] = valid_ep
-    if "sequence_parallel" in case.runtime.kernels and case.runtime.parallel.rank_table is None:
+    if "sequence_parallel" in case.runtime.kernels and not case.runtime.parallel.rank_table.present:
         from mindie_agent.sim.prediction.graph import GraphPolicy
         from mindie_agent.sim.prediction.sharding.sequence_parallel import select as select_sp
-        physical_rows = []
+        select_plan: _SelectSP = select_sp
+        physical_rows: list[int] = []
         for r in ep_reps:
             expanded = tuple(
                 replace(v, q_len=v.q_len + v.draft_proposal_tokens)
@@ -507,7 +660,7 @@ def _ep_scoped_context(case, schedulers, local, logical_local, base_context, rep
             if sp_padding == "right_to_tp" and expanded:
                 bucket, _ = GraphPolicy().select(expanded, case.runtime)
                 padded = max(rows, int(bucket or 0))
-            sp = select_sp(
+            sp = select_plan(
                 schedulers[r].next_runtime(ep_local[r]), case.model, expanded,
                 tokens=padded, global_tokens=valid_ep)
             if sp is not None:
@@ -518,27 +671,25 @@ def _ep_scoped_context(case, schedulers, local, logical_local, base_context, rep
     return call_context
 
 
-def _bind_reverse_collective_traffic(case, works):
-    from mindie_agent.sim.prediction.execution.streams import (
-        mark_no_rev_collective,
-        meta_scan_flags,
-    )
+def _bind_reverse_collective_traffic(case: Case, works: dict[int, IterationWork]) -> dict[int, IterationWork]:
+    from mindie_agent.sim.prediction.execution.streams import mark_no_rev_collective
     has_any_rev = False
-    prev_norev = _LAST_NO_REV_OPS[0]
+    last_ops = _LAST_NO_REV_OPS.table()
+    prev_norev = last_ops.get("ops", ())
     for work in works.values():
         wops = work.ops
         if len(prev_norev) == len(wops):
             work_rev = False
-            for op, pop in zip(wops, prev_norev):
+            for op, pop in zip(wops, prev_norev, strict=True):
                 if op is pop:
                     continue
-                if op.metadata and meta_scan_flags(op.metadata)[1]:
+                if op.sharding.reverse_of_collective.present:
                     work_rev = True
                     break
         else:
             work_rev = False
             for op in wops:
-                if op.metadata and meta_scan_flags(op.metadata)[1]:
+                if op.sharding.reverse_of_collective.present:
                     work_rev = True
                     break
         if work_rev:
@@ -546,7 +697,7 @@ def _bind_reverse_collective_traffic(case, works):
         else:
             mark_no_rev_collective(wops)
             if wops.__class__ is tuple:
-                _LAST_NO_REV_OPS[0] = wops
+                last_ops["ops"] = wops
     if has_any_rev:
         # Serving and target_graphs share the same ordinary cohort producer;
         # never leave serving with only the generic uniform peer bytes.
@@ -558,7 +709,10 @@ def _bind_reverse_collective_traffic(case, works):
     return works
 
 
-def _complete_batch(execution, schedulers, plans, steps):
+def _complete_batch(
+    execution: _Execution, schedulers: Mapping[int, _Scheduler], plans: Mapping[int, _Plan],
+    steps: Mapping[int, list[ScheduledIteration]],
+) -> dict[int, ScheduledIteration]:
     result = {}
     for replica, items in steps.items():
         completion = execution.engine.submit(
@@ -591,28 +745,34 @@ def _complete_batch(execution, schedulers, plans, steps):
                     if plan and schedulers[replica].handoff_after_prefill else set())
         if any(not state.done and schedulers[replica].eligible(state)
                and state.request.request_id not in handoffs
-               and state.generated + advances.get(state.request.request_id, 0) < state.request.output_tokens
+               and state.generated + (advances.get(state.request.request_id) or 0) < state.request.output_tokens
                for state in schedulers[replica].states):
             execution.prepare_next(replica)
     return result
 
 
-def submit_batch(case, schedulers, plans, execution, lower, now, *,
-                 bindings_out=None, selections_out=None):
+@memoized_operation
+def submit_batch(
+    case: Case, schedulers: Mapping[int, _Scheduler], plans: Mapping[int, _Plan],
+    execution: _Execution, lower: _Lower | Frontend, now: float, *,
+    bindings_out: list[_BindingRecord] | None = None, selections_out: list[SelectionSummary] | None = None,
+) -> dict[int, ScheduledIteration]:
     from mindie_agent.sim.prediction.frontend.driver import Frontend
-    count = min(case.runtime.pipeline_microbatches,
+    policy = microbatch_policy(case.runtime)
+    count = min(policy.pp_microbatches,
                 max((len(plan.requests) for plan in plans.values() if plan),
                     default=1))
     count = max(1, int(count))
-    steps = {replica: [] for replica in plans}
+    partitions = {replica: _partition_microbatches(plan.requests, count, policy)
+                  for replica, plan in plans.items() if plan}
+    steps: dict[int, list[ScheduledIteration]] = {replica: [] for replica in plans}
     for microbatch in range(count):
         local, batch_bindings = _microbatch_plans(
-            schedulers, plans, microbatch, count, bindings_out)
+            schedulers, plans, microbatch, count, bindings_out, partitions=partitions)
         logical_local, context = _cohort_lowering_context(
             case, schedulers, local, is_frontend=isinstance(lower, Frontend))
         works = {}
         state_accesses = {}
-        memory_bindings = {}
         fast_step = (
             isinstance(lower, Frontend)
             and len(plans) == 1
@@ -629,7 +789,7 @@ def submit_batch(case, schedulers, plans, execution, lower, now, *,
             call_context = (
                 _ep_scoped_context(case, schedulers, local, logical_local, context, replica)
                 if (isinstance(lower, Frontend) and len(local) > 1)
-                else dict(context)
+                else context.copy()
             )
             model, machine = case.model, case.machine
             runtime = schedulers[replica].next_runtime(plan)
@@ -641,25 +801,22 @@ def submit_batch(case, schedulers, plans, execution, lower, now, *,
             work = _lower_with_binding(
                 lower, plan, model, runtime, machine, call_context, binding,
                 fast_step=fast_step)
-            work, accesses, bindings = _rebind_work(
-                work, binding, schedulers[replica], fast_step=fast_step)
+            accesses = _rebind_work(work, binding, fast_step=fast_step)
             if selections_out is not None and declaration is not None:
                 selections_out.append(_iteration_summary(declaration, work))
             works[replica] = work
             if accesses is not None:
                 state_accesses[replica] = accesses
-            if bindings is not None:
-                memory_bindings[replica] = bindings
         if isinstance(lower, Frontend):
             works = _bind_reverse_collective_traffic(case, works)
-        reuse_mode = str(getattr(case.runtime, "homogeneous_graph_reuse", "off"))
+        reuse_mode = str(case.runtime.homogeneous_graph_reuse)
         if len(works) > 1 and reuse_mode != "off":
             from mindie_agent.sim.prediction.execution.cohort_reuse import prepare_cohort_graphs
-            prepared = prepare_cohort_graphs(
-                case, {replica: work.ops for replica, work in works.items()},
-                reuse=reuse_mode)
+            replica_ops = {replica: work.ops for replica, work in works.items()}
+            prepared: PreparedCohort = prepare_cohort_graphs(case, replica_ops, reuse=reuse_mode)
+            graphs: Mapping[int, tuple[OpSpec, ...]] = prepared.graphs
             works = {
-                replica: replace(work, ops=tuple(prepared.graphs[replica]))
+                replica: replace(work, ops=tuple(graphs[replica]))
                 for replica, work in works.items()
             }
         # SERVICE-CORE owns the integer emission projection. Use the same
@@ -668,10 +825,10 @@ def submit_batch(case, schedulers, plans, execution, lower, now, *,
             replica: schedulers[replica].emissions(logical_local[replica])
             for replica in local
         }
-        kwargs = {
+        kwargs: _GroupOptions = {
             "emitted_tokens": emitted,
             "state_accesses": state_accesses or None,
-            "memory_bindings": memory_bindings or None,
+            "memory_bindings": None,
         }
         if len(plans) > 1:
             submitted = execution.add_group(works, now, **kwargs)
@@ -681,14 +838,14 @@ def submit_batch(case, schedulers, plans, execution, lower, now, *,
                     work, replica, now,
                     emitted_tokens=emitted[replica],
                     state_accesses=(state_accesses or {}).get(replica),
-                    memory_bindings=(memory_bindings or {}).get(replica))
+                    memory_bindings=None)
                 for replica, work in works.items()}
         for replica, step in submitted.items():
             # A graph-padding lane is physical work, not a request identity.
             # It never publishes a commit/host/delivery row for row 0.
             logical_ids = {
                 view.request_id for view in logical_local[replica].requests
-                if not getattr(view, "padding", False)}
+                if not view.padding}
             step = replace(
                 step,
                 commits={request: event for request, event in step.commits.items()
@@ -711,7 +868,9 @@ def submit_batch(case, schedulers, plans, execution, lower, now, *,
     return _complete_batch(execution, schedulers, plans, steps)
 
 
-def record_deliveries(execution, scheduler, step, emitted):
+def record_deliveries(
+    execution: _Execution, scheduler: _Scheduler, step: ScheduledIteration, emitted: Mapping[str, int],
+) -> None:
     """Observe real event callbacks without retaining a token history."""
     policy = execution.serving_io
     for boundary, events in (("host_result", step.host_results),
@@ -720,9 +879,15 @@ def record_deliveries(execution, scheduler, step, emitted):
             state = scheduler.by_id[request]
             count = emitted[request]
 
-            def record(done, state=state, count=count, boundary=boundary, event=event):
-                timeline = getattr(state, boundary)
-                timeline.record(count, done.time)
+            def record(
+                done: Event, state: Progress = state, count: int = count,
+                boundary: str = boundary, event: Event = event,
+            ) -> None:
+                timeline = state.host_result if boundary == "host_result" else state.client_delivery
+                time = done.time
+                if time is None:
+                    raise TypeError("delivery_completion_missing_time")
+                timeline.record(count, time)
                 if boundary == "client_delivery" and policy.client_tails.get(state.request.request_id) is event:
                     del policy.client_tails[state.request.request_id]
                 release_boundary = "client_delivery" if policy.client_delivery_ms is not None else "host_result"
@@ -730,6 +895,6 @@ def record_deliveries(execution, scheduler, step, emitted):
                 if (policy.enabled and boundary == release_boundary and successor is not None
                         and timeline.tokens >= state.request.output_tokens):
                     successor.release_ms = max(successor.request.arrival_ms,
-                                               done.time + successor.request.gap_ms)
+                                               time + successor.request.gap_ms)
 
             execution.engine.submit(event.name + ":record:" + request, after=(event,), on_complete=record)

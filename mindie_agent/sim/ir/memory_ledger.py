@@ -13,12 +13,109 @@
 from dataclasses import dataclass, field
 from typing import Literal
 
+from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
+from mindie_agent.sim.ir.total_values import JsonObject
+
+from .bindings import L2AccessIdentity as L2AccessIdentity
+from .bindings import L2AccessKind as L2AccessKind
+from .bindings import L2OperandRole as L2OperandRole
 from .bindings import cached_canonical_sha256
 from .leaf_linkage import StatePlaneKind
 
 BufferProvenance = Literal[
     "derived_config", "observed_profile", "explicit_override", "disabled", "unresolved"
 ]
+L2CachePolicy = Literal["normal", "persistent", "disable"]
+
+
+class LeafCapacityError(ValueError):
+    """Raised fail-closed when physical SRAM (UB/L1/L0A/L0B/L0C) or HBM budget is exceeded."""
+
+
+@dataclass(frozen=True, slots=True)
+class L2SectorEntry:
+    sector_key: str
+    dirty: bool
+    bytes_resident: int
+
+
+@dataclass(frozen=True, slots=True)
+class RankKVPageLease:
+    """Per-rank physical page lease (avoids Rule #0 collision with catalog/cache_pages.py:KVPageAllocation)."""
+
+    owner_rank: int
+    pool_id: str
+    instance_id: int
+    page_block_size: int
+    physical_page_ids: tuple[int, ...]
+    bytes_per_page: int
+    shared_page_count: int
+    private_page_count: int
+    total_hbm_bytes: int
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "bytes_per_page": encode(self.bytes_per_page),
+            "instance_id": encode(self.instance_id),
+            "owner_rank": encode(self.owner_rank),
+            "page_block_size": encode(self.page_block_size),
+            "physical_page_ids": encode(self.physical_page_ids),
+            "pool_id": encode(self.pool_id),
+            "private_page_count": encode(self.private_page_count),
+            "shared_page_count": encode(self.shared_page_count),
+            "total_hbm_bytes": encode(self.total_hbm_bytes),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class L2ResidencyEntry:
+    """A resident byte prefix of a versioned replay region on one die."""
+
+    key: str
+    resident_bytes: int
+    cache_policy: Literal["normal", "persistent"] = "normal"
+
+    def __post_init__(self) -> None:
+        if not self.key or type(self.resident_bytes) is not int or self.resident_bytes <= 0:
+            raise ValueError("invalid_l2_residency_entry")
+        if self.cache_policy not in ("normal", "persistent"):
+            raise ValueError("invalid_l2_resident_cache_policy")
+
+
+@dataclass(frozen=True, slots=True)
+class L2ResidencyState:
+    """Immutable per-die L2 snapshot in least- to most-recent order."""
+
+    capacity_bytes: int
+    sector_bytes: int | Literal["byte_prefixes"] = "byte_prefixes"
+    clean_resident_bytes: int = 0
+    dirty_resident_bytes: int = 0
+    evicted_dirty_writeback_bytes: int = 0
+    stride_bw_factor: float = 1.0
+    admit_l2_write: bool = True
+    keyed_sector_digest: str = ""
+    sector_lru_snapshot: tuple[L2SectorEntry, ...] = ()
+    entries: tuple[L2ResidencyEntry, ...] = field(default=(), kw_only=True)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.sector_bytes, int) and self.sector_bytes <= 0:
+            raise ValueError("invalid_l2_sector_bytes")
+        if self.capacity_bytes < 0:
+            raise ValueError("invalid_usable_l2_bytes")
+        if len({entry.key for entry in self.entries}) != len(self.entries):
+            raise ValueError("duplicate_l2_residency_key")
+        if self.resident_bytes > self.usable_l2_bytes:
+            raise ValueError("l2_residency_exceeds_usable_capacity")
+
+    @property
+    def usable_l2_bytes(self) -> int:
+        return self.capacity_bytes
+
+    @property
+    def resident_bytes(self) -> int:
+        if isinstance(self.sector_bytes, int):
+            return self.clean_resident_bytes + self.dirty_resident_bytes
+        return sum(entry.resident_bytes for entry in self.entries)
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +143,23 @@ class OffloadPolicySpec:
             raise ValueError("offload_kvc_ratios_must_sum_to_one")
         if abs((self.expert_hbm_ratio + self.expert_ddr_ratio) - 1.0) > 1e-6:
             raise ValueError("offload_expert_ratios_must_sum_to_one")
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "async_prefetch_layers": encode(self.async_prefetch_layers),
+            "d2h_bw_gbps": encode(self.d2h_bw_gbps),
+            "engram_cpu_offload": encode(self.engram_cpu_offload),
+            "engram_transfer_mode": encode(self.engram_transfer_mode),
+            "expert_ddr_ratio": encode(self.expert_ddr_ratio),
+            "expert_hbm_ratio": encode(self.expert_hbm_ratio),
+            "h2d_bw_gbps": encode(self.h2d_bw_gbps),
+            "kvc_ddr_ratio": encode(self.kvc_ddr_ratio),
+            "kvc_hbm_ratio": encode(self.kvc_hbm_ratio),
+            "kvc_ssd_ratio": encode(self.kvc_ssd_ratio),
+            "ssd_read_bw_gbps": encode(self.ssd_read_bw_gbps),
+            "ssd_write_bw_gbps": encode(self.ssd_write_bw_gbps),
+            "writeback_blocking": encode(self.writeback_blocking),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +189,20 @@ class WeightResidencyBreakdown:
             + self.engram_weight_hbm_bytes
         )
 
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "draft_weight_bytes": encode(self.draft_weight_bytes),
+            "engram_weight_hbm_bytes": encode(self.engram_weight_hbm_bytes),
+            "engram_weight_host_bytes": encode(self.engram_weight_host_bytes),
+            "expert_weight_host_bytes": encode(self.expert_weight_host_bytes),
+            "fractal_nz_pad_bytes": encode(self.fractal_nz_pad_bytes),
+            "load_peak_extra_bytes": encode(self.load_peak_extra_bytes),
+            "logical_payload_bytes": encode(self.logical_payload_bytes),
+            "prepared_weight_bytes": encode(self.prepared_weight_bytes),
+            "quant_aux_scale_bytes": encode(self.quant_aux_scale_bytes),
+            "vision_weight_bytes": encode(self.vision_weight_bytes),
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class StatePlaneResidency:
@@ -103,6 +231,21 @@ class StatePlaneResidency:
             raise ValueError(f"state_plane_negative_bytes:{self.plane}")
         if self.valid_hbm_bytes > self.allocated_hbm_bytes:
             raise ValueError(f"state_plane_valid_exceeds_allocated:{self.plane}")
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "allocated_hbm_bytes": encode(self.allocated_hbm_bytes),
+            "dtype": encode(self.dtype),
+            "hbm_staging_bytes": encode(self.hbm_staging_bytes),
+            "host_dram_bytes": encode(self.host_dram_bytes),
+            "lookahead_tokens": encode(self.lookahead_tokens),
+            "owned_layer_count": encode(self.owned_layer_count),
+            "page_block_tokens": encode(self.page_block_tokens),
+            "plane": encode(self.plane),
+            "sized_by_max_num_seqs": encode(self.sized_by_max_num_seqs),
+            "ssd_bytes": encode(self.ssd_bytes),
+            "valid_hbm_bytes": encode(self.valid_hbm_bytes),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +286,12 @@ class MultiPlaneStateBudget:
                 return p.allocated_hbm_bytes + p.hbm_staging_bytes
         return 0
 
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "draft_state_hbm_bytes": encode(self.draft_state_hbm_bytes),
+            "planes": encode(self.planes),
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class PersistentBufferBudget:
@@ -174,6 +323,21 @@ class PersistentBufferBudget:
             + self.allocator_fragmentation_bytes
         )
 
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "aclgraph_pool_bytes": encode(self.aclgraph_pool_bytes),
+            "aclgraph_pool_provenance": encode(self.aclgraph_pool_provenance),
+            "allocator_fragmentation_bytes": encode(self.allocator_fragmentation_bytes),
+            "gdn_prefill_checkpoint_workspace_bytes": encode(self.gdn_prefill_checkpoint_workspace_bytes),
+            "hccl_active_domains": encode(self.hccl_active_domains),
+            "hccl_buffsize_mib_configured": encode(self.hccl_buffsize_mib_configured),
+            "hccl_comm_buffer_bytes": encode(self.hccl_comm_buffer_bytes),
+            "megamoe_symbuf_bytes": encode(self.megamoe_symbuf_bytes),
+            "ngram_history_bytes": encode(self.ngram_history_bytes),
+            "runtime_overhead_bytes": encode(self.runtime_overhead_bytes),
+            "static_kv_scale_bytes": encode(self.static_kv_scale_bytes),
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class TransientWorkspacePeak:
@@ -187,6 +351,18 @@ class TransientWorkspacePeak:
     max_l0c_peak_bytes: int = 0
     max_ub_peak_bytes: int = 0
     reclaimable_async_bytes: int = 0                 # Async delayed-release bytes held across step boundary
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "max_l0a_peak_bytes": encode(self.max_l0a_peak_bytes),
+            "max_l0b_peak_bytes": encode(self.max_l0b_peak_bytes),
+            "max_l0c_peak_bytes": encode(self.max_l0c_peak_bytes),
+            "max_l1_peak_bytes": encode(self.max_l1_peak_bytes),
+            "max_ub_peak_bytes": encode(self.max_ub_peak_bytes),
+            "peak_hbm_bytes": encode(self.peak_hbm_bytes),
+            "peak_source_op_ids": encode(self.peak_source_op_ids),
+            "reclaimable_async_bytes": encode(self.reclaimable_async_bytes),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -240,6 +416,24 @@ class DieResidentMemoryLedger:
             + self.state_planes.total_host_dram_bytes
         )
 
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "die_id": encode(self.die_id),
+            "fits_hbm": encode(self.fits_hbm),
+            "headroom_bytes": encode(self.headroom_bytes),
+            "installed_hbm_bytes": encode(self.installed_hbm_bytes),
+            "load_peak_bytes": encode(self.load_peak_bytes),
+            "persistent_buffers": encode(self.persistent_buffers),
+            "rank": encode(self.rank),
+            "replica": encode(self.replica),
+            "stage": encode(self.stage),
+            "state_planes": encode(self.state_planes),
+            "total_used_bytes": encode(self.total_used_bytes),
+            "transient_workspace": encode(self.transient_workspace),
+            "usable_hbm_budget_bytes": encode(self.usable_hbm_budget_bytes),
+            "weights": encode(self.weights),
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class ResidentMemoryLedger:
@@ -253,7 +447,6 @@ class ResidentMemoryLedger:
     schema_version: Literal["sim.resident_memory_ledger/1"] = field(
         init=False, default="sim.resident_memory_ledger/1"
     )
-    _digest_cache: str = field(default="", init=False, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
         if not self.dies:
@@ -270,3 +463,13 @@ class ResidentMemoryLedger:
     @property
     def ledger_sha256(self) -> str:
         return cached_canonical_sha256(self)
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "bottleneck_die_index": encode(self.bottleneck_die_index),
+            "dies": encode(self.dies),
+            "fits_hbm": encode(self.fits_hbm),
+            "offload_policy": encode(self.offload_policy),
+            "schema_version": encode(self.schema_version),
+            "unresolved_buffer_warnings": encode(self.unresolved_buffer_warnings),
+        }

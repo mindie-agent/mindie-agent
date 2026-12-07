@@ -11,35 +11,44 @@
 """Project frontend replay declarations onto the typed capture contract."""
 from __future__ import annotations
 
-from mindie_agent.sim.ir.leaf_linkage import CaptureEligibility
+from collections.abc import Iterable
+from typing import Never
+
+from mindie_agent.sim.ir.leaf_linkage import CaptureEligibility, CaptureMode
 from mindie_agent.sim.schema.operators import OpSpec
 
 _MUTATING_ACTIONS = frozenset({"write", "read_write", "write_candidate", "commit", "rollback"})
 
 
-def capture_eligibility(op: OpSpec, scope: str) -> CaptureEligibility:
-    # OpSpec precedes physical lowering. Preserve its declared state and
-    # pointer constraints when constructing the capture eligibility record.
-    metadata = dict(op.metadata)
-    writes_state = any(
-        effect["action"] in _MUTATING_ACTIONS
-        for key in ("state_effects", "gdn_state_effects")
-        for effect in metadata.get(key, ())
-    )
-    blocker = metadata.get("capture_blocker")
-    if metadata.get("capture_ineligible") or metadata.get("pointer_stable") is False:
+def capture_eligibility(op: OpSpec, scope: str, *, metadata: Iterable[Never] = ()) -> CaptureEligibility:
+    """Resolve admission from the capture and execution contracts."""
+    # The graph caller still supplies an empty keyword during the cutover.
+    del metadata
+    capture = op.capture_replay
+    memory = op.execution.memory
+    program = op.execution.lowering.program_execution
+    writes_state = program.present and any(action in _MUTATING_ACTIONS for action in program.value.state_effects)
+    blocker = capture.capture_blocker.value_or("")
+    if capture.capture_ineligible.value_or(False) or not memory.pointer_stable.value_or(True):
         blocker = blocker or "capture_ineligible"
+    # Reading a split from the device in host control flow breaks capture.
+    requires_d2h_sync = capture.requires_d2h_sync.value_or(False)
+    if capture.synchronizes_host:
+        blocker = blocker or "host_control_flow_sync"
     if writes_state and scope == "piecewise":
         blocker = blocker or "state_write"
-    update = bool(metadata.get("requires_mutable_task_update") or (
-        op.family == "attention" and op.phase == "decode" and metadata.get("block_table")
-    ))
-    capturable = blocker is None
-    mode = "aclgraph_full" if scope == "full" else "aclgraph_piecewise"
+    view = op.execution.attention.attention_tensor_view
+    update = capture.requires_mutable_task_update.value_or(False) or (
+        op.family == "attention" and op.phase == "decode"
+        and view.present and view.value.block_table.present
+    )
+    capturable = not blocker
+    mode: CaptureMode = "aclgraph_full" if scope == "full" else "aclgraph_piecewise"
     return CaptureEligibility(
         graph_capturable=capturable,
         effective_capture_mode=mode if capturable else "eager",
         host_launch_boundary="aclgraph_replay" if capturable else "eager_host_dispatch",
+        requires_d2h_sync=requires_d2h_sync,
         blocker_reason=blocker,
-        requires_mutable_task_update=update and scope == "full",
+        requires_mutable_task_update=capturable and update and scope == "full",
     )

@@ -27,13 +27,59 @@ from __future__ import annotations
 
 import math
 import re
-from typing import Mapping
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Protocol
 
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+
+from .contracts import EngineObserver
+from .engine_types import HbmAccountingEntry as HbmAccountingEntry
 from .memory_physics import HbmBusSpec
+
+if TYPE_CHECKING:
+    from .contracts import _SubmitObservation
+    from .engine_types import Allocation, Event, EventCallback, Resource, _PreparedTask, _Task
+
+class _HbmTaskRuntime(Protocol):
+    _active: set[int]
+    _coupled_active: int
+    _delivery_live: int
+    _fifo_live: int
+    _hbm_accounting_serviced: dict[str, float]
+    _hbm_acct_live: int
+    _hbm_bus_aliases: dict[str, HbmBusSpec]
+    _hbm_bus_epoch: int
+    _inline_blocked: int
+    _latency_active: set[int]
+    _placed_active: int
+    _sequence: int
+    _tasks: dict[int, _Task]
+    _wave_recorder: Slot[EngineObserver]
+    serviced: dict[str, float]
+
+    now: float
+
+    @property
+    def uid(self) -> str: ...
+
+    def _complete(self, task: _Task, moment: Slot[float] = EMPTY_SLOT, native: bool = False) -> None: ...
+
+    def _prepare(
+        self, name: str, work: Mapping[str, float], *, latency: float, caps: Mapping[str, float],
+        placement: Mapping[str, Sequence[int]], coupled: bool, priority: int,
+        acquire: Sequence[Allocation] = (), free: Sequence[Allocation] = (),
+        cohort_size: int = 1, cohort_widened: Sequence[str] = (),
+        cohort_members: Mapping[str, Sequence[Sequence[int]]] | Sequence[tuple[str, Sequence[Sequence[int]]]] = (),
+        latency_from_first_service: bool = False,
+    ) -> _PreparedTask: ...
+
+    def _update_task_deliveries(self, task: _Task) -> None: ...
+    def task_blocks_native(self, task: _Task) -> bool: ...
+    def task_uses_fifo(self, task: _Task) -> bool: ...
+
 
 # (base, total_bytes, rem_r_at_bind, rem_w_at_bind, orig_cap,
 #  row_r, t_r_at_bind, row_w, t_w_at_bind, dir_mode)
-HbmAccountingEntry = tuple[str, float, float, float, float | None, str, float, str, float, str]
 
 _READ_PIPE_PREFIXES = frozenset({"mte2", "mte2_aic", "mte2_aiv"})
 _WRITE_PIPE_PREFIXES = frozenset({"mte3", "fixpipe"})
@@ -124,41 +170,49 @@ def _hbm_entry_done_fraction(entry: HbmAccountingEntry, remaining: Mapping[str, 
 
 
 def _hbm_delivery_fraction(
-    task, live_remaining: Mapping[str, float] | None = None,
-) -> float | None:
+    task: _Task, live_remaining: Slot[Mapping[str, float]] = EMPTY_SLOT,
+) -> Slot[float]:
     """Return directional HBM progress fraction when the task's delivery reference is HBM-bound."""
     if not task.hbm_accounting:
-        return None
+        return EMPTY_SLOT
     ref_r = next(iter(task.demand), None)
     if ref_r is None:
-        return None
-    rem_map = task.remaining if live_remaining is None else live_remaining
+        return EMPTY_SLOT
+    rem_map = live_remaining.value_or(task.remaining)
     for entry in task.hbm_accounting:
         if ref_r == entry[5] or ref_r == entry[7]:
-            return _hbm_entry_done_fraction(entry, rem_map)
-    return None
+            return Slot.of(_hbm_entry_done_fraction(entry, rem_map))
+    return EMPTY_SLOT
+
+
+class _HbmAccountingTarget(Protocol):
+    @property
+    def serviced(self) -> dict[str, float]: ...
+
+    @property
+    def _hbm_accounting_serviced(self) -> dict[str, float]: ...
 
 
 def _sync_task_hbm_accounting(
-    engine, task, live_remaining: Mapping[str, float] | None = None,
+    engine: _HbmAccountingTarget, task: _Task, live_remaining: Slot[Mapping[str, float]] = EMPTY_SLOT,
 ) -> None:
     """Credit incremental scalar HBM bytes derived from live directional bus progress."""
     if not task.hbm_accounting:
         return
-    rem_map = task.remaining if live_remaining is None else live_remaining
+    rem_map = live_remaining.value_or(task.remaining)
     credited = task.hbm_credited
-    if credited is None:
-        credited = task.hbm_credited = {}
+    if not credited.present:
+        credited = task.hbm_credited = Slot.of({})
     acct_serviced = engine._hbm_accounting_serviced
     serviced = engine.serviced
     task_svc = task.service
     for entry in task.hbm_accounting:
         base = entry[0]
         done_since_bind = _hbm_entry_done_since_bind(rem_map, entry)
-        prev = credited.get(base, 0.0)
+        prev = credited.value.get(base, 0.0)
         delta = done_since_bind - prev
         if delta > 0.0:
-            credited[base] = done_since_bind
+            credited.value[base] = done_since_bind
             task_svc[base] = task_svc.get(base, 0.0) + delta
             serviced[base] = serviced.get(base, 0.0) + delta
             acct_serviced[base] = acct_serviced.get(base, 0.0) + delta
@@ -201,7 +255,7 @@ def _classify_hbm_split(
 
 
 def _hbm_terms_for_split(
-    bus, dir_mode: str, rem_r: float, rem_w: float,
+    bus: HbmBusSpec, dir_mode: str, rem_r: float, rem_w: float,
 ) -> tuple[float, float]:
     """Compute directional ``(t_r, t_w)`` bus times for a classified split."""
     if dir_mode in ("mixed", "mixed_coupled"):
@@ -230,7 +284,7 @@ def _hbm_terms_for_split(
 
 
 def _hbm_bus_alias_terms(
-    bus, base: str, name: str, work: Mapping[str, float], amount: float,
+    bus: HbmBusSpec, base: str, name: str, work: Mapping[str, float], amount: float,
 ) -> tuple[float, float]:
     """Resolve directional ``(row_r, row_w)`` work via ``bus.terms_for``."""
     dir_mode, rem_r, rem_w = _classify_hbm_split(base, name, work, amount)
@@ -238,14 +292,14 @@ def _hbm_bus_alias_terms(
 
 
 def _expand_hbm_bus_work(
-    aliases: Mapping[str, object], name: str,
-    work: Mapping[str, float], caps: Mapping[str, float] | None,
-) -> tuple[Mapping[str, float], Mapping[str, float] | None, tuple[HbmAccountingEntry, ...]]:
+    aliases: Mapping[str, HbmBusSpec], name: str,
+    work: Mapping[str, float], caps: Mapping[str, float],
+) -> tuple[Mapping[str, float], Mapping[str, float], tuple[HbmAccountingEntry, ...]]:
     """Route shipping scalar HBM demands onto directional bus rows preserving work order."""
     if not any(base in work and work[base] for base in aliases):
-        return work, caps, ()
+        return work, caps or {}, ()
     expanded = dict(work)
-    expanded_caps = dict(caps) if caps else None
+    expanded_caps = dict(caps or {})
     accounting: list[HbmAccountingEntry] = []
     for base, bus in aliases.items():
         amount = expanded.get(base)
@@ -261,8 +315,8 @@ def _expand_hbm_bus_work(
         if t_r <= 0.0 and t_w <= 0.0:
             continue
         expanded = _replace_keys_in_place(expanded, (base,), bus.row_r, t_r, bus.row_w, t_w)
-        orig_cap: float | None = None
-        if expanded_caps is not None and base in expanded_caps:
+        orig_cap = math.inf
+        if base in expanded_caps:
             cap_val = float(expanded_caps[base])
             if cap_val > 0.0 and math.isfinite(cap_val):
                 orig_cap = cap_val
@@ -275,7 +329,7 @@ def _expand_hbm_bus_work(
     return expanded, expanded_caps, tuple(accounting)
 
 
-def _discover_hbm_bus_aliases(resources: Mapping, aliases: dict) -> bool:
+def _discover_hbm_bus_aliases(resources: Mapping[str, Resource], aliases: dict[str, HbmBusSpec]) -> bool:
     """Register default symmetric bus aliases for pre-existing ``:r``/``:w`` rows."""
     discovered = False
     for name, res_r in resources.items():
@@ -321,10 +375,10 @@ def _is_pure_coupled_hbm_work(
     if len(coupled) != 1:
         return False
     row_r, row_w = coupled[0][5], coupled[0][7]
-    return all(k == row_r or k == row_w for k, v in work.items() if v)
+    return all(k in (row_r, row_w) for k, v in work.items() if v)
 
 
-def _task_needs_hbm_bus_split(task) -> bool:
+def _task_needs_hbm_bus_split(task: _Task) -> bool:
     """True when an uncoupled task mixes coupled 2-row HBM work with other resources."""
     if task.coupled or not task.hbm_accounting:
         return False
@@ -334,26 +388,26 @@ def _task_needs_hbm_bus_split(task) -> bool:
 
 def _snapshot_hbm_entry(
     remaining: Mapping[str, float], entry: HbmAccountingEntry,
-) -> HbmAccountingEntry | None:
+) -> Slot[HbmAccountingEntry]:
     """Re-anchor one HBM accounting entry to live remaining bytes at a split boundary."""
     base, _, _, _, orig_cap, row_r, _, row_w, _, dir_mode = entry
     cur_r, cur_w = _hbm_entry_remaining_bytes(remaining, entry)
     rem_total = cur_r + cur_w
     if rem_total <= 0.0:
-        return None
+        return EMPTY_SLOT
     new_mode = dir_mode
     if dir_mode in ("mixed", "mixed_coupled"):
         if cur_r <= 0.0:
             new_mode = "write"
         elif cur_w <= 0.0:
             new_mode = "read"
-    return (
+    return Slot.of((
         base, rem_total, cur_r, cur_w, orig_cap,
         row_r, remaining.get(row_r, 0.0), row_w, remaining.get(row_w, 0.0), new_mode,
-    )
+    ))
 
 
-def _hbm_bus_split_start_hook(_event) -> None:
+def _hbm_bus_split_start_hook(_event: Event) -> None:
     """Marker start hook keeping uncoupled 2-row HBM split tasks out of C11 adoption."""
     return None
 
@@ -370,41 +424,45 @@ def _hbm_split_child_names(name: str, remaining: Mapping[str, float], hbm_accoun
     return tuple(names)
 
 
-def _notify_split_child_admit(engine, parent_task, child_ev, placement, *, generation: int = 0) -> None:
+def _notify_split_child_admit(
+    engine: _HbmTaskRuntime, parent_task: _Task, child_ev: Event, placement: Mapping[str, tuple[int, ...]],
+    *, generation: int = 0,
+) -> None:
     """Emit ``on_admit`` for a split child using the parent's allocation generation."""
-    wave_rec = engine._wave_recorder
+    wave_rec = engine._wave_recorder.value if engine._wave_recorder.present else None
     if wave_rec is None:
         return
-    meta = parent_task.metadata
     owners = tuple(
         sorted({u for units in (placement or {}).values() for u in units})
     ) or (0,)
-    gen = int(meta["generation"]) if (meta and "generation" in meta) else int(generation)
+    gen = parent_task.admission_generation.value_or(generation)
     wave_rec.on_admit(
         child_ev.sequence, engine.now, owners=owners, generation=gen, blockers=(),
     )
 
 
-def _notify_split_child_observer(engine, parent_task, child_ev, placement, *, generation: int = 0) -> None:
+def _notify_split_child_observer(
+    engine: _HbmTaskRuntime, parent_task: _Task, child_ev: Event, placement: Mapping[str, tuple[int, ...]],
+    *, generation: int = 0,
+) -> None:
     """Register an internal split child with the live observer preserving occurrence."""
-    wave_rec = engine._wave_recorder
+    wave_rec = engine._wave_recorder.value if engine._wave_recorder.present else None
     if wave_rec is None:
         return
-    meta = parent_task.metadata
-    occ = meta.get("occurrence") if meta else None
-    op_occ = meta.get("op_occ") if meta else None
-    wave_rec.on_submit(
-        child_ev.sequence, child_ev.name,
-        aliases=(parent_task.owner,) if parent_task.owner else (),
-        predecessors=(),
-        occurrence=occ,
-        op_occ=op_occ,
-        parent_task_id=parent_task.event.sequence,
-    )
+    fields: _SubmitObservation = {
+        "aliases": (parent_task.owner,) if parent_task.owner else (),
+        "predecessors": (),
+        "parent_task_id": parent_task.event.sequence,
+    }
+    if (occ := parent_task.occurrence).present:
+        fields["occurrence"] = occ.value
+    if (op_occ := parent_task.op_occurrence).present:
+        fields["op_occ"] = op_occ.value
+    wave_rec.on_submit(child_ev.sequence, child_ev.name, **fields)
     _notify_split_child_admit(engine, parent_task, child_ev, placement, generation=generation)
 
 
-def _remaining_task_deliveries(task) -> tuple[tuple[str, float], ...]:
+def _remaining_task_deliveries(task: _Task) -> tuple[tuple[str, float], ...]:
     """Return coalesced outstanding ``(ctr_id, remaining_amount)`` pairs for ``task``."""
     if not task.deliveries:
         return ()
@@ -412,16 +470,27 @@ def _remaining_task_deliveries(task) -> tuple[tuple[str, float], ...]:
     for cid, amt in task.deliveries:
         if amt > 0.0:
             totals[cid] = totals.get(cid, 0.0) + amt
-    acc = task.delivered_acc or {}
+    acc = task.delivered_acc.value_or({})
     return tuple(
         (cid, rem_d) for cid, tot in totals.items()
         if (rem_d := tot - acc.get(cid, 0.0)) > 0.0
     )
 
 
-def _split_uncoupled_hbm_bus_task(engine, task, *, admit_gen: int = 0) -> None:
+class _SplitSettler(Protocol):
+    def __call__(self, event: Event, child: _Task, /) -> None: ...
+
+
+def _split_completion(child: _Task, settle: _SplitSettler) -> EventCallback:
+    def complete(event: Event) -> None:
+        settle(event, child)
+
+    return complete
+
+
+def _split_uncoupled_hbm_bus_task(engine: _HbmTaskRuntime, task: _Task, *, admit_gen: int = 0) -> None:
     """Isolate coupled 2-row HBM bus work into coupled child(ren) without coupling peer resources."""
-    from .engine_types import Event, _EMPTY_FROZENSET, _EMPTY_METADATA, _Task
+    from .engine_types import _EMPTY_FROZENSET, Event, _Task
     key = task.event.sequence
     if task.hbm_accounting:
         _sync_task_hbm_accounting(engine, task)
@@ -440,13 +509,12 @@ def _split_uncoupled_hbm_bus_task(engine, task, *, admit_gen: int = 0) -> None:
         coupled_rows.add(row_w)
         c_rem = {row_r: task.remaining[row_r], row_w: task.remaining[row_w]}
         snap = _snapshot_hbm_entry(task.remaining, entry)
-        parts.append((f"{task.event.name}#hbm{idx}", c_rem, True, (snap,) if snap is not None else ()))
+        parts.append((f"{task.event.name}#hbm{idx}", c_rem, True, snap.entries))
     rest_rem = {r: amt for r, amt in task.remaining.items() if r not in coupled_rows and amt > 0.0}
     if rest_rem:
         rest_acct = tuple(
-            snap for entry in task.hbm_accounting
-            if entry not in coupled_entries
-            and (snap := _snapshot_hbm_entry(task.remaining, entry)) is not None
+            snap for entry in task.hbm_accounting if entry not in coupled_entries
+            for snap in _snapshot_hbm_entry(task.remaining, entry).entries
         )
         parts.append((f"{task.event.name}#rest", rest_rem, False, rest_acct))
     if key in engine._active:
@@ -457,29 +525,32 @@ def _split_uncoupled_hbm_bus_task(engine, task, *, admit_gen: int = 0) -> None:
             engine._placed_active -= 1
     if task.hbm_accounting:
         task.hbm_accounting = ()
-        task.hbm_credited = None
+        task.hbm_credited = EMPTY_SLOT
         if engine._hbm_acct_live > 0:
             engine._hbm_acct_live -= 1
     if task.deliveries:
         task.deliveries = ()
-        task.delivered_acc = None
+        task.delivered_acc = EMPTY_SLOT
         if engine._delivery_live > 0:
             engine._delivery_live -= 1
     task.remaining.clear()
     remaining_parts = [len(parts)]
     orig_task = task
 
-    def _part_done(part_ev, part_task_ref, orig=orig_task, rem_box=remaining_parts):
+    def _part_done(part_ev: Event, part_task_ref: _Task) -> None:
+        orig, rem_box = orig_task, remaining_parts
         for rn, amt in part_task_ref.service.items():
             orig.service[rn] = orig.service.get(rn, 0.0) + amt
-        if part_task_ref.first_service is not None:
-            if orig.first_service is None or part_task_ref.first_service < orig.first_service:
-                orig.first_service = part_task_ref.first_service
+        if part_task_ref.first_service.present and (
+            not orig.first_service.present or part_task_ref.first_service.value < orig.first_service.value
+        ):
+            orig.first_service = part_task_ref.first_service
         rem_box[0] -= 1
         if rem_box[0] == 0:
+            assert part_ev.time is not None
             orig.remaining.clear()
             orig.split_children = ()
-            anchor = orig.first_service if orig.latency_from_first_service else orig.start
+            anchor = (orig.first_service.value if orig.first_service.present else None) if orig.latency_from_first_service else orig.event.started
             if orig.latency > 0.0 and anchor is not None and part_ev.time < anchor + orig.latency:
                 okey = orig.event.sequence
                 engine._active.add(okey)
@@ -487,11 +558,11 @@ def _split_uncoupled_hbm_bus_task(engine, task, *, admit_gen: int = 0) -> None:
                 if orig.placement:
                     engine._placed_active += 1
             else:
-                engine._complete(orig, moment=part_ev.time)
+                engine._complete(orig, moment=Slot.of(part_ev.time) if part_ev.time is not None else EMPTY_SLOT)
 
     pre_children = task.split_children if len(task.split_children) == len(parts) else ()
-    base_fifo = task.fifo_order[0] if task.fifo_order is not None else key
-    child_meta = dict(task.metadata) if task.metadata else _EMPTY_METADATA
+    base_fifo = task.fifo_order.value[0] if task.fifo_order.present else key
+    child_meta = task.metadata.snapshot()
     deliv_owner = next((i for i, (_, rem_d, _, _) in enumerate(parts) if ref_r in rem_d), 0)
     children: list[Event] = []
     for idx, (c_name, c_rem, c_coupled, c_acct) in enumerate(parts):
@@ -502,33 +573,33 @@ def _split_uncoupled_hbm_bus_task(engine, task, *, admit_gen: int = 0) -> None:
         c_delivs = rem_delivs if (rem_delivs and idx == deliv_owner) else ()
         if pre_children:
             c_ev = pre_children[idx]
-            c_ev.started = task.start
+            c_ev.started = task.event.started
         else:
             engine._sequence += 1
-            c_ev = Event(engine._sequence, c_name, started=task.start, runtime_uid=engine.uid)
+            c_ev = Event(engine._sequence, c_name, started=Slot.of(task.event.started) if task.event.started is not None else EMPTY_SLOT, runtime_uid=engine.uid)
         c_prep = engine._prepare(
-            c_ev.name, c_rem, latency=0.0, caps=c_caps or None,
-            placement=c_place or None, coupled=c_coupled, priority=task.priority,
+            c_ev.name, c_rem, latency=0.0, caps=c_caps,
+            placement=c_place, coupled=c_coupled, priority=task.priority,
             cohort_size=task.cohort_size,
-            cohort_widened=c_widened or None,
-            cohort_members=c_members or None,
+            cohort_widened=c_widened,
+            cohort_members=c_members,
             latency_from_first_service=task.latency_from_first_service,
         )
         c_task = _Task(
             c_ev, dict(c_rem), c_prep.demand, 0, task.release,
             0.0, c_prep.caps, (), (), task.owner, child_meta,
-            c_prep.placement, (), task.priority, c_coupled, None, None,
-            task.start, {}, False, None, 0, 0, _EMPTY_FROZENSET, None, (),
-            task.cohort_size, c_prep, None, False,
+            c_prep.placement, (), task.priority, c_coupled, EMPTY_SLOT, EMPTY_SLOT,
+            {}, False, EMPTY_SLOT, 0, 0, _EMPTY_FROZENSET, EMPTY_SLOT, (),
+            task.cohort_size, Slot.of(c_prep), EMPTY_SLOT, False,
             c_prep.cohort_widened, c_prep.cohort_members, c_delivs,
-            {} if c_delivs else None, True,
-            fifo_order=(base_fifo, idx),
+            Slot.of({}) if c_delivs else EMPTY_SLOT, True,
+            fifo_order=Slot.of((base_fifo, idx)),
             latency_from_first_service=task.latency_from_first_service,
             first_service=task.first_service,
             hbm_accounting=c_acct,
-            hbm_credited={} if c_acct else None,
+            hbm_credited=Slot.of({}) if c_acct else EMPTY_SLOT,
         )
-        c_task.callback = lambda ev, ct=c_task, fn=_part_done: fn(ev, ct)
+        c_task.callback = Slot.of(_split_completion(c_task, _part_done))
         engine._tasks[c_ev.sequence] = c_task
         children.append(c_ev)
         if pre_children:
@@ -551,31 +622,31 @@ def _split_uncoupled_hbm_bus_task(engine, task, *, admit_gen: int = 0) -> None:
     task.split_children = tuple(children)
 
 
-def _promote_or_queue_hbm_split(engine, seq: int, task, to_split: list) -> None:
+def _promote_or_queue_hbm_split(engine: _HbmTaskRuntime, seq: int, task: _Task, to_split: list[_Task]) -> None:
     """Promote a pure 2-row HBM task to coupled or schedule a multi-resource split."""
     if task.coupled or not task.hbm_accounting:
         return
     if _is_pure_coupled_hbm_work(task.remaining, task.hbm_accounting):
         task.coupled = True
-        if engine is not None and seq in engine._active:
+        if seq in engine._active:
             engine._coupled_active += 1
     elif _task_needs_hbm_bus_split(task):
-        if engine is not None and seq in engine._active:
+        if seq in engine._active:
             to_split.append(task)
-        elif task.start_callback is None:
-            had_block = engine.task_blocks_native(task) if engine is not None else True
-            task.start_callback = _hbm_bus_split_start_hook
-            if engine is not None and not had_block:
+        elif not task.start_callback.present:
+            had_block = engine.task_blocks_native(task)
+            task.start_callback = Slot.of(_hbm_bus_split_start_hook)
+            if not had_block:
                 engine._inline_blocked += 1
 
 
 def _retrofit_hbm_bus_tasks(
-    tasks: Mapping, native_slots: Mapping, base: str, bus, *,
-    engine=None, replacing: bool = False, include_native: bool = False,
+    tasks: Mapping[int, _Task], native_slots: Mapping[int, int], base: str, bus: HbmBusSpec, *,
+    engine: _HbmTaskRuntime, replacing: bool = False, include_native: bool = False,
 ) -> bool:
     """Bind already-submitted shipping HBM tasks onto ``bus`` directional rows."""
     deferred = False
-    to_split: list = []
+    to_split: list[_Task] = []
     for seq, task in list(tasks.items()):
         rem = task.remaining.get(base, 0.0)
         acct_entry = next((item for item in task.hbm_accounting if item[0] == base), None)
@@ -593,7 +664,7 @@ def _retrofit_hbm_bus_tasks(
             t_r, t_w = _hbm_terms_for_split(bus, dir_mode, rem_r, rem_w)
             task.demand = _replace_keys_in_place(task.demand, (base,), bus.row_r, t_r, bus.row_w, t_w)
             task.remaining = _replace_keys_in_place(task.remaining, (base,), bus.row_r, t_r, bus.row_w, t_w)
-            orig_cap: float | None = None
+            orig_cap = math.inf
             if base in task.caps:
                 cap_val = float(task.caps[base])
                 new_caps = {k: v for k, v in task.caps.items() if k not in (base, bus.row_r, bus.row_w)}
@@ -609,13 +680,13 @@ def _retrofit_hbm_bus_tasks(
                 *other_acct,
                 (base, total_b, rem_r, rem_w, orig_cap, bus.row_r, t_r, bus.row_w, t_w, dir_mode),
             )
-            if task.hbm_credited is None:
-                task.hbm_credited = {base: 0.0}
+            if not task.hbm_credited.present:
+                task.hbm_credited = Slot.of({base: 0.0})
             else:
-                task.hbm_credited[base] = 0.0
-            if engine is not None and not had_acct:
+                task.hbm_credited.value[base] = 0.0
+            if not had_acct:
                 engine._hbm_acct_live += 1
-            task.prepared = None
+            task.prepared = EMPTY_SLOT
             _promote_or_queue_hbm_split(engine, seq, task, to_split)
         elif replacing and acct_entry is not None:
             if not include_native and seq in native_slots:
@@ -630,8 +701,7 @@ def _retrofit_hbm_bus_tasks(
                     and check_mode == dir_mode
                     and _hbm_terms_for_split(bus, check_mode, rem_r_bind, rem_w_bind) == (t_r_bind, t_w_bind)):
                 continue
-            if engine is not None:
-                _sync_task_hbm_accounting(engine, task)
+            _sync_task_hbm_accounting(engine, task)
             cur_r, cur_w = _hbm_entry_remaining_bytes(task.remaining, acct_entry)
             rem_now = cur_r + cur_w
             if rem_now <= 0.0:
@@ -651,7 +721,7 @@ def _retrofit_hbm_bus_tasks(
             task.remaining = _replace_keys_in_place(
                 task.remaining, (base, old_r, old_w), bus.row_r, t_r, bus.row_w, t_w,
             )
-            if orig_cap is not None and rem_now > 0.0:
+            if math.isfinite(orig_cap):
                 new_caps = {
                     k: v for k, v in task.caps.items()
                     if k not in (base, old_r, old_w, bus.row_r, bus.row_w)
@@ -666,15 +736,15 @@ def _retrofit_hbm_bus_tasks(
                 *other_acct,
                 (base, total_b, cur_r, cur_w, orig_cap, bus.row_r, t_r, bus.row_w, t_w, new_mode),
             )
-            if task.hbm_credited is None:
-                task.hbm_credited = {base: 0.0}
+            if not task.hbm_credited.present:
+                task.hbm_credited = Slot.of({base: 0.0})
             else:
-                task.hbm_credited[base] = 0.0
-            task.prepared = None
+                task.hbm_credited.value[base] = 0.0
+            task.prepared = EMPTY_SLOT
             if (task.coupled and task.is_split_child and new_mode == "mixed"
                     and set(task.remaining).issubset({bus.row_r, bus.row_w})):
                 task.coupled = False
-                if engine is not None and seq in engine._active:
+                if seq in engine._active:
                     engine._coupled_active -= 1
             else:
                 _promote_or_queue_hbm_split(engine, seq, task, to_split)
@@ -684,7 +754,7 @@ def _retrofit_hbm_bus_tasks(
 
 
 def _partition_hbm_accounting_for_split(
-    task, cohort: int,
+    task: _Task, cohort: int,
 ) -> tuple[HbmAccountingEntry, ...]:
     """Split a live parent task's outstanding HBM accounting evenly across ``cohort`` children."""
     if not task.hbm_accounting or cohort <= 1:
@@ -705,7 +775,7 @@ def _partition_hbm_accounting_for_split(
         child_r = cur_r / cohort
         child_w = cur_w / cohort
         child_tot = rem_total / cohort
-        child_cap = (orig_cap / cohort) if orig_cap is not None else None
+        child_cap = orig_cap / cohort
         child_tr = task.remaining.get(row_r, 0.0) / cohort
         child_tw = task.remaining.get(row_w, 0.0) / cohort
         child_entries.append((
@@ -715,7 +785,7 @@ def _partition_hbm_accounting_for_split(
     return tuple(child_entries)
 
 
-def _refresh_prepared_for_hbm_bus(engine, prepared, name: str):
+def _refresh_prepared_for_hbm_bus(engine: _HbmTaskRuntime, prepared: _PreparedTask, name: str) -> _PreparedTask:
     """Re-prepare cached shipping tasks whenever HBM directional bindings changed."""
     aliases = engine._hbm_bus_aliases
     if not aliases or prepared.hbm_bus_epoch == engine._hbm_bus_epoch:
@@ -751,27 +821,28 @@ def _refresh_prepared_for_hbm_bus(engine, prepared, name: str):
             raw_demand[b] = amt
     raw_caps = {k: v for k, v in prepared.caps.items() if k not in drop} if prepared.caps else {}
     for base, (_, cap) in acct_map.items():
-        if cap is not None:
+        if math.isfinite(cap):
             raw_caps[base] = cap
+    cohort_members = dict(prepared.cohort_members)
     return engine._prepare(
         name, raw_demand,
         latency=prepared.latency,
-        caps=raw_caps or None,
+        caps=raw_caps,
         acquire=prepared.acquire,
         free=prepared.free,
-        placement=prepared.placement or None,
+        placement=prepared.placement,
         coupled=prepared.coupled,
         priority=prepared.priority,
         cohort_size=prepared.cohort_size,
-        cohort_widened=prepared.cohort_widened or None,
-        cohort_members=dict(prepared.cohort_members) if prepared.cohort_members else None,
+        cohort_widened=prepared.cohort_widened,
+        cohort_members=cohort_members,
         latency_from_first_service=prepared.latency_from_first_service,
     )
 
 
-def _execute_asymmetric_cohort_splits(engine, to_split: list[int]) -> bool:
+def _execute_asymmetric_cohort_splits(engine: _HbmTaskRuntime, to_split: list[int]) -> bool:
     """Decompose active cohort tasks into per-member tasks preserving live accounting."""
-    from .engine_types import Event, _EMPTY_FROZENSET, _EMPTY_METADATA, _Task
+    from .engine_types import _EMPTY_FROZENSET, Event, _Task
     tasks = engine._tasks
     active = engine._active
     for key in to_split:
@@ -788,12 +859,12 @@ def _execute_asymmetric_cohort_splits(engine, to_split: list[int]) -> bool:
         )
         if task.hbm_accounting:
             task.hbm_accounting = ()
-            task.hbm_credited = None
+            task.hbm_credited = EMPTY_SLOT
             if engine._hbm_acct_live > 0:
                 engine._hbm_acct_live -= 1
         if task.deliveries:
             task.deliveries = ()
-            task.delivered_acc = None
+            task.delivered_acc = EMPTY_SLOT
             if engine._delivery_live > 0:
                 engine._delivery_live -= 1
         active.discard(key)
@@ -806,17 +877,21 @@ def _execute_asymmetric_cohort_splits(engine, to_split: list[int]) -> bool:
         remaining_members = [cohort]
         orig_task = task
 
-        def _member_done(member_ev, m_task_ref, orig=orig_task, rem_box=remaining_members):
+        def _member_done(
+            member_ev: Event, m_task_ref: _Task, orig: _Task = orig_task,
+            rem_box: list[int] = remaining_members,
+        ) -> None:
             for rn, amt in m_task_ref.service.items():
                 orig.service[rn] = orig.service.get(rn, 0.0) + amt
             rem_box[0] -= 1
             if rem_box[0] == 0:
                 orig.remaining.clear()
                 orig.split_children = ()
-                engine._complete(orig, moment=member_ev.time)
+                assert member_ev.time is not None
+                engine._complete(orig, moment=Slot.of(member_ev.time) if member_ev.time is not None else EMPTY_SLOT)
 
-        base_fifo = task.fifo_order[0] if task.fifo_order is not None else key
-        child_meta = dict(task.metadata) if task.metadata else _EMPTY_METADATA
+        base_fifo = task.fifo_order.value[0] if task.fifo_order.present else key
+        child_meta = task.metadata.snapshot()
         children: list[Event] = []
         for idx in range(cohort):
             m_rem = {r: amt / cohort for r, amt in task.remaining.items()}
@@ -827,7 +902,7 @@ def _execute_asymmetric_cohort_splits(engine, to_split: list[int]) -> bool:
             }
             engine._sequence += 1
             m_ev = Event(engine._sequence, f"{task.event.name}#member{idx}",
-                         started=task.start, runtime_uid=engine.uid)
+                         started=Slot.of(task.event.started) if task.event.started is not None else EMPTY_SLOT, runtime_uid=engine.uid)
             m_prep = engine._prepare(
                 m_ev.name, m_rem, latency=task.latency, caps=m_caps,
                 placement=m_place, coupled=task.coupled, priority=task.priority,
@@ -837,17 +912,17 @@ def _execute_asymmetric_cohort_splits(engine, to_split: list[int]) -> bool:
             m_task = _Task(
                 m_ev, dict(m_rem), m_prep.demand, 0, task.release,
                 task.latency, m_prep.caps, (), (), task.owner, child_meta,
-                m_prep.placement, (), task.priority, task.coupled, None, None,
-                task.start, {}, False, None, 0, 0, _EMPTY_FROZENSET, None, (),
-                1, m_prep, None, False, (), (), child_delivs,
-                {} if child_delivs else None, True,
-                fifo_order=(base_fifo, idx),
+                m_prep.placement, (), task.priority, task.coupled, EMPTY_SLOT, EMPTY_SLOT,
+                {}, False, EMPTY_SLOT, 0, 0, _EMPTY_FROZENSET, EMPTY_SLOT, (),
+                1, Slot.of(m_prep), EMPTY_SLOT, False, (), (), child_delivs,
+                Slot.of({}) if child_delivs else EMPTY_SLOT, True,
+                fifo_order=Slot.of((base_fifo, idx)),
                 latency_from_first_service=task.latency_from_first_service,
                 first_service=task.first_service,
                 hbm_accounting=m_acct,
-                hbm_credited={} if m_acct else None,
+                hbm_credited=Slot.of({}) if m_acct else EMPTY_SLOT,
             )
-            m_task.callback = lambda ev, mt=m_task, fn=_member_done: fn(ev, mt)
+            m_task.callback = Slot.of(_split_completion(m_task, _member_done))
             tasks[m_ev.sequence] = m_task
             children.append(m_ev)
             _notify_split_child_observer(engine, task, m_ev, m_prep.placement)

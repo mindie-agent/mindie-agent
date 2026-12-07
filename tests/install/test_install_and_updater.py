@@ -17,16 +17,17 @@ import base64
 import hashlib
 import json
 import os
+import shlex
 import stat
 import sys
+import sysconfig
 import tarfile
 import time
 import zipfile
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
 
 import pytest
+from mindie_agent.cli.main import main as cli_main
 from mindie_agent.core.consent import ConsentTier, read_consent, write_consent
 from mindie_agent.core.locks import FileLock, is_generation_in_use
 from mindie_agent.core.outcome import (
@@ -37,19 +38,18 @@ from mindie_agent.core.outcome import (
     OutcomeState,
     PreconditionError,
 )
-from mindie_agent.core.platform import PlatformKind, resolve_config_home, resolve_data_home
+from mindie_agent.core.platform import (
+    PlatformKind,
+    current_platform,
+    is_wsl_drvfs,
+    resolve_config_home,
+    resolve_data_home,
+)
 from mindie_agent.core.process import ProcessSpec, SpawnSpec, run_owned, spawn_owned
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
 from mindie_agent.install import channel, doctor, hosts, installer, shim, updater
 from mindie_agent.install import cli as install_cli
-from mindie_agent.install.api import (
-    ALL_HOST_IDS,
-    HostDetection,
-    HostHealthItem,
-    HostId,
-    HostInstallPlan,
-    HostInstallReceipt,
-)
+from mindie_agent.install.api import ALL_HOST_IDS, HostId
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INSTALL_SCRIPT = REPO_ROOT / "scripts" / "install.py"
@@ -67,6 +67,7 @@ def _build_synthetic_wheel(
     omit_kb_tools: bool = False,
     use_content_length: bool = False,
     mcp_prelude: str = "",
+    bundled_corpora: bool | str = False,
 ) -> Path:
     """Build a genuine PEP 427 pure-Python `mindie_agent` wheel for real `.venv` testing."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -140,6 +141,12 @@ def _build_synthetic_wheel(
     }
     if inject_torch_npu:
         files["torch_npu.py"] = b'"""Fixture module for the candidate import-purity check."""\n'
+    if bundled_corpora == "targz":
+        files["mindie_agent/_bundled/corpora.tar.gz"] = b"synthetic-targz"
+    elif bundled_corpora:
+        prefix = "mindie_agent/knowledge/_bundled/corpora"
+        files[f"{prefix}/corpus-manifest.json"] = (REPO_ROOT / "corpora/corpus-manifest.json").read_bytes()
+        files[f"{prefix}/nodes/unit.md"] = b"# Bundled test unit\n"
 
     record_lines: list[str] = []
     with zipfile.ZipFile(wheel_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -199,80 +206,135 @@ def _valid_channel_payload(
     }
 
 
-@dataclass
-class _StubHostDriver:
-    """Test HostInstaller driver adhering strictly to `install.api.HostInstaller`."""
+_HOST_CONFIG_VARS: dict[HostId, str] = {
+    "codex": "CODEX_HOME",
+    "cc": "CLAUDE_CONFIG_DIR",
+    "agy": "AGY_CONFIG_DIR",
+    "dsh": "DSH_HOME",
+    "kimi": "KIMI_CODE_HOME",
+    "wb": "WORKBUDDY_HOME",
+    "oc": "OPENCODE_CONFIG_DIR",
+    "omp": "OMP_HOME",
+}
 
-    host_id: HostId
-    installed: bool
-    config_dir: Path
-    hooks_count: int = 0
-    health_status: Literal["healthy", "not_installed", "misconfigured", "stale_pointer"] = "healthy"
-    applied_plans: list[HostInstallPlan] = None  # type: ignore[assignment]
 
-    def __post_init__(self) -> None:
-        if self.applied_plans is None:
-            self.applied_plans = []
+def _host_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host_id: HostId) -> Path:
+    home = tmp_path / host_id
+    monkeypatch.setenv(_HOST_CONFIG_VARS[host_id], str(home))
+    return home
 
-    def detect(self) -> HostDetection:
-        return HostDetection(
-            host_id=self.host_id,
-            installed=self.installed,
-            binary_path=(self.config_dir / self.host_id) if self.installed else None,
-            config_dir=self.config_dir if self.installed else None,
-            detected_version="1.2.3" if self.installed else None,
+
+def _host_bin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", str(bin_dir))
+    return bin_dir
+
+
+def _host_command(bin_dir: Path, name: str, body: str) -> Path:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script = bin_dir / f"{name}_cli.py"
+    script.write_text(body, encoding="utf-8", newline="\n")
+    if sys.platform == "win32":
+        command = bin_dir / f"{name}.cmd"
+        command.write_text(
+            f'@"{sys.executable}" -B -X utf8 "%~dp0{script.name}" %*\r\n',
+            encoding="utf-8", newline="",
         )
-
-    def plan(
-        self,
-        detection: HostDetection,
-        *,
-        shim_path: Path,
-        signed_python: Path,
-        surface: Literal["all", "remote", "kb"] = "all",
-    ) -> HostInstallPlan:
-        cmd = shim.build_host_mcp_command(
-            self.host_id,
-            shim_path=shim_path,
-            signed_python=signed_python,
-            surface=surface,
+    else:
+        command = bin_dir / name
+        command.write_text(
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -B {shlex.quote(str(script))} "$@"\n',
+            encoding="utf-8",
         )
-        target = self.config_dir / f"{self.host_id}_mcp.json"
-        return HostInstallPlan(
-            host_id=self.host_id,
-            target_paths=(target,),
-            mcp_command=cmd,
-            hooks_count=self.hooks_count,
-            skill_path=self.config_dir / "SKILL.md",
-            actions=(f"write_mcp_config:{target}",),
-        )
-
-    def apply(self, plan: HostInstallPlan, *, deadline: Deadline) -> HostInstallReceipt:
-        assert not deadline.is_expired()
-        self.applied_plans.append(plan)
-        target = plan.target_paths[0]
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps({"command": list(plan.mcp_command)}), encoding="utf-8")
-        return HostInstallReceipt(
-            host_id=self.host_id,
-            outcome=OutcomeState.SUCCEEDED,
-            written_paths=(target,),
-            verified=True,
-            message=f"Configured {self.host_id}",
-        )
-
-    def verify_readonly(self, detection: HostDetection) -> HostHealthItem:
-        return HostHealthItem(
-            host_id=self.host_id,
-            status=self.health_status,
-            details=f"status={self.health_status}",
-            remediation="Re-run install" if self.health_status != "healthy" else None,
-        )
+        command.chmod(0o755)
+    return command
 
 
 # ---------------------------------------------------------------------------
 # 1. Shim tests (<50L, POSIX execv + .inuse lease, Win11 SAC wrapper, fallback)
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.tier1
+def test_offline_update_of_identical_wheels_keeps_the_generation(tmp_path: Path) -> None:
+    data = resolve_data_home()
+    wheelhouse = tmp_path / "wheelhouse"
+    _build_synthetic_wheel(wheelhouse, "0.2.0")
+    archive = tmp_path / "mindie-agent-0.2.0-wheelhouse.tar.gz"
+    _pack_wheelhouse_tar(wheelhouse, archive)
+    initial = updater.apply_update(data_home=data, wheelhouse_dir=wheelhouse, no_uv=True)
+    assert initial.outcome is OutcomeState.SUCCEEDED
+    assert initial.channel_revision == 1
+    pointers = data / "runtime" / "pointers.json"
+    before = pointers.read_bytes()
+    for source in (archive, wheelhouse):
+        result = updater.apply_update(
+            data_home=data, wheelhouse_dir=source, airgap=True, no_uv=True, skip_corpora=True,
+        )
+        assert result.exit_code == ExitCode.OK
+        assert result.slot_id == initial.slot_id
+        assert result.channel_revision == initial.channel_revision
+        assert result.previous_slot_id is None
+        assert pointers.read_bytes() == before
+        assert [path.name for path in (pointers.parent / "runtimes").iterdir()] == [initial.slot_id]
+
+
+@pytest.mark.tier1
+def test_host_all_skips_missing_omp_but_explicit_omp_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _host_bin(tmp_path, monkeypatch)
+    for host_id in ALL_HOST_IDS:
+        if host_id != "omp":
+            _host_home(tmp_path, monkeypatch, host_id).mkdir()
+    wheelhouse = tmp_path / "wheelhouse"
+    _build_synthetic_wheel(wheelhouse, "0.2.0")
+    result = installer.install_mindie_agent(
+        installer.InstallOptions(hosts=("all",), wheelhouse_dir=wheelhouse, no_uv=True, skip_corpora=True),
+    )
+    assert result.exit_code == ExitCode.OK
+    assert [(entry["host_id"], entry["outcome"]) for entry in result.to_dict()["host_receipts"]] == [
+        (host_id, "skipped" if host_id in ("cc", "omp") else "succeeded") for host_id in ALL_HOST_IDS
+    ]
+    omp = result.host_receipts[-1]
+    assert omp.skipped is True
+    assert omp.written_paths == ()
+    assert omp.verified is False
+    assert "omp binary not found" in omp.message
+
+    explicit, = installer.apply_hosts_only(hosts=("omp",))
+    assert explicit.outcome is OutcomeState.FAILED
+    assert explicit.skipped is False
+
+
+@pytest.mark.tier1
+@pytest.mark.parametrize("diagnostics_home", ["external", "inside-data", "default"])
+def test_cli_full_purge_removes_diagnostics_without_recreating_trace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], diagnostics_home: str,
+) -> None:
+    data = resolve_data_home()
+    diagnostics = tmp_path / "diagnostics" if diagnostics_home == "external" else data / "diagnostics"
+    if diagnostics_home == "default":
+        monkeypatch.delenv("MINDIE_DIAGNOSTICS_ROOT")
+    else:
+        monkeypatch.setenv("MINDIE_DIAGNOSTICS_ROOT", str(diagnostics))
+    shim.write_shim_and_wrapper(data_home=data)
+    trace = diagnostics / "logs" / "trace"
+    trace.mkdir(parents=True)
+    (trace / ".ring.lock").write_text("", encoding="utf-8")
+    (trace / "trace-0.jsonl").write_text('{"command_or_tool":"install"}\n', encoding="utf-8")
+    args = ["uninstall", "--host", "all", "--purge-data", "--json"]
+    assert cli_main([*args, "--dry-run"]) == ExitCode.OK
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["removed_paths"].count(str(diagnostics)) == 1
+    assert (trace / "trace-0.jsonl").is_file()
+
+    assert cli_main(args) == ExitCode.OK
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["removed_paths"].count(str(diagnostics)) == 1
+    assert not diagnostics.exists()
+    assert not data.exists()
 
 
 @pytest.mark.tier0
@@ -320,7 +382,7 @@ def test_shim_template_under_50_lines_and_wrappers(tmp_path: Path) -> None:
         surface="kb",
         platform_kind=PlatformKind.DARWIN,
     )
-    assert posix_mcp == ("/usr/bin/python3", "-B", "-X", "utf8", str(s_path), "mcp", "serve", "--host", "codex", "--surface", "kb")
+    assert posix_mcp == (str(Path("/usr/bin/python3")), "-B", "-X", "utf8", str(s_path), "mcp", "serve", "--host", "codex", "--surface", "kb")
 
     with pytest.raises(PreconditionError) as exc_info:
         shim.build_host_mcp_command(
@@ -351,11 +413,25 @@ def test_shim_execv_inuse_lease_and_broken_current_fallback(tmp_path: Path) -> N
     assert res2.outcome is OutcomeState.SUCCEEDED
     assert res2.slot_id is not None and res2.previous_slot_id == res1.slot_id
 
-    shim_file = shim.shim_path_for(data_home)
+    if os.name != "nt":
+        # The POSIX wrapper can launch the slot's Python when the bootstrap Python is removed.
+        installer_python = tmp_path / "installer-python"
+        installer_python.symlink_to(sys.executable)
+        shim.write_shim_and_wrapper(data_home=data_home, signed_python=installer_python)
+        installer_python.unlink()
+
     ver = shim.verify_shim_readonly(data_home=data_home)
     assert ver.ok and ver.matches_template and ver.line_count < 50
 
-    shim_command = (sys.executable, "-B", "-X", "utf8", str(shim_file))
+    shim_command = (str(shim.cli_wrapper_path_for(data_home)),)
+    alias = shim.cli_alias_wrapper_path_for(data_home)
+    no_system_python = (("PATH", str(tmp_path / "empty-path")),)
+    alias_proc = run_owned(ProcessSpec(
+        (str(alias), "--version"), Deadline.from_timeout(5),
+        env_unset=("PYTHONPATH",), env_overrides=no_system_python,
+    ))
+    assert alias_proc.exit_code == 0, alias_proc.stderr
+    assert alias_proc.stdout.splitlines() == [b"mindie-agent 0.2.1"]
 
     # 1. Normal execution routes to current (0.2.1) with zero stderr noise.
     proc = run_owned(ProcessSpec(
@@ -380,7 +456,8 @@ def test_shim_execv_inuse_lease_and_broken_current_fallback(tmp_path: Path) -> N
     cur_py = updater.slot_python_path(slot2_dir)
     cur_py.unlink()
     fb_proc = run_owned(ProcessSpec(
-        (*shim_command, "--version"), Deadline.from_timeout(5), env_unset=("PYTHONPATH",),
+        (*shim_command, "--version"), Deadline.from_timeout(5),
+        env_unset=("PYTHONPATH",), env_overrides=no_system_python,
     ))
     assert fb_proc.exit_code == 0
     assert fb_proc.stdout.splitlines() == [b"mindie-agent 0.2.0"]
@@ -402,6 +479,17 @@ def test_shim_execv_inuse_lease_and_broken_current_fallback(tmp_path: Path) -> N
     assert dead_err["schema"] == "mindie-startup-error/1"
     assert dead_err["error_code"] == "RUNTIME_MISSING"
     assert dead_err["reportable"] is False
+
+    for slot_dir in (slot1_dir, slot2_dir):
+        damaged_python = updater.slot_python_path(slot_dir)
+        if os.name == "nt":
+            damaged_python.touch()
+        else:
+            damaged_python.write_bytes(b"#!/bin/sh\nexit 99\n")
+            damaged_python.chmod(0o755)
+    damaged = run_owned(ProcessSpec((*shim_command, "--version"), Deadline.from_timeout(5)))
+    assert damaged.exit_code == ExitCode.PRECONDITION_DENIED
+    assert json.loads(damaged.stderr)["schema"] == "mindie-startup-error/1"
 
     # 5. Corrupt pointers.json -> exit 10 with CONFIG_CORRUPT.
     pointers_file = data_home / "runtime" / "pointers.json"
@@ -652,6 +740,7 @@ def test_updater_n_n1_n2_atomic_switch_inuse_gc_and_rollback(tmp_path: Path) -> 
     )) as session_a:
         assert session_a.stdout is not None and session_a.stdin is not None
         assert session_a.stdout.readline().strip() == b"READY"
+        assert is_generation_in_use(data_home / "runtime" / "runtimes" / slot_n)
 
         # Upgrade n -> n+1 (0.2.1)
         r1 = updater.apply_update(data_home=data_home, wheelhouse_dir=wh1, channel_revision=2)
@@ -731,10 +820,7 @@ def test_updater_probe_rejects_broken_candidate_without_touching_pointers(tmp_pa
 
 
 @pytest.mark.tier1
-def test_updater_lock_contention_24h_cache_backoff_and_drvfs_guard(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_updater_lock_contention_24h_cache_and_backoff(tmp_path: Path) -> None:
     data_home = resolve_data_home()
     cache_home = data_home / "cache"
     update_lock = data_home / "runtime" / "update.lock"
@@ -745,6 +831,16 @@ def test_updater_lock_contention_24h_cache_backoff_and_drvfs_guard(
             updater.apply_update(data_home=data_home, wheelhouse_dir=tmp_path)
         assert exc_lock.value.exit_code == ExitCode.LOCK_DEFERRED
         assert exc_lock.value.reportable is False
+        deferred = run_owned(ProcessSpec(
+            (sys.executable, "-B", "-m", "mindie_agent", "update", "apply",
+             "--data-home", str(data_home), "--json"),
+            Deadline.from_timeout(10),
+        ))
+        assert deferred.exit_code == ExitCode.LOCK_DEFERRED
+        deferred_payload = json.loads(deferred.stdout)
+        assert (deferred_payload["outcome"], deferred_payload["error_code"], deferred_payload["reportable"]) == (
+            "deferred", "LOCK_DEFERRED", False,
+        )
     assert update_lock.exists()  # Never unlink lock files!
 
     # Exponential backoff: 1h -> 2h -> 4h -> 6h -> 6h cap.
@@ -809,11 +905,39 @@ def test_updater_lock_contention_24h_cache_backoff_and_drvfs_guard(
     assert chk_fail.state.consecutive_failures == 1
     assert chk_fail.state.next_retry_after_epoch == pytest.approx(t0 + 26 * 3600.0)
 
-    # WSL2 DrvFS guard blocks writable update with exit 10.
-    monkeypatch.setattr(updater, "is_wsl_drvfs", lambda _p: True)
-    with pytest.raises(DrvFSUnsupportedError) as exc_drvfs:
-        updater.apply_update(data_home=data_home, wheelhouse_dir=tmp_path)
-    assert exc_drvfs.value.exit_code == ExitCode.PRECONDITION_DENIED
+@pytest.mark.tier0
+def test_drvfs_mount_classification_and_install_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data = tmp_path / "data"
+    if os.name != "nt":
+        mountinfo = tmp_path / "mountinfo"
+        mountinfo.write_text(
+            "40 31 0:32 / / rw - ext4 /dev/root rw\n"
+            "41 40 0:33 / /mnt/c rw - 9p C: rw\n",
+            encoding="utf-8",
+        )
+        with monkeypatch.context() as wsl_env:
+            wsl_env.setenv("WSL_DISTRO_NAME", "MindIE-Test")
+            assert is_wsl_drvfs("/mnt/c/example", mountinfo_path=mountinfo)
+            assert not is_wsl_drvfs("/mnt/case", mountinfo_path=mountinfo)
+
+    native = doctor.run_doctor_checks(data_home=data, host_installers={})
+    assert next(check for check in native.checks if check.name == "drvfs").status == "ok"
+    assert not data.exists()
+
+    windows_drive = Path("/mnt/c")
+    if current_platform() is PlatformKind.WSL2 and windows_drive.is_dir() and is_wsl_drvfs(windows_drive):
+        # The guard runs before touching the supplied path.
+        drvfs_data = windows_drive / f"mindie-test-{tmp_path.parent.name}-{tmp_path.name}"
+        assert not drvfs_data.exists()
+        with pytest.raises(DrvFSUnsupportedError) as exc:
+            updater.apply_update(data_home=drvfs_data, wheelhouse_dir=tmp_path)
+        assert exc.value.exit_code == ExitCode.PRECONDITION_DENIED
+        report = doctor.run_doctor_checks(data_home=drvfs_data, host_installers={})
+        assert report.exit_code == ExitCode.PRECONDITION_DENIED
+        assert next(check for check in report.checks if check.name == "drvfs").error_code == "DRVFS_UNSUPPORTED"
+        assert not drvfs_data.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -822,21 +946,25 @@ def test_updater_lock_contention_24h_cache_backoff_and_drvfs_guard(
 
 
 @pytest.mark.tier1
-def test_dry_run_under_30ms_and_zero_disk_writes(tmp_path: Path) -> None:
+def test_dry_run_under_30ms_and_zero_disk_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     data_home = resolve_data_home()
     config_home = resolve_config_home()
     assert not data_home.exists()
     assert not config_home.exists()
 
-    # 1. Library plan_install with injected HostInstaller drivers: <30ms & 0 disk writes.
-    drv_codex = _StubHostDriver("codex", True, tmp_path / "host_codex", hooks_count=1)
-    drv_omp = _StubHostDriver("omp", True, tmp_path / "host_omp", hooks_count=0)
-    drv_cc = _StubHostDriver("cc", False, tmp_path / "host_cc", hooks_count=0)
+    # Auto-selection discovers hosts through their executable paths.
+    bin_dir = _host_bin(tmp_path, monkeypatch)
+    for name in ("codex", "omp"):
+        _host_command(bin_dir, name, "raise SystemExit(99)\n")
+    binaries = sorted(bin_dir.iterdir())
+    codex_home = _host_home(tmp_path, monkeypatch, "codex")
+    omp_home = _host_home(tmp_path, monkeypatch, "omp")
 
     t0 = time.perf_counter()
     receipt = installer.install_mindie_agent(
         installer.InstallOptions(hosts=("auto",), dry_run=True),
-        host_installers=[drv_codex, drv_omp, drv_cc],
     )
     lib_elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert receipt.outcome is OutcomeState.SUCCEEDED
@@ -848,10 +976,9 @@ def test_dry_run_under_30ms_and_zero_disk_writes(tmp_path: Path) -> None:
     assert lib_elapsed_ms < 30.0, f"plan_install took {lib_elapsed_ms:.2f}ms (>=30ms)"
     assert not data_home.exists()
     assert not config_home.exists()
-    assert not (tmp_path / "host_codex").exists()
-    assert not (tmp_path / "host_omp").exists()
+    assert not codex_home.exists() and not omp_home.exists()
 
-    # 2. Standalone cold subprocess `scripts/install.py --dry-run` & `--dry`: <30ms median & 0 writes.
+    # Standalone cold subprocess: <30ms of planning and zero writes for both flags.
     timings_ms: list[float] = []
     last_payload: dict[str, object] = {}
     for flag in ("--dry-run", "--dry", "--dry-run"):
@@ -875,10 +1002,34 @@ def test_dry_run_under_30ms_and_zero_disk_writes(tmp_path: Path) -> None:
     assert median_ms < 100.0  # generous ceiling for cold OS process spawn; internal <30ms asserted above
     assert not data_home.exists()
     assert not config_home.exists()
+    assert not codex_home.exists() and not omp_home.exists()
+    assert sorted(bin_dir.iterdir()) == binaries
 
 
 @pytest.mark.tier1
-def test_installer_offline_wheelhouse_hosts_privacy_and_receipt_honesty(tmp_path: Path) -> None:
+@pytest.mark.parametrize("bundled_corpora", [False, True, "targz"])
+def test_install_wheelhouse_warns_only_without_bundled_corpora(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], bundled_corpora: bool | str,
+) -> None:
+    wheelhouse = tmp_path / "wheelhouse"
+    _build_synthetic_wheel(wheelhouse, "0.2.0", bundled_corpora=bundled_corpora)
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.delenv("_MINDIE_NO_CORPORA_WARNED", raising=False)
+
+    code = cli_main([
+        "install", "--wheelhouse", str(wheelhouse), "--host", "codex", "--no-uv", "--non-interactive", "--json",
+        "--data-home", str(tmp_path / "data"), "--config-home", str(tmp_path / "config"),
+    ])
+    output = capsys.readouterr()
+    assert code == ExitCode.OK, output
+    assert ("0 KB units installed" in output.err) is (not bundled_corpora)
+
+
+@pytest.mark.tier1
+def test_installer_offline_wheelhouse_hosts_privacy_and_receipt_honesty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     config_home = resolve_config_home()
     config_home.mkdir(parents=True, exist_ok=True)
     saved_cfg = config_home / "config.json"
@@ -890,27 +1041,48 @@ def test_installer_offline_wheelhouse_hosts_privacy_and_receipt_honesty(tmp_path
     wh_dir = tmp_path / "offline_wh"
     _build_synthetic_wheel(wh_dir, "0.2.0")
 
-    drv_codex = _StubHostDriver("codex", True, tmp_path / "cfg_codex", hooks_count=1)
-    drv_omp = _StubHostDriver("omp", True, tmp_path / "cfg_omp", hooks_count=0)
+    _host_home(tmp_path, monkeypatch, "codex")
+    _host_home(tmp_path, monkeypatch, "omp")
+    _host_command(_host_bin(tmp_path, monkeypatch), "omp", """
+import json
+import os
+import sys
+from pathlib import Path
 
-    def _failing_receipt_writer(_path: Path, _payload: dict[str, object]) -> None:
-        raise PermissionError("simulated read-only receipt path")
+assert sys.argv[1:3] == ["plugin", "link"], sys.argv
+plugin = Path(sys.argv[3])
+registry = Path(os.environ["OMP_HOME"]) / "plugins"
+link = registry / "node_modules" / "@mindie-agent" / "omp-plugin"
+link.parent.mkdir(parents=True, exist_ok=True)
+if sys.platform == "win32":
+    import _winapi
+    _winapi.CreateJunction(str(plugin), str(link))
+else:
+    link.symlink_to(plugin, target_is_directory=True)
+package = json.loads((plugin / "package.json").read_text(encoding="utf-8"))
+(registry / "omp-plugins.lock.json").write_text(json.dumps({
+    "plugins": {package["name"]: {"version": package["version"], "enabled": True, "path": str(plugin)}},
+}), encoding="utf-8")
+""")
+    receipt_path = resolve_data_home() / "cache" / "install-receipt.json"
+    receipt_path.mkdir(parents=True)
 
     receipt = installer.install_mindie_agent(
         installer.InstallOptions(
             hosts=("codex,omp",),
             wheelhouse_dir=wh_dir,
             non_interactive=True,
+            no_uv=True,
         ),
-        host_installers=[drv_codex, drv_omp],
-        receipt_writer=_failing_receipt_writer,
     )
 
     # P4.1 Receipt Honesty: primary succeeded -> exit 0 + receipt_unconfirmed=True!
     assert receipt.outcome is OutcomeState.SUCCEEDED
     assert receipt.exit_code == ExitCode.OK
     assert receipt.receipt_unconfirmed is True
-    assert receipt.receipt_warning is not None and "simulated read-only" in receipt.receipt_warning
+    assert receipt.receipt_path is None
+    assert receipt.receipt_warning is not None and str(receipt_path) in receipt.receipt_warning
+    assert receipt_path.is_dir()
     assert receipt.privacy_initialized is True
 
     # Offline --wheelhouse-dir must NEVER overwrite saved channel_url.
@@ -924,40 +1096,86 @@ def test_installer_offline_wheelhouse_hosts_privacy_and_receipt_honesty(tmp_path
     if os.name != "nt":
         assert stat.S_IMODE((config_home / "privacy.json").stat().st_mode) == 0o600
 
-    # Both HostInstallers applied with non-generational shim path.
+    # Read back the commands from the native registrations through each driver.
     assert len(receipt.host_receipts) == 2
     for hr in receipt.host_receipts:
-        assert hr.outcome is OutcomeState.SUCCEEDED and hr.verified
-        cfg_obj = json.loads(hr.written_paths[0].read_text(encoding="utf-8"))
-        assert "mindie_shim.py" in " ".join(cfg_obj["command"])
-        assert "/runtimes/" not in " ".join(cfg_obj["command"])
+        assert hr.outcome is OutcomeState.SUCCEEDED and hr.verified, hr.message
+        driver = hosts.get_host_installer(hr.host_id)
+        assert hosts.read_registered_surface(driver.detect(), data_home=resolve_data_home()) == "all"
 
-    # Upgrading consent and reinstalling must NOT overwrite existing user privacy.json.
+    pointers_path = receipt.plan.pointers_path
+    before = pointers_path.read_bytes()
+    slots = pointers_path.parent / "runtimes"
+    slot_names = set(slots.iterdir())
+    ready_path = next(iter(slot_names)) / ".ready"
+    ready = json.loads(ready_path.read_text(encoding="utf-8"))
+    assert len(ready["wheel_set_sha256"]) == 64 and ready["python_abi"].startswith("py")
+
+    # Repacking the same wheels preserves the active generation and the user's consent.
+    receipt_path.rmdir()
+    repacked = tmp_path / "repacked.tar.gz"
+    _pack_wheelhouse_tar(wh_dir, repacked)
     write_consent(tier=ConsentTier.CONTRIBUTE_KB, updated_by="user", config_home=config_home)
     receipt2 = installer.install_mindie_agent(
-        installer.InstallOptions(hosts=("codex",), wheelhouse_dir=wh_dir),
-        host_installers=[drv_codex, drv_omp],
+        installer.InstallOptions(hosts=("codex",), wheelhouse_dir=repacked, no_uv=True),
     )
     assert receipt2.outcome is OutcomeState.SUCCEEDED
     assert receipt2.privacy_initialized is False
     assert receipt2.receipt_unconfirmed is False
+    assert pointers_path.read_bytes() == before
+    assert set(slots.iterdir()) == slot_names
     assert read_consent(config_home=config_home).record.tier is ConsentTier.CONTRIBUTE_KB  # type: ignore[union-attr]
+
+    options = installer.InstallOptions(hosts=("codex",), wheelhouse_dir=wh_dir, skip_corpora=True, no_uv=True)
+    with FileLock(pointers_path.parent / "update.lock", deadline=Deadline.from_timeout(2)), pytest.raises(LockContentionError):
+        installer.install_mindie_agent(options)
+
+    wheel = next(wh_dir.glob("mindie*.whl"))
+    with wheel.open("ab") as stream:
+        stream.write(b"changed-wheel-set")
+    sums = wh_dir / "SHA256SUMS"
+    sums.write_text(f"{'1' * 64}  {wheel.name}\n", encoding="utf-8")
+    with pytest.raises(PreconditionError) as checksum:
+        installer.install_mindie_agent(options)
+    assert checksum.value.error_code == "WHEELHOUSE_CHECKSUM_MISMATCH"
+    sums.unlink()
+    with pytest.raises(PreconditionError) as changed:
+        installer.install_mindie_agent(options)
+    assert changed.value.error_code == "WHEEL_SET_CHANGED"
+
+    ready.pop("wheel_set_sha256")
+    ready_path.write_text(json.dumps(ready), encoding="utf-8")
+    with pytest.raises(PreconditionError, match="does not match") as failure:
+        installer.install_mindie_agent(
+            installer.InstallOptions(hosts=("codex",), wheelhouse_dir=repacked, no_uv=True),
+        )
+    assert failure.value.error_code == "WHEEL_SET_CHANGED"
+    assert pointers_path.read_bytes() == before
+    assert set(slots.iterdir()) == slot_names
 
 
 @pytest.mark.tier1
-def test_install_receipt_surfaces_omp_registration_failure(tmp_path: Path) -> None:
-    class FailingOmpDriver(_StubHostDriver):
-        def apply(self, plan: HostInstallPlan, *, deadline: Deadline) -> HostInstallReceipt:
-            return HostInstallReceipt("omp", OutcomeState.FAILED, (), False, "omp link missing from lockfile")
-
+def test_install_receipt_surfaces_omp_registration_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bin_dir = _host_bin(tmp_path, monkeypatch)
+    for host_id in ALL_HOST_IDS:
+        _host_home(tmp_path, monkeypatch, host_id).mkdir()
+    # The command exits successfully, leaving the native lock row absent.
+    _host_command(bin_dir, "omp", 'import sys\nassert sys.argv[1:3] == ["plugin", "link"]\n')
     wheelhouse = tmp_path / "wheelhouse"
     _build_synthetic_wheel(wheelhouse, "0.2.0")
     receipt = installer.install_mindie_agent(
-        installer.InstallOptions(hosts=("omp",), wheelhouse_dir=wheelhouse, non_interactive=True),
-        host_installers=[FailingOmpDriver("omp", True, tmp_path / "omp")],
+        installer.InstallOptions(hosts=("all",), wheelhouse_dir=wheelhouse, non_interactive=True, no_uv=True),
     )
     assert receipt.error_code == "HOST_REGISTRATION_FAILED"
-    assert "omp: omp link missing from lockfile" in receipt.message
+    assert "omp:" in receipt.message and "OMP lock row missing" in receipt.message
+    assert not (resolve_data_home() / "plugins" / "omp" / ".mcp.json").exists()
+    assert receipt.receipt_path is not None
+    saved = json.loads(receipt.receipt_path.read_text())
+    assert saved["error_code"] == receipt.error_code
+    assert saved["hosts"] == [host_id for host_id in ALL_HOST_IDS if host_id not in ("cc", "omp")]
+    assert tuple(entry["host_id"] for entry in saved["host_receipts"]) == ALL_HOST_IDS
 
 
 @pytest.mark.tier1
@@ -981,9 +1199,9 @@ def test_scripts_install_py_standalone_offline_archive(tmp_path: Path) -> None:
         ),
         Deadline.from_timeout(30),
         env_unset=("PYTHONPATH",),
-        env_overrides=(("MINDIE_INSTALL_STANDALONE", "1"),),
+        env_overrides=(("MINDIE_INSTALL_STANDALONE", "1"), ("PATH", str(tmp_path / "empty-path"))),
     ))
-    assert proc.exit_code == 0, proc.stderr
+    assert proc.exit_code == 0, (proc.stdout, proc.stderr)
     payload = json.loads(proc.stdout)
     assert payload["outcome"] == "succeeded"
     assert payload["version"] == "0.2.0"
@@ -1038,9 +1256,13 @@ def test_doctor_strictly_readonly_zero_writes_and_cli_entry(
     assert conn.execute("PRAGMA journal_mode;").fetchone() == ("wal",)
     conn.execute("CREATE TABLE t (id INTEGER PRIMARY KEY);")
     conn.close()
-    report_ok = doctor.run_doctor_checks(
-        host_installers=[_StubHostDriver("codex", True, tmp_path / "h_codex", health_status="healthy")]
-    )
+    _host_bin(tmp_path, monkeypatch)
+    kimi_home = _host_home(tmp_path, monkeypatch, "kimi")
+    shim.write_shim_and_wrapper(data_home=data_home)
+    (registration,) = installer.apply_hosts_only(hosts=("kimi",))
+    assert registration.verified, registration.message
+    report_ok = doctor.run_doctor_checks()
+    assert next(host for host in report_ok.hosts if host.host_id == "kimi").status == "healthy"
     assert report_ok.ok is True
     assert not kb_db.with_name(kb_db.name + "-wal").exists()
     assert not kb_db.with_name(kb_db.name + "-shm").exists()
@@ -1062,18 +1284,17 @@ def test_doctor_strictly_readonly_zero_writes_and_cli_entry(
     assert privacy_file.read_text(encoding="utf-8") == "{corrupt"
     privacy_file.unlink()
 
-    # Stale host pointer fails doctor cleanly.
-    report_stale_host = doctor.run_doctor_checks(
-        host_installers=[_StubHostDriver("omp", True, tmp_path / "h_omp", health_status="stale_pointer")]
+    # Point Kimi's actual MCP config at a disposable generation.
+    native = kimi_home / "mcp.json"
+    config = json.loads(native.read_text(encoding="utf-8"))
+    config["mcpServers"]["mindie-agent"]["args"][3] = str(
+        data_home / "runtime" / "runtimes" / "retired" / "mindie_shim.py",
     )
-    assert report_stale_host.ok is False
+    native.write_text(json.dumps(config), encoding="utf-8")
+    report_stale_host = doctor.run_doctor_checks()
+    assert not report_stale_host.ok
+    assert next(host for host in report_stale_host.hosts if host.host_id == "kimi").status == "stale_pointer"
     assert any(c.name == "hosts" and c.status == "fail" for c in report_stale_host.checks)
-
-    # WSL2 DrvFS hit fails doctor with exit code 10 (PRECONDITION_DENIED).
-    monkeypatch.setattr(doctor, "is_wsl_drvfs", lambda _p: True)
-    report_drvfs = doctor.run_doctor_checks()
-    assert report_drvfs.ok is False
-    assert report_drvfs.exit_code == ExitCode.PRECONDITION_DENIED
 
 
 @pytest.mark.tier1
@@ -1129,25 +1350,42 @@ def test_channel_apply_content_length_probe_and_missing_corpus(tmp_path: Path) -
 
 
 @pytest.mark.tier0
-def test_lazy_hosts_module_plugin_seam_for_subwave_22(
-    tmp_path: Path,
+def test_lazy_host_registry_drives_installer_and_doctor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify Sub-Wave 2.2 `mindie_agent.install.hosts` plugs seamlessly into installer & doctor."""
-    drivers = {
-        hid: _StubHostDriver(hid, hid in ("codex", "omp"), tmp_path / f"h_{hid}", hooks_count=1 if hid == "codex" else 0)
-        for hid in ALL_HOST_IDS
-    }
-    plan = installer.plan_install(
-        installer.InstallOptions(hosts=("auto",), dry_run=True), host_installers=drivers,
-    )
-    assert plan.selected_hosts == ("codex", "omp")
-    assert len(plan.detections) == 8
+    bin_dir = _host_bin(tmp_path, monkeypatch)
+    selected = ("codex", "oc")
+    _host_command(bin_dir, "opencode", "raise SystemExit(99)\n")
+    _host_command(bin_dir, "codex", r"""
+import json
+import sys
+from pathlib import Path
+
+assert sys.argv[1:4] == ["plugin", "marketplace", "add"], sys.argv
+bundle = Path(sys.argv[4])
+assert (bundle / ".agents" / "plugins" / "marketplace.json").is_file()
+with Path("config.toml").open("a", encoding="utf-8") as config:
+    print('\n[marketplaces.mindie-agent-marketplace]', file=config)
+    print('source_type = "local"', file=config)
+    print(f'source = {json.dumps(str(bundle))}', file=config)
+""")
+    _host_home(tmp_path, monkeypatch, "codex")
+    _host_home(tmp_path, monkeypatch, "oc")
+
+    plan = installer.plan_install(installer.InstallOptions(hosts=("auto",), dry_run=True))
+    assert plan.selected_hosts == selected
+    assert tuple(detection.host_id for detection in plan.detections) == ALL_HOST_IDS
     assert plan.missing_drivers == ()
 
-    report = doctor.run_doctor_checks(host_installers=drivers)
-    assert report.ok is True
-    assert len(report.hosts) == 8
-    assert all(h.status == "healthy" for h in report.hosts)
+    shim.write_shim_and_wrapper(data_home=resolve_data_home())
+    receipts = installer.apply_hosts_only(hosts=("auto",))
+    assert tuple(receipt.host_id for receipt in receipts) == selected
+    assert all(receipt.verified for receipt in receipts), receipts
+    assert receipts[0].native_discovery == "verified"
+    report = doctor.run_doctor_checks()
+    assert report.ok
+    assert tuple(host.host_id for host in report.hosts) == ALL_HOST_IDS
+    assert {host.host_id for host in report.hosts if host.status == "healthy"} == set(selected)
 
 
 @pytest.mark.tier0
@@ -1337,43 +1575,43 @@ def test_p2_2_probe_slot_interpreter_and_repair_precondition(tmp_path: Path) -> 
 
 
 @pytest.mark.tier0
-def test_find_uv_binary_posix_pwd_fallback_and_win32_safety(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_find_uv_binary_from_isolated_path_home_and_native_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """`_find_uv_binary` falls back to `pwd.getpwuid(os.getuid()).pw_dir` when `$HOME` is sandboxed, and stays Win32-safe."""
-    sandbox_home = tmp_path / "sandbox_home"
-    real_home = tmp_path / "real_home"
-    sandbox_home.mkdir()
-    real_uv = real_home / ".local" / "bin" / "uv"
-    real_uv.parent.mkdir(parents=True, exist_ok=True)
-    real_uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    real_uv.chmod(0o755)
-
-    monkeypatch.setenv("HOME", str(sandbox_home))
-    monkeypatch.setenv("PATH", "/nonexistent_uv_test_dir")
-    monkeypatch.setattr(updater, "which_native", lambda _name: None)
-
-    class _FakePw:
-        pw_dir = str(real_home)
-
-    class _FakePwdMod:
-        @staticmethod
-        def getpwuid(_uid: int) -> _FakePw:
-            return _FakePw()
-
-    monkeypatch.setattr(updater, "pwd", _FakePwdMod)
-    if os.name != "nt":
-        found = updater._find_uv_binary(PlatformKind.LINUX)
-        assert found == real_uv
-
-    # Win32 path never invokes `pwd` even when `pwd` is None.
-    monkeypatch.setattr(updater, "pwd", None)
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "no_localappdata"))
+    bin_dir = _host_bin(tmp_path, monkeypatch)
+    local_app = tmp_path / "local"
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app))
     assert updater._find_uv_binary(PlatformKind.WIN32) is None
 
+    windows_uv = local_app / "uv" / "uv.exe"
+    windows_uv.parent.mkdir(parents=True)
+    windows_uv.write_bytes(b"MZ")
+    assert updater._find_uv_binary(PlatformKind.WIN32) == windows_uv
 
+    if os.name != "nt":
+        import pwd
 
+        account_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        installed_uv = next(
+            (path for path in (account_home / ".local/bin/uv", account_home / ".cargo/bin/uv")
+             if path.is_file() and os.access(path, os.X_OK)),
+            None,
+        )
+        if installed_uv is not None:
+            assert updater._find_uv_binary(PlatformKind.LINUX) == installed_uv
+        else:
+            assert updater._find_uv_binary(PlatformKind.LINUX) is None
+
+        user_uv = Path.home() / ".local" / "bin" / "uv"
+        user_uv.parent.mkdir(parents=True)
+        user_uv.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        user_uv.chmod(0o755)
+        assert updater._find_uv_binary(PlatformKind.LINUX) == user_uv
+        path_uv = bin_dir / "uv"
+        path_uv.write_bytes(user_uv.read_bytes())
+        path_uv.chmod(0o755)
+        monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + str(tmp_path / "unused"))
+        assert updater._find_uv_binary(PlatformKind.LINUX) == path_uv
 
 
 @pytest.mark.tier0
@@ -1555,29 +1793,14 @@ def test_doctor_lists_every_invalid_machine_and_distinguishes_empty_registry(tmp
 
 
 @pytest.mark.tier0
-def test_installed_host_registry_is_required_and_factory_runs_once(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_installed_host_registry_resolves_all_drivers_and_honors_explicit_empty_registry() -> None:
+    registry = installer.load_host_installers(platform_kind=PlatformKind.WIN32)
+    assert tuple(registry) == tuple(driver.host_id for driver in registry.values()) == ALL_HOST_IDS
+    assert all(driver.detect().host_id == host_id for host_id, driver in registry.items())
     assert installer.load_host_installers({}) == {}
-    with monkeypatch.context() as absent:
-        absent.delattr(hosts, "get_host_installers")
-        with pytest.raises(PreconditionError) as missing:
-            installer.load_host_installers()
-        assert missing.value.error_code == "HOST_REGISTRY_INVALID"
-
-    calls = []
-
-    def broken_factory(*, platform_kind=None):
-        calls.append(platform_kind)
-        raise TypeError("driver construction failed")
-
-    monkeypatch.setattr(hosts, "get_host_installers", broken_factory)
-    with pytest.raises(PreconditionError, match="driver construction failed") as broken:
-        installer.load_host_installers(platform_kind=PlatformKind.WIN32)
-    assert broken.value.error_code == "HOST_REGISTRY_INVALID"
-    assert calls == [PlatformKind.WIN32]
-
-    monkeypatch.setattr(hosts, "get_host_installers", lambda *, platform_kind: {})
-    with pytest.raises(PreconditionError, match="Installed host drivers must match"):
-        installer.load_host_installers()
+    (receipt,) = installer.apply_hosts_only(hosts=("codex",), host_installers={})
+    assert receipt.outcome is OutcomeState.FAILED
+    assert "No HostInstaller driver registered" in receipt.message
 
 
 @pytest.mark.tier1
@@ -1618,3 +1841,133 @@ def test_update_refresh_preserves_native_surface_and_reports_unverified_host_aft
     assert receipt["previous_slot_id"] == installed.update.slot_id
     assert updater.read_pointers(data).current == receipt["slot_id"]
     assert native.read_bytes() == damaged
+
+    assert install_cli.run_update(["status", "--data-home", str(data), "--json"]) == ExitCode.OK
+    pending = json.loads(capsys.readouterr().out)["pending_host_refresh"]
+    assert pending == {
+        "slot_id": receipt["slot_id"], "channel_revision": receipt["channel_revision"],
+        "targets": [{"host_id": "kimi", "surface": None}],
+    }
+    doc["mcpServers"]["mindie-agent"]["args"][-1] = "kb"
+    native.write_text(json.dumps(doc), encoding="utf-8")
+    assert install_cli.run_update([*cmd, "--repair"]) == ExitCode.OK
+    final = json.loads(capsys.readouterr().out)
+    assert final["slot_id"] == receipt["slot_id"] and final["channel_revision"] == receipt["channel_revision"]
+    assert final["host_refresh"]["receipts"][0]["verified"]
+    assert install_cli.run_update(["status", "--data-home", str(data), "--json"]) == ExitCode.OK
+    assert json.loads(capsys.readouterr().out)["pending_host_refresh"] is None
+
+
+@pytest.mark.tier1
+def test_incomplete_refresh_recovers_registration_from_pending_surface(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    data_home = tmp_path / "runtime-data"
+    kimi_home = tmp_path / "kimi"
+    monkeypatch.setenv("MINDIE_DATA_HOME", str(data_home))
+    monkeypatch.setenv("KIMI_CODE_HOME", str(kimi_home))
+    first, second = tmp_path / "v1", tmp_path / "v2"
+    _build_synthetic_wheel(first, "0.2.0")
+    _build_synthetic_wheel(second, "0.2.1")
+    receipt = installer.install_mindie_agent(installer.InstallOptions(
+        hosts=("kimi",), data_home=data_home, wheelhouse_dir=first, surface="kb", skip_corpora=True, no_uv=True,
+    ))
+    assert receipt.outcome is OutcomeState.SUCCEEDED
+
+    native = kimi_home / "mcp.json"
+    before = native.read_bytes()
+    skill = kimi_home / "skills" / "mindie-agent" / "SKILL.md"
+    skill.unlink()
+    skill.mkdir()  # Native MCP readback still works, but registration cannot replace this directory.
+    switched = updater.apply_update(data_home=data_home, wheelhouse_dir=second, skip_corpora=True, no_uv=True)
+    assert switched.error_code == "UPDATE_HOST_REFRESH_FAILED"
+    assert native.read_bytes() == before
+    promoted = updater.read_pointers(data_home)
+    assert promoted is not None and promoted.current == switched.slot_id and promoted.channel_revision == 2
+    pending = updater.read_pending_host_refresh(data_home, promoted)
+    assert pending is not None and [(target.host_id, target.surface) for target in pending.targets] == [("kimi", "kb")]
+
+    skill.rmdir()
+    native.unlink()
+    repaired = updater.apply_update(data_home=data_home, repair=True)
+    assert repaired.outcome is OutcomeState.SUCCEEDED and repaired.pointers == promoted
+    assert updater.read_pending_host_refresh(data_home, promoted) is None
+    assert skill.is_file()
+    driver = hosts.KimiHostInstaller()
+    assert hosts.read_registered_surface(driver.detect(), data_home=data_home) == "kb"
+
+
+@pytest.mark.tier0
+def test_install_script_py39_compat_no_datetime_utc_and_executable(tmp_path: Path) -> None:
+    """BUG-17: scripts/install.py avoids Python 3.11+ datetime.UTC and retains executable mode."""
+    import ast
+    import os
+    import stat
+    import subprocess
+
+    source = INSTALL_SCRIPT.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(INSTALL_SCRIPT), feature_version=(3, 9))
+    py39_violations: list[tuple[str, int]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Match):
+            py39_violations.append(("match", node.lineno))
+        elif isinstance(node, ast.ImportFrom) and node.module == "datetime":
+            if any(alias.name == "UTC" for alias in node.names):
+                py39_violations.append(("from datetime import UTC", node.lineno))
+        elif isinstance(node, ast.Attribute) and node.attr == "UTC":
+            py39_violations.append(("datetime.UTC", node.lineno))
+    assert py39_violations == []
+    if os.name != "nt":
+        assert bool(INSTALL_SCRIPT.stat().st_mode & stat.S_IXUSR)
+
+    rc = subprocess.run(
+        [sys.executable, str(INSTALL_SCRIPT), "--dry-run", "--data-home", str(tmp_path / "data"), "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    doc = json.loads(rc.stdout)
+    assert doc["dry_run"] is True and doc["outcome"] == "succeeded"
+
+
+@pytest.mark.tier0
+def test_bug17b_standalone_resolver_skips_old_path_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if os.name == "nt":
+        pytest.skip("Uses POSIX executable symlinks and #!/bin/sh probe shims")
+    bin_dir = _host_bin(tmp_path, monkeypatch)
+    generation = tmp_path / "runtimes" / "active"
+    python = generation / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(Path(sys._base_executable).resolve())
+    stdlib = Path(sysconfig.get_path("stdlib"))
+    (generation / sys.platlibdir).symlink_to(stdlib.parent, target_is_directory=True)
+
+    probe_log = tmp_path / "probe.log"
+    old_python = bin_dir / "python3.13"
+    old_python.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' 3.9 > {shlex.quote(str(probe_log))}\nprintf 3.9\n",
+        encoding="utf-8",
+    )
+    old_python.chmod(0o755)
+    supported_python = bin_dir / "python3.12"
+    supported_python.symlink_to(python.resolve())
+    program = """
+import sys
+from scripts import install
+
+assert "/runtimes/" in sys.executable
+assert "/runtimes/" in sys._base_executable
+assert "/runtimes/" in sys.base_prefix
+print(install._resolve_signed_python("linux"))
+"""
+    result = run_owned(ProcessSpec(
+        (str(python), "-B", "-c", program),
+        Deadline.from_timeout(10),
+        cwd=REPO_ROOT,
+        env_overrides=(("PYTHONHOME", str(generation)),),
+    ))
+    assert result.exit_code == ExitCode.OK, result.stderr.decode(errors="replace")
+    assert Path(os.fsdecode(result.stdout.strip())) == supported_python
+    assert probe_log.read_text(encoding="utf-8").strip() == "3.9"

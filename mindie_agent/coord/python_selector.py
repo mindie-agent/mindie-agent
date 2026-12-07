@@ -13,7 +13,7 @@
 [Invariants]
 - Pure stdlib + coord.api constants; NEVER imports `torch` or `torch_npu` and NEVER touches NPU.
 - Zero `ready-profile.json` legacy branches; zero fake `python3` wrapper or `sitecustomize.py`.
-- Short-circuits MINDIE_PYTHON -> active VIRTUAL_ENV/CONDA_PREFIX -> up to 16 realpath-deduped
+- Short-circuits MINDIE_PYTHON -> active VIRTUAL_ENV/CONDA_PREFIX -> up to 16 absolute-path-deduped
   system/conda candidates, reading `.dist-info/METADATA` directly (<10ms).
 - Scoring tuple: `(has_torch_npu, has_framework_pkg, has_torch, version_tuple, is_usr_local_or_conda)`.
 [Timeouts & Locks] Pure filesystem metadata scan (<10ms); zero blocking locks or subprocesses.
@@ -27,6 +27,7 @@ import glob
 import logging
 import os
 import re
+import sys
 import time
 import zlib
 from collections.abc import Mapping, Sequence
@@ -85,7 +86,10 @@ _FAKE_WRAPPER_MARKERS: tuple[bytes, ...] = (
 )
 
 
-@dataclass(frozen=True, slots=True)
+_DC_SLOTS: dict[str, bool] = {"slots": True} if sys.version_info >= (3, 10) else {}
+
+
+@dataclass(frozen=True, **_DC_SLOTS)
 class PythonCandidate:
     """Scored Python interpreter candidate discovered without importing torch/torch_npu."""
 
@@ -108,7 +112,7 @@ class PythonCandidate:
         return None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, **_DC_SLOTS)
 class PythonSelectionResult:
     """Result of deterministic zero-NPU Python environment selection."""
 
@@ -153,7 +157,8 @@ def is_valid_python_binary(candidate: str | Path) -> bool:
         return True
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        _LOGGER.warning("Cannot read Python executable %s: errno=%s", p, exc.errno)
         return False
 
 
@@ -252,7 +257,7 @@ def _inspect_candidate(
 ) -> PythonCandidate | None:
     if not is_valid_python_binary(raw_path):
         return None
-    p = Path(raw_path)
+    p = Path(os.path.abspath(raw_path))
     real = os.path.realpath(p)
     try:
         site_dirs, version_tuple = _discover_site_packages_and_version(p)
@@ -300,6 +305,16 @@ def extract_pip_constraints(
     return tuple(lines)
 
 
+def _selected_result(cand: PythonCandidate, t0: float) -> PythonSelectionResult:
+    return PythonSelectionResult(
+        status="selected",
+        selected=cand,
+        candidates=(cand,),
+        elapsed_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+        pip_constraints=extract_pip_constraints(cand),
+    )
+
+
 def select_python(
     *,
     framework: FrameworkName = "generic",
@@ -316,14 +331,7 @@ def select_python(
     if mindie_py:
         cand = _inspect_candidate(mindie_py, framework=framework, source="env_mindie_python")
         if cand is not None:
-            elapsed = round((time.perf_counter() - t0) * 1000.0, 3)
-            return PythonSelectionResult(
-                status="selected",
-                selected=cand,
-                candidates=(cand,),
-                elapsed_ms=elapsed,
-                pip_constraints=extract_pip_constraints(cand),
-            )
+            return _selected_result(cand, t0)
 
     # Priority 2: active VIRTUAL_ENV or CONDA_PREFIX (short-circuit when valid).
     for env_key, src_tag in (
@@ -334,19 +342,11 @@ def select_python(
         if not prefix:
             continue
         for rel in ("bin/python3", "bin/python", "Scripts/python.exe"):
-            cand_path = Path(prefix) / rel
-            cand = _inspect_candidate(cand_path, framework=framework, source=src_tag)
+            cand = _inspect_candidate(Path(prefix) / rel, framework=framework, source=src_tag)
             if cand is not None:
-                elapsed = round((time.perf_counter() - t0) * 1000.0, 3)
-                return PythonSelectionResult(
-                    status="selected",
-                    selected=cand,
-                    candidates=(cand,),
-                    elapsed_ms=elapsed,
-                    pip_constraints=extract_pip_constraints(cand),
-                )
+                return _selected_result(cand, t0)
 
-    # Priority 3: deterministic candidate discovery deduplicated by realpath (max 16).
+    # Priority 3: deterministic candidate discovery deduplicated by absolute path (max 16).
     raw_paths: list[str] = []
     if candidate_paths is not None:
         raw_paths.extend(str(p) for p in candidate_paths)
@@ -355,18 +355,16 @@ def select_python(
         for pat in patterns:
             raw_paths.extend(sorted(glob.glob(pat)))
 
-    seen_real: set[str] = set()
+    seen_paths: set[str] = set()
     scored: list[PythonCandidate] = []
     for raw in raw_paths:
         if len(scored) >= MAX_CANDIDATES:
             break
-        if not is_valid_python_binary(raw):
+        path = os.path.abspath(raw)
+        if path in seen_paths:
             continue
-        real = os.path.realpath(raw)
-        if real in seen_real:
-            continue
-        seen_real.add(real)
-        cand = _inspect_candidate(raw, framework=framework, source="scan")
+        seen_paths.add(path)
+        cand = _inspect_candidate(path, framework=framework, source="scan")
         if cand is not None:
             scored.append(cand)
 
@@ -432,6 +430,47 @@ def _cgroup_paths(proc_root: Path, cgroup_root: Path) -> tuple[Path, ...]:
         raise ValueError("Invalid unified cgroup v2 membership")
     group = cgroup_root.joinpath(*relative.parts[1:])
     return (group, *group.parents[:len(relative.parts) - 1])
+
+
+def _apply_cgroup_v1(
+    proc_root: Path, cgroup_root: Path, memory_mb: int, cores: float, host_ram_bytes: int | None
+) -> tuple[int, float]:
+    ctrls: dict[str, Path] = {}
+    for line in _read(proc_root / "self/cgroup").splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[1]:
+            rel = Path(parts[2])
+            if not rel.is_absolute() or ".." in rel.parts:
+                raise ValueError("Invalid cgroup v1 membership")
+            for name in parts[1].split(","):
+                if name in ("memory", "cpu"):
+                    ctrls[name] = rel
+    if "memory" not in ctrls or "cpu" not in ctrls:
+        raise ValueError("Expected cgroup v2 or v1 memory and cpu controllers")
+
+    def _paths(ctrl: str, marker: str) -> tuple[Path, ...]:
+        croot = cgroup_root / ctrl
+        if not croot.is_dir():
+            croot = next((e for e in cgroup_root.iterdir() if ctrl in e.name.split(",") and e.is_dir()), croot)
+        rel = ctrls[ctrl]
+        grp = croot.joinpath(*rel.parts[1:])
+        return (croot,) if not grp.exists() and (croot / marker).is_file() else (grp, *grp.parents[:len(rel.parts) - 1])
+
+    for grp in _paths("memory", "memory.limit_in_bytes"):
+        lim = _unsigned(_read(grp / "memory.limit_in_bytes"), "memory.limit_in_bytes")
+        if lim < (1 << 62) and (host_ram_bytes is None or lim < host_ram_bytes):
+            usage = _unsigned(_read(grp / "memory.usage_in_bytes"), "memory.usage_in_bytes")
+            memory_mb = min(memory_mb, max(0, (lim * 9 // 10 - usage) // _COMPILE_MIB))
+    for grp in _paths("cpu", "cpu.cfs_quota_us"):
+        raw_q, period = _read(grp / "cpu.cfs_quota_us"), _unsigned(_read(grp / "cpu.cfs_period_us"), "cpu.cfs_period_us")
+        if period == 0:
+            raise ValueError("cpu.cfs_period_us must be positive")
+        if raw_q != "-1":
+            q_us = _unsigned(raw_q, "cpu.cfs_quota_us")
+            if q_us == 0:
+                raise ValueError("cpu.cfs_quota_us must be positive")
+            cores = min(cores, q_us / period)
+    return memory_mb, cores
 
 
 def _is_kernel_cgroup_root(proc_root: Path, cgroup_root: Path) -> bool:
@@ -520,17 +559,29 @@ def compute_build_jobs(
         elif any(value is not None for value in (cgroup_memory_max, cgroup_memory_current, cgroup_cpu_max)):
             raise ValueError("Both memory.max and cpu.max observations are required")
         else:
-            for group in _cgroup_paths(proc_root, cgroup_root):
-                try:
-                    limit = _read(group / "memory.max")
-                    quota = _read(group / "cpu.max")
-                except FileNotFoundError:
-                    if group == cgroup_root and _is_kernel_cgroup_root(proc_root, cgroup_root):
-                        continue
-                    raise
-                if limit != "max":
-                    memory_mb = min(memory_mb, _memory_headroom(limit, _read(group / "memory.current")))
-                cores = _cpu_quota(quota, cores)
+            total_m = re.findall(r"^MemTotal:[ \t]+([0-9]+)[ \t]+kB[ \t]*$", meminfo, re.M)
+            host_ram_bytes = int(total_m[0]) * 1024 if len(total_m) == 1 else None
+            try:
+                v2_groups = _cgroup_paths(proc_root, cgroup_root)
+                v2_mem, v2_cores = memory_mb, cores
+                for group in v2_groups:
+                    try:
+                        limit = _read(group / "memory.max")
+                        quota = _read(group / "cpu.max")
+                    except FileNotFoundError:
+                        if group == cgroup_root and _is_kernel_cgroup_root(proc_root, cgroup_root):
+                            continue
+                        raise
+                    if limit != "max":
+                        v2_mem = min(
+                            v2_mem, _memory_headroom(limit, _read(group / "memory.current"))
+                        )
+                    v2_cores = _cpu_quota(quota, v2_cores)
+                memory_mb, cores = v2_mem, v2_cores
+            except (ValueError, FileNotFoundError):
+                memory_mb, cores = _apply_cgroup_v1(
+                    proc_root, cgroup_root, memory_mb, cores, host_ram_bytes
+                )
     except TimeoutError:
         raise
     except (OSError, ValueError) as exc:

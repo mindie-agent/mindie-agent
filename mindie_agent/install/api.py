@@ -46,6 +46,7 @@ class HostInstallPlan:
     hooks_count: int  # 仅 codex=1 (3s Interrupt)，其余 7 端严格 == 0
     skill_path: Path | None
     actions: tuple[str, ...]  # 可审计的精确写/注册动作描述（--dry-run 原样返回）
+    missing_binary: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +58,8 @@ class HostInstallReceipt:
     message: str
     receipt_unconfirmed: bool = False
     receipt_warning: str | None = None
+    native_discovery: Literal["verified", "unverified"] = "unverified"
+    skipped: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +68,8 @@ class HostHealthItem:
     status: Literal["healthy", "not_installed", "misconfigured", "stale_pointer"]
     details: str
     remediation: str | None = None
+    unregistered_profiles: tuple[str, ...] = ()
+    native_discovery: Literal["verified", "unverified"] = "unverified"
 
 
 class HostInstaller(Protocol):

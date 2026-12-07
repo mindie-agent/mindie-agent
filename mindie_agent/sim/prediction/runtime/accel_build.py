@@ -39,20 +39,28 @@
 from __future__ import annotations
 
 import hashlib
-import json
+import logging
 import os
 import platform
 import shutil
-import subprocess
 import sys
 import tempfile
 import threading
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
+from mindie_agent.core.memo_scope import _bounded_lru_cache
+from mindie_agent.core.process import Deadline, ProcessSpec, run_owned
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
+from mindie_agent.sim.schema.json_codec import FrozenJsonMapping
+from mindie_agent.sim.schema.json_wire import decode_json_object, encode_json, normalize_json_object
+
 from . import accel_cache
-from .accel_abi import PROBE_GOLDEN
+from .accel_abi import ABI_VERSION, PROBE_GOLDEN
 from .accel_cache import MAX_CACHED_ARTIFACTS, library_extension
+
+_LOGGER = logging.getLogger(__name__)
 
 SOURCE_NAMES = (
     "_engine_accel.c",
@@ -62,6 +70,7 @@ SOURCE_NAMES = (
     "_engine_accel_rates.h",
     "_engine_accel_submit.h",
     "_engine_accel_terms.h",
+    "_engine_accel_matrix.h",
 )
 CACHE_SUBDIR = ("mindie", "sim", "engine")
 COMPILE_TIMEOUT_SECONDS = 20.0
@@ -74,16 +83,15 @@ IDENTITY_MARKER_HEX = 16
 INVALID_GENERATION = -1
 GENERATION_PART = 0
 _BASE_FLAGS = (
-    "-std=c11", "-O3", "-fPIC", "-fno-fast-math", "-ffp-contract=off",
-    "-fno-strict-aliasing",
+    "-std=c11", "-O2", "-fPIC", "-fno-fast-math", "-ffp-contract=off",
+    "-fno-associative-math", "-fexcess-precision=standard",
 )
-_MSVC_FLAGS = ("/nologo", "/std:c11", "/O2", "/fp:precise", "/LD")
+_MSVC_FLAGS = ("/nologo", "/std:c11", "/O2", "/fp:strict", "/LD")
 _MSVC_STEM = "cl"
-_STATUS_MEMO: dict[tuple, dict] = {}
-_IDENTITY_MEMO: dict[tuple, str] = {}
+MAX_BUILD_STATUS_ENTRIES = 32
+MAX_COMPILER_IDENTITIES = 32
 _MEMO_GENERATION = 0
 _MEMO_LOCK = threading.Lock()
-_SUBPROCESS_KWARGS = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 #: Retention and locking live in the small coordinator module; these aliases
 #: preserve the established private API used by cache tests and diagnostics.
 MAX_COMPILER_MARKERS = accel_cache.MAX_COMPILER_MARKERS
@@ -121,11 +129,11 @@ def source_bytes() -> bytes:
     return source_snapshot()[0]
 
 
-def _is_msvc(compiler: str | None) -> bool:
+def _is_msvc(compiler: str) -> bool:
     return bool(compiler) and Path(compiler).stem.lower() == _MSVC_STEM
 
 
-def compiler_flags(compiler: str | None = None) -> list[str]:
+def compiler_flags(compiler: str = "") -> list[str]:
     """Exact deterministic flags; never ``-march=native`` or fast-math."""
     if _is_msvc(compiler):
         return list(_MSVC_FLAGS)
@@ -154,20 +162,20 @@ def cache_root() -> Path:
     return Path(base).expanduser().joinpath(*CACHE_SUBDIR)
 
 
-def discover_compiler() -> tuple[str | None, str | None]:
+def discover_compiler() -> tuple[Slot[str], str]:
     """Return ``(absolute_compiler, reason)`` using an explicit override first."""
     explicit = os.environ.get("MINDIE_SIM_CC")
     if explicit:
         found = shutil.which(explicit)
         if found is None:
-            return None, "compiler_unavailable:configured_override_missing"
-        return found, None
+            return EMPTY_SLOT, "compiler_unavailable:configured_override_missing"
+        return Slot.of(found), ""
     candidates = ("gcc", "clang", "cc", _MSVC_STEM) if os.name == "nt" else ("cc", "clang", "gcc")
     for candidate in candidates:
         found = shutil.which(candidate)
         if found is not None:
-            return found, None
-    return None, "compiler_unavailable:no_c_toolchain"
+            return Slot.of(found), ""
+    return EMPTY_SLOT, "compiler_unavailable:no_c_toolchain"
 
 
 def _unique_temp(directory: Path, prefix: str, suffix: str) -> Path:
@@ -211,47 +219,25 @@ def _compiler_context(compiler: str) -> tuple[str, str, str]:
     return resolved, footprint, sdkroot
 
 
-def _compiler_identity(compiler: str, *, persist: bool = False) -> str:
-    resolved, footprint, sdkroot = _compiler_context(compiler)
-    platform_identity = _platform_identity()
-    key = (resolved, footprint, sdkroot, platform_identity)
-    with _MEMO_LOCK:
-        cached = _IDENTITY_MEMO.get(key)
-    if cached is not None:
-        return cached
+def _compiler_identity(compiler: str, *, persist: bool = False, probe: bool = True) -> str:
+    key = (*_compiler_context(compiler), _platform_identity())
     marker_key = hashlib.sha256(
         "|".join(("compiler-identity-v3", *key)).encode()).hexdigest()[:IDENTITY_MARKER_HEX]
     marker = cache_root() / f"compiler-{marker_key}.id"
-    if persist:
-        try:
-            stored = marker.read_text().strip()
-            if stored:
-                with _MEMO_LOCK:
-                    _IDENTITY_MEMO[key] = stored
-                return stored
-        except TimeoutError:
-            raise
-        except OSError:
-            pass
-    version = "unknown"
     try:
-        probe_argv = [resolved] if _is_msvc(resolved) else [resolved, "--version"]
-        completed = subprocess.run(
-            probe_argv, capture_output=True, text=True,
-            timeout=PROBE_TIMEOUT_SECONDS, check=False, **_SUBPROCESS_KWARGS)
-        lines = (completed.stdout or completed.stderr or "").splitlines()
-        if lines:
-            version = lines[0].strip()[:160]
-    except subprocess.TimeoutExpired:
-        version = "timeout"
+        stored = marker.read_text().strip()
+    except FileNotFoundError:
+        stored = ""
     except TimeoutError:
         raise
-    except OSError:
-        version = "unavailable"
-    identity = (
-        f"{resolved}|{footprint}|{version}|{sdkroot}|{platform_identity}")
-    with _MEMO_LOCK:
-        _IDENTITY_MEMO[key] = identity
+    except OSError as error:
+        _LOGGER.warning("Compiler identity marker %s could not be read: %s", marker, error)
+        stored = ""
+    if stored:
+        return stored
+    if not probe:
+        return ""
+    identity = _probe_compiler_identity(key)
     if persist:
         temporary = None
         try:
@@ -262,17 +248,32 @@ def _compiler_identity(compiler: str, *, persist: bool = False) -> str:
             temporary = None
         except TimeoutError:
             raise
-        except OSError:
-            pass
+        except OSError as error:
+            _LOGGER.warning("Compiler identity marker %s could not be written: %s", marker, error)
         finally:
             if temporary is not None:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except TimeoutError:
-                    raise
-                except OSError:
-                    pass
+                _remove_temporary_file(temporary)
     return identity
+
+
+
+@_bounded_lru_cache(maxsize=MAX_COMPILER_IDENTITIES)
+def _probe_compiler_identity(key: tuple[str, str, str, str]) -> str:
+    resolved, footprint, sdkroot, platform_identity = key
+    version = "unknown"
+    try:
+        probe_argv = [resolved] if _is_msvc(resolved) else [resolved, "--version"]
+        completed = run_owned(ProcessSpec(tuple(probe_argv), Deadline.from_timeout(PROBE_TIMEOUT_SECONDS)))
+        if completed.timed_out:
+            raise TimeoutError("accel_compiler_probe_timeout")
+        lines = (completed.stdout or completed.stderr).decode(errors="replace").splitlines()
+        if lines:
+            version = lines[0].strip()[:160]
+    except TimeoutError:
+        raise
+    except OSError:
+        version = "unavailable"
+    return f"{resolved}|{footprint}|{version}|{sdkroot}|{platform_identity}"
 
 
 def _platform_identity() -> str:
@@ -283,7 +284,7 @@ def _platform_identity() -> str:
 
 
 def cache_digest(source: bytes, compiler: str, flags: list[str],
-                 identity: str | None = None) -> str:
+                 identity: str = "") -> str:
     identity = identity or _compiler_identity(compiler)
     digest = hashlib.sha256()
     for part in (source, identity.encode(), " ".join(flags).encode(),
@@ -293,7 +294,7 @@ def cache_digest(source: bytes, compiler: str, flags: list[str],
     return digest.hexdigest()
 
 
-def _bounded_detail(text: str | bytes | None) -> str:
+def _bounded_detail(text: str | bytes) -> str:
     if not text:
         return ""
     if isinstance(text, bytes):
@@ -301,15 +302,21 @@ def _bounded_detail(text: str | bytes | None) -> str:
     return text[-MAX_DIAGNOSTIC_BYTES:]
 
 
-def _failure(reason: str, *, compiler=None, identity=None, flags=None,
-             digest=None, path=None, detail="", check_only=False) -> dict:
+def _flag_values(flags: Sequence[str]) -> list[JsonValue]:
+    return list(flags)
+
+
+def _failure(
+    reason: str, *, compiler: str = "", identity: str = "", flags: Sequence[str] = (),
+    digest: str = "", detail: str = "", check_only: bool = False,
+) -> JsonObject:
     return {
         "ok": False, "backend": "python_fallback", "reason": reason,
-        "detail": _bounded_detail(detail), "compiler": compiler,
-        "compiler_identity": identity, "flags": list(flags or ()),
-        "digest": digest, "cache_path": None if path is None else str(path),
+        "detail": _bounded_detail(detail), "compiler": compiler or JsonNull.NULL,
+        "compiler_identity": identity or JsonNull.NULL, "flags": _flag_values(flags),
+        "digest": digest or JsonNull.NULL, "cache_path": JsonNull.NULL,
         "cache_hit": False, "check_only": check_only, "abi": 2,
-        "toolchain_ready": compiler is not None, "library_ready": False,
+        "toolchain_ready": bool(compiler), "library_ready": False,
     }
 
 
@@ -329,29 +336,26 @@ _VALIDATE_BODY = (
 def _validate(path: Path) -> tuple[bool, str]:
     """Bounded out-of-process ABI/load validation before any in-process CDLL."""
     try:
-        completed = subprocess.run(
-            [sys.executable, "-c", _VALIDATE_BODY, str(path)],
-            capture_output=True, text=True,
-            timeout=VALIDATE_TIMEOUT_SECONDS, check=False, **_SUBPROCESS_KWARGS)
-    except subprocess.TimeoutExpired:
-        return False, "abi_probe_timeout"
+        completed = run_owned(ProcessSpec((sys.executable, "-c", _VALIDATE_BODY, str(path)),
+                                          Deadline.from_timeout(VALIDATE_TIMEOUT_SECONDS)))
     except TimeoutError:
-        return False, "abi_probe_timeout"
+        raise
     except OSError as error:
         return False, f"abi_probe_failed:{error}"
-    if completed.returncode != 0:
+    if completed.timed_out:
+        raise TimeoutError("accel_abi_probe_timeout")
+    if completed.exit_code != 0:
         return False, f"abi_probe_failed:{_bounded_detail(completed.stderr)}"
     try:
-        payload = json.loads(completed.stdout.strip().splitlines()[-1])
+        payload = decode_json_object(completed.stdout.strip().splitlines()[-1].decode())
     except (ValueError, IndexError) as error:
         return False, f"abi_probe_invalid:{error}"
     if payload.get("v") != 2 or payload.get("rc") != 0:
         return False, "abi_version_mismatch"
-    try:
-        cells = tuple(int(x) for x in payload.get("cells", ()))
-    except (TypeError, ValueError):
+    cells = payload.get("cells")
+    if not isinstance(cells, list):
         return False, "abi_probe_invalid"
-    if len(cells) != len(PROBE_GOLDEN) or cells != PROBE_GOLDEN:
+    if tuple(cells) != PROBE_GOLDEN:
         return False, "abi_probe_mismatch"
     return True, ""
 
@@ -372,24 +376,27 @@ def _manifest_generation(candidate: Path, digest: str) -> int:
         return INVALID_GENERATION
 
 
-def _read_manifest(digest: str) -> Path | None:
+def _read_manifest(digest: str) -> Slot[Path]:
     """Newest valid generation for ``digest``; malformed JSON is ignored.
 
     Sorting is numeric (generation 10 ahead of 9), never lexicographic, and a
     non-object payload such as ``[1]`` is treated as absent.
     """
     root = cache_root()
-    candidates = sorted(root.glob(f"{digest}-*.json"),
-                        key=lambda item: (_manifest_generation(item, digest),
-                                          item.name), reverse=True)
+    def candidate_order(item: Path) -> tuple[int, str]:
+        return _manifest_generation(item, digest), item.name
+
+    candidates = sorted(root.glob(f"{digest}-*.json"), key=candidate_order, reverse=True)
     for candidate in candidates:
         payload = accel_cache.read_manifest_payload(candidate)
-        if payload is None:
+        if not payload.present:
             continue
-        path = Path(str(payload.get("library", "")))
-        if payload.get("digest") == digest and path.is_file():
-            return path
-    return None
+        library = payload.value.get("library")
+        if isinstance(library, str) and payload.value.get("digest") == digest:
+            path = Path(library)
+            if path.is_file():
+                return Slot.of(path)
+    return EMPTY_SLOT
 
 
 def _touch_hit(path: Path) -> None:
@@ -397,8 +404,17 @@ def _touch_hit(path: Path) -> None:
     accel_cache.touch_artifact(path)
 
 
+def _remove_temporary_file(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except TimeoutError:
+        raise
+    except OSError as error:
+        _LOGGER.warning("Accelerator cache temporary file %s could not be removed: %s", path, error)
+
+
 def _publish(compiler: str, flags: list[str], destination_dir: Path,
-             files: dict[str, bytes], digest: str) -> tuple[bool, str, Path | None]:
+             files: dict[str, bytes], digest: str) -> tuple[str, Slot[Path]]:
     """Compile an immutable snapshot and publish it under a fresh generation."""
     snapshot_dir = None
     temporary = None
@@ -413,7 +429,7 @@ def _publish(compiler: str, flags: list[str], destination_dir: Path,
     except TimeoutError:
         raise
     except OSError as error:
-        return False, f"cache_directory_unwritable:{error}", None
+        return f"cache_directory_unwritable:{error}", EMPTY_SLOT
     try:
         for name, data in files.items():
             try:
@@ -421,14 +437,14 @@ def _publish(compiler: str, flags: list[str], destination_dir: Path,
             except TimeoutError:
                 raise
             except OSError as error:
-                return False, f"cache_directory_unwritable:{error}", None
+                return f"cache_directory_unwritable:{error}", EMPTY_SLOT
         snapshot = snapshot_dir / SOURCE_NAMES[0]
         try:
             temporary = _unique_temp(destination_dir, "build", library_extension())
         except TimeoutError:
             raise
         except OSError as error:
-            return False, f"cache_directory_unwritable:{error}", None
+            return f"cache_directory_unwritable:{error}", EMPTY_SLOT
         if _is_msvc(compiler):
             obj_path = snapshot_dir / "accel.obj"
             command = [
@@ -438,27 +454,25 @@ def _publish(compiler: str, flags: list[str], destination_dir: Path,
         else:
             command = [compiler, *flags, "-o", str(temporary), str(snapshot)]
         try:
-            completed = subprocess.run(
-                command, capture_output=True, text=True,
-                timeout=COMPILE_TIMEOUT_SECONDS, check=False, **_SUBPROCESS_KWARGS)
-        except subprocess.TimeoutExpired:
-            return False, "accel_compile_timeout", None
+            completed = run_owned(ProcessSpec(tuple(command), Deadline.from_timeout(COMPILE_TIMEOUT_SECONDS)))
         except TimeoutError:
-            return False, "accel_compile_timeout", None
+            raise
         except OSError as error:
-            return False, f"compiler_exec_failed:{error}", None
-        if completed.returncode != 0:
-            return False, _bounded_detail(completed.stderr or completed.stdout), None
+            return f"compiler_exec_failed:{error}", EMPTY_SLOT
+        if completed.timed_out:
+            raise TimeoutError("accel_compile_timeout")
+        if completed.exit_code != 0:
+            return _bounded_detail(completed.stderr or completed.stdout), EMPTY_SLOT
         valid, reason = _validate(temporary)
         if not valid:
-            return False, reason, None
+            return reason, EMPTY_SLOT
         # Publication and retention are one metadata mutation: hold the
         # cross-process lock so a concurrent hit cannot observe a library that
         # is about to be pruned and another builder cannot race the manifest.
         with accel_cache.cache_lock(destination_dir):
             for generation in range(100001):
                 target = destination_dir / (
-                    f"{digest.hex() if isinstance(digest, bytes) else digest}"
+                    f"{digest}"
                     f"-{generation}{library_extension()}")
                 try:
                     os.link(temporary, target)
@@ -467,21 +481,21 @@ def _publish(compiler: str, flags: list[str], destination_dir: Path,
                 except TimeoutError:
                     raise
                 except OSError as error:
-                    return False, f"publication_failed:{error}", None
+                    return f"publication_failed:{error}", EMPTY_SLOT
                 candidate = target
                 break
             if candidate is None:
-                return False, "cache_generation_exhausted", None
+                return "cache_generation_exhausted", EMPTY_SLOT
             try:
                 os.unlink(temporary)
                 temporary = None
             except TimeoutError:
                 raise
             except OSError as error:
-                return False, f"publication_failed:{error}", None
+                return f"publication_failed:{error}", EMPTY_SLOT
             try:
                 manifest = _manifest_path(candidate)
-                payload = json.dumps({"digest": digest, "library": str(candidate)})
+                payload = encode_json({"digest": digest, "library": str(candidate)})
                 manifest_temp = _unique_temp(destination_dir, "manifest", ".tmp")
                 manifest_temp.write_text(payload)
                 os.replace(manifest_temp, manifest)
@@ -489,52 +503,60 @@ def _publish(compiler: str, flags: list[str], destination_dir: Path,
             except TimeoutError:
                 raise
             except OSError as error:
-                return False, f"publication_failed:{error}", None
+                return f"publication_failed:{error}", EMPTY_SLOT
             published = True
-            _prune_engine_cache(destination_dir, keep_key=candidate,
+            _prune_engine_cache(destination_dir, keep_key=Slot.of(candidate),
                                 max_artifacts=MAX_CACHED_ARTIFACTS)
-            return True, "", candidate
+            return "", Slot.of(candidate)
     finally:
         if snapshot_dir is not None:
             try:
-                shutil.rmtree(snapshot_dir, ignore_errors=True)
+                shutil.rmtree(snapshot_dir)
             except TimeoutError:
                 raise
-            except OSError:
-                pass
+            except OSError as error:
+                _LOGGER.warning("Compiler source snapshot %s could not be removed: %s", snapshot_dir, error)
         if temporary is not None:
-            try:
-                temporary.unlink(missing_ok=True)
-            except TimeoutError:
-                raise
-            except OSError:
-                pass
+            _remove_temporary_file(temporary)
         if manifest_temp is not None:
-            try:
-                manifest_temp.unlink(missing_ok=True)
-            except TimeoutError:
-                raise
-            except OSError:
-                pass
+            _remove_temporary_file(manifest_temp)
         if candidate is not None and not published:
             _discard_path(candidate)
             _discard_path(_manifest_path(candidate))
 
 
-def _memo_key(digest: bytes, compiler: str | None,
-              identity: str | None) -> tuple:
-    """Memoize by source, resolved compiler identity, flags and cache root.
+@_bounded_lru_cache(maxsize=MAX_BUILD_STATUS_ENTRIES)
+def _ready_status(
+    compiler: str, identity: str, flags: tuple[str, ...], digest: str, path: Path,
+    *, cache_hit: bool, check_only: bool = False,
+) -> FrozenJsonMapping:
+    return FrozenJsonMapping({
+        "ok": True, "backend": "c_native", "reason": JsonNull.NULL,
+        "detail": "", "compiler": compiler, "compiler_identity": identity, "flags": flags,
+        "digest": digest, "cache_path": str(path),
+        "cache_hit": cache_hit, "check_only": check_only, "abi": ABI_VERSION,
+        "toolchain_ready": True, "library_ready": True,
+    })
 
-    ``PATH`` is intentionally not part of this key: it only selects the
-    compiler, and the resolved identity already captures that choice.
-    """
-    return (
-        digest, str(cache_root()), compiler, identity,
-        tuple(compiler_flags(compiler)),
-    )
+
+def _publish_negative(path: Path, status: JsonObject) -> None:
+    temporary = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = _unique_temp(path.parent, "negative", ".tmp")
+        temporary.write_text(encode_json(status), encoding="utf-8")
+        os.replace(temporary, path)
+        temporary = None
+    except TimeoutError:
+        raise
+    except OSError as error:
+        _LOGGER.debug("Could not publish accelerator miss %s: %s", path, error)
+    finally:
+        if temporary is not None:
+            _remove_temporary_file(temporary)
 
 
-def build_accel(*, check_only: bool = False, force: bool = False) -> dict:
+def build_accel(*, check_only: bool = False, force: bool = False, read_only: bool = False) -> JsonObject:
     """Compile/validate/load status for client Agents.
 
     ``check_only`` performs discovery and cache inspection but never invokes a
@@ -542,106 +564,113 @@ def build_accel(*, check_only: bool = False, force: bool = False) -> dict:
     generation instead of replacing a path that a process may have loaded.
     """
     global _MEMO_GENERATION
+    check_only = check_only or read_only
+    if force:
+        _ready_status.cache_clear()
     try:
         data, files = source_snapshot()
     except TimeoutError:
         raise
     except OSError as error:
         return _failure("source_unavailable", detail=str(error), check_only=check_only)
-    compiler, reason = discover_compiler()
-    identity = None
-    if compiler is not None:
-        identity = _compiler_identity(compiler, persist=not check_only)
-    key = _memo_key(data, compiler, identity)
-    # A success memo is reusable only while its exact artifact still exists
-    # and the current compiler identity is byte-identical to the memoized one.
-    if not force and not check_only:
-        with _MEMO_LOCK:
-            cached_status = _STATUS_MEMO.get(key)
-        if cached_status is not None:
-            path = cached_status.get("cache_path")
-            if (cached_status.get("ok") and path and compiler is not None
-                    and cached_status.get("compiler_identity") == identity):
-                with accel_cache.cache_lock(cache_root()):
-                    if Path(path).is_file():
-                        _touch_hit(Path(path))
-                        _prune_engine_cache(
-                            cache_root(), keep_key=Path(path),
-                            max_artifacts=MAX_CACHED_ARTIFACTS)
-                        result = dict(cached_status)
-                        result["cache_hit"] = True
-                        return result
-    if compiler is None:
+    compiler = ""
+    identity = ""
+    try:
+        root = cache_root()
+        prebuilt = source_dir() / ("_engine_accel" + library_extension())
+        if check_only and prebuilt.is_file():
+            return {"ok": True, "backend": "c_native", "library_ready": True,
+                    "cache_path": str(prebuilt), "cache_hit": False,
+                    "check_only": True, "abi": ABI_VERSION}
+        discovery, reason = discover_compiler()
+        compiler = discovery.value_or("")
+        path_digest = hashlib.sha256(os.fsencode(os.environ.get("PATH", ""))).hexdigest()
+        signature = (data.hex(), ABI_VERSION, _platform_identity(), compiler_flags(compiler),
+                     os.environ.get("MINDIE_SIM_CC"), path_digest,
+                     _compiler_context(compiler) if compiler else None, str(source_dir()))
+        negative_key = hashlib.sha256(repr(signature).encode()).hexdigest()
+        negative = root / f"negative-{negative_key}.json"
+        if not force:
+            failure = accel_cache.read_manifest_payload(negative)
+            if failure.present:
+                return {**failure.value, "check_only": check_only}
+        if compiler:
+            identity = _compiler_identity(compiler, persist=not check_only, probe=not check_only)
+    except TimeoutError:
+        raise
+    except (OSError, RuntimeError) as error:
+        return _failure(
+            "cache_unavailable", compiler=compiler, identity=identity,
+            flags=compiler_flags(compiler), detail=str(error), check_only=check_only,
+        )
+    if not compiler:
         status = _failure(reason, check_only=check_only)
-        with _MEMO_LOCK:
-            _STATUS_MEMO[key] = status
-        return dict(status)
+        if not check_only:
+            _publish_negative(negative, status)
+        return status
     flags = compiler_flags(compiler)
-    digest = cache_digest(data, compiler, flags, identity)
-    digest_hex = digest.hex() if isinstance(digest, bytes) else digest
-    existing = _read_manifest(digest_hex)
+    digest_hex = cache_digest(data, compiler, flags, identity) if identity else ""
+    try:
+        existing = _read_manifest(digest_hex) if digest_hex else EMPTY_SLOT
+    except TimeoutError:
+        raise
+    except (OSError, RuntimeError) as error:
+        return _failure(
+            "cache_unavailable", identity=identity,
+            flags=flags, digest=digest_hex, detail=str(error), check_only=check_only,
+        )
     if check_only:
+        if existing.present:
+            return normalize_json_object(_ready_status(
+                compiler, identity, tuple(flags), digest_hex, existing.value,
+                cache_hit=True, check_only=True,
+            ))
         return {
             "ok": True,
-            "backend": "c_native" if existing is not None else "python_fallback",
-            "reason": None if existing is not None else "library_not_built",
+            "backend": "python_fallback",
+            "reason": "library_not_built",
             "detail": "", "compiler": compiler,
-            "compiler_identity": identity, "flags": flags,
-            "digest": digest_hex,
-            "cache_path": None if existing is None else str(existing),
-            "cache_hit": existing is not None, "check_only": True, "abi": 2,
-            "toolchain_ready": True, "library_ready": existing is not None,
+            "compiler_identity": identity or JsonNull.NULL, "flags": _flag_values(flags),
+            "digest": digest_hex or JsonNull.NULL,
+            "cache_path": JsonNull.NULL,
+            "cache_hit": False, "check_only": True, "abi": ABI_VERSION,
+            "toolchain_ready": True, "library_ready": False,
         }
-    if existing is not None and not force:
+    if existing.present and not force:
         # A hit must become the newest entry before retention evicts the
         # oldest; a concurrent publisher cannot delete the hit between here
         # and a caller's ``ctypes.CDLL`` because both hold this same lock.
         with accel_cache.cache_lock(cache_root()):
             existing = _read_manifest(digest_hex)
-            if existing is not None:
-                _touch_hit(existing)
+            if existing.present:
+                _touch_hit(existing.value)
                 _prune_engine_cache(
                     cache_root(), keep_key=existing,
                     max_artifacts=MAX_CACHED_ARTIFACTS)
-                status = {
-                    "ok": True, "backend": "c_native", "reason": None,
-                    "detail": "", "compiler": compiler,
-                    "compiler_identity": identity, "flags": flags,
-                    "digest": digest_hex, "cache_path": str(existing),
-                    "cache_hit": True, "check_only": False, "abi": 2,
-                    "toolchain_ready": True, "library_ready": True,
-                }
-                with _MEMO_LOCK:
-                    prev = _STATUS_MEMO.get(key)
-                    _STATUS_MEMO[key] = status
-                    if prev is None or prev.get("cache_path") != status.get("cache_path"):
-                        _MEMO_GENERATION += 1
-                return dict(status)
-    built, detail, candidate = _publish(compiler, flags, cache_root(), files,
-                                        digest_hex)
-    if not built:
+                return normalize_json_object(_ready_status(
+                    compiler, identity, tuple(flags), digest_hex, existing.value, cache_hit=True,
+                ))
+    if not digest_hex:
+        raise RuntimeError("accel_build_compiler_identity_missing")
+    detail, candidate = _publish(compiler, flags, cache_root(), files, digest_hex)
+    if not candidate.present:
         status = _failure("compile_failed", compiler=compiler, identity=identity,
                           flags=flags, digest=digest_hex, detail=detail)
-        with _MEMO_LOCK:
-            _STATUS_MEMO[key] = status
-        return dict(status)
-    status = {
-        "ok": True, "backend": "c_native", "reason": None, "detail": "",
-        "compiler": compiler, "compiler_identity": identity, "flags": flags,
-        "digest": digest_hex, "cache_path": str(candidate), "cache_hit": False,
-        "check_only": False, "abi": 2, "toolchain_ready": True,
-        "library_ready": True,
-    }
+        _publish_negative(negative, status)
+        return status
+    if negative.is_file():
+        _remove_temporary_file(negative)
     with _MEMO_LOCK:
-        _STATUS_MEMO[key] = status
         _MEMO_GENERATION += 1
-    return dict(status)
+    return normalize_json_object(_ready_status(
+        compiler, identity, tuple(flags), digest_hex, candidate.value, cache_hit=False,
+    ))
 
 
 def reset_build_memo() -> None:
     """Drop process memoization (tests that change HOME/cache only)."""
     global _MEMO_GENERATION
     with _MEMO_LOCK:
-        _STATUS_MEMO.clear()
-        _IDENTITY_MEMO.clear()
+        _ready_status.cache_clear()
+        _probe_compiler_identity.cache_clear()
         _MEMO_GENERATION += 1

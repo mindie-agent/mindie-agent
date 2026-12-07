@@ -22,68 +22,89 @@ from __future__ import annotations
 import heapq
 import math
 
-from .engine_types import ExecutionError, _PreparedTask, _Task
+from mindie_agent.sim.ir.total_values import Slot
+
+from .coupled import (
+    _PAIR_MIXED_SHARED_MODE,
+    _PAIR_MIXED_SHORT_MODE,
+    _PAIR_UNCOUPLED_DISJOINT_MODE,
+    _PairPlan,
+)
+from .engine_types import (
+    ExecutionError,
+    _CachedPairPlan,
+    _PairCacheEntry,
+    _PairPlanMiss,
+    _PreparedTask,
+    _Task,
+)
 
 
 class _EnginePairCachedMixin:
+    _pair_rate_cache: dict[tuple[int, int], _PairCacheEntry]
+    busy_ms: dict[str, float]
+    serviced: dict[str, float]
+    _tasks: dict[int, _Task]
+    _completable: list[int]
+    _completable_seen: set[int]
+
     def _cache_pair_plan(self, p0: _PreparedTask, p1: _PreparedTask,
-                         t0: _Task, cp_fast) -> None:
+                         t0: _Task, plan: Slot[_PairPlan[int, _Task]]) -> None:
         pair_cache = self._pair_rate_cache
         if len(pair_cache) >= 4096:
             pair_cache.clear()
         pkey = (id(p0), id(p1))
-        if cp_fast is None:
-            pair_cache[pkey] = (p0, p1, None)
+        if not plan.present:
+            pair_cache[pkey] = (p0, p1, _PairPlanMiss.UNSUPPORTED)
             return
-        m = cp_fast[0]
-        if m == 3:
+        cp_fast = plan.value
+        if cp_fast[0] == _PAIR_MIXED_SHORT_MODE:
             _, _, tc, c_rates, _, tu, name_u, rate_u = cp_fast
-            pc = tc.prepared
-            pu = tu.prepared
-            if (pc is not None and pc.coupled_demand is not None
-                    and pu is not None and pu.uncoupled_res_info is not None
+            pc = tc.prepared.value if tc.prepared.present else None
+            pu = tu.prepared.value if tu.prepared.present else None
+            if (pc is not None and pc.coupled_demand
+                    and pu is not None and pu.uncoupled_res_info
                     and name_u in pu.uncoupled_res_info):
                 init_r_u = pu.uncoupled_res_info[name_u][0]
                 if tu.remaining[name_u] == init_r_u:
                     pair_cache[pkey] = (
                         p0, p1,
-                        (3, tc is t0, c_rates, name_u, rate_u, True, init_r_u),
+                        (3, tc is t0, tuple(c_rates), name_u, rate_u, True, init_r_u),
                     )
                 return
-        elif m == 5:
+        elif cp_fast[0] == _PAIR_MIXED_SHARED_MODE:
             _, _, tc, c_items_t, fc, _, tu, name_u, rate_u = cp_fast
-            pc = tc.prepared
-            pu = tu.prepared
-            if (pc is not None and pc.coupled_demand is not None
-                    and pu is not None and pu.uncoupled_res_info is not None
+            pc = tc.prepared.value if tc.prepared.present else None
+            pu = tu.prepared.value if tu.prepared.present else None
+            if (pc is not None and pc.coupled_demand
+                    and pu is not None and pu.uncoupled_res_info
                     and name_u in pu.uncoupled_res_info):
                 init_r_u = pu.uncoupled_res_info[name_u][0]
                 if tu.remaining[name_u] == init_r_u:
-                    c_rates = (tuple((rn, amt * fc) for rn, amt in c_items_t)
+                    expanded_rates = (tuple((rn, amt * fc) for rn, amt in c_items_t)
                                if fc else ())
                     pair_cache[pkey] = (
                         p0, p1,
-                        (3, tc is t0, c_rates, name_u, rate_u, not fc, init_r_u),
+                        (3, tc is t0, expanded_rates, name_u, rate_u, not fc, init_r_u),
                     )
                 return
-        elif m == 4:
+        elif cp_fast[0] == _PAIR_UNCOUPLED_DISJOINT_MODE:
             _, _, _, n0, rate0, _, _, n1, rate1 = cp_fast
             pair_cache[pkey] = (p0, p1, (4, n0, rate0, n1, rate1))
             return
-        elif m == 1:
-            if p0.coupled_demand is not None and p1.coupled_demand is not None:
-                _, _, _, dem0, f0, _, _, dem1, f1 = cp_fast
-                rates0 = (tuple((rn, amt * f0) for rn, amt in dem0.items())
-                          if f0 else ())
-                rates1 = (tuple((rn, amt * f1, (not f0 or rn not in dem0))
-                                for rn, amt in dem1.items())
-                          if f1 else ())
-                pair_cache[pkey] = (p0, p1, (1, rates0, rates1))
-                return
-        pair_cache[pkey] = (p0, p1, False)
+        elif cp_fast[0] == 1 and p0.coupled_demand and p1.coupled_demand:
+            _, _, _, dem0, f0, _, _, dem1, f1 = cp_fast
+            rates0 = (tuple((rn, amt * f0) for rn, amt in dem0.items())
+                      if f0 else ())
+            rates1 = (tuple((rn, amt * f1, (not f0 or rn not in dem0))
+                            for rn, amt in dem1.items())
+                      if f1 else ())
+            pair_cache[pkey] = (p0, p1, (1, rates0, rates1))
+            return
+        pair_cache[pkey] = (p0, p1, _PairPlanMiss.UNCACHEABLE)
 
     def _step_cached_pair(
-        self, cplan: tuple, k0: int, t0: _Task, k1: int, t1: _Task,
+        self, cplan: _CachedPairPlan, k0: int, t0: _Task, k1: int, t1: _Task,
         now: float, dt: float,
     ) -> float:
         busy_ms = self.busy_ms
@@ -95,8 +116,7 @@ class _EnginePairCachedMixin:
         _nextafter = math.nextafter
         _heappush = heapq.heappush
         _inf = math.inf
-        cm = cplan[0]
-        if cm == 3:
+        if cplan[0] == 3:
             _, tc_is_0, c_rates, name_u, rate_u, u_busy, _ = cplan
             if tc_is_0:
                 kc, tc, ku, tu = k0, t0, k1, t1
@@ -175,7 +195,7 @@ class _EnginePairCachedMixin:
                         completable_seen.add(ku)
                         _heappush(completable, ku)
             return next_time
-        if cm == 4:
+        if cplan[0] == 4:
             _, n0, rate0, n1, rate1 = cplan
             rem0 = t0.remaining
             rem1 = t1.remaining

@@ -42,6 +42,7 @@ import json
 import math
 import re
 import time
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
@@ -49,11 +50,16 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
+from mindie_agent.contracts.capture_evidence import CaptureModeProvenance, DvfsEvidence
+from mindie_agent.core.ascend_communication import matching_intervals, read_communication
 from mindie_agent.core.dfx_progress import ProgressTracker, progress_stderr
 from mindie_agent.core.io import safe_read_bounded, sha256_file
 from mindie_agent.core.outcome import PreconditionError
+from mindie_agent.core.trace_structure import StepMarker, StructureDetector
 from mindie_agent.profiler.capture.offline_export import DEFAULT_EXPORT_TIMEOUT_S
 from mindie_agent.profiler.sources import _dfx_trace
+from mindie_agent.profiler.sources.camodel import declares_simulated_trace
+from mindie_agent.profiler.sources.capture_bundle import read_capture_evidence
 from mindie_agent.profiler.sources.events import (
     Event,
     Observation,
@@ -63,18 +69,25 @@ from mindie_agent.profiler.sources.events import (
     ProfilerUsageError,
     QueryStats,
     SourceRef,
+    StructureScan,
     Window,
+    structure_event,
 )
 from mindie_agent.profiler.sources.sources_csv import CsvSource, probe_csv
 from mindie_agent.profiler.sources.sources_db import DbSource, probe_db
 
 from .accounting import Accounting, HotspotAccounting, WindowAccounting, account_window
 from .classify import apply as classify_events
-from .classify import classify_event, classify_ordered
+from .classify import classify_event, classify_ordered, model_block
+from .dvfs_provenance import (
+    detect_pipe_utilization_present,
+    extract_capture_mode_provenance,
+    extract_dvfs_evidence,
+)
 from .enrichment import enrich_report
 from .measured_supply import deployment_source_identity, image_digest
 from .report import build_report, write_report
-from .report_sections import clock_coverage_collector
+from .report_sections import CLOCK_GAP_EVIDENCE_LIMIT, clock_coverage_collector
 from .segment import (
     RankSource,
     _NoParsedRankSources,
@@ -115,7 +128,7 @@ def _auto_resolve_scene(
                                          max_bytes=_MAX_STATUS_JSON_BYTES)
                 if read.truncated:
                     raise ValueError(f"scene document exceeds {_MAX_STATUS_JSON_BYTES} bytes")
-                loaded = json.loads(read.data.decode("utf-8"))
+                loaded = json.loads(read.data.decode("utf-8-sig"))
                 if not isinstance(loaded, dict):
                     raise ValueError("expected a JSON object")
             except TimeoutError:
@@ -218,6 +231,10 @@ def _observations_for_rank(
     limitations: list[dict],
     query_timings: list[dict],
     schema_rows: list[dict],
+    capture_structure: StructureScan | None = None,
+    markers: Sequence[StepMarker] = (),
+    comm_facts: Any = None,
+    comm_windows: Sequence[tuple[int, int]] = (),
 ) -> tuple[SourceRef, list[Observation]]:
     rank_id = item.rank_id
     source_path = item.path
@@ -237,6 +254,17 @@ def _observations_for_rank(
             "content sha256 was not requested; identity uses path+size_bytes+mtime_ns+schema_version",
             "low",
         )
+
+    def make_detector(window: Window) -> StructureDetector:
+        selected = [
+            marker for marker in markers
+            if window.start_ns <= marker.start_ns and marker.end_ns <= window.end_ns
+        ]
+        if not selected and window.step is not None and window.source in {
+            "STEP_TIME", "MSTX_EVENTS", "PYTORCH_API", "ProfilerStep#",
+        }:
+            selected = [StepMarker(window.step, window.start_ns, window.end_ns)]
+        return StructureDetector(selected)
 
     if item.kind == "db":
         probe_started = time.perf_counter()
@@ -271,6 +299,13 @@ def _observations_for_rank(
                 event.rank_id = rank_id
                 event.rank_index = item.rank_index
             classify_events(events)
+            detector = make_detector(window)
+            for index, event in enumerate(events):
+                if event.complete_in(window.start_ns, window.end_ns) and event.duration_ns:
+                    detector.add(structure_event(
+                        event, index,
+                        block="FFN" if event.in_ffn_pattern else model_block(event.block),
+                    ))
             accounting = account_window(events, window, request_wall_ns=request_wall_ns)
             stats.rank_id = rank_id
             stats.window_label = window.label or str(window.step)
@@ -283,6 +318,7 @@ def _observations_for_rank(
                     events=events,
                     source=source,
                     stats=stats,
+                    structure=StructureScan(detector.finish(), detector.layer_timings),
                 )
             )
             query_timings.append(
@@ -362,29 +398,70 @@ def _observations_for_rank(
     sample_limit = sample_limit // max(1, len(query_windows))
     group_limit = group_limit // max(1, len(query_windows))
     samples: list[list[Event]] = [[] for _ in query_windows]
+    detectors = [make_detector(window) for window in query_windows] if capture_structure is None else []
+    structure_rows = [0 for _ in query_windows]
     hotspots = [HotspotAccounting(window, group_limit=group_limit) for window in query_windows]
     with ExitStack() as resources:
         accounting = [WindowAccounting(window, resources) for window in query_windows]
-        coverage = [resources.enter_context(_closing_clock_collector(window)) for window in query_windows]
+        csv_unaligned = schema is not None and not schema.clock.comparable
+        coverage = [
+            resources.enter_context(_closing_clock_collector(window, accumulator if csv_unaligned else None))
+            for window, accumulator in zip(query_windows, accounting, strict=True)
+        ]
 
         def consume(index, event):
-            accounting[index].add(event)
-            hotspots[index].add(event)
-            coverage[index].send(event)
+            occurrence = accounting[index].add(event)
+            if occurrence is None:
+                return
+            duration, complete = occurrence
+            if detectors and complete:
+                detectors[index].add(structure_event(
+                    event, structure_rows[index],
+                    block="FFN" if event.in_ffn_pattern else model_block(event.block),
+                ))
+                structure_rows[index] += 1
+            hotspots[index].add_occurrence(event, duration, complete)
+            if not csv_unaligned or accounting[index].event_count <= CLOCK_GAP_EVIDENCE_LIMIT:
+                coverage[index].send(event)
             if len(samples[index]) < sample_limit and _retainable_event(event):
                 samples[index].append(event)
 
         if csv_source is not None:
+            transform: Any = classify_ordered
+            if comm_facts is not None:
+                from .collective_readiness import collect_csv_comm_event
+
+                source_basename = Path(source_path).name
+
+                def _classify_and_tap_comm(raw_events: Any) -> Any:
+                    for ev in classify_ordered(raw_events):
+                        if not comm_facts.invalid:
+                            try:
+                                collect_csv_comm_event(
+                                    comm_facts,
+                                    ev,
+                                    physical_device=item.physical_device,
+                                    source_name=source_basename,
+                                    windows=comm_windows,
+                                    record_operations=True,
+                                )
+                            except ProfilerSchemaError:
+                                comm_facts.invalid = True
+                        yield ev
+
+                transform = _classify_and_tap_comm
             stats_rows = csv_source.scan_windows(
                 query_windows, consume, max_rows=max_rows, timeout_s=csv_timeout_s,
-                transform=classify_ordered,
+                transform=transform,
+                retain_evidence=(lambda: len(samples[0]) < sample_limit) if full_range else None,
             )
         else:
-            stats_rows = _scan_chrome(item, query_windows, consume, max_rows=max_rows, timeout_s=csv_timeout_s)
+            stats_rows, simulated = _scan_chrome(
+                item, query_windows, consume, max_rows=max_rows, timeout_s=csv_timeout_s)
         observations = []
         for index, window in enumerate(query_windows):
             accumulator = accounting[index]
-            if full_range:
+            if window.source == "full_range":
                 if accumulator.first_ns is None or accumulator.last_ns is None:
                     _record_empty_source(limitations, rank_id)
                     continue
@@ -393,9 +470,14 @@ def _observations_for_rank(
             stats = stats_rows[index]
             events = sorted(samples[index], key=lambda event: (event.start_ns, event.end_ns, event.task_id))
             totals = accumulator.finish(request_wall_ns=request_wall_ns)
+            scan = capture_structure
+            if scan is None:
+                detector = detectors[index]
+                scan = StructureScan(detector.finish(), detector.layer_timings)
             observations.append(Observation(
                 rank_id, item.rank_index, window, totals, events, source, stats,
                 hotspot_rows=list(hotspots[index].groups.values()), clock_coverage=coverage[index].send(window),
+                structure=scan,
             ))
             query_timings.append({
                 "rank_id": rank_id, "phase": "read", "window": stats.window_label,
@@ -407,14 +489,15 @@ def _observations_for_rank(
             })
     if any(obs.stats.rows_selected > len(obs.events) for obs in observations):
         _add(limitations, "bounded_event_evidence", rank_id,
-             "Event-level enrichment, cadence and mappings use a bounded prefix. Window totals use every selected event.",
+             "Event-level enrichment and mappings use a bounded prefix. Window totals use every selected event.",
              "medium")
     if any(accumulator.omitted_count for accumulator in hotspots):
         _add(limitations, "hotspot_variant_budget", rank_id,
              "Some high-cardinality or oversized variants were omitted from hotspot ranking. Window totals still include them.",
              "medium")
     if schema is None:
-        schema_rows.append({"rank_id": rank_id, "kind": "trace", "schema_version": schema_version})
+        schema_rows.append({"rank_id": rank_id, "kind": "trace", "schema_version": schema_version,
+                            "simulated": simulated})
         return source, observations
     schema_rows.append(
         {
@@ -442,12 +525,14 @@ def _observations_for_rank(
     bad_rows = max((obs.stats.bad_rows for obs in observations), default=0)
     if bad_rows:
         _add(limitations, "bad_csv_rows", rank_id, f"{bad_rows} CSV rows lacked valid start/duration and were skipped", "high")
+    if comm_facts is not None and (bad_rows or any(obs.stats.rows_read >= max_rows for obs in observations)):
+        comm_facts.invalid = True
     return source, observations
 
 
 @contextmanager
-def _closing_clock_collector(window):
-    collector = clock_coverage_collector(window)
+def _closing_clock_collector(window, unaligned_accounting=None):
+    collector = clock_coverage_collector(window, unaligned_accounting=unaligned_accounting)
     try:
         next(collector)
         yield collector
@@ -467,13 +552,21 @@ def _scan_chrome(item, windows, consume, *, max_rows, timeout_s):
     started = time.perf_counter()
     stats = [QueryStats(item.rank_id, w.label or str(w.step), budget=max_rows) for w in windows]
     rows_read = 0
+    simulated_events = False
+    trace_metadata: dict[str, Any] = {}
 
     def device_events():
-        nonlocal rows_read
-        for index, row in iter_chrome_rows(item.trace_path, max_rows=max_rows, timeout_s=timeout_s):
+        nonlocal rows_read, simulated_events
+        for index, row in iter_chrome_rows(
+            item.trace_path, max_rows=max_rows, timeout_s=timeout_s, trace_metadata=trace_metadata,
+        ):
             rows_read += 1
+            args = row.get("args")
+            simulated_events |= declares_simulated_trace(row) or (
+                isinstance(args, Mapping) and declares_simulated_trace(args))
             event = chrome_event(item, index, row)
             if event is not None:
+                event.source_row = index + 1
                 yield event
 
     for event in classify_ordered(device_events()):
@@ -486,7 +579,7 @@ def _scan_chrome(item, windows, consume, *, max_rows, timeout_s):
     for row in stats:
         row.rows_read = rows_read
         row.elapsed_ms = elapsed_ms
-    return stats
+    return stats, simulated_events or declares_simulated_trace(trace_metadata)
 
 
 def _aggregate_observation(item, digest, limitations):
@@ -496,7 +589,7 @@ def _aggregate_observation(item, digest, limitations):
         if read.truncated:
             raise ProfilerSchemaError(f"{path.name}: worker summary exceeds 8 MiB")
         size = len(read.data)
-        payload = json.loads(read.data.decode("utf-8"))
+        payload = json.loads(read.data.decode("utf-8-sig"))
     except (ValueError, PreconditionError, RecursionError) as exc:
         raise ProfilerSchemaError(f"{path.name}: invalid worker summary: {exc}") from exc
 
@@ -645,7 +738,7 @@ def _capture_deployment_image(
                 read = safe_read_bounded(path, root=current, max_bytes=_MAX_STATUS_JSON_BYTES)
                 if read.truncated:
                     return None, "invalid_capture_status", None
-                data = json.loads(read.data.decode("utf-8"))
+                data = json.loads(read.data.decode("utf-8-sig"))
             except TimeoutError:
                 raise
             except (OSError, ValueError, PreconditionError, RecursionError):
@@ -686,6 +779,40 @@ def _capture_deployment_image(
     return None, "absent", None
 
 
+def _communication_sidecars(
+    sources: Sequence[RankSource], rank_windows: Mapping[str, list[tuple[int, int]]] | None,
+    windows: list[tuple[int, int]] | None, limitations: list[dict],
+) -> dict[str, Any]:
+    """Report rank-local vendor operation measurements independently of CSV joins."""
+    ranks = {}
+    for source in sources:
+        if source.csv_path is None:
+            continue
+        path = Path(source.csv_path).with_name("communication.json")
+        if not path.is_file():
+            continue
+        bounds = rank_windows.get(source.rank_id, ()) if rank_windows is not None else windows
+        try:
+            operations = read_communication(path)
+        except TimeoutError:
+            raise
+        except (OSError, ValueError) as exc:
+            _add(limitations, "communication_sidecar_invalid", source.rank_id, str(exc), "high")
+            continue
+        selected = tuple(dict.fromkeys(
+            row for row in operations
+            if bounds is None or (bounds and any(matching_intervals(row.start_ns, row.end_ns, bounds)))
+        ))
+        ranks[source.rank_id] = {
+            "source": path.name,
+            "operation_count": len(selected),
+            "collective_counts": dict(Counter(row.kind for row in selected)),
+            "elapsed_ns_sum": sum(row.duration_ns for row in selected),
+        }
+    return {"status": "observed" if any(row["operation_count"] for row in ranks.values()) else "unavailable",
+            "ranks": ranks}
+
+
 def _track_analysis(analyze):
     @wraps(analyze)
     def tracked(root, **options):
@@ -698,6 +825,54 @@ def _track_analysis(analyze):
     return tracked
 
 
+def _capture_provenance(
+    root: Path, sources: Sequence[RankSource],
+) -> tuple[DvfsEvidence, CaptureModeProvenance, bool]:
+    directory = root.parent if root.is_file() else root
+    evidence = None
+    if root.exists():
+        try:
+            evidence = read_capture_evidence(root)
+        except TimeoutError:
+            raise
+        except (ProfilerSchemaError, OSError) as exc:
+            _dfx_trace.record_degraded("capture_evidence_unreadable", str(exc))
+    csv_paths = [Path(source.csv_path) for source in sources if source.csv_path]
+    db_paths = [Path(source.db_path) for source in sources if source.db_path]
+    trace_paths = [Path(source.trace_path) for source in sources if source.trace_path]
+    rank_dirs = [Path(source.rank_dir) for source in sources]
+    csv_parents = [path.parent for path in csv_paths]
+    candidates = dict.fromkeys(
+        parent for base_dir in (directory, *rank_dirs, *csv_parents)
+        for parent in (base_dir, base_dir / "ASCEND_PROFILER_OUTPUT")
+    )
+    for parent in candidates:
+        if not parent.is_dir():
+            continue
+        for timeline_dir in (parent, parent / "timeline"):
+            if timeline_dir.is_dir():
+                trace_paths.extend(
+                    sorted(
+                        path for path in timeline_dir.glob("aicore_freq*.json*")
+                        if path.is_file() and path.name.lower().endswith((".json", ".json.gz"))
+                    )
+                )
+        for name in ("trace_view.json", "trace_view.json.gz"):
+            if (path := parent / name).is_file():
+                trace_paths.append(path)
+        if (db_candidate := parent / "ascend_pytorch_profiler.db").is_file():
+            db_paths.append(db_candidate)
+    # An empty discovery result must not trigger the extractor's recursive scan.
+    trace_paths = list(dict.fromkeys(path.resolve() for path in trace_paths))
+    db_paths = list(dict.fromkeys(path.resolve() for path in db_paths))
+    dvfs = extract_dvfs_evidence(
+        directory, evidence=evidence, trace_paths=trace_paths, db_paths=db_paths,
+        max_trace_bytes=None if trace_paths else 0,
+    )
+    mode = extract_capture_mode_provenance(directory, evidence=evidence)
+    return dvfs, mode, detect_pipe_utilization_present(csv_paths)
+
+
 @_track_analysis
 def analyze_profile(
     root: str | Path,
@@ -705,7 +880,7 @@ def analyze_profile(
     ranks: Iterable[str] | None = None,
     windows: Iterable[Window] | None = None,
     full_range: bool = False,
-    auto_step: bool = False,
+    auto_step: bool | None = None,
     jobs: int | None = None,
     source: str = "auto",
     top_n: int = 8,
@@ -794,8 +969,10 @@ def analyze_profile(
             scene[key] = degree
 
     from .analyze_windows import (
+        NoAutoStepWindows,
         format_missing_window_error,
         parallel_map,
+        read_capture_markers,
         resolve_auto_step_windows,
     )
 
@@ -803,6 +980,9 @@ def analyze_profile(
     if not root_path.exists():
         raise ProfilerUsageError(f"profiling root not found: {root_path}")
     selected_windows = _normalize_windows(windows)
+    default_auto_step = auto_step is None
+    if auto_step is None:
+        auto_step = not (selected_windows or windows_by_rank or full_range)
     if auto_step and full_range:
         raise ProfilerUsageError(
             "--auto-step and --full-range are mutually exclusive; auto-step "
@@ -839,17 +1019,49 @@ def analyze_profile(
         {str(rank): list(items) for rank, items in windows_by_rank.items()}
         if windows_by_rank is not None else None)
     auto_provenance: dict[str, Any] | None = None
+    no_complete_csv_forward = False
+    capture_structure: dict[str, StructureScan] = {}
+    markers_by_rank: dict[str, tuple[StepMarker, ...]] = {}
     limitations: list[dict] = []
     if auto_step and per_rank_windows is None:
-        per_rank_windows, auto_provenance = resolve_auto_step_windows(
-            normalized_root, sources, timeout_s=max(0.1, query_timeout_s))
+        try:
+            per_rank_windows, auto_provenance = resolve_auto_step_windows(
+                normalized_root, sources, timeout_s=max(0.1, query_timeout_s),
+                csv_timeout_s=max(0.1, csv_timeout_s),
+                max_rows=max_rows, capture_structure=capture_structure, jobs=jobs)
+        except NoAutoStepWindows as exc:
+            no_complete_csv_forward = len(capture_structure) == len(sources) and all(
+                scan.structure.complete_forward_count == 0 and scan.structure.reason != "single_operator_only"
+                for scan in capture_structure.values()
+            )
+            if not no_complete_csv_forward:
+                if not default_auto_step:
+                    raise
+                raise ProfilerUsageError(f"Analysis requires an explicit window selection. {exc}") from exc
+            per_rank_windows = {item.rank_id: [] for item in sources}
+            auto_provenance = {
+                "mode": "auto_step", "selection_basis": "no_complete_layer",
+                "native_step_count": None, "step_summaries": {},
+                "missing_forward_ranks": list(per_rank_windows),
+            }
+            _add(limitations, "no_complete_layer", "global", "No complete forward was found in the selected CSV ranks.")
         selected_windows = list(per_rank_windows[sources[0].rank_id])
+        for rank_id, rank_windows in per_rank_windows.items():
+            if any(window.source == "full_range" for window in rank_windows):
+                _add(limitations, "auto_step_unscoped_full_range", rank_id,
+                     "No matching step window was found. Accounting covers the full rank capture.", "high")
     elif auto_step and per_rank_windows is not None:
         missing = [source.rank_id for source in sources if source.rank_id not in per_rank_windows]
         if missing:
             raise ProfilerUsageError(
                 "auto-step rank coverage is incomplete: " + ",".join(missing))
         selected_windows = list(per_rank_windows[sources[0].rank_id])
+    if auto_provenance is not None:
+        native_step_count = auto_provenance["native_step_count"]
+        step_summaries = auto_provenance["step_summaries"]
+    else:
+        markers_by_rank, step_summaries = read_capture_markers(sources, timeout_s=max(0.1, query_timeout_s))
+        native_step_count = len({marker.step for markers in markers_by_rank.values() for marker in markers}) or None
     requested_steps = sorted({
         window.step
         for item_windows in (per_rank_windows.values() if per_rank_windows else [selected_windows])
@@ -875,11 +1087,29 @@ def analyze_profile(
             limitations,
             "step_not_provided",
             "global",
-            "No explicit step was supplied; steady_steps is empty. Kernel detail rows have no step-id column, so no step was inferred.",
+            "No scheduler step was selected; steady_steps is empty.",
             "high",
         )
     if (not scene or not scene.get("clock_domain")) and len(sources) > 1:
         _add(limitations, "clock_domain_unknown", "global", "Cross-rank comparison assumes comparable clocks; no --clock-domain was supplied.", "medium")
+
+    from .accounting import merge_intervals as _merge_comm_intervals
+    from .collective_readiness import CsvCommStreamFacts
+    from .collective_readiness_db import normalize_intervals as _normalize_comm_intervals
+
+    readiness_windows = (
+        None
+        if full_range or not selected_windows or per_rank_windows
+        else [(w.start_ns, w.end_ns) for w in selected_windows]
+    )
+    readiness_by_rank = (
+        {
+            rank_id: [(window.start_ns, window.end_ns) for window in rank_windows]
+            for rank_id, rank_windows in per_rank_windows.items()
+        }
+        if per_rank_windows else None
+    )
+    shared_comm_intervals = _normalize_comm_intervals(None, None, readiness_windows)
 
     def read_rank(item: Any) -> Any:
         local_limitations: list[dict] = []
@@ -887,6 +1117,12 @@ def analyze_profile(
         local_schema_rows: list[dict] = []
         rank_windows = (per_rank_windows.get(item.rank_id, selected_windows)
                         if per_rank_windows else selected_windows)
+        rank_comm_facts = CsvCommStreamFacts() if item.kind == "csv" and item.csv_path else None
+        rank_comm_windows = (
+            _merge_comm_intervals(readiness_by_rank[item.rank_id])
+            if readiness_by_rank is not None and item.rank_id in readiness_by_rank
+            else shared_comm_intervals
+        )
         source_ref, rank_observations = _observations_for_rank(
             item,
             rank_windows,
@@ -901,12 +1137,19 @@ def analyze_profile(
             limitations=local_limitations,
             query_timings=local_query_timings,
             schema_rows=local_schema_rows,
+            capture_structure=capture_structure.get(item.rank_id),
+            markers=markers_by_rank.get(item.rank_id, ()),
+            comm_facts=rank_comm_facts,
+            comm_windows=rank_comm_windows,
         )
-        return source_ref, rank_observations, local_limitations, local_query_timings, local_schema_rows
+        return source_ref, rank_observations, local_limitations, local_query_timings, local_schema_rows, rank_comm_facts
 
+    precomputed_csv_comm: dict[str, CsvCommStreamFacts] = {}
     _progress.stage("parse_kernels", item=",".join(item.rank_id for item in sources), items_total=len(sources))
-    for source_ref, rank_observations, local_lim, local_qt, local_schema in parallel_map(
+    for source_ref, rank_observations, local_lim, local_qt, local_schema, rank_comm_facts in parallel_map(
             sources, read_rank, jobs=jobs):
+        if rank_comm_facts is not None and not rank_comm_facts.invalid:
+            precomputed_csv_comm[source_ref.rank_id] = rank_comm_facts
         limitations.extend(local_lim)
         query_timings.extend(local_qt)
         schema_rows.extend(local_schema)
@@ -1019,25 +1262,14 @@ def analyze_profile(
         SCHEMA as READINESS_SCHEMA,
     )
 
-    readiness_windows = (
-        None
-        if full_range or not selected_windows or per_rank_windows
-        else [(w.start_ns, w.end_ns) for w in selected_windows]
-    )
-    readiness_by_rank = (
-        {
-            rank_id: [(window.start_ns, window.end_ns) for window in rank_windows]
-            for rank_id, rank_windows in per_rank_windows.items()
-        }
-        if per_rank_windows else None
-    )
     db_rank_count = sum(1 for item in sources if item.db_path and source != "csv")
     per_rank_budget_s = (
         max(MIN_SQLITE_LOCK_BUDGET_S, float(query_timeout_s))
         + MIN_SQLITE_LOCK_BUDGET_S
         + SQLITE_CLEANUP_GRACE_S
     )
-    readiness_timeout_s = per_rank_budget_s * max(1, db_rank_count) + 1.0
+    stream_rank_count = sum(item.kind in {"csv", "trace"} for item in sources)
+    readiness_timeout_s = per_rank_budget_s * db_rank_count + max(0.1, csv_timeout_s) * stream_rank_count + 1.0
     try:
         collective_readiness = read_collective_readiness(
             normalized_root,
@@ -1047,6 +1279,8 @@ def analyze_profile(
             windows_by_rank=readiness_by_rank,
             timeout_s=readiness_timeout_s,
             resolved_sources=sources,
+            jobs=jobs,
+            precomputed_csv_comm=precomputed_csv_comm or None,
         )
     except ProfilerError as exc:
         _add(
@@ -1069,6 +1303,8 @@ def analyze_profile(
             },
             "limitations": ["collective_readiness_query_failed"],
         }
+
+    communication = _communication_sidecars(sources, readiness_by_rank, readiness_windows, limitations)
 
     from .correlate import read_windowed_host_events
 
@@ -1095,6 +1331,10 @@ def analyze_profile(
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 6)
     _progress.stage("build_report", item=str(output or normalized_root), carry_items=True)
     resolved_scene, scene_provided = _auto_resolve_scene(normalized_root, scene, source_refs, schema_rows)
+    simulated = declares_simulated_trace(resolved_scene) or any(row.get("simulated") for row in schema_rows)
+    if simulated:
+        resolved_scene.update(clock_domain="camodel_simulated", simulated=True, qualification="research_only")
+    dvfs, capture_mode, pipe_utilization_present = _capture_provenance(normalized_root, sources)
     report = build_report(
         sources=source_refs,
         observations=observations,
@@ -1108,26 +1348,46 @@ def analyze_profile(
         output_path=str(output) if output is not None else None,
         top_n=top_n,
         group_by=group_by,
+        native_step_count=native_step_count,
+        step_summaries=step_summaries,
+        dvfs=dvfs,
+        capture_mode=capture_mode,
+        pipe_utilization_present=pipe_utilization_present,
     )
-    report = enrich_report(
-        report,
-        observations=observations,
-        requested_steps=requested_steps,
-        scene=scene or {},
-        model_provider=model_provider,
-        model_inputs=model_inputs,
-        model_hardware=model_hardware,
-        steady_config=steady_config,
-        physical_owners=aic_count,
-        source_identity=source_identity,
-        sparse_geometry=sparse_geometry,
-        host_events=host_events,
-    )
+    if simulated:
+        if structure is not None or sim_case is not None:
+            raise ProfilerUsageError("simulated trace cannot be bound to measured structure evidence")
+        report.update(simulated=True, qualification="research_only")
+        report["evidence"] = {"source_class": "simulated", "qualification": "research_only",
+                              "clock_domain": "camodel_simulated"}
+        for row in report["top_hotspot_kernels"]:
+            for key in tuple(row):
+                if key.startswith("measured_device_ms"):
+                    row[key.replace("measured", "simulated", 1)] = row.pop(key)
+    else:
+        report = enrich_report(
+            report,
+            observations=observations,
+            requested_steps=requested_steps,
+            scene=resolved_scene,
+            model_provider=model_provider,
+            model_inputs=model_inputs,
+            model_hardware=model_hardware,
+            steady_config=steady_config,
+            physical_owners=aic_count,
+            source_identity=source_identity,
+            sparse_geometry=sparse_geometry,
+            host_events=host_events,
+        )
+        report["enrichment"]["deployment_source"] = dict(source_identity)
+    if full_range:
+        report["comparison_window_basis"] = "whole_capture"
+    elif not auto_step:
+        report["comparison_window_basis"] = "explicit_steps"
     if offline_exported_dirs:
         report["offline_exported_dirs"] = offline_exported_dirs
     if auto_provenance is not None:
         report["window_provenance"] = dict(auto_provenance)
-    report["enrichment"]["deployment_source"] = dict(source_identity)
     if structure is not None or sim_case is not None:
         from .sim_structure_ingress import apply_structure_ingress
 
@@ -1139,10 +1399,18 @@ def analyze_profile(
             module_traces=structure_module_traces,
             mapping_limit=mapping_limit, max_events=max_mapping_events)
     report["collective_readiness"] = collective_readiness
+    if communication["ranks"]:
+        report["communication"] = communication
+        readiness_communication = collective_readiness.get("communication")
+        if readiness_communication is not None:
+            readiness_communication["exporter_sidecar"] = communication
+    if no_complete_csv_forward:
+        report["step_count"] = 0
+        report["unsliceable_reason"] = "no_complete_layer"
     report["aggregate_only"] = aggregate_only
     reasons = [item for item in report["limitations"] if item.get("code") in {
         "empty_source", "empty_window", "collective_readiness_failed", "capture_records_dropped", "host_events_query_timeout", "host_events_query_failed",
-        "partial_window_coverage", "unresolved_string_ids",
+        "partial_window_coverage", "unresolved_string_ids", "auto_step_unscoped_full_range",
     }]
     report["degraded"] = bool(reasons)
     report["degradation_reasons"] = reasons

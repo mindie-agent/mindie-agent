@@ -28,7 +28,7 @@ import io
 import json
 import os
 import random
-import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -62,8 +62,10 @@ from mindie_agent.core.platform import (
 )
 from mindie_agent.core.process import (
     BoundedPipeCapture,
+    ProcessSpec,
     _write_stdin_stream,
     new_cancellation_token,
+    run_owned,
 )
 from mindie_agent.core.sqlite import SqlitePolicy, open_database
 from mindie_agent.install import doctor as install_doctor
@@ -350,24 +352,27 @@ def test_pbt_p3_timeout_budget_and_timeout_before_oserror(tmp_path: Path) -> Non
     assert violations == [], f"except OSError without preceding TimeoutError: {violations[:10]}"
 
     # 2. Runtime propagation: TimeoutError (an OSError subclass) must never be swallowed in core.process/sqlite.
-    class _TimeoutStream:
-        def read(self, _n: int = -1) -> bytes:
-            raise TimeoutError("simulated pipe read timeout")
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        reader.settimeout(0.02)
+        with (
+            reader.makefile("rb", buffering=0) as stream,
+            pytest.raises(TimeoutError, match="timed out"),
+        ):
+            BoundedPipeCapture().drain_stream(stream, 1024)
 
-        def write(self, _data: Any) -> int:
-            raise TimeoutError("simulated pipe write timeout")
-
-        def flush(self) -> None:
-            return None
-
-        def close(self) -> None:
-            return None
-
-    with pytest.raises(TimeoutError, match="pipe read timeout"):
-        BoundedPipeCapture().drain_stream(_TimeoutStream(), 1024)  # type: ignore[arg-type]
-
-    with pytest.raises(TimeoutError, match="pipe write timeout"):
-        _write_stdin_stream(_TimeoutStream(), b"payload")  # type: ignore[arg-type]
+        # With the peer idle and the send buffer full, a real write times out.
+        writer.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        writer.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            while True:
+                writer.send(b"x" * 8192)
+        writer.settimeout(0.02)
+        with (
+            writer.makefile("wb", buffering=0) as stream,
+            pytest.raises(TimeoutError, match="timed out"),
+        ):
+            _write_stdin_stream(stream, b"payload")
 
     expired_db = tmp_path / "expired_open.sqlite3"
     with pytest.raises(TimeoutError):
@@ -960,82 +965,47 @@ def test_pbt_rt_p2_004_compact_kb_extraction_max_relpath_and_digest_parity(tmp_p
 
 
 @pytest.mark.tier0
-def test_pbt_rt_p2_002_symlink_and_junction_removal_never_calls_rmtree(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """RT-P2-002: Removing symlinks or Windows junctions NEVER calls shutil.rmtree or deletes target contents."""
+def test_pbt_rt_p2_002_link_removal_preserves_target(tmp_path: Path) -> None:
+    """Removing a directory link preserves the target and its contents."""
     case_idx = 0
+    link_modes = ("symlink", "junction") if sys.platform == "win32" else ("symlink",)
 
-    def _gen_link_case(rng: random.Random) -> dict[str, Any]:
+    def _gen_link_case(rng: random.Random) -> tuple[str, str, int]:
+        return rng.choice(link_modes), rng.choice(("installer", "hosts")), rng.randint(1, 4)
+
+    def _prop(sample: tuple[str, str, int]) -> None:
         nonlocal case_idx
         case_idx += 1
-        return {
-            "idx": case_idx,
-            "mode": rng.choice(["symlink", "simulated_junction"]),
-            "api": rng.choice(["installer", "hosts"]),
-            "file_count": rng.randint(1, 4),
-        }
-
-    def _prop(sample: dict[str, Any]) -> None:
-        base = tmp_path / f"link_case_{sample['idx']}"
-        target_dir = base / "precious_target"
-        target_dir.mkdir(parents=True, exist_ok=True)
-        sentinel_files: list[Path] = []
-        for fi in range(sample["file_count"]):
-            sf = target_dir / f"keep_{fi}.txt"
-            sf.write_text(f"preserve-{fi}\n", encoding="utf-8")
-            sentinel_files.append(sf)
-
-        rmtree_calls: list[str] = []
-        real_rmtree = shutil.rmtree
-
-        def _guarded_rmtree(p: Any, *args: Any, **kwargs: Any) -> Any:
-            rmtree_calls.append(str(p))
-            return real_rmtree(p, *args, **kwargs)
-
-        if sample["mode"] == "symlink":
-            link_path = base / "mindie-skill-link"
-            os.symlink(target_dir, link_path, target_is_directory=True)
-            with monkeypatch.context() as mp:
-                mp.setattr(shutil, "rmtree", _guarded_rmtree)
-                if sample["api"] == "installer":
-                    assert install_installer._is_symlink_leaf(link_path) is True
-                    assert install_installer._dir_has_entries(link_path) is False
-                    assert install_installer._safe_rm_path(link_path, dry_run=False) is True
-                else:
-                    removed = install_hosts._remove_tree_safe(link_path, dry_run=False)
-                    assert removed == [link_path]
-            assert not os.path.lexists(link_path)
+        mode, api, file_count = sample
+        base = tmp_path / f"link_case_{case_idx}"
+        target = base / "precious_target"
+        target.mkdir(parents=True)
+        before = {f"keep_{i}.txt": f"preserve-{i}\n" for i in range(file_count)}
+        for name, text in before.items():
+            (target / name).write_text(text, encoding="utf-8")
+        link = base / "mindie-skill-link"
+        if mode == "junction":
+            subprocess.run(
+                ["cmd.exe", "/d", "/c", "mklink", "/J", str(link), str(target)],
+                check=True, capture_output=True, timeout=5,
+            )
         else:
-            junction_path = base / "mindie-skill-junction"
-            junction_path.mkdir()
-            expected_norm = os.path.normcase(os.path.normpath(str(junction_path)))
-            with monkeypatch.context() as mp:
-                mp.setattr(shutil, "rmtree", _guarded_rmtree)
-                mp.setattr(
-                    install_installer,
-                    "_is_junction_target",
-                    lambda t: os.path.normcase(os.path.normpath(strip_extended_path_prefix(t))) == expected_norm,
-                )
-                mp.setattr(
-                    install_hosts,
-                    "_is_junction_target",
-                    lambda t: os.path.normcase(os.path.normpath(strip_extended_path_prefix(t))) == expected_norm,
-                )
-                if sample["api"] == "installer":
-                    assert install_installer._is_symlink_leaf(junction_path) is True
-                    assert install_installer._dir_has_entries(junction_path) is False
-                    assert install_installer._try_rmdir_if_empty(junction_path, dry_run=False) is False
-                    assert install_installer._safe_rm_path(junction_path, dry_run=False) is True
-                else:
-                    removed = install_hosts._remove_tree_safe(junction_path, dry_run=False)
-                    assert removed == [junction_path]
-            assert not os.path.lexists(junction_path)
+            link.symlink_to(target, target_is_directory=True)
+        assert link.samefile(target)
 
-        assert rmtree_calls == [], f"shutil.rmtree must NEVER be called on symlink/junction: {rmtree_calls}"
-        for sf in sentinel_files:
-            assert sf.is_file(), f"Target file deleted through link/junction: {sf}"
+        if api == "installer":
+            assert install_installer._is_symlink_leaf(link)
+            assert not install_installer._dir_has_entries(link)
+            assert not install_installer._try_rmdir_if_empty(link, dry_run=False)
+            assert install_installer._safe_rm_path(link, dry_run=True)
+            assert link.samefile(target)
+            assert install_installer._safe_rm_path(link, dry_run=False)
+        else:
+            assert install_hosts._remove_tree_safe(link, dry_run=True) == [link]
+            assert link.samefile(target)
+            assert install_hosts._remove_tree_safe(link, dry_run=False) == [link]
+        assert not os.path.lexists(link)
+        assert {path.name: path.read_text(encoding="utf-8") for path in target.iterdir()} == before
 
     for_all(_gen_link_case, _prop, examples=24, name="rt_p2_002_link_junction_safe_rm")
 
@@ -1126,6 +1096,16 @@ def test_pbt_rt_p2_003_8host_lifecycle_clean_and_preexisting_configs(
             pre = rng.choice([False, True])
         return {"idx": idx, "host_id": hid, "pre_existing": pre}
 
+    def _write_host_command(path: Path, script: str) -> None:
+        if sys.platform == "win32":
+            path.with_suffix(".py").write_text(script, encoding="utf-8")
+            path.with_suffix(".cmd").write_text(
+                f'@echo off\n"{sys.executable}" -B "%~dpn0.py" %*\n', encoding="utf-8",
+            )
+        else:
+            path.write_text(f"#!{sys.executable} -B\n{script}", encoding="utf-8")
+            path.chmod(0o755)
+
     def _prop(sample: dict[str, Any]) -> None:
         hid: str = sample["host_id"]
         pre: bool = sample["pre_existing"]
@@ -1135,7 +1115,7 @@ def test_pbt_rt_p2_003_8host_lifecycle_clean_and_preexisting_configs(
         env_map = {
             "codex": ("CODEX_HOME", home_dir / ".codex"),
             "cc": ("CLAUDE_CONFIG_DIR", home_dir / ".claude"),
-            "agy": ("ANTIGRAVITY_HOME", home_dir / ".gemini" / "antigravity"),
+            "agy": ("AGY_HOME", home_dir / ".gemini" / "antigravity"),
             "dsh": ("DSH_HOME", home_dir / ".dsh"),
             "kimi": ("KIMI_HOME", home_dir / ".kimi"),
             "wb": ("WORKBUDDY_HOME", home_dir / ".workbuddy"),
@@ -1143,27 +1123,74 @@ def test_pbt_rt_p2_003_8host_lifecycle_clean_and_preexisting_configs(
             "omp": ("OMP_HOME", home_dir / ".omp"),
         }
         env_var, cfg_dir = env_map[hid]
-        path_dir = case_root / "empty_bin"
+        path_dir = case_root / "bin"
+        path_dir.mkdir()
         if hid == "omp":
-            path_dir = case_root / "host_bins"
-            path_dir.mkdir(parents=True, exist_ok=True)
-            omp_stub = path_dir / "omp"
-            omp_stub.write_text(
-                f"#!{sys.executable}\n"
-                "import json, os, sys\n"
-                "from pathlib import Path\n"
-                "args = sys.argv[1:]\n"
-                'omp_home = Path(os.environ["OMP_HOME"])\n'
-                "omp_home.mkdir(parents=True, exist_ok=True)\n"
-                'reg = omp_home / "plugins" / "omp-plugins.lock.json"\n'
-                'reg.parent.mkdir(parents=True, exist_ok=True)\n'
-                'if args[:2] == ["plugin", "link"]:\n'
-                '    data = json.loads(reg.read_text(encoding="utf-8")) if reg.is_file() else {"plugins": {}}\n'
-                '    data.setdefault("plugins", {})["mindie-agent"] = {"path": args[2]}\n'
-                '    reg.write_text(json.dumps(data), encoding="utf-8")\n',
-                encoding="utf-8",
-            )
-            omp_stub.chmod(0o755)
+            _write_host_command(path_dir / "omp", """\
+import json
+import os
+import sys
+from pathlib import Path
+
+assert sys.argv[1:3] == ["plugin", "link"], sys.argv
+source = Path(sys.argv[3])
+manifest = json.loads((source / "package.json").read_text(encoding="utf-8"))
+registry = Path(os.environ["OMP_HOME"]) / "plugins"
+lock = registry / "omp-plugins.lock.json"
+link = registry / "node_modules" / "@mindie-agent" / "omp-plugin"
+link.parent.mkdir(parents=True, exist_ok=True)
+link.symlink_to(source, target_is_directory=True)
+content = json.loads(lock.read_text(encoding="utf-8")) if lock.is_file() else {"plugins": {}}
+content["plugins"][manifest["name"]] = {
+    "path": str(source), "version": manifest["version"], "enabled": True,
+}
+lock.write_text(json.dumps(content), encoding="utf-8")
+""")
+        if hid == "cc":
+            _write_host_command(path_dir / "claude", """\
+import json
+import os
+import sys
+from pathlib import Path
+
+cfg = Path(os.environ["CLAUDE_CONFIG_DIR"])
+plugins = cfg / "plugins"
+known = plugins / "known_marketplaces.json"
+installed = plugins / "installed_plugins.json"
+settings = cfg / "settings.json"
+market = "mindie-agent-marketplace"
+plugin = "mindie-agent@" + market
+
+def load(path):
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+
+def save(path, data):
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+match sys.argv[1:]:
+    case ["plugin", "validate", root]:
+        assert load(Path(root) / ".claude-plugin" / "plugin.json")["name"] == "mindie-agent"
+    case ["plugin", "marketplace", "add", root]:
+        save(known, {market: {"source": {"source": "directory", "path": root}}})
+    case ["plugin", "install", "--scope", "user", name] if name == plugin:
+        root = load(known)[market]["source"]["path"]
+        version = load(Path(root) / ".claude-plugin" / "plugin.json")["version"]
+        save(installed, {"version": 2, "plugins": {plugin: [
+            {"scope": "user", "version": version, "installPath": root},
+        ]}})
+        save(settings, {"enabledPlugins": {plugin: True}})
+    case ["plugin", "list", "--json"]:
+        rows = load(installed).get("plugins", {}).get(plugin, [])
+        enabled = load(settings).get("enabledPlugins", {}).get(plugin, False)
+        print(json.dumps([dict(row, id=plugin, enabled=enabled) for row in rows]))
+    case ["plugin", "uninstall", "--scope", "user", name] if name == plugin:
+        save(installed, {"version": 2, "plugins": {}})
+        save(settings, {"enabledPlugins": {}})
+    case ["plugin", "marketplace", "remove", name] if name == market:
+        save(known, {})
+    case args:
+        raise SystemExit(f"Unexpected Claude arguments: {args!r}")
+""")
         with monkeypatch.context() as mp:
             mp.setenv("HOME", str(home_dir))
             mp.setenv("USERPROFILE", str(home_dir))
@@ -1174,7 +1201,7 @@ def test_pbt_rt_p2_003_8host_lifecycle_clean_and_preexisting_configs(
             mp.delenv("DSH_CONFIG_DIR", raising=False)
 
             seeded_path = _seed_user_config(hid, cfg_dir, home_dir) if pre else None
-            drv = install_hosts.get_host_installers(platform_kind=PlatformKind.LINUX)[hid]
+            drv = install_hosts.get_host_installers()[hid]
 
             # Before apply: both clean and pre-existing user-only homes must report not_installed.
             pre_health = drv.verify_readonly(drv.detect())
@@ -1207,7 +1234,7 @@ def test_pbt_rt_p2_003_8host_lifecycle_clean_and_preexisting_configs(
                 content = seeded_path.read_text(encoding="utf-8")
                 assert "user" in content, f"{hid} uninstall clobbered user entries in {seeded_path}"
 
-    for_all(_gen_host_case, _prop, examples=len(fixed_matrix), name="rt_p2_003_8host_lifecycle")
+    for_all(_gen_host_case, _prop, examples=len(fixed_matrix), name="rt_p2_003_8host_lifecycle", shrink=lambda _: ())
 
 
 @pytest.mark.tier1
@@ -1221,65 +1248,61 @@ def test_rt_p2_002_003_024_uninstall_resilience_win32_dsh_and_wheelhouse_warning
     data_home = tmp_path / "resilience_data"
     cfg_home = tmp_path / "resilience_cfg"
     shim_res = install_shim.write_shim_and_wrapper(data_home=data_home, config_home=cfg_home)
-    attempted: list[str] = []
+    codex_home = tmp_path / "codex"
+    claude_home = tmp_path / "claude"
+    dsh_home = tmp_path / "dsh"
+    for home in (codex_home, claude_home, dsh_home):
+        home.mkdir()
+    broken_toml = codex_home / "config.toml"
+    broken_toml.write_text("[incomplete\n", encoding="utf-8")
+    claude_config = claude_home / ".claude.json"
+    claude_config.write_text('{"mcpServers":{"mindie-agent":{},"user":{}}}', encoding="utf-8")
+    dsh_entry = dsh_home / "plugins" / "mindie-agent" / "index.mjs"
+    dsh_entry.parent.mkdir(parents=True)
+    dsh_entry.write_text("export {};\n", encoding="utf-8")
 
-    class _StubDriver:
-        def __init__(self, hid: str, *, fail: bool = False) -> None:
-            self.host_id = hid
-            self._fail = fail
-
-        def detect(self) -> Any:
-            return install_installer.HostDetection(self.host_id, True, None, tmp_path / self.host_id, None)
-
-        def uninstall(self, detection: Any, *, dry_run: bool = False) -> Any:
-            attempted.append(self.host_id)
-            if self._fail:
-                raise OSError("simulated locked host config")
-            return install_installer.HostInstallReceipt(
-                host_id=self.host_id,
-                outcome=OutcomeState.SUCCEEDED,
-                written_paths=(),
-                verified=True,
-                message="ok",
-            )
-
-    rcpt = install_installer.uninstall_mindie_agent(
-        install_installer.UninstallOptions(
-            hosts=("all",),
-            data_home=data_home,
-            config_home=cfg_home,
-        ),
-        host_installers={
-            "codex": _StubDriver("codex", fail=True),
-            "cc": _StubDriver("cc", fail=False),
-            "dsh": _StubDriver("dsh", fail=False),
-        },
-    )
+    with monkeypatch.context() as env:
+        env.setenv("CODEX_HOME", str(codex_home))
+        env.setenv("CLAUDE_CONFIG_DIR", str(claude_home))
+        env.setenv("DSH_HOME", str(dsh_home))
+        env.setenv("MINDIE_DATA_HOME", str(data_home))
+        env.setenv("PATH", str(tmp_path / "empty-bin"))
+        rcpt = install_installer.uninstall_mindie_agent(
+            install_installer.UninstallOptions(hosts=("all",), data_home=data_home, config_home=cfg_home),
+        )
     assert rcpt.outcome is OutcomeState.FAILED
     assert rcpt.error_code == "HOST_UNINSTALL_FAILED"
-    assert attempted == ["codex", "cc", "dsh"], f"Expected all hosts attempted, got {attempted}"
+    assert tuple(item.host_id for item in rcpt.host_receipts) == ALL_HOST_IDS
+    assert {item.host_id for item in rcpt.host_receipts if item.outcome is OutcomeState.FAILED} == {"codex"}
+    assert broken_toml.read_text(encoding="utf-8") == "[incomplete\n"
+    assert json.loads(claude_config.read_text(encoding="utf-8")) == {"mcpServers": {"user": {}}}
+    assert not dsh_entry.exists()
     assert shim_res.shim_path.is_file(), "Shared shim must NEVER be removed when any host uninstall fails"
 
     # 2. load_host_installers(platform_kind=WIN32) forwards %USERPROFILE%\.dsh
-    fake_home = tmp_path / "win_home"
-    fake_home.mkdir()
-    monkeypatch.setenv("HOME", str(fake_home))
-    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    win_home = tmp_path / "win_home"
+    win_home.mkdir()
+    monkeypatch.setenv("HOME", str(win_home))
+    monkeypatch.setenv("USERPROFILE", str(win_home))
     monkeypatch.setenv("APPDATA", str(tmp_path / "win_roaming"))
     monkeypatch.delenv("DSH_HOME", raising=False)
     monkeypatch.delenv("DSH_CONFIG_DIR", raising=False)
     win_drivers = install_installer.load_host_installers(platform_kind=PlatformKind.WIN32)
-    assert win_drivers["dsh"].detect().config_dir == fake_home / ".dsh"
+    assert win_drivers["dsh"].detect().config_dir == win_home / ".dsh"
 
     # 3. Wheelhouse 0-KB-units stderr [WARN] in install.sh + scripts/install.py
     repo_root = Path(__file__).resolve().parents[2]
     empty_wh = tmp_path / "wh_only"
     empty_wh.mkdir()
     (empty_wh / "mindie_agent-0.2.0-py3-none-any.whl").write_bytes(b"")
-    proc = subprocess.run(
-        [
-            "sh",
-            str(repo_root / "install.sh"),
+    installer_argv = (
+        (sys.executable, "-B", "-X", "utf8", str(repo_root / "scripts" / "install.py"))
+        if sys.platform == "win32"
+        else ("sh", str(repo_root / "install.sh"))
+    )
+    proc = run_owned(ProcessSpec(
+        argv=(
+            *installer_argv,
             "--wheelhouse-dir",
             str(empty_wh),
             "--data-home",
@@ -1289,18 +1312,12 @@ def test_rt_p2_002_003_024_uninstall_resilience_win32_dsh_and_wheelhouse_warning
             "--host",
             "auto",
             "--non-interactive",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        env={
-            **os.environ,
-            "HOME": str(fake_home),
-            "MINDIE_PYTHON": sys.executable,
-            "MINDIE_INSTALL_STANDALONE": "1",
-        },
-        check=False,
-    )
-    assert "[WARN]" in proc.stderr and "0 KB units" in proc.stderr, proc.stderr
-    assert "--corpora" in proc.stderr and "mindie kb sync --offline-bundle" in proc.stderr
+        ),
+        deadline=Deadline.from_timeout(30),
+        env_overrides=(("MINDIE_PYTHON", sys.executable), ("MINDIE_INSTALL_STANDALONE", "1")),
+        env_unset=("_MINDIE_NO_CORPORA_WARNED",),
+    ))
+    stderr = proc.stderr.decode("utf-8")
+    assert "[WARN]" in stderr and "0 KB units" in stderr, stderr
+    assert "--corpora" in stderr and "mindie kb sync --offline-bundle" in stderr
     _ = capsys.readouterr()

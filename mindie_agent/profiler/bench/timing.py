@@ -41,17 +41,39 @@
 from __future__ import annotations
 
 import contextlib
+import csv
+import json
 import logging
 import math
+import os
+import statistics
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
+from mindie_agent.core.io import atomic_write_text
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, run_owned
+from mindie_agent.profiler.capture import lease_receipt
+from mindie_agent.profiler.capture.bundle_verify import (
+    trace_aicore_frequency_mhz,
+    write_bundle_sha256sums,
+)
+from mindie_agent.profiler.capture.collector_evidence import (
+    collect_text_profile,
+    make_text_profiler,
+    text_profile_output,
+)
+from mindie_agent.profiler.sources import _dfx_trace
 from mindie_agent.profiler.sources.events import ProfilerQueryError, ProfilerUsageError
 
 from ...contracts.ir import TimingProtocolSpec
 from .abi import parse_allowed_phy_ids
+from .l0_presets import DAV_2201, build_bench_suite_plan, parse_bench_suites
 from .operators_common import (
     DTYPE_NAMES,
     ELEMENT_BYTES,
@@ -1965,3 +1987,396 @@ __all__ = [
     "make_l2_flush_op", "measure_peak_allocated_bytes", "measurement_modes",
     "parse_allowed_phy_ids", "reset_peak_memory_stats",
 ]
+
+
+_SUITE_WORKER_TIMEOUT_S = 600.0
+_SUITE_SMI_TIMEOUT_S = 45.0
+
+
+@dataclass(frozen=True, slots=True)
+class _ProfiledSuiteCase:
+    case: Mapping[str, Any]
+    enqueue: Callable[[], Any]
+    graph_outputs: Any
+    graph: Any
+
+
+def _suite_enqueue(
+    torch: Any, case: Mapping[str, Any], context: Mapping[str, Any],
+) -> Callable[[], Any]:
+    from .operators import build_operator_enqueue
+    from .operators_attention_mla import (
+        build_kv_rmsnorm_rope_cache,
+        build_paged_dsa,
+        build_transpose_batchmatmul,
+    )
+    from .operators_kv_cache import build_scatter_pa_cache
+    from .operators_moe_comm import build_groupwise_w4a8_quant_matmul
+    from .operators_norm_quant import build_dynamic_mx_quant, build_rmsnorm_matmul
+
+    builder = {
+        "sparse_flash_attention": build_paged_dsa,
+        "lightning_indexer": build_paged_dsa,
+        "kv_rmsnorm_rope_cache": build_kv_rmsnorm_rope_cache,
+        "transpose_batchmatmul": build_transpose_batchmatmul,
+        "scatter_pa_cache": build_scatter_pa_cache,
+        "dynamic_mx_quant": build_dynamic_mx_quant,
+        "rmsnorm_matmul": build_rmsnorm_matmul,
+    }.get(case["op"])
+    if builder is not None:
+        return builder(torch, case, context)
+    if case["op"] == "quant_matmul" and case["dtype"] == "w4a8":
+        return build_groupwise_w4a8_quant_matmul(torch, case, context)
+    return build_operator_enqueue(torch, case, context, hot=True)
+
+
+def _prepare_suite_case(
+    torch: Any, case: Mapping[str, Any], context: Mapping[str, Any], warmup_iters: int,
+) -> _ProfiledSuiteCase:
+    enqueue = _suite_enqueue(torch, case, context)
+    for _ in range(warmup_iters):
+        enqueue()
+    torch.npu.synchronize()
+    if case["capture_mode"] == "eager":
+        return _ProfiledSuiteCase(case, enqueue, None, None)
+    graph = torch.npu.NPUGraph()
+    try:
+        with torch.npu.graph(graph):
+            outputs = enqueue()
+        for _ in range(warmup_iters):
+            graph.replay()
+        torch.npu.synchronize()
+    except BaseException:
+        graph.reset()
+        raise
+    return _ProfiledSuiteCase(case, graph.replay, outputs, graph)
+
+
+def _measure_suite_case(torch: Any, prepared: _ProfiledSuiteCase, iterations: int) -> dict[str, Any]:
+    case = prepared.case
+    burst = int(case["burst_len"]) if "burst_len" in case else 1
+    calls = [(torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)) for _ in range(iterations)]
+    submit_us = []
+    start_ns = time.time_ns()
+    with torch.autograd.profiler.record_function(str(case["case_id"])):
+        for begin, end in calls:
+            begin.record()
+            started = time.perf_counter_ns()
+            for _ in range(burst):
+                prepared.enqueue()
+            submit_us.append((time.perf_counter_ns() - started) / 1000.0 / burst)
+            end.record()
+            end.synchronize()
+    end_ns = time.time_ns()
+    samples = [float(begin.elapsed_time(end)) * 1000.0 for begin, end in calls]
+    if any(not math.isfinite(value) or value <= 0 for value in samples):
+        raise ProfilerUsageError(f"invalid NPU event durations for {case['case_id']}")
+    return {
+        "case_id": case["case_id"], "op": case["op"], "shape": case["shape"],
+        "dtype": case["dtype"], "output_dtype": case["output_dtype"],
+        "burst_len": burst, "samples_us": samples,
+        "device_event_p50_us": _median(samples), "device_event_mean_us": statistics.fmean(samples),
+        "device_event_p90_us": _percentile(samples, 0.9), "host_submit_us_per_op": _median(submit_us),
+        "wall_start_ns": start_ns, "wall_end_ns": end_ns, "kernel_summary": {},
+    }
+
+
+def _assign_suite_kernel_rows(path: Path, timings: list[dict[str, Any]]) -> None:
+    from bisect import bisect_right
+    from decimal import Decimal, InvalidOperation
+
+    starts = [row["wall_start_ns"] for row in timings]
+    with path.open(encoding="utf-8-sig", newline="") as stream:
+        for kernel in csv.DictReader(stream):
+            try:
+                start = int(Decimal(kernel["Start Time(us)"].strip()) * 1000)
+                duration = float(kernel["Duration(us)"])
+                name = kernel["Name"].strip()
+            except (KeyError, ValueError, OverflowError, InvalidOperation) as exc:
+                _dfx_trace.record_degraded("kernel_attribution_invalid_row", str(exc))
+                continue
+            index = bisect_right(starts, start) - 1
+            if index < 0 or not name or not math.isfinite(duration) or duration <= 0:
+                continue
+            timing = timings[index]
+            if start + round(duration * 1000) > timing["wall_end_ns"]:
+                continue
+            summary = timing["kernel_summary"].setdefault(name, {"count": 0, "total_duration_us": 0.0,
+                                                                 "min_duration_us": duration})
+            summary["count"] += 1
+            summary["total_duration_us"] += duration
+            summary["min_duration_us"] = min(summary["min_duration_us"], duration)
+    for row in timings:
+        row["kernel_attribution"] = "epoch_window" if row["kernel_summary"] else "unavailable"
+
+
+def _summarize_p15(timings: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    def floor(ops: tuple[str, ...]) -> float | None:
+        kernels = [
+            entry["min_duration_us"] for row in timings if row["op"] in ops and row["burst_len"] == 1
+            for entry in row["kernel_summary"].values()
+        ]
+        return min(kernels) if kernels else None
+
+    return {
+        "aic_first_issue_us": floor(("matmul",)),
+        "aiv_floor_us": floor(("rms_norm", "vector_add")),
+        "kernel_floor_source": "minimum_observed_kernel_duration_us",
+        "host_submit_burst_us_per_op": [
+            {"op": row["op"], "burst_len": row["burst_len"], "p50_us_per_op": row["host_submit_us_per_op"]}
+            for row in timings if row["burst_len"] > 1
+        ],
+    }
+
+
+def _run_profiled_bench_suite_in_process(
+    suite: str, *, output_dir: Path, mode: str, aic_metrics: str, sku: str | None,
+    warmup_iters: int, profiled_iters: int, max_cases: int | None,
+    precheck: Mapping[str, Any] | None, devices: Sequence[int] = (),
+) -> dict[str, Any]:
+    from .operators_common import bootstrap_vllm_ascend_custom_op_env
+
+    bootstrap_vllm_ascend_custom_op_env(allow_cpu_smoke=False)
+    import torch
+    import torch_npu
+
+    from .env_fingerprint import infer_soc_arch, probe_cann_version, probe_driver_version
+
+    torch.npu.set_device(0)
+    torch.npu.synchronize()
+    observed_sku = torch.npu.get_device_name(0)
+    observed_arch = infer_soc_arch(observed_sku)
+    if observed_arch != "A5":
+        torch.npu.config.allow_internal_format = True
+    driver = precheck["driver_version"] if precheck is not None else probe_driver_version()
+    plan = build_bench_suite_plan(
+        suite, sku=observed_sku if sku is None else sku, mode=mode, aic_metrics=aic_metrics,
+        driver_version=driver, max_cases=max_cases,
+    )
+    if sku is not None and observed_arch != "unknown" and observed_arch != plan["soc_arch"]:
+        raise ProfilerUsageError(f"declared SKU {sku!r} conflicts with observed device {observed_sku!r}")
+    context = {"device": {"ordinal": 0}, "torch_npu": torch_npu, "soc_arch": plan["soc_arch"], "hot": True}
+    prepared: list[_ProfiledSuiteCase] = []
+    skipped = list(plan["skipped_cases"])
+    timings: list[dict[str, Any]] = []
+    receipt: dict[str, Any] = {
+        "status": "failed", "plan": plan, "suite": suite, "mode": mode, "aic_metrics": aic_metrics,
+        "hardware_guards_applied": plan["hardware_guards_applied"], "skipped_cases": skipped,
+        "timed_cases": 0,
+    }
+    try:
+        with torch.inference_mode(), tempfile.TemporaryDirectory(prefix=".suite-", dir=output_dir) as scratch:
+            for case in plan["cases"]:
+                try:
+                    prepared.append(_prepare_suite_case(torch, case, context, warmup_iters))
+                except TimeoutError:
+                    raise
+                except (AttributeError, NotImplementedError, RuntimeError, TypeError, ValueError, ProfilerUsageError) as exc:
+                    skipped.append({"case_id": case["case_id"], "op": case["op"], "shape": case["shape"],
+                                    "error": f"{type(exc).__name__}: {exc}"})
+            if not prepared:
+                receipt["error"] = "no runnable NPU cases"
+                return receipt
+            with make_text_profiler(
+                torch_npu, Path(scratch), aic_metrics=aic_metrics, data_simplification=False,
+            ):
+                for active in prepared:
+                    timings.append(_measure_suite_case(torch, active, profiled_iters))
+            artifact = collect_text_profile(text_profile_output(Path(scratch)), output_dir)
+            artifact["physical_device_ids"] = list(devices)
+            kernel_csv_path = output_dir / artifact["relative_path"]
+            _assign_suite_kernel_rows(kernel_csv_path, timings)
+            p15 = _summarize_p15(timings) if suite == "p15_launch_floor" else None
+            atomic_write_text(
+                output_dir / "case_timings.jsonl",
+                "".join(json.dumps(row, sort_keys=True, allow_nan=False) + "\n" for row in timings),
+            )
+            suite_status = "partial" if any("case_id" in row for row in skipped) else "ok"
+            meta = {
+                "schema_version": "mindie-profiled-bench-suite/1", "suite": suite, "model": suite,
+                "status": suite_status,
+                "sku": plan["sku"], "observed_sku": observed_sku, "driver_version": driver,
+                "cann_version": probe_cann_version()["cann_version"], "execution_mode": mode,
+                "aic_metrics": aic_metrics, "kernel_details_sha256": artifact["sha256"],
+                "kernel_details_path": artifact["relative_path"], "devices": list(devices),
+                "kernel_csvs": [artifact], "hardware_guards_applied": plan["hardware_guards_applied"],
+                "precheck_log": "npu_smi_precheck.txt" if precheck is not None else None,
+                "skipped_cases": skipped, "timed_cases": len(timings), "p15_summary": p15,
+            }
+            observed = trace_aicore_frequency_mhz(kernel_csv_path.with_name("trace_view.json"))
+            if observed is not None:
+                meta["observed_aicore_freq_mhz"] = observed
+            if aic_metrics == "PipeUtilization" and not artifact["pipe_utilization_present"]:
+                receipt["error"] = "kernel export has no PipeUtilization values"
+                return receipt
+            atomic_write_text(output_dir / "capture_meta.json", json.dumps(meta, indent=2, sort_keys=True) + "\n")
+            receipt.update(status=suite_status,
+                           timed_cases=len(timings), p15_summary=p15, kernel_csvs=[artifact],
+                           capture_meta_path=str(output_dir / "capture_meta.json"))
+            return receipt
+    finally:
+        try:
+            torch.npu.synchronize()
+            for item in prepared:
+                if item.graph is not None:
+                    item.graph.reset()
+        finally:
+            prepared.clear()
+            torch.npu.empty_cache()
+            atomic_write_text(output_dir / "suite_receipt.json", json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+
+
+def _suite_worker_cli() -> int:
+    options = json.loads(sys.argv[1])
+    options["output_dir"] = Path(options["output_dir"])
+    receipt = _run_profiled_bench_suite_in_process(**options)
+    return 1 if receipt["status"] == "failed" else 0
+
+
+def run_profiled_bench_suite(
+    suite: str, *, output_dir: str | Path, mode: str = "eager", aic_metrics: str = "PipeUtilization",
+    sku: str | None = None, devices: str | Sequence[int] | None = None,
+    require_idle_dies: bool = False, emit_release_receipt: bool = False, warmup_iters: int = 3,
+    profiled_iters: int = 8, max_cases: int | None = None, dry_run: bool = False,
+    isolate_subprocess: bool = True,
+) -> dict[str, Any]:
+    if type(warmup_iters) is not int or type(profiled_iters) is not int or warmup_iters < 0 or profiled_iters < 1:
+        raise ProfilerUsageError("warmup_iters must be non-negative and profiled_iters must be positive")
+    suites = parse_bench_suites(suite)
+    if mode not in ("eager", "aclgraph") or not aic_metrics.strip():
+        raise ProfilerUsageError(f"invalid benchmark suite, mode or metrics: {suite}, {mode}, {aic_metrics}")
+    if max_cases is not None and (type(max_cases) is not int or max_cases < 1):
+        raise ProfilerUsageError("max_cases must be a positive integer")
+    if len(suites) > 1:
+        if dry_run:
+            plans = [
+                build_bench_suite_plan(
+                    name, sku=DAV_2201 if sku is None else sku, mode=mode,
+                    aic_metrics=aic_metrics, max_cases=max_cases,
+                )
+                for name in suites
+            ]
+            return {
+                "status": "dry_run",
+                "suites": list(suites),
+                "mode": mode,
+                "aic_metrics": aic_metrics,
+                "sku_source": "declared" if sku is not None else "default_placeholder",
+                "plans": plans,
+            }
+        root_out = Path(output_dir).absolute()
+        root_out.mkdir(parents=True, exist_ok=True)
+        suite_results: list[dict[str, Any]] = []
+        for name in suites:
+            suite_results.append(run_profiled_bench_suite(
+                name, output_dir=root_out / name, mode=mode, aic_metrics=aic_metrics,
+                sku=sku, devices=devices, require_idle_dies=require_idle_dies,
+                emit_release_receipt=emit_release_receipt, warmup_iters=warmup_iters,
+                profiled_iters=profiled_iters, max_cases=max_cases, dry_run=False,
+                isolate_subprocess=isolate_subprocess,
+            ))
+        statuses = [str(item.get("status") or "failed") for item in suite_results]
+        if any(state not in {"ok", "partial"} for state in statuses):
+            agg_status = "failed"
+        elif any(state == "partial" for state in statuses):
+            agg_status = "partial"
+        else:
+            agg_status = "ok"
+        summary: dict[str, Any] = {
+            "status": agg_status,
+            "suites": list(suites),
+            "mode": mode,
+            "aic_metrics": aic_metrics,
+            "output_dir": str(root_out),
+            "results": suite_results,
+        }
+        atomic_write_text(
+            root_out / "multi_suite_receipt.json",
+            json.dumps(summary, indent=2, sort_keys=True) + "\n",
+        )
+        return summary
+    suite = suites[0]
+    if dry_run:
+        plan = build_bench_suite_plan(
+            suite, sku=DAV_2201 if sku is None else sku, mode=mode, aic_metrics=aic_metrics, max_cases=max_cases,
+        )
+        return {"status": "dry_run", "plan": plan, "hardware_guards_applied": plan["hardware_guards_applied"],
+                "aic_metrics": aic_metrics, "mode": mode, "suite": suite,
+                "sku_source": "declared" if sku is not None else "default_placeholder"}
+    out_dir = Path(output_dir).absolute()
+    mask = os.environ.get("ASCEND_RT_VISIBLE_DEVICES") if devices is None else devices
+    dies = () if mask is None else lease_receipt.parse_phy_id_list(
+        mask if isinstance(mask, str) else tuple(mask), field_name="devices",
+    )
+    if (require_idle_dies or emit_release_receipt) and not dies:
+        raise ProfilerUsageError("idle admission and release receipts require physical device IDs")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if any((out_dir / name).exists() for name in ("suite_receipt.json", "kernel_details.csv", "ASCEND_PROFILER_OUTPUT")):
+        raise ProfilerUsageError(f"benchmark output already contains a capture: {out_dir}")
+    precheck = None
+    if require_idle_dies:
+        precheck = lease_receipt.verify_idle_dies(
+            dies, Deadline.from_timeout(_SUITE_SMI_TIMEOUT_S),
+            precheck_output=out_dir / "npu_smi_precheck.txt",
+            receipt_output=out_dir / "npu_smi_precheck_receipt.json",
+        ).to_dict()
+    options = {
+        "suite": suite, "output_dir": str(out_dir), "mode": mode, "aic_metrics": aic_metrics, "sku": sku,
+        "warmup_iters": warmup_iters, "profiled_iters": profiled_iters, "max_cases": max_cases, "precheck": precheck,
+        "devices": list(dies),
+    }
+    from .operators_common import discover_custom_op_env_overrides
+
+    env = discover_custom_op_env_overrides()
+    if dies:
+        env["ASCEND_RT_VISIBLE_DEVICES"] = ",".join(map(str, dies))
+    receipt: dict[str, Any] | None = None
+    try:
+        if isolate_subprocess and os.environ.get("MINDIE_BENCH_SUITE_IN_WORKER") != "1":
+            script = "from mindie_agent.profiler.bench.timing import _suite_worker_cli; raise SystemExit(_suite_worker_cli())"
+            result = run_owned(ProcessSpec(
+                argv=(sys.executable, "-c", script, json.dumps(options)),
+                env_overrides=tuple({**env, "MINDIE_BENCH_SUITE_IN_WORKER": "1"}.items()),
+                deadline=Deadline.from_timeout(_SUITE_WORKER_TIMEOUT_S),
+            ))
+            atomic_write_text(out_dir / "suite_worker.log",
+                              result.stdout.decode("utf-8", errors="replace")
+                              + result.stderr.decode("utf-8", errors="replace"))
+            path = out_dir / "suite_receipt.json"
+            receipt = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {
+                "suite": suite, "mode": mode, "aic_metrics": aic_metrics,
+            }
+            if result.exit_code != 0 or result.timed_out or not path.is_file():
+                receipt.update(status="failed", exit_code=result.exit_code, timed_out=result.timed_out,
+                               worker_log="suite_worker.log")
+                atomic_write_text(path, json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        else:
+            with lease_receipt.scoped_lease_env({"env": env}):
+                receipt = _run_profiled_bench_suite_in_process(
+                    suite, output_dir=out_dir, mode=mode, aic_metrics=aic_metrics, sku=sku,
+                    warmup_iters=warmup_iters, profiled_iters=profiled_iters, max_cases=max_cases, precheck=precheck,
+                    devices=dies,
+                )
+        return receipt
+    finally:
+        try:
+            if emit_release_receipt:
+                released = lease_receipt.emit_release_receipt(
+                    dies, Deadline.from_timeout(_SUITE_SMI_TIMEOUT_S),
+                    output_path=out_dir / "npu_smi_release_receipt.json", raw_output_path=out_dir / "npu_smi_after.txt",
+                )
+                if receipt is not None:
+                    receipt["release_receipt"] = released.to_dict()
+                    atomic_write_text(out_dir / "suite_receipt.json", json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        except TimeoutError:
+            raise
+        except (ProfilerUsageError, OSError) as exc:
+            if receipt is not None:
+                receipt.update(status="failed", release_error=str(exc))
+                atomic_write_text(out_dir / "suite_receipt.json", json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+            raise
+        finally:
+            write_bundle_sha256sums(out_dir)
+
+
+__all__ += ["run_profiled_bench_suite"]

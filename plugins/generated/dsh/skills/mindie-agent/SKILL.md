@@ -1,6 +1,7 @@
 ---
 name: mindie-agent
-description: Default-on Ascend NPU AI engineering MCP & CLI substrate.
+description: Default-on Ascend NPU AI engineering MCP & CLI substrate (incl. CANN
+  op-ABI inspect-op-abi).
 user-invocable: false
 ---
 # MindIE Agent — Ascend NPU Engineering Routing

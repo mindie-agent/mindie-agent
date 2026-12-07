@@ -16,9 +16,15 @@
 [Timeouts & Locks] O(rank) metadata operations, no device contexts or locks.
 [Side-Effect Policy] Immutable metadata only; never allocates tensor payloads.
 """
-from dataclasses import dataclass, replace
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
 from math import prod
-from typing import Any
+from typing import TypedDict
+
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, LookupResult, Slot
+from mindie_agent.sim.schema.overrides import Override
 
 #: How a value obtains its execution-time binding.  ``static`` means the
 #: declaration is already complete; the other kinds name the symbol, event or
@@ -27,15 +33,36 @@ from typing import Any
 TENSOR_BINDINGS = frozenset({"static", "symbolic", "event", "external"})
 
 
+class TensorLayoutFields(TypedDict):
+    shape: tuple[int, ...]
+    strides: tuple[int, ...]
+    offset: int
+    storage_shape: tuple[int, ...]
+
+
+class TensorValueFields(TypedDict):
+    producer: str
+    dtype: str
+    layout: TensorLayoutFields
+    output: str | int
+    quant: str
+    layout_kind: str
+    storage: str
+    alias_of: str
+    state_version: int | JsonNull
+    binding: str
+    binding_name: str
+
+
 @dataclass(frozen=True)
 class TensorLayout:
     shape: tuple[int, ...]
     strides: tuple[int, ...]
     offset: int = 0
-    storage_shape: tuple[int, ...] = ()
+    storage_shape: tuple[int, ...] = field(default_factory=tuple)
 
     @classmethod
-    def contiguous(cls, shape):
+    def contiguous(cls, shape: Iterable[int]) -> TensorLayout:
         shape = tuple(shape)
         stride, strides = 1, []
         for size in reversed(shape):
@@ -44,11 +71,11 @@ class TensorLayout:
         return cls(shape, tuple(reversed(strides)), storage_shape=shape)
 
     @property
-    def elements(self):
+    def elements(self) -> int:
         return prod(self.shape)
 
     @property
-    def is_contiguous(self):
+    def is_contiguous(self) -> bool:
         if not self.elements:
             return True
         stride = 1
@@ -58,7 +85,7 @@ class TensorLayout:
             stride *= size
         return True
 
-    def narrow(self, axis, start, length):
+    def narrow(self, axis: int, start: int, length: int) -> TensorLayout:
         axis %= len(self.shape)
         if start < 0 or length < 0 or start + length > self.shape[axis]:
             raise ValueError("tensor_slice_exceeds_dimension")
@@ -66,24 +93,24 @@ class TensorLayout:
         shape[axis] = length
         return replace(self, shape=tuple(shape), offset=self.offset + start * self.strides[axis])
 
-    def permute(self, axes):
+    def permute(self, axes: Iterable[int]) -> TensorLayout:
         axes = tuple(axes)
         if sorted(axes) != list(range(len(self.shape))):
             raise ValueError("tensor_permutation_requires_each_axis")
         return replace(self, shape=tuple(self.shape[i] for i in axes),
                        strides=tuple(self.strides[i] for i in axes))
 
-    def reshape_view(self, shape):
-        """Return the same address sequence in a new shape, or None for a copy."""
+    def reshape_view(self, shape: Iterable[int]) -> LookupResult[TensorLayout]:
+        """Find a layout with the same address sequence in a new shape."""
         shape = tuple(shape)
         if any(size < 0 for size in shape) or prod(shape) != self.elements:
             raise ValueError("reshape_requires_same_element_count")
         if not self.elements:
-            return replace(TensorLayout.contiguous(shape), offset=self.offset,
-                           storage_shape=self.storage_shape)
+            return LookupResult.hit(replace(TensorLayout.contiguous(shape), offset=self.offset,
+                                            storage_shape=self.storage_shape))
         # A contiguous chunk can be split into arbitrary dimensions. Crossing
         # a gap between chunks would change addresses and requires a copy.
-        chunks = []
+        chunks: list[tuple[int, int]] = []
         for size, stride in zip(reversed(self.shape), reversed(self.strides)):
             if size == 1:
                 continue
@@ -99,12 +126,12 @@ class TensorLayout:
                 consumed *= shape[index]
                 index -= 1
             if consumed != count:
-                return None
+                return LookupResult.miss()
         if index >= 0:
-            return None
-        return replace(self, shape=shape, strides=tuple(strides))
+            return LookupResult.miss()
+        return LookupResult.hit(replace(self, shape=shape, strides=tuple(strides)))
 
-    def to_dict(self):
+    def to_dict(self) -> TensorLayoutFields:
         # Direct projection: ``dataclasses.asdict`` recurses through every
         # declared field (53k calls for one 92-layer model) only to copy tuple
         # values verbatim.  The layout is two tuples and two integers.
@@ -139,24 +166,25 @@ class TensorValue:
     #: Logical value identity this value aliases; empty means no alias.
     alias_of: str = ""
     #: State generation this value reads or writes, when it is state.
-    state_version: int | None = None
+    state_version: Slot[int] = EMPTY_SLOT
     #: ``static``/``symbolic``/``event``/``external`` binding source.
     binding: str = "static"
     #: Symbol, event or external input that supplies a dynamic binding.
     binding_name: str = ""
 
-    def __post_init__(self):
-        if not isinstance(self.producer, str):
-            raise TypeError("tensor_value_producer_requires_string")
+    def __post_init__(self) -> None:
         if not isinstance(self.dtype, str) or not self.dtype:
             raise ValueError("tensor_value_dtype_requires_nonempty_string")
         if not isinstance(self.layout, TensorLayout):
             raise TypeError("tensor_value_layout_requires_tensor_layout")
         if not isinstance(self.output, (str, int)) or isinstance(self.output, bool):
             raise TypeError("tensor_value_output_requires_string_or_int")
-        for name in ("quant", "layout_kind", "storage", "alias_of", "binding",
-                     "binding_name"):
-            if not isinstance(getattr(self, name), str):
+        for name, value in (
+            ("producer", self.producer), ("quant", self.quant), ("layout_kind", self.layout_kind),
+            ("storage", self.storage), ("alias_of", self.alias_of), ("binding", self.binding),
+            ("binding_name", self.binding_name),
+        ):
+            if not isinstance(value, str):
                 raise TypeError(f"tensor_value_{name}_requires_string")
         if not self.layout_kind:
             raise ValueError("tensor_value_layout_kind_requires_nonempty_string")
@@ -164,38 +192,36 @@ class TensorValue:
             raise ValueError(f"tensor_value_binding_unknown:{self.binding}")
         if self.binding != "static" and not self.binding_name:
             raise ValueError(f"tensor_value_binding_name_required:{self.binding}")
-        if self.state_version is not None and (
-                not isinstance(self.state_version, int)
-                or isinstance(self.state_version, bool)
-                or self.state_version < 0):
+        if self.state_version.present and (
+                not isinstance(self.state_version.value, int) or isinstance(self.state_version.value, bool)
+                or self.state_version.value < 0):
             raise ValueError("tensor_value_state_version_requires_nonnegative_int")
 
-    def narrow(self, axis, start, length):
+    def narrow(self, axis: int, start: int, length: int) -> TensorValue:
         return replace(self, layout=self.layout.narrow(axis, start, length))
 
-    def permute(self, axes):
+    def permute(self, axes: Iterable[int]) -> TensorValue:
         return replace(self, layout=self.layout.permute(axes))
 
     def with_binding(self, binding: str, name: str = "",
-                     *, state_version: int | None = None) -> "TensorValue":
+                     *, state_version: Override[int] = Override()) -> TensorValue:
         """Return the same representation bound to another execution source."""
         return replace(self, binding=binding, binding_name=name,
-                       state_version=(self.state_version if state_version is None
-                                      else state_version))
+                       state_version=Slot.of(state_version.value) if state_version.specified else self.state_version)
 
     @property
-    def key(self) -> tuple:
+    def key(self) -> tuple[str, str, TensorLayout, str | int, str, str, str, str, Slot[int], str, str]:
         return (self.producer, self.dtype, self.layout, self.output, self.quant,
                 self.layout_kind, self.storage, self.alias_of,
                 self.state_version, self.binding, self.binding_name)
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> TensorValueFields:
         return {
             "producer": self.producer, "dtype": self.dtype,
             "layout": self.layout.to_dict(), "output": self.output,
             "quant": self.quant, "layout_kind": self.layout_kind,
             "storage": self.storage, "alias_of": self.alias_of,
-            "state_version": self.state_version, "binding": self.binding,
+            "state_version": self.state_version.value if self.state_version.present else JsonNull.NULL, "binding": self.binding,
             "binding_name": self.binding_name,
         }
 

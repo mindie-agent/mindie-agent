@@ -25,6 +25,7 @@ import re
 from collections.abc import Sequence
 from pathlib import Path
 
+from mindie_agent.core.observability import record_degraded
 from mindie_agent.knowledge.api import ParsedRef, UnitIdentity
 
 __all__ = (
@@ -300,7 +301,8 @@ def parse_ref(raw: str) -> ParsedRef | None:
         node_path, leaf = body.rsplit("/", 1)
         try:
             validate_node_path(node_path)
-        except ValueError:
+        except ValueError as exc:
+            record_degraded("knowledge_ref_invalid", type(exc).__name__)
             return None
     else:
         leaf = body
@@ -309,7 +311,8 @@ def parse_ref(raw: str) -> ParsedRef | None:
         if node_path is not None:
             try:
                 validate_unit_path_budget(node_path, leaf)
-            except ValueError:
+            except ValueError as exc:
+                record_degraded("knowledge_ref_invalid", type(exc).__name__)
                 return None
         return ParsedRef(
             raw=raw,
@@ -327,7 +330,8 @@ def parse_ref(raw: str) -> ParsedRef | None:
         if node_path is not None:
             try:
                 validate_unit_path_budget(node_path, f"unit-{leaf}")
-            except ValueError:
+            except ValueError as exc:
+                record_degraded("knowledge_ref_invalid", type(exc).__name__)
                 return None
         return ParsedRef(
             raw=raw,
@@ -405,7 +409,8 @@ def resolve_evidence_path(
         target = (root_resolved / cand).resolve()
         try:
             target.relative_to(root_resolved)
-        except ValueError:
+        except ValueError as exc:
+            record_degraded("evidence_root_mismatch", type(exc).__name__)
             continue
         if target.is_file():
             return cand

@@ -43,7 +43,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from mindie_agent.core.consent import ConsentRecord, ConsentState, evaluate_consent
+from mindie_agent.core.consent import (
+    SHARING_SCOPE_REQUIRED,
+    ConsentRecord,
+    ConsentState,
+    evaluate_consent,
+)
 from mindie_agent.core.locks import try_singleflight_lock
 from mindie_agent.core.net import (
     EnterpriseNetworkError,
@@ -54,7 +59,7 @@ from mindie_agent.core.net import (
     git_transport_environment,
 )
 from mindie_agent.core.observability import record_degraded
-from mindie_agent.core.outcome import Deadline, ExitCode, OutcomeState
+from mindie_agent.core.outcome import Deadline, EffectState, ExitCode, OutcomeState, SubmissionState
 from mindie_agent.core.platform import (
     resolve_config_home,
     resolve_diagnostics_root,
@@ -73,7 +78,6 @@ from mindie_agent.diagnostics.api import (
 )
 from mindie_agent.diagnostics.bundle_doctor import (
     export_issue_event,
-    has_redaction_findings,
     prune_diagnostics,
 )
 from mindie_agent.diagnostics.context import bind_self_log_root, new_hex32
@@ -83,7 +87,7 @@ from mindie_agent.diagnostics.outbox import (
     QueueFullError,
     expire_stale_pending,
 )
-from mindie_agent.diagnostics.ring import active_consent_scope_key
+from mindie_agent.diagnostics.ring import active_consent_scope_key, has_diagnostic_leaks
 
 __all__ = (
     "CARD_MAX_BYTES",
@@ -459,7 +463,7 @@ def _passes_outbound_redaction_gate(
     deadline: Deadline | None = None,
 ) -> tuple[bool, str | None]:
     combined = f"{title}\n{body}"
-    if has_redaction_findings(combined):
+    if has_diagnostic_leaks(combined):
         return False, "redaction_scan_rejected"
     if enable_gitleaks or gitleaks_bin is not None:
         with tempfile.TemporaryDirectory(prefix="mindie-diag-card-") as tmp_dir:
@@ -991,7 +995,8 @@ def _scan_reportable_events(
                 entries = list(it)
         except TimeoutError:
             raise
-        except OSError:
+        except OSError as exc:
+            record_degraded("reporter_log_scan_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
             continue
 
         for entry in entries:
@@ -1041,7 +1046,8 @@ def _scan_reportable_events(
                     matched.append(parsed)
             except TimeoutError:
                 raise
-            except OSError:
+            except OSError as exc:
+                record_degraded("reporter_log_read_failed", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
                 continue
 
     if corrupt_lines > 0:
@@ -1229,6 +1235,11 @@ def _drain_single_entry(
             fault_signature=entry.fault_signature,
             outcome="permanent_failed",
             error_code="invalid_outbox_payload_type",
+        )
+
+    if has_diagnostic_leaks(raw_event):
+        return _record_redaction_failure(
+            outbox, entry, error_code="redaction_scan_rejected", lease_token=lease_token, now=now,
         )
 
     title, body = render_triage_card(
@@ -1453,7 +1464,8 @@ def _safe_cwd() -> Path | None:
         return Path.cwd()
     except TimeoutError:
         raise
-    except OSError:
+    except OSError as exc:
+        record_degraded("reporter_cwd_unavailable", f"{type(exc).__name__} (errno={getattr(exc, 'errno', None)})")
         return None
 
 
@@ -1485,6 +1497,7 @@ def _run_dry_run_readonly(
             and entry.attempts == 0
             and entry.attempt_timestamp is None
             and entry.first_seen <= cutoff
+            and entry.lease_until <= cur_now
         )
         if is_stale_pending:
             expired_count += 1
@@ -1498,6 +1511,7 @@ def _run_dry_run_readonly(
             and entry.repository == repository
             and entry.consent_revision == consent_record.choice_revision
             and entry.next_attempt <= cur_now
+            and entry.lease_until <= cur_now
         ):
             candidates.append(entry)
 
@@ -1506,6 +1520,9 @@ def _run_dry_run_readonly(
         captured_at = _parse_iso_epoch(raw_evt.get("timestamp_utc"))
         issue_evt = export_issue_event(raw_evt)
         if issue_evt is None or captured_at is None:
+            continue
+        if has_diagnostic_leaks(issue_evt):
+            record_degraded("REPORTER_INCIDENT_REDACTION_BLOCKED", "Projected incident failed privacy verification")
             continue
         build_fp = compute_build_fingerprint(issue_evt)
         fault_sig = compute_fault_signature(issue_evt)
@@ -1619,7 +1636,8 @@ def _run_dry_run_readonly(
         repository=repository,
         dry_run=True,
         ingested_count=ingested_count,
-        expired_pending_count=expired_count,
+        expired_pending_count=0,
+        would_expire_count=expired_count,
         attempted_count=len(items),
         items=tuple(items),
         response_bytes_used=0,
@@ -1772,6 +1790,9 @@ def run_report_drain(
                     issue_evt = export_issue_event(raw_evt)
                     if issue_evt is None or captured_at is None:
                         continue
+                    if has_diagnostic_leaks(issue_evt):
+                        record_degraded("REPORTER_INCIDENT_REDACTION_BLOCKED", "Projected incident failed privacy verification")
+                        continue
                     build_fp = compute_build_fingerprint(issue_evt)
                     fault_sig = compute_fault_signature(issue_evt)
                     outbox_fp = compute_outbox_fingerprint(
@@ -1919,6 +1940,23 @@ def drain_receipt_to_tool_result(
 ) -> ToolResult[ReportDrainReceipt]:
     """Wrap ReportDrainReceipt into mindie.result/1 ToolResult enforcing P4.1 Receipt Honesty."""
     resolved_op = op_id or f"op_{new_hex32()[:16]}"
+    if receipt.status == "skipped_consent":
+        return ToolResult(
+            outcome=OutcomeState.FAILED,
+            op_id=resolved_op,
+            payload=receipt,
+            submission=SubmissionState.UNCERTAIN if receipt.attempted_count else SubmissionState.NOT_SENT,
+            is_error=True,
+            exit_code=ExitCode.PRECONDITION_DENIED,
+            error_code=SHARING_SCOPE_REQUIRED,
+            message=f"Diagnostic reporting consent denied: {receipt.receipt_warning}",
+            remediation="Review outbound sharing with 'mindie sharing status'.",
+            reportable=False,
+            effect_state=EffectState.FAILED if receipt.attempted_count else EffectState.NOT_APPLIED,
+            retryable=False,
+            receipt_unconfirmed=receipt.receipt_unconfirmed,
+            receipt_warning=receipt.receipt_warning,
+        )
     if receipt.status == "error":
         return ToolResult(
             outcome=OutcomeState.FAILED,

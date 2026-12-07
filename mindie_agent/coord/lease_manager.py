@@ -26,16 +26,17 @@
 from __future__ import annotations
 
 import contextlib
+import json
+import math
 import shlex
 import signal
 import threading
-import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from mindie_agent.coord.api import (
     DEFAULT_HEARTBEAT_INTERVAL_S,
@@ -47,6 +48,7 @@ from mindie_agent.coord.api import (
     LeaseRequest,
     MachineRecord,
 )
+from mindie_agent.coord.container_provision import inspect_container
 from mindie_agent.coord.host_queue_client import (
     HostQueueClient,
     HostQueueError,
@@ -59,8 +61,6 @@ from mindie_agent.coord.lease_index import (
     LeaseIndexEntry,
     list_lease_entries,
     lookup_lease_entry,
-    mark_lease_released,
-    upsert_lease_entry,
 )
 from mindie_agent.coord.machines import (
     MachinesRegistry,
@@ -72,21 +72,23 @@ from mindie_agent.core.api import (
     Deadline,
     EffectState,
     ExitCode,
-    LockContentionError,
     MindieCoreError,
     OutcomeState,
     ProcessSpec,
-    StateCorruptError,
+    SubmissionState,
     record_degraded,
     run_owned,
 )
 from mindie_agent.remote.api import (
+    SUBREAPER_EXIT_HOOK_TIMEOUT_MS,
     LeaseAttachment,
+    RemoteError,
     RemoteJobState,
     SubreaperExitHook,
     SubreaperStartSpec,
     TargetSpec,
 )
+from mindie_agent.remote.target import is_valid_container_id_64, with_ssh_route
 
 __all__ = (
     "ManagedLeaseReleaseError",
@@ -105,58 +107,73 @@ _LOCAL_SSH_HOSTS: frozenset[str] = frozenset({"local", "localhost", "127.0.0.1",
 
 def is_local_target(machine: MachineRecord) -> bool:
     """Return True strictly for non-containerized loopback/local machine entries."""
-    return machine.ssh_host.strip().lower() in _LOCAL_SSH_HOSTS and machine.container is None
-
-
-def _verify_clean_remote_drain(
-    state_str: str,
-    drained_clean: bool | None,
-    exit_hooks_receipt: Mapping[str, Any] | None,
-) -> tuple[bool, str | None]:
-    """Return (is_clean, reason) verifying that foreground release will not override busy descendants."""
-    norm_state = state_str.strip().lower()
-    if norm_state not in _TERMINAL_REMOTE_STATES:
-        return (False, f"remote job did not reach terminal state (state={norm_state!r})")
-    if drained_clean is False:
-        return (False, "remote workload descendants survived drain deadline (drained_clean=false)")
-    if isinstance(exit_hooks_receipt, Mapping):
-        if exit_hooks_receipt.get("drained_clean") is False:
-            return (False, "remote exit-hook receipt recorded drained_clean=false")
-        raw_hooks = exit_hooks_receipt.get("hooks")
-        if isinstance(raw_hooks, Sequence) and not isinstance(raw_hooks, (str, bytes)):
-            for hook_entry in raw_hooks:
-                if not isinstance(hook_entry, Mapping):
-                    continue
-                h_status = str(hook_entry.get("status") or "").strip().lower()
-                if h_status in ("orphaned_busy", "error"):
-                    return (
-                        False,
-                        f"remote exit-hook reported {h_status}; preserving busy/uncertain lease state",
-                    )
-            if exit_hooks_receipt.get("drained_clean") is True and raw_hooks:
-                return (True, None)
-    if drained_clean is True:
-        return (True, None)
-    return (False, "remote job lacked exit-hook receipt or verified drained_clean=true")
+    if machine.ssh_host.strip().lower() not in _LOCAL_SSH_HOSTS or machine.container is not None:
+        return False
+    destination, jump, command = with_ssh_route(machine_to_target_spec(machine)).route_key
+    return destination.lower() in _LOCAL_SSH_HOSTS and jump is None and command is None
 
 
 def _resolve_leased_job_dispatch(
     rec: MachineRecord,
     *,
     cwd: str | None,
+    use_container: bool = True,
 ) -> tuple[TargetSpec, str, str | None, str | None, str | None]:
     """Keep HostQueue gate & lease anchor on the host; dispatch Docker workloads into the container."""
-    if rec.container is not None and rec.container.mode == "docker_exec":
+    if use_container and rec.container is not None and rec.container.mode == "docker_exec":
+        pinned_id = (rec.container.container_id or "").lower()
+        if not is_valid_container_id_64(pinned_id):
+            observed = inspect_container(rec)
+            if (not observed.running or not is_valid_container_id_64(observed.container_id)
+                or (pinned_id and not observed.container_id.startswith(pinned_id))
+            ):
+                raise HostQueueError(
+                    "container_not_pinned", f"Cannot verify a running container matching the binding on {rec.alias}",
+                )
+            pinned_id = observed.container_id
         host_tspec = machine_to_target_spec(rec, use_container=False, cwd=None)
         return (
             host_tspec,
             "/tmp",
             rec.container.name,
-            rec.container.container_id,
+            pinned_id,
             cwd,
         )
-    tspec = machine_to_target_spec(rec, use_container=rec.container is not None, cwd=cwd)
+    tspec = machine_to_target_spec(rec, use_container=use_container, cwd=cwd)
     return (tspec, cwd or tspec.cwd or "/tmp", None, None, None)
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedJobObservation:
+    job_id: str
+    state: str
+    exit_code: int | None
+    drained_clean: bool | None
+    exit_hooks_receipt: Mapping[str, Any] | None
+    stdout: str = ""
+    stderr: str = ""
+
+    @classmethod
+    def from_wire(cls, response: Mapping[str, Any]) -> ManagedJobObservation:
+        rc = response.get("exit_code")
+        drained = response.get("drained_clean")
+        hooks = response.get("exit_hooks_receipt")
+        return cls(
+            job_id=str(response.get("job_id") or ""), state=str(response.get("state") or "unknown"),
+            exit_code=rc if type(rc) is int else None,
+            drained_clean=drained if type(drained) is bool else None,
+            exit_hooks_receipt=hooks if isinstance(hooks, Mapping) else None,
+        )
+
+
+class ManagedJobBridge(SubreaperBridge, Protocol):
+    def wait_with_receipt(
+        self, target: TargetSpec, job_id: str, *, timeout_s: float,
+    ) -> ManagedJobObservation: ...
+
+    def observe(self, target: TargetSpec, job_id: str) -> ManagedJobObservation: ...
+
+    def stop(self, target: TargetSpec, job_id: str) -> RemoteJobState: ...
 
 
 class RemoteManagedJobBridge:
@@ -182,7 +199,7 @@ class RemoteManagedJobBridge:
             if isinstance(env_inject, Mapping)
             else tuple((str(k), str(v)) for k, v in env_inject)
         )
-        go_gated_job(
+        job = go_gated_job(
             target,
             job_id,
             extra_env=pairs,
@@ -190,132 +207,61 @@ class RemoteManagedJobBridge:
             exit_hooks=exit_hooks,
         )
 
-    def wait_with_receipt(
-        self,
-        target: TargetSpec,
-        job_id: str,
-        *,
-        timeout_s: float,
-    ) -> tuple[int, str, str, str, bool | None, dict[str, Any] | None]:
-        """Poll remote job using launch TargetSpec, separate stdout/stderr cursors, draining through EOF."""
-        from mindie_agent.remote.api import JobAction, RemoteJobRequest
-        from mindie_agent.remote.ops_exec import remote_job
+        if job.job_id != job_id or job.state not in _TERMINAL_REMOTE_STATES | {"running"}:
+            raise RemoteError(
+                "invalid_dispatched_job_receipt", f"Remote dispatch did not confirm job {job_id}",
+                submission_state=SubmissionState.UNCERTAIN,
+            )
 
-        deadline = Deadline.from_timeout(max(1.0, float(timeout_s)), cleanup_grace_s=0.0)
-        stdout_cursor = 0
-        stderr_cursor = 0
+    def _observe_wire(
+        self, target: TargetSpec, op: str, params: dict[str, Any], deadline: Deadline,
+    ) -> dict[str, Any]:
+        from mindie_agent.remote.ops_exec import _call_subreaper
+        from mindie_agent.remote.ssh_pool import get_rpc_pool, read_only
+
+        with read_only():
+            result = _call_subreaper(get_rpc_pool(), target, op, params, lane_control=True, deadline=deadline)
+        if not result.ok:
+            raise HostQueueError(
+                result.error_code or "remote_job_observation_failed",
+                result.error_message or f"Failed to observe {params['job_id']}",
+            )
+        return result.result
+
+    def observe(self, target: TargetSpec, job_id: str) -> ManagedJobObservation:
+        response = self._observe_wire(
+            target, "status", {"job_id": job_id}, Deadline.from_timeout(8.0, cleanup_grace_s=0.0),
+        )
+        return ManagedJobObservation.from_wire(response.get("job") or response)
+
+    def wait_with_receipt(
+        self, target: TargetSpec, job_id: str, *, timeout_s: float,
+    ) -> ManagedJobObservation:
+        """Read both output streams through EOF and retain the daemon's explicit evidence."""
+        deadline = Deadline.from_timeout(timeout_s, cleanup_grace_s=0.0)
+        stdout_cursor = stderr_cursor = 0
         stdout_parts: list[str] = []
         stderr_parts: list[str] = []
-        terminal_seen = False
-        terminal_zero_progress = 0
-        while True:
-            rem = deadline.remaining_s()
-            if rem <= 0.0:
-                raise TimeoutError(f"Remote job {job_id} timed out after {timeout_s:.1f}s")
-            wait_ms = 0 if terminal_seen else max(250, min(5000, int(rem * 1000)))
-            res = remote_job(
-                RemoteJobRequest(
-                    action=JobAction.OUTPUT,
-                    target=target,
-                    job_id=job_id,
-                    cursor=stdout_cursor,
-                    stderr_cursor=stderr_cursor,
-                    wait_ms=wait_ms,
-                ),
-                deadline=Deadline.from_timeout(max(5.0, (wait_ms / 1000.0) + 15.0), cleanup_grace_s=0.0),
-            )
-            if res.is_error or not isinstance(res.payload, Mapping):
-                raise HostQueueError(
-                    res.error_code or "remote_job_output_failed",
-                    res.message or f"Failed to poll remote job {job_id}",
-                    exit_code=ExitCode.RUNTIME_ERROR,
+        while not deadline.is_expired():
+            wait_ms = min(5000, max(1, int(deadline.remaining_s() * 1000)))
+            response = self._observe_wire(target, "wait_event", {
+                "job_id": job_id, "cursor": stdout_cursor, "stderr_cursor": stderr_cursor,
+                "wait_ms": wait_ms, "full": False,
+            }, deadline)
+            if response.get("job_id") != job_id:
+                return ManagedJobObservation.from_wire(response)
+            stdout_parts.append(str(response.get("stdout") or ""))
+            stderr_parts.append(str(response.get("stderr") or ""))
+            stdout_cursor = int(response.get("cursor", stdout_cursor))
+            stderr_cursor = int(response.get("stderr_cursor", stderr_cursor))
+            if response.get("state") in _TERMINAL_REMOTE_STATES and response.get("eof") is True:
+                return replace(
+                    ManagedJobObservation.from_wire(response),
+                    stdout="".join(stdout_parts), stderr="".join(stderr_parts),
                 )
-            payload = res.payload
-            chunk_out = str(payload.get("stdout") or "")
-            chunk_err = str(payload.get("stderr") or "")
-            if chunk_out:
-                stdout_parts.append(chunk_out)
-            raw_err_cur = payload.get("stderr_cursor")
-            if raw_err_cur is not None:
-                if chunk_err:
-                    stderr_parts.append(chunk_err)
-                next_err_cursor = max(stderr_cursor, int(raw_err_cur))
-            else:
-                if chunk_err:
-                    stderr_parts = [chunk_err]
-                next_err_cursor = stderr_cursor
-            next_out_cursor = max(stdout_cursor, int(payload.get("cursor", stdout_cursor)))
-            progressed = (
-                next_out_cursor > stdout_cursor
-                or next_err_cursor > stderr_cursor
-                or bool(chunk_out)
-                or bool(chunk_err)
-            )
-            stdout_cursor = next_out_cursor
-            stderr_cursor = next_err_cursor
+        raise TimeoutError(f"Remote job {job_id} timed out after {timeout_s:.1f}s")
 
-            state_str = str(payload.get("state") or "unknown").lower()
-            is_terminal = state_str in _TERMINAL_REMOTE_STATES
-            eof_present = "eof" in payload
-            eof_flag = bool(payload["eof"]) if eof_present else True
-
-            if is_terminal:
-                terminal_seen = True
-                if not eof_flag:
-                    if progressed:
-                        terminal_zero_progress = 0
-                        continue
-                    terminal_zero_progress += 1
-                    if terminal_zero_progress < 2:
-                        continue
-                raw_rc = payload.get("exit_code")
-                exit_code = int(raw_rc) if raw_rc is not None else (0 if state_str == "completed" else 1)
-                raw_clean = payload.get("drained_clean")
-                drained_clean: bool | None = raw_clean if isinstance(raw_clean, bool) else None
-                raw_hooks = payload.get("exit_hooks_receipt")
-                hooks_receipt: dict[str, Any] | None = (
-                    dict(raw_hooks) if isinstance(raw_hooks, Mapping) else None
-                )
-                if drained_clean is None and hooks_receipt is None and not deadline.is_expired():
-                    st_res = remote_job(
-                        RemoteJobRequest(
-                            action=JobAction.STATUS,
-                            target=target,
-                            job_id=job_id,
-                        ),
-                        deadline=deadline.tighter(Deadline.from_timeout(15.0, cleanup_grace_s=0.0)),
-                    )
-                    if not st_res.is_error and isinstance(st_res.payload, Mapping):
-                        st_clean = st_res.payload.get("drained_clean")
-                        if isinstance(st_clean, bool):
-                            drained_clean = st_clean
-                        st_hooks = st_res.payload.get("exit_hooks_receipt")
-                        if isinstance(st_hooks, Mapping):
-                            hooks_receipt = dict(st_hooks)
-                return (
-                    exit_code,
-                    "".join(stdout_parts),
-                    "".join(stderr_parts),
-                    state_str,
-                    drained_clean,
-                    hooks_receipt,
-                )
-
-    def wait(
-        self,
-        target: TargetSpec,
-        job_id: str,
-        *,
-        timeout_s: float,
-    ) -> tuple[int, str, str, str]:
-        exit_code, stdout_s, stderr_s, state_str, _, _ = self.wait_with_receipt(
-            target,
-            job_id,
-            timeout_s=timeout_s,
-        )
-        return (exit_code, stdout_s, stderr_s, state_str)
-
-    def stop(self, target: TargetSpec, job_id: str) -> Any:
+    def stop(self, target: TargetSpec, job_id: str) -> RemoteJobState:
         from mindie_agent.remote.ops_exec import stop_remote_job
 
         return stop_remote_job(
@@ -338,6 +284,10 @@ class ManagedLeaseReleaseError(MindieCoreError):
         outcome: OutcomeState = OutcomeState.UNKNOWN,
         exit_code: ExitCode = ExitCode.UNCERTAIN,
         allow_blind_resubmit: bool = False,
+        receipt: LeaseReceipt | None = None,
+        job_id: str | None = None,
+        observation: ManagedJobObservation | None = None,
+        release_receipt: LeaseReceipt | None = None,
     ) -> None:
         super().__init__(
             f"Release of lease {lease_id!r} on {host_alias!r} could not be confirmed: {original_error}",
@@ -356,6 +306,25 @@ class ManagedLeaseReleaseError(MindieCoreError):
         self.original_error = original_error
         self.outcome = outcome
         self.allow_blind_resubmit = allow_blind_resubmit
+        self.receipt = receipt
+        self.job_id = job_id
+        self.observation = observation
+        self.release_receipt = release_receipt
+
+    def evidence(self) -> dict[str, object]:
+        return {
+            "lease_id": self.lease_id,
+            "receipt": self.receipt.to_receipt_dict() if self.receipt else None,
+            "job_id": self.job_id,
+            "released": False,
+            "job_state": self.observation.state if self.observation else None,
+            "workload_exit_code": self.observation.exit_code if self.observation else None,
+            "drained_clean": self.observation.drained_clean if self.observation else None,
+            "exit_hooks_receipt": self.observation.exit_hooks_receipt if self.observation else None,
+            "release_receipt": self.release_receipt.to_receipt_dict() if self.release_receipt else None,
+            "allow_blind_resubmit": self.allow_blind_resubmit,
+            "original_error": self.original_error,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,6 +352,9 @@ class ManagedRunResult:
     stderr: str = ""
     job_id: str | None = None
     receipt_warning: str | None = None
+    drained_clean: bool | None = None
+    exit_hooks_receipt: Mapping[str, Any] | None = None
+    release_receipt: LeaseReceipt | None = None
 
 
 def resolve_lease_target(
@@ -556,46 +528,101 @@ def resolve_lease_target(
     )
 
 
-def _confirm_released_via_readonly_status(
-    client: HostQueueClient,
-    receipt: LeaseReceipt,
-    *,
-    timeout_s: float = 10.0,
-) -> bool:
-    """Confirm release only from the same queue and a valid, filtered status response."""
-    host_alias, lease_id = receipt.host_alias, receipt.lease_id
+def _release_confirmed(
+    client: HostQueueClient, target: str | MachineRecord, receipt: LeaseReceipt,
+) -> LeaseReceipt:
     try:
-        st = client.status(host_alias, lease_id=lease_id, timeout_s=timeout_s)
-    except TimeoutError as exc:
-        record_degraded("lease_release_confirm_timeout", f"host={host_alias} lease_id={lease_id}: {exc}")
-        return False
-    except Exception as exc:
-        record_degraded(
-            "lease_release_confirm_failed",
-            f"host={host_alias} lease_id={lease_id}: {type(exc).__name__}: {exc}",
+        release = client.release(
+            target, lease_id=receipt.lease_id, coordination_epoch=receipt.coordination_epoch,
+            fence_token=receipt.fence_token, quiet=True,
         )
-        return False
+    except (TimeoutError, OSError, MindieCoreError, RemoteError) as exc:
+        record_degraded("lease_release_ack_unavailable", f"lease_id={receipt.lease_id}: {exc}")
+        try:
+            release = client.observe_lease(
+                target, lease_id=receipt.lease_id, coordination_epoch=receipt.coordination_epoch,
+                fence_token=receipt.fence_token,
+            )
+        except (TimeoutError, OSError, MindieCoreError, RemoteError) as observation_error:
+            raise ManagedLeaseReleaseError(
+                receipt.lease_id, receipt.host_alias, f"{exc}; queue observation: {observation_error}",
+                receipt=receipt,
+            ) from observation_error
+        release = client.record_observed_disposition(release)
+    if not release.resources_released:
+        raise ManagedLeaseReleaseError(
+            receipt.lease_id, receipt.host_alias, f"Queue returned {release.state}",
+            receipt=receipt, release_receipt=release,
+        )
+    return release
+
+
+def _confirm_job_cleanup(
+    observation: ManagedJobObservation, job_id: str, client: HostQueueClient,
+    machine: MachineRecord, receipt: LeaseReceipt,
+) -> LeaseReceipt:
+    def uncertain(reason: str, release: LeaseReceipt | None = None) -> ManagedLeaseReleaseError:
+        return ManagedLeaseReleaseError(
+            receipt.lease_id, receipt.host_alias, reason, receipt=receipt, job_id=job_id,
+            observation=observation, release_receipt=release,
+        )
+
     if (
-        not isinstance(st, Mapping)
-        or st.get("ok") is not True
-        or st.get("coordination_epoch") != receipt.coordination_epoch
+        observation.job_id != job_id or observation.state not in _TERMINAL_REMOTE_STATES
+        or observation.exit_code is None or observation.drained_clean is not True
     ):
-        return False
-    leases = st.get("leases")
-    if not isinstance(leases, list) or len(leases) > 1:
-        return False
-    if not leases:
-        return True
-    item = leases[0]
-    return (
-        isinstance(item, Mapping)
-        and item.get("lease_id") == lease_id
-        and item.get("fence_token") == receipt.fence_token
-        and item.get("state") in ("released", "expired")
-    )
+        raise uncertain("The remote job has no matching terminal exit and clean drain receipt")
+    hooks = observation.exit_hooks_receipt
+    if not hooks or hooks.get("job_id") != job_id or hooks.get("drained_clean") is not True:
+        raise uncertain("The remote job has no matching exit hook receipt")
+    entries = hooks.get("hooks")
+    if not isinstance(entries, list):
+        raise uncertain("The remote job has a malformed exit hook receipt")
+    expected = [
+        hook for hook in entries if isinstance(hook, Mapping)
+        and hook.get("hook_id") == f"lease-release-{receipt.lease_id}"
+        and hook.get("kind") == "hostqueue_release"
+    ]
+    if len(expected) != 1 or expected[0].get("status") not in ("ok", "already_released"):
+        raise uncertain("The expected HostQueue release hook did not confirm success")
+    detail = expected[0].get("detail")
+    try:
+        if detail is not None:
+            ack = json.loads(detail)
+            if not isinstance(ack, Mapping) or ack.get("ok") is not True:
+                raise ValueError("Invalid HostQueue release hook acknowledgement")
+            lease = ack.get("lease")
+            if lease is None:
+                rows = ack.get("leases")
+                lease = rows[0] if isinstance(rows, list) and len(rows) == 1 else None
+            if (ack.get("host_state_dir", client.host_state_dir) != client.host_state_dir
+                or ack.get("coordination_epoch") != receipt.coordination_epoch
+                or not isinstance(lease, Mapping) or lease.get("lease_id") != receipt.lease_id
+                or type(lease.get("fence_token")) is not int or lease["fence_token"] != receipt.fence_token
+                or lease.get("state") not in ("released", "expired")
+            ):
+                raise ValueError("Release hook acknowledgement does not match the queue generation")
+        release = client.observe_lease(
+            machine, lease_id=receipt.lease_id, coordination_epoch=receipt.coordination_epoch,
+            fence_token=receipt.fence_token,
+        )
+    except (TimeoutError, OSError, MindieCoreError, RemoteError, TypeError, ValueError) as exc:
+        raise uncertain(str(exc)) from exc
+    release = client.record_observed_disposition(release)
+    if not release.resources_released or release.owner != receipt.owner:
+        raise uncertain(f"HostQueue reported {release.state} instead of a matching terminal disposition", release)
+    return release
 
 
 def _require_active_lease(client: HostQueueClient, target: str | MachineRecord, receipt: LeaseReceipt) -> None:
+    if receipt.submission_state == "uncertain":
+        raise HostQueueError(
+            "lease_acquire_uncertain", f"Acquisition on {receipt.host_alias} could not be confirmed",
+            exit_code=ExitCode.UNCERTAIN, details={
+                "receipt": receipt.to_receipt_dict(), "submission_state": "uncertain",
+                "allow_blind_resubmit": False,
+            },
+        )
     if receipt.state == "active" and receipt.lease_id:
         return
     if receipt.state == "queued" and receipt.lease_id:
@@ -628,8 +655,7 @@ def managed_lease(
     host_state_dir: str | None = None,
     data_home: Path | None = None,
     _on_heartbeat_stopped: Callable[[], None] | None = None,
-    _should_release: Callable[[], bool] | None = None,
-    _release_refusal_reason: Callable[[], str | None] | None = None,
+    _on_release: Callable[[LeaseReceipt], None] | None = None,
 ) -> Iterator[LeaseReceipt]:
     """Acquire lease with in-process `threading.Event` heartbeat and RT-22 safe release ordering."""
     hq = (
@@ -647,6 +673,7 @@ def managed_lease(
         per_die_hbm_mb=max(0, int(per_die_hbm_mb)),
         heartbeat_ttl_s=float(heartbeat_ttl_s),
         wait_s=max(0.0, float(wait_s)),
+        allow_queue=float(wait_s) > 0.0,
     )
     receipt = hq.submit_acquire(
         req,
@@ -654,39 +681,8 @@ def managed_lease(
     )
     _require_active_lease(hq, target_alias, receipt)
 
-    # Best-effort local index write (Receipt Honesty: remote acquire already succeeded).
-    try:
-        upsert_lease_entry(
-            LeaseIndexEntry(
-                lease_id=receipt.lease_id,
-                host_alias=receipt.host_alias,
-                coordination_epoch=receipt.coordination_epoch,
-                fence_token=receipt.fence_token,
-                host_state_dir=host_state_dir or getattr(hq, "host_state_dir", DEFAULT_HOST_STATE_DIR),
-                npu_ids=receipt.allowed_phy_ids,
-                gang_members=(),
-                acquired_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                expires_at=receipt.expires_at,
-                released_at=None,
-            ),
-            data_home=data_home,
-        )
-    except TimeoutError:
-        raise
-    except LockContentionError as exc:
-        warn = "local leases_index.json lock contended; remote lease mutation committed"
-        record_degraded("leases_index_lock_contended", f"lease_id={receipt.lease_id}: {exc}")
-        if not receipt.receipt_unconfirmed:
-            receipt = replace(receipt, receipt_unconfirmed=True, receipt_warning=warn)
-    except (OSError, StateCorruptError) as exc:
-        warn = f"leases_index_update_failed:{exc}"
-        record_degraded("leases_index_update_failed", f"lease_id={receipt.lease_id}: {exc}")
-        if not receipt.receipt_unconfirmed:
-            receipt = replace(receipt, receipt_unconfirmed=True, receipt_warning=warn)
-
     stop_event = threading.Event()
     interval = max(0.02, float(heartbeat_interval_s))
-    hb_errors: list[str] = []
 
     def _heartbeat_loop() -> None:
         while not stop_event.wait(timeout=interval):
@@ -698,10 +694,10 @@ def managed_lease(
                     fence_token=receipt.fence_token,
                     timeout_s=min(15.0, max(2.0, interval)),
                 )
-            except TimeoutError:
-                hb_errors.append("heartbeat_timeout")
-            except Exception as exc:
-                hb_errors.append(str(exc))
+            except TimeoutError as exc:
+                record_degraded("lease_heartbeat_timeout", f"lease_id={receipt.lease_id}: {exc}")
+            except (OSError, MindieCoreError, RemoteError) as exc:
+                record_degraded("lease_heartbeat_failed", f"lease_id={receipt.lease_id}: {exc}")
 
     hb_thread = threading.Thread(
         target=_heartbeat_loop,
@@ -745,139 +741,56 @@ def managed_lease(
         if _on_heartbeat_stopped is not None:
             _on_heartbeat_stopped()
 
-        if _should_release is not None and not _should_release():
-            reason = (
-                (_release_refusal_reason() if _release_refusal_reason is not None else None)
-                or "remote workload stop or clean drain was not confirmed; refusing blind lease release"
-            )
-            raise ManagedLeaseReleaseError(
-                receipt.lease_id,
-                receipt.host_alias,
-                reason,
-                outcome=OutcomeState.UNKNOWN,
-                exit_code=ExitCode.UNCERTAIN,
-                allow_blind_resubmit=False,
-            )
-
-        release_err: Exception | None = None
-        try:
-            hq.release(
-                target_alias,
-                lease_id=receipt.lease_id,
-                coordination_epoch=receipt.coordination_epoch,
-                fence_token=receipt.fence_token,
-                quiet=True,
-            )
-        except BaseException as exc:
-            if isinstance(exc, Exception):
-                release_err = exc
-            else:
-                raise
-
-        if release_err is not None:
-            confirmed = _confirm_released_via_readonly_status(
-                hq,
-                receipt,
-                timeout_s=10.0,
-            )
-            if not confirmed:
-                raise ManagedLeaseReleaseError(
-                    receipt.lease_id,
-                    receipt.host_alias,
-                    str(release_err),
-                    outcome=OutcomeState.UNKNOWN,
-                    exit_code=ExitCode.UNCERTAIN,
-                    allow_blind_resubmit=False,
-                ) from release_err
-
-        try:
-            mark_lease_released(receipt.lease_id, data_home=data_home)
-        except TimeoutError:
-            raise
-        except (LockContentionError, OSError, StateCorruptError) as exc:
-            record_degraded("leases_index_release_mark_failed", f"lease_id={receipt.lease_id}: {exc}")
+        release = _release_confirmed(hq, target_alias, receipt)
+        if _on_release is not None:
+            _on_release(release)
 
 
-def _reconcile_remote_stop(bridge: Any, target: TargetSpec, job_id: str) -> tuple[bool, str | None]:
-    """Stop a remote managed job and return (clean, reason) strictly when clean drain is confirmed."""
-    stop_fn = getattr(bridge, "stop", None)
-    try:
-        if callable(stop_fn):
-            state_raw = stop_fn(target, job_id)
-        else:
-            state_raw = RemoteManagedJobBridge().stop(target, job_id)
-    except TimeoutError as exc:
-        record_degraded("lease_run_remote_stop_timeout", f"job_id={job_id}: {exc}")
-        return (False, f"remote stop timed out: {exc}")
-    except Exception as exc:
-        record_degraded("lease_run_remote_stop_failed", f"job_id={job_id}: {type(exc).__name__}: {exc}")
-        return (False, f"remote stop failed: {exc}")
-    if isinstance(state_raw, str):
-        norm = state_raw.strip().lower()
-        ok = norm in _TERMINAL_REMOTE_STATES
-        return (ok, None if ok else f"remote stop ended in non-terminal state {norm!r}")
-    if isinstance(state_raw, Mapping):
-        state_val = str(state_raw.get("state") or "unknown").strip().lower()
-        dc = state_raw.get("drained_clean")
-        hr = state_raw.get("exit_hooks_receipt")
-        return _verify_clean_remote_drain(
-            state_val,
-            dc if isinstance(dc, bool) else None,
-            hr if isinstance(hr, Mapping) else None,
-        )
-    state_attr = getattr(state_raw, "state", None)
-    if state_attr is not None:
-        val = str(state_attr.value if hasattr(state_attr, "value") else state_attr).strip().lower()
-        dc = getattr(state_raw, "drained_clean", None)
-        hr = getattr(state_raw, "exit_hooks_receipt", None)
-        has_drain_fields = hasattr(state_raw, "drained_clean") or hasattr(state_raw, "exit_hooks_receipt")
-        if has_drain_fields:
-            return _verify_clean_remote_drain(
-                val,
-                dc if isinstance(dc, bool) else None,
-                hr if isinstance(hr, Mapping) else None,
-            )
-        ok = val in _TERMINAL_REMOTE_STATES
-        return (ok, None if ok else f"remote stop ended in non-terminal state {val!r}")
-    return (False, f"remote stop returned an invalid receipt ({type(state_raw).__name__})")
-
-
-def _wait_remote_job(
-    bridge: Any,
-    target: TargetSpec,
-    job_id: str,
-    *,
-    timeout_s: float,
-) -> tuple[int, str, str, str, bool | None, dict[str, Any] | None, bool]:
-    wait_rcpt_fn = getattr(bridge, "wait_with_receipt", None)
-    if callable(wait_rcpt_fn):
-        rc, out, err, st, dc, hr = wait_rcpt_fn(target, job_id, timeout_s=timeout_s)
-        return (rc, out, err, st, dc, hr, True)
-    wait_fn = getattr(bridge, "wait", None)
-    if callable(wait_fn):
-        raw = wait_fn(target, job_id, timeout_s=timeout_s)
-        if isinstance(raw, tuple) and len(raw) >= 6:
-            return (
-                int(raw[0]),
-                str(raw[1]),
-                str(raw[2]),
-                str(raw[3]),
-                raw[4] if isinstance(raw[4], bool) else None,
-                dict(raw[5]) if isinstance(raw[5], Mapping) else None,
-                True,
-            )
-        rc, out, err, st = raw
-        return (int(rc), str(out), str(err), str(st), None, None, False)
-    rc, out, err, st, dc, hr = RemoteManagedJobBridge().wait_with_receipt(
-        target, job_id, timeout_s=timeout_s
+def _read_adopted_lease(
+    lease_id: str, machine: MachineRecord, client: HostQueueClient,
+    registry: MachinesRegistry | None, data_home: Path | None, owner: str,
+) -> LeaseReceipt:
+    indexed = lookup_lease_entry(lease_id, data_home=data_home)
+    if indexed is not None and (indexed.host_alias, indexed.host_state_dir) != (machine.alias, client.host_state_dir):
+        raise HostQueueError("lease_adoption_invalid", f"Lease {lease_id} is indexed on a different queue")
+    target = resolve_lease_target(
+        lease_id, host_alias=machine.alias, registry=registry, client=client, data_home=data_home,
     )
-    return (rc, out, err, st, dc, hr, True)
+    if target.host_state_dir != client.host_state_dir or not target.coordination_epoch or not target.fence_token:
+        raise HostQueueError("lease_adoption_invalid", f"Lease {lease_id} has no matching fenced queue on {machine.alias}")
+    receipt = client.observe_lease(
+        machine, lease_id=lease_id, coordination_epoch=target.coordination_epoch, fence_token=target.fence_token,
+        require_unelapsed=True,
+    )
+    if (
+        receipt.state != "active" or receipt.mode not in ("exclusive", "shared") or receipt.owner != owner
+        or not receipt.allowed_phy_ids
+        or (indexed is not None and indexed.npu_ids and indexed.npu_ids != receipt.allowed_phy_ids)
+        or (receipt.container is not None and (machine.container is None or receipt.container != machine.container.name))
+    ):
+        raise HostQueueError(
+            "lease_adoption_invalid", f"Lease {lease_id} is not an eligible NPU allocation for {owner!r} on {machine.alias}",
+        )
+    return receipt
+
+
+def _reject_remote_dispatch(error: RemoteError) -> HostQueueError:
+    return HostQueueError(error.code, str(error), details=error.details)
+
+
+def _dispatch_uncertain(
+    receipt: LeaseReceipt, job_id: str, error: BaseException,
+) -> ManagedLeaseReleaseError:
+    return ManagedLeaseReleaseError(
+        receipt.lease_id, receipt.host_alias, str(error) or type(error).__name__, receipt=receipt, job_id=job_id,
+    )
 
 
 def run_with_managed_lease(
     target_alias: str | MachineRecord,
     command_argv: Sequence[str],
     *,
+    lease_id: str | None = None,
     count: int = 1,
     devices: Sequence[int] = (),
     per_die_hbm_mb: int = 0,
@@ -890,11 +803,13 @@ def run_with_managed_lease(
     owner: str | None = None,
     client: HostQueueClient | None = None,
     registry: MachinesRegistry | None = None,
-    subreaper_bridge: SubreaperBridge | None = None,
+    subreaper_bridge: ManagedJobBridge | None = None,
     host_state_dir: str | None = None,
     data_home: Path | None = None,
 ) -> ManagedRunResult:
     """Execute `command_argv` under a managed NPU lease (remote managed job for SSH hosts, local for loopback)."""
+    if any(not math.isfinite(seconds) or seconds <= 0 for seconds in (timeout_s, heartbeat_interval_s, heartbeat_ttl_s)):
+        raise ValueError("Lease timing controls must be finite and positive")
     if not command_argv:
         raise HostQueueError(
             "empty_command",
@@ -910,71 +825,8 @@ def run_with_managed_lease(
     alias_str = target_alias.alias if isinstance(target_alias, MachineRecord) else str(target_alias)
     rec = target_alias if isinstance(target_alias, MachineRecord) else hq.resolve_machine(alias_str)
 
-    if background:
-        bridge: Any = subreaper_bridge if subreaper_bridge is not None else RemoteManagedJobBridge()
-        cmd_str = " ".join(shlex.quote(tok) for tok in command_argv)
-        req = LeaseRequest(
-            host_alias=rec.alias,
-            owner=resolve_owner(owner),
-            mode="shared" if shared else "exclusive",
-            requested_count=0 if devices else max(1, int(count)),
-            requested_devices=tuple(int(d) for d in devices),
-            per_die_hbm_mb=max(0, int(per_die_hbm_mb)),
-            heartbeat_ttl_s=float(heartbeat_ttl_s),
-        )
-        receipt = hq.submit_acquire(req, machine=rec)
-        _require_active_lease(hq, rec, receipt)
-        job_id = f"lease_run_{uuid.uuid4().hex[:12]}"
-        tspec, host_cwd, c_name, c_id, c_cwd = _resolve_leased_job_dispatch(rec, cwd=cwd)
-        start_spec = build_subreaper_start_spec(
-            receipt,
-            job_id=job_id,
-            command=cmd_str,
-            cwd=host_cwd,
-            yield_ms=0,
-            gated=True,
-            host_state_dir=hq.host_state_dir,
-            allow_external_busy=shared,
-            description=f"lease-run:{receipt.lease_id}",
-            container_name=c_name,
-            container_id=c_id,
-            container_cwd=c_cwd,
-        )
-        assert start_spec.lease_attachment is not None
-        attachment = start_spec.lease_attachment
-        try:
-            prepared_job_id = require_prepared_job(bridge.prepare(tspec, start_spec), job_id).job_id
-        except Exception as prep_error:
-            try:
-                rollback = hq.release(
-                    rec, lease_id=receipt.lease_id, coordination_epoch=receipt.coordination_epoch,
-                    fence_token=receipt.fence_token, quiet=True,
-                )
-                if rollback.state not in ("released", "expired"):
-                    raise HostQueueError("lease_rollback_unconfirmed", f"Release returned {rollback.state!r}")
-            except Exception as release_error:
-                record_degraded(
-                    "lease_prepare_rollback_failed",
-                    f"host={rec.alias} lease_id={receipt.lease_id}: {release_error}",
-                )
-                if not _confirm_released_via_readonly_status(hq, receipt):
-                    raise ManagedLeaseReleaseError(
-                        receipt.lease_id, rec.alias, f"{prep_error}. Cleanup failed: {release_error}"
-                    ) from release_error
-            raise
-        bridge.go(tspec, prepared_job_id, dict(start_spec.extra_env), attachment, start_spec.exit_hooks)
-        return ManagedRunResult(
-            ok=True,
-            exit_code=int(ExitCode.OK),
-            lease=receipt,
-            background=True,
-            released=False,
-            job_id=prepared_job_id,
-            receipt_warning=receipt.receipt_warning or hq.last_index_warning,
-        )
-
-    # Local loopback target: run locally under managed_lease().
-    if is_local_target(rec):
+    if not background and lease_id is None and is_local_target(rec):
+        release_receipts: list[LeaseReceipt] = []
         with managed_lease(
             rec,
             count=count,
@@ -988,6 +840,7 @@ def run_with_managed_lease(
             registry=registry,
             host_state_dir=host_state_dir,
             data_home=data_home,
+            _on_release=release_receipts.append,
         ) as lease_rcpt:
             env_overrides = (
                 ("ASCEND_RT_VISIBLE_DEVICES", lease_rcpt.ascend_rt_visible_devices),
@@ -998,7 +851,7 @@ def run_with_managed_lease(
             outcome = run_owned(
                 ProcessSpec(
                     argv=tuple(command_argv),
-                    deadline=Deadline.from_timeout(max(1.0, float(timeout_s))),
+                    deadline=Deadline.from_timeout(timeout_s),
                     cwd=Path(cwd) if cwd else None,
                     env_overrides=env_overrides,
                     max_capture_bytes=2 * 1024 * 1024,
@@ -1017,109 +870,103 @@ def run_with_managed_lease(
             stdout=stdout_s,
             stderr=stderr_s,
             receipt_warning=lease_rcpt.receipt_warning or hq.last_index_warning,
+            release_receipt=release_receipts[0],
         )
 
-    # Remote SSH host foreground path (Codex P1 #7): dispatch remotely via managed job & stop-before-release!
-    remote_bridge: Any = subreaper_bridge if subreaper_bridge is not None else RemoteManagedJobBridge()
-    reconcile_state: dict[str, Any] = {"reconciled": True, "reason": None}
-    prepared_job_id: str | None = None
-    remote_exit_code = int(ExitCode.RUNTIME_ERROR)
-    remote_stdout = ""
-    remote_stderr = ""
-    remote_state = "failed"
+    tspec, host_cwd, c_name, c_id, c_cwd = _resolve_leased_job_dispatch(rec, cwd=cwd)
+    bridge = subreaper_bridge or RemoteManagedJobBridge()
+    resolved_owner = resolve_owner(owner)
+    if lease_id is None:
+        receipt = hq.submit_acquire(LeaseRequest(
+            host_alias=rec.alias, owner=resolved_owner, mode="shared" if shared else "exclusive",
+            requested_count=0 if devices else count, requested_devices=tuple(devices),
+            per_die_hbm_mb=per_die_hbm_mb, heartbeat_ttl_s=heartbeat_ttl_s,
+            allow_queue=False, container_name=c_name,
+        ), machine=rec)
+        _require_active_lease(hq, rec, receipt)
+    else:
+        receipt = _read_adopted_lease(lease_id, rec, hq, registry, data_home, resolved_owner)
 
-    with managed_lease(
-        rec,
-        count=count,
-        devices=devices,
-        per_die_hbm_mb=per_die_hbm_mb,
-        shared=shared,
-        heartbeat_ttl_s=heartbeat_ttl_s,
-        heartbeat_interval_s=heartbeat_interval_s,
-        owner=owner,
-        client=hq,
-        registry=registry,
-        host_state_dir=host_state_dir,
-        data_home=data_home,
-        _should_release=lambda: bool(reconcile_state["reconciled"]),
-        _release_refusal_reason=lambda: reconcile_state["reason"],
-    ) as lease_rcpt:
-        tspec, host_cwd, c_name, c_id, c_cwd = _resolve_leased_job_dispatch(rec, cwd=cwd)
-        cmd_str = " ".join(shlex.quote(tok) for tok in command_argv)
-        job_id = f"lease_run_{uuid.uuid4().hex[:12]}"
-        eff_timeout_s = max(1.0, float(timeout_s))
-        start_spec = build_subreaper_start_spec(
-            lease_rcpt,
-            job_id=job_id,
-            command=cmd_str,
-            cwd=host_cwd,
-            yield_ms=0,
-            timeout_ms=int(eff_timeout_s * 1000),
-            gated=True,
-            host_state_dir=hq.host_state_dir,
-            allow_external_busy=shared,
-            description=f"lease-run:{lease_rcpt.lease_id}",
-            container_name=c_name,
-            container_id=c_id,
-            container_cwd=c_cwd,
+    # A prepared job carries no release hook. The go request installs it together with the gate.
+    job_id = f"lease_run_{uuid.uuid4().hex[:12]}"
+    start = build_subreaper_start_spec(
+        receipt, job_id=job_id, command=shlex.join(command_argv), cwd=host_cwd, yield_ms=0,
+        timeout_ms=max(1, math.ceil(timeout_s * 1000)), gated=True, host_state_dir=hq.host_state_dir,
+        heartbeat_interval_s=heartbeat_interval_s, description=f"lease-run:{receipt.lease_id}",
+        container_name=c_name, container_id=c_id, container_cwd=c_cwd, payload=hq.payload,
+    )
+    attachment = start.lease_attachment
+    assert attachment is not None
+    prepare = replace(start, lease_attachment=None, exit_hooks=(), extra_env=())
+    try:
+        require_prepared_job(bridge.prepare(tspec, prepare), job_id)
+    except RemoteError as exc:
+        if exc.submission_state is not SubmissionState.NOT_SENT:
+            raise _dispatch_uncertain(receipt, job_id, exc) from exc
+        if lease_id is None:
+            _release_confirmed(hq, rec, receipt)
+        raise _reject_remote_dispatch(exc) from exc
+    except (TimeoutError, OSError, HostQueueError, RuntimeError, KeyboardInterrupt) as exc:
+        raise _dispatch_uncertain(receipt, job_id, exc) from exc
+
+    dispatch_error: BaseException | None = None
+    try:
+        bridge.go(tspec, job_id, dict(start.extra_env), attachment, start.exit_hooks)
+    except RemoteError as exc:
+        if exc.code == "anchor_already_live":
+            raise _reject_remote_dispatch(exc) from exc
+        if exc.submission_state is SubmissionState.NOT_SENT:
+            if lease_id is None:
+                _release_confirmed(hq, rec, receipt)
+            raise _reject_remote_dispatch(exc) from exc
+        dispatch_error = exc
+    except (TimeoutError, OSError, HostQueueError, RuntimeError, KeyboardInterrupt) as exc:
+        dispatch_error = exc
+
+    if background:
+        if dispatch_error is not None:
+            raise _dispatch_uncertain(receipt, job_id, dispatch_error) from dispatch_error
+        return ManagedRunResult(
+            ok=True, exit_code=int(ExitCode.OK), lease=receipt, background=True, released=False,
+            job_id=job_id, receipt_warning=receipt.receipt_warning or hq.last_index_warning,
         )
-        assert start_spec.lease_attachment is not None
-        attachment = start_spec.lease_attachment
-        env_inject = dict(start_spec.extra_env)
-        prepared_job_id = require_prepared_job(remote_bridge.prepare(tspec, start_spec), job_id).job_id
-        reconcile_state["reconciled"] = False
-        reconcile_state["reason"] = "remote workload stop or clean drain was not confirmed"
+
+    interrupted: KeyboardInterrupt | None = None
+    try:
+        if dispatch_error is not None:
+            observation = bridge.observe(tspec, job_id)
+        else:
+            cleanup_s = STOP_DRAIN_S + SUBREAPER_EXIT_HOOK_TIMEOUT_MS / 1000 + 5
+            observation = bridge.wait_with_receipt(tspec, job_id, timeout_s=timeout_s + cleanup_s)
+    except KeyboardInterrupt as exc:
+        interrupted = exc
         try:
-            remote_bridge.go(tspec, prepared_job_id, env_inject, attachment, start_spec.exit_hooks)
-            (
-                remote_exit_code,
-                remote_stdout,
-                remote_stderr,
-                remote_state,
-                drained_clean,
-                exit_hooks_receipt,
-                has_drain_meta,
-            ) = _wait_remote_job(
-                remote_bridge,
-                tspec,
-                prepared_job_id,
-                timeout_s=eff_timeout_s,
-            )
-            if remote_state in _TERMINAL_REMOTE_STATES:
-                if has_drain_meta:
-                    clean_ok, clean_reason = _verify_clean_remote_drain(
-                        remote_state, drained_clean, exit_hooks_receipt
-                    )
-                    reconcile_state["reconciled"] = clean_ok
-                    reconcile_state["reason"] = clean_reason
-                else:
-                    reconcile_state["reconciled"] = True
-                    reconcile_state["reason"] = None
-            else:
-                stop_ok, stop_reason = _reconcile_remote_stop(
-                    remote_bridge, tspec, prepared_job_id
-                )
-                reconcile_state["reconciled"] = stop_ok
-                reconcile_state["reason"] = stop_reason
-        except BaseException:
-            if not reconcile_state["reconciled"] and prepared_job_id is not None:
-                stop_ok, stop_reason = _reconcile_remote_stop(
-                    remote_bridge, tspec, prepared_job_id
-                )
-                reconcile_state["reconciled"] = stop_ok
-                reconcile_state["reason"] = stop_reason
-            raise
+            bridge.stop(tspec, job_id)
+        except (TimeoutError, OSError, MindieCoreError, RemoteError) as stop_error:
+            record_degraded("lease_run_stop_ack_unavailable", f"job_id={job_id}: {stop_error}")
+        try:
+            observation = bridge.observe(tspec, job_id)
+        except (TimeoutError, OSError, MindieCoreError, RemoteError) as observe_error:
+            raise _dispatch_uncertain(receipt, job_id, observe_error) from observe_error
+    except (TimeoutError, OSError, MindieCoreError, RemoteError) as exc:
+        record_degraded("lease_run_observation_unavailable", f"job_id={job_id}: {exc}")
+        try:
+            observation = bridge.observe(tspec, job_id)
+        except (TimeoutError, OSError, MindieCoreError, RemoteError) as observe_error:
+            raise _dispatch_uncertain(receipt, job_id, observe_error) from exc
 
+    release = _confirm_job_cleanup(observation, job_id, hq, rec, receipt)
+    if interrupted is not None:
+        raise interrupted
+    exit_code = observation.exit_code
+    assert exit_code is not None
     return ManagedRunResult(
-        ok=(remote_state == "completed" and remote_exit_code == 0),
-        exit_code=remote_exit_code,
-        lease=lease_rcpt,
-        background=False,
-        released=True,
-        stdout=remote_stdout,
-        stderr=remote_stderr,
-        job_id=prepared_job_id,
-        receipt_warning=lease_rcpt.receipt_warning or hq.last_index_warning,
+        ok=observation.state == "completed" and exit_code == 0,
+        exit_code=exit_code, lease=receipt, background=False, released=True,
+        stdout=observation.stdout, stderr=observation.stderr, job_id=job_id,
+        receipt_warning=receipt.receipt_warning or hq.last_index_warning,
+        drained_clean=observation.drained_clean, exit_hooks_receipt=observation.exit_hooks_receipt,
+        release_receipt=release,
     )
 
 

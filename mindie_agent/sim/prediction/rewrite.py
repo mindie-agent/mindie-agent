@@ -17,83 +17,61 @@
 [Side-Effect Policy] Pure functional transforms."""
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Protocol, TypeAlias, TypedDict
 
+from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.operators import OpSpec
-from mindie_agent.sim.schema.step import RankOps, ResolvedBase
+from mindie_agent.sim.schema.physical_mechanisms import StreamEvent, StreamId, StreamLane
+from mindie_agent.sim.schema.step import LoweringRequest, RankOps, ResolvedBase, StepRequest
+from mindie_agent.sim.schema.step import _SequenceContext as _SequenceContext
 from mindie_agent.sim.schema.workload import RequestView
 
-from .mechanism import OperatorPlan
-from .program import RecipeBook
+from .body_defaults import TargetGraphSet
+from .mechanism import Geometry, OperatorPlan
+from .program.binding import RecipeContext
+from .program.recipes import ExecutionPrograms, RecipeBinding
 from .streams import StreamPlan, lower_stream_edges
 
-_NATIVE_FUSION_ORTHOGONAL_META_KEYS: frozenset[str] = frozenset({
-    "ep_rank",
-    "routing_price_owner",
-    "attention_tensor_view",
-    "native_state_access",
-    "native_attention_abi",
-    "memory_accesses",
-    "kda_state_effects",
-    "state_targets",
-    "kda_state_contract",
-    "state_bindings",
-    "state_accesses",
-})
-_ATTENTION_VIEW_VALUE_KEYS: tuple[str, ...] = (
-    "output_shape",
-    "query_shape",
-    "output_layout",
-    "logical_layout",
-)
+if TYPE_CHECKING:
+    from .operator_analysis import ModelGraphSet
+
+_StreamPlanKey = tuple[tuple[StreamLane, ...], tuple[tuple[str, StreamId], ...], tuple[StreamEvent, ...]]
+_RuleCache = dict[tuple[int, _StreamPlanKey | None], list[tuple[tuple[OpSpec, ...], tuple[OpSpec, ...]]]]
+_PreparedRecipe: TypeAlias = "tuple[OpSpec, RecipeBinding | OperatorPlan]"
+_Views = tuple[RequestView, ...]
+_RoutingGeometry = tuple[int | None, tuple[int, ...], int | None]
 
 
-def _stream_plan_key(plan: StreamPlan | None) -> object:
+class _CohortOptions(TypedDict, total=False):
+    global_tokens: int | None
+    global_views: _Views
+    source_rows_by_replica: tuple[int, ...]
+    routing_global_tokens: int | None
+    cohort_views_by_replica: Mapping[int, _Views]
+    routing_views: _Views
+
+
+def _stream_plan_key(plan: StreamPlan | None) -> _StreamPlanKey | None:
     """Rank-invariant equivalence key for ``lower_stream_edges`` (which ignores ``plan.rank``)."""
     if plan is None:
         return None
     return (plan.lanes, plan.assignments, plan.events)
 
 
+def _step_padded_tokens(entries: tuple[StepRequest, ...]) -> int:
+    if not entries:
+        raise AttributeError("'NoneType' object has no attribute 'padded_tokens'")
+    return entries[0].padded_tokens
+
+
 def _padded_tokens_for_ops(ops: Sequence[OpSpec]) -> int:
-    best = 0
-    for op in ops:
-        for key, value in op.metadata:
-            if key == "graph_physical_query_rows":
-                rows = int(value or 0)
-                if rows > best:
-                    best = rows
-                break
-    return best
-
-
-def _meta_diff_is_fusion_orthogonal(
-    meta_a: tuple[tuple[str, Any], ...],
-    meta_b: tuple[tuple[str, Any], ...],
-) -> bool:
-    """True iff ``meta_a`` and ``meta_b`` share key sets and differ only on fusion-orthogonal keys."""
-    if len(meta_a) != len(meta_b):
-        return False
-    ma = dict(meta_a)
-    mb = dict(meta_b)
-    if len(ma) != len(meta_a) or len(mb) != len(meta_b) or ma.keys() != mb.keys():
-        return False
-    for ka, va in ma.items():
-        vb = mb[ka]
-        if va == vb:
-            continue
-        if ka not in _NATIVE_FUSION_ORTHOGONAL_META_KEYS:
-            return False
-        if ka == "attention_tensor_view" and not (
-            isinstance(va, Mapping)
-            and isinstance(vb, Mapping)
-            and all(va.get(fld) == vb.get(fld) for fld in _ATTENTION_VIEW_VALUE_KEYS)
-        ):
-            return False
-    return True
+    return max(
+        (op.capture_replay.graph_physical_query_rows.value_or(0) for op in ops),
+        default=0,
+    )
 
 
 def _rebind_native_fusion_replica(
@@ -102,50 +80,22 @@ def _rebind_native_fusion_replica(
     target_in: tuple[OpSpec, ...],
 ) -> tuple[OpSpec, ...] | None:
     """Reuse ``lower_native_fusions`` output across provably isomorphic DP replicas."""
-    if target_in == canon_in:
-        return canon_out
     if len(target_in) != len(canon_in):
         return None
     canon_in_by_id = {op.op_id: op for op in canon_in}
     target_in_by_id = {op.op_id: op for op in target_in}
-    out_ids = {op.op_id for op in canon_out}
-    absorbed_ids: set[str] = {op.op_id for op in canon_in if op.op_id not in out_ids}
-    for op0 in canon_out:
-        if op0.op_id not in canon_in_by_id:
-            sem_ids = next((v for k, v in op0.metadata if k == "fusion_semantic_ids"), None)
-            if isinstance(sem_ids, Sequence) and not isinstance(sem_ids, (str, bytes)):
-                absorbed_ids.update(str(mid) for mid in sem_ids)
-
-    for a, b in zip(canon_in, target_in, strict=False):
-        if a is b:
+    for original, target in zip(canon_in, target_in, strict=True):
+        if original is target:
             continue
-        if a.op_id != b.op_id or a.deps != b.deps:
-            return None
-        if a.metadata == b.metadata:
-            if a.requests != b.requests:
-                if replace(b, requests=a.requests) != a:
-                    return None
-            elif a != b:
-                return None
-            continue
-        if a.op_id in absorbed_ids:
-            return None
-        if replace(b, requests=a.requests, metadata=a.metadata) != a:
-            return None
-        if not _meta_diff_is_fusion_orthogonal(a.metadata, b.metadata):
+        if replace(target, requests=original.requests).semantic_projection() != original.semantic_projection():
             return None
 
     rebuilt: list[OpSpec] = []
     for op0 in canon_out:
         a_orig = canon_in_by_id.get(op0.op_id)
         if a_orig is None:
-            sem_ids = next((v for k, v in op0.metadata if k == "fusion_semantic_ids"), None)
-            if (
-                not isinstance(sem_ids, Sequence)
-                or isinstance(sem_ids, (str, bytes))
-                or not sem_ids
-                or sem_ids[-1] not in target_in_by_id
-            ):
+            sem_ids = op0.contraction_source_ids
+            if not sem_ids or sem_ids[-1] not in target_in_by_id:
                 return None
             b_anchor = target_in_by_id[sem_ids[-1]]
             rebuilt.append(
@@ -153,21 +103,10 @@ def _rebind_native_fusion_replica(
             )
             continue
         b_orig = target_in_by_id[op0.op_id]
-        if op0 == a_orig:
+        if op0 is a_orig:
             rebuilt.append(b_orig)
-        elif a_orig.metadata == b_orig.metadata:
-            rebuilt.append(
-                op0 if b_orig.requests == op0.requests else replace(op0, requests=b_orig.requests)
-            )
         else:
-            a_meta = dict(a_orig.metadata)
-            merged_meta = dict(b_orig.metadata)
-            for k, v in op0.metadata:
-                if k not in a_meta or a_meta[k] != v:
-                    merged_meta[k] = v
-            rebuilt.append(
-                replace(op0, requests=b_orig.requests, metadata=tuple(merged_meta.items()))
-            )
+            rebuilt.append(replace(op0, requests=b_orig.requests))
     return tuple(rebuilt)
 
 
@@ -193,46 +132,50 @@ class RewrittenStep:
     logical: tuple[RankOps, ...]
     executable: tuple[RankOps, ...]
     streams: tuple[StreamPlan, ...]
-    target_graphs: Any = None
+    target_graphs: TargetGraphSet | ModelGraphSet | None = None
     request_views: Mapping[int, tuple[RequestView, ...]] = field(default_factory=dict)
     padded_tokens: Mapping[int, int] = field(default_factory=dict)
 
-    def sequence_context(self, replica: int, op: OpSpec) -> dict[str, Any]:
+    def sequence_context(self, replica: int, op: OpSpec) -> _SequenceContext:
         """Read the replica batch and scope constituent operators to their rows."""
-        meta = dict(op.metadata)
         step = self.base.request.step
-        if "request_views" in meta:
+        views = self.request_views.get(replica, ())
+        if op.requests:
+            ids = frozenset(op.requests)
+            if any(v.request_id in ids for v in views if not v.padding):
+                views = tuple(v for v in views if v.padding or v.request_id in ids)
+        if op.ports.request_shapes:
+            by_id = {view.request_id: view for view in views}
             views = tuple(
-                v if isinstance(v, RequestView) else RequestView(**dict(v))
-                for v in meta["request_views"]
+                replace(by_id[row.request_id], q_len=row.shape[0], context=row.shape[1])
+                if row.request_id in by_id else RequestView.create(
+                    row.request_id, row.shape[0], row.shape[1], False, op.phase,
+                )
+                for row in op.ports.request_shapes
+                if len(row.shape) == 2
             )
-        else:
-            views = self.request_views.get(replica, ())
-            if op.requests:
-                ids = frozenset(op.requests)
-                if any(v.request_id in ids for v in views if not v.padding):
-                    views = tuple(v for v in views if v.padding or v.request_id in ids)
         return {
             "requests": views,
-            "padded_tokens": int(meta.get("padded_tokens", self.padded_tokens.get(replica, 0))),
-            "layout": str(meta.get("sequence_layout") or (step.layout if step else "") or op.layout),
+            "padded_tokens": op.capture_replay.graph_physical_query_rows.value_or(self.padded_tokens.get(replica, 0)),
+            "layout": (step.value.layout if step.present else "") or op.layout,
         }
 
 
-class ReplayRecipeBook(RecipeBook):
+class ReplayExecutionPrograms(ExecutionPrograms):
     """Bind sequence geometry by occurrence during graph replay and isolated pricing."""
 
     graph: RewrittenStep
 
-    def prepare(self, op, geometry):
+    def prepare(self, op: OpSpec, geometry: Geometry) -> _PreparedRecipe:
+        prepare: Callable[[OpSpec, Geometry], _PreparedRecipe] = super().prepare
         # Deferred engine tasks may lower after another replica was submitted.
         # Bind by the occurrence's replica at the existing recipe boundary.
-        if geometry.replica not in self.graph.request_views and "request_views" not in dict(op.metadata):
-            return super().prepare(op, geometry)
+        if geometry.replica not in self.graph.request_views and not op.ports.request_shapes:
+            return prepare(op, geometry)
         sequence = self.graph.sequence_context(geometry.replica, op)
-        prepared, recipe = super().prepare(op, replace(geometry, **sequence))
+        prepared, recipe = prepare(op, replace(geometry, **sequence))
         if isinstance(recipe, OperatorPlan):
-            def bind(context):
+            def bind(context: RecipeContext) -> RecipeContext:
                 return recipe.bind_context(replace(context, **sequence))
 
             return prepared, replace(recipe, context_binder=bind)
@@ -265,7 +208,7 @@ class RewritePipeline:
         ops: tuple[OpSpec, ...],
         base: ResolvedBase,
         plan: StreamPlan | None,
-        cache: dict[tuple[int, object], list[tuple[tuple[OpSpec, ...], tuple[OpSpec, ...]]]],
+        cache: _RuleCache,
     ) -> tuple[OpSpec, ...]:
         if not self.rules and plan is None:
             return ops if type(ops) is tuple else tuple(ops)
@@ -292,7 +235,7 @@ class RewritePipeline:
         if len(stream_by_rank) != len(streams):
             raise ModelingError("stream_duplicate_rank_plan")
 
-        if request.step is not None:
+        if request.step.present:
             return self.rewrite_step_graphs(base, self.build_step_graphs(base), streams=streams)
 
         if request.declared_ops:
@@ -303,7 +246,7 @@ class RewritePipeline:
                     "stream_plan_unmatched_rank:"
                     + ",".join(str(r) for r in sorted(unmatched))
                 )
-            rule_cache = {}
+            rule_cache: _RuleCache = {}
             executable = tuple(
                 RankOps(
                     replica=entry.replica,
@@ -322,11 +265,17 @@ class RewritePipeline:
 
         return self._apply_iterations(base, request, stream_by_rank, streams)
 
-    def build_step_graphs(self, base: ResolvedBase):
+    def build_step_graphs(self, base: ResolvedBase) -> TargetGraphSet | ModelGraphSet:
         from .operator_analysis import target_graphs
 
-        step = base.request.step
         request = base.request
+        if not request.step.present:
+            raise AttributeError("'NoneType' object has no attribute 'phase'")
+        step = request.step.value
+        media_tokens = step.media_tokens_per_sequence
+        quant_plan = base.runtime_quant_plan
+        if not quant_plan.present:
+            raise AttributeError("'NoneType' object has no attribute 'stack_id'")
         return target_graphs(
             base.case,
             phase=step.phase,
@@ -334,19 +283,19 @@ class RewritePipeline:
             context=step.context,
             sequences=step.sequences,
             scope=step.scope,
-            media_tokens_per_sequence=step.media_tokens_per_sequence,
+            media_tokens_per_sequence=media_tokens.value if media_tokens.present else None,
             resource_fusion=False,
             draft_prepare=step.draft_prepare,
             apply_body_defaults=request.apply_body_defaults,
             requests=step.requests,
             padded_tokens=step.padded_tokens,
             layout=step.layout,
-            quant_plan=base.runtime_quant_plan,
-            stack_id=base.runtime_quant_plan.stack_id,
+            quant_plan=quant_plan.value,
+            stack_id=quant_plan.value.stack_id,
         )
 
     def rewrite_step_graphs(
-        self, base: ResolvedBase, graphs, *, streams: tuple[StreamPlan, ...] = (),
+        self, base: ResolvedBase, graphs: TargetGraphSet | ModelGraphSet, *, streams: tuple[StreamPlan, ...] = (),
         resource_fusion: bool = True,
     ) -> RewrittenStep:
         from .body_defaults import consume_target_declaration
@@ -368,18 +317,18 @@ class RewritePipeline:
                 + ",".join(str(r) for r in sorted(unmatched))
             )
         nf_cache: list[tuple[tuple[OpSpec, ...], tuple[OpSpec, ...]]] = []
-        rule_cache: dict[tuple[int, object], list[tuple[tuple[OpSpec, ...], tuple[OpSpec, ...]]]] = {}
+        rule_cache: _RuleCache = {}
         exec_rows: list[RankOps] = []
         for entry in logical:
-            fused: tuple[OpSpec, ...] | None = None
-            for canon_in, canon_out in nf_cache:
-                fused = _rebind_native_fusion_replica(canon_in, canon_out, entry.ops)
-                if fused is not None:
-                    break
-            if fused is None:
-                fused = (apply_resource_fusion(entry.ops, effective_case.runtime)
-                         if resource_fusion else entry.ops)
-                nf_cache.append((entry.ops, fused))
+            fused = entry.ops
+            if resource_fusion:
+                for canon_in, canon_out in nf_cache:
+                    if (prior := _rebind_native_fusion_replica(canon_in, canon_out, entry.ops)) is not None:
+                        fused = prior
+                        break
+                else:
+                    fused = apply_resource_fusion(entry.ops, effective_case.runtime)
+                    nf_cache.append((entry.ops, fused))
             exec_ops = self._run_rules_cached(
                 fused, base, stream_by_rank.get(entry.replica), rule_cache,
             )
@@ -393,7 +342,7 @@ class RewritePipeline:
             target_graphs=graphs,
             request_views=graphs.request_views,
             padded_tokens={
-                replica: step.padded_tokens or _padded_tokens_for_ops(ops)
+                replica: _step_padded_tokens(step.entries) or _padded_tokens_for_ops(ops)
                 for replica, ops in graphs.items()
             },
         )
@@ -401,16 +350,18 @@ class RewritePipeline:
     def _apply_iterations(
         self,
         base: ResolvedBase,
-        request: Any,
+        request: LoweringRequest,
         stream_by_rank: Mapping[int, StreamPlan],
         streams: tuple[StreamPlan, ...],
     ) -> RewrittenStep:
         from mindie_agent.sim.prediction.execution.cohort_traffic import (
             synchronize_moe_allgather_cohort,
         )
-        from mindie_agent.sim.prediction.frontend.driver import Frontend
+        from mindie_agent.sim.prediction.frontend.driver import (
+            Frontend,
+            attention_policy_from_fields,
+        )
         from mindie_agent.sim.prediction.graph import graph_padded_idle
-        from mindie_agent.sim.prediction.operators.attention.attention import AttentionPolicy
         from mindie_agent.sim.schema.workload import IterationPlan, selected_mode
 
         from .execution.cohort_traffic import bind_cohort_traffic
@@ -418,10 +369,14 @@ class RewritePipeline:
         from .execution.rank_ledger import ep_replica_group
         from .frontend.body import _verify_query_len
         from .operator_analysis import _ep_routing_geometry_by_replica
-        from .sharding.local_tp import lower_local_projection_tp_cohort
+        from .sharding.local_tp import local_projection_policy, lower_local_projection_tp_cohort
 
+        routing_geometry: Callable[
+            [Case, tuple[int, ...], Mapping[int, _Views], Mapping[int, int], int | None],
+            dict[int, _RoutingGeometry],
+        ] = _ep_routing_geometry_by_replica
         frontend = Frontend(
-            attention_policy=AttentionPolicy(**base.case.runtime.attention_policy)
+            attention_policy=attention_policy_from_fields(base.case.runtime.attention_policy)
         )
         iterations = tuple((int(replica), iteration) for replica, iteration in request.iterations)
         known_replicas = {replica for replica, _ in iterations}
@@ -434,9 +389,10 @@ class RewritePipeline:
                 + ",".join(str(r) for r in sorted(unmatched))
             )
         by_replica = dict(iterations)
+        sharding = local_projection_policy(base.case.runtime)
         topo_groups = [
             tuple(int(r) for r in group)
-            for group in topology_cohorts(base.case.runtime.parallel, base.case.machine)
+            for group in topology_cohorts(base.case.runtime.parallel, base.case.machine, sharding=sharding)
         ]
         assigned: set[int] = set()
         iteration_groups: list[tuple[int, ...]] = []
@@ -450,15 +406,18 @@ class RewritePipeline:
                 iteration_groups.append((replica,))
                 assigned.add(replica)
 
+        realizations = base.case.runtime.routing.get("realizations") or ()
+        if not isinstance(realizations, (tuple, list, str, dict)):
+            raise TypeError(f"{type(realizations).__name__!r} object is not iterable")
         has_cohort_realization = any(
             isinstance(item, Mapping) and bool(item.get("cohort", False))
-            for item in (base.case.runtime.routing.get("realizations") or ())
+            for item in realizations
         )
         request_views: dict[int, tuple[RequestView, ...]] = {}
         padded_tokens: dict[int, int] = {}
         raw_graphs: dict[int, tuple[OpSpec, ...]] = {}
         for group in iteration_groups:
-            if len(group) == 1:
+            if len(group) == 1 and sharding is None:
                 replica = group[0]
                 work = frontend(
                     by_replica[replica], base.case.model, base.case.runtime, base.case.machine,
@@ -466,7 +425,10 @@ class RewritePipeline:
                 )
                 request_views[replica] = work.plan.requests
                 padded_tokens[replica] = work.padded_tokens
-                raw_graphs[replica] = tuple(work.ops)
+                ops = tuple(work.ops)
+                if base.case.runtime.parallel.ep > 1:
+                    ops = bind_cohort_traffic(base.case, {replica: ops})[replica]
+                raw_graphs[replica] = ops
                 continue
             logical_views = {r: tuple(by_replica[r].requests) for r in group}
             routing_count_views = {
@@ -477,7 +439,7 @@ class RewritePipeline:
                 for r in group
             }
             active_views = tuple(
-                v for r in group for v in logical_views[r] if not getattr(v, "padding", False)
+                v for r in group for v in logical_views[r] if not v.padding
             )
             cohort_phase = (
                 selected_mode(IterationPlan(active_views))
@@ -495,7 +457,7 @@ class RewritePipeline:
                 for r in group
             }
             global_views = tuple(v for r in group for v in logical_views[r])
-            ep_routing_by_r = _ep_routing_geometry_by_replica(
+            ep_routing_by_r = routing_geometry(
                 base.case, group, routing_count_views, active_rows, allgather_padded,
             )
             cohort_graphs: dict[int, tuple[OpSpec, ...]] = {}
@@ -506,7 +468,7 @@ class RewritePipeline:
                     if extra_padding else by_replica[replica]
                 )
                 cohort_tokens, source_rows, routing_tokens = ep_routing_by_r[replica]
-                cohort_kwargs: dict[str, Any] = {
+                cohort_kwargs: _CohortOptions = {
                     "global_tokens": cohort_tokens,
                     "global_views": global_views,
                     "source_rows_by_replica": source_rows,
@@ -533,11 +495,12 @@ class RewritePipeline:
                 model=base.case.model,
                 runtime=base.case.runtime,
                 machine=base.case.machine,
+                policy=sharding,
             )
             raw_graphs.update(cohort_graphs)
         logical_rows: list[RankOps] = []
         executable_rows: list[RankOps] = []
-        rule_cache: dict[tuple[int, object], list[tuple[tuple[OpSpec, ...], tuple[OpSpec, ...]]]] = {}
+        rule_cache: _RuleCache = {}
         for replica, _ in iterations:
             ops = tuple(raw_graphs[replica])
             logical_rows.append(RankOps(replica=replica, ops=ops))
@@ -555,8 +518,8 @@ class RewritePipeline:
         )
 
 
-__all__ = [
+__all__ = (
     "RewritePipeline",
     "RewriteRule",
     "RewrittenStep",
-]
+)
