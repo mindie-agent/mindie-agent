@@ -521,8 +521,8 @@
         "views_14d": 558,
         "views_14d_uniques": 272,
         "cumulative_views": 2968,
-        "pkg_downloads": 3381,
-        "all_asset_downloads": 5882,
+        "pkg_downloads": 3459,
+        "all_asset_downloads": 6009,
         "latest_release": "v0.1.18"
       }
     },
@@ -1569,8 +1569,8 @@
         "views_14d": 64,
         "views_14d_uniques": 40,
         "cumulative_views": 286,
-        "pkg_downloads": 21335,
-        "all_asset_downloads": 21895,
+        "pkg_downloads": 21406,
+        "all_asset_downloads": 21966,
         "latest_release": "v0.1.40"
       }
     },
@@ -3666,7 +3666,7 @@
         "views_14d_uniques": 14,
         "cumulative_views": 156,
         "pkg_downloads": 490,
-        "all_asset_downloads": 5160,
+        "all_asset_downloads": 5168,
         "latest_release": "v0.13.25"
       }
     },
@@ -4714,7 +4714,7 @@
         "views_14d_uniques": 5,
         "cumulative_views": 68,
         "pkg_downloads": 450,
-        "all_asset_downloads": 4842,
+        "all_asset_downloads": 4850,
         "latest_release": "v0.11.15"
       }
     },
@@ -5238,7 +5238,7 @@
         "views_14d_uniques": 2,
         "cumulative_views": 140,
         "pkg_downloads": 400,
-        "all_asset_downloads": 4208,
+        "all_asset_downloads": 4216,
         "latest_release": "v0.7.14"
       }
     },
@@ -5762,7 +5762,7 @@
         "views_14d_uniques": 1,
         "cumulative_views": 39,
         "pkg_downloads": 929,
-        "all_asset_downloads": 2989,
+        "all_asset_downloads": 2995,
         "latest_release": "v0.3.5"
       }
     },
@@ -6286,7 +6286,7 @@
         "views_14d_uniques": 1,
         "cumulative_views": 3,
         "pkg_downloads": 442,
-        "all_asset_downloads": 4880,
+        "all_asset_downloads": 4888,
         "latest_release": "v0.5.17"
       }
     },
@@ -6809,8 +6809,8 @@
         "views_14d": 19,
         "views_14d_uniques": 11,
         "cumulative_views": 97,
-        "pkg_downloads": 428,
-        "all_asset_downloads": 1208,
+        "pkg_downloads": 429,
+        "all_asset_downloads": 1210,
         "latest_release": "v0.4.24"
       }
     },
@@ -7238,7 +7238,7 @@
         "views_14d_uniques": 9,
         "cumulative_views": 112,
         "pkg_downloads": 386,
-        "all_asset_downloads": 3918,
+        "all_asset_downloads": 3926,
         "latest_release": "v0.5.17"
       }
     },
@@ -7665,8 +7665,8 @@
         "views_14d": 107,
         "views_14d_uniques": 39,
         "cumulative_views": 372,
-        "pkg_downloads": 440,
-        "all_asset_downloads": 4187,
+        "pkg_downloads": 441,
+        "all_asset_downloads": 4196,
         "latest_release": "v0.9.19"
       }
     },
@@ -11446,7 +11446,7 @@
         "views_14d_uniques": 1,
         "cumulative_views": 13,
         "pkg_downloads": 253,
-        "all_asset_downloads": 3611,
+        "all_asset_downloads": 3619,
         "latest_release": "v0.1.4"
       }
     },
@@ -12827,5 +12827,5 @@
       }
     }
   },
-  "updated_at_cst": "2026-12-07 03:37"
+  "updated_at_cst": "2026-12-07 12:59"
 }
