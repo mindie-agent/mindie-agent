@@ -26,6 +26,7 @@
 | [版本兼容与无感更新](release-compatibility-and-update.md) | [Release Compatibility & Silent Update](release-compatibility-and-update.en.md) | 双层版本演进、产品组合清单（`channels/0.1.json`）、Worktree 原生跨仓门禁（`R1–R6`）及空闲无感切换 |
 | [诊断日志与故障上报](diagnostics-and-reporting.md) | [Diagnostics & Fault Reporting](diagnostics-and-reporting.en.md) | 本地结构化轮转日志、隐私白名单红线、Scale-to-Zero 按需排空与 `7d` `pending` 过期治理 |
 | [原生能力与系统机制复用](native-runtime-reuse.md) | [Native Runtime & Process Reuse](native-runtime-reuse.en.md) | 为什么及如何复用宿主插件市场、`uv` 锁定环境与操作系统原生进程树管理 |
+| [外部 RSI 投机解码调优 Workflow 入口](rsi-specdec-workflow.md) | — | 外部发行包 `mindie-rsi-specdec` 的 `rsi_plan` / `rsi_autotune` 组件、harness 注册与 codex 宿主接线、证据分级与实测验收边界 |
 | [企业网络下的配置与传输](enterprise-network.md) | [Enterprise Network Transport](enterprise-network.en.md) | 企业代理与系统根证书信任、GitHub 登录引导、离线/内网安装更新、后台上传与回环直连规范 |
 | [分级测试体系与用例设计规范](testing-architecture.md) | [Tiered Testing Architecture](testing-architecture.en.md) | 用例有效性红线与基于常备 A2/A3 昇腾真机的 Tier 0 ~ Tier 3 分级验证体系 |
 
