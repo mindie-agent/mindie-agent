@@ -20,7 +20,7 @@
   <rect x="1" y="1" width="958" height="56" rx="12" fill="#F8FAFC"/>
   <line x1="1" y1="57" x2="959" y2="57" stroke="#E2E8F0" stroke-width="1"/>
   <text x="24" y="35" class="font title">MindIE Agent Repository &amp; Download Statistics</text>
-  <text x="936" y="35" text-anchor="end" class="font sync">Updated every 12h · 2026-12-09 16:23 (UTC+8)</text>
+  <text x="936" y="35" text-anchor="end" class="font sync">Updated every 12h · 2026-12-10 09:54 (UTC+8)</text>
   <rect x="24" y="72" width="216" height="86" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
   <rect x="24" y="72" width="4" height="86" rx="2" fill="#7045F5"/>
   <text x="38" y="95" class="font kpi-label">Stars / Forks</text>
@@ -29,26 +29,26 @@
   <rect x="256" y="72" width="216" height="86" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
   <rect x="256" y="72" width="4" height="86" rx="2" fill="#10A37F"/>
   <text x="270" y="95" class="font kpi-label">Client Plugin Clones</text>
-  <text x="270" y="124" class="font kpi-val">37,018</text>
-  <text x="270" y="144" class="font kpi-sub">470 unique cloners (14d)</text>
+  <text x="270" y="124" class="font kpi-val">37,020</text>
+  <text x="270" y="144" class="font kpi-sub">469 unique cloners (14d)</text>
   <rect x="488" y="72" width="216" height="86" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
   <rect x="488" y="72" width="4" height="86" rx="2" fill="#2563EB"/>
   <text x="502" y="95" class="font kpi-label">Total Git Clones</text>
-  <text x="502" y="124" class="font kpi-val">137,915</text>
+  <text x="502" y="124" class="font kpi-val">137,948</text>
   <text x="502" y="144" class="font kpi-sub">Across 28 public repositories</text>
   <rect x="720" y="72" width="216" height="86" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
   <rect x="720" y="72" width="4" height="86" rx="2" fill="#0F766E"/>
   <text x="734" y="95" class="font kpi-label">Release Downloads</text>
-  <text x="734" y="124" class="font kpi-val">36,444</text>
-  <text x="734" y="144" class="font kpi-sub">74,075 total asset downloads</text>
+  <text x="734" y="124" class="font kpi-val">36,764</text>
+  <text x="734" y="144" class="font kpi-sub">74,529 total asset downloads</text>
   <rect x="24" y="174" width="912" height="178" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
   <text x="40" y="198" class="font sec-title">Client Plugin Distribution</text>
   <rect x="40" y="210" width="880" height="12" rx="6" fill="#E2E8F0"/>
   <rect x="40.0" y="210" width="435.4" height="12" rx="3" fill="#10A37F"/>
   <rect x="476.9" y="210" width="109.0" height="12" rx="3" fill="#D97757"/>
   <rect x="587.4" y="210" width="125.8" height="12" rx="3" fill="#2563EB"/>
-  <rect x="714.8" y="210" width="77.4" height="12" rx="3" fill="#0EA5E9"/>
-  <rect x="793.6" y="210" width="39.0" height="12" rx="3" fill="#4285F4"/>
+  <rect x="714.7" y="210" width="77.4" height="12" rx="3" fill="#0EA5E9"/>
+  <rect x="793.6" y="210" width="39.1" height="12" rx="3" fill="#4285F4"/>
   <rect x="834.1" y="210" width="33.7" height="12" rx="3" fill="#0EC8A9"/>
   <rect x="869.3" y="210" width="49.2" height="12" rx="3" fill="#0F766E"/>
   <circle cx="46" cy="242" r="5" fill="#10A37F"/>
@@ -70,7 +70,7 @@
   <circle cx="46" cy="296" r="5" fill="#4285F4"/>
   <text x="56" y="300" class="font td-repo">Google Antigravity (4.6%)</text>
   <text x="56" y="317" class="mono td-sub">mindie-agent-agy</text>
-  <text x="56" y="333" class="font td-sub">1,704 clones · 39 unique</text>
+  <text x="56" y="333" class="font td-sub">1,706 clones · 38 unique</text>
   <circle cx="266" cy="296" r="5" fill="#0EC8A9"/>
   <text x="276" y="300" class="font td-repo">Tencent WorkBuddy (4.0%)</text>
   <text x="276" y="317" class="mono td-sub">mindie-agent-wb</text>
@@ -96,7 +96,7 @@
   <text x="545" y="427" text-anchor="end" class="mono td-num">125 / 69</text>
   <text x="665" y="427" text-anchor="end" class="mono td-bold">6,638</text>
   <text x="815" y="427" text-anchor="end" class="mono td-num">774 (316)</text>
-  <text x="920" y="427" text-anchor="end" class="mono td-num">3,900</text>
+  <text x="920" y="427" text-anchor="end" class="mono td-num">4,031</text>
   <rect x="25" y="439" width="910" height="33" fill="#F8FAFC"/>
   <line x1="24" y1="439" x2="936" y2="439" stroke="#F1F5F9" stroke-width="1"/>
   <circle cx="40" cy="456" r="3.5" fill="#0F766E"/>
@@ -104,8 +104,8 @@
   <text x="268" y="460" class="font td-cat">Skills Hub</text>
   <text x="368" y="460" class="mono td-sub">commit@13619351</text>
   <text x="545" y="460" text-anchor="end" class="mono td-num">5 / 8</text>
-  <text x="665" y="460" text-anchor="end" class="mono td-bold">424</text>
-  <text x="815" y="460" text-anchor="end" class="mono td-num">61 (36)</text>
+  <text x="665" y="460" text-anchor="end" class="mono td-bold">426</text>
+  <text x="815" y="460" text-anchor="end" class="mono td-num">49 (34)</text>
   <text x="920" y="460" text-anchor="end" class="mono td-num">-</text>
   <line x1="24" y1="472" x2="936" y2="472" stroke="#F1F5F9" stroke-width="1"/>
   <circle cx="40" cy="489" r="3.5" fill="#10A37F"/>
@@ -115,7 +115,7 @@
   <text x="545" y="493" text-anchor="end" class="mono td-num">0 / 6</text>
   <text x="665" y="493" text-anchor="end" class="mono td-bold">18,378</text>
   <text x="815" y="493" text-anchor="end" class="mono td-num">2,727 (228)</text>
-  <text x="920" y="493" text-anchor="end" class="mono td-num">22,689</text>
+  <text x="920" y="493" text-anchor="end" class="mono td-num">22,873</text>
   <rect x="25" y="505" width="910" height="33" fill="#F8FAFC"/>
   <line x1="24" y1="505" x2="936" y2="505" stroke="#F1F5F9" stroke-width="1"/>
   <circle cx="40" cy="522" r="3.5" fill="#D97757"/>
@@ -144,15 +144,15 @@
   <text x="545" y="592" text-anchor="end" class="mono td-num">2 / 0</text>
   <text x="665" y="592" text-anchor="end" class="mono td-bold">3,318</text>
   <text x="815" y="592" text-anchor="end" class="mono td-num">75 (59)</text>
-  <text x="920" y="592" text-anchor="end" class="mono td-num">383</text>
+  <text x="920" y="592" text-anchor="end" class="mono td-num">384</text>
   <line x1="24" y1="604" x2="936" y2="604" stroke="#F1F5F9" stroke-width="1"/>
   <circle cx="40" cy="621" r="3.5" fill="#4285F4"/>
   <text x="50" y="625" class="mono td-repo">mindie-agent-agy</text>
   <text x="268" y="625" class="font td-cat">Client Plugin</text>
   <text x="368" y="625" class="mono td-sub">v0.1.22</text>
   <text x="545" y="625" text-anchor="end" class="mono td-num">0 / 0</text>
-  <text x="665" y="625" text-anchor="end" class="mono td-bold">1,704</text>
-  <text x="815" y="625" text-anchor="end" class="mono td-num">47 (39)</text>
+  <text x="665" y="625" text-anchor="end" class="mono td-bold">1,706</text>
+  <text x="815" y="625" text-anchor="end" class="mono td-num">46 (38)</text>
   <text x="920" y="625" text-anchor="end" class="mono td-num">279</text>
   <rect x="25" y="637" width="910" height="33" fill="#F8FAFC"/>
   <line x1="24" y1="637" x2="936" y2="637" stroke="#F1F5F9" stroke-width="1"/>
@@ -208,8 +208,8 @@
   <text x="268" y="823" class="font td-cat">Core Runtime</text>
   <text x="368" y="823" class="mono td-sub">v0.7.14</text>
   <text x="545" y="823" text-anchor="end" class="mono td-num">0 / 2</text>
-  <text x="665" y="823" text-anchor="end" class="mono td-bold">6,687</text>
-  <text x="815" y="823" text-anchor="end" class="mono td-num">123 (60)</text>
+  <text x="665" y="823" text-anchor="end" class="mono td-bold">6,700</text>
+  <text x="815" y="823" text-anchor="end" class="mono td-num">131 (69)</text>
   <text x="920" y="823" text-anchor="end" class="mono td-num">400</text>
   <rect x="25" y="835" width="910" height="33" fill="#F8FAFC"/>
   <line x1="24" y1="835" x2="936" y2="835" stroke="#F1F5F9" stroke-width="1"/>
@@ -246,8 +246,8 @@
   <text x="268" y="955" class="font td-cat">Core Runtime</text>
   <text x="368" y="955" class="mono td-sub">v0.5.17</text>
   <text x="545" y="955" text-anchor="end" class="mono td-num">0 / 1</text>
-  <text x="665" y="955" text-anchor="end" class="mono td-bold">16,194</text>
-  <text x="815" y="955" text-anchor="end" class="mono td-num">144 (96)</text>
+  <text x="665" y="955" text-anchor="end" class="mono td-bold">16,207</text>
+  <text x="815" y="955" text-anchor="end" class="mono td-num">152 (105)</text>
   <text x="920" y="955" text-anchor="end" class="mono td-num">442</text>
   <rect x="25" y="967" width="910" height="33" fill="#F8FAFC"/>
   <line x1="24" y1="967" x2="936" y2="967" stroke="#F1F5F9" stroke-width="1"/>
@@ -258,7 +258,7 @@
   <text x="545" y="988" text-anchor="end" class="mono td-num">0 / 0</text>
   <text x="665" y="988" text-anchor="end" class="mono td-bold">4,113</text>
   <text x="815" y="988" text-anchor="end" class="mono td-num">67 (48)</text>
-  <text x="920" y="988" text-anchor="end" class="mono td-num">278</text>
+  <text x="920" y="988" text-anchor="end" class="mono td-num">282</text>
   <line x1="24" y1="1000" x2="936" y2="1000" stroke="#F1F5F9" stroke-width="1"/>
   <circle cx="40" cy="1017" r="3.5" fill="#64748B"/>
   <text x="50" y="1021" class="mono td-repo">mindie-bench</text>
@@ -275,8 +275,8 @@
   <text x="268" y="1054" class="font td-cat">Knowledge Repo</text>
   <text x="368" y="1054" class="mono td-sub">commit@9a614ccd</text>
   <text x="545" y="1054" text-anchor="end" class="mono td-num">1 / 25</text>
-  <text x="665" y="1054" text-anchor="end" class="mono td-bold">10,865</text>
-  <text x="815" y="1054" text-anchor="end" class="mono td-num">116 (75)</text>
+  <text x="665" y="1054" text-anchor="end" class="mono td-bold">10,866</text>
+  <text x="815" y="1054" text-anchor="end" class="mono td-num">111 (71)</text>
   <text x="920" y="1054" text-anchor="end" class="mono td-num">630</text>
   <line x1="24" y1="1066" x2="936" y2="1066" stroke="#F1F5F9" stroke-width="1"/>
   <circle cx="40" cy="1083" r="3.5" fill="#0D9488"/>
@@ -294,8 +294,8 @@
   <text x="268" y="1120" class="font td-cat">Knowledge Repo</text>
   <text x="368" y="1120" class="mono td-sub">commit@c23ba64a</text>
   <text x="545" y="1120" text-anchor="end" class="mono td-num">0 / 1</text>
-  <text x="665" y="1120" text-anchor="end" class="mono td-bold">116</text>
-  <text x="815" y="1120" text-anchor="end" class="mono td-num">63 (43)</text>
+  <text x="665" y="1120" text-anchor="end" class="mono td-bold">117</text>
+  <text x="815" y="1120" text-anchor="end" class="mono td-num">61 (41)</text>
   <text x="920" y="1120" text-anchor="end" class="mono td-num">-</text>
   <line x1="24" y1="1132" x2="936" y2="1132" stroke="#F1F5F9" stroke-width="1"/>
   <circle cx="40" cy="1149" r="3.5" fill="#0D9488"/>
@@ -332,8 +332,8 @@
   <text x="268" y="1252" class="font td-cat">Knowledge Repo</text>
   <text x="368" y="1252" class="mono td-sub">commit@9288cbb1</text>
   <text x="545" y="1252" text-anchor="end" class="mono td-num">0 / 0</text>
-  <text x="665" y="1252" text-anchor="end" class="mono td-bold">316</text>
-  <text x="815" y="1252" text-anchor="end" class="mono td-num">42 (36)</text>
+  <text x="665" y="1252" text-anchor="end" class="mono td-bold">317</text>
+  <text x="815" y="1252" text-anchor="end" class="mono td-num">40 (34)</text>
   <text x="920" y="1252" text-anchor="end" class="mono td-num">-</text>
   <line x1="24" y1="1264" x2="936" y2="1264" stroke="#F1F5F9" stroke-width="1"/>
   <circle cx="40" cy="1281" r="3.5" fill="#0D9488"/>
