@@ -1,7 +1,7 @@
 {
   "arch_preset": "npu_arch_2201",
   "cann_version": "9.3.0",
-  "envelope_sha256": "237c9ba32616f52e2fb6e1b531c0d2bf9e1a5e450423f117025d9d043a59cdc1",
+  "envelope_sha256": "5184636d6fc50bbd4d728d5dc69afbd101a3aaa8d3c457a9beb31b662b841ee1",
   "primitives": {
     "P01_datacopy": {
       "evidence_id": "capture://a3-9362-ep/camp-202611-l0/2f0903daf6ee5848d902710cc9ce7078468b80340565eda37dc4b463ff624382",
@@ -21,14 +21,8 @@
         "hbm_rw11_bytes_per_s": {
           "bound_kind": "rate_upper",
           "certified_upper_capacity": 1600000000000.0,
-          "cv_pct": 0.3847,
-          "n_samples": 24,
-          "p05": 1228079433858.1113,
-          "p50": 1237828371099.6614,
-          "p95": 1243079105524.3447,
-          "p99": 1243660745290.1594,
-          "trimmed_cv_pct": 0.2423,
-          "trimmed_mean": 1238000810746.2314
+          "observation_id": "C1-A3-9362-CLEAN/P01_hbm_copy_256MB",
+          "p50": 1231990000000
         },
         "hbm_rw21_bytes_per_s": {
           "bound_kind": "rate_upper",
@@ -1639,14 +1633,8 @@
         "issue_interval_ns": {
           "bound_kind": "latency_lower",
           "certified_upper_capacity": 0.0,
-          "cv_pct": 1.2671,
-          "n_samples": 24,
-          "p05": 923.145817,
-          "p50": 944.583366,
-          "p95": 961.604188,
-          "p99": 965.837514,
-          "trimmed_cv_pct": 0.8448,
-          "trimmed_mean": 944.770843
+          "observation_id": "C1-A3-9362-CLEAN/P15_launch_floor_tiny_add",
+          "p50": 851
         },
         "npugraph_issue_ns": {
           "bound_kind": "latency_lower",
@@ -1661,7 +1649,28 @@
           "trimmed_mean": 4574.312526
         }
       },
-      "modes": {},
+      "modes": {
+        "async": {
+          "metrics": {
+            "issue_interval_ns": {
+              "bound_kind": "latency_lower",
+              "certified_upper_capacity": 0.0,
+              "observation_id": "C1-A3-9362-CLEAN/P15_launch_floor_tiny_add",
+              "p50": 851
+            }
+          }
+        },
+        "sync_queue": {
+          "metrics": {
+            "issue_interval_ns": {
+              "bound_kind": "latency_lower",
+              "certified_upper_capacity": 0.0,
+              "observation_id": "C1-A3-9362-REAL9362/P15_launch_floor_tiny_add",
+              "p50": 19419
+            }
+          }
+        }
+      },
       "parameters": {
         "first_issue_includes_min_kernel": true,
         "issue_interval_includes_min_kernel": true,
@@ -1705,7 +1714,8 @@
         },
         "queue_depth": 64,
         "queue_scope": "die",
-        "unmeasured_reason": "requires_ascendc_microkernel"
+        "unmeasured_reason": "requires_ascendc_microkernel",
+        "execution_mode_scoped": true
       },
       "status": "unmeasured",
       "units": {
@@ -2300,7 +2310,9 @@
       "metrics": {
         "peer_bytes_per_s": {
           "bound_kind": "rate_upper",
-          "certified_upper_capacity": 196000000000.0
+          "certified_upper_capacity": 196000000000.0,
+          "observation_id": "C1-A3-9362-CLEAN/P18_d2d_copy_32MB_npu0_to_npu1",
+          "p50": 184620000000
         },
         "status_sync_ns": {
           "bound_kind": "latency_lower",
@@ -2382,26 +2394,14 @@
         "host_d2h_bytes_per_s": {
           "bound_kind": "rate_upper",
           "certified_upper_capacity": 48000000000.0,
-          "cv_pct": 1.5282,
-          "n_samples": 24,
-          "p05": 37298131128.0361,
-          "p50": 37823832217.23663,
-          "p95": 38989089796.32134,
-          "p99": 39115083276.680916,
-          "trimmed_cv_pct": 1.2049,
-          "trimmed_mean": 37913218851.78163
+          "observation_id": "C1-A3-9362-CLEAN/P20_host_d2h_32MB",
+          "p50": 42350000000
         },
         "host_h2d_bytes_per_s": {
           "bound_kind": "rate_upper",
           "certified_upper_capacity": 64000000000.0,
-          "cv_pct": 2.5996,
-          "n_samples": 24,
-          "p05": 50987534317.50142,
-          "p50": 53585062204.299545,
-          "p95": 54725889563.6155,
-          "p99": 55451517399.73498,
-          "trimmed_cv_pct": 2.1743,
-          "trimmed_mean": 53276782675.47797
+          "observation_id": "C1-A3-9362-CLEAN/P20_host_h2d_32MB",
+          "p50": 60510000000
         },
         "host_rc_d2h_bytes_per_s": {
           "bound_kind": "rate_upper",
@@ -2444,7 +2444,24 @@
           "certified_upper_capacity": 0.0
         }
       },
-      "modes": {},
+      "modes": {
+        "async": {
+          "metrics": {
+            "host_d2h_bytes_per_s": {
+              "bound_kind": "rate_upper",
+              "certified_upper_capacity": 48000000000.0,
+              "observation_id": "C1-A3-9362-CLEAN/P20_host_d2h_32MB",
+              "p50": 42350000000
+            },
+            "host_h2d_bytes_per_s": {
+              "bound_kind": "rate_upper",
+              "certified_upper_capacity": 64000000000.0,
+              "observation_id": "C1-A3-9362-CLEAN/P20_host_h2d_32MB",
+              "p50": 60510000000
+            }
+          }
+        }
+      },
       "parameters": {
         "contention_scope": "root_complex",
         "dma_curve_by_size": {},
@@ -2508,7 +2525,8 @@
             "observed_p99": 76561.945055,
             "status": "high_cv_unsealed"
           }
-        }
+        },
+        "execution_mode_scoped": true
       },
       "status": "calibrated",
       "units": {

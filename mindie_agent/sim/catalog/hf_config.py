@@ -31,7 +31,7 @@ from mindie_agent.sim.catalog.config import (
     config_mapping,
     config_sequence,
 )
-from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
+from mindie_agent.sim.ir.bindings import CanonicalValueEncoder, DTypeCode
 from mindie_agent.sim.ir.linear_sharding import QuantFormatSpec, TransformSpec
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, LookupResult, Slot
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
@@ -511,7 +511,7 @@ def _native_quant_gaps(c: Mapping[str, JsonValue], quant: QuantSpec) -> list[str
                     or not is_wire_null(group.get("input_activations", JsonNull.NULL))
                     or not is_wire_null(group.get("output_activations", JsonNull.NULL))):
                 gaps.append("native_quant_config_groups_unresolved:retained_plan_proxy")
-        if raw.get("kv_cache_scheme"):
+        if "kv_cache_scheme" in raw and raw["kv_cache_scheme"] and not is_wire_null(raw["kv_cache_scheme"]):
             gaps.append("native_quant_kv_cache_scheme_unresolved:retained_plan_proxy")
     excluded = tuple(str(v) for v in config_sequence(
         raw.get("modules_to_not_convert") or raw.get("ignore", JsonNull.NULL), "quant_exclusions",
@@ -635,10 +635,13 @@ def declared_context(config: Mapping[str, JsonValue]) -> JsonObject:
     return record
 
 
-def native_coverage(config: Mapping[str, JsonValue], gaps: Iterable[str], *, plans: Sequence[LayerPlan], quant: QuantSpec) -> tuple[tuple[str, JsonValue], ...]:
+def native_coverage(
+    config: Mapping[str, JsonValue], gaps: Iterable[str], *,
+    plans: Sequence[LayerPlan], quant: QuantSpec, consumed: frozenset[str] = frozenset(),
+) -> tuple[tuple[str, JsonValue], ...]:
     """Retain extra input semantics even on previously specialized adapters."""
     c, _, _ = flatten_config(config)
-    unknown = unrecognized_fields(config, consumed=NATIVE_ADAPTER_FIELDS)
+    unknown = unrecognized_fields(config, consumed=NATIVE_ADAPTER_FIELDS | consumed)
     coverage = set(gaps) | {"unrecognized_config_field:" + field for field in unknown}
     unconsumed: JsonObject = {}
 
@@ -697,8 +700,6 @@ def native_coverage(config: Mapping[str, JsonValue], gaps: Iterable[str], *, pla
         if rotary_unresolved:
             omitted("native_partial_rotary_dimensions_unresolved:retained_plan_proxy",
                     "partial_rotary_factor", "rope_parameters")
-    if c.get("rope_scaling"):
-        omitted("rope_scaling_variant", "rope_scaling")
     if c.get("sliding_window") and not any(plan.window for plan in plans):
         omitted("native_sliding_window_unresolved:full_attention_proxy",
                 "sliding_window", "use_sliding_window", "max_window_layers")
@@ -758,30 +759,30 @@ def normalize_config(config: Mapping[str, JsonValue]) -> JsonObject:
 _FLATQUANT_FACTORS = ((64, 64), (80, 80))
 _EXACT_FORMATS = MappingProxyType({
     "w4a4_flatquant_dynamic": QuantFormatSpec(
-        "W4A4_FLATQUANT_DYNAMIC", 4, 4, scale_dtype="FP32", scale_elem_bits=32,
+        "W4A4_FLATQUANT_DYNAMIC", 4, 4, scale_dtype=DTypeCode.FP32, scale_elem_bits=32,
         group_shape=(1, 128), padding_granule=(16, 64), fractal_c0_elements=64,
         pack_format="INT4PACK", dynamic_activation_quant=True,
-        transform=TransformSpec("flatquant_kronecker", _FLATQUANT_FACTORS, "BF16",
+        transform=TransformSpec("flatquant_kronecker", _FLATQUANT_FACTORS, DTypeCode.BF16,
                                 sum(rows * cols * 2 for rows, cols in _FLATQUANT_FACTORS)),
     ),
     "nvfp4": QuantFormatSpec(
-        "NVFP4", 4, 4, scale_dtype="FP8_E4M3", scale_elem_bits=8,
+        "NVFP4", 4, 4, scale_dtype=DTypeCode.FP8_E4M3, scale_elem_bits=8,
         second_level_scale_bits=32, group_shape=(1, 16), padding_granule=(16, 64),
         fractal_c0_elements=64, pack_format="NVFP4_G16", dynamic_activation_quant=True,
         activation_scale_granule=(1, 16),
     ),
     "mxfp4": QuantFormatSpec(
-        "MXFP4", 4, 8, scale_dtype="E8M0", scale_elem_bits=8, group_shape=(1, 32),
+        "MXFP4", 4, 8, scale_dtype=DTypeCode.FP8_E8M0, scale_elem_bits=8, group_shape=(1, 32),
         scale_pack_multiple=2, padding_granule=(16, 64), fractal_c0_elements=64,
         pack_format="MXFP4_E8M0", dynamic_activation_quant=True, activation_scale_granule=(1, 32),
     ),
     "mxfp8": QuantFormatSpec(
-        "MXFP8", 8, 8, scale_dtype="E8M0", scale_elem_bits=8, group_shape=(1, 32),
+        "MXFP8", 8, 8, scale_dtype=DTypeCode.FP8_E8M0, scale_elem_bits=8, group_shape=(1, 32),
         scale_pack_multiple=2, padding_granule=(16, 32), fractal_c0_elements=32,
         pack_format="MXFP8_E8M0", dynamic_activation_quant=True, activation_scale_granule=(1, 32),
     ),
     "fp8_kv": QuantFormatSpec(
-        "FP8_KV", 8, 16, scale_dtype="FP32", scale_elem_bits=32, group_shape=(0, 0),
+        "FP8_KV", 8, 16, scale_dtype=DTypeCode.FP32, scale_elem_bits=32, group_shape=(0, 0),
         padding_granule=(16, 32), fractal_c0_elements=32, kv_cache_applicable=True,
     ),
 })
@@ -859,7 +860,13 @@ def lookup_exact_quant_preset(name: str, base: QuantSpec) -> LookupResult[ExactQ
         "W4A4_FLATQUANT_DYNAMIC": ("int4", "int4"), "NVFP4": ("fp4_e2m1", "fp4_e2m1"),
         "MXFP4": ("mxfp4", "fp8_e4m3"), "MXFP8": ("mxfp8", "fp8_e4m3"),
     }[fmt.format_id]
-    scale = {"E8M0": "fp8_e8m0", "FP8_E4M3": "fp8_e4m3", "FP32": "fp32"}[fmt.scale_dtype]
+    if not isinstance(fmt.scale_dtype, DTypeCode):
+        raise ModelingError(f"exact_quant_preset_missing_scale_dtype:{fmt.format_id}")
+    scale = {
+        DTypeCode.FP8_E8M0: "fp8_e8m0",
+        DTypeCode.FP8_E4M3: "fp8_e4m3",
+        DTypeCode.FP32: "fp32",
+    }[fmt.scale_dtype]
     quant = replace(
         base,
         name=fmt.format_id.lower(), weight_format=weight, expert_weight_format=weight,
@@ -980,9 +987,9 @@ def resolve_quant(c: Mapping[str, JsonValue]) -> tuple[QuantSpec, list[str]]:
 
 def unrecognized_fields(config: Mapping[str, JsonValue], *, consumed: Iterable[str]=()) -> tuple[str, ...]:
     c, _, _ = flatten_config(config)
-    passive = set(PASSIVE_FIELDS)
+    passive = set(PASSIVE_FIELDS) | {"image_token_id", "video_token_id"}
     for field in _FALSY_DEFAULT_FIELDS:
-        if field in c and not c[field]:
+        if field in c and (is_wire_null(c[field]) or not c[field]):
             passive.add(field)
     return tuple(sorted(set(c) - passive - STRUCTURAL_FIELDS - set(consumed)))
 

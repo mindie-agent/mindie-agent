@@ -12,25 +12,28 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import TYPE_CHECKING, Protocol
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from typing import TYPE_CHECKING
 
-from mindie_agent.sim.ir.op_contracts import EMPTY_OP_QUANT_CONTRACT
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.sim.prediction.operators.moe_transport.leaf import project_native_dispatch_ports
+from mindie_agent.sim.prediction.values.typed import LoweringValue, typed_value
+from mindie_agent.sim.schema.abi import OperandPortSig
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.scenario import resolve_layer_geometry
 
 from .mc2_fullmesh_calls import lower_fullmesh
 from .mc2_v2_calls import lower_v2
 from .moe_communication import ARCH22_PROTOCOL, FUSED_MC2
-from .moe_fusion import (
-    _FUSED_MC2_MODE_DISPATCH,
-    _FUSED_MC2_MODE_MEGAMOE,
-    _rebind_fused_mc2_op,
-    try_lower_fused_frame,
-)
+from .moe_fusion import _FUSED_MC2_MODE_DISPATCH, try_lower_fused_frame
 
 if TYPE_CHECKING:
+    from mindie_agent.sim.schema.abi import AbiQueryKey
     from mindie_agent.sim.schema.case import Software
+    from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.operators import OpSpec
+    from mindie_agent.sim.schema.parallel import ParallelSpec
 
     from .mc2_fullmesh_calls import _FullmeshSelection, _SourceRouting
 
@@ -39,10 +42,58 @@ if TYPE_CHECKING:
         selected_method: str
         fused_mc2_level: int | float | str | None
 
-    class _RebindFusedOp(Protocol):
-        def __call__(
-            self, ops: list[OpSpec], fused_level: int, weight_dtype: str, /, *, experts: int, ep: int,
-        ) -> list[OpSpec]: ...
+
+_DISPATCH_V2 = cann_symbols.MoeDistributeDispatchV2.removeprefix(cann_symbols.CANN_CALL_NAMESPACE)
+_DISPATCH_V3 = cann_symbols.MoeDistributeDispatchV3.removeprefix(cann_symbols.CANN_CALL_NAMESPACE)
+_COMBINE_V2 = cann_symbols.MoeDistributeCombineV2.removeprefix(cann_symbols.CANN_CALL_NAMESPACE)
+_COMBINE_V3 = cann_symbols.MoeDistributeCombineV3.removeprefix(cann_symbols.CANN_CALL_NAMESPACE)
+_V3_RETURN_BUFFERS = (
+    ("assist_info_for_combine", "assist_info_for_combine"),
+    ("ep_recv_counts", "ep_send_counts"),
+    ("expand_scales", "expand_scales"),
+)
+
+
+def bind_mc2_call(
+    query: AbiQueryKey | None, op: OpSpec, by_id: Mapping[str, OpSpec], model: ModelSpec, parallel: ParallelSpec,
+) -> tuple[AbiQueryKey | None, tuple[LoweringValue, ...], tuple[LoweringValue, ...]]:
+    """Bind the native signature and the V3 dispatch-to-combine buffers."""
+    native_kind = op.execution.lowering.native_kind.map(lambda kind: kind.value).text_or()
+    if query is None or native_kind not in {_DISPATCH_V2, _DISPATCH_V3, _COMBINE_V2, _COMBINE_V3}:
+        return query, (), ()
+    v3 = native_kind in {_DISPATCH_V3, _COMBINE_V3}
+    dispatch_kind = _DISPATCH_V3 if v3 else _DISPATCH_V2
+    dispatch = op if native_kind == dispatch_kind else next((
+        upstream for dep in op.deps if (upstream := by_id.get(dep)) is not None
+        and upstream.execution.lowering.native_kind.map(lambda kind: kind.value).text_or() == dispatch_kind
+    ), None)
+    if dispatch is None:
+        raise ModelingError(f"mc2_combine_requires_dispatch_frame:{op.op_id}")
+    geom = resolve_layer_geometry(model, parallel, op.layer)
+    inputs, outputs, mode = project_native_dispatch_ports(
+        dispatch, geom=geom, world_size=query.world_size, soc_arch=query.soc_arch,
+    )
+    expert_ids = inputs[1]
+    query = replace(query, top_k=expert_ids.shape[-1], moe_expert_num=geom.num_routed_experts)
+    returned = {port.role: port for port in outputs}
+    return_ports = tuple(returned[name] for name, _ in _V3_RETURN_BUFFERS) if v3 else ()
+    buffers = tuple(
+        typed_value(producer=dispatch.op_id, dtype=port.dtype, shape=port.shape,
+                    output=port.role, role=port.role, source=dispatch_kind)
+        for port in return_ports
+    )
+    if dispatch is op:
+        return replace(query, operands=inputs, outputs=outputs, dispatch_quant_mode=mode), (), buffers
+    scales = OperandPortSig.create("expert_scales", "fp32", "ND", False, expert_ids.shape, "dense", (), "none", ())
+    query = replace(query, operands=(
+        replace(query.operands[0], role="expand_x", quant_mode="dense"), expert_ids,
+        returned["assist_info_for_combine"], replace(returned["ep_recv_counts"], role="ep_send_counts"), scales,
+        *return_ports[-1:],
+    ), outputs=(replace(query.outputs[0], role="x_out"),))
+    side_inputs: tuple[LoweringValue, ...] = tuple(
+        {**value, "consumer_field": role} for value, (_, role) in zip(buffers, _V3_RETURN_BUFFERS, strict=True)
+    ) if v3 else ()
+    return query, side_inputs, ()
 
 
 def lower_native_moe(
@@ -55,8 +106,6 @@ def lower_native_moe(
     """Preserve the graph's source-selected fused or separate native calls."""
     arch22 = selected["kind"] == ARCH22_PROTOCOL
     by_id = {op.op_id: op for op in ops}
-    gate = by_id.get(prefix + ".expert_up")
-    gate_quant = gate.quant if gate is not None else EMPTY_OP_QUANT_CONTRACT
     if selected.get("selected_method") == FUSED_MC2 and received_assignments:
         redundant = runtime.parallel.redundant_experts_per_rank
         pack, dispatch, combine, unpack = (
@@ -65,21 +114,13 @@ def lower_native_moe(
         )
         if (not redundant and pack is not None and dispatch is not None
                 and combine is not None and unpack is not None):
-            level = int(selected.get("fused_mc2_level") or _FUSED_MC2_MODE_DISPATCH)
-            if arch22:
-                level = min(_FUSED_MC2_MODE_MEGAMOE, max(_FUSED_MC2_MODE_DISPATCH, level))
             fused = try_lower_fused_frame(
-                ops, by_id, {"fused_mc2_level": level}, runtime, prefix, tokens, width, top_k, received_assignments,
+                ops, by_id, {"fused_mc2_level": selected.get("fused_mc2_level") or _FUSED_MC2_MODE_DISPATCH},
+                runtime, prefix, tokens, width, top_k, received_assignments,
                 ep, dtype, pack, dispatch, combine, unpack, by_id.get(prefix + ".pack.quantize"),
-                allow_int8_arch22=arch22,
+                allow_int8_arch22=arch22, experts=experts,
             )
             if fused is not None:
-                if arch22:
-                    if not gate_quant.weight_format.present:
-                        raise ModelingError(f"fused_mc2_weight_dtype_required:{prefix}")
-                    weights = gate_quant.weight_format.value
-                    rebind: _RebindFusedOp = _rebind_fused_mc2_op
-                    return rebind(fused, level, weights, experts=experts, ep=ep)
                 return fused
     if arch22:
         global_bs = selected.get("global_bs") or 0

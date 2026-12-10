@@ -125,6 +125,9 @@ _PROLOG_JOINT_DTYPE_TUPLES: dict[str, tuple[str, ...]] = {
 _PROLOG_ALLOWED_ACT_DTYPES = frozenset({"bf16", "bfloat16"})
 
 
+_SFA_INT8_PROLOG_QUANT_MODES = frozenset({"int8", "w8a8_int8", "w8a8_dynamic"})
+
+
 _SFA_PROLOG_V3_QUANT_MODES = frozenset({
     "int8", "w8a8_int8", "w8a8_dynamic", "mxfp8", "fp8", "fp8_e4m3", "fp8_e4m3fn",
 })
@@ -402,7 +405,6 @@ def resolve_mla_preprocess_mode(
     is_w4a8: bool = False,
     is_int8_kv: bool = False,
     has_kv_scale: bool = False,
-    has_learned_rope_tail: bool = False,
     is_strided_kv_cache: bool = False,
     is_draft_model: bool = False,
     act_dtype: str = "bf16",
@@ -418,7 +420,7 @@ def resolve_mla_preprocess_mode(
     Grounds ``MlaPrologV3`` admissibility in ``ProbedAbiRegistry.verify()`` and
     upstream BF16/input-width/quant/strided-cache contracts: FP16 stays
     ``native_decomposed``; sparse SFA routes dynamic quantized layers (and
-    unquantized KV consumers) to ``prolog_v3`` across PCP/DCP and static W8A8
+    unquantized KV consumers) to ``prolog_v3`` across PCP/DCP and A3 static W8A8
     layers to ``mlapo`` up to ``MLAPO_MAX_SUPPORTED_TOKENS`` on any phase; dense
     MLA checks strided ``prolog_v3`` (non-PCP, DCP allowed, supported-width drafts
     included) before A5 draft ``strided_kv_adapter`` and non-strided decode
@@ -431,8 +433,7 @@ def resolve_mla_preprocess_mode(
     wq_norm = str(weight_quant).strip().lower() if weight_quant is not None else ""
     if not wq_norm:
         raise ModelingError("mla_preprocess_weight_quant_required")
-    if ((not has_rope and not (has_learned_rope_tail and arch_norm == "A5"))
-            or int(qk_rope_head_dim) <= 0
+    if (int(qk_rope_head_dim) <= 0
             or qkv_a_gate_fused or is_w4a8
             or int(q_lora_rank) <= 0 or int(kv_lora_rank) <= 0
             or act_norm not in _PROLOG_ALLOWED_ACT_DTYPES):
@@ -441,7 +442,7 @@ def resolve_mla_preprocess_mode(
         input_size is not None and int(input_size) not in PROLOG_V3_SUPPORTED_INPUT_SIZES
     )
     prolog_mode: MlaPreprocessMode = (
-        "prolog_v3_learned_rope_tail" if has_learned_rope_tail else "prolog_v3"
+        "prolog_v3" if has_rope else "prolog_v3_learned_rope_tail"
     )
     if is_sparse_sfa:
         if is_int8_kv and not has_kv_scale:
@@ -450,10 +451,11 @@ def resolve_mla_preprocess_mode(
         # and unquantized non-C8 KV consumers use prolog_v3 across PCP/DCP; static
         # W8A8 uses mlapo up to MLAPO_MAX_SUPPORTED_TOKENS on any phase.
         prolog_eligible = (
-            wq_norm in _SFA_PROLOG_V3_QUANT_MODES
+            (wq_norm in _SFA_INT8_PROLOG_QUANT_MODES if is_int8_kv else wq_norm in _SFA_PROLOG_V3_QUANT_MODES)
             or (wq_norm in _PROLOG_ALLOWED_ACT_DTYPES and is_kv_consumer and not is_int8_kv)
         )
         if (prolog_eligible and enable_mla_prolog and not unsupported_input_width
+                and (has_rope or pcp_size <= 1)
                 and _prolog_v3_ready(
                     arch_norm=arch_norm, wq_norm=wq_norm, num_tokens=int(num_tokens),
                     input_size=input_size, q_lora_rank=int(q_lora_rank),
@@ -463,8 +465,9 @@ def resolve_mla_preprocess_mode(
                     dcp_size=int(dcp_size), pcp_size=int(pcp_size), registry=registry,
                 )):
             return prolog_mode
-        if (wq_norm in _SFA_STATIC_MLAPO_QUANT_MODES and enable_mlapo
+        if (has_rope and arch_norm == "A3" and wq_norm in _SFA_STATIC_MLAPO_QUANT_MODES and enable_mlapo
                 and not is_int8_kv and not is_draft_model
+                and qk_rope_head_dim == DEFAULT_QK_ROPE_DIM
                 and 0 < int(num_tokens) <= MLAPO_MAX_SUPPORTED_TOKENS):
             return "mlapo"
         return "native_decomposed"

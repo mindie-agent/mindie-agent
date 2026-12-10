@@ -298,13 +298,6 @@ def _check_zero_fallback_hard_gates(
     import check_zero_fallback_hard_gates
 
     targets = [rel for rel in changed if rel.endswith((".py", ".json", ".md"))]
-    if not targets:
-        return GateResult(
-            "zero_fallback_hard_gates",
-            "PASS",
-            round(time.monotonic() - t0, 3),
-            "0 changed .py/.json/.md files",
-        )
     added = check_zero_fallback_hard_gates.scan_diff_ratchet(git_root, effective_root, targets, base_ref)
     elapsed = round(time.monotonic() - t0, 3)
     if added:
@@ -829,6 +822,29 @@ def _check_sim_total_typing(
     )
 
 
+def _check_external_typing(
+    git_root: Path,
+    root: Path,
+    changed: list[str],
+    base_ref: str | None,
+    target_ref: str | None,
+    *,
+    full_scan: bool,
+) -> GateResult:
+    script = "scripts/ci/check_sim_total_typing.py"
+    prefixes = ("mindie_agent/contracts/", "mindie_agent/profiler/sim_export/", "mindie_agent/integrations/", "scripts/dev/")
+    touched = full_scan or any(path == script or path.startswith(prefixes) for path in changed)
+    args = ["--check-external-typing", "--repo", str(root), "--git-repo", str(git_root)]
+    if base_ref:
+        args.extend(["--base", base_ref])
+    if target_ref and target_ref.upper() != "WORKTREE":
+        args.extend(["--target", target_ref])
+    return _run_subprocess_gate(
+        "external_typing", script, args, root=root,
+        skip_reason=None if touched else "External typing sources and gate unchanged",
+    )
+
+
 # Gates intentionally executed outside per-PR pre_gate_check / ci.yml (offline external repo, NPU hardware, or wave orchestration).
 _EXPLICIT_NON_PR_GATES: dict[str, str] = {
     "scripts/ci/check_l4_accuracy.py": "requires live Ascend NPU benchmark runs",
@@ -922,8 +938,10 @@ def _check_reconnected_legacy_gates(
     docs_or_sim_touched = sim_touched or any(r.startswith("docs/") for r in changed_all)
 
     ad_args = ["--root", str(git_root), "--base", base_ref or "HEAD~1"]
+    ref_args = ["--root", str(git_root), "--base", base_ref or "HEAD~1"]
     if target_ref and target_ref.upper() != "WORKTREE":
         ad_args.extend(["--head", target_ref])
+        ref_args.extend(["--target", target_ref])
     else:
         ad_args.append("--include-worktree")
 
@@ -979,9 +997,16 @@ def _check_reconnected_legacy_gates(
         _run_subprocess_gate(
             "sim_no_magic_numbers",
             "scripts/ci/sim/check_no_magic_numbers.py",
-            ["--root", str(git_root), "--base", base_ref or "HEAD~1"],
+            ref_args,
             root=effective_root,
-            skip_reason=None if (sim_touched and effective_root == git_root) else "mindie_agent/sim/ unchanged",
+            skip_reason=None if sim_touched or "scripts/ci/sim/check_no_magic_numbers.py" in changed_all
+            else "mindie_agent/sim/ and magic-number gate unchanged",
+        ),
+        _run_subprocess_gate(
+            "no_two_skin",
+            "scripts/ci/check_no_two_skin.py",
+            ref_args,
+            root=effective_root,
         ),
         _run_subprocess_gate(
             "sim_decouple",
@@ -1178,6 +1203,9 @@ def run_pre_gate(
                 ),
                 _check_sim_typecheck(resolved_root, effective_root, changed_acmr, resolved_base, require_mypy=require_mypy),
                 _check_sim_total_typing(
+                    resolved_root, effective_root, changed_all, resolved_base, target_ref, full_scan=full_scan,
+                ),
+                _check_external_typing(
                     resolved_root, effective_root, changed_all, resolved_base, target_ref, full_scan=full_scan,
                 ),
                 *_check_reconnected_legacy_gates(

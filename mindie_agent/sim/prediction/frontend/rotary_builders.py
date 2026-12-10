@@ -20,6 +20,7 @@ from mindie_agent.contracts.abi_signatures import AbiSignatureTemplate, lookup_a
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.domain_types import SymbolName
+from mindie_agent.sim.ir.leaf_specs import partial_rotary_work
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
     NativeCallDeclaration,
@@ -163,12 +164,6 @@ def declare(
     )
     coefficient_bytes = (_COS_SIN_TENSORS * tokens * groups * rotary_width
                          * dtype_bytes("fp32"))
-    operations = {
-        "multiply": 2 * elements, "add": elements,
-        "cast": 2 * elements, "interleave_permutation": elements,
-        "odd_lane_sign_change": elements // 2,
-        "coefficient_broadcast": 2 * tokens * max(0, heads - 1) * rotary_width,
-    }
     view = TensorGeometry(
         PortName("input"), dtype=Slot.of(DTypeCode.BF16), shape=Slot.of((tokens, 1, heads, head_dim)),
         layout=Slot.of(TensorLayoutDeclaration(format="ND")),
@@ -184,7 +179,7 @@ def declare(
     )
     result = builder.work(
         name, deps, (tokens, heads, head_dim), family="rotary", dtype=dtype,
-        vector=sum(operations.values()), read=tensor_bytes + coefficient_bytes,
+        vector=partial_rotary_work(tokens, heads, rotary_width), read=tensor_bytes + coefficient_bytes,
         write=tensor_bytes,
     )
     # Preserve the caller's invocation across generic fusion passes. This

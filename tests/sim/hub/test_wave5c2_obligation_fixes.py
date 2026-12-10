@@ -14,20 +14,25 @@ from collections import Counter
 from dataclasses import replace
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.conservation import DeadObligationNodeError, admit_logical_graph
 from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.schema.step import StepRequest
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 
 def test_unfused_minimax_router_binds_each_correction_bias() -> None:
     case = api.compose_case("minimax-m3", "Ascend910_9362", options={
+        "admission_mode": _PROBE,
+        "language_model_only": True,
         "dp": 2, "tp": 2, "ep": 4, "quant": "w8a8", "layers": 16,
         "graph_capture_mode": "piecewise", "concurrency": 1,
         "prompt_tokens": 256, "output_tokens": 32,
     })
-    invocation = CanonicalOriginSpine(case).resolve_invocation(StepRequest("decode", 1, 256, 1, scope="model"))
+    invocation = CanonicalOriginSpine(case).resolve_invocation(StepRequest("decode", 1, 256, 1, admission_mode=_PROBE, scope="model"))
     expected = Counter(binding for binding in invocation.program.ledger.input_bindings
                        if binding.consumer_role == "router_correction_bias")
     assert expected
@@ -44,10 +49,11 @@ def test_unfused_minimax_router_binds_each_correction_bias() -> None:
 
 def test_v41_only_pooled_owners_have_compressor_state() -> None:
     case = api.compose_case("deepseek-v4.1-flash", "Ascend910_9362", options={
+        "admission_mode": _PROBE,
         "dp": 4, "tp": 4, "ep": 16, "quant": "w8a8", "concurrency": 1,
         "graph_capture_mode": "decode_only_graph_capture", "prompt_tokens": 256, "output_tokens": 32,
     })
-    invocation = CanonicalOriginSpine(case).resolve_invocation(StepRequest("decode", 1, 256, 1, scope="model"))
+    invocation = CanonicalOriginSpine(case).resolve_invocation(StepRequest("decode", 1, 256, 1, admission_mode=_PROBE, scope="model"))
     ledger = invocation.program.ledger
     owners = {plan.index for plan in case.model.layer_plans if plan.owns_long_kv and plan.compress_ratio > 1}
     assert owners
@@ -65,11 +71,13 @@ def test_v41_only_pooled_owners_have_compressor_state() -> None:
 
 def test_ngram_recover_ssm_publishes_model_state_after_acceptance() -> None:
     case = api.compose_case("glm-5.3-flash", "Ascend950DT_9582", options={
+        "admission_mode": _PROBE,
         "dp": 1, "tp": 1, "ep": 1, "quant": "mxfp8", "graph_capture_mode": "decode_only_graph_capture",
         "concurrency": 1, "prompt_tokens": 256, "output_tokens": 32,
         "spec_method": "ngram", "mtp_proposal_tokens": 3, "mtp_acceptance_length": 2.0,
     })
-    invocation = CanonicalOriginSpine(case).resolve_invocation(StepRequest("decode", 4, 256, 1, scope="model"))
+    spine = CanonicalOriginSpine(case)
+    invocation = spine.resolve_invocation(StepRequest("decode", 4, 256, 1, admission_mode=_PROBE, scope="model"))
     graph = invocation.logical_graph
     ((replica, rank_nodes),) = graph.nodes_by_rank
     nodes = {node.op_id: node for node in rank_nodes}
@@ -84,6 +92,11 @@ def test_ngram_recover_ssm_publishes_model_state_after_acceptance() -> None:
     plan = nodes["s0.kda_prepare_commit_plan"]
     assert "accept" in (*plan.data_deps, *plan.control_deps)
     assert "token_commit" not in nodes
+    physical = spine.compile_physical_plan(invocation.program, invocation)
+    launch = next(kernel for _, kernels in physical.kernels_by_rank for kernel in kernels
+                  if kernel.occurrence_key[-1] == commit.op_id)
+    assert launch.spec.kind == "recurrent" and launch.spec.recover_ssm.value.num_layers > 1
+    assert launch.spec.recover_commit_work() == launch.declared_work.total_aiv_ops
 
     disconnected = tuple(replace(node, is_component_exit=False) if node.op_id in publications else node
                          for node in rank_nodes)
@@ -94,13 +107,14 @@ def test_ngram_recover_ssm_publishes_model_state_after_acceptance() -> None:
 
 def test_unfused_mtp_draft_normalizes_weights_through_the_default_spine() -> None:
     case = api.compose_case("deepseek-v3.2", "Ascend910_9362", options={
+        "admission_mode": _PROBE,
         "dp": 4, "tp": 1, "ep": 4, "quant": "w8a8", "layers": 4,
         "graph_capture_mode": "decode_only_graph_capture", "concurrency": 8, "prompt_tokens": 512, "output_tokens": 32,
         "spec_method": "mtp", "mtp_proposal_tokens": 3, "mtp_acceptance_length": 2.0,
     })
     # Keep the shipping stack and exercise its unfused router path.
     case = replace(case, runtime=replace(case.runtime, kernels={**case.runtime.kernels, "moe_gating": False}))
-    _, _, graph, plan = compile_origin_step(case, StepRequest("decode", 4, 512, 8, scope="model"))
+    _, _, graph, plan = compile_origin_step(case, StepRequest("decode", 4, 512, 8, admission_mode=_PROBE, scope="model"))
     normalizers = {node.op_id: node for node in graph.nodes_by_rank[0][1]
                    if node.role == "draft" and node.logical_attrs.source_recipe.value_or("") == "route_normalize"}
     expected = {f"draft{call}.s0.l0.route_normalize" for call in range(3)}

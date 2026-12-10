@@ -22,9 +22,12 @@ from mindie_agent.sim.catalog.cache import index_row_bytes
 from mindie_agent.sim.catalog.index_pool import PoolSelection, pool_selection
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.conservation import DSA_INDEX_CARRY
+from mindie_agent.sim.ir.leaf_specs import CompressionPoolParams
 from mindie_agent.sim.ir.op_contracts import (
     EMPTY_OP_QUANT_CONTRACT,
     CacheRepresentation,
+    ControlEdgeRecord,
     OpPortContract,
     OpQuantContract,
     PackedProjectionSlice,
@@ -48,7 +51,10 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     OperandExecutionDeclaration,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.prediction.frontend.index_representation import index_representation
+from mindie_agent.sim.prediction.frontend.index_representation import (
+    index_plane_store,
+    index_representation,
+)
 from mindie_agent.sim.prediction.frontend.mla_tensor_declarations import index_layer_norm
 from mindie_agent.sim.prediction.structure_groups import declare_group
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
@@ -171,7 +177,6 @@ FP32_ELEMENT_BYTES = 4
 POOL_ROW_PAIR_BYTES = 8
 
 
-POOL_VECTOR_OPS_PER_VALUE = 8
 
 
 FLOPS_PER_FMA = 2
@@ -561,22 +566,19 @@ def _tail_state_accesses(
     return accesses
 
 
-_TAIL_TENSOR_SLOTS = 2
-
-
 def _packed_cache_views(
-    b: _PoolBuilder, values: str, tail: str, quant: QuantSpec,
-    model: ModelSpec, width: int, retained: int, completed: int,
+    b: _PoolBuilder, values: str, quant: QuantSpec, width: int, completed: int,
 ) -> tuple[CacheRepresentation, tuple[TensorGeometry, ...]]:
     value = next((op for op in b.ops if op.op_id == values), None)
     precision = value.quant if value is not None else EMPTY_OP_QUANT_CONTRACT
     scale_count = precision.scale_count.value_or(0)
-    dtype = DTypeCode(precision.output_format.text_or("") or quant.index_dtype)
+    output = value.ports.tensor_outputs[0] if value is not None and value.ports.tensor_outputs else None
+    dtype = DTypeCode(output.dtype.text_or(quant.index_dtype) if output is not None
+                      else precision.output_format.text_or(quant.index_dtype))
     scale = precision.scale_format.value_or("none")
-    row_bytes = int(
-        value.execution.memory.physical_row_bytes.value_or(index_row_bytes(model, width))
-        if value is not None else index_row_bytes(model, width)
-    )
+    payload_bytes = width * dtype_bytes(dtype.value)
+    row_bytes = int(value.execution.memory.physical_row_bytes.value_or(payload_bytes)
+                    if value is not None else payload_bytes)
     scale_dtype = Slot.of(DTypeCode(scale)) if scale_count and scale not in {"", "none"} else EMPTY_SLOT
     cache = CacheRepresentation(
         "index_pool", dtype, scale_dtype=scale_dtype, suffix_elements=Slot.of(scale_count),
@@ -585,19 +587,14 @@ def _packed_cache_views(
     )
     inputs = [TensorGeometry(
         PortName("index_k"), dtype=Slot.of(dtype), shape=Slot.of((completed, width)),
-        producer=Slot.of(NodeId(values)), producer_port=Slot.of(PortName("index_k")),
+        producer=Slot.of(NodeId(values)),
+        producer_port=Slot.of(PortName("payload" if value is not None and value.family == "quantize" else "output")),
     )]
     if scale_dtype.present:
         scale_shape = precision.native_scale_shape.value_or(precision.scale_shape.value_or(()))
         inputs.append(TensorGeometry(
             PortName("index_scales"), dtype=scale_dtype, shape=Slot.of(scale_shape),
             producer=Slot.of(NodeId(values)), producer_port=Slot.of(PortName("index_scales")),
-        ))
-    if retained:
-        inputs.append(TensorGeometry(
-            PortName("index_pool_tail"), dtype=Slot.of(DTypeCode.FP32),
-            shape=Slot.of((retained, _TAIL_TENSOR_SLOTS, width)),
-            producer=Slot.of(NodeId(tail)), producer_port=Slot.of(PortName("index_pool_tail")),
         ))
     return cache, tuple(inputs)
 
@@ -651,12 +648,15 @@ def producer(
     )
     gates = b.matrix("index_pool_gate", (hidden,), count, width, model.hidden_size,
                      category="indexer.pool_gate", execution=common)
+    pool_geometry = CompressionPoolParams(completed, pool, width, index_pool=True)
     pooled = b.work(
         "index_pool_compress", (normalized, gates), (completed, pool, width),
-        vector=completed * width * (POOL_VECTOR_OPS_PER_VALUE * pool - 2),
+        vector=pool_geometry.arithmetic(),
         read=completed * pool * width * POOL_ROW_PAIR_BYTES + (pool * width * FP32_ELEMENT_BYTES if completed else 0),
         write=completed * width * dtype_bytes(model.activation_dtype),
-        family="index_pool", dtype="fp32", execution=common,
+        family="index_pool", dtype="fp32", execution=replace(
+            common, kernels=Slot.of(KernelExecutionDeclarations(compression_pool=Slot.of(pool_geometry))),
+        ),
         ports=OpPortContract(tensor_outputs=(TensorGeometry(
             PortName("output"), dtype=Slot.of(DTypeCode(model.activation_dtype)), shape=Slot.of((completed, width)),
         ),)),
@@ -670,7 +670,7 @@ def producer(
             cache_visible=Slot.of(True),
         )),
         ports=OpPortContract(primary_output=Slot.of(PortName("index_pool_tail"))),
-    )
+    ) if retained else pooled
     # Per-request tail ring facts from the actual views/pool geometry.  The
     # aggregate retained count alone loses multiplicity; SERVICE-CORE can
     # consume this ordered set directly without rebuilding a token total.
@@ -680,24 +680,35 @@ def producer(
         occurrences=state_occurrences, grants=state_grants,
         readers=state_readers, last_uses=state_last_uses,
         storage_prefix=b.prefix)
-    tail_op = b.ops[-1]
-    b.ops[-1] = tail_op.with_execution(replace(tail_op.execution, memory=OpMemoryContract(
-        memory_accesses=tuple(MemoryAccessDeclaration(item["storage"], "write", item["bytes"])
-                              for item in tail_accesses),
-    )))
+    if retained:
+        tail_op = b.ops[-1]
+        b.ops[-1] = tail_op.with_execution(replace(tail_op.execution, memory=OpMemoryContract(
+            memory_accesses=tuple(MemoryAccessDeclaration(item["storage"], "write", item["bytes"])
+                                  for item in tail_accesses),
+        )))
     values = _represent_index(
         b, "index_key", pooled, completed, width, quant=quant, model=model, rotate_basis=False,
     )
-    stored = b.store("index_store", (values, tail), completed,
-                     index_row_bytes(model, width), quant.index_dtype, cache_kind="index_store")
-    cache, inputs = _packed_cache_views(b, values, tail, quant, model, width, retained, completed)
-    store_op = b.ops[-1]
-    b.ops[-1] = replace(
-        store_op, ports=replace(store_op.ports, tensor_inputs=inputs),
-        execution=replace(store_op.execution, attention=replace(
-            store_op.execution.attention, packed_cache=Slot.of(cache),
-        )),
-    )
+    cache, inputs = _packed_cache_views(b, values, quant, width, completed)
+    if completed:
+        control = tail if retained else ""
+        if len(inputs) == 2:
+            scales = inputs[1]
+            control = index_plane_store(
+                b, name="index_scale_store", payload=scales, cache=CacheRepresentation("index_pool_scale", scales.dtype.value),
+                kind="index_scale_store", control=control,
+            )
+        stored = index_plane_store(
+            b, name="index_store", payload=inputs[0], cache=cache, kind="index_store", control=control,
+        )
+    else:
+        stored = b.work(
+            "index_store", (tail,), (0, width), family="view", dtype=cache.dtype.value, recipe=DSA_INDEX_CARRY,
+            ports=OpPortContract(control_edges=Slot.of((ControlEdgeRecord(NodeId(tail)),)), materialized=Slot.of(False)),
+            execution=OpExecutionContract(
+                attention=OpAttentionContract(cache_kind=Slot.of("index_store"), valid_store_rows=Slot.of(0)),
+                lowering=OpLoweringContract(launch_count=Slot.of(0))),
+        )
     members = tuple(op.op_id for op in b.ops[start:])
     declare_group(
         b.ops, key=b.prefix + ".key_pool", role="key_pool", family="pooled_indexer",
@@ -705,7 +716,7 @@ def producer(
         view={"tokens": count, "valid_tokens": valid,
               "hidden": model.hidden_size, "width": width, "pool_size": pool,
               "completed_pools": completed, "tail_rows": retained,
-              "cache_dtype": quant.index_dtype, "state_dtype": "fp32"},
+              "cache_dtype": cache.dtype.value, "state_dtype": "fp32"},
         implementation={"native_kind": "KeyPool", "conditions": {
             "scope": "analytical_projection_norm_gate_pool_cache_phases",
             "native_dispatch_and_fusion_not_selected": True}},

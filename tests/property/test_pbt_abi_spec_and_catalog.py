@@ -33,6 +33,7 @@ from mindie_agent.sim.cli.matrix import matrix_main
 from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver, load_cann_abi_snapshot
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.hub_contracts import (
     LayerQuantBinding,
     StackBindingPolicy,
@@ -330,7 +331,7 @@ def test_pbt_qfa_tnd_binds_the_wheel_abi() -> None:
         binding = DefaultAbiCapabilityResolver().resolve_abi(
             logical_op=node, hw=hw, cann_abi_snapshot=snapshot,
             stack_policy=StackBindingPolicy("vllm-ascend", "prefill", "colocated"),
-            quant_binding=LayerQuantBinding(0, "bf16", "bf16", "mxfp8", "bf16", "mxfp8", "stack_default"),
+            quant_binding=LayerQuantBinding(0, "bf16", "bf16", "mxfp8", "bf16", DTypeCode.MXFP8, "stack_default"),
             requested_layout="PA_NZ", abi_query=Slot.of(query),
         )
         assert validate_executable_abi(binding).implementation_id == "qfa_mxfp8_tnd"
@@ -361,7 +362,7 @@ def test_pbt_unknown_operator_fails_closed() -> None:
         try:
             DefaultAbiCapabilityResolver().resolve_abi(
                 logical_op=op, hw=hw, cann_abi_snapshot=snapshot, stack_policy=policy,
-                quant_binding=LayerQuantBinding(0, "bf16", "bf16", "bf16", "bf16", "bf16", "stack_default"),
+                quant_binding=LayerQuantBinding(0, "bf16", "bf16", "bf16", "bf16", DTypeCode.BF16, "stack_default"),
                 requested_layout="ND", abi_query=Slot.of(query),
             )
         except CapabilityGap as exc:

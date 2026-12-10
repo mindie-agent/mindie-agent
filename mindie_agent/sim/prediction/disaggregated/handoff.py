@@ -2032,8 +2032,9 @@ _ConsumerLookup = Callable[[int], Callable[[], None] | None]
 
 
 def _consumer_release_done(engine: Engine, target: Event, on_consumer: _ConsumerLookup | None, rank: int) -> None:
-    if not target.done:
-        engine.resolve(target)
+    if target.done:
+        return
+    engine.resolve(target)
     if on_consumer is not None:
         callback = on_consumer(rank)
         if callback is not None:

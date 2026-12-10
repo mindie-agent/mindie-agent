@@ -26,6 +26,7 @@ from mindie_agent.contracts.sim_screen import (
     SimScreenResult,
     metric_unit,
 )
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.cli_kit import (
     AgentArgumentParser,
     emit_error_result,
@@ -158,6 +159,7 @@ def screen_candidate_public(
     candidate: _Candidate, *,
     metric_name: str = "ttft_ms", direction: str = "minimize",
     calibration_profile: _CalibrationProfile | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> _ScreenReport:
     """Project step timing, accepted-token goodput and HBM from the same replay."""
     if direction not in {"maximize", "minimize"}:
@@ -181,6 +183,7 @@ def screen_candidate_public(
                           "extra_knobs", "source_digest", "config_key", "target_knobs", "sim_headroom_ratio"}
            and value is not None},
         **_extract_knob_dict(candidate.get("extra_knobs")),
+        "admission_mode": admission_mode,
     }
     requested_phase = opts.pop("phase", opts.get("_stack_phase", phase))
     if requested_phase != "prefill" and requested_phase != "decode":
@@ -202,8 +205,9 @@ def screen_candidate_public(
         tokens=_candidate_int(opts["prompt_tokens"]) if phase == "prefill" else 1 + resolve_speculative_proposals(spine.case.runtime, phase=phase),
         context=0 if phase == "prefill" else _candidate_int(opts["prompt_tokens"]),
         sequences=math.ceil(_candidate_int(opts["concurrency"]) / parallel.dp),
+        admission_mode=admission_mode,
     )
-    if memory := _check_resident_weights(spine.case, request.phase):
+    if memory := check_resident_weights(spine.case, request.phase):
         return _screen_report(candidate, hw, metric_name, direction, parallel.world_size,
                               memory, EMPTY_SLOT, "sim-builtin-baseline")
     env = spine.resolve_environment(request)
@@ -217,7 +221,7 @@ def _resident_overage(row: DieResidentReceipt) -> int:
     return row.checkpoint_weight_bytes - row.usable_hbm_bytes
 
 
-def _check_resident_weights(case: Case, phase: Phase) -> MemoryCapacityReceipt | None:
+def check_resident_weights(case: Case, phase: Phase) -> MemoryCapacityReceipt | None:
     """Reject a guaranteed OOM before compiling or replaying an infeasible candidate."""
     memory = Memory(case, workspace_tokens=1)
     resident = memory.resident_memory_receipt(
@@ -320,6 +324,7 @@ def screen_batch(
     candidates: Sequence[_Candidate], *, metric_name: str = "throughput_tok_s",
     direction: MetricDirection = "maximize", unit: str | None = None,
     calibration_profile: Path | str | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> SimScreenResult:
     """Screen a batch, retaining each candidate's declared source and configuration identity."""
     resolved_unit = unit if unit is not None else metric_unit(metric_name)
@@ -343,6 +348,7 @@ def screen_batch(
         try:
             result = screen_candidate_public(
                 candidate, metric_name=metric_name, direction=direction, calibration_profile=calibration_profile,
+                admission_mode=admission_mode,
             )
         except TimeoutError as exc:
             record_degraded("sim_screen_timeout", str(exc), component=candidate_id)
@@ -364,6 +370,9 @@ def screen_batch(
 
 def add_screen_arguments(parser: argparse.ArgumentParser) -> None:
     """Register arguments for the simulator screening command."""
+    parser.add_argument("--admission-mode", type=SimulationAdmissionMode,
+                        choices=(SimulationAdmissionMode.CERTIFIED_SHIPPING, SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE),
+                        default=SimulationAdmissionMode.CERTIFIED_SHIPPING)
     parser.add_argument("--input-file", required=True, help="JSON candidate array or '-' for stdin")
     parser.add_argument("--metric-name", default="throughput_tok_s")
     parser.add_argument("--direction", choices=("maximize", "minimize"), default="maximize")
@@ -382,9 +391,10 @@ def run_screen(args: argparse.Namespace) -> SimScreenResult:
     direction: MetricDirection = args.direction
     unit: str | None = args.unit
     calibration_profile: Path | str | None = args.calibration_profile
+    admission_mode: SimulationAdmissionMode = args.admission_mode
     return screen_batch(
         raw, metric_name=metric_name, direction=direction, unit=unit,
-        calibration_profile=calibration_profile,
+        calibration_profile=calibration_profile, admission_mode=admission_mode,
     )
 
 

@@ -14,6 +14,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.ir.bindings import ResourceKey
 from mindie_agent.sim.schema.common import ModelingError
@@ -25,6 +26,8 @@ from mindie_agent.sim.sweep.pd import (
     _sum_decode_prefix,
     sweep_pd_disaggregation_ratios,
 )
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
@@ -192,13 +195,15 @@ def test_reject_invalid_realized_increment(invalid: str) -> None:
 def test_public_sweep_drains_long_decode_on_shared_engine() -> None:
     output = 128
     case = api.compose_case("qwen3-8b", "a5", options={
+        "admission_mode": _PROBE,
         "layers": 1, "prompt_tokens": PROMPT, "output_tokens": output,
     })
     report = sweep_pd_disaggregation_ratios(
-        case, case, total_dies=2, prompt_tokens=PROMPT, output_tokens=output,
+        case, case, admission_mode=_PROBE, total_dies=2, prompt_tokens=PROMPT, output_tokens=output,
         ttft_sla_ms=100, tpot_sla_ms=100,
     )
     row, = report["ratios"]
+    assert row["feasible"], row.get("infeasible_reason")
     assert row["decode_replay_basis"] == "shared_engine"
     assert row["replay_completed_output_tokens"] == output
     assert row["replay_completed_requests"] == 1

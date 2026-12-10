@@ -62,6 +62,9 @@ class StructureEvent:
 
 
 _MIXERS = {"attention", "gdn", "kda"}
+_KDA_MIXERS = {
+    "recurrentkda", "fusedrecurrentkda", "chunkkda", "chunkkdafwd", "chunkkdafwdv2", "chunkkdafwdfinalize",
+}
 CATEGORICAL_PREPARE_MASS = "_categorical_prepare_mass_kernel"
 CATEGORICAL_SAMPLER_KERNELS = frozenset({
     CATEGORICAL_PREPARE_MASS, "_categorical_sample_kernel",
@@ -84,7 +87,9 @@ def _launch_role(op_type: str, name: str) -> str:
         return "vision"
     if family == "embedding" or native == "embedding" or re.match(r"^aclnn(?:op)?embedding(?:_|$)", name.casefold()):
         return "embedding"
-    if native in {"chunkkdafwdfinalize", "recurrentkda", "fusedrecurrentkda", "chunkkda"}:
+    if (native in _KDA_MIXERS or abi.removeprefix("aclnn") in _KDA_MIXERS
+            or re.sub("[^a-z0-9]", "", name.casefold()).removeprefix("aclnn") in _KDA_MIXERS
+            or abi.rsplit(".", 1)[-1] in {"chunk_kda", "npu_chunk_kda_fwd"}):
         return "kda"
     if native in {
         "chunkfwdo", "chunkgateddeltarule", "chunkgateddeltarulefwd",

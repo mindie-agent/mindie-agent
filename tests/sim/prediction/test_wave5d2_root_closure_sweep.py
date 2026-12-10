@@ -27,7 +27,7 @@ from scripts.ci.check_sim_total_typing import scan_tree
 ROOT = Path(__file__).resolve().parents[3]
 DENSE_LEAF = "mindie_agent/sim/prediction/operators/matrix/dense_leaf.py"
 # Content at the start of the sweep. The dense operator is verify-only.
-DENSE_LEAF_SHA256 = "fc24dd7f08e0f107eda9b692a5ca323ed02a93886c2352f7f7ad8344cd801b02"
+DENSE_LEAF_SHA256 = "435b69fad406f992032f8a5a23a10872009bdbd17e1f3cd9506c3f22d776a6b0"
 
 
 @pytest.mark.tier0

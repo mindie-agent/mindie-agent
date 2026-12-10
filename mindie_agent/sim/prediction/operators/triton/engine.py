@@ -15,15 +15,17 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from itertools import pairwise
 from math import gcd, isfinite
-from typing import Literal
+from typing import Final, Literal
 
+from mindie_agent.contracts.cann_abi import CANN_VERSION_TIMELINE
+from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.ir.bindings import (
     DieMicroarchSpec,
     ModelingError,
     PrimitiveId,
     ResolvedHardwareEnv,
 )
-from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
+from mindie_agent.sim.ir.domain_types import SealedStackState
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
     CaptureEligibility,
@@ -33,33 +35,74 @@ from mindie_agent.sim.ir.leaf_linkage import (
 from mindie_agent.sim.ir.leaf_program import (
     ComputePrecision,
     DirectionalHbmAccess,
+    ExtendedPipeName,
     LeafExecutionProgram,
     LeafStageSpec,
     LowerBoundFloor,
     MemoryFootprintDelta,
     PipeCapTerm,
     PipeName,
+    PipeWorkTerm,
     ResourceWorkTerms,
     SyncEdge,
     TileWaveSpec,
     WavePhaseSpec,
+    WorkUnit,
 )
 from mindie_agent.sim.ir.memory_ledger import LeafCapacityError
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
+from mindie_agent.sim.ir.total_values import Slot
 
 from .profiles import (
     TritonDot,
-    TritonKernel,
-    TritonKernelSpec,
     TritonProgramSpec,
     TritonProgramWork,
     TritonTransfer,
-    triton_program_for_op,
 )
 
 _MS_PER_SECOND = 1_000
 _US_PER_MS = 1_000
+_NS_PER_MS = 1_000_000
+_NS_PER_SEC = 1_000_000_000
 _OPS_PER_TFLOP_MS = 1e9
+_SINGLE_BUFFER_SLOTS: Literal[1] = 1
+_DOUBLE_BUFFER_SLOTS: Literal[2] = 2
+_SUBBLOCK_LOOP_CONTROL_OPS = 2
+_SUBBLOCK_UB_PASSES = 2
+_TRITON_SINGLE_BUFFER_FLAGS = frozenset({
+    "triton_single_buffer", "triton_disable_double_buffer", "ascendir_single_buffer",
+})
+_TRITON_DOUBLE_BUFFER_FLAGS = frozenset({
+    "triton_double_buffer", "ascendir_double_buffer",
+})
+TRITON_BUFFER_FEATURE_FLAGS: Final[frozenset[str]] = _TRITON_SINGLE_BUFFER_FLAGS | _TRITON_DOUBLE_BUFFER_FLAGS
+_TRITON_DOUBLE_BUFFER_MIN_CANN_RANK = CANN_VERSION_TIMELINE["9.0"]
+
+
+def resolve_triton_buffers(
+    spec: TritonProgramSpec,
+    hw: ResolvedHardwareEnv,
+    *,
+    op: PhysicalKernelOp | None = None,
+    stack: SealedStackState | None = None,
+) -> Literal[1, 2]:
+    """Resolve AscendIR double-buffering slot count (1 or 2) from stack, runtime env, and flags."""
+    flags = frozenset(op.abi_binding.active_feature_flags) if op is not None else frozenset()
+    disable = bool(flags & _TRITON_SINGLE_BUFFER_FLAGS)
+    enable = bool(flags & _TRITON_DOUBLE_BUFFER_FLAGS)
+    if disable and enable:
+        raise ModelingError(f"triton_conflicting_buffer_policy:{spec.implementation_id}")
+    if disable:
+        return _SINGLE_BUFFER_SLOTS
+    if enable:
+        return _DOUBLE_BUFFER_SLOTS
+    if (hw.runtime_env.present
+            and hw.runtime_env.value.cann_version.timeline_rank < _TRITON_DOUBLE_BUFFER_MIN_CANN_RANK):
+        return _SINGLE_BUFFER_SLOTS
+    if (stack is not None and stack.stack_revision.present
+            and stack.stack_revision.value == StackReleasePin.IDEAL_TARGET and spec.work.buffered_bytes > 0):
+        return _DOUBLE_BUFFER_SLOTS
+    return spec.buffers
 
 
 def _ceil_div(value: int, divisor: int) -> int:
@@ -110,10 +153,12 @@ class _DotStorage:
 class _ProgramStorage:
     ub_bytes: int
     dots: tuple[_DotStorage, ...]
+    subblocks: int = 1
+    ub_spill_bytes: int = 0
 
     @property
     def spill_bytes(self) -> int:
-        return max((dot.handoff_bytes for dot in self.dots if dot.spill), default=0)
+        return self.ub_spill_bytes + max((dot.handoff_bytes for dot in self.dots if dot.spill), default=0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +170,7 @@ class _Launch:
     die: int
     aiv: tuple[int, ...]
     aic: tuple[int, ...]
+    buffers: Literal[1, 2]
 
     @property
     def vector_ops_per_ms(self) -> float:
@@ -139,10 +185,19 @@ class _Launch:
         return int(self.arch.l2_bytes * self.arch.l2_effective_fraction)
 
     def storage(self, work: TritonProgramWork) -> _ProgramStorage:
-        ub = work.ub_working_bytes + (self.spec.buffers - 1) * work.buffered_bytes
         available = self.arch.ub_bytes - self.arch.simt_ub_carveout_bytes
-        if ub > available:
-            raise LeafCapacityError(f"triton_ub_capacity_exceeded:{self.spec.implementation_id}:{ub}>{available}")
+        if available <= 0:
+            raise LeafCapacityError(f"triton_ub_unavailable:{self.spec.implementation_id}:{available}")
+        required_ub = work.ub_working_bytes + (self.buffers - 1) * work.buffered_bytes
+        subblocks = 1
+        ub_spill_bytes = 0
+        ub = required_ub
+        if required_ub > available:
+            # AscendIR automatically decomposes over-UB program blocks into
+            # sequential subblocks, spilling excess live bytes through workspace.
+            subblocks = _ceil_div(required_ub, available)
+            ub_spill_bytes = required_ub - available
+            ub = available
         dots = []
         for dot in work.dots:
             left, right = dot.operand_bytes
@@ -152,16 +207,26 @@ class _Launch:
                 if size > capacity:
                     raise LeafCapacityError(f"triton_dot_capacity_exceeded:{pool}:{size}>{capacity}")
             handoff = left + right + dot.accumulator_bytes
-            resident = ub + handoff * self.spec.buffers
-            spill = resident > available or not (self.arch.has_ub_to_l1 and self.arch.has_l0c_to_ub)
+            resident = required_ub + handoff * self.buffers
+            spill = subblocks > 1 or resident > available or not (self.arch.has_ub_to_l1 and self.arch.has_l0c_to_ub)
             if spill:
                 # Stream the operands and FP32 result through a sector-sized
                 # UB slot reused between GM transfers.
-                resident = ub + self.arch.l2_sector_bytes * self.spec.buffers
-                if resident > available:
-                    raise LeafCapacityError(f"triton_dot_spill_ub_capacity_exceeded:{resident}>{available}")
+                slot_bytes = self.arch.l2_sector_bytes * self.buffers
+                if slot_bytes > available:
+                    raise LeafCapacityError(f"triton_dot_spill_ub_capacity_exceeded:{slot_bytes}>{available}")
+                needed = required_ub + slot_bytes
+                if needed > available:
+                    subblocks = max(subblocks, _ceil_div(needed, available))
+                    ub_spill_bytes = max(ub_spill_bytes, needed - available)
+                    resident = available
+                else:
+                    resident = needed
             dots.append(_DotStorage(spill, handoff, resident))
-        return _ProgramStorage(max((dot.ub_bytes for dot in dots), default=ub), tuple(dots))
+        return _ProgramStorage(
+            max((dot.ub_bytes for dot in dots), default=ub), tuple(dots),
+            subblocks=subblocks, ub_spill_bytes=ub_spill_bytes,
+        )
 
     def access(self, transfer: TritonTransfer, programs: int, direction: Literal["read", "write"],
                pipe: PipeName, *, hits: int = 0) -> DirectionalHbmAccess:
@@ -175,8 +240,10 @@ class _Launch:
         )
 
     def shared_l2_working_set(self) -> int:
-        shared = self.spec.shared_read
-        if shared is None or shared.programs_per_row == 1 or self.hw.l2_service_bytes_per_s <= 0:
+        if not self.spec.shared_read.present:
+            return 0
+        shared = self.spec.shared_read.value
+        if shared.programs_per_row == 1 or self.hw.l2_service_bytes_per_s <= 0:
             return 0
         # Every concurrently touched coefficient row must fit. A row reused by
         # the next wave can then stay hot after the preceding wave drains.
@@ -284,17 +351,75 @@ class _Launch:
                                 caps=self.copy_cap("fixpipe", cube_lanes), stream_id=self.stream.stream_id)
         yield LeafStageSpec(f"{name}_aic_to_aiv", latency_ms=sync_ms, keep_empty=True, stream_id=self.stream.stream_id)
 
+    def subblock_stages(
+        self, name: str, pairs: tuple[tuple[TritonProgramWork, _ProgramStorage, int], ...], width: int,
+    ) -> Iterator[LeafStageSpec]:
+        if not any(storage.subblocks > 1 for _, storage, _ in pairs):
+            return
+        spill_writes = tuple(
+            self.access(TritonTransfer(1, storage.ub_spill_bytes), count, "write", "mte3")
+            for _, storage, count in pairs if storage.ub_spill_bytes > 0
+        )
+        if spill_writes:
+            yield self.copy_stage(f"{name}_ub_spill", spill_writes, width)
+        total_spill = sum(storage.ub_spill_bytes * count for _, storage, count in pairs if storage.ub_spill_bytes > 0)
+        rates = dict(self.arch.pipe_rates_per_s)
+        active = Slot.of(min(width, self.arch.aiv_count))
+        extended: list[PipeWorkTerm] = []
+        caps: list[PipeCapTerm] = []
+        ub_transfer_ms = 0.0
+        if total_spill > 0:
+            if "ub_read_bytes" in rates and "ub_write_bytes" in rates:
+                ub_pipes: tuple[ExtendedPipeName, ...] = ("ub_read_bytes", "ub_write_bytes")
+                for pipe in ub_pipes:
+                    extended.append(PipeWorkTerm(pipe, total_spill, "bytes"))
+                    caps.append(PipeCapTerm(pipe, self.arch.chip_pipe_rate(pipe, active_units=active) / _MS_PER_SECOND))
+            else:
+                ub_rate = self.hw.primitive_band("P09_vec_reduce_cast", "cast_bytes_per_s_per_aiv")
+                if ub_rate.found and ub_rate.value > 0:
+                    ub_transfer_ms = (
+                        _SUBBLOCK_UB_PASSES * total_spill / (width * ub_rate.value) * _MS_PER_SECOND
+                    )
+        extra_subblocks = max(storage.subblocks - 1 for _, storage, _ in pairs)
+        flag_ns = self.hw.primitive_band("P12_intracore_flag", "flag_ns").value_or(0.0)
+        mte2_v_ns = self.hw.primitive_band("P12_intracore_flag", "flag_mte2_v_ns").value_or(flag_ns)
+        v_mte3_ns = self.hw.primitive_band("P12_intracore_flag", "flag_v_mte3_ns").value_or(flag_ns)
+        barrier = self.hw.primitive_band("P12_intracore_flag", "pipe_v_barrier_ns")
+        if not isfinite(self.arch.clock_hz) or self.arch.clock_hz <= 0:
+            raise ModelingError("triton_scalar_clock_required")
+        barrier_ns = barrier.value if barrier.found else _NS_PER_SEC / self.arch.clock_hz
+        sync_ms = extra_subblocks * (mte2_v_ns + barrier_ns + v_mte3_ns) / _NS_PER_MS
+        scalar_ops = max(
+            (storage.subblocks - 1) * (len(program.reads) + len(program.writes) + _SUBBLOCK_LOOP_CONTROL_OPS)
+            for program, storage, _ in pairs if storage.subblocks > 1
+        )
+        scalar_ms = scalar_ops * _MS_PER_SECOND / self.arch.clock_hz
+        yield LeafStageSpec(
+            f"{name}_ub_subblock_schedule", ResourceWorkTerms(extended=tuple(extended)),
+            latency_ms=sync_ms + scalar_ms + ub_transfer_ms, caps=tuple(caps),
+            keep_empty=True, stream_id=self.stream.stream_id,
+        )
+        spill_reads = tuple(
+            self.access(TritonTransfer(1, storage.ub_spill_bytes), count, "read", "mte2_aiv")
+            for _, storage, count in pairs if storage.ub_spill_bytes > 0
+        )
+        if spill_reads:
+            yield self.copy_stage(f"{name}_ub_reload", spill_reads, width)
+
     def wave_stages(self, name: str, width: int, shared_hits: int, main_storage: _ProgramStorage,
                     tail_storage: _ProgramStorage | None = None) -> Iterable[LeafStageSpec]:
         spec = self.spec
         regular = width - (tail_storage is not None)
-        work: tuple[tuple[TritonProgramWork, int], ...] = ((spec.work, regular),) if regular else ()
-        if spec.tail_work is not None and tail_storage is not None:
-            work += ((spec.tail_work, 1),)
+        pairs: tuple[tuple[TritonProgramWork, _ProgramStorage, int], ...] = (
+            ((spec.work, main_storage, regular),) if regular else ()
+        )
+        if spec.tail_work.present and tail_storage is not None:
+            pairs += ((spec.tail_work.value, tail_storage, 1),)
+        work: tuple[tuple[TritonProgramWork, int], ...] = tuple((program, count) for program, _, count in pairs)
         reads = tuple(self.access(transfer, count, "read", "mte2_aiv")
                       for program, count in work for transfer in program.reads if transfer.pattern != "indirect")
-        if spec.shared_read is not None:
-            reads += (self.access(TritonTransfer(1, spec.shared_read.row_bytes), width, "read", "mte2_aiv",
+        if spec.shared_read.present:
+            reads += (self.access(TritonTransfer(1, spec.shared_read.value.row_bytes), width, "read", "mte2_aiv",
                                   hits=shared_hits),)
         if reads:
             yield self.copy_stage(f"{name}_load", reads, width)
@@ -303,7 +428,7 @@ class _Launch:
                         for program, count in work for transfer in program.reads if transfer.pattern == "indirect")
         if gathers:
             yield self.copy_stage(f"{name}_gather", gathers, width)
-        precision = spec.work.vector_precision
+        precision = spec.work.vector_precision.value if spec.work.vector_precision.present else None
         for stage in (
             self.vector_stage(f"{name}_vector", tuple((p.vector_ops, n) for p, n in work),
                               "P07_vec_alu", "vec_alu_ops_per_s_per_aiv", precision=precision),
@@ -323,6 +448,7 @@ class _Launch:
                 if tail_storage is not None and not storage.spill and tail_storage.dots[idx].spill:
                     storage = tail_storage.dots[idx]
                 yield from self.dot_stages(f"{name}_dot{idx}_{repeat}", dot, storage, width)
+        yield from self.subblock_stages(name, pairs, width)
         if (epilogue := self.vector_stage(f"{name}_epilogue", tuple((p.epilogue_ops, n) for p, n in work),
                                           "P07_vec_alu", "vec_alu_ops_per_s_per_aiv", precision=precision)) is not None:
             yield epilogue
@@ -339,7 +465,7 @@ class _Launch:
         if tail is not None:
             last += 1
         shared = self.spec.shared_read
-        group = shared.programs_per_row if shared is not None and self.shared_l2_working_set() else 1
+        group = shared.value.programs_per_row if shared.present and self.shared_l2_working_set() else 1
         # Full waves repeat after their launch width realigns with the shared
         # row boundaries. Put the exact repeating sequence in one phase.
         period = group // gcd(width, group)
@@ -362,17 +488,18 @@ class _Launch:
         ):
             if wave_stages:
                 edges = tuple(SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(wave_stages))
-                phase = WavePhaseSpec("triton_grid", wave_stages, edges)
+                phase = WavePhaseSpec("triton_grid", wave_stages, edges, repeat_count=repeats)
                 # The stages already account for the entire cohort. The
-                # lowering API instantiates the phase once per listed owner.
-                waves.append(TileWaveSpec(len(waves), (self.aiv[0],), (phase,), slots_depth=self.spec.buffers,
-                                          wave_repeats=repeats))
+                # lowering API instantiates the phase once per listed owner,
+                # overlapping consecutive repeats up to `slots_depth` buffers.
+                waves.append(TileWaveSpec(len(waves), (self.aiv[0],), (phase,), slots_depth=self.buffers))
         return tuple(waves)
 
 
 def _work_totals(waves: tuple[TileWaveSpec, ...]) -> tuple[ResourceWorkTerms, MemoryFootprintDelta]:
     cube: defaultdict[ComputePrecision, float] = defaultdict(int)
     copy: defaultdict[PipeName, float] = defaultdict(int)
+    extended: defaultdict[tuple[ExtendedPipeName, WorkUnit], float] = defaultdict(float)
     vector: float = 0
     hits = misses = read = write = 0
     for wave in waves:
@@ -384,6 +511,8 @@ def _work_totals(waves: tuple[TileWaveSpec, ...]) -> tuple[ResourceWorkTerms, Me
             copy["mte1"] += work.mte1_bytes * count
             copy["mte3"] += work.mte3_bytes * count
             copy["fixpipe"] += work.fixpipe_bytes * count
+            for term in work.extended:
+                extended[term.pipe, term.unit] += term.amount * count
             for access in stage.hbm_accesses:
                 copy[access.copy_pipe] += access.aligned_bytes * count
                 hits += access.hit_bytes * count
@@ -392,10 +521,14 @@ def _work_totals(waves: tuple[TileWaveSpec, ...]) -> tuple[ResourceWorkTerms, Me
                     read += round(access.dram_service_bytes) * count
                 else:
                     write += round(access.dram_service_bytes) * count
+    extended_terms = tuple(
+        PipeWorkTerm(pipe, amount, unit) for (pipe, unit), amount in sorted(extended.items())
+    )
     return ResourceWorkTerms(
         aic_flops=tuple(sorted(cube.items())), aiv_ops=vector, mte1_bytes=copy["mte1"],
         mte2_aic_bytes=copy["mte2_aic"], mte2_aiv_bytes=copy["mte2_aiv"], mte3_bytes=copy["mte3"],
         fixpipe_bytes=copy["fixpipe"], hbm_read_bytes=read, hbm_write_bytes=write, l2_bytes=hits,
+        extended=extended_terms,
     ), MemoryFootprintDelta(l2_hit_bytes=hits, l2_miss_bytes=misses, hbm_read_bytes=read, hbm_write_bytes=write)
 
 
@@ -405,7 +538,9 @@ def _launch_floor(launch: _Launch, work: ResourceWorkTerms) -> LowerBoundFloor:
     invocation_class = "mix" if work.aic_flops else "vector"
     minimum = next((floor for name, floor in reversed(launch.arch.invocation_floors_ms)
                     if name == invocation_class), 0.0)
-    uses_simt = launch.spec.work.simt_instructions or (launch.spec.tail_work and launch.spec.tail_work.simt_instructions)
+    uses_simt = launch.spec.work.simt_instructions or (
+        launch.spec.tail_work.present and launch.spec.tail_work.value.simt_instructions
+    )
     setup_ns = launch.hw.primitive_band("P11_simt", "simt_launch_ns").value_or(0.0) if uses_simt else 0.0
     return LowerBoundFloor(minimum_ms=minimum, setup_ms=setup_ns / 1e6, provenance="hardware_invocation")
 
@@ -430,8 +565,13 @@ def _lower_bound(launch: _Launch, work: ResourceWorkTerms, floor: LowerBoundFloo
     return TheoreticalLowerBound(compute, hbm, 0.0, invocation, l_star_us=max(compute, hbm, invocation))
 
 
-def evaluate_triton_program(spec: TritonProgramSpec, hw: ResolvedHardwareEnv, *,
-                            op: PhysicalKernelOp | None = None) -> LeafExecutionProgram:
+def evaluate_triton_program(
+    spec: TritonProgramSpec,
+    hw: ResolvedHardwareEnv,
+    *,
+    op: PhysicalKernelOp | None = None,
+    stack: SealedStackState | None = None,
+) -> LeafExecutionProgram:
     """Lower a resolved Triton launch, retaining the caller's physical lineage when supplied."""
     if not hw.microarch.present or hw.microarch.value.aiv_count <= 0:
         raise ModelingError("triton_aiv_microarch_required")
@@ -453,10 +593,11 @@ def evaluate_triton_program(spec: TritonProgramSpec, hw: ResolvedHardwareEnv, *,
     aic = _active_cores(stream.aic_core_partition, arch.aic_count, "aic")
     if spec.grid_programs and spec.work.dots and not aic:
         raise ModelingError("triton_dot_cube_required")
-    launch = _Launch(spec, hw, arch, stream, occurrence[2], aiv, aic)
+    buffers = resolve_triton_buffers(spec, hw, op=op, stack=stack)
+    launch = _Launch(spec, hw, arch, stream, occurrence[2], aiv, aic, buffers)
     empty = _ProgramStorage(0, ())
-    main = launch.storage(spec.work) if spec.grid_programs > (spec.tail_work is not None) else empty
-    tail = launch.storage(spec.tail_work) if spec.tail_work is not None else None
+    main = launch.storage(spec.work) if spec.grid_programs > spec.tail_work.present else empty
+    tail = launch.storage(spec.tail_work.value) if spec.tail_work.present else None
     if spec.grid_programs == 1 and tail is not None:
         main = tail
     waves = launch.waves(main, tail)
@@ -469,8 +610,12 @@ def evaluate_triton_program(spec: TritonProgramSpec, hw: ResolvedHardwareEnv, *,
         capture, bound, hw.primitive_binding.manifest_sha256, abi.upstream_source_ref if abi else "",
     )
     dots = spec.work.dots if spec.grid_programs else ()
-    workspace = max(main.spill_bytes * min(len(aiv), spec.grid_programs),
-                    (tail.spill_bytes if tail else 0) * ((spec.grid_programs - 1) % len(aiv) + 1))
+    last_wave_width = (spec.grid_programs - 1) % len(aiv) + 1 if spec.grid_programs else 0
+    tail_wave_workspace = (
+        main.spill_bytes * max(0, last_wave_width - 1) + tail.spill_bytes
+        if tail is not None else 0
+    )
+    workspace = max(main.spill_bytes * min(len(aiv), spec.grid_programs), tail_wave_workspace)
     memory = replace(memory, workspace_peak_bytes=workspace + (op.workspace_bytes if op else 0),
                      ub_peak_bytes=max(main.ub_bytes, tail.ub_bytes if tail else 0),
                      l1_peak_bytes=max((sum(dot.operand_bytes) for dot in dots), default=0),
@@ -482,20 +627,3 @@ def evaluate_triton_program(spec: TritonProgramSpec, hw: ResolvedHardwareEnv, *,
         occurrence, family, spec.implementation_id, "periodic_waves" if waves else "dag", totals, lineage,
         stream, emitted_ports=op.output_ports if op else (), tile_waves=waves, floor=floor, memory_delta=memory,
     )
-
-
-@dataclass(frozen=True, slots=True)
-class _TritonAivPhysics:
-    def build_program(self, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> LeafExecutionProgram:
-        program = (op.spec.program if isinstance(op.spec, TritonKernelSpec)
-                   else triton_program_for_op(op))
-        return evaluate_triton_program(program, hw, op=op)
-
-
-TritonAivLeafDescriptor = LeafKernelDescriptor
-TRITON_AIV_LEAF_DESCRIPTOR = TritonAivLeafDescriptor(
-    family_name="triton", supported_spec_kinds=frozenset({"vector_norm"}),
-    owned_implementation_ids=frozenset(kernel.value for kernel in TritonKernel),
-    kernel=_TritonAivPhysics(), supports_periodic_waves=True,
-    upstream_sources=("triton_ascend:ops/triton", "triton_ascend:worker/v2"),
-)

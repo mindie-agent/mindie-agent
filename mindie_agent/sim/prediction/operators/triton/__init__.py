@@ -10,30 +10,48 @@
 
 """Unified Triton AIV and mixed Cube/Vector operator physics."""
 
-from .engine import TRITON_AIV_LEAF_DESCRIPTOR, TritonAivLeafDescriptor, evaluate_triton_program
+from .engine import (
+    TRITON_BUFFER_FEATURE_FLAGS,
+    evaluate_triton_program,
+    resolve_triton_buffers,
+)
 from .profiles import (
+    ALL_TRITON_IMPLEMENTATION_IDS,
+    ATTENTION_TRITON_KERNELS,
+    MOE_ROUTING_TRITON_KERNELS,
+    RECURRENT_TRITON_KERNELS,
+    ROTARY_TRITON_KERNELS,
+    VECTOR_TRITON_KERNELS,
     TritonDot,
     TritonKernel,
     TritonKernelProfile,
-    TritonKernelSpec,
+    TritonLaunchGeometry,
     TritonProgramSpec,
     TritonProgramWork,
     TritonSharedRead,
     TritonTransfer,
     profile_triton_kernel,
+    triton_program_for_op,
 )
 
 __all__ = [
-    "TRITON_AIV_LEAF_DESCRIPTOR",
-    "TritonAivLeafDescriptor",
+    "ALL_TRITON_IMPLEMENTATION_IDS",
+    "ATTENTION_TRITON_KERNELS",
+    "MOE_ROUTING_TRITON_KERNELS",
+    "RECURRENT_TRITON_KERNELS",
+    "ROTARY_TRITON_KERNELS",
+    "TRITON_BUFFER_FEATURE_FLAGS",
     "TritonDot",
     "TritonKernel",
     "TritonKernelProfile",
-    "TritonKernelSpec",
+    "TritonLaunchGeometry",
     "TritonProgramSpec",
     "TritonProgramWork",
     "TritonSharedRead",
     "TritonTransfer",
+    "VECTOR_TRITON_KERNELS",
     "evaluate_triton_program",
     "profile_triton_kernel",
+    "resolve_triton_buffers",
+    "triton_program_for_op",
 ]

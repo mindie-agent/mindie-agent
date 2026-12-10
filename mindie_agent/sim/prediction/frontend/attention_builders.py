@@ -462,7 +462,8 @@ def gqa(
     last = _gqa_output(
         ops, attention, prefix, separate_gate, stage, plan, requests, padded_tokens, heads,
         width, model, mode, split_copies, qkv, quant, parallel, shared, normalized, rope,
-        split_views, gate_separate, views=views, runtime=runtime, deps=deps, qsa_dispatch=qsa_dispatch)
+        split_views, gate_separate, views=views, runtime=runtime, deps=deps, qsa_dispatch=qsa_dispatch,
+        arch_family=machine.arch_family if machine is not None else "")
     return AttentionResult(ops=ops, last=last,
                            cache_store_id=published_cache_id,
                            index_store_id=Slot.of(index_store_id) if index_store_id is not None else EMPTY_SLOT,

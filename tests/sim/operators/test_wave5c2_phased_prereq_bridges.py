@@ -60,7 +60,8 @@ from mindie_agent.sim.prediction.operators.mla_prolog.leaf import MLA_PROLOG_LEA
 from mindie_agent.sim.prediction.operators.moe_transport.leaf import project_native_dispatch_ports
 from mindie_agent.sim.prediction.operators.mx_quant_matrix import MX_QUANT_MATRIX_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_dispatch import PAGED_MLA_LEAF
-from mindie_agent.sim.prediction.operators.triton import TRITON_AIV_LEAF_DESCRIPTOR, TritonKernel
+from mindie_agent.sim.prediction.operators.rotary import ROTARY_DESCRIPTOR
+from mindie_agent.sim.prediction.operators.triton import TritonKernel
 from mindie_agent.sim.prediction.operators.triton.profiles import triton_program_for_op
 from mindie_agent.sim.schema.abi import AbiCatalogSnapshot
 from mindie_agent.sim.schema.case import Software
@@ -166,8 +167,9 @@ def test_grouped_moe_probe_reaches_extension_catalog(extension_catalog):
         runtime=runtime, activation=activation, gate=gate, gate_quant=quant, down_quant=quant, latent=512,
         expert_width=256, local_experts=1, situ_mx_domain=False, abi_registry=resolve_abi_registry(),
     )
-    assert status == "fused_framework_enable"
-    assert evidence == "probed_abi_shipping:a5_cann_gmm_swiglu_quant_v2"
+    assert extension_catalog.device_arch in registered_soc_archs()
+    assert status == "fused_new_kernel_required"
+    assert evidence == "probed_abi_rejected:probed_abi_rejected"
 
 
 def test_mqsmla_uses_extension_snapshot_for_query_and_verdict(extension_catalog):
@@ -194,7 +196,7 @@ def _physical(
     (
         CAUSAL_CONV_DESCRIPTOR,
         _physical("causal_conv", "causal_conv1d_arch35_fn", symbols.CausalConv1d,
-                  RecurrentKernelSpec(variant="causal_conv_prefill", lengths=(4,), state_dtype="bf16",
+                  RecurrentKernelSpec(variant="causal_conv_prefill", lengths=(4,), state_dtype=DTypeCode.BF16,
                                       causal_conv=Slot.of(CausalConvParams(128, 4, "varlen", state_history_slots=3)))),
         "causal_conv1d_arch35_fn_requires_arch35",
     ),
@@ -215,8 +217,9 @@ def _physical(
     (
         MX_QUANT_MATRIX_DESCRIPTOR,
         _physical("mx_quant_matrix", symbols.QuantMatmulV5, symbols.QuantMatmulV5,
-                  MatrixKernelSpec(m=16, k=128, n=128, dtype_a="int8", dtype_b="int8", compute_dtype="int8",
-                                   weight_scale_format="fp32", transpose_b=True)),
+                  MatrixKernelSpec(m=16, k=128, n=128, dtype_a=DTypeCode.INT8, dtype_b=DTypeCode.INT8,
+                                   compute_dtype=DTypeCode.INT8, weight_scale_format=DTypeCode.FP32,
+                                   transpose_b=True)),
         "",
     ),
     (
@@ -244,7 +247,7 @@ def test_native_leaves_inherit_datapath_physics(hardware, descriptor, op, incomp
 def test_diffusion_fusion_prices_extension_vector_precision(hardware):
     _, extension = hardware
     spec = DiffusionKernelSpec(
-        variant="norm_rope_concat", dtype="fp8_e4m3fn", output_dtype="bf16",
+        variant="norm_rope_concat", dtype=DTypeCode.FP8_E4M3, output_dtype=DTypeCode.BF16,
         norm_rope=Slot.of(DiffusionNormRopeParams(1, 2, 64, 4, rope_axes=(32,))),
     )
     fused = _physical("diffusion", "mindie_sd_norm_rope_concat", "RmsNormRopeConcatFused", spec)
@@ -255,7 +258,7 @@ def test_diffusion_fusion_prices_extension_vector_precision(hardware):
     )
     program = DIFFUSION_DESCRIPTOR.kernel.build_program(fused, extension)
     assert program == DIFFUSION_DESCRIPTOR.kernel.build_program(
-        replace(fused, spec=replace(spec, dtype="fp8_e4m3")), extension,
+        replace(fused, spec=replace(spec, dtype=DTypeCode.FP8_E4M3)), extension,
     )
     rotated = next(stage for stage in program.stages if stage.stage_id == "rotate_qk")
     assert rotated.work.aiv_ops_by_dtype == (("fp8_e4m3", 1536),)
@@ -266,7 +269,7 @@ def test_triton_fused_split_qkv_profiles_and_rejects_unmodeled_fusion(hardware):
     op, _ = triton_witness(TritonKernel.SPLIT_QKV)
     profile = triton_program_for_op(op)
     assert profile.grid_programs > 0
-    kernel = TRITON_AIV_LEAF_DESCRIPTOR.kernel
+    kernel = ROTARY_DESCRIPTOR.kernel
     assert kernel.build_program(op, extension) == kernel.build_program(op, legacy)
     fused_binding = replace(op.abi_binding, device_kernel_expansion=("sk_split_qkv_norm_rope",))
     with pytest.raises(ModelingError, match="super_kernel_deferred_v0_2_1"):

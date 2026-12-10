@@ -74,8 +74,8 @@ from .graph import (
 from .graph_analysis import (
     FIRST_PARTICIPANT,
     UNIFORM_COUNT_CARDINALITY,
+    AnalysisRequestRebinder,
     analysis_view,
-    rebind_analysis_requests,
     rebind_analysis_requests_many,
 )
 from .sharding.local_tp import local_projection_policy, local_tp_spans_dp
@@ -156,6 +156,23 @@ def _selected_group(case: Case, selected_replica: int | None = None,
     return groups[0]
 
 
+def implicit_analysis_views(
+    case: Case, phase: str, tokens: int, context: int, sequences: int | Sequence[int], scope: str, *,
+    draft_prepare: bool, participants: tuple[int, ...] | None = None,
+) -> dict[int, tuple[RequestView, ...]]:
+    """Resolve the case-derived request views before physical cohort padding."""
+    group = _selected_group(case) if participants is None else participants
+    counts = cohort_sequence_counts(_group_sequences(sequences, group, case.runtime.parallel), group)
+    return {
+        replica: tuple(
+            analysis_view(case, f"analysis{replica}:{index}", tokens, context, scope, phase,
+                          index=index, draft_prepare=draft_prepare, **_analysis_prefix_fields(case, index, context))
+            for index in range(count)
+        )
+        for replica, count in counts.items()
+    }
+
+
 def _count_vector(sequences: int | Sequence[int]) -> TypeGuard[Sequence[int]]:
     return isinstance(sequences, (list, tuple))
 
@@ -190,6 +207,7 @@ class _LazyPrograms(Mapping[int, "ModelProgram"]):
         self._bindings = dict(bindings or {})
         self._owners = dict(owners or {})
         self._cache: dict[int, ModelProgram] = {}
+        self._rebinders: dict[tuple[int, tuple[str, ...]], AnalysisRequestRebinder] = {}
 
     def __getitem__(self, replica: int) -> ModelProgram:
         key = int(replica)
@@ -200,7 +218,13 @@ class _LazyPrograms(Mapping[int, "ModelProgram"]):
         if binding is not None:
             from .frontend.ports import ModelProgram
 
-            rebound = rebind_analysis_requests(program, *binding)
+            source_views, target_views = binding
+            source_ids = tuple(view.request_id for view in source_views)
+            identity = id(program), source_ids
+            rebinder = self._rebinders.get(identity)
+            if rebinder is None:
+                rebinder = self._rebinders[identity] = AnalysisRequestRebinder(program, source_ids)
+            rebound = rebinder.bind(target_views)
             if not isinstance(rebound, ModelProgram):
                 raise ModelingError("replica_program_rebind_invalid")
             program = rebound
@@ -919,23 +943,11 @@ def target_graphs(
     if physical_owner is not None and selected_replica is not None and physical_owner != selected_replica:
         raise ModelingError(f"target_physical_rank_outside_replica:{physical_rank}:{selected_replica}")
     explicit_requests = tuple(requests or ())
-    if explicit_requests:
-        counts = {replica: len(explicit_requests) for replica in participants}
-        pad_idle = padded_idle or graph_padded_idle(case, phase, counts)
-        logical_views = {replica: explicit_requests for replica in participants}
-    else:
-        sequences = _group_sequences(sequences, participants, case.runtime.parallel)
-        counts = cohort_sequence_counts(sequences, participants)
-        pad_idle = padded_idle or graph_padded_idle(case, phase, counts)
-        logical_views = {
-            replica: tuple(
-                analysis_view(
-                    case, f"analysis{replica}:{i}", tokens, context, scope,
-                    phase, index=i, draft_prepare=draft_prepare,
-                    **_analysis_prefix_fields(case, i, context),
-                ) for i in range(counts[replica]))
-            for replica in participants
-        }
+    logical_views = {replica: explicit_requests for replica in participants} if explicit_requests else implicit_analysis_views(
+        case, phase, tokens, context, sequences, scope, draft_prepare=draft_prepare, participants=participants,
+    )
+    counts = {replica: len(group) for replica, group in logical_views.items()}
+    pad_idle = padded_idle or graph_padded_idle(case, phase, counts)
     views, allgather_padded_cohort = synchronize_moe_allgather_cohort(
         case, phase, logical_views, pad_idle=pad_idle,
         default_context=context, prefix="analysis",

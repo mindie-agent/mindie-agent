@@ -14,6 +14,7 @@ from fractions import Fraction
 from time import perf_counter
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.api import compose_case
 from mindie_agent.sim.ir import linear_sharding
 from mindie_agent.sim.ir.bindings import ModelingError, canonical_sha256
@@ -27,6 +28,8 @@ from mindie_agent.sim.ir.linear_sharding import (
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.schema.step import StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 
 @pytest.fixture(autouse=True)
@@ -153,11 +156,12 @@ def test_reshard_cache_evicts_least_recently_used_plan() -> None:
 
 def test_qwen3_a3_dp16_48_layer_step_compiles_with_reshard_cache_hits() -> None:
     case = compose_case("qwen3-30b-a3b", "Ascend910_9362", options={
+        "admission_mode": _PROBE,
         "dp": 16, "tp": 1, "ep": 16, "layers": 48, "concurrency": 8,
         "prompt_tokens": 512, "output_tokens": 32,
         "graph_capture_mode": "decode_only_graph_capture",
     })
-    request = StepRequest("decode", context=512, sequences=8, scope="model")
+    request = StepRequest("decode", admission_mode=_PROBE, context=512, sequences=8, scope="model")
     started = perf_counter()
     _, _, _, plan = compile_origin_step(case, request)
     elapsed = perf_counter() - started

@@ -41,6 +41,7 @@ from mindie_agent.sim.ir.bindings import (
     ResourceKey,
     VerifiedMemberHash,
 )
+from mindie_agent.sim.ir.op_contracts import CaptureMode
 from mindie_agent.sim.ir.total_values import (
     EMPTY_SLOT,
     JsonObject,
@@ -65,8 +66,10 @@ from .schema import (
     PrimitiveCell,
     PrimitiveTable,
     PrimitiveTableSource,
+    TaskQueueLevel,
     UncertaintyBand,
     compute_envelope_sha256,
+    execution_band_mode,
     parse_primitive_table,
 )
 
@@ -88,6 +91,7 @@ def active_stars_primitive_table() -> Slot[PrimitiveTable]:
 
 _MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
 _MAX_CACHED_PRIMITIVE_DOCUMENTS = 16
+_DEFAULT_STARS_QUEUE_DEPTH = 64
 MS_PER_SECOND = 1000.0
 NS_PER_MS = 1_000_000.0
 P12_FLAG_CYCLES = 4.0
@@ -212,8 +216,14 @@ def resolve_primitive_rate(
         return cell.certified_upper_capacity(metric, mode=mode), ()
     if role != "sim":
         raise ModelingError(f"primitive_rate_role_invalid:{role}")
+    cell.require_sim_mode(metric, mode)
     band = cell.band(metric, mode=mode)
-    warnings = _simulation_warnings(cell, mode, role, allow_uncalibrated_declaration, band_measured=band.p50.present)
+    if metric in cell.execution_metrics:
+        allow_uncalibrated_declaration = False
+    warnings = _simulation_warnings(
+        cell, mode, role, allow_uncalibrated_declaration,
+        band_measured=band.p50.present, point_observed=band.observation_id.present,
+    )
     return band.resolved_sim_rate(allow_uncalibrated_declaration=allow_uncalibrated_declaration), warnings
 
 
@@ -243,12 +253,13 @@ def _optional_rate(
 
 
 def _simulation_warnings(
-    cell: PrimitiveCell, mode: Slot[str], role: RateRole, allow: bool, *, band_measured: bool = True,
+    cell: PrimitiveCell, mode: Slot[str], role: RateRole, allow: bool, *,
+    band_measured: bool = True, point_observed: bool = False,
 ) -> tuple[str, ...]:
     status = cell.mode_status(mode) if cell.supported else "unsupported"
     if status == "unsupported":
         raise ModelingError(f"primitive_unsupported:{cell.primitive_id}")
-    if role == "sim" and (status == "unmeasured" or not band_measured):
+    if role == "sim" and not point_observed and (status == "unmeasured" or not band_measured):
         if not allow:
             raise ModelingError(f"primitive_unmeasured_requires_declaration:{cell.primitive_id}")
         return (UNCALIBRATED_SKU_WARNING,)
@@ -456,8 +467,8 @@ def _primitive_document(path: Path, kind: str, bundle: Slot[VerifiedCalibrationB
     return bundle.value.read_member(path, kind) if bundle.present else _read_document(path, kind)
 
 
-def _rate_binding_bands(table: PrimitiveTable) -> tuple[PrimitiveBandEntry, ...]:
-    bands = table.binding_bands()
+def _rate_binding_bands(table: PrimitiveTable, *, execution_mode: Slot[str] = EMPTY_SLOT) -> tuple[PrimitiveBandEntry, ...]:
+    bands = table.binding_bands(execution_mode=execution_mode)
     cell = table.cell("P05_l2_residency_reuse")
     rows = cell.parameters.get("l2_stride_conflict", ())
     if isinstance(rows, tuple):
@@ -473,6 +484,7 @@ def bind_loaded_primitive_table(
     sku: str, table: PrimitiveTable, datapath: DatapathCapabilitySpec,
     *, required_dispatch_costs: tuple[DispatchCost, ...] = (),
     calibration_core_counts: Slot[tuple[int, int]] = EMPTY_SLOT,
+    capture_mode: CaptureMode = "eager", task_queue_level: TaskQueueLevel = 2,
 ) -> PrimitiveTableBinding:
     source = table.source
     if table.sku != sku:
@@ -485,8 +497,11 @@ def bind_loaded_primitive_table(
     _check_datapath(table, datapath, calibration_core_counts=calibration_core_counts, sku=sku)
     return PrimitiveTableBinding(
         source.value.mode, sku, source.value.manifest_sha256, tuple(VerifiedMemberHash(*entry) for entry in source.value.member_hashes),
-        _rate_binding_bands(table),
-        _gather_cold_surface(table), _dispatch_envelope_spec(table, datapath, required_costs=required_dispatch_costs),
+        _rate_binding_bands(table, execution_mode=Slot.of(execution_band_mode(capture_mode, task_queue_level))),
+        _gather_cold_surface(table), _dispatch_envelope_spec(
+            table, datapath, required_costs=required_dispatch_costs,
+            capture_mode=capture_mode, task_queue_level=task_queue_level,
+        ),
         _strided_cold_surface(table),
     )
 
@@ -496,6 +511,7 @@ def bind_primitive_table(
     bundle: Slot[VerifiedCalibrationBundle] = EMPTY_SLOT, datapath: Slot[DatapathCapabilitySpec] = EMPTY_SLOT,
     required_dispatch_costs: tuple[DispatchCost, ...] = (),
     calibration_core_counts: Slot[tuple[int, int]] = EMPTY_SLOT,
+    capture_mode: CaptureMode = "eager", task_queue_level: TaskQueueLevel = 2,
 ) -> PrimitiveTableBinding:
     """Bind an exact staged SKU or an explicitly compatible bundled table."""
     if mode == "disabled":
@@ -528,14 +544,17 @@ def bind_primitive_table(
         )
     digest = bundle.value.manifest_sha256 if bundle.present else sha256(manifest_blob).hexdigest()
     envelope = (
-        _dispatch_envelope_spec(table, datapath.value, required_costs=required_dispatch_costs)
+        _dispatch_envelope_spec(
+            table, datapath.value, required_costs=required_dispatch_costs,
+            capture_mode=capture_mode, task_queue_level=task_queue_level,
+        )
         if datapath.present else EMPTY_SLOT
     )
     if not datapath.present:
         require_dispatch_costs(EMPTY_SLOT, required_dispatch_costs)
     return PrimitiveTableBinding(
         mode, sku, digest, tuple(VerifiedMemberHash(*entry) for entry in (bundle.value.member_hashes if bundle.present else hashes)),
-        _rate_binding_bands(table),
+        _rate_binding_bands(table, execution_mode=Slot.of(execution_band_mode(capture_mode, task_queue_level))),
         _gather_cold_surface(table), envelope, _strided_cold_surface(table),
     )
 
@@ -806,9 +825,12 @@ class CalibratedDispatchEnvelope(DispatchEnvelopeSpec):
 
 def resolve_dispatch_envelope(
     table: PrimitiveTable, datapath: DatapathCapabilitySpec, *, required_costs: tuple[DispatchCost, ...] = (),
+    capture_mode: CaptureMode = "eager", task_queue_level: TaskQueueLevel = 2,
 ) -> Slot[CalibratedDispatchEnvelope]:
     """Bind dispatch evidence and validate the additional costs an execution consumes."""
-    result = _dispatch_envelope_spec(table, datapath, required_costs=required_costs)
+    result = _dispatch_envelope_spec(
+        table, datapath, required_costs=required_costs, capture_mode=capture_mode, task_queue_level=task_queue_level,
+    )
     if not result.present:
         return EMPTY_SLOT
     envelope = result.value
@@ -833,6 +855,7 @@ def resolve_dispatch_envelope(
         aiv_first_issue_ms=envelope.aiv_first_issue_ms,
         stars_queue_depth=envelope.stars_queue_depth,
         graph_task_update_ms=envelope.graph_task_update_ms,
+        graph_task_issue_ms=envelope.graph_task_issue_ms,
         aicpu_launch_floor_ms=envelope.aicpu_launch_floor_ms,
         task_queue_level=envelope.task_queue_level,
         provenance=envelope.provenance,
@@ -875,13 +898,35 @@ def require_dispatch_costs(envelope: Slot[DispatchEnvelopeSpec], costs: tuple[Di
 
 def _dispatch_envelope_spec(
     table: PrimitiveTable, datapath: DatapathCapabilitySpec, *, required_costs: tuple[DispatchCost, ...] = (),
+    capture_mode: CaptureMode, task_queue_level: TaskQueueLevel,
 ) -> Slot[DispatchEnvelopeSpec]:
     if not table.provenance.calibrated:
         require_dispatch_costs(EMPTY_SLOT, required_costs)
         return EMPTY_SLOT
-    measured = {cost: _table_band_p50(table, *metric) for cost, metric in _DISPATCH_METRICS.items()}
+    stars = table.cell(_P15)
+    execution_mode = execution_band_mode(capture_mode, task_queue_level)
+    issue_cost: DispatchCost = "issue_interval_ms"
+    issue_metric = _DISPATCH_METRICS[issue_cost][1]
+    scoped = issue_metric in stars.execution_metrics
+    measured = {
+        cost: _table_band_p50(table, *metric)
+        for cost, metric in _DISPATCH_METRICS.items()
+        if cost != issue_cost
+    }
+    measured[issue_cost] = _table_band_p50(
+        table, _P15, issue_metric, mode=Slot.of(execution_mode) if scoped else EMPTY_SLOT,
+    )
+    if scoped and not measured[issue_cost].present:
+        raise ModelingError(f"dispatch_envelope_execution_band_required:{table.sku}:{execution_mode}:{issue_metric}")
+    if scoped and task_queue_level == 0:
+        measured["host_submit_ms"] = measured[issue_cost]
+        measured["host_submit_burst_ms"] = EMPTY_SLOT
+    pacing_cost: tuple[DispatchCost, ...] = ()
+    if not scoped and task_queue_level != 2:
+        pacing_cost = ("host_submit_burst_ms",) if task_queue_level == 1 else ("host_submit_ms",)
     _raise_missing_dispatch_costs(tuple(
-        cost for cost in dict.fromkeys((*_BASE_DISPATCH_COSTS, *required_costs), False) if not measured[cost].present
+        cost for cost in dict.fromkeys((*_BASE_DISPATCH_COSTS, *required_costs, *pacing_cost), False)
+        if not measured[cost].present
     ))
     # The frozen numeric fields encode unavailable optional costs as zero.
     # A plan declares its required costs before those fields can price an execution.
@@ -894,11 +939,17 @@ def _dispatch_envelope_spec(
         if clock_hz is None or not math.isfinite(clock_hz) or clock_hz <= 0.0:
             raise ModelingError("dispatch_envelope_clock_hz_missing")
         clock_period_ms = MS_PER_SECOND / clock_hz
-    stars = table.cell(_P15)
     p13_params = table.cell(_P13).parameters
-    issue_ms = costs_ms["issue_interval_ms"]
+    queue_depth = _DEFAULT_STARS_QUEUE_DEPTH
+    if "queue_depth" in stars.parameters:
+        queue_depth = _nonnegative_int(stars.parameters["queue_depth"], "queue_depth", 1)
+    issue_ms = max(costs_ms[cost] for cost in (issue_cost, *pacing_cost))
     first_issue_ms = costs_ms.get("aiv_first_issue_ms")
     aiv_full_ms = max(first_issue_ms, issue_ms) + issue_ms if first_issue_ms is not None else issue_ms
+    graph_issue_ns = (
+        _frozen_number(stars.parameters["aclgraph_replay_issue_ns"], "aclgraph_replay_issue_ns")
+        if "aclgraph_replay_issue_ns" in stars.parameters else 0.0
+    )
     return Slot.of(DispatchEnvelopeSpec(
         aiv_count=max(1, int(datapath.aiv_count)),
         aic_count=max(1, int(datapath.aic_count)),
@@ -909,9 +960,9 @@ def _dispatch_envelope_spec(
         aiv_min_block_floor_ms=issue_ms,
         aiv_full_die_floor_ms=aiv_full_ms,
         issue_interval_includes_min_kernel=bool(stars.parameters.get("issue_interval_includes_min_kernel", False)),
-        stars_queue_depth=_nonnegative_int(stars.parameters.get("queue_depth", 64), "queue_depth", 1),
+        stars_queue_depth=queue_depth,
         provenance=table.provenance.capture_uri,
-        issue_interval_ms=costs_ms["issue_interval_ms"],
+        issue_interval_ms=issue_ms,
         aiv_barrier_ms=costs_ms["aiv_barrier_ms"],
         paired_sync_ms=costs_ms["paired_sync_ms"],
         host_submit_ms=costs_ms.get("host_submit_ms", 0.0),
@@ -921,7 +972,9 @@ def _dispatch_envelope_spec(
         aic_first_issue_ms=costs_ms.get("aic_first_issue_ms", 0.0),
         aiv_first_issue_ms=costs_ms.get("aiv_first_issue_ms", 0.0),
         graph_task_update_ms=costs_ms.get("graph_task_update_ms", 0.0),
+        graph_task_issue_ms=graph_issue_ns / NS_PER_MS,
         aicpu_launch_floor_ms=costs_ms.get("aicpu_launch_floor_ms", 0.0),
+        task_queue_level=task_queue_level,
     ))
 
 

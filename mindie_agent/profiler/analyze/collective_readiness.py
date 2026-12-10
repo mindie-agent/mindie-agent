@@ -57,22 +57,32 @@ from mindie_agent.contracts.communication import (
 from mindie_agent.core.ascend_communication import (
     COLLECTIVE_MATCH_NS,
     collective_kind,
-    is_launch_child,
     matching_intervals,
     read_communication,
     read_sampled_links,
     trace_communication,
-    vendor_operation,
 )
 from mindie_agent.core.io import sha256_file_with_size
 
 from ..sources.capture_bundle import capture_reference, read_capture_evidence
-from ..sources.events import Event, ProfilerQueryError, ProfilerSchemaError, ProfilerUsageError
+from ..sources.comm_normalize import (
+    CollectiveCallIdentity,
+    classify_comm_event_role,
+    collective_call_identity,
+)
+from ..sources.events import (
+    Event,
+    Observation,
+    ProfilerQueryError,
+    ProfilerSchemaError,
+    ProfilerUsageError,
+)
 from ..sources.sources_csv import CsvSource, probe_csv
 from ..sources.sources_trace_stream import iter_trace_events
 from ..sources.sql import open_readonly
 from .accounting import merge_intervals, subtract_length, union_length
 from .analyze_windows import parallel_map
+from .classify import collective_event_binding, event_comm_role
 from .collective_readiness_db import (
     MAX_CALLS,
     MAX_CHILDREN,
@@ -98,6 +108,7 @@ from .collective_readiness_db import (
     resolve_strings,
     table_names,
 )
+from .cross_rank_span import _extract_collective_groups_from_observations, collective_entry_skew
 from .segment import (
     WORKER_SUMMARY,
     RankSource,
@@ -491,6 +502,9 @@ def _call_rows(
         result: list[dict[str, Any]] = []
         for call, related, owned_tasks, scan_capped, bound, pred in prepared_calls:
             check_deadline(deadline, db_label, effective_timeout)
+            op_name = _text(strings, call["opName"]) if "opName" in cols else None
+            if op_name and classify_comm_event_role(name=op_name, table="COMMUNICATION_OP") != "physical_comm":
+                continue
             op_start, op_end = int(call["startNs"]), int(call["endNs"])
             call_op_id = str(call["opId"])
             device = str(call["deviceId"]) if call["deviceId"] is not None else None
@@ -614,15 +628,14 @@ def _call_rows(
 
             service_ns: list[int] = []
             for child in service:
-                task = task_by_global.get(str(child.get("global_task_id")))
-                if task is not None:
-                    child["start_ns"] = int(task["startNs"])
-                    child["end_ns"] = int(task["endNs"])
-                    child["duration_ns"] = max(0, int(task["endNs"]) - int(task["startNs"]))
+                service_task = task_by_global.get(str(child.get("global_task_id")))
+                if service_task is not None:
+                    child["start_ns"] = int(service_task["startNs"])
+                    child["end_ns"] = int(service_task["endNs"])
+                    child["duration_ns"] = max(0, int(service_task["endNs"]) - int(service_task["startNs"]))
                     child["interval_kind"] = "task_interval"
                     service_ns.append(child["duration_ns"])
 
-            op_name = _text(strings, call["opName"]) if "opName" in cols else None
             collective = _collective_kind(op_name)
             dtype = data_types.get(str(call["dataType"])) if "dataType" in cols else None
             elements = call["count"] if "count" in cols else None
@@ -721,13 +734,13 @@ def _call_rows(
                     },
                 }
             )
-        counts: dict[tuple[Any, ...], int] = {}
+        counts: Counter[tuple[str, object, object]] = Counter()
         for item in result:
             op_meta = item["operation"]
             comm_key = op_meta.get("communicator") or op_meta.get("group_name") or op_meta.get("op_name")
-            key = (item["rank_id"], comm_key, op_meta.get("collective"))
-            item["call_ordinal"] = counts.get(key, 0)
-            counts[key] = item["call_ordinal"] + 1
+            ordinal_key = (item["rank_id"], comm_key, op_meta.get("collective"))
+            item["call_ordinal"] = counts[ordinal_key]
+            counts[ordinal_key] += 1
         budgets["calls"] = int(budgets.get("calls", 0)) + len(result)
         return result
     finally:
@@ -784,14 +797,14 @@ def _merge_measurements(
         indices = indexed.get((event.kind, event.operation.casefold()), [])
         first = bisect_left(indices, event.start_ns - COLLECTIVE_MATCH_NS, key=time_at)
         last = bisect_right(indices, event.start_ns + COLLECTIVE_MATCH_NS, key=time_at)
-        candidates = [i for i in indices[first:last]
-                      if not event.communicator or not primary[i].communicator
-                      or event.communicator == primary[i].communicator]
-        if len(candidates) == 1:
-            target, = candidates
+        matches = [i for i in indices[first:last]
+                   if not event.communicator or not primary[i].communicator
+                   or event.communicator == primary[i].communicator]
+        if len(matches) == 1:
+            target, = matches
             targets[target].append(event)
         else:
-            classification = "ambiguous" if candidates else "unmatched"
+            classification = "ambiguous" if matches else "unmatched"
             coverage[f"{basis}_{classification}"] += 1
     for index, candidates in targets.items():
         unique = set(candidates)
@@ -862,21 +875,27 @@ def collect_csv_comm_event(
 ) -> None:
     if physical_device is not None and event.device_id.isdecimal() and int(event.device_id) != physical_device:
         raise ProfilerSchemaError(f"{source_name}: conflicting device IDs in rank stream")
-    child = is_launch_child(event.name, core=event.core)
-    comm_core = event.core.casefold() in {"communication", "hccl"}
-    kind = None
-    if comm_core or event.name.casefold().startswith(("hcom", "hccl")):
-        kind = collective_kind(event.name) or (collective_kind(event.op_type) if comm_core else None)
-    communication = child or kind is not None or comm_core
     selected = tuple(matching_intervals(event.start_ns, event.end_ns, windows))
-    (facts.comm if communication else facts.compute).extend(selected)
     if not selected:
         return
-    if child:
+    role = event_comm_role(event)
+    if role == "hccl_aicpu_schedule_shadow":
+        facts.children.append((event.start_ns, event.end_ns, collective_kind(event.name)))
+        return
+    if role == "non_comm":
+        facts.compute.extend(selected)
+        return
+    facts.comm.extend(selected)
+    name, group, sequence = collective_event_binding(event)
+    kind = collective_kind(name) or collective_kind(event.op_type)
+    if name.casefold() == "aivkernel":
         facts.children.append((event.start_ns, event.end_ns, kind))
     elif kind is not None and record_operations:
         facts.operations.append(CollectiveMeasurement(
-            kind, event.name, None, None, event.start_ns, event.duration_ns, event.wait_ns,
+            kind, name, group, None,
+            event.start_ns, event.duration_ns, event.wait_ns,
+            launch_child_count=int("hccl_wrapper" in event.locator),
+            hccl_op_seq=sequence,
         ))
 
 
@@ -886,7 +905,7 @@ def _read_rank_communication(
 ) -> _RankCommunication:
     facts = CsvCommStreamFacts()
     coverage: Counter[str] = Counter()
-    measurements = []
+    measurements: list[CollectiveMeasurement] = []
     source_path = Path(item.path) if item.path else Path(item.rank_dir)
     worker_summary = WORKER_SUMMARY.fullmatch(source_path.name) is not None
     trace_paths = list(dict.fromkeys(
@@ -900,20 +919,21 @@ def _read_rank_communication(
             children=list(precomputed_csv.children),
         )
     else:
+        from .analyze import _normalize_hccl_stream
+
         events: Iterable[Event] = ()
         if item.kind == "csv" and item.csv_path:
             csv = CsvSource(probe_csv(item.csv_path), rank_id=item.rank_id, rank_index=item.rank_index)
             events = csv.iter_events(timeout_s=_time_remaining(deadline), max_rows=max_rows, strict=True)
         elif item.kind == "trace" and trace_paths:
             events = _trace_rank(item, source_path, deadline, max_rows, measurements)
-        for event in events:
+        for event in _normalize_hccl_stream(events):
             collect_csv_comm_event(
                 facts,
                 event,
                 physical_device=item.physical_device,
                 source_name=source_path.name,
                 windows=windows,
-                record_operations=item.kind != "trace",
             )
     operations, comm, compute, children = facts.operations, facts.comm, facts.compute, facts.children
     if item.kind == "db":
@@ -927,37 +947,39 @@ def _read_rank_communication(
                     kind, name or kind, operation["communicator"], None, start, end - start,
                     payload_bytes=operation["typed_bytes"],
                 ))
-    decoded = []
     source_refs = [capture_reference(source_path, root)] if item.path else []
     owners = tuple(dict.fromkeys((source_path.parent, Path(item.rank_dir))))
-    for name, reader in (("communication.json", read_communication), ("communication_matrix.json", read_sampled_links)):
+
+    def sidecar_path(name: str) -> Path | None:
         paths = [directory / name for directory in owners if (directory / name).is_file()]
         if len(paths) > 1:
             digests = {sha256_file_with_size(candidate) for candidate in paths}
             if len(digests) > 1:
                 raise ProfilerSchemaError(f"{source_path.name}: conflicting {name} sidecars for one rank")
         if not paths:
-            decoded.append(())
-            continue
+            return None
         path = paths[0]
-        try:
-            decoded.append(reader(path))
-        except (ValueError, UnicodeError) as exc:
-            raise ProfilerSchemaError(f"{path.name}: {exc}") from exc
         source_refs.append(capture_reference(path, root))
-    sidecar, links = decoded
+        return path
+
+    summary_path = sidecar_path("communication.json")
+    matrix_path = sidecar_path("communication_matrix.json")
+    try:
+        sidecar = read_communication(summary_path) if summary_path is not None else ()
+    except (ValueError, UnicodeError) as exc:
+        raise ProfilerSchemaError(f"communication.json: {exc}") from exc
+    try:
+        links = read_sampled_links(matrix_path) if matrix_path is not None else ()
+    except (ValueError, UnicodeError) as exc:
+        raise ProfilerSchemaError(f"communication_matrix.json: {exc}") from exc
     if item.kind == "trace":
-        selected = [event for event in measurements if any(
-            matching_intervals(event.start_ns, event.end_ns, windows)
-        )]
-        operations = list(dict.fromkeys(selected))
-        coverage["trace_duplicates"] = len(selected) - len(operations)
-        coverage["trace_out_of_window"] = len(measurements) - len(selected)
+        operations = list(dict.fromkeys(operations))
+        _merge_measurements(operations, measurements, windows, coverage, basis="trace")
     else:
         for raw_path in trace_paths:
             path = Path(raw_path)
             try:
-                measurements = tuple(trace_communication(
+                measurements = list(trace_communication(
                     iter_trace_events(path, timeout_s=_time_remaining(deadline), max_rows=max_rows)
                 ))
             except (ValueError, UnicodeError) as exc:
@@ -965,6 +987,7 @@ def _read_rank_communication(
             _merge_measurements(operations, measurements, windows, coverage, basis="trace")
             source_refs.append(capture_reference(path, root))
     _merge_measurements(operations, sidecar, windows, coverage, basis="sidecar")
+    coverage["launch_children_joined"] += sum(operation.launch_child_count for operation in operations)
     _bind_launch_children(operations, children, coverage)
     has_intervals = item.kind in {"csv", "trace"} and not worker_summary
     return _RankCommunication(
@@ -1010,7 +1033,7 @@ def _placements(
         groups = defaultdict(list)
         for row, facts in zip(result, evidence, strict=True):
             peers = {link.peer_rank for link in facts.links if link.source_rank == row.local_rank}
-            if not peers or peers | {row.local_rank} != local:
+            if row.device is None or row.local_rank is None or not peers or peers | {row.local_rank} != local:
                 break
             groups[row.device - row.local_rank].append(row)
         if (sum(map(len, groups.values())) == len(result) and len(groups) > 1
@@ -1031,9 +1054,31 @@ def _operation_receipt(row: CollectiveMeasurement) -> dict:
     }
 
 
+def _replica_peer_calls(
+    members: Mapping[str, Mapping[tuple[str | None, CollectiveCallIdentity], list[CollectiveMeasurement]]],
+) -> Iterator[dict[str, Any]]:
+    if len(members) < 2:
+        return
+    first, *peers = members.values()
+    for key, operations in first.items():
+        if len(operations) != 1 or any(key not in table or len(table[key]) != 1 for table in peers):
+            continue
+        scope, (kind, communicator, _, _) = key
+        yield {
+            "collective_op": kind, "vendor_operation": operations[0].operation,
+            "scope": scope, "communicator": communicator,
+            "ranks": [
+                {"rank_id": rank, "start_ns": table[key][0].start_ns, "end_ns": table[key][0].end_ns}
+                for rank, table in members.items()
+            ],
+        }
+
+
 def _communication_report(
     root, sources, calls, intervals, windows_by_rank, deadline, max_rows, rank_map, limitations,
     *, jobs: int | None = None, precomputed_csv_comm: Mapping[str, CsvCommStreamFacts] | None = None,
+    peer_windows: Sequence[tuple[int, int]],
+    observations: Sequence[Observation] | None = None,
 ):
     capture = read_capture_evidence(root)
     calls_by_rank = defaultdict(list)
@@ -1069,7 +1114,9 @@ def _communication_report(
     dp = capture.launch.dp if capture.launch else None
     placements = _placements(sources, facts, rank_map, tp, limitations)
     placement_by_rank = {row.rank_id: row for row in placements}
-    replicas = defaultdict(dict)
+    replicas: dict[int, dict[str, dict[tuple[str | None, CollectiveCallIdentity], list[CollectiveMeasurement]]]] = (
+        defaultdict(dict)
+    )
     for item, rank in zip(sources, facts, strict=True):
         placement = placement_by_rank[item.rank_id]
         counts = Counter(row.kind for row in rank.operations)
@@ -1080,10 +1127,13 @@ def _communication_report(
                 transport_bytes[transit.transport] += transit.bytes
                 transit_ns[transit.transport] += transit.duration_ns
         if placement.replica is not None:
-            operation_keys = defaultdict(list)
-            for row in rank.operations:
-                if row.communicator and (operation := vendor_operation(row.operation)):
-                    operation_keys[(row.scope, row.communicator, row.kind, operation)].append(row.duration_ns)
+            operation_keys: dict[tuple[str | None, CollectiveCallIdentity], list[CollectiveMeasurement]] = defaultdict(list)
+            if observations is None:
+                windows = peer_windows if windows_by_rank is None else windows_by_rank[item.rank_id]
+                for row in rank.operations:
+                    identity = collective_call_identity(row.operation, row.kind, row.communicator, row.hccl_op_seq)
+                    if identity is not None and any(start <= row.start_ns and row.end_ns <= end for start, end in windows):
+                        operation_keys[(row.scope, identity)].append(row)
             replicas[placement.replica][item.rank_id] = operation_keys
         first = {}
         for operation in rank.operations:
@@ -1095,7 +1145,7 @@ def _communication_report(
             "operation_count": len(rank.operations), "operations_with_transit": measured,
             "comm_union_ns": rank.comm_union_ns, "exposed_comm_union_ns": rank.exposed_comm_union_ns,
             "overlap_fraction": (1 - rank.exposed_comm_union_ns / rank.comm_union_ns
-                                 if rank.comm_union_ns else None),
+                                 if rank.comm_union_ns and rank.exposed_comm_union_ns is not None else None),
             "transit_bytes_by_transport": dict(transport_bytes), "transit_ns_by_transport": dict(transit_ns),
             "wait_ns_sum": sum(row.wait_ns for row in rank.operations if row.wait_ns is not None)
             if any(row.wait_ns is not None for row in rank.operations) else None,
@@ -1103,33 +1153,40 @@ def _communication_report(
             "sampled_links": [asdict(link) for link in rank.links],
             "sources": [asdict(reference) for reference in rank.sources],
         }
+    peer_calls: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    if observations is not None:
+        for call in _extract_collective_groups_from_observations(observations):
+            placed_replicas = {placement_by_rank[row["rank_id"]].replica for row in call["ranks"]}
+            if len(placed_replicas) == 1:
+                replica_id, = placed_replicas
+                if replica_id is not None:
+                    peer_calls[replica_id].append(call)
     groups = []
     for replica, members in sorted(replicas.items()):
-        keys = list(members.values())
-        paired = set.intersection(*(set(table) for table in keys))
-        matched = Counter()
-        stragglers = {}
-        first_spread = {}
-        if len(members) > 1:
-            for key in keys[0]:
-                if key not in paired or any(len(table[key]) != 1 for table in keys):
-                    continue
-                kind = key[2]
-                matched[kind] += 1
-                durations = {rank: table[key][0] for rank, table in sorted(members.items())}
-                fastest, slowest = min(durations, key=durations.get), max(durations, key=durations.get)
-                if durations[fastest] <= 0:
-                    continue
-                ratio = durations[slowest] / durations[fastest]
-                spread = {
-                    "operation": key[3], "scope": key[0], "communicator": key[1],
-                    "fastest_rank": fastest, "slowest_rank": slowest,
-                    "duration_ns_by_rank": durations, "duration_ratio": ratio,
-                    "duration_spread_ns": durations[slowest] - durations[fastest],
-                }
-                first_spread.setdefault(kind, spread)
-                if kind not in stragglers or spread["duration_spread_ns"] > stragglers[kind]["duration_spread_ns"]:
-                    stragglers[kind] = spread
+        matched: Counter[CollectiveKind] = Counter()
+        stragglers: dict[CollectiveKind, dict] = {}
+        first_spread: dict[CollectiveKind, dict] = {}
+        candidates = _replica_peer_calls(members) if observations is None else peer_calls[replica]
+        for call in candidates:
+            kind = call["collective_op"]
+            matched[kind] += 1
+            durations = {
+                row["rank_id"]: row["end_ns"] - row["start_ns"]
+                for row in sorted(call["ranks"], key=lambda row: row["rank_id"])
+            }
+            fastest, slowest = min(durations, key=durations.__getitem__), max(durations, key=durations.__getitem__)
+            if durations[fastest] <= 0:
+                continue
+            spread = {
+                "operation": call["vendor_operation"], "scope": call.get("scope"), "communicator": call["communicator"],
+                "fastest_rank": fastest, "slowest_rank": slowest,
+                "duration_ns_by_rank": durations, "duration_ratio": durations[slowest] / durations[fastest],
+                "duration_spread_ns": durations[slowest] - durations[fastest],
+                **collective_entry_skew(call),
+            }
+            first_spread.setdefault(kind, spread)
+            if kind not in stragglers or spread["duration_spread_ns"] > stragglers[kind]["duration_spread_ns"]:
+                stragglers[kind] = spread
         groups.append({
             "replica": replica, "rank_ids": sorted(members), "participant_count": len(members),
             "matched_collective_counts": dict(matched) if len(members) > 1 else None,
@@ -1167,6 +1224,7 @@ def read_collective_readiness(
     max_rows: int = 5_000_000,
     jobs: int | None = None,
     precomputed_csv_comm: Mapping[str, CsvCommStreamFacts] | None = None,
+    observations: Sequence[Observation] | None = None,
 ) -> dict[str, Any]:
     """Return the public C7 readiness report for a captured bundle."""
     effective_timeout = max(0.1, float(timeout_s))
@@ -1206,6 +1264,8 @@ def read_collective_readiness(
         root, sources, calls, intervals, windows_by_rank, deadline, max_rows, rank_map, limitations,
         jobs=jobs,
         precomputed_csv_comm=precomputed_csv_comm,
+        peer_windows=intervals if windows is None else windows,
+        observations=observations,
     )
     ordered_limitations: list[str] = []
     if db_sources == 0:

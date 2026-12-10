@@ -177,12 +177,13 @@ def test_unique_leaf_discriminators_and_descriptor():
 
 def test_tensor_port_and_pd_cache_plane_keep_layout_and_scale_bytes():
     port = sim_ir.TensorPortContract(
-        "activation", "MXFP8", "mxfp8", (2, 32), (2, 32), 64, 64,
-        scales=sim_ir.ScalePlane("e8m0_block1x32", "e8m0", "", (2, 1), 2, 32), producer_op_id="norm", producer_port_name="quantized",
+        "activation", "MXFP8", sim_ir.DTypeCode.MXFP8, (2, 32), (2, 32), 64, 64,
+        scales=sim_ir.ScalePlane("e8m0_block1x32", sim_ir.DTypeCode.FP8_E8M0, "", (2, 1), 2, 32),
+        producer_op_id="norm", producer_port_name="quantized",
         quant_already_materialized=True, onchip_ub_resident=True,
     )
     transfer = sim_ir.CacheTransferContract(
-        "t1", "mla_latent", "prefill_to_decode", "bf16", "mxfp8", "PACKED_LATENT",
+        "t1", "mla_latent", "prefill_to_decode", sim_ir.DTypeCode.BF16, sim_ir.DTypeCode.MXFP8, "PACKED_LATENT",
         "C8_MXFP", (0,), (1,), ((0, 64), (64, 66)), port.payload_bytes,
         port.scale_bytes, 66, "RoCE", is_blocking_ttft=True, requires_cast_before_send=True,
     )

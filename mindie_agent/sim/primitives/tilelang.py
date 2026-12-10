@@ -44,7 +44,7 @@ TILELANG_ARCH_ALIASES: Mapping[str, str] = MappingProxyType({
     "ascend950dt_9581": "npu_arch_3510",
 })
 TILELANG_SEALED_ENVELOPE_SHA256: Mapping[str, str] = MappingProxyType({
-    "npu_arch_3510": "ca661bc524cd078e007a3521569f84fe289d429958e315632908ca6067a032ff",
+    "npu_arch_3510": "b56ea3f40aa95d97109d512c5c50734682f9bce320c4a9dd083c666d5f1542a8",
 })
 
 TILELANG_DMA_STAGE_SINGLE = 1

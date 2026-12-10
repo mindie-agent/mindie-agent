@@ -33,7 +33,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
 
-from mindie_agent.sim.catalog.companion_drafts import COMPANION_DRAFTS, CompanionDraft
+from mindie_agent.sim.catalog.companion_drafts import (
+    COMPANION_DRAFTS,
+    MLA_COMPANION_PROFILES,
+    CompanionDraft,
+)
 from mindie_agent.sim.catalog.draft import declare_native_auxiliary_plans, declared_draft_for_method
 from mindie_agent.sim.catalog.draft_spec import (
     MTP_SPECULATIVE_METHOD_ALIASES,
@@ -46,6 +50,7 @@ from mindie_agent.sim.catalog.draft_spec import (
     is_supported_speculative_method,
 )
 from mindie_agent.sim.catalog.kimi import kimi_dspark_for_checkpoint
+from mindie_agent.sim.ir.bindings import parse_dtype_code
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import (
@@ -60,7 +65,6 @@ from mindie_agent.sim.schema.model_types import (
     AuxiliarySpec,
     DFlashScorer,
     DraftSpec,
-    LayerSequence,
 )
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.stack import (
@@ -141,6 +145,7 @@ FULL_GRAPH_CUDAGRAPH_MODES = frozenset({"FULL", "FULL_DECODE_ONLY", "FULL_AND_PI
 MRV2_SEPARATE_ROUTINE_MODES = frozenset({"FULL_DECODE_ONLY", "FULL_AND_PIECEWISE"})
 KDA_DSPARK_ALLOWED_PD_CONNECTORS = frozenset({"MooncakeConnectorV2", "MooncakePullConnector"})
 KIMI_RECOVERSSM_SOURCE_REF = "vllm_ascend/models/kimi_k3/recoverssm_config.py"
+GDN_RECOVERSSM_SOURCE_REF = "vllm_ascend/models/qwen_gdn_recoverssm.py"
 RECOVER_SSM_ELIGIBLE_FAMILIES = frozenset({"kda", "gdn"})
 ALL_RECURRENT_ATTN_FAMILIES = frozenset({"kda", "gdn", "mamba", "mamba2"})
 
@@ -226,12 +231,23 @@ class ResolvedSpeculativeCompanion:
     alternatives: tuple[SpeculativeCompanion, ...]
     warnings: tuple[str, ...] = ()
     block_scorer: Slot[DFlashScorer] = EMPTY_SLOT
+    draft_geometry: Slot[CompanionDraft] = EMPTY_SLOT
+
+    @property
+    def scorer_variant(self) -> str:
+        return self.block_scorer.value.variant if self.block_scorer.present else ""
+
+    @property
+    def spec_method(self) -> str:
+        return "dflash2" if self.method == "dflash" and self.scorer_variant == "dflash2" else self.method
 
     def to_dict(self) -> JsonObject:
         return {
             "canonical_model": self.canonical_model,
             "hw_family": self.hw_family,
             "method": self.method,
+            "spec_method": self.spec_method,
+            "scorer_variant": self.scorer_variant,
             "draft_model": self.draft_model,
             "is_builtin": self.companion.is_builtin,
             "num_speculative_tokens": self.num_speculative_tokens,
@@ -351,6 +367,10 @@ _QWEN3_8B_EAGLE3 = "RedHatAI/Qwen3-8B-speculator.eagle3"
 _QWEN35_27B_DFLASH = "z-lab/Qwen3.5-27B-DFlash"
 _QWEN3_STANDALONE_DRAFT = "Qwen/Qwen3-0.6B"
 _DFLASH2_ARCH = "DFlash2DraftModel"
+_KIMI_SWA_DRAFT = "Inferact/Kimi-K3.1-Pro-DSpark"
+_KIMI_MLA_PREVIEW = "Inferact/Kimi-K3.1-Pro-DSpark-preview"
+_KIMI_SWA_MAX_K = 7
+_QWEN36_DFLASH = "rainney/AEON-DFlash-Qwen3.6-35B-A3B"
 
 # Published Hugging Face config.json geometry. EAGLE3's LM head uses draft_vocab_size.
 _COMPANION_DRAFT_GEOMETRY = {
@@ -360,18 +380,20 @@ _COMPANION_DRAFT_GEOMETRY = {
     ),
     _QWEN35_27B_DFLASH.casefold(): CompanionDraft(
         "dflash", 6, 5120, 17408, 32, 8, 128, 248320, 262144,
-        (1, 10, 18, 27, 35, 44, 52, 61), 4096, 16, False,
+        (1, 10, 18, 27, 35, 44, 52, 61), 4096, 16, False, full_attention_layers=(5,),
     ),
 }
 
 _BASE_SPECULATIVE_COMPANIONS: dict[str, tuple[SpeculativeCompanion, ...]] = {
     "kimi-k3.1": (
-        _c("kimi-k3.1", "dspark", "Eco-Tech/Kimi-K3-DSpark-MLA-NPU", DEFAULT_DSPARK_K,
+        _c("kimi-k3.1", "dspark", _KIMI_MLA_PREVIEW, DEFAULT_DSPARK_K,
            k_min=DSPARK_MIN_K, k_max=DSPARK_LONG_K, draft_tp_policy="match_target",
            draft_kv_on_fp8="bfloat16", sample_method="greedy", pd_match=True, draft_uses_mla=True,
-           hw_overrides=(("a3", "Eco-Tech/Kimi-K3-DSpark-MLA-NPU"), ("a5", "Eco-Tech/Kimi-K3-DSpark-MLA-NPU")),
            doc="tutorials/models/Kimi-K3.1-Pro.md",
-           notes="DSpark external draft; draft_tensor_parallel_size must equal target TP"),
+           notes="Kimi-K3.1-Pro DSpark MLA companion (H=96, markov_rank=512); draft TP matches target TP"),
+        _c("kimi-k3.1", "dspark", _KIMI_SWA_DRAFT, DEFAULT_DSPARK_K,
+           k_min=DSPARK_MIN_K, k_max=_KIMI_SWA_MAX_K, draft_tp_policy="match_target", primary=False,
+           draft_kv_on_fp8="bfloat16", sample_method="greedy", pd_match=True, doc=_DOC_SD),
         _c("kimi-k3.1", "dspark", "Inferact/Kimi-K3-DSpark-Block5", DEFAULT_DSPARK_K,
            k_min=DSPARK_MIN_K, k_max=DSPARK_LONG_K, draft_tp_policy="match_target",
            draft_kv_on_fp8="bfloat16", sample_method="greedy", pd_match=True, primary=False,
@@ -532,12 +554,19 @@ def _build_speculative_companions() -> dict[str, tuple[SpeculativeCompanion, ...
            k_max=DFLASH_MAX_K, no_prefix_cache=True, pd_match=True, primary=False,
            draft_arch="DFlashDraftModel", doc=_DOC_SD),
     )
+    reg["qwen3.6-35b-a3b"] += (
+        _c("qwen3.6-35b-a3b", "dflash", _QWEN36_DFLASH, DFLASH_DEFAULT_K, k_max=DFLASH_MAX_K,
+           no_prefix_cache=True, pd_match=True, primary=False, draft_arch="DFlashDraftModel", doc=_DOC_SD),
+        _c("qwen3.6-35b-a3b", "dflash", "z-lab/Qwen3.6-35B-A3B-DFlash", DFLASH_DEFAULT_K, k_max=DFLASH_MAX_K,
+           no_prefix_cache=True, pd_match=True, primary=False, draft_arch="DFlashDraftModel", doc=_DOC_SD),
+    )
     for model_key in ("deepseek-v4-flash-0731", "deepseek-v4-pro-0813", "deepseek-v4.1-flash", "deepseek-v4-10t"):
         reg[model_key] = (
             _c(model_key, "dspark", "", DEFAULT_DSPARK_K, is_builtin=True,
-               k_min=DEFAULT_DSPARK_K, k_max=DSPARK_LONG_K, pd_match=True,
+               k_min=DEFAULT_DSPARK_K, k_max=DSPARK_LONG_K, draft_kv_on_fp8="bfloat16", pd_match=True,
                doc="tutorials/models/DeepSeek-V4-Pro.md",
-               notes="Built-in DSpark checkpoint; P and D must share num_speculative_tokens"),
+               notes="Built-in DSpark checkpoint; P and D must share num_speculative_tokens; "
+                     "keep draft kv_cache_dtype=bfloat16 when target KV is fp8"),
             _c(model_key, "mtp", "", DEFAULT_MTP_K, is_builtin=True,
                k_min=1, k_max=DEFAULT_MTP_K, primary=False,
                doc="tutorials/models/DeepSeek-V4-Pro.md"),
@@ -650,7 +679,7 @@ def draft_invocation_count_for_method(method: str, proposal_count: int) -> int:
     norm = str(method or "").strip().lower()
     if not norm or norm in ZERO_NEURAL_DRAFT_METHODS:
         return 0
-    if norm in NONCAUSAL_BLOCK_DRAFT_METHODS:
+    if norm in NONCAUSAL_BLOCK_DRAFT_METHODS or norm == "dflash2":
         return 1
     return k
 
@@ -1061,23 +1090,29 @@ def _validate_kda_dspark_recover_ssm(
 
 
 def _validate_gdn_recover_ssm(
+    model: ModelSpec,
     *,
-    track: StackTrack,
     parallel: ParallelSpec,
     enable_prefix_caching: bool,
     mamba_cache_mode: str,
-    active_bindings: Sequence[ManifestBinding],
-) -> tuple[str, str, str]:
-    binding_ok = track in {"proposed", "target"} or any(binding.mechanism_id == "recoverssm_gdn" for binding in active_bindings)
-    if not binding_ok:
-        return "gdn_recoverssm_runtime_wiring_requires_pr_22045", "shipping", "vllm-project/vllm-ascend#22045"
+) -> str:
     expected = _expected_mamba_cache_mode(enable_prefix_caching)
     if mamba_cache_mode != expected:
-        return f"mamba_cache_mode_mismatch:{mamba_cache_mode}!=expected_{expected}", "proposed_pr", "vllm-project/vllm-ascend#22045"
-    eff_dcp = parallel.dcp
-    if int(parallel.pp) != 1 or eff_dcp != 1 or int(parallel.pcp) != 1:
-        return f"gdn_recoverssm_requires_pp1_dcp1_pcp1:pp={parallel.pp}:dcp={eff_dcp}:pcp={parallel.pcp}", "proposed_pr", "vllm-project/vllm-ascend#22045"
-    return "", "proposed_pr", "vllm-project/vllm-ascend#22045"
+        return f"mamba_cache_mode_mismatch:{mamba_cache_mode}!=expected_{expected}"
+    if (parallel.pp, parallel.dcp, parallel.pcp) != (1, 1, 1):
+        return f"gdn_recoverssm_requires_pp1_dcp1_pcp1:pp={parallel.pp}:dcp={parallel.dcp}:pcp={parallel.pcp}"
+    if model.activation_dtype != "bf16":
+        return "gdn_recoverssm_requires_bf16_activations"
+    for layer in model.layer_plans:
+        if layer.attention != "gdn":
+            continue
+        if layer.conv_state_dtype != "bf16" or layer.recurrent_state_dtype not in {"bf16", "fp32"}:
+            return f"gdn_recoverssm_requires_bf16_conv_and_bf16_or_fp32_ssm:layer={layer.index}"
+        keys = layer.linear_key_heads or layer.linear_heads
+        values = layer.linear_value_heads or layer.linear_heads
+        if keys < 1 or values < 1 or values % keys or keys % parallel.tp or values % parallel.tp:
+            return f"gdn_recoverssm_requires_integral_gqa_tp:layer={layer.index}:keys={keys}:values={values}:tp={parallel.tp}"
+    return ""
 
 
 def validate_recover_ssm_eligibility(
@@ -1176,18 +1211,20 @@ def validate_recover_ssm_eligibility(
         if reason:
             raise ModelingError(f"recover_ssm_topology_ineligible:{reason}")
         return RecoverSsmEligibility(True, True, policy_kind, kda_owners, gdn_owners, readiness=readiness, source_ref=ref)
-    reason, readiness, ref = _validate_gdn_recover_ssm(
-        track=track, parallel=parallel, enable_prefix_caching=enable_prefix_caching,
-        mamba_cache_mode=eff_cache_mode, active_bindings=active_bindings,
+    reason = _validate_gdn_recover_ssm(
+        model, parallel=parallel, enable_prefix_caching=enable_prefix_caching,
+        mamba_cache_mode=eff_cache_mode,
     )
     if reason:
         if explicit:
             raise ModelingError(f"recover_ssm_topology_ineligible:{reason}")
         return RecoverSsmEligibility(
             False, False, policy_kind, kda_owners, gdn_owners,
-            readiness=readiness, source_ref=ref, rejection_reason=reason,
+            readiness="shipping", source_ref=GDN_RECOVERSSM_SOURCE_REF, rejection_reason=reason,
         )
-    return RecoverSsmEligibility(True, explicit, policy_kind, kda_owners, gdn_owners, readiness=readiness, source_ref=ref)
+    return RecoverSsmEligibility(
+        True, explicit, policy_kind, kda_owners, gdn_owners, readiness="shipping", source_ref=GDN_RECOVERSSM_SOURCE_REF,
+    )
 
 
 def resolve_recover_ssm_policy(
@@ -1208,20 +1245,17 @@ def resolve_recover_ssm_policy(
     """Resolve upstream RecoverSSM policy through the single structural eligibility validator."""
     kda_owners = tuple(p.index for p in model.layer_plans if str(p.attention).lower() == "kda")
     gdn_owners = tuple(p.index for p in model.layer_plans if str(p.attention).lower() == "gdn")
-    if kda_owners and gdn_owners:
-        raise ModelingError("recover_ssm_mixed_kda_gdn_unsupported")
-    fam_kind = "kda" if kda_owners else ("gdn" if gdn_owners else "none")
-    owners = kda_owners if kda_owners else gdn_owners
-    method = str(spec_method or "").strip().lower()
-    no_spec_active = max(0, int(proposal_count)) <= 0 and method in {"", "none"}
-    if (not opt_in_replayssm and (max(0, int(proposal_count)) <= 0 or not owners)) or (
-        no_spec_active and not (raw_eager or track == "eager" or stochastic_rounding)
-    ):
+    if int(proposal_count) <= 0 or (not opt_in_replayssm and not (kda_owners or gdn_owners)):
         return RecoverSsmPolicy(
             enabled=False, kind="none", readiness="shipping", source_ref="",
             owner_count=0, batched_kernel_launches=0,
             reason="no_speculative_recurrent_state_recovery_required",
         )
+    if kda_owners and gdn_owners:
+        raise ModelingError("recover_ssm_mixed_kda_gdn_unsupported")
+    fam_kind = "kda" if kda_owners else ("gdn" if gdn_owners else "none")
+    owners = kda_owners if kda_owners else gdn_owners
+    method = str(spec_method or "").strip().lower()
     recover_arg = Slot.of(True) if opt_in_replayssm else EMPTY_SLOT
     elig = validate_recover_ssm_eligibility(
         model, recover_ssm_arg=recover_arg, track=track, parallel=parallel,
@@ -1250,7 +1284,7 @@ def resolve_recover_ssm_policy(
     elif elig.policy_kind == "kda_opt_in":
         ok_reason = "kda_opt_in_use_replayssm_pp1_dcp1"
     else:
-        ok_reason = f"gdn_recoverssm_enabled_on_{track}:pr_22045"
+        ok_reason = f"gdn_recoverssm_enabled_on_{track}"
     return RecoverSsmPolicy(
         enabled=True, kind=fam_kind, readiness=elig.readiness,
         source_ref=elig.source_ref, owner_count=len(owners),
@@ -1331,13 +1365,13 @@ _DRAFT_CONFIG_MAX_BYTES = 262144
 _LILICORR_ARCH = "LiLiCorrDraftModel"
 
 
-def _read_local_draft_architectures(explicit_draft: str) -> tuple[str, ...]:
+def _read_local_draft_config(explicit_draft: str) -> JsonObject:
     if not explicit_draft:
-        return ()
+        return {}
     path = Path(explicit_draft)
     cfg_path = path / "config.json" if path.is_dir() else (path if path.is_file() and path.name == "config.json" else None)
     if cfg_path is None or not cfg_path.is_file():
-        return ()
+        return {}
     try:
         if cfg_path.stat().st_size > _DRAFT_CONFIG_MAX_BYTES:
             raise ModelingError(f"draft_config_size_exceeds_metadata_limit:{cfg_path}")
@@ -1348,10 +1382,7 @@ def _read_local_draft_architectures(explicit_draft: str) -> tuple[str, ...]:
         raise ModelingError(f"draft_config_unreadable:{cfg_path}:{type(exc).__name__}") from exc
     if not isinstance(data, dict):
         raise ModelingError(f"draft_config_requires_object:{cfg_path}")
-    raw_archs = data.get("architectures")
-    if isinstance(raw_archs, list):
-        return tuple(str(a).strip() for a in raw_archs if str(a).strip())
-    return ()
+    return data
 
 
 def _match_companion_by_draft(
@@ -1360,19 +1391,22 @@ def _match_companion_by_draft(
     hw: str,
     draft_archs: Sequence[str] = (),
 ) -> Slot[SpeculativeCompanion]:
-    arch_set = {str(a).strip() for a in draft_archs if str(a).strip()}
-    if arch_set:
-        for cand in candidates:
-            if cand.draft_architecture and cand.draft_architecture in arch_set:
-                return Slot.of(cand)
-    draft_low = explicit_draft.strip().lower()
-    if not draft_low:
-        return EMPTY_SLOT
+    draft_low = explicit_draft.strip().casefold()
+    if draft_low:
+        match = next((cand for cand in candidates if draft_low in {
+            cand.draft_model.casefold(), cand.draft_model_for_hw(hw).casefold(),
+        }), None)
+        if match is not None:
+            return Slot.of(match)
+        if "/" not in draft_low:
+            match = next((cand for cand in candidates
+                          if cand.draft_model.casefold().rsplit("/", 1)[-1] == draft_low), None)
+            if match is not None:
+                return Slot.of(match)
+    arch_set = {arch.strip() for arch in draft_archs}
     for cand in candidates:
-        for repo in (cand.draft_model, cand.draft_model_for_hw(hw)):
-            repo_low = repo.strip().lower()
-            if repo_low and repo_low == draft_low:
-                return Slot.of(cand)
+        if cand.draft_architecture and cand.draft_architecture in arch_set:
+            return Slot.of(cand)
     return EMPTY_SLOT
 
 
@@ -1459,7 +1493,7 @@ def _select_speculative_companion(
         if req_m in {"eagle", "eagle3"} and isinstance(model, ModelSpec):
             declared = declared_draft_for_method(model, req_m)
             if declared.present:
-                checkpoint = _model_label(declared.value.source, "checkpoint_repo")
+                checkpoint = declared.value.checkpoint_repo
                 if checkpoint:
                     return _c(key or model_id, req_m, checkpoint, EAGLE3_DEFAULT_K,
                               draft_tp_policy="match_target"), True
@@ -1477,7 +1511,7 @@ def _select_speculative_companion(
                 _c(
                     key or str(model_id), req_m, "",
                     num_speculative_tokens.value_or(DEFAULT_DSPARK_K),
-                    is_builtin=True, pd_match=True,
+                    is_builtin=True, draft_kv_on_fp8="bfloat16", pd_match=True,
                 ),
                 False,
             )
@@ -1490,7 +1524,7 @@ def _select_speculative_companion(
             _c(
                 key or str(model_id), "dspark", "",
                 num_speculative_tokens.value_or(DEFAULT_DSPARK_K),
-                is_builtin=True, pd_match=True,
+                is_builtin=True, draft_kv_on_fp8="bfloat16", pd_match=True,
             ),
             False,
         )
@@ -1577,7 +1611,9 @@ def resolve_speculative_companion(
     companions = list_speculative_companions(key)
     warnings: list[str] = []
     explicit_draft = draft_model.value_or("").strip()
-    draft_archs: list[str] = list(_read_local_draft_architectures(explicit_draft))
+    local_config = _read_local_draft_config(explicit_draft)
+    raw_archs = local_config.get("architectures")
+    draft_archs = [str(arch).strip() for arch in raw_archs] if isinstance(raw_archs, list) else []
     if draft_architecture.present and draft_architecture.value.strip():
         draft_archs.insert(0, draft_architecture.value.strip())
     selected, matched_companion_exact = _select_speculative_companion(
@@ -1585,6 +1621,22 @@ def resolve_speculative_companion(
         model=model, method=method, num_speculative_tokens=num_speculative_tokens,
         explicit_draft=explicit_draft, draft_archs=draft_archs,
     )
+    selector = Slot.of(explicit_draft) if explicit_draft else EMPTY_SLOT
+    if explicit_draft and "/" not in explicit_draft and (
+        selected.draft_model.casefold().rsplit("/", 1)[-1] == explicit_draft.casefold()
+    ):
+        selector = Slot.of(selected.draft_model_for_hw(hw))
+    draft_geometry = _COMPANION_DRAFT_GEOMETRY.get(selector.value_or(selected.draft_model_for_hw(hw)).casefold())
+    if local_config and (
+        "transformer_layer_config" in local_config or "DFlashDraftModel" in draft_archs
+        or _DFLASH2_ARCH in draft_archs
+    ):
+        draft_geometry = CompanionDraft.from_checkpoint_config(local_config)
+    if method.value_or("").strip().lower() == "dflash2" and (
+        draft_geometry is None or not draft_geometry.scorer.present
+        or draft_geometry.scorer.value.variant != "dflash2"
+    ):
+        raise ModelingError("draft_structure_required_for_speculative_method:dflash2")
     if num_speculative_tokens.present:
         eff_k = validate_fia_speculative_tokens(_require_int_spec_k(num_speculative_tokens.value))
         if (
@@ -1602,8 +1654,8 @@ def resolve_speculative_companion(
             warnings.append(clamp_warn.value)
     resolved_draft, draft_tp, draft_kv, spec_cfg = _build_speculative_config(
         selected, hw=hw, tp=tp, eff_k=eff_k,
-        target_kv_dtype=target_kv_dtype, draft_model=draft_model,
-        dspark_c8_mla=dspark_c8_mla,
+        target_kv_dtype=target_kv_dtype, draft_model=selector,
+        dspark_c8_mla=dspark_c8_mla and (draft_geometry is None or draft_geometry.architecture != "swa"),
     )
     if hw == "a2" and is_hybrid_recurrent_model(model) and (eff_k + 1) >= A2_GDN_STRIDED_RECURRENT_MIN_VERIFY_TOKENS:
         warnings.append(
@@ -1611,7 +1663,6 @@ def resolve_speculative_companion(
             "A2 BF16 GDN >= 9 verify tokens uses strided Triton recurrent update"
         )
     alts = tuple(c for c in companions if c != selected)
-    draft_geometry = _COMPANION_DRAFT_GEOMETRY.get(resolved_draft.casefold())
     return ResolvedSpeculativeCompanion(
         canonical_model=key, hw_family=hw, companion=selected,
         method=selected.method, draft_model=resolved_draft,
@@ -1619,7 +1670,24 @@ def resolve_speculative_companion(
         draft_kv_cache_dtype=draft_kv, speculative_config=spec_cfg,
         alternatives=alts, warnings=tuple(warnings),
         block_scorer=draft_geometry.scorer if draft_geometry is not None else EMPTY_SLOT,
+        draft_geometry=Slot.of(draft_geometry) if draft_geometry is not None else EMPTY_SLOT,
     )
+
+
+def _apply_builtin_draft_kv_dtype(
+    model: ModelSpec, resolved: ResolvedSpeculativeCompanion,
+) -> ModelSpec:
+    if not resolved.draft_kv_cache_dtype or not model.auxiliary.present:
+        return model
+    aux = model.auxiliary.value
+    is_block = resolved.method in NONCAUSAL_BLOCK_DRAFT_METHODS
+    slot = aux.dspark if is_block else aux.mtp
+    if not slot.present or slot.value.kv_dtype:
+        return model
+    normalized_kv = parse_dtype_code(resolved.draft_kv_cache_dtype).value
+    updated = Slot.of(replace(slot.value, kv_dtype=normalized_kv))
+    new_aux = replace(aux, dspark=updated) if is_block else replace(aux, mtp=updated)
+    return replace(model, auxiliary=Slot.of(new_aux))
 
 
 def attach_speculative_companion(
@@ -1627,15 +1695,14 @@ def attach_speculative_companion(
 ) -> ModelSpec:
     """Attach the selected external checkpoint in its serial or block draft slot."""
     if resolved.companion.is_builtin or not resolved.draft_model:
-        return declare_native_auxiliary_plans(model)
-    geometry = _COMPANION_DRAFT_GEOMETRY.get(resolved.draft_model.casefold())
+        return declare_native_auxiliary_plans(_apply_builtin_draft_kv_dtype(model, resolved))
+    geometry = (
+        resolved.draft_geometry.value if resolved.draft_geometry.present
+        else _COMPANION_DRAFT_GEOMETRY.get(resolved.draft_model.casefold())
+    )
     draft_slot: Slot[DraftSpec] = EMPTY_SLOT
     if geometry is not None:
         draft = geometry.bind(model, resolved.draft_model)
-        if resolved.draft_model.casefold() == _QWEN35_27B_DFLASH.casefold():
-            # The checkpoint declares full attention for its final decoder layer.
-            plans = draft.layer_plans
-            draft = replace(draft, layer_plans=LayerSequence((*plans[:-1], replace(plans[-1], window=0))))
         draft_slot = Slot.of(draft)
     elif resolved.method == "draft_model" and resolved.draft_model.casefold() == _QWEN3_STANDALONE_DRAFT.casefold():
         from mindie_agent.sim.model_catalog import qwen3_standalone_draft
@@ -1647,13 +1714,19 @@ def attach_speculative_companion(
         )
         if companion.present and companion.value.draft_uses_mla:
             draft_slot = kimi_dspark_for_checkpoint(model, resolved.draft_model)
+            if draft_slot.present:
+                bound = replace(draft_slot.value, checkpoint_repo=resolved.draft_model)
+                profile = MLA_COMPANION_PROFILES.get(resolved.draft_model.casefold())
+                draft_slot = Slot.of(profile.bind(bound, model) if profile is not None else bound)
         if not draft_slot.present:
             declared = declared_draft_for_method(model, resolved.method)
-            if declared.present and _model_label(declared.value.source, "checkpoint_repo") == resolved.draft_model:
+            if declared.present and declared.value.checkpoint_repo == resolved.draft_model:
                 draft_slot = declared
     if not draft_slot.present:
         return model
     draft = draft_slot.value
+    if resolved.draft_kv_cache_dtype:
+        draft = replace(draft, kv_dtype=parse_dtype_code(resolved.draft_kv_cache_dtype).value)
     if not draft_compatible_with_spec_method(draft, resolved.method):
         raise ModelingError(f"draft_structure_incompatible_with_speculative_method:{resolved.method}")
     aux = (model.auxiliary.value if model.auxiliary.present else None) or AuxiliarySpec()
@@ -1703,6 +1776,7 @@ def _default_companion_target(model: ModelSpec, method: str) -> str:
 
 def attach_default_speculative_companion(
     model: ModelSpec, method: str, *, hw_family: str, tp: int, proposals: int,
+    draft_model: Slot[str] = EMPTY_SLOT,
 ) -> ModelSpec:
     """Attach a registered default when the target has no compatible draft."""
     aux = model.auxiliary.value if model.auxiliary.present else None
@@ -1711,22 +1785,65 @@ def attach_default_speculative_companion(
         if aux.standalone_draft:
             return model
         existing = aux.dspark if method == "dflash2" else declared_draft_for_method(model, runtime_method)
-        if existing.present:
+        if existing.present and not draft_model.present:
             if method != "dflash2":
-                return model
-            scorer = existing.value.block_scorer
-            if scorer.present and scorer.value.variant == "dflash2":
-                return model
-        if runtime_method in {"eagle", "eagle3", "draft_model"} and aux.mtp.present and aux.mtp.value.kind != "mtp":
+                target_key = _default_companion_target(model, method)
+                primary_companion = next(
+                    (c for c in list_speculative_companions(target_key) if c.method == method and c.is_primary),
+                    None,
+                )
+                primary_profiled = (
+                    primary_companion is not None
+                    and (
+                        primary_companion.draft_model.casefold() in MLA_COMPANION_PROFILES
+                        or primary_companion.draft_model.casefold() in _COMPANION_DRAFT_GEOMETRY
+                    )
+                )
+                if existing.value.checkpoint_repo or not primary_profiled:
+                    if (
+                        not existing.value.checkpoint_repo
+                        and not existing.value.kv_dtype
+                        and model.quant.present
+                        and (
+                            (
+                                primary_companion is not None
+                                and primary_companion.is_builtin
+                                and bool(primary_companion.draft_kv_dtype_on_fp8_target)
+                            )
+                            or (
+                                runtime_method in NONCAUSAL_BLOCK_DRAFT_METHODS
+                                and _model_has_builtin_draft(model, "dspark")
+                            )
+                        )
+                    ):
+                        resolved_existing = resolve_speculative_companion(
+                            target_key, method=Slot.of(method), hw_family=hw_family, target_tp=tp,
+                            target_kv_dtype=model.quant.value.kv_dtype,
+                            num_speculative_tokens=Slot.of(proposals),
+                            model_spec=Slot.of(model),
+                        )
+                        return attach_speculative_companion(model, resolved_existing)
+                    return model
+            else:
+                scorer = existing.value.block_scorer
+                if scorer.present and scorer.value.variant == "dflash2":
+                    return model
+        if (not draft_model.present and runtime_method in {"eagle", "eagle3", "draft_model"}
+                and aux.mtp.present and aux.mtp.value.kind != "mtp"):
             return model
     target = _default_companion_target(model, method)
-    if method != "dflash2" and not any(c.method == method for c in list_speculative_companions(target)):
+    if (not draft_model.present and method != "dflash2"
+            and not any(c.method == method for c in list_speculative_companions(target))):
         return model
     resolved = resolve_speculative_companion(
         target, method=Slot.of(method), hw_family=hw_family, target_tp=tp,
-        target_kv_dtype=model.quant.value.kv_dtype, num_speculative_tokens=Slot.of(proposals), model_spec=Slot.of(model),
+        target_kv_dtype=model.quant.value.kv_dtype, num_speculative_tokens=Slot.of(proposals),
+        model_spec=Slot.of(model), draft_model=draft_model,
     )
-    return attach_speculative_companion(model, resolved)
+    attached = attach_speculative_companion(model, resolved)
+    if draft_model.present and attached is model and not resolved.companion.is_builtin:
+        raise ModelingError(f"draft_structure_required_for_speculative_method:{resolved.spec_method}")
+    return attached
 
 
 def _collective_and_isa_guidance(hw_family: str, *, tp: int, ep: int, pp: int) -> tuple[str, str]:

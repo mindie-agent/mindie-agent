@@ -79,7 +79,7 @@ def saved_case(tmp_path):
 @pytest.mark.parametrize("view", ["step", "operators", "graph", "efficiency"])
 def test_prediction_views_use_the_saved_profile_step(capsys, saved_case, view):
     path, _, _, _ = saved_case
-    assert main(["sim", "predict", "step", str(path), "--view", view]) == 0
+    assert main(["sim", "predict", "step", str(path), "--admission-mode", "uncertified_structural_probe", "--view", view]) == 0
     receipt = json.loads(capsys.readouterr().out)["step_request"]
     assert receipt["selection_basis"] == "observed_window"
     assert receipt["step_id"] == "prefill"
@@ -95,7 +95,7 @@ def test_multiple_profile_steps_require_selector(capsys, saved_case):
     path.write_text(json.dumps(case), encoding="utf-8")
     assert main(["sim", "predict-step", str(path), "--json"]) == 2
     assert "--step-id" in json.loads(capsys.readouterr().out)["message"]
-    assert main(["sim", "predict-step", str(path), "--step-id", "decode"]) == 0
+    assert main(["sim", "predict-step", str(path), "--admission-mode", "uncertified_structural_probe", "--step-id", "decode"]) == 0
     assert json.loads(capsys.readouterr().out)["request"]["context"] == 32
     del case["runtime"]["metadata"]["profile_step"]
     path.write_text(json.dumps(case), encoding="utf-8")
@@ -149,7 +149,13 @@ def test_screen_contract(capsys, tmp_path):
                  "input_len": 32, "output_len": 4}
     source = tmp_path / "candidates.json"
     source.write_text(json.dumps([candidate]), encoding="utf-8")
-    assert main(["sim", "screen", "--input-file", str(source)]) == 0
+    argv = ["sim", "screen", "--input-file", str(source)]
+    assert main(argv) == 0
+    strict, = json.loads(capsys.readouterr().out)["candidates"]
+    assert strict["status"] == "pending"
+    assert "five_tuple_not_certified" in strict["infra_error_reason"]
+
+    assert main([*argv, "--admission-mode", "uncertified_structural_probe"]) == 0
     screen = json.loads(capsys.readouterr().out)
     assert screen["schema_version"] == "sim-screen-result/1"
     assert screen["candidates"][0]["candidate_id"] == "tiny"
@@ -211,6 +217,7 @@ def test_quickstart_commands_run_as_printed(capsys, tmp_path, format):
         ("MINDIE_SIM_JOBS", "1"), ("MINDIE_DFX_HEARTBEAT", "0"),
     )
     for block in blocks:
+        assert "--admission-mode uncertified_structural_probe" in block
         result = run_owned(ProcessSpec(("sh", "-eu", "-c", block), Deadline.from_timeout(110),
                                       cwd=tmp_path, env_overrides=env))
         assert result.exit_code == 0, (block, result.stdout, result.stderr)

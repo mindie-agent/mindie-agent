@@ -28,11 +28,21 @@ from mindie_agent.sim.catalog.attention_common import comm_op
 from mindie_agent.sim.catalog.context_parallel import pcp_rank_chunk_ranges, split_pcp_pairs
 from mindie_agent.sim.catalog.media import lower_media
 from mindie_agent.sim.catalog.ops import barrier_op, vector_op
+from mindie_agent.sim.catalog.parameter_obligations import native_layer_id
 from mindie_agent.sim.catalog.projection_roles import tag_parameter_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, domain_id_text
+from mindie_agent.sim.ir.bindings import (
+    DTypeCode,
+    NodeId,
+    PortName,
+    domain_id_text,
+    parse_dtype_code,
+    state_input_node_id,
+)
+from mindie_agent.sim.ir.cache_abi import CacheStateABI
 from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
 from mindie_agent.sim.ir.leaf_specs import (
+    KDA_COMMIT_PLAN_OPS_PER_REQUEST,
     CausalConvParams,
     GdnParams,
     KdaParams,
@@ -54,9 +64,10 @@ from mindie_agent.sim.ir.op_execution_contracts import (
 )
 from mindie_agent.sim.ir.op_extended_contracts import (
     KernelExecutionDeclarations,
+    MatrixExecutionDeclaration,
     RewriteExecutionDeclaration,
 )
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
 from mindie_agent.sim.model_catalog import normalize_model
 from mindie_agent.sim.prediction.frontend import recurrent_builders as recurrent
 from mindie_agent.sim.prediction.frontend.body import (
@@ -66,8 +77,20 @@ from mindie_agent.sim.prediction.frontend.body import (
     _strip_recover_intents,
     _verify_query_len,
 )
-from mindie_agent.sim.prediction.frontend.collective_builders import vocab_embedding
+from mindie_agent.sim.prediction.frontend.collective_builders import (
+    vocab_embedding,
+    vocab_local_rows,
+    vocab_mask_embedding,
+)
 from mindie_agent.sim.prediction.frontend.context_parallel_builders import pcp_uniform_peer_rows
+from mindie_agent.sim.prediction.frontend.draft_builders import (
+    expand_markov_sampling_op_groups,
+    rewrite_mla_draft_body_prolog,
+)
+from mindie_agent.sim.prediction.frontend.draft_gqa_builders import (
+    emit_dspark_aux_attnres_taps,
+    strip_gqa_draft_sequence_parallel,
+)
 from mindie_agent.sim.prediction.frontend.features import (
     _ENV_FEATURES,
     _ENV_MACHINE,
@@ -79,6 +102,10 @@ from mindie_agent.sim.prediction.frontend.features import (
     SERVICE_FAMILIES,
     FeatureConfig,
     mark_analytical_runtime,
+)
+from mindie_agent.sim.prediction.frontend.mla_cache_builders import (
+    paired_mla_pool_operands,
+    paired_mla_pool_writer,
 )
 from mindie_agent.sim.prediction.frontend.ports import ModelProgram, _ports_for_work
 from mindie_agent.sim.prediction.graph import annotate_geometry
@@ -95,8 +122,9 @@ from mindie_agent.sim.prediction.operators.recurrent.leaf import (
     async_recover_ssm_commit_enabled,
     is_recover_ssm_intent,
     is_recover_ssm_verify_view,
-    recover_ssm_enabled,
 )
+from mindie_agent.sim.prediction.program.implementation_audit import add_input_ports
+from mindie_agent.sim.prediction.projections import bind_gdn_projection_quant
 from mindie_agent.sim.prediction.sharding.local_tp import vocab_tp_width
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
@@ -111,6 +139,7 @@ from mindie_agent.sim.schema.operators import (
     OpSpec,
     declared_control_order,
 )
+from mindie_agent.sim.schema.parallel import right_padded_sequence_parallel
 from mindie_agent.sim.schema.workload import (
     IterationPlan,
     RequestView,
@@ -119,6 +148,7 @@ from mindie_agent.sim.schema.workload import (
 )
 
 if TYPE_CHECKING:
+    from mindie_agent.sim.prediction.execution.rank_ledger import RankLedger
     from mindie_agent.sim.prediction.graph import GraphPolicy
     from mindie_agent.sim.schema.model_types import LayerPlan
     from mindie_agent.sim.schema.parallel import ParallelSpec
@@ -202,6 +232,28 @@ def _runtime_fields(runtime: Software | None) -> JsonObject:
     return {key: value for key, value in runtime.metadata or ()}
 
 
+def _recover_ssm_active(runtime: Software | None) -> bool:
+    if runtime is None:
+        return False
+    if runtime.recover_ssm:
+        return True
+    return (
+        runtime.engine_feature_essence.present
+        and runtime.engine_feature_essence.value.speculative.recover_recurrent_state_enabled
+    )
+
+
+def _async_recover_ssm_commit(runtime: Software | None) -> bool:
+    if runtime is None:
+        return False
+    if (
+        runtime.engine_feature_essence.present
+        and runtime.engine_feature_essence.value.speculative.cube_speculative_verify
+    ):
+        return True
+    return async_recover_ssm_commit_enabled(runtime.metadata)
+
+
 def _ordered_unique(values: Iterable[str]) -> tuple[str, ...]:
     unique: dict[str, None] = dict.fromkeys(values)
     return tuple(unique)
@@ -216,6 +268,12 @@ def _metadata_int(value: JsonValue) -> int:
 
 
 def _spec_method(runtime: Software | None) -> str:
+    if runtime is not None and runtime.engine_feature_essence.present:
+        spec_policy = runtime.engine_feature_essence.value.speculative
+        if spec_policy.method != "none":
+            return spec_policy.method
+        if spec_policy.draft_mode:
+            return spec_policy.draft_mode
     rt_fields = _runtime_fields(runtime)
     raw = rt_fields.get("spec_method") or rt_fields.get("draft_mode") or ""
     return str(raw).strip().lower()
@@ -246,6 +304,11 @@ def _resolve_semantic_context(
     is_dit = (
         eff_stack == "diffusion-native"
         or domain == "diffusion"
+        or (
+            runtime is not None
+            and runtime.engine_feature_essence.present
+            and runtime.engine_feature_essence.value.diffusion.enabled
+        )
         or (isinstance(model, _ModelWithDitConfig) and bool(model.dit_config))
         or bool(declared_field(entries, "dit_config").value_or(False))
         or (isinstance(model, _ModelWithFamily)
@@ -352,33 +415,38 @@ def _is_view_eos(view: RequestView, output_tokens_by_req: dict[str, int]) -> boo
 
 
 def _configured_spec_k(runtime: Software | None) -> int:
-    """Configured speculative proposal count from runtime metadata/DSpark (independent of prior p_i)."""
+    """Configured speculative proposal count from typed SpeculativeExecutionPolicy or runtime config."""
     from mindie_agent.sim.catalog.draft_spec import validate_fia_speculative_tokens
 
+    if runtime is not None and runtime.engine_feature_essence.present:
+        spec_policy = runtime.engine_feature_essence.value.speculative
+        if spec_policy.method == "none" or spec_policy.draft_mode == "none":
+            return 0
+        if spec_policy.num_speculative_tokens > 0:
+            return validate_fia_speculative_tokens(spec_policy.num_speculative_tokens)
     rt_fields = _runtime_fields(runtime)
-    explicit_method = str(rt_fields.get("spec_method") or "").strip().lower()
-    if explicit_method == "none" or str(rt_fields.get("draft_mode") or "").strip().lower() == "none":
+    explicit_method = ""
+    if "spec_method" in rt_fields:
+        explicit_method = str(rt_fields["spec_method"]).strip().lower()
+    raw_mode = ""
+    if "draft_mode" in rt_fields:
+        raw_mode = str(rt_fields["draft_mode"]).strip().lower()
+    if explicit_method == "none" or raw_mode == "none":
         return 0
     if explicit_method == "medusa":
         raise ModelingError("unsupported_speculative_method_on_ascend_v2:medusa")
     resolved_k = 0
     for key in ("draft_proposal_tokens", "num_speculative_tokens"):
-        raw = rt_fields.get(key)
-        if raw is not None and raw != "":
-            resolved_k = _metadata_int(raw)
+        if key in rt_fields and rt_fields[key] is not None and rt_fields[key] != "":
+            resolved_k = _metadata_int(rt_fields[key])
             break
     else:
-        dspark = runtime.dspark.value if runtime is not None and runtime.dspark.present else None
-        if dspark is not None:
-            resolved_k = int(dspark.step_spec().draft_len)
-        else:
-            raw_spec = rt_fields.get("speculative", JsonNull.NULL)
+        if "speculative" in rt_fields and not is_wire_null(rt_fields["speculative"]):
+            raw_spec = rt_fields["speculative"]
             if isinstance(raw_spec, str) and raw_spec.strip():
                 raw_spec = parse_json(raw_spec)
-            if isinstance(raw_spec, dict):
-                raw_length = raw_spec.get("draft_len", JsonNull.NULL)
-                if not is_wire_null(raw_length):
-                    resolved_k = _metadata_int(raw_length)
+            if isinstance(raw_spec, dict) and "draft_len" in raw_spec and not is_wire_null(raw_spec["draft_len"]):
+                resolved_k = _metadata_int(raw_spec["draft_len"])
     if resolved_k != 0:
         return validate_fia_speculative_tokens(resolved_k)
     return 0
@@ -505,6 +573,31 @@ def _publish_draft_result(regions: list[LoweringRegion], ready: str | Sequence[s
             ))
 
 
+def bind_iteration_cache_pool(
+    ops: tuple[OpSpec, ...], model: ModelSpec, abis: tuple[CacheStateABI, ...], *, arch: str, flat_slab: bool,
+) -> tuple[OpSpec, ...]:
+    pools = {
+        abi.native_layer: abi for abi in abis
+        if abi.scope == "target" and abi.component_role == "mla_latent" and abi.pool_region.present
+    }
+    if not pools:
+        return ops
+    layers = {layer.index: native_layer_id(layer) for layer in model.layer_plans}
+    bound: list[OpSpec] = []
+    versions: Counter[str] = Counter()
+    for op in ops:
+        abi = pools.get(layers[op.layer]) if op.layer in layers else None
+        if abi is not None and not op.phase.startswith("draft"):
+            backing = abi.pool_region.value.backing_id
+            operands = paired_mla_pool_operands(op, abi, arch=arch, flat_slab=flat_slab, version=versions[backing])
+            bound.extend(operands)
+            if len(operands) > 1 and paired_mla_pool_writer(op):
+                versions[backing] += 1
+        else:
+            bound.append(op)
+    return tuple(bound)
+
+
 def _media_counts(runtime: Software) -> dict[str, int]:
     raw = _runtime_fields(runtime).get("media_tokens_by_request", {})
     if isinstance(raw, str):
@@ -531,8 +624,31 @@ def _append_non_neural_ngram_propose(
     rt_meta = _runtime_fields(declared_runtime)
     explicit_window = rt_meta.get("ngram_history_window")
     window_cap = max(1, _metadata_int(explicit_window)) if (explicit_window is not None and _metadata_int(explicit_window) > 0) else 0
-    min_n = max(1, _metadata_int(rt_meta.get("prompt_lookup_min", _NGRAM_DEFAULT_MIN_N) or _NGRAM_DEFAULT_MIN_N))
-    max_n = max(min_n, _metadata_int(rt_meta.get("prompt_lookup_max", _NGRAM_DEFAULT_MAX_N) or _NGRAM_DEFAULT_MAX_N))
+    typed_min_n, typed_max_n = (
+        declared_runtime.engine_feature_essence.value.speculative.prompt_lookup_min_max
+        if declared_runtime.engine_feature_essence.present
+        else (0, 0)
+    )
+    raw_min_n = (
+        typed_min_n
+        if typed_min_n > 0
+        else (
+            _metadata_int(rt_meta["prompt_lookup_min"])
+            if "prompt_lookup_min" in rt_meta and rt_meta["prompt_lookup_min"]
+            else _NGRAM_DEFAULT_MIN_N
+        )
+    )
+    min_n = max(1, raw_min_n)
+    raw_max_n = (
+        typed_max_n
+        if typed_max_n > 0
+        else (
+            _metadata_int(rt_meta["prompt_lookup_max"])
+            if "prompt_lookup_max" in rt_meta and rt_meta["prompt_lookup_max"]
+            else _NGRAM_DEFAULT_MAX_N
+        )
+    )
+    max_n = max(min_n, raw_max_n)
     num_n = max_n - min_n + 1
     hist_lens: list[int] = []
     for v in ngram_propose_views:
@@ -647,7 +763,7 @@ def _lower_rejection(
     batch = len(sampled)
     vocab = model.vocab_size
     vocab_tiles = (vocab + _REJECTION_VOCAB_TILE - 1) // _REJECTION_VOCAB_TILE
-    policy: JsonObject = {key: value for key, value in runtime.metadata}
+    policy = _runtime_fields(runtime)
     raw_temperature = policy.get("temperature") or 0
     if not isinstance(raw_temperature, (int, float, str)):
         raise TypeError(
@@ -837,6 +953,49 @@ class _FrontendIteration(_FrontendBody):
 
     _prev_call_env: tuple[ModelSpec, Software, Hardware | None, int, FeatureConfig | None,
                           ModelSpec, int | None, FeatureConfig] | None
+    _active_draft_target_model: ModelSpec | None = None
+
+    def body(
+        self, model: ModelSpec, runtime: Software, views: Sequence[RequestView], *,
+        prefix: str = "", ready: str = "", tokens: int | None = None,
+        mode: str = "prefill", global_tokens: int | None = None, stages: Sequence[int] | None = None,
+        replica: int = 0, features: FeatureConfig | None = None,
+        source_rows_by_replica: Sequence[int] | None = None,
+        routing_global_tokens: int | None = None, routing_views: Sequence[RequestView] | None = None,
+        cohort_views_by_replica: _CohortViews | None = None,
+        physical_rank: int | None = None, explicit_physical_rank: bool = False,
+        query_position: int | None = None,
+        include_recover_commits: bool = False, machine: Hardware | None = None,
+        layer_limit: int | None = None, topk_scope: dict[int, str] | None = None,
+        reuse_index_selection: bool = False, rank_ledger: RankLedger | None = None,
+        hc_collapse_before_sp_gather: bool = False,
+        draft_attention_indices: str = "",
+    ) -> tuple[list[OpSpec] | tuple[OpSpec, ...], str]:
+        effective_runtime = strip_gqa_draft_sequence_parallel(model, runtime, mode)
+        ops, body_ready = super().body(
+            model, effective_runtime, views,
+            prefix=prefix, ready=ready, tokens=tokens, mode=mode,
+            global_tokens=global_tokens, stages=stages, replica=replica, features=features,
+            source_rows_by_replica=source_rows_by_replica,
+            routing_global_tokens=routing_global_tokens, routing_views=routing_views,
+            cohort_views_by_replica=cohort_views_by_replica,
+            physical_rank=physical_rank, explicit_physical_rank=explicit_physical_rank,
+            query_position=query_position, include_recover_commits=include_recover_commits,
+            machine=machine, layer_limit=layer_limit, topk_scope=topk_scope,
+            reuse_index_selection=reuse_index_selection, rank_ledger=rank_ledger,
+            hc_collapse_before_sp_gather=hc_collapse_before_sp_gather,
+            draft_attention_indices=draft_attention_indices,
+        )
+        if mode in {"draft", "draft_prefill"}:
+            ops = rewrite_mla_draft_body_prolog(
+                ops, model=model, runtime=effective_runtime, mode=mode, machine=machine,
+                target_model=self._active_draft_target_model,
+            )
+        else:
+            ops = emit_dspark_aux_attnres_taps(
+                ops, model=model, runtime=effective_runtime, mode=mode,
+            )
+        return ops, body_ready
 
     @staticmethod
     def partition_views(
@@ -917,6 +1076,8 @@ class _FrontendIteration(_FrontendBody):
         quant_plan = options.pop("quant_plan", None)
         explicit_stack_id = str(options.pop("stack_id", "") or "").strip()
         call_options: _IterationOptions = options
+        if quant_plan is not None:
+            model = bind_gdn_projection_quant(model, quant_plan)
         work = self(plan, model, runtime, machine, assembly=assembly, **call_options)
         counts = Counter(op.family for op in work.ops)
         triggers = tuple((family, counts[family], _TRIGGERS[family])
@@ -1010,7 +1171,7 @@ class _FrontendIteration(_FrontendBody):
                 and str(v.previous_state_publication or "") == pub
             )
             ops.append(barrier_op(
-                op_id=f"state_input.{pub}", deps=(entry.op_id,), stage=0, layer=-1,
+                op_id=state_input_node_id(pub).value, deps=(entry.op_id,), stage=0, layer=-1,
                 requests=pub_reqs, phase=mode, recipe="state_input_ready", shape=(len(pub_reqs),),
             ))
         before: list[LoweringRegion] = []
@@ -1055,6 +1216,10 @@ class _FrontendIteration(_FrontendBody):
             previous = embedding.op_id
             tp = int(runtime.parallel.tp)
             if tp > 1 and local_tokens > 0:
+                if any(layer.attention == "kda" for layer in model.layer_plans):
+                    masked = vocab_mask_embedding(embedding)
+                    ops.append(masked)
+                    previous = masked.op_id
                 reduction = replace(comm_op(
                     op_id="embedding_allreduce", deps=(previous,), stage=0, layer=-1,
                     requests=requests, family="allreduce", phase=mode, recipe="ring_allreduce",
@@ -1069,6 +1234,31 @@ class _FrontendIteration(_FrontendBody):
                             )
                 ops.append(reduction)
                 previous = reduction.op_id
+        if (local_tokens > 0 and ops and ops[-1].op_id == previous
+                and any(layer.residual_block_size and layer.attention == "kda" for layer in model.layer_plans)):
+            source = ops[-1]
+            ready = previous
+            live = min(local_tokens, sum(view.q_len for view in local_views if not view.padding))
+            for label, rows, value in (("live", live, 0), ("pad", local_tokens - live, 1)):
+                if rows <= 0:
+                    continue
+                mask = vector_op(
+                    op_id=f"runner_padding_mask.{label}", deps=(ready,), stage=0, layer=-1,
+                    requests=requests, phase=mode, family="fill",
+                    recipe="runner_padding_mask", dtype="bool", elements=rows, ops_per_element=0,
+                    read_bytes_override=Slot.of(0.0),
+                    ports=OpPortContract(control_edges=Slot.of((ControlEdgeRecord(NodeId(ready)),))),
+                    execution=OpExecutionContract(matrix=Slot.of(MatrixExecutionDeclaration(
+                        group_list_values=Slot.of((value,)),
+                    ))),
+                )
+                ops.append(mask)
+                ready = mask.op_id
+            ready_view = vocab_local_rows(source, op_id="runner_model_input", rows=local_tokens, width=model.hidden_size)
+            ops.append(replace(ready_view, deps=(previous, ready), ports=replace(
+                ready_view.ports, control_edges=Slot.of((ControlEdgeRecord(NodeId(ready)),)),
+            )))
+            previous = ready_view.op_id
         return entry, before, [tag_parameter_op(op) for op in ops], previous, local_views, local_tokens, pcp_prefill
 
     def _lower_draft_regions(
@@ -1168,7 +1358,7 @@ class _FrontendIteration(_FrontendBody):
                 async_commit = bool(
                     has_decode_draft
                     and not has_prefill_draft
-                    and async_recover_ssm_commit_enabled(runtime.metadata if runtime is not None else ())
+                    and _async_recover_ssm_commit(runtime)
                 )
                 ops = [
                     replace(
@@ -1183,42 +1373,47 @@ class _FrontendIteration(_FrontendBody):
         transfer_producers: list[_DraftProducer] = []
         if has_decode_draft or has_prefill_draft:
             from .speculation import append_draft_proposal_transfer
-            if has_decode_draft:
-                decode_anchor = previous
-                async_decode_commit = async_recover_ssm_commit_enabled(runtime.metadata if runtime is not None else ())
-                decode_ready: str | tuple[str, ...] = (
-                    _ordered_unique((decode_anchor, *commit_ids))
-                    if (commit_ids and not async_decode_commit) else decode_anchor
-                )
-                draft_regions = self._lower_draft_regions(
-                    model, declared_runtime, decode_proposal_views, decode_ready,
-                    global_views=global_decode_proposals if global_views else None,
-                    prefill=False, replica=replica, replay_scope=scope, machine=machine,
-                    assembly=assembly, next_proposal_widths=next_proposal_widths,
-                    physical_rank=requested_rank)
-                dec_regions, dec_prev, dec_last = draft_regions
-                _publish_draft_result(dec_regions, dec_prev, "proposals")
-                base_idx = len(after)
-                after.extend(dec_regions)
-                if dec_last is not None:
-                    transfer_producers.append((
-                        decode_proposal_views, False, (base_idx + dec_last[0], dec_last[1]),
-                    ))
-            if has_prefill_draft:
-                draft_regions = self._lower_draft_regions(
-                    model, declared_runtime, preparation_views, committed.op_id,
-                    global_views=global_preparation if global_views else None, prefill=True,
-                    replica=replica, replay_scope=scope, machine=machine,
-                    assembly=assembly, next_proposal_widths=next_proposal_widths,
-                    physical_rank=requested_rank)
-                pre_regions, pre_prev, pre_last = draft_regions
-                _publish_draft_result(pre_regions, pre_prev, "draft_ready")
-                base_idx = len(after)
-                after.extend(pre_regions)
-                if pre_last is not None:
-                    transfer_producers.append((
-                        preparation_views, True, (base_idx + pre_last[0], pre_last[1]),
-                    ))
+            previous_target = self._active_draft_target_model
+            self._active_draft_target_model = model
+            try:
+                if has_decode_draft:
+                    decode_anchor = previous
+                    async_decode_commit = _async_recover_ssm_commit(runtime)
+                    decode_ready: str | tuple[str, ...] = (
+                        _ordered_unique((decode_anchor, *commit_ids))
+                        if (commit_ids and not async_decode_commit) else decode_anchor
+                    )
+                    draft_regions = self._lower_draft_regions(
+                        model, declared_runtime, decode_proposal_views, decode_ready,
+                        global_views=global_decode_proposals if global_views else None,
+                        prefill=False, replica=replica, replay_scope=scope, machine=machine,
+                        assembly=assembly, next_proposal_widths=next_proposal_widths,
+                        physical_rank=requested_rank)
+                    dec_regions, dec_prev, dec_last = draft_regions
+                    _publish_draft_result(dec_regions, dec_prev, "proposals")
+                    base_idx = len(after)
+                    after.extend(dec_regions)
+                    if dec_last is not None:
+                        transfer_producers.append((
+                            decode_proposal_views, False, (base_idx + dec_last[0], dec_last[1]),
+                        ))
+                if has_prefill_draft:
+                    draft_regions = self._lower_draft_regions(
+                        model, declared_runtime, preparation_views, committed.op_id,
+                        global_views=global_preparation if global_views else None, prefill=True,
+                        replica=replica, replay_scope=scope, machine=machine,
+                        assembly=assembly, next_proposal_widths=next_proposal_widths,
+                        physical_rank=requested_rank)
+                    pre_regions, pre_prev, pre_last = draft_regions
+                    _publish_draft_result(pre_regions, pre_prev, "draft_ready")
+                    base_idx = len(after)
+                    after.extend(pre_regions)
+                    if pre_last is not None:
+                        transfer_producers.append((
+                            preparation_views, True, (base_idx + pre_last[0], pre_last[1]),
+                        ))
+            finally:
+                self._active_draft_target_model = previous_target
             if after and transfer_producers:
                 append_draft_proposal_transfer(
                     after, producers=transfer_producers, runtime=declared_runtime,
@@ -1239,6 +1434,10 @@ class _FrontendIteration(_FrontendBody):
         region_ops = tuple(attach_geometry(ops, active_rows=valid, physical_rows=padded))
         target_region = LoweringRegion(region_ops, runtime, model.activation_dtype, local_tokens, selections)
         regions = (*before, target_region, *after)
+        expanded_groups = expand_markov_sampling_op_groups(
+            tuple(region.ops for region in regions), machine=machine, runtime=runtime,
+        )
+        regions = tuple(replace(region, ops=ops) for region, ops in zip(regions, expanded_groups, strict=True))
         if assembly == "model":
             # Scope selection happens before lowering so service-only nodes do
             # not enter native fusion, capture or implementation decisions.
@@ -1298,7 +1497,7 @@ class _FrontendIteration(_FrontendBody):
             view for view in (global_views or plan.requests) if view.phase == "prefill" and view.draft_prepare
         )
         has_prefill_draft = (not spec_disabled) and (not non_neural_spec) and bool(
-            (_runtime_fields(runtime).get("draft_mode") or _spec_method(declared_runtime))
+            (_spec_method(runtime) or _spec_method(declared_runtime))
             and (preparation_views or (global_views and global_preparation))
         )
         configured_k = 0 if spec_disabled else _configured_spec_k(declared_runtime)
@@ -1347,6 +1546,12 @@ class _FrontendIteration(_FrontendBody):
             resource_fusion = self.resource_fusion
         model, physical_rank, features = self._resolve_call_environment(
             model, runtime, machine, replica, physical_rank)
+        if (runtime.parallel.tp > 1 and runtime.parallel.ep > 1
+                and any(layer.residual_block_size and layer.attention == "kda" for layer in model.layer_plans)
+                and "sequence_parallel" not in runtime.kernels):
+            runtime = replace(runtime, kernels={
+                **runtime.kernels, "sequence_parallel": project_json(right_padded_sequence_parallel()),
+            })
         # An empty local query set can still receive expert rows. Its execution
         # phase belongs to the active cohort, not a fictitious "idle" kernel.
         mode = selected_mode(plan if plan.requests else replace(
@@ -1394,8 +1599,7 @@ class _FrontendIteration(_FrontendBody):
         # acceptance boundary. The homogeneous fast path splices one layer
         # template across copies, which would lose those deferred intents.
         deferred_commits = (
-            runtime is not None
-            and recover_ssm_enabled(runtime.metadata, declared=runtime.recover_ssm)
+            _recover_ssm_active(runtime)
             and any(is_recover_ssm_verify_view(view) for view in views)
         )
         requests = tuple(view.request_id for view in views)
@@ -1492,11 +1696,9 @@ class _FrontendIteration(_FrontendBody):
 KDA_VERIFY_KERNEL_NAME = "_kda_recoverssm_verify_kernel"
 KDA_COMMIT_PLAN_KERNEL_NAME = "_prepare_commit_plan_kernel"
 KDA_CONV_COMPACT_KERNEL_NAME = "_compact_conv_state_kernel"
-GDN_VERIFY_KERNEL_NAME = "gdn_recoverssm_verify"
 KDA_PLAN_INPUT_ARRAYS_BASE = 3
 KDA_PLAN_INPUT_ARRAYS_ALIGN = 5
 KDA_PLAN_OUTPUT_ARRAYS = 6
-KDA_PLAN_OPS_PER_REQ = 16
 KDA_CONV_DEFAULT_HISTORY_LEN = 3
 _KDA_REPLAY_GATE_DTYPE = "bf16"
 KDA_CONV_ELEMENT_BYTES = 2
@@ -1504,8 +1706,8 @@ KDA_CONV_CHANNELS_PER_HEAD_FACTOR = 3
 
 ACCEPTANCE_BOUNDARY = "sampling_acceptance"
 _DRAFT_LAYER_SCOPES = frozenset({"draft", "mtp", "dspark"})
-_CommitGroupKey = tuple[int, str, str, int, int, int, str, str, int, int]
 _CommitRequests = tuple[tuple[str, int], ...]
+_CommitGroupKey = tuple[int, str, str, int, int, int, str, str, int, int, bool | None, int, _CommitRequests]
 
 
 @dataclass(frozen=True, slots=True)
@@ -1552,9 +1754,7 @@ def _has_following_speculative_draft(
     ):
         return True
     if ops and all(_is_pending_commit(o) for o in ops):
-        rt_meta = _runtime_fields(runtime)
-        spec_m = str(rt_meta.get("spec_method") or "").strip().lower()
-        if spec_m in _NON_NEURAL_SPEC_METHODS:
+        if _spec_method(runtime) in _NON_NEURAL_SPEC_METHODS:
             return False
         return any(int(v.draft_proposal_tokens or 0) > 0 for v in views)
     return False
@@ -1661,6 +1861,9 @@ def _commit_intent(op: OpSpec, plan: LayerPlan | None) -> _CommitIntent:
     )
     history = recurrent_contract.kernel_width.value_or(plan.conv_kernel if plan is not None else 0)
     state_port = next((port for port in op.ports.tensor_inputs if port.port.value == "state"), None)
+    align_mode = params.value.align_mode == "mrv2_aligned" if params.present else None
+    if family == "gdn" and align_mode is False:
+        align_mode = None
     return _CommitIntent(
         family=family, scope=plan.scope if plan is not None else "",
         heads=heads, dk=dk, dv=dv, state_dtype=state_dtype, gate_dtype=gate_dtype,
@@ -1668,7 +1871,7 @@ def _commit_intent(op: OpSpec, plan: LayerPlan | None) -> _CommitIntent:
         conv_history=conv.value.state_history_slots if conv.present else (
             max(0, history - 1) if history else KDA_CONV_DEFAULT_HISTORY_LEN
         ),
-        align_mode=params.value.align_mode == "mrv2_aligned" if params.present else None,
+        align_mode=align_mode,
         mamba_block_size=params.value.mamba_block_size if params.present else 0,
         record_bytes=float(params.value.record_bytes_per_token) if params.present and params.value.record_bytes_per_token else None,
         state_bytes=float(state_port.storage_bytes.value) if state_port is not None and state_port.storage_bytes.present else None,
@@ -1710,7 +1913,7 @@ def _state_port_versions(
             continue
         state_input = TensorGeometry(
             PortName(f"state.{request}"), data_version=Slot.of(view.state_version),
-            producer=Slot.of(NodeId(f"state_input.{view.previous_state_publication}"))
+            producer=Slot.of(state_input_node_id(view.previous_state_publication))
             if view.previous_state_publication else EMPTY_SLOT,
         )
         state_inputs.append(state_input)
@@ -1737,7 +1940,7 @@ def _publication_execution(op: OpSpec, publication: _LayerPublication) -> OpSpec
 def _bind_commit_native_call(
     candidate: OpSpec, *, binding: KernelBinding, plan_kernel: str, intent: _CommitIntent,
     publication: _LayerPublication, mode: str, layers: int, active_count: int,
-    record_bytes: float, v_tile_width: int, align_mode: bool, async_commit: bool,
+    record_bytes: float, v_tile_width: int, align_mode: bool, async_commit: bool, boundary_ops: int = 0,
 ) -> OpSpec:
     symbol = SymbolName(binding.kernel_id)
     native_kinds = (symbol, SymbolName(plan_kernel)) if plan_kernel else (symbol,)
@@ -1760,15 +1963,18 @@ def _bind_commit_native_call(
         )),
     )
     spec = RecurrentKernelSpec(
-        variant="recover_ssm_commit", lengths=publication.lengths, dtype=candidate.dtype, state_dtype=intent.state_dtype,
+        variant="recover_ssm_commit", lengths=publication.lengths,
+        dtype=parse_dtype_code(candidate.dtype), state_dtype=parse_dtype_code(intent.state_dtype),
         gdn=Slot.of(GdnParams(intent.heads, intent.heads, intent.heads, intent.dk, intent.dv, bv=v_tile_width))
         if intent.family == "gdn" else EMPTY_SLOT,
         kda=Slot.of(KdaParams(intent.heads, intent.heads, intent.dk, intent.dv))
         if intent.family == "kda" else EMPTY_SLOT,
         recover_ssm=Slot.of(RecoverSsmParams(
             max_num_seqs=len(publication.selected), mamba_block_size=intent.mamba_block_size,
-            record_bytes_per_token=int(record_bytes), kg_dtype=intent.gate_dtype, async_commit=async_commit,
+            record_bytes_per_token=int(record_bytes), kg_dtype=parse_dtype_code(intent.gate_dtype), async_commit=async_commit,
             align_mode="mrv2_aligned" if align_mode else "none",
+            accepted_lengths=Slot.of(tuple(item.tokens for item in publication.selected)), num_layers=layers,
+            boundary_ops=boundary_ops,
         )),
     )
     kernels = candidate.execution.kernels.value_or(KernelExecutionDeclarations())
@@ -1860,7 +2066,7 @@ def _build_shared_kda_plan_and_conv(
         op_id=f"s{stage}.kda_prepare_commit_plan{group_suffix}", family="elementwise", phase=phase,
         stage=stage, layer=-1, requests=requests,
         semantic_shape=(batch,), local_shape=(batch,), padded_shape=(batch,), launch_shape=(batch,),
-        flops=0.0, vector_ops=float(batch * KDA_PLAN_OPS_PER_REQ),
+        flops=0.0, vector_ops=float(batch * KDA_COMMIT_PLAN_OPS_PER_REQUEST),
         hbm_bytes=plan_read + plan_write, mte2_bytes=plan_read, mte3_bytes=plan_write,
         deps=plan_deps, recipe="kda_prepare_commit_plan", precision_abi=EMPTY_SLOT, dtype="int32",
         stream=commit_stream, source_boundary="", kernel_binding=Slot.of(plan_kb), execution=plan_execution,
@@ -1973,6 +2179,7 @@ def _build_shared_kda_physical_commit(
         mode="commit" if commit_kind == "ordinary" else "commit_boundary", layers=num_layers,
         active_count=active_count, record_bytes=float(work_per_layer["record_bytes_per_token"]),
         v_tile_width=v_tile_width, align_mode=align_mode, async_commit=bool(commit_stream),
+        boundary_ops=int(work_per_layer["boundary_ops"]),
     )
 
 
@@ -2013,16 +2220,23 @@ def _emit_layer_publish_barriers(
     for publication in records:
         op = publication.intent
         shape = (len(publication.selected),)
-        barrier = OpSpec(
-            precision_abi=EMPTY_SLOT,
-            op_id=op.op_id, family="barrier", phase=op.phase, stage=op.stage,
-            layer=op.layer, requests=op.requests,
-            semantic_shape=shape, local_shape=shape, padded_shape=shape, launch_shape=shape,
-            deps=phys_dep_tuple, recipe="recover_ssm_state_publish", dtype="int32", stream=barrier_stream,
-            execution=OpExecutionContract(recurrent=OpRecurrentContract(
-                state_contract=Slot.of("state_publish"), recurrent_attention_kind=Slot.of(op_enums.parse_recurrent_kind(family_kind)),
-            )),
-            notes=("recover_ssm_logical_layer_state_publish",),
+        barrier = replace(
+            barrier_op(
+                op_id=op.op_id, deps=phys_dep_tuple, stage=op.stage, layer=op.layer,
+                requests=op.requests, phase=op.phase, recipe="recover_ssm_state_publish",
+                shape=shape,
+                ports=OpPortContract(
+                    component_exit=Slot.of(True),
+                    control_edges=Slot.of(tuple(ControlEdgeRecord(NodeId(dep)) for dep in phys_dep_tuple)),
+                ),
+                execution=OpExecutionContract(recurrent=OpRecurrentContract(
+                    state_contract=Slot.of("state_publish"),
+                    recurrent_attention_kind=Slot.of(op_enums.parse_recurrent_kind(family_kind)),
+                )),
+                notes=("recover_ssm_logical_layer_state_publish",),
+            ),
+            dtype="int32",
+            stream=barrier_stream,
         )
         out.append(_publication_execution(barrier, publication))
     return out
@@ -2145,6 +2359,8 @@ def _materialize_shared_gdn_group(
     heads, dk, dv, state_dtype = intent.heads, intent.dk, intent.dv, intent.state_dtype
     arch_family = recurrent._resolve_arch_family(runtime, machine=machine)
     align_mode = recurrent._is_align_mode_active(intent.align_mode, runtime)
+    if intent.align_mode is None and runtime is not None and runtime.prefix_cache_mode == "shared":
+        align_mode = True
     phys_aivs = recurrent._available_aivs(machine)
     available_aivs = recurrent._cap_async_commit_aivs(phys_aivs, async_commit)
     commit_stream = ASYNC_COMMIT_STREAM if async_commit else ""
@@ -2201,8 +2417,13 @@ def _materialize_shared_gdn_group(
         ),
         binding=k_binding, plan_kernel="", intent=intent, publication=publication, mode="commit",
         layers=num_layers, active_count=active_count, record_bytes=record, v_tile_width=v_tile_width,
-        align_mode=align_mode, async_commit=async_commit,
+        align_mode=align_mode, async_commit=async_commit, boundary_ops=bnd_ops,
     )
+    replay = _ordered_unique(member[0].deps[0] for member in group)
+    commit_op = add_input_ports(commit_op.with_ports(replace(
+        commit_op.ports, component_exit=Slot.of(True),
+        control_edges=Slot.of(tuple(ControlEdgeRecord(NodeId(dep)) for dep in commit_deps if dep not in replay)),
+    )), tuple({"op": dep, "output": "replay"} for dep in replay))
     return [commit_op, *_emit_layer_publish_barriers(
         layer_pub_records, family_kind="gdn", phys_dep_tuple=(commit_op.op_id,),
         barrier_stream=commit_stream,
@@ -2313,7 +2534,7 @@ def _materialize_commit_op(
     return _bind_commit_native_call(
         candidate, binding=k_binding, plan_kernel=plan_kernel, intent=intent, publication=publication,
         mode="commit", layers=1, active_count=active_count, record_bytes=record,
-        v_tile_width=v_tile_width, align_mode=align_mode, async_commit=async_commit,
+        v_tile_width=v_tile_width, align_mode=align_mode, async_commit=async_commit, boundary_ops=boundary_ops,
     )
 
 
@@ -2330,7 +2551,7 @@ def bind_recover_ssm_commits(
     if not active:
         return tuple(ops)
     use_async_commit = bool(
-        async_recover_ssm_commit_enabled(runtime.metadata if runtime is not None else ())
+        _async_recover_ssm_commit(runtime)
         and _has_following_speculative_draft(ops, active, runtime)
     )
     events = dict(acceptance_events or {})
@@ -2375,7 +2596,8 @@ def bind_recover_ssm_commits(
         if intent.family in {"kda", "gdn"}:
             kda_groups.setdefault(
                 (op.stage, intent.scope, intent.family, intent.heads, intent.dk, intent.dv,
-                 intent.state_dtype, intent.gate_dtype, intent.conv_history, intent.conv_dim), []
+                 intent.state_dtype, intent.gate_dtype, intent.conv_history, intent.conv_dim,
+                 intent.align_mode, intent.mamba_block_size, tuple(selected)), []
             ).append(idx)
 
     stage_group_counts: dict[tuple[int, str], int] = {}
@@ -2385,7 +2607,7 @@ def bind_recover_ssm_commits(
     for grp_key, idxs in kda_groups.items():
         grp_fam = grp_key[2]
         use_shared = (
-            (shared_kda_launch is True and grp_fam == "kda")
+            grp_fam == "gdn" or shared_kda_launch is True
             or (shared_kda_launch is not False and len(idxs) > 1)
         )
         if use_shared:

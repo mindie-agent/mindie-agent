@@ -31,8 +31,11 @@ from math import isfinite
 from types import ModuleType
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.outcome import ExitCode
 from mindie_agent.sim.schema.json_wire import PlainJsonValue
+
+from .options import add_admission_mode
 
 if TYPE_CHECKING:
     from .options import _RuntimeAdvisorJobs
@@ -62,6 +65,7 @@ def add_sku_commands(subparsers: argparse._SubParsersAction[_ParserT]) -> None:
     compare = subparsers.add_parser(
         "compare-skus",
         help="compare two or more hardware SKUs under one model/deployment config")
+    add_admission_mode(compare)
     compare.add_argument("--model", required=True)
     compare.add_argument("--skus", nargs="+", required=True,
                          help="SKU names (a3, a5, ...) or custom hardware JSON paths")
@@ -113,6 +117,7 @@ class _SkuArguments(Protocol):
     """Fields supplied by the comparison and readiness parsers."""
 
     command: str
+    admission_mode: SimulationAdmissionMode
     skus: list[str]
     budget_s: float | None
     max_batch: int | None
@@ -184,11 +189,15 @@ def run_sku_command(args: argparse.Namespace) -> dict[str, PlainJsonValue]:
                 file=sys.stderr,
             )
             raise SystemExit(ExitCode.DOMAIN_GATE_3)
+        if workers > 1 and sys.platform.startswith("linux"):
+            from multiprocessing import set_forkserver_preload
+
+            set_forkserver_preload(["__main__", compare_skus.__module__])
         with SimHeartbeatEmitter(
             options.command, total=work_units, active_workers=0, c11_active=c11_active, quiet=options.quiet,
         ) as progress:
             comparison: dict[str, PlainJsonValue] = compare_skus(
-                options.model, options.skus, sla_ms=sla_ms, max_batch=max_batch,
+                options.model, options.skus, admission_mode=options.admission_mode, sla_ms=sla_ms, max_batch=max_batch,
                 output_budget=output_budget,
                 sensitivity=options.sensitivity, scope=options.scope, phase=options.phase,
                 context=options.context, query_tokens_per_sequence=options.query_tokens,

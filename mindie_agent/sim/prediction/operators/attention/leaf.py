@@ -24,7 +24,7 @@ from mindie_agent.contracts.abi_registry.cann_attention_mla import (
     TEMPLATES as CANN_ATTENTION_TEMPLATES,
 )
 from mindie_agent.sim.ir import ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -41,6 +41,7 @@ from mindie_agent.sim.ir.leaf_program import (
     LeafStageSpec,
     LowerBoundFloor,
     MemoryFootprintDelta,
+    PipeCapTarget,
     PipeCapTerm,
     PipeName,
     PipePlacement,
@@ -49,9 +50,22 @@ from mindie_agent.sim.ir.leaf_program import (
     TileWaveSpec,
     WavePhaseSpec,
 )
-from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec
+from mindie_agent.sim.ir.leaf_specs import (
+    GBSA_GQA_IMPLEMENTATION,
+    AttentionKernelSpec,
+    CacheCommitKernelSpec,
+    VectorNormKernelSpec,
+    attention_matrix_work,
+    rms_work,
+)
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
+from mindie_agent.sim.prediction.operators.triton import (
+    ATTENTION_TRITON_KERNELS,
+    TRITON_BUFFER_FEATURE_FLAGS,
+    evaluate_triton_program,
+    triton_program_for_op,
+)
 from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 
@@ -76,10 +90,12 @@ def gqa_l0c_to_ub_legal(
 
 
 FIA_ABI = cann_symbols.FusedInferAttentionScore
+_ATTENTION_TRITON_IDS = frozenset(kernel.value for kernel in ATTENTION_TRITON_KERNELS)
 FIA_V3_ABI = next(template.abi_id for template in CANN_ATTENTION_TEMPLATES
                   if "FusedInferAttentionScoreV3" in template.aliases)
 FIA_ABIS = frozenset({FIA_ABI, FIA_V3_ABI})
 GBSA_ABI = cann_symbols.GenericBlockSparseAttention
+_GBSA_SOFTMAX_OPS_PER_SCORE = 5
 C8_ABI = cann_symbols.KvQuantSparseFlashAttentionV2
 C8_V1_ABI = cann_symbols.KvQuantSparseFlashAttention
 C8_CANN_OPERATOR_ABI = cann_symbols.KvQuantSparseFlashAttentionVllm
@@ -125,6 +141,7 @@ def unmodeled(code: str, detail: str) -> UnmodeledCapabilityError:
 
 
 COMPLETE_KV_SPARSE_PREFILL = "complete_kv_sparse_prefill"
+_PA_BSND_SEQUENCE_AXIS = -3
 
 
 @runtime_checkable
@@ -508,6 +525,7 @@ _CALLER_ATTENTION_ATTENTION_V1_PY = SourceRef('', '', 'vllm_ascend/attention/att
 _FIA_TILE = 128
 _QFA_SCALE_GROUP = 32
 _QFA_KERNEL_PAGE = 512
+_ROPE_OPS_PER_ELEMENT = 3
 _QFA_GROUP_QUERY_LIMIT = 80
 _PAGED = frozenset({"PA_BSND", "PA_BBND", "PA_NZ", "C8_MXFP"})
 _QFA_ABI = cann_symbols.QuantFlashAttn
@@ -809,8 +827,8 @@ def _total(stages: list[LeafStageSpec], precision: ComputePrecision) -> Resource
 
 def _s2_stream_caps(stages: list[LeafStageSpec]) -> tuple[PipeCapTerm, ...]:
     """Serialize demand on each shared pipe at its command-specific rates."""
-    capped_times: defaultdict[str, float] = defaultdict(float)
-    amounts: defaultdict[str, float] = defaultdict(float)
+    capped_times: defaultdict[PipeCapTarget, float] = defaultdict(float)
+    amounts: defaultdict[PipeCapTarget, float] = defaultdict(float)
     for stage in stages:
         for cap in stage.caps:
             amount: float = sum(
@@ -863,9 +881,137 @@ def _operand_port(ports: tuple[TensorPortContract, ...], *names: str) -> Slot[Po
     return next((Slot.of(PortName(name)) for name in names if any(p.port_name == name for p in ports)), EMPTY_SLOT)
 
 
+def _kv_rms_rope_cache_program(
+    op: PhysicalKernelOp, spec: CacheCommitKernelSpec, hw: ResolvedHardwareEnv,
+) -> LeafExecutionProgram:
+    abi = op.validate_executable_abi()
+    if not hw.microarch.present or abi.aclnn_symbol != cann_symbols.KvRmsNormRopeCacheV2:
+        raise ModelingError("kv_rms_rope_cache_requires_bound_device")
+    arch = hw.microarch.value
+    die, sector = op.occurrence_key[2], arch.l2_sector_bytes
+    kv, gamma, cos, sin, slots, rope, latent = op.input_ports
+    rows = spec.tokens
+    norm_width, rope_width = latent.logical_shape[-1], rope.logical_shape[-1]
+    reads = tuple(
+        DirectionalHbmAccess(die, "read", size, _align(size, sector), 0, _align(size, sector),
+                             sector, _align(size, sector), "mte2_aiv", operand_port=Slot.of(PortName(port.port_name)))
+        for port in (kv, gamma, cos, sin, slots) if (size := port.payload_bytes)
+    )
+    writes = tuple(
+        DirectionalHbmAccess(die, "write", size, _align(size, sector), 0, _align(size, sector),
+                             sector, _align(size, sector), "mte3")
+        for width in (norm_width, rope_width) if (size := ceil(rows * width * dtype_bytes(spec.cache_dtype)))
+    )
+    additions, reductions, reciprocal_roots = rms_work(rows, norm_width)
+    rotation = _ROPE_OPS_PER_ELEMENT * rows * rope_width
+    operations = additions + reductions + reciprocal_roots + rotation
+    read_bytes = sum(access.aligned_bytes for access in reads)
+    write_bytes = sum(access.aligned_bytes for access in writes)
+    stages = [
+        LeafStageSpec("load_projection_and_coefficients", ResourceWorkTerms(hbm_read_bytes=read_bytes), hbm_accesses=reads),
+        LeafStageSpec("normalize_and_rotate", ResourceWorkTerms(aiv_ops_by_dtype=(("fp32", operations),))),
+        LeafStageSpec("write_slots", ResourceWorkTerms(hbm_write_bytes=write_bytes), hbm_accesses=writes),
+    ]
+    total = _total(stages, "bf16")
+    compute_us = total.vector_time_us(dict(hw.vector_peaks_tflops))
+    hbm_us = max(read_bytes / (arch.hbm_read_gbps * 1000), write_bytes / (arch.hbm_write_gbps * 1000))
+    capture = op.capture_eligibility.value_or(CaptureEligibility(
+        op.capture_mode != "eager", op.capture_mode,
+        "eager_host_dispatch" if op.capture_mode == "eager" else "aclgraph_replay",
+    ))
+    lineage = CaptureAndCalibrationLineage(
+        op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol,
+        "AIV", capture, TheoreticalLowerBound(compute_us, hbm_us, 0, l_star_us=max(compute_us, hbm_us)),
+        hw.primitive_binding.manifest_sha256, abi.upstream_source_ref,
+    )
+    return LeafExecutionProgram(
+        op.occurrence_key, op.family, abi.implementation_id, "dag", total, lineage,
+        op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main")),
+        emitted_ports=op.output_ports, stages=tuple(stages),
+        sync_edges=tuple(SyncEdge(left.stage_id, right.stage_id) for left, right in pairwise(stages)),
+        memory_delta=MemoryFootprintDelta(
+            hbm_read_bytes=read_bytes, hbm_write_bytes=write_bytes, l2_miss_bytes=read_bytes + write_bytes,
+        ),
+    )
+
+
+def _gbsa_program(op: PhysicalKernelOp, spec: AttentionKernelSpec, hw: ResolvedHardwareEnv) -> LeafExecutionProgram:
+    """Schedule the selected QK and PV work with the rank-local sparse traffic."""
+    abi = op.abi_binding
+    if abi.aclnn_symbol != cann_symbols.BlockSparseAttention or abi.abi_id != GBSA_ABI:
+        raise ModelingError(f"gbsa_abi_binding_mismatch:{op.occurrence_key}")
+    if not hw.microarch.present:
+        raise ModelingError("attention_microarchitecture_required")
+    arch = hw.microarch.value
+    precision = _FIA_PRECISIONS[spec.query_dtype]
+    local_pairs = op.logical_attrs.attention_local_pairs
+    paged = spec.paged
+    pairs = local_pairs.value if local_pairs.present else (
+        spec.visible_pairs() if paged.present and (paged.value.selected_tokens.present or paged.value.selection_lists)
+        else None
+    )
+    if pairs is None:
+        raise ModelingError(f"gbsa_selected_pairs_required:{op.occurrence_key}")
+    qk, pv = attention_matrix_work(pairs, spec.num_q_heads, spec.head_dim, spec.v_head_dim)
+    scores = pairs * spec.num_q_heads
+    softmax_ops = _GBSA_SOFTMAX_OPS_PER_SCORE * scores
+    output_elems = spec.query_tokens * spec.num_q_heads * spec.v_head_dim
+    declared = op.declared_work
+    sector = arch.l2_sector_bytes
+    read, write = ceil(declared.hbm_read_bytes), ceil(declared.hbm_write_bytes)
+    read_aligned, write_aligned = _align(read, sector), _align(write, sector)
+    die = op.occurrence_key[2]
+    stages = [
+        LeafStageSpec("load_sparse_operands", ResourceWorkTerms(hbm_read_bytes=read_aligned), hbm_accesses=(
+            DirectionalHbmAccess(die, "read", read, read_aligned, 0, read_aligned, sector, read_aligned, "mte2_aic"),
+        ) if read else ()),
+        LeafStageSpec("qk", ResourceWorkTerms(aic_flops=((precision, qk),), fixpipe_bytes=scores * _FP32_BYTES)),
+        LeafStageSpec("online_softmax", ResourceWorkTerms(aiv_ops=softmax_ops, aiv_ops_by_dtype=(("fp32", softmax_ops),))),
+        LeafStageSpec("pv", ResourceWorkTerms(aic_flops=((precision, pv),), fixpipe_bytes=output_elems * _FP32_BYTES)),
+        LeafStageSpec("store_output", ResourceWorkTerms(hbm_write_bytes=write_aligned), hbm_accesses=(
+            DirectionalHbmAccess(die, "write", write, write_aligned, 0, write_aligned, sector, write_aligned, "mte3"),
+        ) if write else ()),
+    ]
+    link_us = 0.0
+    if declared.hccl_bytes:
+        if not op.hccl_group.present or op.hccl_group.value.effective_rank_peak_gbps <= 0:
+            raise ModelingError("attention_communication_requires_resolved_fabric_group")
+        stages.append(LeafStageSpec("context_parallel_exchange", ResourceWorkTerms(hccl_bytes=declared.hccl_bytes)))
+        link_us = declared.hccl_bytes / (op.hccl_group.value.effective_rank_peak_gbps * 1000)
+    total = _total(stages, precision)
+    compute_us = max((qk + pv) / (hw.native_cube_peak_tflops(precision) * 1e6),
+                     total.vector_time_us(dict(hw.vector_peaks_tflops)))
+    hbm_us = max(read_aligned / (arch.hbm_read_gbps * 1000), write_aligned / (arch.hbm_write_gbps * 1000))
+    bound = TheoreticalLowerBound(compute_us, hbm_us, link_us, l_star_us=max(compute_us, hbm_us, link_us))
+    capture = op.capture_eligibility.value_or(CaptureEligibility(
+        op.capture_mode != "eager", op.capture_mode,
+        "eager_host_dispatch" if op.capture_mode == "eager" else "aclgraph_replay",
+    ))
+    lineage = CaptureAndCalibrationLineage(
+        op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol,
+        "MIX", capture, bound, hw.primitive_binding.manifest_sha256, abi.upstream_source_ref,
+    )
+    return LeafExecutionProgram(
+        op.occurrence_key, op.family, abi.implementation_id, "dag", total, lineage,
+        op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main")),
+        emitted_ports=op.output_ports, stages=tuple(stages),
+        sync_edges=tuple(SyncEdge(left.stage_id, right.stage_id) for left, right in pairwise(stages)),
+        memory_delta=MemoryFootprintDelta(workspace_peak_bytes=op.workspace_bytes,
+                                         l2_miss_bytes=read_aligned + write_aligned,
+                                         hbm_read_bytes=read_aligned, hbm_write_bytes=write_aligned),
+        useful_flops=Metric.present(((precision, qk + pv),)),
+    )
+
+
 class _AttentionPhysics:
     def build_program(self, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> LeafExecutionProgram:
-        """[Cohesive-Pipeline] Account for the operands and stage their ordered FIA handoffs."""
+        """[Cohesive-Pipeline] Account for the operands and stage their ordered attention handoffs."""
+        if op.spec.kind == "cache_commit":
+            return _kv_rms_rope_cache_program(op, op.spec, hw)
+        if isinstance(op.spec, (AttentionKernelSpec, VectorNormKernelSpec)) and op.spec.triton_program.present:
+            return evaluate_triton_program(op.spec.triton_program.value, hw, op=op)
+        if op.abi_binding.implementation_id in _ATTENTION_TRITON_IDS:
+            return evaluate_triton_program(triton_program_for_op(op), hw, op=op)
         if op.spec.kind != "attention":
             raise ValueError("attention_kernel_spec_required")
         spec = op.spec
@@ -879,6 +1025,8 @@ class _AttentionPhysics:
         implementation = abi.implementation_id
         if implementation not in ATTENTION_LEAF_DESCRIPTOR.owned_implementation_ids:
             raise ValueError(f"attention_implementation_unregistered:{implementation}")
+        if implementation == GBSA_GQA_IMPLEMENTATION:
+            return _gbsa_program(op, spec, hw)
         qfa = spec.fa_quant_mode == "mxfp8_qfa"
         expected_symbols = {_QFA_ABI} if qfa else FIA_ABIS
         if abi.aclnn_symbol not in expected_symbols or qfa != (implementation in _QFA_IMPLEMENTATIONS.values()):
@@ -1148,10 +1296,15 @@ class _AttentionPhysics:
                 (logical, _align(logical, sector), _align(logical - hits, sector), port)
                 for logical, hits, port in parts or ((size, hit, operand_port),) if logical
             )
+            lanes = aivs if pipe in {"mte2_aiv", "mte3"} else aics
+            # The native paged host already partitions copy work by its tiling.
+            # For the analytic schedule an issued sector occupies one copy lane.
+            if native is None:
+                lanes = lanes[:sum(aligned // sector for _, aligned, _, _ in amounts)]
             if local_hits and pipe == "mte2_aic" and copy_hit_bps > 0 and any(
                 aligned > miss for _, aligned, miss, _ in amounts
             ):
-                caps += (PipeCapTerm(pipe, copy_hit_bps * owners / _MS_PER_SECOND),)
+                caps += (PipeCapTerm(pipe, copy_hit_bps * len(lanes) / _MS_PER_SECOND),)
             copy_hits = local_hits and pipe in {"mte2_aic", "fixpipe"} and any(
                 cap.pipe == pipe for cap in caps
             )
@@ -1164,7 +1317,7 @@ class _AttentionPhysics:
             miss = sum(access.miss_bytes for access in accesses)
             stages.append(LeafStageSpec(name, ResourceWorkTerms(
                 hbm_read_bytes=0 if write else miss, hbm_write_bytes=miss if write else 0,
-            ), latency_ms=latency_ms, placement=placements((pipe, aivs if pipe in {"mte2_aiv", "mte3"} else aics)),
+            ), latency_ms=latency_ms, placement=placements((pipe, lanes)),
                 hbm_accesses=accesses, caps=caps))
 
         def scaled_parts(
@@ -1282,40 +1435,45 @@ class _AttentionPhysics:
             # Arch22 serializes the block-table command ahead of each operand DMA.
             command_setup_ms += page_depth * fixpipe_setup_ms
 
-        def kv_caps(width: int) -> tuple[PipeCapTerm, ...]:
+        def kv_caps(width: int, port: Slot[PortName]) -> tuple[PipeCapTerm, ...]:
             if antiquant:
                 rate = hw.primitive_band("P01_datacopy", "mte2_aiv_hit_bytes_per_s_per_core").value_or(0.0)
                 return (PipeCapTerm("mte2_aiv", rate * len(aivs) / _MS_PER_SECOND),) if rate else ()
-            if spec.kv_layout != "PA_BSND" or spec.num_kv_heads == 1:
+            layout = (next((physical.affine_view for contract, physical in zip(inputs, op.inputs, strict=True)
+                            if contract.port_name == port.value.value), EMPTY_SLOT) if port.present else EMPTY_SLOT)
+            if not layout.present and spec.kv_layout != "PA_BSND" and spec.num_kv_heads != 1:
                 return ()
-            if decode_schedule and len(set(active)) == 1 and owners >= spec.num_kv_heads:
-                # All head slices of the page are in flight, so the bus sees the
-                # full stripe when the owners advance over the same S2 pages.
-                full_rate = hw.primitive_band("P01_datacopy", "hbm_read_bytes_per_s").value_or(0.0)
-                if full_rate:
-                    if hw.soc_arch == "A5" and owners > rectangles:
-                        # S2 shards on independent owners can consume different
-                        # pages, so those commands use the measured strided rate.
-                        row_bytes = ceil(width * kv_elem)
-                        full_rate = min(full_rate, _strided_kv_rate(hw, row_bytes, row_bytes * spec.num_kv_heads) or full_rate)
-                    return (PipeCapTerm("hbm_r", full_rate / _MS_PER_SECOND, rate_scope="chip_total"),)
-            # PA_BSND interleaves heads inside each row. When the legacy BN
-            # owners advance through the same pages, adjacent N2 slices cover
-            # a contiguous stripe within that row at the shared memory bus.
             row_bytes = ceil(width * kv_elem)
             stripe_heads = 1
-            if legacy_s1 and len(active) == 1 and rectangles == streams:
-                stripe_heads = min(spec.num_kv_heads, owners // (1 if merge_group else group)) or 1
+            if not layout.present and legacy_s1 and len(active) == 1 and rectangles == streams:
+                stripe_heads = max(1, min(spec.num_kv_heads, owners // (1 if merge_group else group)))
+            shared_stripe = (not layout.present and spec.num_kv_heads > 1 and decode_schedule
+                             and len(set(active)) == 1 and owners >= spec.num_kv_heads)
+            lockstep = shared_stripe and (hw.soc_arch != "A5" or owners <= rectangles)
             stride = row_bytes * spec.num_kv_heads
-            stripe = row_bytes * stripe_heads
-            if stripe == stride:
-                band = hw.primitive_band("P01_datacopy", "hbm_read_bytes_per_s")
-                stripe_rate = band.value if band.found else None
-            else:
-                stripe_rate = _strided_kv_rate(hw, stripe, stride) or _strided_kv_rate(hw, row_bytes, stride)
-            if stripe_rate is None:
-                return ()
-            return (PipeCapTerm("hbm_r", stripe_rate * owners / (arch.aic_count * _MS_PER_SECOND)),)
+            if layout.present:
+                view = layout.value
+                if view.strides_bits and view.strides_bits[-1] != view.elem_bits:
+                    row_bytes = ceil(view.elem_bits / 8)
+                    stride = ceil(abs(view.strides_bits[-1]) / 8)
+                elif view.dense:
+                    stride = row_bytes
+                else:
+                    sequence_axis = (
+                        _PA_BSND_SEQUENCE_AXIS if len(view.shape) >= abs(_PA_BSND_SEQUENCE_AXIS)
+                        and view.shape[-2] == spec.num_kv_heads else -2
+                    )
+                    stride = ceil(abs(view.strides_bits[sequence_axis]) / 8) if len(view.shape) >= -sequence_axis else row_bytes
+            stripe = row_bytes * (spec.num_kv_heads if lockstep else stripe_heads)
+            full_rate = hw.primitive_band("P01_datacopy", "hbm_read_bytes_per_s").value_or(arch.hbm_read_gbps * 1e9)
+            observed = _strided_kv_rate(hw, stripe, stride) if stride > stripe else None
+            rate = min(full_rate, observed) if observed is not None else full_rate
+            if stride > stripe and observed is None:
+                burst = arch.hbm_burst_granule_bytes
+                rate *= stripe / _align(stripe, burst)
+            if not shared_stripe:
+                rate *= owners / arch.aic_count
+            return (PipeCapTerm("hbm_r", rate / _MS_PER_SECOND),)
 
         def kv_hits(size: int, row_bytes: int, scales: int, scale_row_bytes: int) -> int:
             if not reuse:
@@ -1355,10 +1513,15 @@ class _AttentionPhysics:
                    parts=scaled_parts(k_operand, key_hits, key_scales,
                                       unique_key_scales if antiquant else key_scales,
                                       key_port if key_port.present else kv_port, key_scale_port),
-                   caps=kv_caps(spec.head_dim))
+                   caps=kv_caps(spec.head_dim, key_port if key_port.present else kv_port))
             if antiquant:
                 k_operand = antiquant_operand("key", spec.head_dim)
         if kv_load is not None:
+            read_caps = (*kv_caps(spec.head_dim, key_port if key_port.present else kv_port),
+                         *kv_caps(spec.v_head_dim, value_port if value_port.present else kv_port))
+            if read_caps:
+                read_cap = replace(read_caps[0], max_rate=min(cap.max_rate for cap in read_caps))
+                kv_load = replace(kv_load, caps=(*kv_load.caps, read_cap))
             stages.append(kv_load)
         compute("qk", cube=2 * qk_cells * _align(spec.head_dim, reduction_quantum),
                 mte1_bytes=row_visits * q_operand_row + k_operand)
@@ -1399,7 +1562,7 @@ class _AttentionPhysics:
                    parts=scaled_parts(v_operand, value_hits, value_scales,
                                       unique_value_scales if antiquant else value_scales,
                                       value_port if value_port.present else kv_port, value_scale_port),
-                   caps=kv_caps(spec.v_head_dim))
+                   caps=kv_caps(spec.v_head_dim, value_port if value_port.present else kv_port))
             if antiquant:
                 v_operand = antiquant_operand("value", spec.v_head_dim)
         compute("pv", cube=2 * pv_cells * v_width, mte1_bytes=probability + v_operand)
@@ -1433,13 +1596,13 @@ class _AttentionPhysics:
             compute("context_parallel_exchange", hccl_bytes=comm)
             link_us = comm / (comm_group.effective_rank_peak_gbps * 1000)
         ports = op.output_ports or (TensorPortContract(
-            "output", "TND", spec.output_dtype,
+            "output", "TND", parse_dtype_code(spec.output_dtype),
             (spec.query_tokens, spec.num_q_heads, spec.v_head_dim),
             (spec.query_tokens, spec.num_q_heads, spec.v_head_dim), out_bytes, out_bytes,
         ),)
         if spec.return_lse and not lse_port.present:
             shape = (spec.query_tokens, spec.num_q_heads)
-            ports += (TensorPortContract("lse", "ND", "fp32", shape, shape, lse_bytes, lse_bytes),)
+            ports += (TensorPortContract("lse", "ND", DTypeCode.FP32, shape, shape, lse_bytes, lse_bytes),)
         edges = [SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(stages)]
         if decode_schedule:
             # The controller and stream join at normalization. A deep legacy
@@ -1569,9 +1732,11 @@ class _AttentionPhysics:
 
 
 ATTENTION_LEAF_DESCRIPTOR = LeafKernelDescriptor(
-    "attention", frozenset({"attention"}),
-    frozenset({"fused_infer_attention_score", _GATHER_IMPLEMENTATION, *_QFA_IMPLEMENTATIONS.values()}),
+    "attention", frozenset({"attention", "cache_commit", "vector_norm"}),
+    frozenset({"fused_infer_attention_score", _GATHER_IMPLEMENTATION, GBSA_GQA_IMPLEMENTATION,
+               cann_symbols.KvRmsNormRopeCacheV2, *_QFA_IMPLEMENTATIONS.values()}) | _ATTENTION_TRITON_IDS,
     _AttentionPhysics(),
+    declared_feature_flags=TRITON_BUFFER_FEATURE_FLAGS,
     supports_periodic_waves=True,
     upstream_sources=(_CALLER_ATTENTION_ATTENTION_V1_PY.relative_path, _CALLER_ATTENTION_ATTENTION_C8_MXFP_PY.relative_path),
 )

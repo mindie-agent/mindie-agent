@@ -43,6 +43,7 @@ from mindie_agent.sim.schema.report import (
     WorkbookParts as WorkbookPartsView,
 )
 from mindie_agent.sim.schema.report import XlsxExportSummary as XlsxExportSummary
+from mindie_agent.sim.schema.stack import load_five_tuple_ledger
 from mindie_agent.sim.schema.step import FrozenJsonMapping
 
 from .action_plan import ComparisonPlan, build_comparison_plan
@@ -81,6 +82,7 @@ from .xlsx_summary import (
     SUMMARY_COLS,
     SUMMARY_ZH,
     populate_summary_sheet,
+    validate_export_bundle,
 )
 
 #: Schema tag for XLSX export receipts.
@@ -102,8 +104,10 @@ def _validate_xlsx_bundles(
         raise ModelingError(
             "export_comparison_xlsx_requires_export_bundle: after_bundle must be an ExportBundle"
         )
+    before_bundle = validate_export_bundle(before_bundle)
     require_step_kpis(before_bundle)
     if after_bundle is not None:
+        after_bundle = validate_export_bundle(after_bundle)
         require_step_kpis(after_bundle)
         eff_cmp_req = (
             comparison_request
@@ -255,7 +259,12 @@ def prepare_comparison_xlsx(
         to_optimize_kernel_count=opt_cnt,
     )
 
-    return XlsxProjection(EMPTY_SLOT if english is None else Slot.of(english), summary, EMPTY_SLOT if brief_bytes is None else Slot.of(brief_bytes), workbook_zh=EMPTY_SLOT if chinese is None else Slot.of(chinese))
+    return XlsxProjection(
+        EMPTY_SLOT if english is None else Slot.of(english), summary,
+        EMPTY_SLOT if brief_bytes is None else Slot.of(brief_bytes),
+        workbook_zh=EMPTY_SLOT if chinese is None else Slot.of(chinese),
+        ledger_sha256=str(bundle.effective_config["ledger_sha256"]),
+    )
 
 
 WorkbookLanguage = Literal["en", "zh", "both"]
@@ -412,6 +421,8 @@ def export_bilingual_workbooks(
             before_bundle, after_bundle=after_bundle, comparison_request=comparison_request,
             comparison_plan=comparison_plan, lang=lang,
         )
+    if projection.ledger_sha256 != load_five_tuple_ledger().ledger_sha256:
+        raise ModelingError("export_receipt_admission_mismatch:ledger_sha256")
     return _publish_workbooks(projection, plan)
 
 

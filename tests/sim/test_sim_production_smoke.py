@@ -16,6 +16,7 @@ from zipfile import ZipFile
 
 import pytest
 from mindie_agent.cli import main
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.api import compose_case, evaluate_origin, export_comparison_xlsx
 from mindie_agent.sim.hub.evaluator import _typed_engine
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
@@ -27,6 +28,8 @@ from mindie_agent.sim.prediction.operators.triton import (
 from mindie_agent.sim.prediction.operators.triton.profiles import RopeGeometry
 from mindie_agent.sim.prediction.runtime.leaf_lowering import lower_leaf_program
 from mindie_agent.sim.schema.step import StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 _PROMPT_TOKENS = 32
 _OUTPUT_TOKENS = 4
@@ -47,9 +50,9 @@ def test_catalog_origin_and_report_exports(model, sku, phase, expected_op, propo
     options = {**_CASE_OPTIONS, "mtp_proposal_tokens": proposals}
     if proposals:
         options.update(spec_method="mtp", mtp_acceptance_length=1.5)
-    case = compose_case(model, sku, options=options)
+    case = compose_case(model, sku, options={"admission_mode": _PROBE, **options})
     request = StepRequest(
-        phase, tokens=_PROMPT_TOKENS if phase == "prefill" else 1 + proposals,
+        phase, admission_mode=_PROBE, tokens=_PROMPT_TOKENS if phase == "prefill" else 1 + proposals,
         context=0 if phase == "prefill" else _PROMPT_TOKENS, scope="model",
     )
     origin = evaluate_origin(case, request=request, target_synthesis=False)
@@ -91,12 +94,14 @@ def test_sim_cli_compose_and_predict(tmp_path, capsys):
     path = tmp_path / "case.json"
     assert main([
         "sim", "compose", "--model", "qwen3-8b", "--hardware", "a3", "--layers", "1",
+        "--admission-mode", _PROBE.value,
         "--tp", "1", "--dp", "1", "--ep", "1", "--concurrency", "1", "--mtp-tokens", "0",
         "--prompt-tokens", str(_PROMPT_TOKENS), "--output-tokens", str(_OUTPUT_TOKENS), "--output", str(path),
     ]) == 0
     capsys.readouterr()
     assert main([
         "sim", "predict", "step", str(path), "--view", "step", "--phase", "decode", "--scope", "model",
+        "--admission-mode", _PROBE.value,
         "--tokens", "1", "--context", str(_PROMPT_TOKENS), "--sequences", "1", "--json",
     ]) == 0
     span_ms = json.loads(capsys.readouterr().out)["payload"]["span_ms"]

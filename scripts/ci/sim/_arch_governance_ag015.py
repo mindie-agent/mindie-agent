@@ -218,6 +218,7 @@ _ALLOWED_TARGET_BACKENDS = frozenset({"ascend", "hardware_neutral"})
 _ALLOWED_EXACT_ASCEND_REPOS = frozenset({
     "Ascend/MindIE-SD",
     "Ascend/op-plugin",
+    "cann/hccl",
     "cann/ops-nn",
     "cann/ops-transformer",
     "vllm-project/vllm-ascend",

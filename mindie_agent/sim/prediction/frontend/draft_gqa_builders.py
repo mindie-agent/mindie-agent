@@ -15,22 +15,28 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, TypedDict
 
+from mindie_agent.sim.backends.abi_registry import default_abi_registry
 from mindie_agent.sim.catalog.attention_common import store_dcp_degree
 from mindie_agent.sim.catalog.cache import local_kv_heads
 from mindie_agent.sim.catalog.ops import barrier_op, cache_store_op, gemm_op, vector_op
 from mindie_agent.sim.catalog.quant import projection_quant
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
 from mindie_agent.sim.ir.domain_types import SymbolName
-from mindie_agent.sim.ir.op_contracts import OpShardingContract
+from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord, OpPortContract, OpShardingContract
+from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpAttentionContract,
     OpExecutionContract,
+    OpLoweringContract,
     OpRuntimeContract,
 )
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.operators.mla_prolog.prolog_physics import SCATTER_CACHE_ABI
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.json_codec import declared_field
 
 if TYPE_CHECKING:
+    from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.model import ModelSpec
     from mindie_agent.sim.schema.model_types import DraftSpec, QuantSpec
     from mindie_agent.sim.schema.operators import OpSpec
@@ -59,6 +65,122 @@ SCATTER_NATIVE_KIND: str = SCATTER_CACHE_ABI
 
 
 TRANSPOSE_RECIPE: str = "draft_context_kv_transpose"
+_SWA_INDICES_KERNEL = "_build_dspark_swa_indices_kernel"
+_TRITON_ROPE_KERNEL = "_triton_rope"
+_TRITON_ROPE_ARCHS = ("A3", "A5")
+_DRAFT_PHASES = frozenset({"draft", "draft_prefill"})
+_MATERIALIZED_AUX_SPEC_METHODS = frozenset({"dspark", "dflash", "dflash2"})
+_AUX_TAP_SUFFIX = "_aux_tap"
+
+
+def _triton_rope_abi_sealed() -> bool:
+    registry = default_abi_registry()
+    return all(bool(registry.lookup(_TRITON_ROPE_KERNEL, arch)) for arch in _TRITON_ROPE_ARCHS)
+
+
+def strip_gqa_draft_sequence_parallel(model: ModelSpec, runtime: Software, mode: str) -> Software:
+    """Dense GQA/SWA DSpark draft bodies execute standard TP AllReduce without FlashComm1 SP."""
+    if mode not in _DRAFT_PHASES or not model.layer_plans:
+        return runtime
+    if not all(layer.attention == "gqa" and layer.ffn == "dense" for layer in model.layer_plans):
+        return runtime
+    has_kernel_sp = "sequence_parallel" in runtime.kernels
+    has_essence_sp = (
+        runtime.engine_feature_essence.present
+        and runtime.engine_feature_essence.value.sequence_parallel.enabled
+    )
+    if not has_kernel_sp and not has_essence_sp:
+        return runtime
+    updated_kernels = (
+        {key: value for key, value in runtime.kernels.items() if key != "sequence_parallel"}
+        if has_kernel_sp else runtime.kernels
+    )
+    updated_essence = (
+        Slot.of(replace(
+            runtime.engine_feature_essence.value,
+            sequence_parallel=replace(runtime.engine_feature_essence.value.sequence_parallel, enabled=False),
+        ))
+        if has_essence_sp else runtime.engine_feature_essence
+    )
+    return replace(runtime, kernels=updated_kernels, engine_feature_essence=updated_essence)
+
+
+def _is_dspark_spec_active(runtime: Software) -> bool:
+    if runtime.engine_feature_essence.present:
+        spec_policy = runtime.engine_feature_essence.value.speculative
+        if spec_policy.method in _MATERIALIZED_AUX_SPEC_METHODS:
+            return spec_policy.num_speculative_tokens > 0 or spec_policy.draft_mode != "none"
+        if spec_policy.method != "none":
+            return False
+    raw_method = str(declared_field(runtime.metadata, "spec_method").value_or("")).strip().lower()
+    if raw_method in _MATERIALIZED_AUX_SPEC_METHODS:
+        return True
+    raw_mode = str(declared_field(runtime.metadata, "draft_mode").value_or("")).strip().lower()
+    if raw_mode in _MATERIALIZED_AUX_SPEC_METHODS:
+        return True
+    return runtime.dspark.present
+
+
+def _is_attnres_fwd(op: OpSpec) -> bool:
+    kernels = op.execution.kernels
+    if not kernels.present:
+        return False
+    hyper = kernels.value.hyper_connection
+    return hyper.present and hyper.value.attn_res.present
+
+
+def _rekey_aux_tap_subgraphs(op: OpSpec, aux_id: str) -> OpSpec:
+    lowering = op.execution.lowering
+    aux_node = NodeId(aux_id)
+    memberships = tuple(
+        replace(group, key=f"{aux_id}.group", member_ids=(aux_node,))
+        for group in lowering.structure_subgraph_memberships
+    )
+    entries = tuple(
+        replace(group, key=f"{aux_id}.group", member_ids=(aux_node,))
+        for group in lowering.structure_subgraph_entries
+    )
+    subgraphs = tuple(
+        replace(group, key=f"{aux_id}.group", member_ids=(aux_node,))
+        for group in lowering.structure_subgraphs
+    )
+    return op.with_execution(replace(
+        op.execution,
+        lowering=replace(
+            lowering,
+            structure_subgraph_memberships=memberships,
+            structure_subgraph_entries=entries,
+            structure_subgraphs=subgraphs,
+        ),
+    ))
+
+
+def emit_dspark_aux_attnres_taps(
+    ops: Sequence[OpSpec], *, model: ModelSpec, runtime: Software, mode: str,
+) -> list[OpSpec]:
+    """Emit materialized AttnResFwd aux-layer taps for GQA/SWA DSpark drafts on AttnRes targets."""
+    if mode in _DRAFT_PHASES or not model.auxiliary.present or not model.auxiliary.value.dspark.present:
+        return list(ops)
+    draft = model.auxiliary.value.dspark.value
+    if draft.attention_kind != "gqa" or not draft.target_layer_ids or not _is_dspark_spec_active(runtime):
+        return list(ops)
+    tapped_layers = frozenset(draft.target_layer_ids)
+    if not any(_is_attnres_fwd(op) for op in ops):
+        return list(ops)
+    emitted_layers: set[int] = set()
+    result: list[OpSpec] = []
+    for op in ops:
+        if op.layer in tapped_layers and op.layer not in emitted_layers and _is_attnres_fwd(op):
+            emitted_layers.add(op.layer)
+            aux_id = f"{op.op_id}{_AUX_TAP_SUFFIX}"
+            aux_op = _rekey_aux_tap_subgraphs(replace(op, op_id=aux_id), aux_id)
+            existing_controls = op.ports.control_edges.value if op.ports.control_edges.present else ()
+            next_controls = (*existing_controls, ControlEdgeRecord(NodeId(aux_id)))
+            ordered_op = op.with_ports(replace(op.ports, control_edges=Slot.of(next_controls)))
+            result.extend((aux_op, ordered_op))
+        else:
+            result.append(op)
+    return result
 
 
 class _DraftCallScope(TypedDict):
@@ -214,29 +336,18 @@ def prepare_gqa_context(
         effective_cp = 1
 
     common: _DraftCallScope = {"stage": stage, "layer": -1, "requests": requests, "phase": "draft"}
-    norm = vector_op(
-        op_id=prefix + "context_norm",
-        deps=(projection.op_id,),
-        elements=rows * int(draft.hidden_size),
-        ops_per_element=NORM_OPS_PER_ELEMENT,
-        dtype=draft.activation_dtype,
-        family="rmsnorm",
-        recipe="draft_context_norm",
-        **common,
-    )
-    ops.append(norm)
-
+    # Speculation context projection already emits the single post-projection RmsNorm (`main_norm`).
     mode = _resolve_gqa_projection_mode(draft)
     proj_category = str(draft.weight_category or "attn.qkv")
     layer_rotary_dims = tuple(_layer_rotary_dim(draft, layer, head_dim) for layer in range(num_layers))
     if mode == "fused_kv_bank":
         layer_kv_ready = _emit_fused_bank_kv(
-            ops, draft, model, norm, prefix, rows, num_layers, kv_heads_local,
+            ops, draft, model, projection, prefix, rows, num_layers, kv_heads_local,
             head_dim, local_kv_width, proj_category, common, tp, layer_rotary_dims,
         )
     else:
         layer_kv_ready = _emit_per_layer_qkv(
-            ops, draft, model, norm, prefix, rows, num_layers, kv_heads_local,
+            ops, draft, model, projection, prefix, rows, num_layers, kv_heads_local,
             local_q_width, local_kv_width, proj_category, common, tp, layer_rotary_dims,
         )
 
@@ -269,23 +380,20 @@ def prepare_gqa_context(
     if int(query_rows) > 0:
         embedding = vector_op(
             op_id=prefix + "query_embedding",
-            deps=(),
+            deps=tuple(ready_deps),
             elements=query_rows * int(draft.hidden_size),
             ops_per_element=0,
             dtype=draft.activation_dtype,
             family="embedding",
             recipe="draft_query_embedding",
+            shape=Slot.of((query_rows, draft.hidden_size)),
+            ports=OpPortContract(
+                control_edges=Slot.of(tuple(ControlEdgeRecord(NodeId(dep)) for dep in ready_deps)),
+            ),
             **common,
         )
-        ready = barrier_op(
-            op_id=prefix + "context_query_ready",
-            deps=(*ready_deps, embedding.op_id),
-            recipe="draft_context_query_ready",
-            shape=(rows, query_rows),
-            **common,
-        )
-        ops.extend((embedding, ready))
-        return ready.op_id
+        ops.append(embedding)
+        return embedding.op_id
     ready = barrier_op(
         op_id=prefix + "context_query_ready",
         deps=tuple(ready_deps),
@@ -295,6 +403,35 @@ def prepare_gqa_context(
     )
     ops.append(ready)
     return ready.op_id
+
+
+def uses_dspark_swa_indices(draft: DraftSpec, target_dcp: int) -> bool:
+    """Separately allocated GQA pages use FIA's sliding mask and block table."""
+    separate_gqa = target_dcp > 1 and draft.attention_kind == "gqa" and not draft.dcp_sharded
+    return draft.architecture == "swa" and draft.sliding_window > 0 and not separate_gqa
+
+
+def build_dspark_swa_indices(
+    draft: DraftSpec, views: Sequence[RequestView], *, prefix: str, stage: int, rows: int,
+) -> OpSpec:
+    window = draft.sliding_window
+    context = max((min(view.context, window) for view in views if not view.padding), default=0)
+    length_bytes = rows * SLOT_INDEX_BYTES
+    return vector_op(
+        op_id=prefix + "swa_indices", deps=(), stage=stage, layer=-1,
+        requests=tuple(view.request_id for view in views), phase="draft",
+        elements=rows * window, ops_per_element=1, dtype="int32",
+        family="elementwise", recipe="draft_swa_indices", shape=Slot.of((rows, window)),
+        write_bytes_override=Slot.of(rows * window * SLOT_INDEX_BYTES + length_bytes),
+        ports=OpPortContract(tensor_outputs=(
+            TensorGeometry(PortName("swa_indices"), dtype=Slot.of(DTypeCode.INT32), shape=Slot.of((rows, window))),
+            TensorGeometry(PortName("swa_lengths"), dtype=Slot.of(DTypeCode.INT32), shape=Slot.of((rows,))),
+        )),
+        execution=OpExecutionContract(
+            attention=OpAttentionContract(context_rows=Slot.of(context), noncausal=Slot.of(not draft.causal)),
+            lowering=OpLoweringContract(native_kind=Slot.of(SymbolName(_SWA_INDICES_KERNEL))),
+        ),
+    )
 
 
 def _emit_fused_bank_kv(
@@ -363,6 +500,10 @@ def _emit_fused_bank_kv(
         rotary_dim = layer_rotary_dims[0]
         if rotary_dim <= 0:
             return tuple(k_norm_ids)
+        rope_lowering = (
+            OpLoweringContract(native_kind=Slot.of(SymbolName(_TRITON_ROPE_KERNEL)))
+            if _triton_rope_abi_sealed() else OpLoweringContract()
+        )
         fused_rope = vector_op(
             op_id=prefix + "context_k_rope",
             deps=tuple(k_norm_ids),
@@ -371,8 +512,12 @@ def _emit_fused_bank_kv(
             dtype=draft.activation_dtype,
             family="rotary",
             recipe="draft_context_k_rope",
-            shape=Slot.of((num_layers * rows, local_kv_width)),
-            execution=OpExecutionContract(runtime=OpRuntimeContract(layers=Slot.of(num_layers)), attention=OpAttentionContract(rotary_dim=Slot.of(rotary_dim))),
+            shape=Slot.of((num_layers * rows, kv_heads_local, head_dim)),
+            execution=OpExecutionContract(
+                runtime=OpRuntimeContract(layers=Slot.of(num_layers)),
+                attention=OpAttentionContract(rotary_dim=Slot.of(rotary_dim)),
+                lowering=rope_lowering,
+            ),
             **common,
         )
         ops.append(fused_rope)

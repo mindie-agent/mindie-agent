@@ -28,7 +28,8 @@
     plus the bounded convolution ring, exactly like the Kimi/Bailing KDA
     plans.  Only MLA/DSA layers own ``kv_lora_rank + qk_rope`` cache rows.
   * Standard GLM-4/4.5 plans are GQA with ``2*num_kv_heads*head_dim`` cache
-    rows, not latent MLA; partial RoPE, bias and extra norms become gaps.
+    rows. Modern GLM MoE declares partial RoPE, packed QKV bias and grouped
+    sigmoid routing independently of the cache geometry.
 
 [Timeouts & Locks]
   Pure mapping reads.
@@ -41,7 +42,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import TypedDict
 
-from mindie_agent.sim.catalog.config import _int
+from mindie_agent.sim.catalog.config import _bool, _float, _int
 from mindie_agent.sim.catalog.draft_spec import parse_draft_max_position_embeddings
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
@@ -57,6 +58,8 @@ from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec, merge_source
 
 DEFAULT_QK_HEAD_DIM = 256
+GQA_WITH_QKV_BIAS = "gqa_with_qkv_bias"
+GLM_MOE_ROTARY_FRACTION = 0.5
 MTP_PP_CAPABILITY = (1, 2, 4, 8, 16)
 GLM_KDA_GATE_LOWER_BOUND = -5.0
 FP32_STATE_BYTES = 4
@@ -232,6 +235,8 @@ def _glm_kda_plan(
         conv_state_dtype="bf16",
         kda_gate_lower_bound=Slot.of(GLM_KDA_GATE_LOWER_BOUND),
         kda_batch_chunk_norm=True,
+        kda_beta_in_kernel=True,
+        kda_output_writeback=True,
         state_bytes=float(
             kda_heads * kda_dim * kda_dim * FP32_STATE_BYTES
             + conv_width * (conv_k - 1) * 2
@@ -423,8 +428,8 @@ def _aux_glm(c: Mapping[str, JsonValue]) -> AuxiliarySpec:
         target_shared_embedding=True, target_shared_lm_head=True,
         base_logits=True, pp_capability=MTP_PP_CAPABILITY,
         vocab_size=wire_integer(c["vocab_size"], "invalid_vocab_size"),
-        mhc_mult=_int(c, "hc_mult") if hyper else 0,
-        mhc_sinkhorn_iters=_int(c, "hc_sinkhorn_iters") if hyper else 0,
+        mhc_mult=0 if normalized_mtp_input else (_int(c, "hc_mult") if hyper else 0),
+        mhc_sinkhorn_iters=0 if normalized_mtp_input else (_int(c, "hc_sinkhorn_iters") if hyper else 0),
         mhc_final_collapse="none" if hyper else "",
         max_position_embeddings=parse_draft_max_position_embeddings(c),
         source=merge_source(
@@ -456,9 +461,10 @@ def _glm_rope_split(c: Mapping[str, JsonValue], head_dim: int) -> tuple[int, int
     partial_rotary = c.get("partial_rotary_factor")
     if partial_rotary is None:
         partial_rotary = rope_params.get("partial_rotary_factor")
-    factor = wire_number(partial_rotary if partial_rotary is not None else 1.0, "catalog_numeric_value_invalid")
+    default = GLM_MOE_ROTARY_FRACTION if c.get("n_routed_experts") is not None else 1.0
+    factor = wire_number(partial_rotary if partial_rotary is not None else default, "catalog_numeric_value_invalid")
     rope = int(head_dim * factor)
-    if rope < 0 or rope > head_dim:
+    if not 0 < factor <= 1 or rope <= 0 or rope % 2:
         raise ModelingError(f"model_config_glm_partial_rope_invalid:{factor}")
     return head_dim - rope, rope
 
@@ -494,13 +500,15 @@ def _standard_glm_plans(c: Mapping[str, JsonValue]) -> list[LayerPlan]:
     shared = _int(c, "n_shared_experts")
     first_dense = _int(c, "first_k_dense_replace")
     qk_norm = bool(c.get("use_qk_norm", False))
+    architecture = GQA_WITH_QKV_BIAS if _bool(c, "attention_bias", False) else "gqa"
+    routed_scale = _float(c, "routed_scaling_factor", 1.0)
     plans: list[LayerPlan] = []
     for index in range(layers):
         moe = experts_raw is not None and index >= first_dense
         if moe and (experts <= 0 or top_k <= 0 or moe_i <= 0):
             raise ModelingError(f"model_config_glm_moe_dims_invalid:{index}")
         plans.append(LayerPlan(
-            index=index, attention="gqa", architecture="gqa",
+            index=index, attention="gqa", architecture=architecture,
             ffn="moe" if moe else "dense",
             num_heads=heads, num_kv_heads=kv_heads, head_dim=head_dim,
             qk_nope_head_dim=nope, qk_rope_head_dim=rope, qk_norm=qk_norm,
@@ -516,6 +524,8 @@ def _standard_glm_plans(c: Mapping[str, JsonValue]) -> list[LayerPlan]:
             router_norm_topk=bool(c.get("norm_topk_prob", False)),
             router_groups=_int(c, "n_group"),
             router_group_topk=_int(c, "topk_group"),
+            router_noaux_tc=moe,
+            routed_scaling_factor=routed_scale if moe else 1.0,
             native_layer_id=index, scope="body",
         ))
     return plans
@@ -563,16 +573,8 @@ def _standard_glm_gaps(c: Mapping[str, JsonValue]) -> tuple[str, ...]:
         if bool(c.get("apply_residual_connection_post_layernorm", False)):
             gaps.append("residual_connection_post_layernorm_not_modeled")
         return tuple(gaps)
-    head_dim = _int(c, "head_dim")
-    _, rope = _glm_rope_split(c, head_dim)
-    if rope != head_dim:
-        gaps.append(f"partial_rope_{rope}_of_{head_dim}_not_in_attention_plan")
-    if bool(c.get("attention_bias", False)):
-        gaps.append("attention_bias_qkv_not_in_layer_plan")
-    if c.get("n_routed_experts") is not None:
-        gaps.append("router_sigmoid_correction_bias_and_routed_scaling_not_in_layer_plan")
-        if _int(c, "num_nextn_predict_layers") > 0:
-            gaps.append("optional_mtp_not_modeled")
-    else:
+    if c.get("n_routed_experts") is None:
         gaps.append("additional_post_self_attn_and_post_mlp_norms_not_in_layer_schema")
+    elif c.get("kv_lora_rank"):
+        gaps.append("router_sigmoid_correction_bias_and_routed_scaling_not_in_layer_plan")
     return tuple(gaps)

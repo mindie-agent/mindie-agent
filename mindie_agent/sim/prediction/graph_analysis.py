@@ -113,6 +113,7 @@ from .runtime.exposed_clocks import (
     unavailable_breakdown as unavailable_clock_breakdown,
 )
 from .runtime.host_submission import (
+    DispatchInterval,
     ScheduledIteration,
     StarsDescriptorQueue,
     StarsDescriptorRecord,
@@ -120,6 +121,7 @@ from .runtime.host_submission import (
     _calibrated_stars_spec,
     _stars_is_noop_placeholder,
     is_zero_kernel_view,
+    requires_pre_replay_sync,
     submission_policy_for,
 )
 from .runtime.split_barrier import (
@@ -666,25 +668,27 @@ def _rebind_with_binding(
     return visit(value)
 
 
-def rebind_analysis_requests(
-    value: _RebindValue, source_views: Iterable[RequestView], target_views: Iterable[RequestView],
-) -> _RebindValue:
-    """Rename every complete program record from one replica to another.
+class AnalysisRequestRebinder:
+    """Share an immutable program's request search across replica rebindings."""
 
-    The immutable records carry nested request subsets, draft-row maps, ports
-    and typed metadata, so a string rewrite is bounded by the exact declared
-    request identities of both replicas.
-    """
-    binding = {source.request_id: target.request_id
-               for source, target in zip(source_views, target_views, strict=True)}
-    if not binding:
-        return value
-    pattern = re.compile(
-        r"(?<![\w@])(?:" + "|".join(
-            re.escape(key) for key in sorted(binding, key=len, reverse=True))
-        + r")(?![\w@])")
-    prefix = _longest_common_prefix(tuple(binding))
-    return _rebind_with_binding(value, binding, prefix, pattern, {})
+    def __init__(self, value: _RebindValue, source_ids: tuple[str, ...]) -> None:
+        self.value = value
+        self.source_ids = source_ids
+        self.prefix = _longest_common_prefix(source_ids) if source_ids else ""
+        self.pattern = re.compile(
+            r"(?<![\w@])(?:" + "|".join(
+                re.escape(key) for key in sorted(set(source_ids), key=len, reverse=True))
+            + r")(?![\w@])")
+        self.fields: _RebindFieldNames = {}
+        self.presence = _scan_prefix_presence(value, self.prefix, self.fields) if self.prefix else None
+
+    def bind(self, views: Iterable[RequestView]) -> _RebindValue:
+        binding = {src: view.request_id for src, view in zip(self.source_ids, views, strict=True)}
+        if not binding:
+            return self.value
+        return _rebind_with_binding(
+            self.value, binding, self.prefix, self.pattern, self.fields, has_pfx=self.presence,
+        )
 
 
 def rebind_analysis_requests_many(
@@ -695,22 +699,10 @@ def rebind_analysis_requests_many(
     source_ids = tuple(v.request_id for v in source_views)
     if not source_ids or not target_views_by_key:
         return {k: value for k in target_views_by_key}
-    prefix = _longest_common_prefix(source_ids)
-    pattern = re.compile(
-        r"(?<![\w@])(?:" + "|".join(
-            re.escape(key) for key in sorted(set(source_ids), key=len, reverse=True))
-        + r")(?![\w@])")
-    dc_fields: _RebindFieldNames = {}
-    has_pfx = _scan_prefix_presence(value, prefix, dc_fields) if prefix else None
+    rebinder = AnalysisRequestRebinder(value, source_ids)
     out = {}
     for replica_key, target_views in target_views_by_key.items():
-        binding = {
-            src: tgt.request_id
-            for src, tgt in zip(source_ids, target_views, strict=True)
-        }
-        rebound = _rebind_with_binding(
-            value, binding, prefix, pattern, dc_fields, has_pfx=has_pfx,
-        )
+        rebound = rebinder.bind(target_views)
         if not _is_operator_graph(rebound):
             raise ModelingError("rebound_graph_requires_operator_occurrences")
         out[replica_key] = rebound
@@ -2347,6 +2339,7 @@ def finalize_step(
     prefix: str, scope: str, input_ready: Event, physical_ops: Sequence[OpSpec],
     ids: Mapping[str, Event], declared_commits: Mapping[str, Event],
     host_submits: Sequence[tuple[int, int, Event]], kv_layer_events: _StageEvents,
+    forward_starts: Sequence[Event], dispatch_intervals: list[DispatchInterval],
     kv_writeback_events: Sequence[Event], emitted_tokens: Mapping[str, int] | None,
 ) -> ScheduledIteration:
     """Emit device completion, offload release, serving output, and step summary."""
@@ -2372,6 +2365,7 @@ def finalize_step(
         prefix + ":complete", after=(device_complete,),
         latency=execution.submission.completion_ms if execution.include_submission else 0,
         owner=owner)
+    dispatch_intervals.append(DispatchInterval("host", completion))
     fallback_commits = {
         view.request_id: completion for view in work.plan.requests
         if view.request_id not in declared_commits}
@@ -2379,9 +2373,25 @@ def finalize_step(
     emitted: Mapping[str, int] = emitted_tokens if emitted_tokens is not None else {
         view.request_id: int(view.draft_advanced_tokens or 1)
         for view in work.plan.requests if view.samples}
-    host_results, clients, host_complete = execution.serving_io.output(
-        execution, prefix, replica, work, commits, completion, emitted)
-    if execution.serving_io.enabled:
+    serving_io = execution.serving_io
+    recorder = (serving_io if isinstance(serving_io, ServingIO) and serving_io.enabled
+                and emitted and "d2h" in execution.case.runtime.serving_io else None)
+    recording = recorder.record_events if recorder is not None else False
+    if recorder is not None:
+        recorder.record_events = True
+    try:
+        host_results, clients, host_complete = serving_io.output(
+            execution, prefix, replica, work, commits, completion, emitted)
+    finally:
+        if recorder is not None:
+            recorder.record_events = recording
+    if recorder is not None:
+        batch = recorder.batch_events[prefix] if recording else recorder.pop_batch_events(prefix)
+        if batch is None:
+            raise ModelingError("obs_wall_d2h_events_missing")
+        dispatch_intervals.append(DispatchInterval("d2h", batch["d2h_ready"], Slot.of((batch["output_ready"],))))
+    if serving_io.enabled:
+        dispatch_intervals.append(DispatchInterval("host", host_complete))
         completion = engine.submit(
             prefix + ":step_ready", after=(completion, host_complete),
             owner=owner)
@@ -2393,7 +2403,7 @@ def finalize_step(
         work.implementation_selections,
         tuple({entry: None for entry in host_submits}),
         dict(declared_commits), dict(fallback_commits),
-        Slot.of(offload_release))
+        Slot.of(offload_release), tuple(forward_starts), tuple(dispatch_intervals))
     def record_step(_event: Event) -> None:
         execution.step_summary.record(step)
 
@@ -2546,7 +2556,7 @@ def _submit_eager_counts_allgather(
 
 def schedule_eager_moe_split_barrier(
     execution: DeclaredGraphReplay, op: OpSpec, replica: int, scope: str,
-    name: str, deps: list[Event], ids: Mapping[str, Event],
+    name: str, deps: list[Event], ids: Mapping[str, Event], dispatch_intervals: list[DispatchInterval],
 ) -> Event | None:
     """Wire ``EagerSplitBarrier`` into host+device Prefill Eager MoE dispatch."""
     if (not execution.include_submission
@@ -2617,6 +2627,13 @@ def schedule_eager_moe_split_barrier(
             results.append(res)
             if rep_i == replica:
                 deps.append(res.dispatch_ready)
+                dispatch_intervals.extend((
+                    DispatchInterval("d2h", res.input_splits_d2h, Slot.of((res.histogram,))),
+                    DispatchInterval("d2h", res.output_splits_d2h, Slot.of((res.allgather_counts,))),
+                    DispatchInterval("host", res.host_consume),
+                ))
+                if res.explicit_device_sync.present:
+                    dispatch_intervals.append(DispatchInterval("sync", res.explicit_device_sync.value))
             for rname in res.d2h_resources:
                 if rname not in all_d2h_resources:
                     all_d2h_resources.append(rname)
@@ -3019,7 +3036,7 @@ class DeclaredGraphReplay(OperatorProgramReplay):
         self, plan: IterationPlan, view: RequestView, origin: EvaluatedOriginReceipt, replica: int = 0,
         *, after: Sequence[Event] = (),
     ) -> ScheduledIteration:
-        """Reserve die service for the sealed device span and replay declared fabric work."""
+        """Replay the sealed wall around the die reservation and declared fabric work."""
         from mindie_agent.sim.schema.step import NS_PER_MS
 
         if not origin.memory.fits_hbm:
@@ -3027,7 +3044,11 @@ class DeclaredGraphReplay(OperatorProgramReplay):
         engine = self.engine
         prefix = f"{self.namespace}r{replica}:{view.phase}:{plan.iteration}"
         start_ms = engine.now
-        span_ms = origin.summary.step_span_ns / NS_PER_MS
+        span_ns = origin.summary.step_span_ns
+        sealed = origin.summary.obs_wall
+        if sealed.present and sealed.value.wall_ns != span_ns:
+            sealed = EMPTY_SLOT
+        forward_ns = sealed.value.forward_ns if sealed.present else span_ns
         dies = [die for (owner, _), stage_dies in self.stage_dies.items()
                 if owner == replica for die in stage_dies]
         if not dies or len({die.rank for die in dies}) != len(dies):
@@ -3036,7 +3057,7 @@ class DeclaredGraphReplay(OperatorProgramReplay):
         for die in dies:
             key = f"{self.namespace}die{die.rank}:device_commit"
             ports[key] = Resource(key, 1.0, "ms", "fifo")
-        work = dict.fromkeys(ports, span_ms)
+        work = dict.fromkeys(ports, forward_ns / NS_PER_MS)
         for kernel in origin.kernels:
             if not kernel.issued_work.present:
                 continue
@@ -3062,9 +3083,19 @@ class DeclaredGraphReplay(OperatorProgramReplay):
         scheduler_ms = self.submission.scheduler_ms if self.include_submission else 0.0
         completion_ms = self.submission.completion_ms if self.include_submission else 0.0
         scheduled = (engine.submit(prefix + ":schedule", latency=scheduler_ms, after=after),) if scheduler_ms else after
-        device_complete = engine.submit(
-            prefix + ":device_commit", after=scheduled, work=work, coupled=True,
+        before_ns = sealed.value.a_ns - sealed.value.s_ns if sealed.present else 0
+        after_ns = sealed.value.w_ns - sealed.value.b_ns if sealed.present else 0
+        forward_ready = (
+            (engine.submit(prefix + ":origin_entry", after=scheduled, latency=before_ns / NS_PER_MS),)
+            if before_ns else scheduled
+        )
+        forward = engine.submit(
+            prefix + (":forward" if after_ns else ":device_commit"), after=forward_ready, work=work, coupled=True,
             metadata=TaskSubmissionFields({"boundary": f"isolated_{view.phase}_origin", "origin_sha256": origin.receipt_sha256}),
+        )
+        device_complete = (
+            engine.submit(prefix + ":device_commit", after=(forward,), latency=after_ns / NS_PER_MS)
+            if after_ns else forward
         )
         completion = (
             engine.submit(prefix + ":complete", after=(device_complete,), latency=completion_ms)
@@ -3076,6 +3107,11 @@ class DeclaredGraphReplay(OperatorProgramReplay):
             max(view.q_len, view.padded_q_len),
             EMPTY_SLOT, "none", len(origin.kernels), commits, device_complete, {}, {},
             declared_commits=commits,
+            dispatch_intervals=(
+                *(DispatchInterval("host", event) for event in scheduled if scheduler_ms),
+                *((DispatchInterval("host", completion),) if completion_ms else ()),
+            ),
+            priced_forward=Slot.of((sealed.value, forward)) if sealed.present else EMPTY_SLOT,
         )
         def record_step(_event: Event) -> None:
             self.step_summary.record(step)
@@ -3094,6 +3130,8 @@ class DeclaredGraphReplay(OperatorProgramReplay):
         ids: dict[str, Event] = dict(external_inputs or {})
         declared_commits: dict[str, Event] = {}
         host_submits: list[tuple[int, int, Event]] = []
+        forward_starts: list[Event] = []
+        dispatch_intervals: list[DispatchInterval] = []
         physical_ops = (work.ops if self._preexpanded_graph_work and work.recipe == "declared_graph"
                         else self.recipes.expand(work.ops))
         physical_ops = _graph_submission_order(physical_ops, ids)
@@ -3114,8 +3152,11 @@ class DeclaredGraphReplay(OperatorProgramReplay):
             scheduler_ms = self.submission.scheduler_ms if self.include_submission else 0
             schedule = engine.submit(prefix + ":schedule", {f"{self.namespace}scheduler@r{replica}": scheduler_ms},
                                      release=release_ms, owner=f"replica:{replica}")
+            dispatch_intervals.append(DispatchInterval("host", schedule))
         self.schedules[replica] = schedule
         prepared, input_ready = self.serving_io.input(self, prefix, replica, schedule, work)
+        if prepared is not schedule:
+            dispatch_intervals.append(DispatchInterval("host", prepared))
         from .program.kernel_groups import KernelGroups, declaration
         graph_launch: dict[tuple[int, CaptureSegmentKey | None], Event] = {}
         previous_submission: dict[int, bool] = {}
@@ -3182,18 +3223,26 @@ class DeclaredGraphReplay(OperatorProgramReplay):
                       bool(context.work or (isinstance(recipe, _CollectiveRecipe) and recipe.algorithm)))
             host_launch = None
             if submit and self.include_submission:
+                replay_sync = captured and scope == "full" and requires_pre_replay_sync(
+                    self.case.runtime, "aclgraph_full", draft=op.capture_replay.producer_scope == "draft",
+                )
                 host_launch = self._submit_eager_host_launch(
                     engine, stage_key, name, names, owner, prepared, deps,
                     captured, capture_key, graph_launch, host_submits, previous_submission,
-                    len(mutable_layers.get(capture_key, ())))
+                    len(mutable_layers.get(capture_key, ())), dispatch_intervals,
+                    synchronizes_host=op.capture_replay.synchronizes_host or replay_sync)
                 deps.append(host_launch)
 
             stars_issued = self._issue_eager_descriptors(
                 engine, op, stage_key, owner, submit, captured, capture_key,
                 host_launch, prepared, deps, step_replay_ids)
+            dispatch_intervals.extend(
+                DispatchInterval("stars", record.issue_done_event.value)
+                for _, record, _ in stars_issued
+            )
 
             barrier_entry = schedule_eager_moe_split_barrier(
-                self, op, replica, scope, name, deps, ids
+                self, op, replica, scope, name, deps, ids, dispatch_intervals
             )
             ready = engine.submit(name + ":ready", after=tuple(deps) or (schedule,), owner=owner)
             cross_dp = len(collective_participant_replicas(
@@ -3211,6 +3260,8 @@ class DeclaredGraphReplay(OperatorProgramReplay):
                 layer_entries[op.layer] = ready
             phase_ready: Event = kernel_groups.phase_ready(op, ready, name)
             ready = phase_ready
+            if submit:
+                forward_starts.append(barrier_entry if barrier_entry is not None else ready)
             recipe_name = op.recipe or type(recipe).__name__
             self.recipes_used[recipe_name] = self.recipes_used.get(recipe_name, 0) + 1
             self._op_accounting[(int(replica), str(op.op_id))] = (
@@ -3274,6 +3325,7 @@ class DeclaredGraphReplay(OperatorProgramReplay):
             self, work, replica, release_ms, prefix=prefix, scope=scope,
             input_ready=input_ready, physical_ops=physical_ops, ids=ids,
             declared_commits=declared_commits, host_submits=host_submits,
+            forward_starts=forward_starts, dispatch_intervals=dispatch_intervals,
             kv_layer_events=kv_layer_events,
             kv_writeback_events=kv_writeback_events,
             emitted_tokens=emitted_tokens)
@@ -3312,7 +3364,8 @@ class DeclaredGraphReplay(OperatorProgramReplay):
         self, engine: Engine, stage_key: _StageKey, name: str, names: Mapping[str, str],
         owner: str, prepared: Event, deps: Sequence[Event], captured: bool, capture_key: _CaptureKey,
         graph_launch: dict[_CaptureKey, Event], host_submits: list[tuple[int, int, Event]],
-        previous_submission: dict[int, bool], mutable_layers: int,
+        previous_submission: dict[int, bool], mutable_layers: int, dispatch_intervals: list[DispatchInterval],
+        *, synchronizes_host: bool,
     ) -> Event:
         if captured and capture_key in graph_launch:
             return graph_launch[capture_key]
@@ -3326,9 +3379,13 @@ class DeclaredGraphReplay(OperatorProgramReplay):
             update_ms = envelope.graph_task_update_ms or envelope.host_submit_ms / GRAPH_TASK_UPDATE_DIVISOR
             duration += mutable_layers * update_ms
         host_deps: tuple[Event, ...] = (prepared,) if prior_host is None else (prepared, prior_host)
-        if previous is not None and previous != captured and self.submission.piecewise_sync_ms:
-            duration += self.submission.piecewise_sync_ms
+        piecewise_sync = previous is not None and previous != captured and bool(self.submission.piecewise_sync_ms)
+        if piecewise_sync or synchronizes_host:
+            fence = engine.boundary(name + ":host_fence", after=deps)
+            dispatch_intervals.append(DispatchInterval("sync", fence, Slot.of(host_deps)))
             host_deps += tuple(deps)
+        if piecewise_sync:
+            duration += self.submission.piecewise_sync_ms
         host_launch = engine.submit(name + ":submit", {names["host"]: duration},
                                     after=host_deps, owner=owner)
         self.hosts[stage_key] = host_launch
@@ -3338,6 +3395,7 @@ class DeclaredGraphReplay(OperatorProgramReplay):
             graph_launch[capture_key] = host_launch
         start = engine.start_boundary(host_launch, name + ":host_submit")
         host_submits.append((*stage_key, start))
+        dispatch_intervals.append(DispatchInterval("host", host_launch))
         return host_launch
 
     def _issue_eager_descriptors(

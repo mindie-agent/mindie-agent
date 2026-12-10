@@ -17,7 +17,13 @@ from typing import Literal
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.ir.bindings import PortName, ResolvedAbiCapability, ResolvedHardwareEnv
+from mindie_agent.sim.ir.bindings import (
+    DTypeCode,
+    PortName,
+    ResolvedAbiCapability,
+    ResolvedHardwareEnv,
+    parse_dtype_code,
+)
 from mindie_agent.sim.ir.leaf_linkage import SpeculativeStepContract, TensorPortContract
 from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram, ResourceWorkTerms
 from mindie_agent.sim.ir.leaf_specs import (
@@ -35,11 +41,7 @@ from mindie_agent.sim.prediction.operators.causal_conv import CAUSAL_CONV_DESCRI
 from mindie_agent.sim.prediction.operators.kda import KDA_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.linear_attention import LINEAR_ATTENTION_DESCRIPTOR
 from mindie_agent.sim.prediction.operators.recurrent import RECURRENT_DESCRIPTOR
-from mindie_agent.sim.prediction.operators.triton import (
-    TRITON_AIV_LEAF_DESCRIPTOR,
-    TritonKernel,
-    TritonKernelSpec,
-)
+from mindie_agent.sim.prediction.operators.triton import TritonKernel
 from mindie_agent.sim.prediction.operators.triton.profiles import (
     TritonLaunchGeometry,
     triton_program_for_op,
@@ -72,9 +74,10 @@ def _physical(
     )
 
 
-def _tensor(name: str, shape: tuple[int, ...], dtype: str = "bf16") -> PhysicalTensorLayout:
-    size = int(prod(shape) * dtype_bytes(dtype))
-    return PhysicalTensorLayout(name, shape, shape, "ND", dtype, size, size)
+def _tensor(name: str, shape: tuple[int, ...], dtype: str | DTypeCode = DTypeCode.BF16) -> PhysicalTensorLayout:
+    dtype_code = parse_dtype_code(dtype)
+    size = int(prod(shape) * dtype_bytes(dtype_code.value))
+    return PhysicalTensorLayout(name, shape, shape, "ND", dtype_code, size, size)
 
 
 def _port_bytes(program: LeafExecutionProgram) -> dict[tuple[str, Slot[PortName]], int]:
@@ -89,16 +92,16 @@ def _port_bytes(program: LeafExecutionProgram) -> dict[tuple[str, Slot[PortName]
 def test_triton_profile_accepts_default_and_bound_launch_geometry(hw: ResolvedHardwareEnv) -> None:
     kernel = TritonKernel.WRITE_OUTPUT
     op = _physical(
-        "triton", kernel, kernel, VectorNormKernelSpec(variant="elementwise_generic", rows=5, width=32),
+        "recurrent", kernel, kernel, VectorNormKernelSpec(variant="triton", rows=5, width=32),
         launch="triton", inputs=(_tensor("source", (5, 32)), _tensor("query_ends", (1,), "int32")),
         outputs=(_tensor("destination", (5, 32)),),
     )
-    leaf = TRITON_AIV_LEAF_DESCRIPTOR.kernel
+    leaf = RECURRENT_DESCRIPTOR.kernel
     assert triton_program_for_op(op) == triton_program_for_op(op, TritonLaunchGeometry())
     tiled = triton_program_for_op(op, launch=TritonLaunchGeometry(rows_per_program=2))
     assert tiled.grid_programs == 3
-    assert tiled.tail_work is not None
-    bound_op = replace(op, spec=TritonKernelSpec(rows=5, width=32, program=tiled))
+    assert tiled.tail_work.present
+    bound_op = replace(op, spec=VectorNormKernelSpec(variant="triton", rows=5, width=32, triton_program=Slot.of(tiled)))
     assert bound_op.kernel_sha256 != op.kernel_sha256
     for candidate in (op, bound_op):
         program = leaf.build_program(candidate, hw)
@@ -119,7 +122,7 @@ def test_causal_conv_binds_activation_weight_bias_and_state(
     activation = "x" if mode == "incremental" else "output"
     params = CausalConvParams(channels, width, mode, seq_lengths=(3, 1), state_history_slots=2)
     spec = RecurrentKernelSpec(
-        variant=variant, lengths=params.seq_lengths, state_dtype="bf16", causal_conv=Slot.of(params),
+        variant=variant, lengths=params.seq_lengths, state_dtype=DTypeCode.BF16, causal_conv=Slot.of(params),
         has_initial_state=(True, False),
     )
     op = _physical(
@@ -146,7 +149,7 @@ def test_causal_conv_binds_activation_weight_bias_and_state(
 def test_causal_conv_verify_reloads_input_state_and_publishes_output_state(hw: ResolvedHardwareEnv) -> None:
     step = SpeculativeStepContract("mtp", "target_verify", 2, 3, 2, 2, 1)
     spec = RecurrentKernelSpec(
-        variant="causal_conv_update", lengths=(3, 3), state_dtype="bf16",
+        variant="causal_conv_update", lengths=(3, 3), state_dtype=DTypeCode.BF16,
         causal_conv=Slot.of(CausalConvParams(192, 3, has_bias=False, state_history_slots=4)),
         cache_indices=(Slot.of(0), Slot.of(-1)), speculative=Slot.of(step),
     )

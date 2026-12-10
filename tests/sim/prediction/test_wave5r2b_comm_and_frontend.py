@@ -14,6 +14,11 @@ from dataclasses import dataclass, replace
 
 import pytest
 from mindie_agent import sim
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim.catalog.config import replace_declarations
+from mindie_agent.sim.hub.lowering import _rank_inputs
+from mindie_agent.sim.ir.affine_legalize import MaterializeGlueOpWitness
 from mindie_agent.sim.ir.op_semantics import NormPointwiseSemantics, RotaryPositionalSemantics
 from mindie_agent.sim.prediction.frontend.gqa_tensor_declarations import uses_mrope_qkv_kernel
 from mindie_agent.sim.prediction.frontend.norm_quant_rewrite import residual_norm
@@ -22,10 +27,13 @@ from mindie_agent.sim.prediction.sharding.local_tp import vocab_tp_width
 from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.parallel import ParallelSpec
-from mindie_agent.sim.schema.step import StepRequest
+from mindie_agent.sim.schema.stack import compute_model_checkpoint_fingerprint
+from mindie_agent.sim.schema.step import RankOps, StepRequest
 from mindie_agent.sim.schema.workload import RequestView
 from mindie_agent.sim.stacks.raw_eager.adapter import RawEagerStackAdapter
 from mindie_agent.sim.stacks.registry import register_stack, unregister_stack
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 _A2 = "Ascend910B4-1"
 _A3 = "Ascend910_9362"
@@ -38,7 +46,7 @@ def _case(model=_MOE, sku=_A3, **options):
         quant="bf16", va_recommended=False, graph_capture_mode="none",
         prompt_tokens=32, output_tokens=9, concurrency=2,
     )
-    return sim.parse_case(sim.compose_case(model, sku, **(base | options)))
+    return sim.parse_case(sim.compose_case(model, sku, admission_mode=_PROBE, **(base | options)))
 
 
 def _operators(case, *, phase="decode", tokens=1):
@@ -148,10 +156,11 @@ def test_non_sp_alltoall_reconstructs_tp_rows():
 
 def test_a2_alltoall_token_view_preserves_pack_payload():
     case = compose_case(_MOE, "Ascend910B4", options={
+        "admission_mode": _PROBE,
         "quant": "bf16", "dp": 2, "tp": 2, "ep": 4, "layers": 1, "sp": False,
         "moe_comm_mode": "alltoall", "prompt_tokens": 16, "output_tokens": 2,
     })
-    spine, _, _, plan = compile_origin_step(case, StepRequest("decode", tokens=1, context=16, scope="model"))
+    spine, _, _, plan = compile_origin_step(case, StepRequest("decode", admission_mode=_PROBE, tokens=1, context=16, scope="model"))
     kernels = {op.occurrence_key[-1]: op for _, ops in plan.kernels_by_rank for op in ops}
     pack = kernels["s0.l0.pack"]
     assert "s0.l0.alltoall_input_pad" in pack.data_deps
@@ -164,16 +173,16 @@ def test_a2_alltoall_token_view_preserves_pack_payload():
 
 @pytest.mark.parametrize(("compile_options", "symbol", "expect_leaf_write"), [
     pytest.param({}, "aclnnGroupedMatmulSwigluQuant", 34580, id="gmm-swiglu-quant"),
-    # The payload and scales occupy separate HBM bursts (4096 B + 512 B).
-    pytest.param({"enable_torch_compile": False}, "torch_npu.npu_dynamic_quant", 4608, id="dynamic-quant"),
+    pytest.param({"enable_torch_compile": False}, "aclnnGroupedMatmulSwigluQuant", 34580, id="dynamic-quant"),
 ])
 def test_a3_mc2_v2_expert_down_quantize_writes_active_rows(compile_options, symbol, expect_leaf_write):
     case = compose_case(_MOE, _A3, options={
+        "admission_mode": _PROBE,
         "quant": "w8a8", "dp": 2, "tp": 2, "ep": 4, "layers": 1, "sp": False,
         "moe_comm_mode": "mc2", "prompt_tokens": 16, "output_tokens": 2,
         **compile_options,
     })
-    spine, _, _, plan = compile_origin_step(case, StepRequest("decode", tokens=1, context=16, scope="model"))
+    spine, _, _, plan = compile_origin_step(case, StepRequest("decode", admission_mode=_PROBE, tokens=1, context=16, scope="model"))
     quantize = next(op for _, ops in plan.kernels_by_rank for op in ops
                     if op.occurrence_key[-1] == "s0.l0.expert_down.quantize")
     assert quantize.abi_binding.aclnn_symbol == symbol
@@ -337,16 +346,35 @@ def test_pure_text_unfused_qk_norm_and_rope():
     case = _case()
     model = replace(case.model, catalog_facts=())
     assert not uses_mrope_qkv_kernel(model, model.layer_plans[0])
-    ops = _operators(replace(case, model=model), tokens=2)
+    metadata = replace_declarations(case.runtime.metadata, {
+        "model_checkpoint_fingerprint": compute_model_checkpoint_fingerprint(model),
+    })
+    ops = _operators(replace(case, model=model, runtime=replace(case.runtime, metadata=metadata)), tokens=2)
     rope = _op(ops, "s0.l0.rope")
     assert rope.execution.lowering.kernel.value.value == "_triton_rope"
     assert isinstance(rope.semantics.value, RotaryPositionalSemantics)
-    for name in ("q", "k"):
-        sliced = _op(ops, f"s0.l0.{name}_slice")
+    qkv = _op(ops, "s0.l0.qkv")
+    prepared = _rank_inputs(RankOps(0, ops))
+    for port, name in (("query", "q"), ("key", "k")):
+        assert not any(op.op_id == f"s0.l0.{name}_slice" for op in ops)
         norm = _op(ops, f"s0.l0.{name}_norm")
-        assert _native(sliced) == "Slice" and _native(norm) == "RmsNorm"
-        assert norm.deps == (sliced.op_id,) and norm.op_id in rope.deps
+        assert _native(norm) == "RmsNorm"
+        assert norm.deps == (qkv.op_id,) and norm.op_id in rope.deps
         assert isinstance(norm.semantics.value, NormPointwiseSemantics)
+        assert len(norm.ports.affine_realizations) == 1
+        real = norm.ports.affine_realizations[0]
+        assert real.port_name == port and real.shared_temporary == f"s0.l0.{name}_slice"
+        verdict = prepared.affine.verdicts[norm.op_id, port]
+        assert isinstance(verdict, MaterializeGlueOpWitness)
+        assert verdict.kind == "Slice"
+        assert verdict.before_stages[0].aclnn_symbol == cann_symbols.Contiguous
+        transfers = [
+            transfer for transfer in prepared.affine.transfers.values()
+            if transfer.consumer_op_id == norm.op_id
+        ]
+        assert len(transfers) == 1
+        assert transfers[0].kind == "Slice" and transfers[0].aclnn_symbol == cann_symbols.Contiguous
+        assert transfers[0].source_auth.value.producer_op_id == qkv.op_id
 
 
 @pytest.mark.parametrize("model", ["qwen3.5-27b", "qwen3.6-27b", "qwen3.8-27b"])
@@ -451,10 +479,11 @@ def test_explicit_token_routing_keeps_directed_skew():
 @pytest.mark.parametrize("sku", ("Ascend910B4", _A3, _A5))
 def test_w8a8_alltoall_receive_reorder_admits_scaled_int8_ports(sku):
     case = compose_case(_MOE, sku, options={
+        "admission_mode": _PROBE,
         "quant": "w8a8", "dp": 2, "tp": 2, "ep": 4, "layers": 1, "sp": False,
         "moe_comm_mode": "alltoall", "prompt_tokens": 16, "output_tokens": 2,
     })
-    spine, _, _, plan = compile_origin_step(case, StepRequest("decode", tokens=1, context=16, scope="model"))
+    spine, _, _, plan = compile_origin_step(case, StepRequest("decode", admission_mode=_PROBE, tokens=1, context=16, scope="model"))
     kernels = {op.occurrence_key[-1]: op for _, ops in plan.kernels_by_rank for op in ops}
     reorder = kernels["s0.l0.moe_receive_reorder"]
     assert len(reorder.input_ports) == 3

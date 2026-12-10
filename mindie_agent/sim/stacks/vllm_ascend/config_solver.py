@@ -20,6 +20,7 @@ from typing import Final, Literal, TypeAlias
 
 import mindie_agent.sim.stacks.vllm_ascend.config_solver_rules as rules
 
+from .capability_catalog import kv_trace_supported
 from .checkpoint_registry import DENSE_FLASHCOMM1_MODEL_TYPES
 
 AscendConfigContext = rules.AscendConfigContext
@@ -88,7 +89,7 @@ class PackageEvidence:
 
 
 @dataclass(frozen=True, slots=True)
-class SealedAscendStackState:
+class VllmAscendResolvedConfig:
     enable_cpu_binding: bool = True
     shared_engram: rules.SharedEngramConfig | None = None
     multistream_dsv4_dsa_overlap: bool = True
@@ -161,7 +162,7 @@ class SealedAscendStackState:
         return "FUSED_MC2" if self.mc2_optimization_level else "MC2"
 
 
-AscendConfigResolution: TypeAlias = SealedAscendStackState | RejectedConfigError | ConfigCapabilityGap
+AscendConfigResolution: TypeAlias = VllmAscendResolvedConfig | RejectedConfigError | ConfigCapabilityGap
 
 
 def _admit(value: ExactBuiltinConfigValue, *, bounded: bool) -> None:
@@ -472,7 +473,6 @@ def _runtime_overlay(overlay: rules.RawConfig, base: rules.RuntimeStartup, runti
         sensitive = bool(sensitive)
     actions = _runtime_section(overlay, "actions", frozenset({"defaults"}))
     detectors = overlay.get("detector", {})
-    detector_config = rules.parse_runtime_detectors(detectors)
     action_defaults: rules.RawConfig = {"on_trigger": ["report"]}
     action_defaults.update(rules.record(actions.get("defaults", {}), "actions.defaults"))
     return replace(
@@ -487,7 +487,7 @@ def _runtime_overlay(overlay: rules.RawConfig, base: rules.RuntimeStartup, runti
         action_defaults=rules.SealedRecord(tuple(
             (key, rules.seal_value(value)) for key, value in action_defaults.items()
         )),
-        detectors=detector_config,
+        detectors=rules.parse_runtime_detectors(detectors),
     )
 
 
@@ -587,9 +587,8 @@ def _mc2_comm_alg(value: ExactBuiltinConfigValue) -> rules.MC2Algorithm:
     raise rules.ValidationError("mc2_comm_alg unsupported")
 
 
-def _stage_one(
-    raw: rules.RawConfig, ctx: AscendConfigContext, env: AscendConfigEnvironment, runtime: _Runtime, *, reference: bool,
-) -> SealedAscendStackState:
+def _stage_one(raw: rules.RawConfig, ctx: AscendConfigContext, env: AscendConfigEnvironment,
+               runtime: _Runtime, *, reference: bool) -> VllmAscendResolvedConfig:
     runtime.stage = "1a-pre"
     raw_rl = raw.get("rl_config", {})
     if not _read_bool(raw.get("refresh", False), "refresh") and isinstance(raw_rl, dict):
@@ -625,6 +624,8 @@ def _stage_one(
     combine = _combine_quant_mode(options.pop("combine_quant_mode", 0))
     options.pop("weight_nz_mode", None)
     kv_trace = options.get("kv_trace")
+    if "kv_trace" in options and not kv_trace_supported(ctx.stack_revision):
+        raise rules.ValidationError(f"kv_trace_unsupported_release:{ctx.stack_revision}")
     if isinstance(kv_trace, dict) and "enabled" in kv_trace:
         rules.condition(type(kv_trace["enabled"]) is bool, "kv_trace.enabled", "must be a bool")
     compilation = options.get("ascend_compilation_config")
@@ -633,7 +634,7 @@ def _stage_one(
         compiled["enable_super_kernel"] = compilation["enable_static_kernel"]
         options["ascend_compilation_config"] = compiled
     state = rules.parse_record(
-        SealedAscendStackState, _STATE_FIELDS, options, "additional_config",
+        VllmAscendResolvedConfig, _STATE_FIELDS, options, "additional_config",
         multistream_engram_overlap=ctx.hardware == "a5", weight_nz_mode=weight_nz_mode,
     )
     runtime.stage = "1d"
@@ -656,15 +657,14 @@ def _stage_one(
     )
 
 
-def _batch_sampling(state: SealedAscendStackState, ctx: AscendConfigContext) -> None:
-    if ctx.enable_batch_sharded_sampling:
-        if state.finegrained_tp_config.lmhead_tensor_parallel_size > 1:
-            raise ValueError("enable_batch_sharded_sampling is incompatible with lmhead_tensor_parallel_size")
-        if state.enable_pcp_embedding_lmhead_weight_sharding and ctx.pcp > 1:
-            raise ValueError("batch-sharded sampling is incompatible with enable_pcp_embedding_lmhead_weight_sharding")
+def _batch_sampling(state: VllmAscendResolvedConfig, ctx: AscendConfigContext) -> None:
+    if ctx.enable_batch_sharded_sampling and state.finegrained_tp_config.lmhead_tensor_parallel_size > 1:
+        raise ValueError("enable_batch_sharded_sampling is incompatible with lmhead_tensor_parallel_size")
+    if ctx.enable_batch_sharded_sampling and state.enable_pcp_embedding_lmhead_weight_sharding and ctx.pcp > 1:
+        raise ValueError("batch-sharded sampling is incompatible with enable_pcp_embedding_lmhead_weight_sharding")
 
 
-def _comm_guard(state: SealedAscendStackState, ctx: AscendConfigContext, *, reference: bool) -> None:
+def _comm_guard(state: VllmAscendResolvedConfig, ctx: AscendConfigContext, *, reference: bool) -> None:
     alg = state.mc2_comm_alg
     if alg == "fullmesh_v2" and ctx.hardware != "a3":
         raise NotImplementedError("mc2_comm_alg == 'fullmesh_v2' is not supported by the current hardware profile.")
@@ -716,8 +716,8 @@ def _pd_geometry(ctx: AscendConfigContext) -> tuple[int, int, int]:
 
 
 def _derive_writebacks(
-    state: SealedAscendStackState, raw: rules.RawConfig, ctx: AscendConfigContext, env: AscendConfigEnvironment,
-) -> SealedAscendStackState:
+    state: VllmAscendResolvedConfig, raw: rules.RawConfig, ctx: AscendConfigContext, env: AscendConfigEnvironment,
+) -> VllmAscendResolvedConfig:
     timeout = env.VLLM_WORKER_SHUTDOWN_TIMEOUT_SECONDS
     if state.shared_engram is not None:
         if state.shared_engram.backend == "a3":
@@ -756,11 +756,14 @@ def _derive_writebacks(
     )
 
 
-def _derive_model_fields(state: SealedAscendStackState, ctx: AscendConfigContext) -> SealedAscendStackState:
+def _derive_model_fields(state: VllmAscendResolvedConfig, ctx: AscendConfigContext) -> VllmAscendResolvedConfig:
     if state.mlapo_keep_prefill_weights and (not state.enable_mlapo or not ctx.model.supports_mla):
         raise ValueError("mlapo_keep_prefill_weights requires enabled MLAPO on an MLA model")
     ratio, head_ratio, replicas = _pd_geometry(ctx)
     sparse = ctx.model.sparse_index_topk is not None
+    if ctx.dcp > 1 and (ctx.dcp > ctx.tp or not (ctx.model.supports_mla or ctx.model.sfa_sparse
+            or (ctx.model.sfa_sparse is None and sparse and not (ctx.model.compressed_index or ctx.model.kpool_indexer)))):
+        raise ValueError("dcp_requires_mla_or_sfa_sparse_and_dcp_le_tp")
     if state.enable_kv_nz:
         if not ctx.model.present or not ctx.model.supports_mla or sparse:
             raise RuntimeError("enable_kv_nz is only supported for mla currently")
@@ -781,10 +784,12 @@ def _derive_model_fields(state: SealedAscendStackState, ctx: AscendConfigContext
 
 
 def _stage_two(
-    state: SealedAscendStackState, raw: rules.RawConfig, ctx: AscendConfigContext, env: AscendConfigEnvironment,
+    state: VllmAscendResolvedConfig, raw: rules.RawConfig, ctx: AscendConfigContext, env: AscendConfigEnvironment,
     runtime: _Runtime, *, reference: bool,
-) -> SealedAscendStackState:
+) -> VllmAscendResolvedConfig:
     request = state.enable_fused_mc2
+    if not reference and (ctx.hardware not in {"a3", "a5"} or not ctx.model.is_moe or not ctx.expert_parallel):
+        request = 0
     level = min(request, 1)
     support = False
     if reference and request >= 2:
@@ -805,25 +810,27 @@ def _stage_two(
     runtime.stage = "2b"
     state = _derive_writebacks(state, raw, ctx, env)
     if reference and state.finegrained_tp_config.shards_body and not state.scheduler_config.recompute_scheduler_enable:
-        raise AssertionError("oproj_tensor_parallel_size / mlp_tensor_parallel_size require recompute_scheduler_enable=true")
+        raise AssertionError("Graph-only fine-grained TP requires recompute_scheduler_enable=true")
     if level and not support and any(arch.startswith("MiniMaxM3") for arch in ctx.model.architectures):
         raise AssertionError("MiniMax M3 does not support enable_fused_mc2=1 (dispatch_ffn_combine)")
     runtime.stage = "2c"
+    shared_fusion = request == 3 if request >= 2 else state.megamoe_shared_expert_fusion
+    if not reference and request >= 2:
+        shared_fusion = shared_fusion and support and ctx.model.has_shared_expert and not ctx.model.has_gated_shared_expert
     state = replace(
         state, enable_fused_mc2=0 if level and support and not rules.mega_moe_model_eligible(ctx) else level,
         mega_moe_supported=support,
-        megamoe_shared_expert_fusion=request == 3 if request >= 2 else state.megamoe_shared_expert_fusion,
+        megamoe_shared_expert_fusion=shared_fusion,
         multistream_overlap_shared_expert=state.multistream_overlap_shared_expert and not level,
     )
     state = _derive_model_fields(state, ctx)
     runtime.stage = "2c-2d"
     _comm_guard(state, ctx, reference=reference)
     runtime.stage = "2e"
-    if state.megamoe_shared_expert_fusion:
-        if ctx.hardware != "a5":
-            raise NotImplementedError("enable_fused_mc2=3 (MegaMoe shared-expert fusion) is only supported on A5")
-        if ctx.model.routed_expert_hidden_size is not None:
-            raise NotImplementedError("MegaMoe shared-expert fusion does not support latent-MoE models")
+    if reference and state.megamoe_shared_expert_fusion and ctx.hardware != "a5":
+        raise NotImplementedError("enable_fused_mc2=3 (MegaMoe shared-expert fusion) is only supported on A5")
+    if state.megamoe_shared_expert_fusion and ctx.model.routed_expert_hidden_size is not None:
+        raise NotImplementedError("MegaMoe shared-expert fusion does not support latent-MoE models")
     if state.mega_moe_max_tokens < 0:
         raise ValueError("mega_moe_max_tokens must be a non-negative integer")
     if reference:
@@ -835,7 +842,7 @@ def _stage_two(
     return state
 
 
-def _stage_three(state: SealedAscendStackState, ctx: AscendConfigContext, runtime: _Runtime) -> SealedAscendStackState:
+def _stage_three(state: VllmAscendResolvedConfig, ctx: AscendConfigContext, runtime: _Runtime) -> VllmAscendResolvedConfig:
     runtime.stage = "3a"
     if state.quantized_all_reduce_config.enable and ctx.tp > 8:
         raise ValueError("additional_config.quantized_all_reduce_config supports tensor_parallel_size <= 8")
@@ -847,7 +854,7 @@ def _stage_three(state: SealedAscendStackState, ctx: AscendConfigContext, runtim
         state = replace(state, weight_nz_mode=0)
     runtime.stage = "3c"
     if state.finegrained_tp_config.shards_body and not state.scheduler_config.recompute_scheduler_enable:
-        raise AssertionError("oproj_tensor_parallel_size / mlp_tensor_parallel_size require recompute_scheduler_enable=true")
+        raise AssertionError("Graph-only fine-grained TP requires recompute_scheduler_enable=true")
     fine = rules.post_finegrained_tp(state.finegrained_tp_config, ctx, writes.max_num_batched_tokens)
     runtime.stage = "3d"
     if state.xlite_graph_config.enabled:
@@ -862,10 +869,7 @@ def _stage_three(state: SealedAscendStackState, ctx: AscendConfigContext, runtim
     return replace(state, finegrained_tp_config=fine, vllm_write_backs=writes, accepted_bytes=runtime.accepted_bytes)
 
 
-_DEFAULT_CONTEXT = AscendConfigContext()
-_DEFAULT_ENVIRONMENT = AscendConfigEnvironment()
-_DEFAULT_PACKAGES = PackageEvidence()
-_DEFAULT_REPLAY = RuntimeReplay()
+_DEFAULT_CONTEXT, _DEFAULT_ENVIRONMENT = AscendConfigContext(), AscendConfigEnvironment()
 
 
 def resolve_vllm_ascend_config(
@@ -873,16 +877,12 @@ def resolve_vllm_ascend_config(
     context: AscendConfigContext = _DEFAULT_CONTEXT,
     *,
     environment: AscendConfigEnvironment = _DEFAULT_ENVIRONMENT,
-    packages: PackageEvidence = _DEFAULT_PACKAGES,
-    replay: RuntimeReplay = _DEFAULT_REPLAY,
+    packages: PackageEvidence = PackageEvidence(),
+    replay: RuntimeReplay = RuntimeReplay(),
     reference: bool = False,
     on_dump_write: Callable[[int], None] | None = None,
 ) -> AscendConfigResolution:
-    """Resolve the full config without filesystem, environment or import probes.
-
-    Reference mode permits unbounded fixture integers and follows the pinned
-    factory's pre-derive CANN probe and its hardware capability defaults.
-    """
+    """Resolve config offline, optionally replaying the pinned factory's behavior."""
     runtime = _Runtime(replay, packages, on_dump_write)
     try:
         _admit(additional_config, bounded=not reference)

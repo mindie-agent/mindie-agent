@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, NewType, Protocol, TypeAlias, TypeVar, Union
 
+from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.ir.total_values import JsonNull
 
 from .checkpoint_registry import (
@@ -32,8 +33,8 @@ if TYPE_CHECKING:
 
 ExactBuiltinConfigValue: TypeAlias = (
     None | bool | int | float | str | bytes | list["ExactBuiltinConfigValue"]
-    | tuple["ExactBuiltinConfigValue", ...] | dict["ExactBuiltinConfigValue", "ExactBuiltinConfigValue"]
-    | dict[str, "ExactBuiltinConfigValue"]
+    | tuple["ExactBuiltinConfigValue", ...]
+    | dict["ExactBuiltinConfigValue", "ExactBuiltinConfigValue"] | dict[str, "ExactBuiltinConfigValue"]
 )
 RawConfig: TypeAlias = dict[str, ExactBuiltinConfigValue]
 ConversionKind: TypeAlias = Literal["str_or_repr", "decimal_parse", "json_encode"]
@@ -87,7 +88,12 @@ class AscendModelFacts:
     kpool_indexer: bool = False
     kv_heads: int = 0
     kda_heads: int = 0
+    gproj_head_counts: tuple[int, ...] = ()
     indexer_quantization: tuple[IndexerLayerQuantization, ...] = ()
+    has_shared_expert: bool = False
+    has_gated_shared_expert: bool = False
+    sfa_sparse: bool | None = None
+    paired_sfa: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +149,7 @@ class AscendConfigContext:
     engram_cpu_offload: bool = False
     engram_dp_shared_memory: bool = False
     supports_hierarchy: bool | None = None
+    stack_revision: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,12 +159,14 @@ class FinegrainedTPConfig:
     embedding_tensor_parallel_size: int = 1
     mlp_tensor_parallel_size: int = 1
     qkv_iproj_tensor_parallel_size: int = 1
+    gproj_tensor_parallel_size: int = 1
+    shared_expert_tensor_parallel_size: int = 1
 
     @property
     def shards_body(self) -> bool:
-        return self.oproj_tensor_parallel_size > 1 or self.mlp_tensor_parallel_size > 1
-
-
+        return max(self.oproj_tensor_parallel_size, self.mlp_tensor_parallel_size, self.gproj_tensor_parallel_size, self.shared_expert_tensor_parallel_size) > 1
+    def widths(self) -> tuple[int, ...]:
+        return (self.oproj_tensor_parallel_size, self.lmhead_tensor_parallel_size, self.embedding_tensor_parallel_size, self.mlp_tensor_parallel_size, self.qkv_iproj_tensor_parallel_size, self.gproj_tensor_parallel_size, self.shared_expert_tensor_parallel_size)
 @dataclass(frozen=True, slots=True)
 class ExpertOffloadConfig:
     enabled: bool = False
@@ -322,8 +331,7 @@ class VllmWriteBacks:
     worker_shutdown_timeout_seconds: str | None = None
 
 
-# Raw extension fields can contain recursive arrays and objects. A distinct
-# record node preserves dict identity even when the original dict was empty.
+# Preserve the identity of nested records, including empty dicts.
 SealedValue: TypeAlias = Union[JsonNull, bool, int, float, str, bytes, tuple["SealedValue", ...], "SealedRecord"]
 AscendLogDebug = NewType("AscendLogDebug", tuple[str, ...])
 
@@ -490,9 +498,8 @@ _CoercedScalar: TypeAlias = bool | int | float | str | None | tuple[SealedValue,
 RecordFields: TypeAlias = dict[str, _ScalarField | tuple[Callable[[], "DataclassInstance"], "RecordFields"]]
 
 FINEGRAINED_TP_FIELDS: RecordFields = {
-    "oproj_tensor_parallel_size": "int", "lmhead_tensor_parallel_size": "int",
-    "embedding_tensor_parallel_size": "int", "mlp_tensor_parallel_size": "int",
-    "qkv_iproj_tensor_parallel_size": "int",
+    "oproj_tensor_parallel_size": "int", "lmhead_tensor_parallel_size": "int", "embedding_tensor_parallel_size": "int",
+    "mlp_tensor_parallel_size": "int", "qkv_iproj_tensor_parallel_size": "int", "gproj_tensor_parallel_size": "int", "shared_expert_tensor_parallel_size": "int",
 }
 SPARSE_OFFLOAD_FIELDS: RecordFields = {
     "enabled": "bool", "topk_buffer_size": "int", "dram_size_per_dp_GB": "int",
@@ -560,9 +567,7 @@ def condition(ok: bool, field: str, requirement: str) -> None:
         raise ValidationError(f"{field} {requirement}")
 
 
-def _numeric_range(
-    runtime: RuntimeConversion, value: int, minimum: int, field: str, *, strict: bool = False,
-) -> None:
+def _numeric_range(runtime: RuntimeConversion, value: int, minimum: int, field: str, *, strict: bool = False) -> None:
     if value > minimum or (value == minimum and not strict):
         return
     formatted = format_config_int(value)
@@ -631,20 +636,13 @@ def parse_engram(raw: ExactBuiltinConfigValue, runtime: RuntimeConversion) -> Sh
 
 
 def validate_finegrained_sizes(cfg: FinegrainedTPConfig, runtime: RuntimeConversion) -> None:
-    for field, size in (
-        ("oproj_tensor_parallel_size", cfg.oproj_tensor_parallel_size),
-        ("lmhead_tensor_parallel_size", cfg.lmhead_tensor_parallel_size),
-        ("embedding_tensor_parallel_size", cfg.embedding_tensor_parallel_size),
-        ("mlp_tensor_parallel_size", cfg.mlp_tensor_parallel_size),
-        ("qkv_iproj_tensor_parallel_size", cfg.qkv_iproj_tensor_parallel_size),
-    ):
-        _numeric_range(runtime, size, 0, f"finegrained_tp_config.{field}")
+    for field, width in zip(FINEGRAINED_TP_FIELDS, cfg.widths(), strict=True):
+        _numeric_range(runtime, width, 0, f"finegrained_tp_config.{field}")
 
 
 def validate_nested(
-    *, kv_trace: KVTraceConfig, compilation: CompilationConfig, eplb: EplbConfig,
+    *, kv_trace: KVTraceConfig, compilation: CompilationConfig, eplb: EplbConfig, env: AscendConfigEnvironment,
     sampler: RejectionSamplerConfig, quantized: QuantizedAllReduceConfig, offload: ExpertOffloadConfig,
-    env: AscendConfigEnvironment,
 ) -> tuple[CompilationConfig, EplbConfig]:
     condition(kv_trace.action in {"log", "raise"}, "kv_trace.action", "must be log or raise")
     condition(not compilation.enable_static_kernel or compilation.enable_npugraph_ex, "Static kernel generation",
@@ -786,51 +784,53 @@ def mega_moe_model_eligible(ctx: AscendConfigContext) -> bool:
         and ep_world >= 2 and model.num_experts % ep_world == 0 and 1 <= model.top_k <= 16
         and (model.quantization is None or model.quantization.lower() in {
             "w8a8", "w4a8", "w8a8_dynamic", "w4a8_dynamic", "quanttype.w8a8", "quanttype.w4a8",
+            "w8a8_mxfp8", "mxfp8", "w8a8_mxfp", "quanttype.w8a8_mxfp8",
         })
     )
 
 
 def post_finegrained_tp(cfg: FinegrainedTPConfig, ctx: AscendConfigContext, batched: int) -> FinegrainedTPConfig:
-    if cfg.qkv_iproj_tensor_parallel_size > 1:
+    gate_tp, qkv_tp, shared_tp = cfg.gproj_tensor_parallel_size, cfg.qkv_iproj_tensor_parallel_size, cfg.shared_expert_tensor_parallel_size
+    paired_qkv = qkv_tp > 1 and ctx.model.paired_sfa and ctx.stack_revision == StackReleasePin.ASCEND_V0340RC1
+    if (gate_tp > 1 or shared_tp > 1 or paired_qkv) and (ctx.tp, ctx.pcp, ctx.dcp, ctx.pp) != (1, 1, 1, 1):
+        raise ValueError("Projection TP requires TP=PCP=DCP=PP=1.")
+    if gate_tp > 1 and (not ctx.model.gproj_head_counts or any(heads % gate_tp for heads in ctx.model.gproj_head_counts)):
+        raise ValueError("gproj_tensor_parallel_size must divide the sparse MLA and KDA head counts.")
+    if qkv_tp > 1:
         if (ctx.tp, ctx.pcp, ctx.pp) != (1, 1, 1):
             raise ValueError("QKV input projection TP requires TP=1, PCP=1 and PP=1.")
         if not (ctx.transfer and ctx.transfer.consumer):
             raise ValueError("QKV input projection TP is supported only on a PD decode node.")
-        if ctx.model.model_type not in QKV_IPROJ_TP_MODEL_TYPES:
+        if not paired_qkv and ctx.model.model_type not in QKV_IPROJ_TP_MODEL_TYPES:
             raise ValueError("QKV input projection TP currently supports GLM-5.3-Flash only.")
-        if ctx.model.kda_heads % cfg.qkv_iproj_tensor_parallel_size:
+        if not ctx.model.kda_heads or ctx.model.kda_heads % qkv_tp:
             raise ValueError("qkv_iproj_tensor_parallel_size must divide the KDA head count.")
-    if cfg.shards_body:
-        if ctx.tp > 1:
-            raise AssertionError("oproj_tensor_parallel_size / mlp_tensor_parallel_size require tensor_parallel_size == 1")
+    if cfg.shards_body or paired_qkv:
+        if (ctx.tp, ctx.pcp) != (1, 1):
+            raise AssertionError("Fine-grained body TP requires tensor_parallel_size == 1 and PCP=1")
         if ctx.graph_mode == "none":
             raise AssertionError("oproj_tensor_parallel_size / mlp_tensor_parallel_size require graph mode")
         if not (ctx.transfer and ctx.transfer.consumer):
             raise AssertionError("oproj_tensor_parallel_size / mlp_tensor_parallel_size require a PD decode consumer")
-        if ctx.pcp > 1:
-            raise AssertionError("oproj_tensor_parallel_size / mlp_tensor_parallel_size require PCP=1")
         maximum = min(batched, ctx.max_num_seqs * (1 + (ctx.speculative.tokens if ctx.speculative else 0)))
-        bound = ctx.capture_bound if ctx.capture_bound is not None else max(ctx.capture_sizes, default=0)
-        if (ctx.capture_bound is None and not ctx.capture_sizes) or bound < maximum:
+        bound = ctx.capture_bound if ctx.capture_bound is not None else max(ctx.capture_sizes, default=-1)
+        if bound < maximum:
+            if gate_tp > 1 or paired_qkv:
+                raise ValueError("Projection TP requires graph capture capacity covering every decode step.")
             cfg = replace(cfg, oproj_tensor_parallel_size=1, mlp_tensor_parallel_size=1)
-    for size in (cfg.oproj_tensor_parallel_size, cfg.lmhead_tensor_parallel_size, cfg.embedding_tensor_parallel_size,
-                 cfg.mlp_tensor_parallel_size, cfg.qkv_iproj_tensor_parallel_size):
-        if size > 1 and not ctx.model.is_moe:
-            raise AssertionError("The finegrained tp sizes can be enabled only for MOE models.")
-        if size > 1 and ctx.dp % size:
-            raise AssertionError("finegrained tp sizes must divide by data_parallel_size.")
+    widths = tuple(width for width in cfg.widths() if width > 1)
+    if widths and not ctx.model.is_moe:
+        raise AssertionError("The finegrained tp sizes can be enabled only for MOE models.")
+    if any(ctx.dp % width for width in widths):
+        raise AssertionError("finegrained tp sizes must divide by data_parallel_size.")
     return cfg
 
 
 _RUNTIME_ACTION_FIELDS = frozenset({"on_trigger", "dump_kv", "report"})
 
-
-def _runtime_actions(row: RawConfig) -> SealedRecord:
-    return SealedRecord(tuple((key, seal_value(value)) for key, value in row.items() if key in _RUNTIME_ACTION_FIELDS))
-
-
 def _parse_detector(constructor: Callable[[], _T], schema: dict[str, _ScalarField], row: RawConfig) -> _T:
-    options: dict[str, SealedValue] = {"actions": _runtime_actions(row)}
+    actions = ((key, seal_value(value)) for key, value in row.items() if key in _RUNTIME_ACTION_FIELDS)
+    options: dict[str, SealedValue] = {"actions": SealedRecord(tuple(actions))}
     if row.keys() - schema.keys() - _RUNTIME_ACTION_FIELDS:
         raise ValueError("unknown runtime detector parameter")
     for key, field in schema.items():
@@ -875,7 +875,7 @@ def parse_runtime_detectors(raw: ExactBuiltinConfigValue) -> RuntimeDetectors:
         manual = record(options["manual_trigger"], "manual_trigger")
         if manual.keys() - _RUNTIME_ACTION_FIELDS:
             raise ValueError("unknown runtime manual-trigger action")
-        manual_actions = _runtime_actions(manual)
+        manual_actions = SealedRecord(tuple((key, seal_value(value)) for key, value in manual.items()))
     return RuntimeDetectors(repeat, acceptance, finite, manual_actions)
 
 
@@ -883,10 +883,7 @@ def sparse_li_layers(ctx: AscendConfigContext) -> tuple[frozenset[int], frozense
     c8_types = {"INT8_DYNAMIC", "W8A8_MXFP8"}
     if ctx.hardware == "a3" and ctx.indexer_kv_dtype == "int8":
         c8_types.add("W8A8_DYNAMIC")
-    c8_ids: set[int] = set()
-    c8_names: set[str] = set()
-    c4_ids: set[int] = set()
-    c4_names: set[str] = set()
+    c8_ids, c8_names, c4_ids, c4_names = set[int](), set[str](), set[int](), set[str]()
     for layer in ctx.model.indexer_quantization:
         types = {layer.cache_quantization}
         if ctx.hardware != "a3" or layer.cache_quantization is None:

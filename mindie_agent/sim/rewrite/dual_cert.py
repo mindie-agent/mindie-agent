@@ -54,7 +54,13 @@ from mindie_agent.sim.backends.matrix_precision import (
 )
 from mindie_agent.sim.catalog.hardware_family import BYTES_PER_GB, resolve_sku_host_dma_rates
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.bindings import CanonicalValueEncoder, canonical_sha256, domain_id_text
+from mindie_agent.sim.ir.bindings import (
+    CanonicalValueEncoder,
+    DTypeCode,
+    canonical_sha256,
+    domain_id_text,
+    parse_dtype_code,
+)
 from mindie_agent.sim.ir.ceiling_ir import (
     DagEdge,
     DualBoundCertificate,
@@ -69,6 +75,8 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     MatrixBackingDeclaration,
     MatrixExecutionDeclaration,
     OperandExecutionDeclaration,
+    RegionAddressRun,
+    RegionTensorObligation,
     RewriteExecutionDeclaration,
     TransportExecutionDeclaration,
 )
@@ -77,9 +85,12 @@ from mindie_agent.sim.ir.op_semantics import (
     NormPointwiseSemantics,
     RecurrentSemantics,
     SaturationMode,
+    VectorSemantics,
 )
+from mindie_agent.sim.ir.subgraph_conservation import MatrixEngine, SemanticWorkItem
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, Slot
 from mindie_agent.sim.prediction.runtime.leaf_lowering import resolve_leaf_service_modes
+from mindie_agent.sim.prediction.runtime.memory_physics import AddressRun
 from mindie_agent.sim.prediction.runtime.periodic_runs import _partition_runs
 from mindie_agent.sim.primitives.loader import validate_table_sku_compatibility
 from mindie_agent.sim.primitives.schema import PrimitiveTable
@@ -108,6 +119,7 @@ from mindie_agent.sim.schema.step import (
     NS_PER_SECOND,
     OpOccurrence,
     RankOps,
+    ReplayMemoryContract,
     inward_floor_ns,
 )
 from mindie_agent.sim.schema.step import NS_PER_MS as NS_PER_MS
@@ -115,8 +127,6 @@ from mindie_agent.sim.schema.subgraphs import SemanticRegion
 from mindie_agent.sim.templates.contracts import (
     BilinearContractionSpec,
     FusedRegionSummary,
-    MatrixEngine,
-    SemanticWorkItem,
     TensorRangeObligation,
     _external_reads,
     _obligation_runs,
@@ -153,7 +163,6 @@ _representation = CanonicalOriginSpine.projection_representation
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.bindings import ResolvedHardwareEnv
     from mindie_agent.sim.prediction.runtime.l2_residency import AdmissionMemoryView
-    from mindie_agent.sim.prediction.runtime.memory_physics import AddressRun
     from mindie_agent.sim.schema.case import Case
     from mindie_agent.sim.schema.physical_mechanisms import StreamPlan
 
@@ -1253,15 +1262,18 @@ def _op_contract_key(op: OpSpec) -> _OpContractKey | None:
         or not rewrite.pure.value_or(False)
         or rewrite.load_time.value_or(False)
         or rewrite.state_effect.value_or(False)
+        or op.execution.attention.cache_visible.value_or(False)
+        or op.ports.output_port_aliases
+        or (isinstance(op.execution.memory, ReplayMemoryContract) and op.execution.memory.writes)
         or op.link_bytes
     ):
         return None
     ports = op.ports.input_port_versions
-    if not op.semantics.present or (not ports and not op.ports.input_bindings.present):
+    if not op.semantics.present or not ports or any(not port.data_version.present for port in ports):
         return None
     return (
         op.family, op.stage, op.layer, op.requests, op.local_shape, op.dtype, op.layout,
-        canonical_sha256(ports or op.ports.input_bindings.value), canonical_sha256(op.semantics.value),
+        canonical_sha256(ports), canonical_sha256(op.semantics.value),
     )
 
 
@@ -1437,9 +1449,11 @@ def _persistent_cache_write(
     op: OpSpec, meta: _OpEvidence, die: int, replica: int, stage: int,
 ) -> TensorRangeObligation | None:
     """Derive mandatory device-visible HBM write obligation for persistent KV cache stores."""
-    if not (op.execution.attention.cache_visible.value_or(False) or op.family in _PERSISTENT_WRITE_FAMILIES):
+    state_write = op.execution.recurrent.state_write_bytes
+    if not (op.execution.attention.cache_visible.value_or(False)
+            or state_write.present or op.family in _PERSISTENT_WRITE_FAMILIES):
         return None
-    mte3 = int(op.mte3_bytes or 0)
+    mte3 = int(state_write.value if state_write.present else op.mte3_bytes)
     if mte3 <= 0:
         return None
     hbm = int(op.hbm_bytes or 0)
@@ -1528,6 +1542,34 @@ def _resolve_op_precision(op: OpSpec, stage_devices: Sequence[Device], policy: s
     if not stage_devices or not _has_op_spec(op):
         return op
     return resolve_matrix_precision(op, devices=stage_devices, policy=policy)
+
+
+def _region_address_run(run: RegionAddressRun) -> AddressRun:
+    return AddressRun(base_byte=run.base_byte, rows=run.rows, row_bytes=run.row_bytes, stride_bytes=run.stride_bytes)
+
+
+def _region_obligation(declaration: RegionTensorObligation) -> TensorRangeObligation:
+    return TensorRangeObligation(
+        die=declaration.die,
+        allocation_id=declaration.allocation_id.value,
+        tensor_version=declaration.tensor_version,
+        ranges=tuple((span.start, span.stop) for span in declaration.ranges),
+        initial_residency=declaration.initial_residency.value_or("hbm_cold"),
+        required_final_visibility=declaration.required_final_visibility.value_or("device"),
+        address_runs=tuple(map(_region_address_run, declaration.address_runs)),
+    )
+
+
+def _declared_tensor_traffic(
+    op: OpSpec, meta: _OpEvidence, die: int, replica: int, stage: int,
+) -> tuple[tuple[TensorRangeObligation, ...], tuple[TensorRangeObligation, ...]]:
+    """Collect explicit tensor coverage and required state publication."""
+    memory = op.execution.memory
+    reads = tuple(map(_region_obligation, memory.reads)) if isinstance(memory, ReplayMemoryContract) else ()
+    writes = tuple(map(_region_obligation, memory.writes)) if isinstance(memory, ReplayMemoryContract) else ()
+    if (not writes and (publication := _persistent_cache_write(op, meta, die, replica, stage)) is not None):
+        writes = (publication,)
+    return reads, writes
 
 
 def _check_initial_residency_consistency(obligations: Sequence[TensorRangeObligation]) -> None:
@@ -1763,7 +1805,13 @@ def derive_default_obligations(
         if key not in mem_cov:
             explicit_reads: tuple[TensorRangeObligation, ...] = ()
             explicit_writes: tuple[TensorRangeObligation, ...] = ()
-            if op.family == "native_fusion" and op.execution.fusion.fusion_role.text_or() == "mla_prolog":
+            memory = op.execution.memory
+            if isinstance(memory, ReplayMemoryContract) and (memory.reads or memory.writes):
+                explicit_reads = tuple(map(_region_obligation, memory.reads))
+                explicit_writes = tuple(map(_region_obligation, memory.writes))
+                for obligation in (*explicit_reads, *explicit_writes):
+                    placements.setdefault(obligation.die, (replica, stage))
+            elif op.family == "native_fusion" and op.execution.fusion.fusion_role.text_or() == "mla_prolog":
                 explicit_reads, explicit_writes = _mla_prolog_memory(op, atomic_sources, die, replica, stage)
             has_explicit_mem = bool(explicit_reads or explicit_writes)
             read_obs.extend(explicit_reads)
@@ -1801,8 +1849,8 @@ def derive_default_obligations(
                     for ob in pwrite_res:
                         pp_log.write_obs.append((owners, ob))
 
-        is_pure_copy = (
-            not (has_explicit_mem or has_matrix or has_vector or has_link or has_host_transfer)
+        is_pure_copy = not (
+            has_explicit_mem or has_matrix or has_vector or has_link or has_host_transfer or op.vector_ops
         )
         if key not in covered and key not in mem_cov and (
             is_pure_copy or _needs_gather_boundary_write(op, (replica, op.op_id) not in consumed)
@@ -1849,14 +1897,14 @@ def derive_default_obligations(
         path = demands.paths.get(die)
         engines: tuple[MatrixEngine, ...] = ("cube", "aiv_simt") if path and path.simt_ub_carveout_bytes else ("cube",)
         work_items.append(SemanticWorkItem(
-            f"mac:r{replica}.p{stage}.d{die}:{dt}", "matrix_mac", dt, flops, engines,
+            f"mac:r{replica}.p{stage}.d{die}:{dt}", "matrix_mac", parse_dtype_code(dt), flops, engines,
             die=die, replica=replica, pp_stage=stage,
         ))
     for (replica, stage, die), ops_count in vector_work.items():
         path = demands.paths.get(die)
         engines = ("aiv_simd", "aiv_simt") if path and path.simt_ub_carveout_bytes else ("aiv_simd",)
         work_items.append(SemanticWorkItem(
-            f"vec:r{replica}.p{stage}.d{die}", "vector_alu", "fp32", ops_count, engines,
+            f"vec:r{replica}.p{stage}.d{die}", "vector_alu", DTypeCode.FP32, ops_count, engines,
             die=die, replica=replica, pp_stage=stage,
         ))
 
@@ -2913,7 +2961,7 @@ def _op_has_scenario_compute_or_comm(op: OpSpec, meta: _OpEvidence) -> bool:
     return bool(
         (op.flops or 0) > 0
         or any(fl > 0 for _, fl in (op.matrix_flops or ()))
-        or int(op.vector_ops or 0) > 0
+        or _semantic_vector_operations(op) > 0
         or int(op.link_bytes or 0) > 0
     )
 
@@ -3223,14 +3271,13 @@ def _native_attnres_choice_site(
     tokens = hyper.tokens if hyper is not None else (op.local_shape[0] if op.local_shape else 1)
     hidden = hyper.hidden_size if hyper is not None else (op.local_shape[-1] if op.local_shape else 0)
     has_out_norm = bool(hyper is not None and hyper.attn_res.present and hyper.attn_res.value.output_norm)
-    native_vec_actual = int(op.vector_ops or 0)
     native_vec_floor = tokens * (
         _ATTNRES_BYPASS_OPS_PER_ELEM * hidden
         + (_ATTNRES_NORM_OPS_PER_ELEM * hidden if has_out_norm else 0)
     )
     native_vec = (
-        0 if (is_global and slot_name == "attn_res:final" and not has_out_norm)
-        else (min(native_vec_actual, native_vec_floor) if is_global else native_vec_actual)
+        0 if hyper is None or (is_global and slot_name == "attn_res:final" and not has_out_norm)
+        else native_vec_floor
     )
     cold = _cold_weight_read(op, meta, die)
     suppressed_ops.add((replica, op.op_id))
@@ -3320,7 +3367,7 @@ def _generic_attnres_choice_site(
                     if not dt:
                         raise ModelingError(f"dual_obligations_dtype_missing:{m_op.op_id}")
                     mat_flops_by_dt[dt] += int(fl)
-            vec = int(m_op.vector_ops or 0)
+            vec = _semantic_vector_operations(m_op)
             if vec > 0:
                 gen_vec += vec
         cold = _cold_weight_read(m_op, m_meta, die)
@@ -3902,14 +3949,14 @@ class _PpIntervalOwnershipLog:
             path = sub.paths.get(d_id)
             engines: tuple[MatrixEngine, ...] = ("cube", "aiv_simt") if path and path.simt_ub_carveout_bytes else ("cube",)
             sub.add_site(_engine_modes(sub, SemanticWorkItem(
-                f"pp_mac:r{replica}.p{stage}.d{d_id}:{dt}", "matrix_mac", dt, flops, engines,
+                f"pp_mac:r{replica}.p{stage}.d{d_id}:{dt}", "matrix_mac", parse_dtype_code(dt), flops, engines,
                 die=d_id, replica=replica, pp_stage=stage,
             )))
         for d_id, ops_cnt in sub_vec.items():
             path = sub.paths.get(d_id)
             engines = ("aiv_simd", "aiv_simt") if path and path.simt_ub_carveout_bytes else ("aiv_simd",)
             sub.add_site(_engine_modes(sub, SemanticWorkItem(
-                f"pp_vec:r{replica}.p{stage}.d{d_id}", "vector_alu", "fp32", ops_cnt, engines,
+                f"pp_vec:r{replica}.p{stage}.d{d_id}", "vector_alu", DTypeCode.FP32, ops_cnt, engines,
                 die=d_id, replica=replica, pp_stage=stage,
             )))
         for owners, item in self.work_items:
@@ -4217,11 +4264,21 @@ def _vector_rows_by_rank(op: OpSpec, ranks: tuple[int, ...], shape_rows: int) ->
     return tuple(by_rank[rank] for rank in ranks)
 
 
+def _semantic_vector_operations(op: OpSpec) -> int:
+    semantics = op.semantics.value if op.semantics.present else None
+    if isinstance(semantics, VectorSemantics):
+        return sum(term.operations for term in semantics.terms)
+    if isinstance(semantics, NormPointwiseSemantics) and semantics.variance_reduction.present and op.local_shape:
+        rows = prod(op.local_shape[:-1])
+        return rows * max(0, op.local_shape[-1] - 1)
+    return 0
+
+
 def _global_vector_work(
-    op: OpSpec, meta: _OpEvidence, *, die: int, ranks: tuple[int, ...], parallel: ParallelSpec | None,
+    op: OpSpec, operations: int, *, die: int, ranks: tuple[int, ...], parallel: ParallelSpec | None,
 ) -> tuple[tuple[int, int], ...]:
     """Keep row-wise work on its owners, including uneven and replicated shards."""
-    amount = Fraction(str(op.vector_ops))
+    amount = Fraction(operations)
     if not op.local_shape or parallel is None or not ranks:
         return ((die, int(amount)),)
     shape_rows = prod(op.local_shape[:-1]) if len(op.local_shape) >= _MATRIX_2D_RANK else op.local_shape[0]
@@ -4292,10 +4349,10 @@ def _accumulate_op_compute(
                 if pp_log is not None:
                     pp_log.matrix_work.append((owners, replica, stage, die, str(dt), fl_int))
                 has_matrix = True
-    if op.vector_ops > 0:
+    if operations := _semantic_vector_operations(op):
         offset = (replica * pp_stages + stage) * tp_width
         rank_work = _global_vector_work(
-            op, meta, die=die, ranks=dies[offset:offset + tp_width], parallel=global_parallel,
+            op, operations, die=die, ranks=dies[offset:offset + tp_width], parallel=global_parallel,
         )
         for rank, vec_ops in rank_work:
             if vec_ops <= 0:
@@ -4328,23 +4385,15 @@ def _speculative_recurrent_work_item(
         return None
     semantics = op.semantics.value if op.semantics.present else None
     recurrent = op.execution.recurrent
-    heads: int | None
-    dk: int | None
-    dv: int | None
-    if isinstance(semantics, RecurrentSemantics):
-        heads = semantics.v_heads_local
-        dk = recurrent.dk.value_or(semantics.head_k_dim)
-        dv = recurrent.dv.value_or(semantics.head_v_dim)
-    else:
-        heads = _slot_entry(op.execution.attention.heads)
-        dk = _slot_entry(recurrent.dk)
-        dv = _slot_entry(recurrent.dv)
+    if not isinstance(semantics, RecurrentSemantics):
+        return None
+    heads = semantics.v_heads_local
+    dk = recurrent.dk.value_or(semantics.head_k_dim)
+    dv = recurrent.dv.value_or(semantics.head_v_dim)
     if not (_positive_int(heads) and _positive_int(dk) and _positive_int(dv)):
         return None
     state_ops = 2 * sum(lengths) * int(heads) * int(dk) * int(dv)
-    actual_mat = sum(int(fl) for _, fl in (op.matrix_flops or ())) or int(op.flops or 0)
-    actual_vec = int(op.vector_ops or 0)
-    if state_ops <= 0 or state_ops > max(actual_mat, actual_vec):
+    if state_ops <= 0:
         return None
     raw_dt = (op.dtype or default_dt).strip().lower()
     if not raw_dt:
@@ -4354,7 +4403,7 @@ def _speculative_recurrent_work_item(
         ("cube", "aiv_simd", "aiv_simt") if path.simt_ub_carveout_bytes else ("cube", "aiv_simd")
     )
     return SemanticWorkItem(
-        f"pre_rec:r{replica}.p{stage}.d{die}:{op.op_id}", "matrix_mac", eff_dt, state_ops, engines,
+        f"pre_rec:r{replica}.p{stage}.d{die}:{op.op_id}", "matrix_mac", parse_dtype_code(eff_dt), state_ops, engines,
         die=die, replica=replica, pp_stage=stage,
     )
 
@@ -5414,11 +5463,19 @@ def build_global_pre_lowering_inputs(
                 pp_log.work_items.append((owners, item))
 
     for replica, op, meta in ordered_sites:
-        if (replica, op.op_id) in suppressed_ops:
-            continue
         stage, die = _resolve_op_die(op, meta, replica, dies_tuple, tp_width, pp_stages)
         placements.setdefault(die, (replica, stage))
         op_owners = frozenset(((replica, op.op_id),)) if pp_log is not None else frozenset()
+        explicit_reads, explicit_writes = _declared_tensor_traffic(op, meta, die, replica, stage)
+        read_obs.extend(explicit_reads)
+        write_obs.extend(explicit_writes)
+        for obligation in (*explicit_reads, *explicit_writes):
+            placements.setdefault(obligation.die, (replica, stage))
+        if pp_log is not None:
+            pp_log.read_obs.extend((op_owners, obligation) for obligation in explicit_reads)
+            pp_log.write_obs.extend((op_owners, obligation) for obligation in explicit_writes)
+        if (replica, op.op_id) in suppressed_ops:
+            continue
         adj = partial_adjustments.get((replica, op.op_id))
         sub_flops = adj[0] if adj is not None else 0
         sub_wt_bytes = adj[1] if adj is not None else 0
@@ -5450,24 +5507,15 @@ def build_global_pre_lowering_inputs(
         )
         is_root = not runtime_deps
         is_sink = (replica, op.op_id) not in consumed
-        has_mem = False
+        has_mem = bool(explicit_reads or explicit_writes)
         cold = _adjusted_cold_weight_read(op, meta, die, sub_wt_bytes, canon_wt_alloc)
-        cold_res = (cold,) if cold is not None else ()
+        cold_res = _uncovered_obligations((cold,) if cold is not None else (), explicit_reads, direction="read")
         if cold_res:
             read_obs.extend(cold_res)
             has_mem = True
             if pp_log is not None:
                 for ob in cold_res:
                     pp_log.read_obs.append((op_owners, ob))
-
-        req_pwrite = _persistent_cache_write(op, meta, die, replica, stage)
-        pwrite_res = (req_pwrite,) if req_pwrite is not None else ()
-        if pwrite_res:
-            write_obs.extend(pwrite_res)
-            has_mem = True
-            if pp_log is not None:
-                for ob in pwrite_res:
-                    pp_log.write_obs.append((op_owners, ob))
 
         has_host_transfer = False
         for host_dir, host_bytes in _extract_op_host_transfers(op):
@@ -5482,12 +5530,12 @@ def build_global_pre_lowering_inputs(
         cast_boundary_only = op.family in _CAST_LOWERING_FAMILIES and not (is_root and is_sink)
         is_pure_copy = (
             not (has_compute or has_mem or has_comm or has_host_transfer)
-            and not _op_has_scenario_compute_or_comm(op, meta)
+            and not (_op_has_scenario_compute_or_comm(op, meta) or op.vector_ops)
             and not cast_boundary_only
             and (is_root or is_sink)
         )
         if is_pure_copy or (
-            not pwrite_res and _needs_gather_boundary_write(op, is_sink)
+            not explicit_writes and _needs_gather_boundary_write(op, is_sink)
         ):
             b_read, b_write, b_mte2, b_mte3 = _pure_copy_boundary(
                 op, meta, die, replica, stage, consumed, aliases, include_read=is_pure_copy,
@@ -5546,14 +5594,14 @@ def build_global_pre_lowering_inputs(
         path = demands.paths.get(die)
         engines: tuple[MatrixEngine, ...] = ("cube", "aiv_simt") if path and path.simt_ub_carveout_bytes else ("cube",)
         _add_work_item(SemanticWorkItem(
-            f"pre_mac:r{replica}.p{stage}.d{die}:{dt}", "matrix_mac", dt, flops, engines,
+            f"pre_mac:r{replica}.p{stage}.d{die}:{dt}", "matrix_mac", parse_dtype_code(dt), flops, engines,
             die=die, replica=replica, pp_stage=stage,
         ))
     for (replica, stage, die), ops_count in vector_work.items():
         path = demands.paths.get(die)
         engines = ("aiv_simd", "aiv_simt") if path and path.simt_ub_carveout_bytes else ("aiv_simd",)
         _add_work_item(SemanticWorkItem(
-            f"pre_vec:r{replica}.p{stage}.d{die}", "vector_alu", "fp32", ops_count, engines,
+            f"pre_vec:r{replica}.p{stage}.d{die}", "vector_alu", DTypeCode.FP32, ops_count, engines,
             die=die, replica=replica, pp_stage=stage,
         ))
 

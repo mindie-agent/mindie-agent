@@ -24,6 +24,9 @@ from mindie_agent.sim.public.sdk import (
 from mindie_agent.sim.public.sdk import (
     ResolvedLayerGeometry as ResolvedLayerGeometry,
 )
+from mindie_agent.sim.public.sdk import (
+    SimulatorVsModelerHeadroom as SimulatorVsModelerHeadroom,
+)
 from mindie_agent.sim.public.sdk import __all__ as __all__
 from mindie_agent.sim.public.sdk import (
     build_bench_plan as build_bench_plan,
@@ -36,6 +39,9 @@ from mindie_agent.sim.public.sdk import (
 )
 from mindie_agent.sim.public.sdk import (
     certify_global_pre_lowering_bound as certify_global_pre_lowering_bound,
+)
+from mindie_agent.sim.public.sdk import (
+    compare_simulator_vs_modeler_headroom as compare_simulator_vs_modeler_headroom,
 )
 from mindie_agent.sim.public.sdk import (
     compose_case as compose_case,

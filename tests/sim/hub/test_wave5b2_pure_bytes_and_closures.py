@@ -25,6 +25,7 @@ from time import perf_counter
 from types import MappingProxyType
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.sim.hub.evaluator import (
@@ -76,6 +77,8 @@ from mindie_agent.sim.rewrite.apply import resolve_scenario
 from mindie_agent.sim.schema.json_wire import encode_json
 from mindie_agent.sim.schema.operators import OpSpec, TensorPrecisionABI
 from mindie_agent.sim.schema.step import StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 
 def test_global_scale_transfer_preserves_box_origins() -> None:
@@ -151,8 +154,8 @@ def test_global_scale_strided_rows_use_the_full_tensor_shape() -> None:
 
 def test_separate_process_replays_declared_fields() -> None:
     options = {"tp": 2, "layers": 1, "quant": "bf16", "runtime_stack": "vllm_ascend"}
-    case = compose_case("qwen3-32b", "Ascend950DT_9582", options=options)
-    step = StepRequest("decode", tokens=1, context=128, sequences=1, scope="model")
+    case = compose_case("qwen3-32b", "Ascend950DT_9582", options={"admission_mode": _PROBE, **options})
+    step = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=128, sequences=1, scope="model")
     spine, _, _, plan = compile_origin_step(case, step)
     assert type(plan) is PhysicalKernelPlan
     assert plan.capture_declarations and plan.directed_wire_cuts_us
@@ -244,8 +247,8 @@ def test_uniform_pairs_match_each_ordered_route(peers: int, top_k: int) -> None:
 
 
 def test_uniform_routing_constructs_large_contract_directly() -> None:
-    case = compose_case("qwen3-30b-a3b", "Ascend950DT_9582", options={"dp": 4, "ep": 4, "layers": 1})
-    step = StepRequest("prefill", tokens=16, scope="body")
+    case = compose_case("qwen3-30b-a3b", "Ascend950DT_9582", options={"admission_mode": _PROBE, "dp": 4, "ep": 4, "layers": 1})
+    step = StepRequest("prefill", admission_mode=_PROBE, tokens=16, scope="body")
     spine = CanonicalOriginSpine(case)
     graph = spine.build_logical_graph(step, spine.resolve_environment(step))
     layer = case.model.layer_plans[0]
@@ -314,14 +317,14 @@ def test_matrix_transposes_use_explicit_semantics(a_key: str, b_key: str) -> Non
 
 def test_replica_replay_accepts_rank_local_buffers_only() -> None:
     options = {"dp": 4, "tp": 1, "ep": 4, "layers": 1}
-    case = compose_case("qwen3-30b-a3b", "a2", options={**options, "moe_comm_mode": "alltoall"})
-    step = StepRequest("decode", tokens=8192, context=244, sequences=1, scope="model")
+    case = compose_case("qwen3-30b-a3b", "a2", options={"admission_mode": _PROBE, **options, "moe_comm_mode": "alltoall"})
+    step = StepRequest("decode", admission_mode=_PROBE, tokens=8192, context=244, sequences=1, scope="model")
     spine, _, _, plan = compile_origin_step(case, step)
     kernels = tuple(op for _, ops in plan.kernels_by_rank for op in ops)
     submitted = spine._submit_independent(plan, kernels, primitive_table=spine.primitive_table)
     replay_dies = dict.fromkeys(range(4), 0)
     assert submitted.replay_dies == replay_dies
-    default_spine, _, _, default_plan = compile_origin_step(compose_case("qwen3-30b-a3b", "a2", options=options), step)
+    default_spine, _, _, default_plan = compile_origin_step(compose_case("qwen3-30b-a3b", "a2", options={"admission_mode": _PROBE, **options}), step)
     assert default_spine._submit_independent(
         default_plan, tuple(op for _, ops in default_plan.kernels_by_rank for op in ops),
         primitive_table=default_spine.primitive_table,
@@ -364,9 +367,9 @@ def test_a3_collectives_omit_synthetic_aicpu_companions(sku: str, mode: str, eag
     options = {"tp": 2, "layers": 1, "quant": "bf16"}
     if eager:
         options["graph_capture_mode"] = "none"
-    case = compose_case("qwen3-8b", sku, options=options)
+    case = compose_case("qwen3-8b", sku, options={"admission_mode": _PROBE, **options})
     spine = CanonicalOriginSpine(case)
-    step = StepRequest("decode", tokens=1, context=128, scope="model")
+    step = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=128, scope="model")
     environment = spine.resolve_environment(step)
     hw = environment.hardware
     assert hw.runtime_env.value.hccl_op_expansion_mode == "AIV"
@@ -378,8 +381,27 @@ def test_a3_collectives_omit_synthetic_aicpu_companions(sku: str, mode: str, eag
     kernels = {op.occurrence_key: op for _, ops in plan.kernels_by_rank for op in ops}
     collectives = [op for op in kernels.values() if op.family in {"allreduce", "allgather"} and op.hccl_group.present]
     assert {op.family for op in collectives} == {"allreduce", "allgather"}
-    assert all(not op.occurrence_key[-1].endswith(".aicpu_comm") for op in kernels.values())
+    companions = [op for op in kernels.values() if op.occurrence_key[-1].endswith(".aicpu_comm")]
+    if mode == "AI_CPU":
+        assert len(companions) == len(collectives)
+        expected_symbols = {"allreduce": "allreduceAicpuKernel", "allgather": "allgatherAicpuKernel"}
+        for op in collectives:
+            companion_key = (*op.occurrence_key[:3], f"{op.occurrence_key[-1]}.aicpu_comm")
+            companion = kernels[companion_key]
+            assert companion.family == "aicpu_comm"
+            assert companion.source_logical_ids == ()
+            assert companion.abi_binding.aclnn_symbol == expected_symbols[op.family]
+            assert companion.abi_binding.device_kernel_expansion == (expected_symbols[op.family],)
+            assert op.spec.aicpu_launch_externalized is True
+            assert companion_key[-1] in op.control_deps
+            assert op.abi_binding.device_kernel_expansion == (
+                ("hcom_allReduce_",) if op.family == "allreduce" else ("hcom_allGather_",)
+            )
+    else:
+        assert companions == []
+        assert all(op.spec.aicpu_launch_externalized is False for op in collectives)
     assert {op.abi_binding.hccl_expansion_mode.value for op in collectives} == {mode}
+    assert plan.verify_work_conservation().value.is_clean is True
     assert spine.evaluate(plan).summary.step_span_ns > 0
     scenario = resolve_scenario(case, step, spine=spine)
     specs = {(entry.replica, op.op_id): op for entry in compiled.executable for op in entry.ops}
@@ -395,8 +417,8 @@ def test_a3_collectives_omit_synthetic_aicpu_companions(sku: str, mode: str, eag
 
 
 def test_a5_captured_rope_has_closed_launch_only_companions() -> None:
-    case = compose_case("qwen3-8b", "Ascend950DT_9582", options={"tp": 1, "layers": 1})
-    step = StepRequest("decode", tokens=1, context=128, scope="model")
+    case = compose_case("qwen3-8b", "Ascend950DT_9582", options={"admission_mode": _PROBE, "tp": 1, "layers": 1})
+    step = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=128, scope="model")
     spine, _, _, plan = compile_origin_step(case, step)
     kernels = {op.occurrence_key: op for _, ops in plan.kernels_by_rank for op in ops}
     fused = [op for op in kernels.values() if op.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_mrope_kernel"]
@@ -408,15 +430,18 @@ def test_a5_captured_rope_has_closed_launch_only_companions() -> None:
         assert companion.capture_eligibility == op.capture_eligibility
         assert companion.occurrence_key[-1] in op.control_deps
         assert {port.producer_op_id for port in companion.input_ports} <= {buf.buffer_id for buf in plan.persistent_buffers}
+        assert len(companion.outputs) == len(companion.output_ports) == 1
+        assert companion.output_ports[0].port_name == "cos_sin_table"
         leaf = spine.lower_kernel(companion, plan.hardware_env).source
+        assert leaf.emitted_ports == companion.output_ports
         assert leaf.floor.minimum_ms > 0
         assert leaf.total_work.hbm_read_bytes == leaf.total_work.hbm_write_bytes == leaf.total_work.hccl_bytes == 0
     assert spine.evaluate(plan).summary.step_span_ns > 0
 
 
 def test_capture_group_bills_replay_when_rope_precompute_is_first() -> None:
-    case = compose_case("qwen3-8b", "Ascend950DT_9582", options={"tp": 1, "layers": 1})
-    step = StepRequest("decode", tokens=1, context=128, scope="model")
+    case = compose_case("qwen3-8b", "Ascend950DT_9582", options={"admission_mode": _PROBE, "tp": 1, "layers": 1})
+    step = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=128, scope="model")
     spine, _, _, plan = compile_origin_step(case, step)
     kernels = {op.occurrence_key: op for _, ops in plan.kernels_by_rank for op in ops}
     parent = next(op for op in kernels.values() if op.abi_binding.aclnn_symbol == "split_qkv_rmsnorm_mrope_kernel")
@@ -425,9 +450,14 @@ def test_capture_group_bills_replay_when_rope_precompute_is_first() -> None:
     companion_key = (companion.occurrence_key[0], companion.occurrence_key[-1])
 
     parent = replace(parent, data_deps=(), control_deps=())
-    parent_only = spine._submit_independent(plan, (parent,), primitive_table=spine.primitive_table)
+    parent_ops = (parent,)
+    companion_ops = (replace(companion, control_deps=()), replace(parent, control_deps=(companion_key[1],)))
+    parent_only = spine._submit_independent(
+        replace(plan, kernels_by_rank=((parent_key[0], parent_ops),)), parent_ops,
+        primitive_table=spine.primitive_table,
+    )
     with_companion = spine._submit_independent(
-        plan, (replace(companion, control_deps=()), replace(parent, control_deps=(companion_key[1],))),
+        replace(plan, kernels_by_rank=((parent_key[0], companion_ops),)), companion_ops,
         primitive_table=spine.primitive_table,
     )
 

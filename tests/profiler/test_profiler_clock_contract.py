@@ -25,7 +25,6 @@ from pathlib import Path as _ArchivePath
 
 import pytest
 import pytest as _archive_pytest
-
 from mindie_agent.profiler.analyze.accounting import account_window
 from mindie_agent.profiler.analyze.cross_rank import (
     attribute_cluster_stragglers_and_links,
@@ -143,7 +142,7 @@ def _event(
     return Event(
         rank_id=rank_id,
         rank_index=int(rank_id.rsplit("_", 1)[1]),
-        name="hcom_allReduce",
+        name="hcom_allReduce__503_0_1",
         op_type="hcom_allReduce",
         task_type="COMMUNICATION",
         core="COMMUNICATION",
@@ -905,7 +904,7 @@ def _collective_observation_pair(scale_num: int):
             clock=clock_0,
         ),
         replace(
-            base, rank_id="rank_0", rank_index=0, name="hcom_allReduce",
+            base, rank_id="rank_0", rank_index=0,
             op_type="hcom_allReduce", task_type="COMMUNICATION",
             core="COMMUNICATION", start_ns=10_000, end_ns=30_000,
             block="Comm", is_comm=True, clock=clock_0,
@@ -919,7 +918,7 @@ def _collective_observation_pair(scale_num: int):
             is_comm=False, clock=clock_1,
         ),
         replace(
-            base, rank_id="rank_1", rank_index=1, name="hcom_allReduce",
+            base, rank_id="rank_1", rank_index=1,
             op_type="hcom_allReduce", task_type="COMMUNICATION",
             core="COMMUNICATION", start_ns=20_000 // scale_num,
             end_ns=30_000 // scale_num, block="Comm", is_comm=True,
@@ -1145,7 +1144,7 @@ def _mixed_validity_collective(swap=False):
         replace(base, rank_id="rank_0", rank_index=0, name="compute_0",
                 op_type="Compute", block="Vector", is_comm=False,
                 start_ns=0, end_ns=8_000, clock=r0_clock),
-        replace(base, rank_id="rank_0", rank_index=0, name="hcom_allReduce",
+        replace(base, rank_id="rank_0", rank_index=0,
                 op_type="hcom_allReduce", block="Comm", is_comm=True,
                 start_ns=10_000, end_ns=30_000, clock=r0_clock),
     ]
@@ -1155,7 +1154,7 @@ def _mixed_validity_collective(swap=False):
         start_ns=0, end_ns=15_000, clock=r1_compute_clock,
     )
     r1_comm = replace(
-        base, rank_id="rank_1", rank_index=1, name="hcom_allReduce",
+        base, rank_id="rank_1", rank_index=1,
         op_type="hcom_allReduce", block="Comm", is_comm=True,
         start_ns=20_000, end_ns=30_000, clock=r1_comm_clock,
     )

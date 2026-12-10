@@ -106,6 +106,23 @@ def test_ascend_speculative_auto_selects_backbone(capsys):
     assert report["window_accounting"][0]["window_end_ns"] == report["model_structure"]["forwards"][-1]["end_ns"]
 
 
+def test_markerless_hybrid_detects_all_thirteen_layers(tmp_path, capsys):
+    source = FIXTURES / "kda" / "kernel_details_45_1_1.csv"
+    rows = source.read_bytes().splitlines()
+    hybrid = [
+        row.replace(b",RecurrentKda,static,", b",AI_VECTOR_CORE,static,")
+        .replace(b"SparseFlashMla,SparseFlashMla,", b"SparseFlashMlaVllm,SparseFlashMlaVllm,")
+        for row in rows[:31]
+    ]
+    path = tmp_path / "kernel_details.csv"
+    path.write_bytes(b"\n".join([*hybrid, rows[-1]]) + b"\n")
+    report = _analyze(path, capsys, "--full-range", "--full-report")
+    assert report["layer_count"] == 13
+    assert report["step_source"] == "inferred_forwards"
+    assert report["complete_forward_count"] == 1
+    assert len(report["per_layer_breakdown"]) == 13
+
+
 def test_overlapping_real_windows_count_each_forward_once(capsys):
     path = FIXTURES / "pipeline" / "kernel_details.csv"
     full = _analyze(path, capsys, "--full-range", "--full-report")

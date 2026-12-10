@@ -8,17 +8,24 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
+"""Typed collective and AICPU-companion schedules unified on L3 fabric physics."""
 
-"""Typed collective schedules and directional resource accounting."""
+from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from itertools import accumulate
 from math import ceil, isfinite
-from typing import Literal
+from typing import Final, Literal
 
-from mindie_agent.sim.ir import FabricPortKey, FabricTierSpec, ResolvedHardwareEnv
+from mindie_agent.sim.ir import (
+    FabricPortKey,
+    FabricTierSpec,
+    HcclOpExpansionMode,
+    ResolvedHardwareEnv,
+)
+from mindie_agent.sim.ir.bindings import ResolvedAbiCapability
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -29,26 +36,54 @@ from mindie_agent.sim.ir.leaf_linkage import (
 from mindie_agent.sim.ir.leaf_program import (
     ComputePrecision,
     DeliveryTerm,
-    FabricPipeWork,
     LeafExecutionProgram,
     LeafStageSpec,
     LowerBoundFloor,
     MemoryFootprintDelta,
     ResourceWorkTerms,
     SyncEdge,
+    fabric_pipe_work,
 )
-from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec, VectorNormKernelSpec
+from mindie_agent.sim.ir.leaf_specs import (
+    AicpuCommKernelSpec,
+    CollectiveKernelSpec,
+    VectorNormKernelSpec,
+)
 from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp
-from mindie_agent.sim.schema.common import dtype_bytes
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.operators.collectives.fabric_physics import (
+    ARCH22_A3_ONESHOT_BYTES,
+    CCU_GROUP_REDUCE_MAX_PIECES,
+    CCU_M2M_LOOP_SLICE_COUNT,
+    CCU_MEMORY_SLICE_BYTES,
+    DEFAULT_HCCL_BUFFSIZE_BYTES,
+    HCCL_UB_LIMIT_BYTES,
+    UB_MAX_DATA_SIZE_BYTES,
+    DirectedPeerFlow,
+    ExchangeDirection,
+    FabricRouteBinding,
+    FabricTransportKind,
+    WireExchangeOptions,
+    WireExecutor,
+    WireRoundTraffic,
+    compute_aicpu_launch_ms,
+    compute_ccu_max_slice_bytes,
+    emit_wire_exchange_stages,
+    is_aiv_oneshot_allreduce,
+    resolve_aicpu_launch_floor_ms,
+    resolve_allgather_shard_bytes,
+    resolve_fabric_route,
+    resolve_hccl_executor,
+    resolve_port_key,
+    resolve_stream_event_us,
+)
+from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 
-_ABI_COLLECTIVES = {
-    "engram_broadcast": "broadcast",
-    "HcclBroadcast": "broadcast",
-    "hcom_send_": "send",
-    "hcom_receive_": "recv",
-    "hcom_recv_": "recv",
+_ABI_COLLECTIVES: Final[dict[str, str]] = {
+    "engram_broadcast": "broadcast", "HcclBroadcast": "broadcast",
+    "hcom_send_": "send", "hcom_receive_": "recv", "hcom_recv_": "recv",
 }
-_HCCL_SYMBOLS = {
+_HCCL_SYMBOLS: Final[dict[str, frozenset[str]]] = {
     "broadcast": frozenset({"HcclBroadcast"}),
     "allreduce": frozenset({"HcclAllreduce", "HcclAllReduce"}),
     "allgather": frozenset({"HcclAllGather"}),
@@ -56,38 +91,23 @@ _HCCL_SYMBOLS = {
     "send": frozenset({"HcclSend"}),
     "recv": frozenset({"HcclRecv"}),
 }
-_REDUCING_COLLECTIVES = frozenset({"allreduce", "reduce_scatter"})
-_P2P = frozenset({"send", "recv", "direct_peer"})
-_CCU_MESH_COLLECTIVES = frozenset({"allgather", "allreduce", "reduce_scatter", "alltoall", "alltoallv"})
-_CCU_MESH_EXTRA_BUFFER_RECORD = frozenset({"allreduce", "reduce_scatter"})
-# hccl/src/ops/op_common/selector/cost_model.cc:634-643 gives the CCU
-# control-task latency. On a full mesh, the first peer sets the latency
-# of each control task and the other peers share its propagation window.
-_CCU_CONTROL_TASK_US = 2.0
-# The standalone all-to-all-v kernel loads five addresses/offsets and four
-# loop words, then eight words per rank (including self).
-_CCU_A2AV_COMMON_ARGS = 9
-_CCU_A2AV_PEER_ARGS = 8
-_CCU_SQE_ARGS = 13
-# The mesh exchanges address/token and completion notifications across UB.
-_CCU_MESH_PUBLISH_FLIGHTS = 3
-# ccu_kernel_alg_base.h and ccu_temp_all_reduce_mesh_1D_mem2mem.cc:
-# a mesh Mem2Mem loop group has sixteen 4 KiB CCU memory slices and
-# GroupReduce handles at most eight local and peer operands.
-_CCU_MS_BYTES = 4096
-_CCU_MEM2MEM_LOOP_BYTES = 16 * _CCU_MS_BYTES
-_CCU_GROUP_REDUCE_RANKS = 8
-_UB_TRANSPORT_LIMIT_BYTES = 256 * 1024 * 1024
-_HCCL_UB_LIMIT_BYTES = 190 * 1024
-_AIV_CONTROL_TASK_US = 1.0
-_AIV_MAX_SHARD_BYTES = 8 * 1024 * 1024
-# hccl/all_reduce_auto_selector.cc:53-54,690-699 (single-board mesh).
-_AIV_ONESHOT_BOARD_BYTES = 128 * 1024
-_AIV_ONESHOT_BOARD_RANKS = 8
-# hcomm/ascend910/.../aiv_all_reduce_91093.h::ProcessSmall.
-_ARCH22_A3_ONESHOT_BYTES = 190 * 1024
-# The AIV mesh all-reduce flag path gates entry, data readiness, and completion.
-_AIV_MESH_FLAG_ROUNDS = 3
+_VALID_EXPANSION_MODES: Final[frozenset[str]] = frozenset({
+    "AIV", "AI_CPU", "HOST", "HOST_TS", "SDMA", "CCU_MS", "CCU_SCHED",
+})
+_AICPU_COMM_IMPL_ID: Final[str] = "aicpu_comm_companion"
+_AICPU_EXPANSION_MODES: Final[dict[str, frozenset[str]]] = {
+    "A2": frozenset({"HOST", "HOST_TS", "AI_CPU", "AIV"}),
+    "A3": frozenset({"AI_CPU", "AIV", "HOST"}),
+    "A5": frozenset({"CCU_MS", "CCU_SCHED", "AIV", "AI_CPU", "HOST"}),
+}
+_RDMA_TIERS: Final[frozenset[str]] = frozenset({"d2d_inter_node", "d2d_inter_pod"})
+_REDUCING_COLLECTIVES: Final[frozenset[str]] = frozenset({"allreduce", "reduce_scatter"})
+_P2P: Final[frozenset[str]] = frozenset({"send", "recv", "direct_peer"})
+_MX_BLOCK_ELEMENTS: Final[int] = 32
+_MXFP4_BLOCK_STORAGE_BYTES: Final[int] = 17
+_MXFP8_BLOCK_STORAGE_BYTES: Final[int] = 33
+_AIV_MESH_FLAG_ROUNDS: Final[int] = 3
+_PACKAGE_RENDEZVOUS_FLIGHTS: Final[int] = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,36 +120,31 @@ class _Round:
     wire: int
     active_fanout: int = 0
 
-    @property
-    def sent(self) -> int:
-        return sum(size for _, size in self.outgoing)
 
-    @property
-    def received(self) -> int:
-        return sum(size for _, size in self.incoming)
-
-    def cut(self, tier: FabricTierSpec, rate: float) -> float:
-        rate *= tier.rails
-        demand = (self.busiest_pair if tier.semantics == "per_pair" else
-                  self.wire if tier.semantics == "shared" else self.busiest_endpoint)
-        time = demand / (rate * 1_000)
-        if tier.switch_capacity_gbps.present:
-            time = max(time, self.wire / (tier.switch_capacity_gbps.value * 1_000))
-        return time
-
-    def physical_cut(self, tier: FabricTierSpec, endpoint_peak: float) -> float:
-        cut = self.cut(tier, tier.physical_peak_gbps)
-        if tier.semantics == "per_pair":
-            cut = max(cut, self.busiest_endpoint / (endpoint_peak * 1_000))
-        return cut
+def _port_key(
+    tier: FabricTierSpec, die: int, peer: int, ranks_per_node: int, direction: ExchangeDirection,
+) -> FabricPortKey:
+    """Delegate directional fabric port-key resolution to unified L3 fabric physics."""
+    proto = tier.protocol.upper()
+    transport: FabricTransportKind = (
+        "SIO" if proto.startswith("SIO") else "UB" if proto.startswith("UB")
+        else "ROCE" if proto.startswith(("ROCE", "URMA"))
+        else "PCIE" if proto.startswith("PCIE") else "HCCS"
+    )
+    route = FabricRouteBinding(
+        tier, (die,), 0, die, max(1, ranks_per_node), transport,
+        tier.service_bw_gbps, tier.physical_peak_gbps, tier.service_bw_gbps,
+        tier.latency_us, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    )
+    return resolve_port_key(route, peer, direction)
 
 
 def _element_geometry(dtype: str) -> tuple[int, int, ComputePrecision]:
     width = dtype_bytes(dtype)
-    if width == 17 / 32:
-        return 17, 32, "fp32"
-    if width == 33 / 32:
-        return 33, 32, "fp32"
+    if width == _MXFP4_BLOCK_STORAGE_BYTES / _MX_BLOCK_ELEMENTS:
+        return _MXFP4_BLOCK_STORAGE_BYTES, _MX_BLOCK_ELEMENTS, "fp32"
+    if width == _MXFP8_BLOCK_STORAGE_BYTES / _MX_BLOCK_ELEMENTS:
+        return _MXFP8_BLOCK_STORAGE_BYTES, _MX_BLOCK_ELEMENTS, "fp32"
     if width == 0.5:
         return 1, 2, "fp32"
     if dtype in {"bf16", "bfloat16"}:
@@ -145,21 +160,23 @@ def _split(size: int, count: int, block: int) -> tuple[int, ...]:
 
 
 def _exchange(rows: Iterable[tuple[int, int, int]], count: int, rank: int, *, reduce: bool = False) -> _Round:
-    send, recv = [0] * count, [0] * count
-    fanout = [0] * count
-    outgoing, incoming = [], []
+    send, recv, fanout = [0] * count, [0] * count, [0] * count
+    outgoing: list[tuple[int, int]] = []
+    incoming: list[tuple[int, int]] = []
     pair = 0
     for src, dst, size in rows:
         send[src] += size
         recv[dst] += size
-        fanout[src] += bool(size)
+        fanout[src] += int(bool(size))
         pair = max(pair, size)
         if size and src == rank:
             outgoing.append((dst, size))
         if size and dst == rank:
             incoming.append((src, size))
-    return _Round(tuple(outgoing), tuple(incoming), recv[rank] if reduce else 0,
-                  pair, max(max(send), max(recv)), sum(send), max(fanout))
+    return _Round(
+        tuple(outgoing), tuple(incoming), recv[rank] if reduce else 0,
+        pair, max(max(send), max(recv)), sum(send), max(fanout),
+    )
 
 
 def _tree(payload: int, count: int, rank: int, *, reduce: bool) -> Iterator[_Round]:
@@ -170,16 +187,10 @@ def _tree(payload: int, count: int, rank: int, *, reduce: bool) -> Iterator[_Rou
                         count, rank, reduce=reduce)
 
 
-def _scatter_gather(
-    spec: CollectiveKernelSpec, shards: tuple[int, ...], rank: int, algorithm: str,
-) -> Iterator[_Round]:
-    count = len(shards)
-    scatter = spec.collective != "allgather"
-    gather = spec.collective != "reduce_scatter"
+def _scatter_gather(spec: CollectiveKernelSpec, shards: tuple[int, ...], rank: int, algorithm: str) -> Iterator[_Round]:
+    count, scatter, gather = len(shards), spec.collective != "allgather", spec.collective != "reduce_scatter"
     if algorithm == "ring":
-        peak, wire = max(shards), sum(shards)
-        peer = (rank + 1) % count
-        prev = (rank - 1) % count
+        peak, wire, peer, prev = max(shards), sum(shards), (rank + 1) % count, (rank - 1) % count
         if scatter:
             for step in range(count - 1):
                 received = shards[(rank - step - 2) % count]
@@ -201,17 +212,14 @@ def _scatter_gather(
             for step in reversed(steps) if reduce else steps:
                 peers = tuple(src ^ step for src in range(count))
                 owners = peers if reduce else range(count)
-                starts = ((owner // step) * step for owner in owners)
-                sizes = (offsets[start + step] - offsets[start] for start in starts)
+                sizes = (offsets[(owner // step) * step + step] - offsets[(owner // step) * step] for owner in owners)
                 rows = ((src, dst, size) for src, (dst, size) in enumerate(zip(peers, sizes, strict=True)))
                 yield _exchange(rows, count, rank, reduce=reduce)
     elif algorithm in {"fullmesh", "direct"}:
-        peak, total = max(shards), sum(shards)
-        own = shards[rank]
+        peak, total, own = max(shards), sum(shards), shards[rank]
         own_shards = tuple((peer, own) for peer in range(count) if peer != rank)
         peer_shards = tuple((peer, size) for peer, size in enumerate(shards) if peer != rank)
-        wire = (count - 1) * total
-        endpoint = max(total - min(shards), (count - 1) * peak)
+        wire, endpoint = (count - 1) * total, max(total - min(shards), (count - 1) * peak)
         if scatter:
             yield _Round(peer_shards, own_shards, (count - 1) * own, peak, endpoint, wire)
         if gather:
@@ -239,70 +247,6 @@ def _local_copy_bytes(spec: CollectiveKernelSpec, count: int, rank: int, block: 
     return 0
 
 
-def _allgather_shard_bytes(op: PhysicalKernelOp, payload: int, count: int, block: int) -> int:
-    """Resolve the local input size sent to every peer by HcclAllGather."""
-    if len(op.inputs) == len(op.outputs) == 1:
-        shard = op.inputs[0].payload_bytes
-        gathered = op.outputs[0].payload_bytes
-        # The plan may carry local input, gathered output, or directional wire bytes.
-        if (gathered == shard * count and shard % block == 0
-                and payload in {shard, gathered, gathered - shard}):
-            return shard
-    if (not (op.inputs or op.outputs) and op.abi_binding.launch_path == "hccl"
-            and op.abi_binding.binding_origin == "caller"):
-        # Shape-free standalone calls carry the full collective buffer.
-        # hccl/include/hccl.h:112-124 takes the local input count.
-        shard, tail = divmod(payload, count * block)
-        if tail:
-            raise ValueError("collective_allgather_output_requires_equal_rank_shards")
-        return shard * block
-    return payload
-
-
-def _ccu_mesh_sync_us(
-    event_us: float, peers: int, collective: str, hop_us: float, blocked_us: float, *, captured: bool,
-) -> tuple[float, float]:
-    # The CCU mesh kernels publish address/token and wait before data movement.
-    # ReduceScatter also publishes the slice size. AllReduce publishes both
-    # buffer addresses. Each channel then records and waits for completion.
-    # AllReduce pipelines the address and completion records across peers.
-    # The last channel starts after the preceding channels have been issued.
-    issue_tail_us = (peers - 1) * event_us
-    buffer_records = 2 + (collective in _CCU_MESH_EXTRA_BUFFER_RECORD)
-    if collective == "allreduce":
-        # Both paths wait for peer readiness. Capture reuses the control
-        # task and overlaps the final transfer flight with completion.
-        readiness_us = blocked_us or hop_us
-        extra_issue_us = 0.0 if captured else _CCU_CONTROL_TASK_US
-        extra_completion_us = 0.0 if captured else blocked_us
-        return (buffer_records * _CCU_CONTROL_TASK_US + issue_tail_us + readiness_us + extra_issue_us,
-                2 * _CCU_CONTROL_TASK_US + extra_completion_us)
-    control_us = _CCU_CONTROL_TASK_US + issue_tail_us
-    return (buffer_records + 1) * control_us + _CCU_MESH_PUBLISH_FLIGHTS * hop_us, 2 * control_us + hop_us
-
-
-def _use_default_aiv(op: PhysicalKernelOp, spec: CollectiveKernelSpec, hw: ResolvedHardwareEnv,
-                     group: HcclCommGroup, tier: FabricTierSpec) -> bool:
-    env, abi = hw.runtime_env, op.abi_binding
-    if (hw.soc_arch != "A5" or abi.launch_path != "hccl" or not env.present
-            or env.value.hccl_op_expansion_origin == "env_explicit"
-            or group.transport != "HCCS" or tier.scope != "node" or tier.semantics != "per_pair"
-            or spec.algorithm != "auto"):
-        return False
-    # The selector takes the communicator's execution config as input.
-    # Caller bindings retain their executor for standalone replay. A stack
-    # binding can carry the environment's implicit CCU default.
-    expansion = abi.hccl_expansion_mode
-    if abi.binding_origin == "caller" or (expansion.present and expansion.value != env.value.hccl_op_expansion_mode):
-        return False
-    if spec.collective == "alltoallv":
-        return True
-    if spec.collective == "allgather":
-        return 0 < spec.payload_bytes < _AIV_MAX_SHARD_BYTES
-    # Under CCU_SCHED, CANN HCCL selector_engine never selects AIV for AllReduce.
-    return False
-
-
 def _reduces(spec: CollectiveKernelSpec) -> bool:
     reducing = spec.collective in _REDUCING_COLLECTIVES
     if reducing and spec.reduction_op_kind == "none":
@@ -310,9 +254,7 @@ def _reduces(spec: CollectiveKernelSpec) -> bool:
     return reducing
 
 
-def _rounds(
-    spec: CollectiveKernelSpec, count: int, rank: int, block: int, algorithm: str,
-) -> Iterator[_Round]:
+def _rounds(spec: CollectiveKernelSpec, count: int, rank: int, block: int, algorithm: str) -> Iterator[_Round]:
     payload = spec.payload_bytes
     if matrix := spec.payload_matrix_bytes:
         yield _exchange(((i, j, int(n)) for i, row in enumerate(matrix) for j, n in enumerate(row) if i != j),
@@ -321,20 +263,17 @@ def _rounds(
     if spec.collective in _P2P:
         if count != 2:
             raise ValueError("collective_direct_peer_requires_two_endpoints")
-        send = payload if spec.collective != "recv" else 0
-        recv = payload if spec.collective != "send" else 0
-        peer = 1 - rank
-        yield _Round(((peer, send),), ((peer, recv),), 0, payload, payload, send + recv)
+        send, recv = (payload if spec.collective != "recv" else 0), (payload if spec.collective != "send" else 0)
+        yield _Round(((1 - rank, send),), ((1 - rank, recv),), 0, payload, payload, send + recv)
         return
     if spec.collective == "alltoall":
         shards = _split(payload, count, block)
         peer_shards = tuple((peer, size) for peer, size in enumerate(shards) if peer != rank)
         own_shards = tuple((peer, shards[rank]) for peer in range(count) if peer != rank)
-        endpoint = max(payload - min(shards), (count - 1) * max(shards))
-        yield _Round(peer_shards, own_shards, 0, max(shards), endpoint, (count - 1) * payload)
+        yield _Round(peer_shards, own_shards, 0, max(shards), max(payload - min(shards), (count - 1) * max(shards)),
+                     (count - 1) * payload)
         return
     if algorithm == "recursive_doubling":
-        # Each XOR partner holds a disjoint partial sum from the previous round.
         for bit in range(count.bit_length() - 1):
             step = 1 << bit
             yield _exchange(((src, src ^ step, payload) for src in range(count)), count, rank, reduce=True)
@@ -350,541 +289,584 @@ def _rounds(
     yield from _scatter_gather(spec, shards, rank, algorithm)
 
 
-def _peer_windows(
-    spec: CollectiveKernelSpec, count: int, rank: int, window: int, phase: _Round,
-) -> Iterator[_Round]:
-    if phase.busiest_pair <= window:
-        yield phase
-        return
-    if not spec.payload_matrix_bytes:
-        for offset in range(0, phase.busiest_pair, window):
-            size = min(window, phase.busiest_pair - offset)
-            yield next(_rounds(replace(spec, payload_bytes=size), count, rank, 1, "direct"))
-        return
-    peer_bytes = tuple((src, dst, int(size)) for src, row in enumerate(spec.payload_matrix_bytes)
-                       for dst, size in enumerate(row) if src != dst and size)
-    for offset in range(0, phase.busiest_pair, window):
-        yield _exchange(((src, dst, min(window, max(0, size - offset))) for src, dst, size in peer_bytes),
-                        count, rank, reduce=_reduces(spec))
-
-
-def _fabric(hw: ResolvedHardwareEnv, group: HcclCommGroup) -> FabricTierSpec:
-    if not hw.fabric.present or group.fabric_tier == "infer":
-        raise ValueError("collective_fabric_tier_required")
-    tier = hw.fabric.value.tier(group.fabric_tier)
-    if not tier.found:
-        raise ValueError(f"collective_fabric_tier_undeclared:{group.fabric_tier}")
-    return tier.value
-
-
-def _port_key(
-    tier: FabricTierSpec, die: int, peer: int, ranks_per_node: int, direction: Literal["tx", "rx"],
-) -> FabricPortKey:
-    protocol = tier.protocol.upper()
-    node = die // ranks_per_node
-    endpoint = str(die)
-    kind: Literal["sio_link", "nic_port", "pcie_rc", "switch_rail", "hccs_port"]
-    if protocol.startswith("SIO"):
-        kind = "sio_link"
-        endpoint = f"{die}->{peer}"
-    elif protocol.startswith(("ROCE", "URMA")):
-        kind = "nic_port"
-        endpoint = str(node)
-    elif protocol.startswith("PCIE"):
-        kind = "pcie_rc"
-    elif tier.semantics == "shared":
-        kind = "switch_rail"
-        domain = die // tier.domain_max_ranks
-        node = domain * tier.domain_max_ranks // ranks_per_node
-        endpoint = str(domain)
-    else:
-        kind = "hccs_port" if protocol.startswith("HCCS") else "switch_rail"
-        if tier.semantics == "per_pair":
-            endpoint = f"{die}->{peer}"
-    return FabricPortKey(kind, node, f"{tier.tier}:{endpoint}", direction)
-
-
-def _port_work(
-    tier: FabricTierSpec, ranks: tuple[int, ...], rank: int, ranks_per_node: int, phase: _Round,
-) -> tuple[FabricPipeWork, ...]:
-    tx: defaultdict[FabricPortKey, int] = defaultdict(int)
-    rx: defaultdict[FabricPortKey, int] = defaultdict(int)
-    for peer, size in phase.outgoing:
-        if size:
-            tx[_port_key(tier, ranks[rank], ranks[peer], ranks_per_node, "tx")] += size
-    for peer, size in phase.incoming:
-        if size:
-            rx[_port_key(tier, ranks[rank], ranks[peer], ranks_per_node, "rx")] += size
-    return (
-        *(FabricPipeWork("hccl_tx", size, "bytes", port) for port, size in tx.items()),
-        *(FabricPipeWork("hccl_rx", size, "bytes", port) for port, size in rx.items()),
-    )
-
-
-def _memory_work(mode: str, read: int, write: int) -> ResourceWorkTerms:
+def _memory_work(is_aiv: bool, read: int, write: int) -> ResourceWorkTerms:
     return ResourceWorkTerms(
-        mte2_aiv_bytes=read if mode == "AIV" else 0,
-        mte3_bytes=write if mode == "AIV" else 0,
+        mte2_aiv_bytes=read if is_aiv else 0, mte3_bytes=write if is_aiv else 0,
         hbm_read_bytes=read, hbm_write_bytes=write,
     )
 
 
 def _hbm_floor(hw: ResolvedHardwareEnv, read: int, write: int) -> float:
     if not hw.microarch.present:
-        return (read + write) / (hw.hbm_peak_gbps * 1_000)
+        return (read + write) / (hw.hbm_peak_gbps * 1_000.0)
     arch = hw.microarch.value
-    r, w = read / (arch.hbm_read_gbps * 1_000), write / (arch.hbm_write_gbps * 1_000)
+    r, w = read / (arch.hbm_read_gbps * 1_000.0), write / (arch.hbm_write_gbps * 1_000.0)
     return max(r + arch.hbm_rw_alpha * w, w + arch.hbm_rw_alpha * r)
+
+
+def _to_wire_round(step: int, phase: _Round, *, reducing: bool, remote_signal: bool) -> WireRoundTraffic:
+    return WireRoundTraffic(
+        stage_prefix=f"exchange.{step}",
+        outgoing=tuple(DirectedPeerFlow(peer, size) for peer, size in phase.outgoing if size > 0),
+        incoming=tuple(DirectedPeerFlow(peer, size) for peer, size in phase.incoming if size > 0),
+        reduced_bytes=phase.reduced if reducing else 0,
+        busiest_pair_bytes=phase.busiest_pair, busiest_endpoint_bytes=phase.busiest_endpoint,
+        wire_bytes=phase.wire, status_bytes_per_peer=1 if (remote_signal and phase.wire == 0) else 0,
+        active_fanout=phase.active_fanout,
+    )
+
+
+def _canonical_stage_id(stage_id: str) -> str:
+    if stage_id in {"ccu_presync", "ccu_presync.s0"}:
+        return "publish_peer_buffers"
+    if stage_id == "aiv_rendezvous":
+        return "aiv_rank_barrier"
+    if stage_id.endswith(".exchange"):
+        return stage_id.removesuffix(".exchange")
+    if stage_id.startswith("exchange.") and stage_id.endswith(".reduce"):
+        return "reduce." + stage_id.removeprefix("exchange.").removesuffix(".reduce")
+    return stage_id
+
+
+def _remap_emission(
+    stages: tuple[LeafStageSpec, ...], edges: tuple[SyncEdge, ...],
+) -> tuple[list[LeafStageSpec], list[SyncEdge]]:
+    rename = {stage.stage_id: _canonical_stage_id(stage.stage_id) for stage in stages}
+    return (
+        [replace(stage, stage_id=rename[stage.stage_id]) for stage in stages],
+        [replace(edge, src_stage=rename[edge.src_stage], dst_stage=rename[edge.dst_stage]) for edge in edges],
+    )
+
+
+def _aiv_rendezvous_us(
+    hw: ResolvedHardwareEnv, route: FabricRouteBinding, collective: str, count: int, hop_us: float,
+    *, hccs_direct_mesh: bool,
+) -> float:
+    tier = route.tier
+    if hccs_direct_mesh:
+        issue_us = hw.primitive_band("P15_rts_stars", "issue_interval_ns").value_or(0.0) / 1_000.0
+        return count * issue_us + _AIV_MESH_FLAG_ROUNDS * (hop_us + route.event_us + route.aiv_barrier_us)
+    blocked = hw.primitive_band("P18_hccl_collective_band", "startup_blocked_ns", mode=tier.tier)
+    if blocked.found:
+        return blocked.value / 1_000.0
+    flights = _PACKAGE_RENDEZVOUS_FLIGHTS if tier.scope == "package" else 1
+    flag_rounds = _AIV_MESH_FLAG_ROUNDS - (1 if collective == "allgather" else 0)
+    sync_us = flag_rounds * (route.event_us + route.aiv_barrier_us) + flights * hop_us
+    if tier.scope == "package" and collective == "allreduce":
+        sync_us += count * hw.primitive_band("P15_rts_stars", "issue_interval_ns").value_or(0.0) / 1_000.0
+    return sync_us
+
+
+def _expand_p2p_handshake_stages(
+    em_stages: list[LeafStageSpec],
+    hw: ResolvedHardwareEnv,
+    route: FabricRouteBinding,
+    executor: WireExecutor,
+    collective: str,
+    hop_us: float,
+) -> tuple[list[LeafStageSpec], list[SyncEdge]]:
+    """Expand packetized eager HCCL P2P slices with per-slot handshake stages."""
+    is_aiv = executor == "aiv"
+    batch = collective == "direct_peer"
+    if executor == "aicpu_sdma":
+        blocked_us = hw.primitive_band(
+            "P18_hccl_collective_band", "startup_blocked_ns", mode=route.tier.tier,
+        ).value_or(0.0) / 1_000.0
+        signal_us = blocked_us or 2.0
+    else:
+        signal_us = max(1.0, hop_us)
+    aiv_issue_us = (
+        hw.primitive_band("P15_rts_stars", "aiv_first_issue_ns").value_or(0.0) / 1_000.0
+        if is_aiv else 0.0
+    )
+    out_stages: list[LeafStageSpec] = []
+    out_edges: list[SyncEdge] = []
+    previous: str | None = None
+
+    def _push(stage: LeafStageSpec, kind: Literal["data", "control"] = "data") -> None:
+        nonlocal previous
+        out_stages.append(stage)
+        if previous is not None:
+            out_edges.append(SyncEdge(previous, stage.stage_id, kind))
+        previous = stage.stage_id
+
+    step = 0
+    for st in em_stages:
+        if not st.stage_id.startswith("exchange."):
+            _push(st, "control")
+            continue
+        tx_bytes = round(next((d.amount for d in st.deliveries if d.counter_id == "hccl_tx_bytes"), 0.0))
+        rx_bytes = round(next((d.amount for d in st.deliveries if d.counter_id == "hccl_rx_bytes"), 0.0))
+        ready_us = signal_us + (route.event_us if batch and step == 0 else 0.0) + (aiv_issue_us if step > 0 else 0.0)
+        _push(LeafStageSpec(f"wait_receive_slot.{step}", latency_ms=ready_us / 1_000.0))
+        if is_aiv:
+            _push(LeafStageSpec(f"pack_send_slot.{step}", _memory_work(True, tx_bytes, tx_bytes), keep_empty=True))
+        _push(st)
+        _push(LeafStageSpec(f"wait_data_ready.{step}", latency_ms=signal_us / 1_000.0))
+        staged_rx = rx_bytes if executor == "aicpu_sdma" else 0
+        _push(LeafStageSpec(
+            f"signal_slot_consumed.{step}",
+            _memory_work(is_aiv, staged_rx, staged_rx),
+            latency_ms=signal_us / 1_000.0,
+        ))
+        step += 1
+    if batch and previous is not None and route.event_us > 0.0:
+        _push(LeafStageSpec("join_send_recv_streams", latency_ms=route.event_us / 1_000.0))
+    return out_stages, out_edges
+
+
+def _resolve_aicpu_transfer_tier(hw: ResolvedHardwareEnv, tier_name: str) -> FabricTierSpec | None:
+    if not hw.fabric.present:
+        return None
+    for candidate in (tier_name, tier_name.lower(), tier_name.upper()):
+        hit = hw.fabric.value.tier(candidate)
+        if hit.found:
+            return hit.value
+    return None
+
+
+def _build_aicpu_wire_stages(
+    op: PhysicalKernelOp, spec: AicpuCommKernelSpec, hw: ResolvedHardwareEnv, mode: HcclOpExpansionMode, die: int,
+) -> tuple[tuple[LeafStageSpec, ...], float]:
+    stages: list[LeafStageSpec] = []
+    port_floors: defaultdict[tuple[FabricPortKey, str], float] = defaultdict(float)
+    captured = op.capture_mode != "eager"
+    for index, transfer in enumerate(spec.transfers):
+        direction = transfer.direction_on(die)
+        tier_name = transfer.route.fabric_tier
+        matched_tier = _resolve_aicpu_transfer_tier(hw, tier_name)
+        directed_port = replace(transfer.port, direction=direction) if transfer.port.direction == "bidir" else transfer.port
+        if matched_tier is not None:
+            tier_id = matched_tier.tier
+            ranks = (
+                op.hccl_group.value.ranks if (op.hccl_group.present and die in op.hccl_group.value.ranks)
+                else spec.group_ranks if die in spec.group_ranks
+                else tuple(sorted({die, transfer.route.src_die, transfer.route.dst_die}))
+            )
+            group = (
+                op.hccl_group.value
+                if (op.hccl_group.present and op.hccl_group.value.fabric_tier == tier_id and die in op.hccl_group.value.ranks)
+                else HcclCommGroup(spec.comm_domain or f"aicpu:{tier_id}", ranks,
+                                   "RoCE" if tier_id in _RDMA_TIERS else "HCCS", fabric_tier=tier_id)
+            )
+            route = resolve_fabric_route(hw, group, local_die=die)
+            is_rdma = route.transport == "ROCE" or directed_port.resource_kind == "nic_port"
+            wire_exec: WireExecutor = "rdma_urma" if is_rdma else ("aiv" if mode == "AIV" else "sdma")
+            exec_tag = "rdma" if is_rdma else wire_exec
+            peer_die = transfer.route.dst_die if direction == "tx" else transfer.route.src_die
+            peer_idx = route.ranks.index(peer_die) if peer_die in route.ranks else 0
+            flow = DirectedPeerFlow(peer_idx, transfer.byte_count, Slot.of(directed_port))
+            rd = WireRoundTraffic(
+                f"wire_exec.{exec_tag}.{index}", (flow,) if direction == "tx" else (), (flow,) if direction == "rx" else (),
+                busiest_pair_bytes=transfer.byte_count, busiest_endpoint_bytes=transfer.byte_count, wire_bytes=transfer.byte_count,
+            )
+            em = emit_wire_exchange_stages(
+                route, wire_exec, (rd,),
+                WireExchangeOptions(collective=spec.collective, captured=captured,
+                                    charge_startup=False, charge_memory_copy=(wire_exec == "aiv")),
+            )
+            (em_stage,) = em.stages
+            stage_work = replace(em_stage.work, hbm_read_bytes=0.0, hbm_write_bytes=0.0)
+            stages.append(replace(em_stage, stage_id=f"wire_exec.{exec_tag}.{index}", work=stage_work, coupled=(wire_exec == "aiv")))
+            port_floors[(directed_port, tier_id)] += em.link_floor_us
+        else:
+            is_rdma = tier_name in _RDMA_TIERS or directed_port.resource_kind == "nic_port"
+            exec_tag = "rdma" if is_rdma else ("aiv" if mode == "AIV" else "sdma")
+            amount = transfer.byte_count
+            work = ResourceWorkTerms(
+                mte2_aiv_bytes=amount if exec_tag == "aiv" and direction == "tx" else 0,
+                mte3_bytes=amount if exec_tag == "aiv" and direction == "rx" else 0,
+                extended=(fabric_pipe_work("hccl_tx" if direction == "tx" else "hccl_rx", amount, directed_port),),
+            )
+            stages.append(LeafStageSpec(
+                f"wire_exec.{exec_tag}.{index}", work, coupled=(exec_tag == "aiv"),
+                deliveries=(DeliveryTerm(f"hccl_{direction}_bytes", amount),),
+            ))
+            bw_gbps = next(
+                (link.physical_peak_gbps or link.bw_gbps for link in hw.links
+                 if link.fabric_tier.lower() == tier_name.lower() and (link.physical_peak_gbps or link.bw_gbps) > 0.0),
+                0.0,
+            )
+            if bw_gbps > 0.0:
+                port_floors[(directed_port, tier_name)] += amount / (bw_gbps * 1_000.0)
+    return tuple(stages), max(port_floors.values(), default=0.0)
+
+
+def _build_aicpu_comm_program(
+    op: PhysicalKernelOp, hw: ResolvedHardwareEnv, abi: ResolvedAbiCapability,
+) -> LeafExecutionProgram:
+    spec = op.spec
+    if abi.implementation_id != _AICPU_COMM_IMPL_ID or not isinstance(spec, AicpuCommKernelSpec):
+        raise ModelingError(f"aicpu_comm_spec_required:{op.occurrence_key}")
+    expansion = abi.hccl_expansion_mode
+    mode: HcclOpExpansionMode | None = (
+        expansion.value if expansion.present
+        else (hw.runtime_env.value.hccl_op_expansion_mode if hw.runtime_env.present else None)
+    )
+    if mode is None or mode not in _AICPU_EXPANSION_MODES[hw.soc_arch]:
+        raise ModelingError(f"hccl_op_expansion_mode_invalid:{hw.soc_arch}:{mode}")
+    if hw.soc_arch == "A2" and mode == "AI_CPU" and spec.collective == "allreduce":
+        raise ModelingError("aicpu_comm_expansion_unsupported:A2:AI_CPU:allreduce")
+
+    expansion_ms = compute_aicpu_launch_ms(
+        resolve_aicpu_launch_floor_ms(hw), op.capture_mode == "aclgraph_full",
+        spec.eager_unfold_event_count, 0, 0, resolve_stream_event_us(hw),
+    )
+    wire, link_floor_us = _build_aicpu_wire_stages(op, spec, hw, mode, op.occurrence_key[2])
+    stages = (
+        LeafStageSpec("comm_ready", keep_empty=True),
+        LeafStageSpec("expand_descriptors", ResourceWorkTerms(aicpu_ms=expansion_ms), keep_empty=True, stage_role="aicpu"),
+        LeafStageSpec("expand_ready", keep_empty=True),
+        *wire,
+        LeafStageSpec("wire_done", keep_empty=True),
+        LeafStageSpec("supervisor_teardown", ResourceWorkTerms(aicpu_ms=0.0), keep_empty=True),
+        LeafStageSpec("comm_done", keep_empty=True),
+    )
+    edges: tuple[SyncEdge, ...] = (
+        SyncEdge("comm_ready", "expand_descriptors", "control"),
+        SyncEdge("expand_descriptors", "expand_ready", "control"),
+        *(SyncEdge("expand_ready", stage.stage_id, "control") for stage in wire),
+        *(SyncEdge(stage.stage_id, "wire_done", "control") for stage in wire),
+        *((SyncEdge("expand_ready", "wire_done", "control"),) if not wire else ()),
+        SyncEdge("wire_done", "supervisor_teardown", "control"),
+        SyncEdge("supervisor_teardown", "comm_done", "control"),
+    )
+    capture = op.capture_eligibility.value_or(
+        CaptureEligibility(op.capture_mode != "eager", op.capture_mode, "hccl_collective_call"),
+    )
+    launch_us = expansion_ms * 1_000.0
+    lineage = CaptureAndCalibrationLineage(
+        op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol, "AICPU", capture,
+        TheoreticalLowerBound(0.0, 0.0, link_floor_us, launch_us, l_star_us=max(link_floor_us, launch_us)),
+        primitive_manifest_sha256=hw.primitive_binding.manifest_sha256, upstream_source_ref=abi.upstream_source_ref,
+    )
+    send, recv = (
+        sum(term.amount for stage in wire for term in stage.deliveries if term.counter_id == counter)
+        for counter in ("hccl_tx_bytes", "hccl_rx_bytes")
+    )
+    total = ResourceWorkTerms(
+        aicpu_ms=expansion_ms, hccl_bytes=max(send, recv),
+        mte2_aiv_bytes=sum(stage.work.mte2_aiv_bytes for stage in wire),
+        mte3_bytes=sum(stage.work.mte3_bytes for stage in wire),
+    )
+    return LeafExecutionProgram(
+        op.occurrence_key, op.family, abi.implementation_id, "dag", total, lineage,
+        op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "comm_hccl_tp_sp")),
+        emitted_ports=op.output_ports, stages=stages, sync_edges=edges,
+        floor=LowerBoundFloor(dispatch_floor_ms=expansion_ms, provenance="hardware_invocation"),
+    )
+
+
+def _select_algorithm(
+    spec: CollectiveKernelSpec, collective: str, count: int, route: FabricRouteBinding, *, a3_mesh_pull: bool,
+) -> str:
+    algorithm: str = spec.algorithm
+    if (
+        algorithm == "auto" and collective == "allreduce" and not a3_mesh_pull
+        and 0 < spec.payload_bytes <= ARCH22_A3_ONESHOT_BYTES and not spec.payload_matrix_bytes
+        and (count & (count - 1)) == 0 and route.tier.scope == "node" and route.tier.protocol == "HCCS_SW"
+    ):
+        return "recursive_doubling"
+    if algorithm == "auto":
+        return "fullmesh" if route.tier.semantics == "per_pair" else "ring"
+    return algorithm
+
+
+def _resolve_slice_window(
+    spec: CollectiveKernelSpec, collective: str, executor: WireExecutor, count: int, block: int,
+    route: FabricRouteBinding, hw: ResolvedHardwareEnv, abi: ResolvedAbiCapability,
+) -> int:
+    env = hw.runtime_env.value if hw.runtime_env.present else None
+    window = env.effective_buffsize_bytes(spec.comm_axis) if env is not None else spec.chunk_bytes
+    if spec.chunk_bytes:
+        window = min(window, spec.chunk_bytes) if window else spec.chunk_bytes
+    if executor in ("ccu_ms", "ccu_sched"):
+        ccl_buf = env.effective_buffsize_bytes(spec.comm_axis) if env is not None else DEFAULT_HCCL_BUFFSIZE_BYTES
+        ccu_win = compute_ccu_max_slice_bytes(ccl_buf, count, mesh_mem2mem=(route.tier.semantics == "per_pair"))
+        return min(ccu_win, spec.chunk_bytes) if spec.chunk_bytes else ccu_win
+    if executor == "aiv" and collective == "alltoallv":
+        limit = UB_MAX_DATA_SIZE_BYTES if (hw.soc_arch == "A5" and route.tier.semantics == "per_pair") else HCCL_UB_LIMIT_BYTES
+        buf = env.effective_buffsize_bytes(spec.comm_axis) if env is not None else 0
+        packet = min(buf or limit, limit) // count
+        if spec.chunk_bytes:
+            packet = min(packet, spec.chunk_bytes)
+        return max(block, (packet // block) * block)
+    if collective in _P2P:
+        if collective == "direct_peer" and abi.aclnn_symbol == abi.implementation_id:
+            return window
+        packet = min(HCCL_UB_LIMIT_BYTES, window or HCCL_UB_LIMIT_BYTES)
+        return max(block, (packet // block) * block)
+    return window
+
+
+def _normalize_collective(impl_id: str) -> str:
+    match impl_id:
+        case "engram_broadcast" | "HcclBroadcast":
+            return "broadcast"
+        case "hcom_send_":
+            return "send"
+        case "hcom_receive_" | "hcom_recv_":
+            return "recv"
+        case _:
+            return impl_id
 
 
 @dataclass(frozen=True, slots=True)
 class CollectiveLeaf:
     def build_program(self, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> LeafExecutionProgram:
-        """Schedule physical work and enforce INV-COMM-ALGEBRA."""
+        """Schedule physical collective or AICPU-companion work and enforce INV-COMM-ALGEBRA."""
         abi = op.validate_executable_abi()
-        spec = op.spec
-        if isinstance(spec, VectorNormKernelSpec) and abi.implementation_id == "allreduce":
-            # PLE emits TP allreduce with the local tensor shape in the vector spec.
-            spec = CollectiveKernelSpec(
-                collective="allreduce", comm_axis="tp", dtype=spec.input_dtype,
-                payload_bytes=ceil(spec.rows * spec.width * dtype_bytes(spec.input_dtype)),
-            )
-        collective = _ABI_COLLECTIVES.get(abi.implementation_id, abi.implementation_id)
-        if (isinstance(spec, CollectiveKernelSpec) and spec.comm_axis == "pp"
-                and spec.collective == "direct_peer" and collective in ("send", "recv")):
+        match op.spec:
+            case AicpuCommKernelSpec():
+                return _build_aicpu_comm_program(op, hw, abi)
+            case VectorNormKernelSpec() as vec_spec if abi.implementation_id == "allreduce":
+                spec = CollectiveKernelSpec(
+                    collective="allreduce", comm_axis="tp", dtype=vec_spec.input_dtype,
+                    payload_bytes=ceil(vec_spec.rows * vec_spec.width * dtype_bytes(vec_spec.input_dtype)),
+                )
+            case CollectiveKernelSpec() as coll_spec:
+                spec = coll_spec
+            case _:
+                if op.family == "aicpu_comm" or abi.implementation_id == _AICPU_COMM_IMPL_ID:
+                    raise ModelingError(f"aicpu_comm_spec_required:{op.occurrence_key}")
+                raise ValueError(f"collective_unsupported_binding:{abi.implementation_id}:{op.spec.kind}")
+        collective = _normalize_collective(abi.implementation_id)
+        if spec.comm_axis == "pp" and spec.collective == "direct_peer" and collective in ("send", "recv"):
             spec = replace(spec, collective="send" if collective == "send" else "recv")
-        if spec.kind != "collective" or collective != spec.collective:
+        if collective != spec.collective:
             raise ValueError(f"collective_unsupported_binding:{abi.implementation_id}:{op.spec.kind}")
-        if (abi.launch_path == "hccl" and (symbols := _HCCL_SYMBOLS.get(collective))
-                and abi.aclnn_symbol not in symbols):
+        if abi.launch_path == "hccl" and collective in _HCCL_SYMBOLS and abi.aclnn_symbol not in _HCCL_SYMBOLS[collective]:
             raise ValueError(f"collective_hccl_symbol_mismatch:{collective}:{abi.aclnn_symbol}")
+
         env = hw.runtime_env.value if hw.runtime_env.present else None
         group = op.hccl_group.value if op.hccl_group.present else None
         expansion = abi.hccl_expansion_mode
-        mode = expansion.value if expansion.present else None
-        if mode is None and env is not None:
-            mode = env.hccl_op_expansion_mode
+        mode = expansion.value if expansion.present else (env.hccl_op_expansion_mode if env is not None else None)
         if mode is None:
             raise ValueError("collective_requires_hccl_expansion_mode")
-        if mode not in {"AIV", "AI_CPU", "HOST", "HOST_TS", "SDMA", "CCU_SCHED"}:
+        if mode not in _VALID_EXPANSION_MODES:
             raise ValueError(f"collective_expansion_unsupported:{mode}")
-        if mode == "CCU_SCHED" and hw.soc_arch != "A5":
+        if mode in {"CCU_MS", "CCU_SCHED"} and hw.soc_arch != "A5":
             raise ValueError(f"collective_ccu_unsupported:{hw.soc_arch}")
-        # The Send/Recv selectors implement AIV and AI CPU. The CCU selector
-        # falls through to AI CPU for these commands.
-        if collective in _P2P and not spec.transfer.present and abi.launch_path == "hccl" and mode == "CCU_SCHED":
-            mode = "AI_CPU"
-        capture = op.capture_eligibility.value_or(CaptureEligibility(
-            op.capture_mode != "eager", op.capture_mode, "hccl_collective_call",
-        ))
-        stream = op.stream_overlap.value_or(StreamOverlapContract(
-            op.stream_id, "comm_hccl_pp" if spec.comm_axis == "pp" else "comm_hccl_tp_sp",
-        ))
-        stages, edges = [], []
-        link_floor = startup = 0.0
-        sent = read = write = vector = 0
+
+        capture = op.capture_eligibility.value_or(CaptureEligibility(op.capture_mode != "eager", op.capture_mode, "hccl_collective_call"))
+        stream = op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "comm_hccl_pp" if spec.comm_axis == "pp" else "comm_hccl_tp_sp"))
         block, elements, precision = _element_geometry(spec.dtype.strip().lower())
         if spec.payload_bytes < 0 or spec.payload_bytes % block:
             raise ValueError("collective_payload_requires_whole_storage_blocks")
         if group is None and (spec.payload_bytes or spec.payload_matrix_bytes or spec.remote_signal_enabled):
             raise ValueError("collective_communicator_required")
-        ranks = group.ranks if group else (op.occurrence_key[2],)
-        count = len(ranks)
-        rank = ranks.index(op.occurrence_key[2])
-        local = _local_copy_bytes(spec, count, rank, block)
-        reducing = _reduces(spec)
-        skew_ns = spec.ready_time_skew_ns
+        ranks = group.ranks if group is not None else (op.occurrence_key[2],)
+        count, rank = len(ranks), ranks.index(op.occurrence_key[2])
+        local, reducing, skew_ns = _local_copy_bytes(spec, count, rank, block), _reduces(spec), spec.ready_time_skew_ns
         if not isfinite(skew_ns) or skew_ns < 0 or (skew_ns and count < 2):
             raise ValueError("collective_ready_time_skew_invalid")
-        tier = _fabric(hw, group) if group is not None and count > 1 else None
-        if tier is not None and collective == "allgather" and spec.payload_bytes and not spec.payload_matrix_bytes:
-            spec = replace(spec, payload_bytes=_allgather_shard_bytes(op, spec.payload_bytes, count, block))
-        default_aiv = group is not None and tier is not None and mode == "CCU_SCHED" and _use_default_aiv(op, spec, hw, group, tier)
-        if default_aiv:
-            mode = "AIV"
-        aiv_mesh_reduce = (group is not None and tier is not None and mode == "AIV" and collective == "allreduce" and spec.payload_bytes > 0
-                           and reducing and not spec.payload_matrix_bytes
-                           and spec.algorithm == "auto" and group.transport == "HCCS"
-                           and tier.semantics == "per_pair" and tier.scope == "node")
-        a3_mesh_pull = aiv_mesh_reduce and hw.soc_arch == "A3" and spec.payload_bytes <= _ARCH22_A3_ONESHOT_BYTES
-        aiv_oneshot = a3_mesh_pull or (
-            aiv_mesh_reduce and hw.soc_arch == "A5" and count <= _AIV_ONESHOT_BOARD_RANKS
-            and spec.payload_bytes < _AIV_ONESHOT_BOARD_BYTES
-        )
-        aiv_a2av = (group is not None and tier is not None and mode == "AIV" and collective == "alltoallv"
-                    and tier.semantics == "per_pair" and group.transport == "HCCS")
-        aiv_mesh_slots = aiv_a2av and hw.soc_arch == "A5"
-        if local and not aiv_mesh_slots:
-            read = write = local
-            stages.append(LeafStageSpec("self_copy", _memory_work(mode, read, write)))
         if spec.collective in _P2P and spec.payload_bytes and count != 2:
             raise ValueError("collective_direct_peer_requires_two_endpoints")
-        if group is not None and tier is not None:
-            fabric = hw.fabric.value
-            service_rate = tier.service_bw_gbps
-            if tier.node_rc_ceiling_gbps.present:
-                service_rate = min(service_rate, tier.node_rc_ceiling_gbps.value / count)
-            endpoint_peak = group.effective_rank_peak_gbps or tier.aggregate_physical_peak_gbps(count)
-            endpoint_service = endpoint_peak * service_rate / tier.physical_peak_gbps
-            physical_hop = tier.latency_us + tier.switch_hops * tier.switch_hop_latency_us
-            hop = spec.hop_startup_us or physical_hop
-            window = env.effective_buffsize_bytes(spec.comm_axis) if env else spec.chunk_bytes
-            if spec.chunk_bytes:
-                window = min(window, spec.chunk_bytes) if window else spec.chunk_bytes
-            # The profile's switched fabric resolves to per-endpoint port
-            # accounting. HCCS_SW retains the crossbar routing capability.
-            switched_reduce = (
-                spec.algorithm == "auto" and collective == "allreduce"
-                and 0 < spec.payload_bytes <= _ARCH22_A3_ONESHOT_BYTES
-                and not spec.payload_matrix_bytes and (count & (count - 1)) == 0 and tier.scope == "node"
-                and tier.protocol == "HCCS_SW"
+
+        stages: list[LeafStageSpec] = []
+        edges: list[SyncEdge] = []
+        link_floor = startup = 0.0
+        sent = read = write = vector = 0
+        is_aiv = mode == "AIV"
+
+        if group is not None and count > 1:
+            if not hw.fabric.present or group.fabric_tier == "infer":
+                raise ValueError("collective_fabric_tier_required")
+            route = resolve_fabric_route(hw, group, local_die=op.occurrence_key[2])
+            tier = route.tier
+            if collective == "allgather" and spec.payload_bytes and not spec.payload_matrix_bytes:
+                spec = replace(spec, payload_bytes=resolve_allgather_shard_bytes(op, spec.payload_bytes, count, block, strict=True))
+            exec_payload = (
+                round(max((sum(row) for row in spec.payload_matrix_bytes), default=0.0))
+                if spec.payload_matrix_bytes else spec.payload_bytes
             )
-            algorithm: str = spec.algorithm
-            if switched_reduce:
-                algorithm = "recursive_doubling"
-            elif algorithm == "auto":
-                algorithm = "fullmesh" if tier.semantics == "per_pair" else "ring"
-            ccu_mesh = (
-                mode == "CCU_SCHED" and collective in _CCU_MESH_COLLECTIVES
-                and algorithm in {"fullmesh", "direct"} and not spec.hop_startup_us
-                and tier.scope == "node" and tier.semantics == "per_pair"
-                and tier.protocol.upper().startswith(("UB", "HCCS"))
+            executor = resolve_hccl_executor(
+                op, hw, route, collective=spec.collective, payload_bytes=exec_payload,
+                dtype=spec.dtype, reduce_op=spec.reduction_op_kind,
             )
-            event_us = (hw.primitive_band("P16_multistream_core_control", "stream_event_ns").value_or(0.0)) / 1_000
-            captured = op.capture_mode == "aclgraph_full"
-            blocked_us = hw.primitive_band(
-                "P18_hccl_collective_band", "startup_blocked_ns", mode=tier.tier,
-            ).value_or(0.0) / 1_000
-            pre, post = _ccu_mesh_sync_us(
-                event_us, count - 1, collective, hop, blocked_us, captured=captured,
-            ) if ccu_mesh else (0.0, 0.0)
+            is_aiv, is_ccu, captured = executor == "aiv", executor in ("ccu_ms", "ccu_sched"), op.capture_mode == "aclgraph_full"
+            physical_hop = route.physical_hop_us
+            hop = spec.hop_startup_us if spec.hop_startup_us > 0.0 else physical_hop
+            eff_route = replace(route, physical_hop_us=hop) if spec.hop_startup_us > 0.0 else route
+
+            aiv_mesh_reduce = (
+                is_aiv and collective == "allreduce" and spec.payload_bytes > 0 and reducing
+                and not spec.payload_matrix_bytes and spec.algorithm == "auto" and group.transport == "HCCS"
+                and tier.scope == "node" and (tier.semantics == "per_pair" or (hw.soc_arch == "A3" and tier.protocol == "HCCS_SW"))
+            )
+            a3_mesh_pull = aiv_mesh_reduce and hw.soc_arch == "A3" and spec.payload_bytes <= ARCH22_A3_ONESHOT_BYTES
+            a5_oneshot = aiv_mesh_reduce and hw.soc_arch == "A5" and is_aiv_oneshot_allreduce(route, spec.payload_bytes)
+            aiv_oneshot, switched_reduce = (a3_mesh_pull or a5_oneshot), (a3_mesh_pull and tier.protocol == "HCCS_SW")
+            aiv_device_rendezvous = (
+                is_aiv and not aiv_oneshot and collective in {"allreduce", "allgather"}
+                and bool(spec.payload_bytes or spec.payload_matrix_bytes) and not spec.hop_startup_us
+                and tier.scope in {"node", "package"}
+            )
+            algorithm = _select_algorithm(spec, collective, count, route, a3_mesh_pull=a3_mesh_pull)
+            raw_rounds = (
+                (_exchange(((src, dst, spec.payload_bytes) for src in range(count) for dst in range(count) if src != dst),
+                           count, rank, reduce=True),)
+                if aiv_oneshot else tuple(_rounds(spec, count, rank, block, algorithm))
+            )
+            wire_rounds = tuple(
+                _to_wire_round(step, phase, reducing=reducing, remote_signal=spec.remote_signal_enabled)
+                for step, phase in enumerate(raw_rounds) if phase.wire or spec.remote_signal_enabled
+            )
+            slice_window = _resolve_slice_window(spec, collective, executor, count, block, route, hw, abi)
             ccu_single_loop = (
-                ccu_mesh and captured and reducing and collective == "allreduce"
-                and tier.protocol.upper().startswith("UB") and not spec.payload_matrix_bytes
-                and count <= _CCU_GROUP_REDUCE_RANKS
-                and 0 < spec.payload_bytes <= count * _CCU_MEM2MEM_LOOP_BYTES
-                and (not window or spec.payload_bytes <= count * window)
+                is_ccu and captured and reducing and collective == "allreduce" and route.transport == "UB"
+                and tier.semantics == "per_pair" and not spec.payload_matrix_bytes
+                and count <= CCU_GROUP_REDUCE_MAX_PIECES
+                and 0 < spec.payload_bytes <= count * CCU_M2M_LOOP_SLICE_COUNT * CCU_MEMORY_SLICE_BYTES
+                and (not slice_window or spec.payload_bytes <= count * slice_window)
             )
-            ccu_reduce_us = 0.0
-            if ccu_single_loop:
-                # Mem2Mem PreSync publishes the address/token fields together
-                # before waiting. The template's startup model counts three
-                # fabric flights and one local reduce event per tree level.
-                pre, post = (count - 2) * event_us + hop, hop
-                shard = max(_split(spec.payload_bytes, count, block))
-                slices = ceil(shard / _CCU_MS_BYTES)
-                # Each additional memory slice issues and waits for its local combine.
-                ccu_reduce_us = ((count.bit_length() - 1) * _CCU_CONTROL_TASK_US
-                                 + (slices - 1) * (event_us + _CCU_CONTROL_TASK_US))
-            ccu_a2av = ccu_mesh and collective == "alltoallv"
-            p2p = (collective in _P2P and not spec.transfer.present and abi.launch_path == "hccl" and op.capture_mode == "eager"
-                   and mode in {"AIV", "AI_CPU"} and tier.scope in {"node", "package"} and group.transport == "HCCS")
-            batch = p2p and collective == "direct_peer"
-            if p2p and mode == "AI_CPU":
-                # Slot handshakes follow blocked HCCL startup. The exchange
-                # accounts for the physical hop separately.
-                signal = blocked_us or _CCU_CONTROL_TASK_US
-            else:
-                signal = max(_AIV_CONTROL_TASK_US, hop)
-            packetized = ccu_a2av or aiv_a2av or p2p
-            packets = _rounds(spec, count, rank, block, algorithm)
-            aiv_hccs_mesh = aiv_mesh_reduce and tier.protocol == "HCCS_DIRECT_K8_MESH"
-            aiv_rendezvous = (
-                mode == "AIV" and collective in {"allreduce", "allgather"}
-                and (spec.payload_bytes or spec.payload_matrix_bytes) and not spec.hop_startup_us
-                and tier.scope in {"node", "package"} and not aiv_hccs_mesh
+            p2p_handshake = (
+                collective in _P2P
+                and not spec.transfer.present
+                and abi.launch_path == "hccl"
+                and op.capture_mode == "eager"
+                and executor in {"aicpu_sdma", "aiv"}
+                and tier.scope in {"node", "package"}
+                and group.transport == "HCCS"
             )
-            barrier_ns = 0.0
-            if aiv_mesh_slots or aiv_oneshot or aiv_hccs_mesh or switched_reduce or aiv_rendezvous:
-                barrier_ns = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value_or(0.0)
-            if aiv_oneshot:
-                # Each peer contributes its whole operand. Arch22 pulls from
-                # a published local CCL slot, while Arch35 pushes to peer slots.
-                packets = iter((_exchange(
-                    ((src, dst, spec.payload_bytes) for src in range(count) for dst in range(count) if src != dst),
-                    count, rank, reduce=True,
-                ),))
-            if packetized:
-                phase = next(packets)
-                if ccu_a2av:
-                    packet_bytes = min(_UB_TRANSPORT_LIMIT_BYTES, spec.chunk_bytes or _UB_TRANSPORT_LIMIT_BYTES)
-                elif aiv_a2av:
-                    # The executor slices global CCL scratch across peers.
-                    # The 190 KiB UB copy queue tiles inside each such slot.
-                    limit = _UB_TRANSPORT_LIMIT_BYTES if aiv_mesh_slots else _HCCL_UB_LIMIT_BYTES
-                    buffer_bytes = env.effective_buffsize_bytes(spec.comm_axis) if env else 0
-                    packet_bytes = min(buffer_bytes or limit, limit) // count
-                    if spec.chunk_bytes:
-                        packet_bytes = min(packet_bytes, spec.chunk_bytes)
-                elif batch and abi.aclnn_symbol == abi.implementation_id:
-                    # A generic duplex binding declares a CCL window. The UB
-                    # slice limit applies to named HCCL send/receive executors.
-                    packet_bytes = window or phase.busiest_pair
-                else:
-                    packet_bytes = min(_HCCL_UB_LIMIT_BYTES, window or _HCCL_UB_LIMIT_BYTES)
-                packet_bytes = max(block, packet_bytes // block * block)
-                packet_count = (phase.busiest_pair + packet_bytes - 1) // packet_bytes
-                # Retain the cut on total physical bytes across each direction.
-                # Per-window contention and completion waits belong to service time.
-                link_floor = phase.physical_cut(tier, endpoint_peak)
-                packets = _peer_windows(spec, count, rank, packet_bytes, phase)
-            previous = None
-            local_tail = local if aiv_mesh_slots else 0
-            control_ms = _AIV_CONTROL_TASK_US / 1_000
-            gather_sync_us = 0.0
-            if aiv_rendezvous:
-                sync_us = blocked_us
-                if not sync_us:
-                    # Entry, data-ready and completion each rendezvous local
-                    # AIVs. SIO exchanges both readiness and completion with
-                    # its peer. The switched exchange carries data-ready.
-                    flights = 2 if tier.scope == "package" else 1
-                    # AllGather already orders data readiness in the exchange.
-                    flag_rounds = _AIV_MESH_FLAG_ROUNDS - (collective == "allgather")
-                    sync_us = flag_rounds * (event_us + barrier_ns / 1_000) + flights * hop
-                    if tier.scope == "package" and collective == "allreduce":
-                        # Issue both ends of the SIO rendezvous before the first exchange.
-                        issue_ns = hw.primitive_band("P15_rts_stars", "issue_interval_ns").value_or(0.0)
-                        sync_us += count * issue_ns / 1_000
-                if collective == "allgather":
-                    gather_sync_us = sync_us
-                else:
-                    previous = "aiv_collective_rendezvous"
-                    stages.append(LeafStageSpec(previous, latency_ms=sync_us / 1_000))
-            elif aiv_hccs_mesh:
-                # STARS issues the local and peer work. The AIV flag
-                # rendezvous also crosses HCCS and syncs local vector cores.
-                issue_ns = hw.primitive_band("P15_rts_stars", "issue_interval_ns").value_or(0.0)
-                flag_us = hop + event_us + barrier_ns / 1_000
-                sync_us = count * issue_ns / 1_000 + _AIV_MESH_FLAG_ROUNDS * flag_us
-                previous = "aiv_mesh_rendezvous"
-                stages.append(LeafStageSpec(previous, latency_ms=sync_us / 1_000))
-            elif switched_reduce and mode == "AIV":
-                previous = "aiv_rank_barrier"
-                stages.append(LeafStageSpec(previous, latency_ms=barrier_ns / 1e6, keep_empty=True))
+            charge_startup = (
+                not bool(spec.hop_startup_us) and not aiv_oneshot and not aiv_device_rendezvous
+                and not (is_aiv and tier.scope in {"node", "package"})
+                and not p2p_handshake
+            )
+            emission = emit_wire_exchange_stages(
+                eff_route, executor, wire_rounds,
+                WireExchangeOptions(
+                    collective=spec.collective, captured=captured, slice_window_bytes=slice_window,
+                    charge_startup=charge_startup, reduce_precision=precision, reduce_elements_per_block=elements,
+                    reduce_block_bytes=block, ccu_single_loop=ccu_single_loop,
+                    aicpu_launch_floor_ms=route.aicpu_launch_floor_ms,
+                    charge_aicpu_launch=not spec.aicpu_launch_externalized,
+                ),
+            )
+            em_stages, em_edges = _remap_emission(emission.stages, emission.sync_edges)
+            if p2p_handshake and em_stages:
+                em_stages, em_edges = _expand_p2p_handshake_stages(em_stages, hw, eff_route, executor, collective, hop)
+            prefix_stages: list[LeafStageSpec] = []
+            prefix_edges: list[SyncEdge] = []
+            prev_prefix: str | None = None
+            if aiv_device_rendezvous:
+                sync_us = _aiv_rendezvous_us(
+                    hw, route, collective, count, hop,
+                    hccs_direct_mesh=(aiv_mesh_reduce and tier.protocol == "HCCS_DIRECT_K8_MESH"),
+                )
+                reduce_barriers_us = sum(
+                    st.latency_ms * 1_000.0 for st in em_stages if st.stage_id.startswith("reduce.")
+                )
+                residual_sync_us = max(0.0, sync_us - reduce_barriers_us)
+                if collective == "allgather" and em_stages:
+                    em_stages[0] = replace(em_stages[0], latency_ms=max(em_stages[0].latency_ms, residual_sync_us / 1_000.0))
+                elif residual_sync_us > 0.0:
+                    prev_prefix = "aiv_rank_barrier"
+                    prefix_stages.append(LeafStageSpec(prev_prefix, latency_ms=residual_sync_us / 1_000.0, keep_empty=True))
             if aiv_oneshot:
                 if a3_mesh_pull:
-                    payload, name = spec.payload_bytes, "publish_operand"
-                    stages.append(LeafStageSpec(name, _memory_work(mode, payload, 2 * payload)))
-                    if previous is not None:
-                        edges.append(SyncEdge(previous, name))
-                    previous = name
-                    read += payload
-                    write += 2 * payload
-                stages.append(LeafStageSpec("wait_rank_flags", latency_ms=max(hop, event_us) / 1_000,
-                                            keep_empty=True))
-                if previous is not None:
-                    edges.append(SyncEdge(previous, "wait_rank_flags"))
-                previous = "wait_rank_flags"
-            for step, phase in enumerate(packets):
-                if not (phase.wire or spec.remote_signal_enabled):
-                    continue
-                self_slot = 0
-                if aiv_mesh_slots:
-                    if previous is None:
-                        previous = "initialize_ccl_slots"
-                        # The consumer slot must be armed before its owner
-                        # can initialize the producer's acknowledgment slot.
-                        init_us = _AIV_CONTROL_TASK_US + event_us + 2 * hop
-                        stages.append(LeafStageSpec(previous, latency_ms=init_us / 1_000))
-                    self_slot = min(packet_bytes, local_tail)
-                    local_tail -= self_slot
-                if pre and previous is None:
-                    previous = "publish_peer_buffers"
-                    stages.insert(0, LeafStageSpec(previous, latency_ms=pre / 1_000, keep_empty=True))
-                    if local:
-                        edges.append(SyncEdge(previous, "self_copy"))
-                if ccu_a2av and step == 0:
-                    args = _CCU_A2AV_COMMON_ARGS + _CCU_A2AV_PEER_ARGS * count
-                    # The first SQE is the launch. Subsequent SQEs load the
-                    # remaining peer descriptors on the same stream.
-                    extra_sqes = (args - 1) // _CCU_SQE_ARGS
-                    name = "load_peer_descriptors"
-                    stages.insert(0, LeafStageSpec(name, latency_ms=extra_sqes * _CCU_CONTROL_TASK_US / 1_000))
-                    edges.append(SyncEdge(name, "publish_peer_buffers"))
-                tx, rx = phase.sent, phase.received
-                if p2p or (aiv_a2av and not aiv_mesh_slots):
-                    # A slice takes the receive slot only after the previous
-                    # data-ready and consumed signals have released it.
-                    ready = signal + (event_us if batch and step == 0 else 0.0)
-                    if p2p and mode == "AIV" and step:
-                        ready += (hw.primitive_band("P15_rts_stars", "aiv_first_issue_ns").value_or(0.0)) / 1_000
-                    name = f"wait_receive_slot.{step}"
-                    stages.append(LeafStageSpec(name, latency_ms=ready / 1_000))
-                    if previous is not None:
-                        edges.append(SyncEdge(previous, name))
-                    previous = name
-                if (p2p or aiv_a2av) and mode == "AIV":
-                    name = f"pack_send_slot.{step}"
-                    packed = tx + self_slot
-                    assert previous is not None
-                    stages.append(LeafStageSpec(name, _memory_work(mode, packed, packed), keep_empty=True))
-                    edges.append(SyncEdge(previous, name))
-                    previous = name
-                    read += packed
-                    write += packed
-                if aiv_mesh_slots:
-                    name = f"publish_data_ready.{step}"
-                    assert previous is not None
-                    stages.append(LeafStageSpec(name, latency_ms=control_ms + hop / 1_000))
-                    edges.append(SyncEdge(previous, name))
-                    previous = name
-                chunks = (phase.busiest_pair + window - 1) // window if window and not packetized else 1
-                endpoint_time = phase.busiest_endpoint / (endpoint_service * 1_000)
-                transit = max(phase.cut(tier, service_rate), endpoint_time) + max(1, chunks) * hop
-                # AllGather can publish its local shard while its receive
-                # slots rendezvous for the first exchange.
-                transit = max(transit, gather_sync_us)
-                gather_sync_us = 0.0
-                if switched_reduce and not aiv_rendezvous:
-                    # Each dependent exchange starts with a peer-ready flag.
-                    transit += hop
-                if ccu_mesh and collective == "allreduce" and step == 1:
-                    # The completion wait includes the last shard's flight.
-                    transit -= min(hop, post)
-                if ccu_a2av and phase.active_fanout:
-                    # Writes are issued one channel at a time before WaitAll.
-                    transit += (phase.active_fanout - 1) * event_us
-                if not packetized:
-                    link_floor += phase.physical_cut(tier, endpoint_peak)
-                startup = min(hop, physical_hop)
-                reduced = phase.reduced if reducing else 0
-                ops = reduced // block * elements
-                exchange_read = tx + self_slot + (spec.payload_bytes if aiv_oneshot and not a3_mesh_pull else 0)
-                exchange_write = rx + self_slot - reduced
-                if aiv_oneshot and not a3_mesh_pull:
-                    exchange_write = rx + spec.payload_bytes
-                work = replace(
-                    _memory_work(mode, exchange_read, exchange_write),
-                    extended=_port_work(tier, ranks, rank, fabric.ranks_per_node, phase),
-                )
-                name = f"exchange.{step}"
-                if previous is not None:
-                    edges.append(SyncEdge(previous, name))
-                deliveries = tuple(DeliveryTerm(counter, amount) for counter, amount in (
-                    ("hccl_tx_bytes", tx), ("hccl_rx_bytes", rx),
-                ) if amount)
-                stages.append(LeafStageSpec(name, work, latency_ms=transit / 1_000,
-                                            latency_from_first_service=True, keep_empty=True,
-                                            deliveries=deliveries))
-                previous = name
-                if p2p or (aiv_a2av and not aiv_mesh_slots):
-                    staged_rx = rx if p2p and mode == "AI_CPU" else 0
-                    name = f"wait_data_ready.{step}"
-                    stages.append(LeafStageSpec(name, latency_ms=signal / 1_000))
-                    edges.append(SyncEdge(previous, name))
-                    previous = name
-                    name = f"signal_slot_consumed.{step}"
-                    stages.append(LeafStageSpec(name, _memory_work(mode, staged_rx, staged_rx), latency_ms=signal / 1_000))
-                    edges.append(SyncEdge(previous, name))
-                    previous = name
-                    read += staged_rx
-                    write += staged_rx
-                elif aiv_mesh_slots:
-                    # Releasing this slot also gates packing the next window.
-                    name = f"release_ccl_slot.{step}"
-                    stages.append(LeafStageSpec(name, latency_ms=control_ms + hop / 1_000))
-                    edges.append(SyncEdge(previous, name))
-                    previous = name
-                elif ccu_a2av:
-                    name = f"wait_window_writes.{step}"
-                    # Earlier windows wait before reuse. Invocation
-                    # completion covers the final window's flight.
-                    wait_us = _CCU_CONTROL_TASK_US + (hop if step + 1 < packet_count else 0.0)
-                    stages.append(LeafStageSpec(name, latency_ms=wait_us / 1_000))
-                    edges.append(SyncEdge(previous, name))
-                    previous = name
-                reduction_bytes = 0
-                if reduced:
-                    # A dependent round can forward its shard once the arriving
-                    # values have been combined with the resident operand.
-                    previous = f"reduce.{step}"
-                    # One-shot also moves the initial slot to the output.
-                    reduction_bytes = reduced + (spec.payload_bytes if aiv_oneshot and not a3_mesh_pull else 0)
-                    work = replace(
-                        _memory_work(mode, reduction_bytes, reduction_bytes),
-                        aiv_ops_by_dtype=((precision, ops),) if ops and mode == "AIV" else (),
-                    )
-                    stages.append(LeafStageSpec(previous, work, latency_ms=barrier_ns / 1e6 if aiv_oneshot else 0.0))
-                    edges.append(SyncEdge(name, previous))
-                    if ccu_reduce_us:
-                        wait = f"wait_ccu_reduction.{step}"
-                        stages.append(LeafStageSpec(wait, latency_ms=ccu_reduce_us / 1_000))
-                        edges.append(SyncEdge(previous, wait, "control"))
-                        previous = wait
-                sent += rx if spec.collective == "recv" else tx
-                read += exchange_read + reduction_bytes
-                write += exchange_write + reduction_bytes
-                vector += ops
-            if batch and previous is not None and event_us:
-                name = "join_send_recv_streams"
-                stages.append(LeafStageSpec(name, latency_ms=event_us / 1_000))
-                edges.append(SyncEdge(previous, name))
-            if aiv_mesh_slots and previous is not None:
-                name = "aiv_peer_barrier"
-                # The mesh's local cross-core barrier shares the flag wait.
-                barrier_ms = max(control_ms, barrier_ns / 1e6)
-                stages.append(LeafStageSpec(name, latency_ms=barrier_ms))
-                edges.append(SyncEdge(previous, name))
-            if local_tail:
-                stages.append(LeafStageSpec("self_copy", _memory_work(mode, local_tail, local_tail)))
-                if previous is not None:
-                    edges.append(SyncEdge("aiv_peer_barrier", "self_copy"))
-                read += local_tail
-                write += local_tail
-            if post and previous is not None:
-                name = "wait_peer_completion"
-                stages.append(LeafStageSpec(name, latency_ms=post / 1_000, keep_empty=True))
-                edges.append(SyncEdge(previous, name))
-                if local:
-                    edges.append(SyncEdge("self_copy", name))
-            if collective == "allreduce" and not spec.payload_matrix_bytes:
-                # Reduce-scatter and allgather reach the minimum aggregate
-                # wire volume. Extra schedule rounds remain in issued work.
-                minimum_wire = 2 * (count - 1) * spec.payload_bytes / count
-                link_floor = min(link_floor, minimum_wire / (endpoint_peak * 1_000))
+                    prefix_stages.append(LeafStageSpec(
+                        "publish_operand", _memory_work(True, spec.payload_bytes, 2 * spec.payload_bytes),
+                        latency_ms=route.aiv_barrier_us / 1_000.0 if switched_reduce else 0.0,
+                    ))
+                    if prev_prefix is not None:
+                        prefix_edges.append(SyncEdge(prev_prefix, "publish_operand"))
+                    prev_prefix = "publish_operand"
+                    read += spec.payload_bytes
+                    write += 2 * spec.payload_bytes
+                flag_us = hop + route.event_us + route.aiv_barrier_us if switched_reduce else max(hop, route.event_us)
+                prefix_stages.append(LeafStageSpec("wait_rank_flags", latency_ms=flag_us / 1_000.0, keep_empty=True))
+                if prev_prefix is not None:
+                    prefix_edges.append(SyncEdge(prev_prefix, "wait_rank_flags"))
+                prev_prefix = "wait_rank_flags"
+                for idx, st in enumerate(em_stages):
+                    if st.stage_id == "reduce.0" and switched_reduce:
+                        em_stages[idx] = replace(st, latency_ms=st.latency_ms + route.event_us / 1_000.0)
+                    elif a5_oneshot and st.stage_id in {"exchange.0", "reduce.0"}:
+                        add_b = float(spec.payload_bytes)
+                        em_stages[idx] = replace(st, work=replace(
+                            st.work, mte2_aiv_bytes=st.work.mte2_aiv_bytes + add_b, mte3_bytes=st.work.mte3_bytes + add_b,
+                            hbm_read_bytes=st.work.hbm_read_bytes + add_b, hbm_write_bytes=st.work.hbm_write_bytes + add_b,
+                        ))
+            if prev_prefix is not None and em_stages:
+                prefix_edges.append(SyncEdge(prev_prefix, em_stages[0].stage_id))
+            stages.extend((*prefix_stages, *em_stages))
+            edges.extend((*prefix_edges, *em_edges))
+
+            if local:
+                self_stage = LeafStageSpec("self_copy", _memory_work(is_aiv, local, local))
+                read += local
+                write += local
+                if stages and stages[0].stage_id == "publish_peer_buffers":
+                    stages.insert(1, self_stage)
+                    edges.append(SyncEdge("publish_peer_buffers", "self_copy"))
+                    if stages[-1].stage_id.startswith("ccu_postsync"):
+                        edges.append(SyncEdge("self_copy", stages[-1].stage_id))
+                else:
+                    stages.insert(0, self_stage)
+
+            sent = emission.total_rx_bytes if spec.collective == "recv" else emission.total_tx_bytes
+            read += round(sum(st.work.hbm_read_bytes for st in em_stages))
+            write += round(sum(st.work.hbm_write_bytes for st in em_stages))
+            vector = sum((rd.reduced_bytes // block) * elements for rd in wire_rounds)
+            link_floor = emission.link_floor_us
+            startup = min(hop, physical_hop) if wire_rounds else 0.0
+            if collective == "allreduce" and not spec.payload_matrix_bytes and link_floor > 0.0:
+                link_floor = min(link_floor, (2 * (count - 1) * spec.payload_bytes / count) / (route.endpoint_peak_gbps * 1_000.0))
+        elif local:
+            read = write = local
+            stages.append(LeafStageSpec("self_copy", _memory_work(is_aiv, local, local)))
+
         total = ResourceWorkTerms(
+            aicpu_ms=sum(stage.work.aicpu_ms for stage in stages),
             aiv_ops_by_dtype=((precision, vector),) if vector else (),
-            mte2_aiv_bytes=read if mode == "AIV" else 0,
-            mte3_bytes=write if mode == "AIV" else 0,
+            mte2_aiv_bytes=read if is_aiv else 0, mte3_bytes=write if is_aiv else 0,
             hbm_read_bytes=read, hbm_write_bytes=write, hccl_bytes=sent,
         )
-        # CCU and other non-AIV executors reduce on the transport path. Their
-        # operation counts belong in the work ledger, with no AIV throughput cut.
-        compute = total.vector_time_us(dict(hw.vector_peaks_tflops)) if vector and mode == "AIV" else 0.0
+        compute = total.vector_time_us(dict(hw.vector_peaks_tflops)) if vector and is_aiv else 0.0
         if skew_ns:
             arrival = "wait_rank_ready_skew"
             successors = {edge.dst_stage for edge in edges}
-            edges.extend(SyncEdge(arrival, stage.stage_id, "control")
-                         for stage in stages if stage.stage_id not in successors)
-            stages.insert(0, LeafStageSpec(arrival, latency_ms=skew_ns / 1e6))
-        # Each allreduce input and output needs at most one DRAM pass for the
-        # compulsory cut. Staging and intermediate reductions are scheduled.
-        hbm = (_hbm_floor(hw, min(read, spec.payload_bytes), min(write, spec.payload_bytes))
-               if collective == "allreduce" and not spec.payload_matrix_bytes else _hbm_floor(hw, read, write))
-        bound = TheoreticalLowerBound(compute, hbm, link_floor, startup,
-                                      l_star_us=max(compute, hbm, link_floor, startup))
+            edges.extend(SyncEdge(arrival, stage.stage_id, "control") for stage in stages if stage.stage_id not in successors)
+            stages.insert(0, LeafStageSpec(arrival, latency_ms=skew_ns / 1_000_000.0))
+        hbm = (
+            _hbm_floor(hw, min(read, spec.payload_bytes), min(write, spec.payload_bytes))
+            if collective == "allreduce" and not spec.payload_matrix_bytes else _hbm_floor(hw, read, write)
+        )
+        bound = TheoreticalLowerBound(compute, hbm, link_floor, startup, l_star_us=max(compute, hbm, link_floor, startup))
         lineage = CaptureAndCalibrationLineage(
             op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol,
-            "AIV" if mode == "AIV" else "HCCL", capture, bound,
-            upstream_source_ref=abi.upstream_source_ref,
+            "AIV" if is_aiv else "HCCL", capture, bound, upstream_source_ref=abi.upstream_source_ref,
         )
         return LeafExecutionProgram(
             op.occurrence_key, op.family, abi.implementation_id, "dag", total, lineage, stream,
             emitted_ports=op.output_ports, stages=tuple(stages), sync_edges=tuple(edges),
-            floor=LowerBoundFloor(minimum_ms=link_floor / 1_000),
-            memory_delta=MemoryFootprintDelta(workspace_peak_bytes=op.workspace_bytes,
-                                              l2_miss_bytes=read + write,
-                                              hbm_read_bytes=read, hbm_write_bytes=write),
+            floor=LowerBoundFloor(minimum_ms=link_floor / 1_000.0),
+            memory_delta=MemoryFootprintDelta(
+                workspace_peak_bytes=op.workspace_bytes, l2_miss_bytes=read + write,
+                hbm_read_bytes=read, hbm_write_bytes=write,
+            ),
         )
 
 
+_COLLECTIVE_LEAF: Final[CollectiveLeaf] = CollectiveLeaf()
+
 COLLECTIVES_DESCRIPTOR = LeafKernelDescriptor(
     "collectives", frozenset({"collective", "vector_norm"}),
-    frozenset({"allreduce", "allgather", "reduce_scatter", "alltoall", "alltoallv", "broadcast",
-               "send", "recv", "direct_peer", *_ABI_COLLECTIVES}),
-    CollectiveLeaf(),
-    frozenset({"quantized_allreduce", "pcp_w8a8_quantized_allgather",
-               "aclgraph_decode_capture", "async_scheduling", "enable_chunked_prefill"}),
+    frozenset({
+        "allreduce", "allgather", "reduce_scatter", "alltoall", "alltoallv",
+        "broadcast", "send", "recv", "direct_peer", *_ABI_COLLECTIVES,
+    }),
+    _COLLECTIVE_LEAF,
+    frozenset({
+        "quantized_allreduce", "pcp_w8a8_quantized_allgather",
+        "aclgraph_decode_capture", "async_scheduling", "enable_chunked_prefill",
+    }),
     upstream_sources=("hicann/hccl/src/ops/op_common/selector/selector_engine.cc",),
+)
+
+AICPU_COMM_LEAF_DESCRIPTOR = LeafKernelDescriptor(
+    "aicpu_comm", frozenset({"aicpu_comm"}), frozenset({_AICPU_COMM_IMPL_ID}), _COLLECTIVE_LEAF,
 )

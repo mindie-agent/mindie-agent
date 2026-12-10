@@ -13,6 +13,7 @@
 from dataclasses import replace
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import predict
 from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
@@ -29,6 +30,7 @@ from mindie_agent.sim.prediction.frontend.mla_resource_fusion import (
     lower_native_fusions,
 )
 from mindie_agent.sim.prediction.frontend.mqsmla_builders import _serialize_manifest_binding
+from mindie_agent.sim.prediction.frontend.recurrent_linear_geometry import GDN_RECURRENT_RECIPE
 from mindie_agent.sim.prediction.frontend.software_bindings import (
     Selection,
     lower_operators,
@@ -51,6 +53,8 @@ from mindie_agent.sim.schema.stack import (
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.schema.workload import RequestView
 from mindie_agent.sim.stacks.vllm_ascend.adapter import VllmAscendStackAdapter
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
@@ -122,7 +126,7 @@ def test_vllm_ascend_grouped_gemm_binding_survives_frontend(implementation: str)
 
 def test_diffusion_native_custom_gqa_binding_reaches_request_builder() -> None:
     case = parse_case(compose_case(
-        "hunyuan-video-dit", hardware="Ascend950DT_9582", runtime_stack="diffusion-native",
+        "hunyuan-video-dit", admission_mode=_PROBE, hardware="Ascend950DT_9582", runtime_stack="diffusion-native",
         diffusion_options={"custom_ops": {"gqa_attention": {"op_name": "rainfusion"}}},
     ))
     model, runtime = case.model, case.runtime
@@ -138,7 +142,7 @@ def test_diffusion_native_custom_gqa_binding_reaches_request_builder() -> None:
 
 
 def test_vllm_ascend_grouped_gemm_bf16_nd_option_emits_declarative_binding() -> None:
-    case = parse_case(compose_case("qwen3-30b-a3b", hardware="Ascend910B4"))
+    case = parse_case(compose_case("qwen3-30b-a3b", admission_mode=_PROBE, hardware="Ascend910B4"))
     adapter = VllmAscendStackAdapter()
     model, hardware, parallel = case.model, case.machine, case.runtime.parallel
     options = adapter.resolve_options(
@@ -206,10 +210,10 @@ def test_mla_fusion_rejects_mixed_capture_assignment(
 
 def test_gdn_default_chunk32_prefill_replays_all_three_leaves() -> None:
     case = compose_case(
-        "qwen3.5-27b", prompt_tokens=GDN_CHUNK32_TOKENS, output_tokens=1, concurrency=1,
+        "qwen3.5-27b", admission_mode=_PROBE, prompt_tokens=GDN_CHUNK32_TOKENS, output_tokens=1, concurrency=1,
         **_RECURRENT_CASE_OPTIONS,
     )
-    result = predict(case)
+    result = predict(case, admission_mode=_PROBE)
     assert result["execution_status"] == "completed"
     recipes = {
         "gdn_prepare_arch35_chunk32", "gdn_state_arch35_chunk32", "gdn_output_arch35_chunk32",
@@ -219,26 +223,28 @@ def test_gdn_default_chunk32_prefill_replays_all_three_leaves() -> None:
 
 def test_gdn_mixed_step_replays_decode_l2norm_source_kernels() -> None:
     case = compose_case(
-        "qwen3.5-27b", prompt_tokens=_MIXED_PROMPT_TOKENS, max_num_batched_tokens=_MIXED_TOKEN_BUDGET,
+        "qwen3.5-27b", admission_mode=_PROBE, prompt_tokens=_MIXED_PROMPT_TOKENS, max_num_batched_tokens=_MIXED_TOKEN_BUDGET,
         output_tokens=_OUTPUT_TOKENS_WITH_DECODE, concurrency=_TWO_REQUESTS, **_RECURRENT_CASE_OPTIONS,
     )
-    result = predict(case)
+    result = predict(case, admission_mode=_PROBE)
     assert result["execution_status"] == "completed"
     modes = result["execution"]["iteration_modes"]
     assert modes["mixed"] > 0
+    assert modes["decode"] > 0
     recipes = result["execution"]["recipes"]
+    assert recipes[GDN_RECURRENT_RECIPE] == modes["decode"]
     for name in ("decode_q_l2norm", "decode_k_l2norm"):
-        assert recipes[name] == modes["mixed"] + modes["decode"]
+        assert recipes[name] == modes["mixed"]
         assert f"mixed_decode_{name}" not in recipes
 
 
 def test_kda_multi_request_prefill_replays_request_local_geometry() -> None:
     case = parse_case(compose_case(
-        "Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp", prompt_tokens=_KDA_QUERY_TOKENS, output_tokens=1,
+        "Eco-Tech/Kimi-K3.1-Pro-w4a8-mxfp", admission_mode=_PROBE, prompt_tokens=_KDA_QUERY_TOKENS, output_tokens=1,
         concurrency=_TWO_REQUESTS, **_RECURRENT_CASE_OPTIONS,
     ))
-    assert predict(case)["execution_status"] == "completed"
-    request = StepRequest("prefill", tokens=_KDA_QUERY_TOKENS, sequences=_TWO_REQUESTS, scope="model")
+    assert predict(case, admission_mode=_PROBE)["execution_status"] == "completed"
+    request = StepRequest("prefill", admission_mode=_PROBE, tokens=_KDA_QUERY_TOKENS, sequences=_TWO_REQUESTS, scope="model")
     _, _, _, physical = compile_origin_step(case, request)
     (_, kernels), = physical.kernels_by_rank
     layer, = case.model.layer_plans

@@ -18,9 +18,9 @@ from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
 
 from mindie_agent.sim.ir import ResolvedHardwareEnv
 from mindie_agent.sim.ir.leaf_program import (
-    FabricPipeWork,
     LeafExecutionProgram,
     NativePeerProtocolSpec,
+    PipeWorkTerm,
 )
 from mindie_agent.sim.prediction.program.stages import (
     KernelProgram,
@@ -77,7 +77,7 @@ class _NativePeerExecution:
 
     def __init__(
         self, protocol: NativePeerProtocolSpec, stages: tuple[Stage, ...],
-        buses: tuple[HbmBusSpec, ...], ports: tuple[FabricPipeWork, ...],
+        buses: tuple[HbmBusSpec, ...], ports: tuple[PipeWorkTerm, ...],
     ) -> None:
         self.protocol = protocol
         self.stages = stages
@@ -89,7 +89,7 @@ class _NativePeerExecution:
         for entry in protocol.queue_trace.value.submissions:
             peer = protocol.peer_ranks.index(entry.peer_rank)
             self.frames[peer] += entry.payload_bytes // protocol.chunk_bytes
-        port_work = {term.port.engine_resource_name: term.amount for term in ports}
+        port_work = {term.fabric.value.port.engine_resource_name: term.amount for term in ports}
         self.link_by_phase = {"payload_exchange": port_work} if self.frames else {}
         self.phases = (_PeerPhase("payload_exchange"),)
 
@@ -123,10 +123,10 @@ class _NativePeerExecution:
         prologue, issue, transfer, drain, consumer = self.stages
         names = dict(launch.resource_names) if launch is not None else self.names
         link_cap = transfer.caps["link"]
-        port_work = {term.port.engine_resource_name: term.amount for term in self.ports}
+        port_work = {term.fabric.value.port.engine_resource_name: term.amount for term in self.ports}
         missing = tuple(
-            Resource(row, term.port_rate) for term in self.ports
-            if (row := term.port.engine_resource_name) not in engine.resources
+            Resource(row, term.fabric.value.port_rate or link_cap) for term in self.ports
+            if (row := term.fabric.value.port.engine_resource_name) not in engine.resources
         )
         if missing:
             engine.extend(missing)
@@ -147,8 +147,11 @@ class _NativePeerExecution:
         issued = submit(issue, (routes_ready,))
         arrival = submit(transfer, (issued,))
         for peer in self.frames:
-            if event := placeholders.get((rank, peer, "payload_exchange")):
-                def resolve_peer(_arrival: Event, target: Event = event) -> None:
+            key = (rank, peer, "payload_exchange")
+            if key in placeholders:
+                target_event = placeholders[key]
+
+                def resolve_peer(_arrival: Event, target: Event = target_event) -> None:
                     engine.resolve(target)
 
                 engine.on_complete(arrival, resolve_peer, native_hook=True)
@@ -168,7 +171,7 @@ def bind_native_peer(program: LeafExecutionProgram, hw: ResolvedHardwareEnv) -> 
     if not protocol.queue_trace.present or protocol.protocol_kind not in {"urma_peer", "ubmem_peer"}:
         raise ValueError("moe_transport_requires_peer_queue")
     lowered = lower_leaf_program(replace(program, execution_kind="dag"), hw)
-    ports = tuple(term for stage in program.stages for term in stage.work.extended if isinstance(term, FabricPipeWork))
+    ports = tuple(term for stage in program.stages for term in stage.work.extended if term.fabric.present)
     if not isinstance(lowered.program, KernelProgram):
         raise ValueError("moe_transport_requires_peer_stage_dag")
     execution = _NativePeerExecution(protocol, lowered.program.stages, lowered.buses, ports)
@@ -177,7 +180,7 @@ def bind_native_peer(program: LeafExecutionProgram, hw: ResolvedHardwareEnv) -> 
         for resource, amount in stage.work.items():
             if resource != "link":
                 work[resource] = work.get(resource, Fraction(0)) + Fraction(str(amount))
-    work.update({term.port.engine_resource_name: Fraction(str(term.amount)) for term in ports})
+    work.update({term.fabric.value.port.engine_resource_name: Fraction(str(term.amount)) for term in ports})
     return NativeProgram(execution, tuple(work.items()))
 
 

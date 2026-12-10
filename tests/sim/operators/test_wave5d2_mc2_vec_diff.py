@@ -16,7 +16,7 @@ import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir import ResolvedAbiCapability, ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import DTypePeakEntry, PortName, ResourceKey
+from mindie_agent.sim.ir.bindings import DTypeCode, DTypePeakEntry, PortName, ResourceKey
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.leaf_specs import (
@@ -66,7 +66,7 @@ def test_mc2_native_peer_bytes_preserve_direction_and_expert_counts(
 def test_mc2_tp_reduction_emits_canonical_precision(hardware: ResolvedHardwareEnv) -> None:
     spec = MoeDispatchKernelSpec(
         variant="mc2_matmul_all_reduce", stage="mc2_gemm", tokens=3, hidden_size=16,
-        combine_dtype="bfloat16",
+        combine_dtype=DTypeCode.BF16,
     )
     op = _op("mc2_protocol", spec.variant, symbols.MatmulAllReduce, spec)
     tier = hardware.fabric.value.tier("d2d_intra_node").value
@@ -75,13 +75,24 @@ def test_mc2_tp_reduction_emits_canonical_precision(hardware: ResolvedHardwareEn
         effective_rank_peak_gbps=tier.aggregate_physical_peak_gbps(2),
     )
     op = replace(
-        op, hccl_group=Slot.of(group),
-        declared_work=ResourceWorkTerms(aic_flops=(("bf16", 384),), hccl_bytes=96),
+        op,
+        abi_binding=replace(op.abi_binding, hccl_expansion_mode=Slot.of("AIV")),
+        hccl_group=Slot.of(group),
+        input_ports=(
+            TensorPortContract("x1", "ND", DTypeCode.BF16, (3, 4), (3, 4), 24, 24),
+            TensorPortContract("x2", "ND", DTypeCode.BF16, (4, 16), (4, 16), 128, 128),
+        ),
+        output_ports=(
+            TensorPortContract("y", "ND", DTypeCode.BF16, (3, 16), (3, 16), 96, 96),
+        ),
     )
     program = MC2_LEAF_DESCRIPTOR.kernel.build_program(op, hardware)
     stages = {stage.stage_id: stage for stage in program.stages}
-    assert stages["reduce_0"].work.aiv_ops_by_dtype == (("bf16", 24),)
-    assert stages["drain_0"].work.hbm_write_bytes == 96
+    assert stages["matmul_0"].work.aic_flops == (("bf16", 384.0),)
+    assert stages["comm_0"].work.aiv_ops_by_dtype == (("bf16", 24.0),)
+    assert stages["comm_0"].work.hbm_write_bytes == 96
+    ports = [term.fabric.value.port for term in stages["comm_0"].work.extended if term.fabric.present]
+    assert ports and {port.direction for port in ports} == {"tx", "rx"}
 
 
 def test_vector_add_rms_keeps_operand_and_gamma_reload_ports(hardware: ResolvedHardwareEnv) -> None:
@@ -89,14 +100,14 @@ def test_vector_add_rms_keeps_operand_and_gamma_reload_ports(hardware: ResolvedH
     op = replace(
         _op("vector", symbols.AddRmsNorm, symbols.AddRmsNorm, spec),
         input_ports=(
-            TensorPortContract("x1", "ND", "bf16", (2, 64), (2, 64), 256, 256),
-            TensorPortContract("x2", "ND", "bf16", (2, 64), (2, 64), 256, 256),
-            TensorPortContract("gamma", "ND", "bf16", (64,), (64,), 128, 128),
+            TensorPortContract("x1", "ND", DTypeCode.BF16, (2, 64), (2, 64), 256, 256),
+            TensorPortContract("x2", "ND", DTypeCode.BF16, (2, 64), (2, 64), 256, 256),
+            TensorPortContract("gamma", "ND", DTypeCode.BF16, (64,), (64,), 128, 128),
         ),
         output_ports=(
-            TensorPortContract("y", "ND", "bf16", (2, 64), (2, 64), 256, 256),
-            TensorPortContract("residual", "ND", "bf16", (2, 64), (2, 64), 256, 256),
-            TensorPortContract("rstd", "ND", "fp32", (2,), (2,), 8, 8),
+            TensorPortContract("y", "ND", DTypeCode.BF16, (2, 64), (2, 64), 256, 256),
+            TensorPortContract("residual", "ND", DTypeCode.BF16, (2, 64), (2, 64), 256, 256),
+            TensorPortContract("rstd", "ND", DTypeCode.FP32, (2,), (2,), 8, 8),
         ),
     )
     program = VECTOR_DESCRIPTOR.kernel.build_program(op, hardware)
@@ -115,8 +126,9 @@ def test_vector_add_rms_keeps_operand_and_gamma_reload_ports(hardware: ResolvedH
 
 def test_vector_kv_affine_work_uses_canonical_precision(hardware: ResolvedHardwareEnv) -> None:
     spec = VectorNormKernelSpec(
-        variant="elementwise_generic", rows=2, width=8, input_dtype="fp32", output_dtype="fp32",
-        compute_dtype="float32", kv_pointwise_kind=Slot.of("add_offset"),
+        variant="elementwise_generic", rows=2, width=8,
+        input_dtype=DTypeCode.FP32, output_dtype=DTypeCode.FP32,
+        compute_dtype=DTypeCode.FP32, kv_pointwise_kind=Slot.of("add_offset"),
     )
     op = replace(
         _op("vector", symbols.Add, symbols.Add, spec), declared_work=ResourceWorkTerms(hbm_read_bytes=96),
@@ -128,13 +140,13 @@ def test_vector_kv_affine_work_uses_canonical_precision(hardware: ResolvedHardwa
 
 def test_diffusion_norm_rope_uses_bound_ports_and_native_fp8_rate(hardware: ResolvedHardwareEnv) -> None:
     spec = DiffusionKernelSpec(
-        variant="norm_rope_concat", dtype="fp8_e4m3fn", output_dtype="bf16",
+        variant="norm_rope_concat", dtype=DTypeCode.FP8_E4M3, output_dtype=DTypeCode.BF16,
         norm_rope=Slot.of(DiffusionNormRopeParams(1, 2, 64, 4, rope_axes=(32,))),
     )
     op = replace(
         _op("diffusion", "mindie_sd_norm_rope_concat", "RmsNormRopeConcatFused", spec),
-        input_ports=(TensorPortContract("qkv", "ND", "fp8_e4m3", (4, 384), (4, 384), 1536, 1536),),
-        output_ports=(TensorPortContract("qkv_out", "ND", "bf16", (4, 384), (4, 384), 3072, 3072),),
+        input_ports=(TensorPortContract("qkv", "ND", DTypeCode.FP8_E4M3, (4, 384), (4, 384), 1536, 1536),),
+        output_ports=(TensorPortContract("qkv_out", "ND", DTypeCode.BF16, (4, 384), (4, 384), 3072, 3072),),
     )
     kernel = DIFFUSION_DESCRIPTOR.kernel
     with pytest.raises(ValueError, match="diffusion_vector_precision_unsupported:A5:fp8_e4m3"):

@@ -17,15 +17,21 @@
 """
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, NewType, Protocol
+from typing import Literal, NewType, Protocol, runtime_checkable
 
 from mindie_agent.contracts.ir.spine import LinearShardingRole
 from mindie_agent.contracts.ir.types import MeshAxis as MeshAxis
 from mindie_agent.contracts.ir.types import MeshAxisName
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
+from mindie_agent.sim.ir.comm_group_algebra import (
+    CANONICAL_RANK_GRID_ORDER,
+    RankLatticeSpec,
+    dcp_axis_factors,
+    rank_lattice,
+    validate_fine_grained_tp_groups,
+)
 from mindie_agent.sim.ir.linear_sharding import EMPTY_LINEAR_SHARDING, LinearShardingPlan
 from mindie_agent.sim.ir.linear_sharding import (
     AxisPartition as AxisPartition,
@@ -39,14 +45,26 @@ from mindie_agent.sim.ir.linear_sharding import (
 from mindie_agent.sim.ir.linear_sharding import (
     derive_reshard as derive_reshard,
 )
-from mindie_agent.sim.ir.logical_graph import ContextParallelPlan, ParallelTopology, derive_expert_tp
+from mindie_agent.sim.ir.logical_graph import (
+    ContextParallelPlan,
+    ParallelTopology,
+    derive_expert_tp,
+)
+from mindie_agent.sim.ir.op_enums import PcpLanePolicy, parse_pcp_lane_policy
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.schema.json_wire import JsonNull, JsonObject, JsonValue, literal_names, normalize_json, project_json
 from mindie_agent.sim.schema.common import (
     ModelingError,
     _int,
     _mapping,
     _unknown,
+)
+from mindie_agent.sim.schema.json_wire import (
+    JsonNull,
+    JsonObject,
+    JsonValue,
+    literal_names,
+    normalize_json,
+    project_json,
 )
 from mindie_agent.sim.schema.model import ModelSpec
 from mindie_agent.sim.schema.overrides import Override
@@ -92,16 +110,7 @@ def validate_right_padded_sequence_parallel(model: ModelSpec) -> None:
 
 def factor_dcp_axes(cp: int, *, pcp: int, tp: int, dp: int) -> tuple[int, int, int]:
     """Canonical 3-axis DCP factorization ``(pcp_factor, tp_gather, dp_width)``."""
-    cp = max(1, int(cp))
-    if cp <= 1:
-        return (1, 1, 1)
-    pcp = max(1, int(pcp))
-    tp = max(1, int(tp))
-    pcp_factor = math.gcd(cp, pcp) if pcp > 1 else 1
-    rem = cp // pcp_factor
-    tp_gather = math.gcd(rem, tp)
-    dp_width = rem // tp_gather
-    return (pcp_factor, tp_gather, dp_width)
+    return dcp_axis_factors(max(1, int(cp)), pcp=max(1, int(pcp)), tp=max(1, int(tp)))
 
 
 def local_query_heads(num_heads: int, tp: int) -> int:
@@ -245,11 +254,13 @@ def _axis_int(raw: Mapping[str, JsonValue], name: str, alias: str, prefix: str) 
     """One axis declared twice must agree."""
     direct = raw.get(name, JsonNull.NULL)
     aliased = raw.get(alias, JsonNull.NULL)
-    if direct is not JsonNull.NULL and aliased is not JsonNull.NULL:
-        if _int(direct, f"{prefix}.{name}_invalid", minimum=1) != _int(
+    if (
+        direct is not JsonNull.NULL and aliased is not JsonNull.NULL
+        and _int(direct, f"{prefix}.{name}_invalid", minimum=1) != _int(
             aliased, f"{prefix}.{alias}_invalid", minimum=1,
-        ):
-            raise ModelingError(f"{prefix}.{name}_conflict:{direct}!={aliased}")
+        )
+    ):
+        raise ModelingError(f"{prefix}.{name}_conflict:{direct}!={aliased}")
     value = direct if direct is not JsonNull.NULL else aliased
     if value is JsonNull.NULL:
         return Override.unspecified()
@@ -257,6 +268,26 @@ def _axis_int(raw: Mapping[str, JsonValue], name: str, alias: str, prefix: str) 
 
 
 RankTable = tuple[tuple[int, ...], ...]
+
+
+@runtime_checkable
+class _ContextWidthInput(Protocol):
+    @property
+    def entries(self) -> tuple[int, ...]: ...
+
+
+def _context_width(name: str, width: int | _ContextWidthInput) -> Slot[int]:
+    if type(width) is int:
+        value = width
+    else:
+        if not isinstance(width, _ContextWidthInput):
+            raise ModelingError(f"{name}_invalid:{width}")
+        if not width.entries:
+            return EMPTY_SLOT
+        value, = width.entries
+    if type(value) is not int or value < 1:
+        raise ModelingError(f"{name}_invalid:{value}")
+    return Slot.of(value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,7 +301,7 @@ class _ParallelSpecFields:
     cp_plan: ContextParallelPlan
     expert_tp: Slot[int]
     expert_dp: Slot[int]
-    pcp_lane_policy: str
+    pcp_lane_policy: PcpLanePolicy
     enable_dsa_cp: bool
     redundant_experts_per_rank: int
     linear_sharding: LinearShardingPlan
@@ -305,7 +336,7 @@ class ParallelSpec(_ParallelSpecFields):
 
     def __init__(
         self, dp: int = 1, tp: int = 1, ep: int = 1, pp: int = 1,
-        cp: Slot[int] = EMPTY_SLOT, dcp: Slot[int] = EMPTY_SLOT, pcp: int = 1,
+        cp: int | _ContextWidthInput = EMPTY_SLOT, dcp: int | _ContextWidthInput = EMPTY_SLOT, pcp: int = 1,
         cp_plan: str = "auto",
         expert_tp: Slot[int] = EMPTY_SLOT, expert_dp: Slot[int] = EMPTY_SLOT,
         pcp_lane_policy: str = "park_extra_lanes",
@@ -313,12 +344,11 @@ class ParallelSpec(_ParallelSpecFields):
         redundant_experts_per_rank: int = 0, external_dp: int = 1,
         linear_sharding: LinearShardingPlan = EMPTY_LINEAR_SHARDING,
     ) -> None:
-        for name, override in (("cp", cp), ("dcp", dcp)):
-            if override.present and (type(override.value) is not int or override.value < 1):
-                raise ModelingError(f"{name}_invalid:{override.value}")
-        if cp.present and dcp.present and cp.value != dcp.value:
-            raise ModelingError(f"cp_dcp_conflict:{cp.value}!={dcp.value}")
-        resolved_cp = cp.value if cp.present else (dcp.value if dcp.present else 1)
+        cp_slot = _context_width("cp", cp)
+        dcp_slot = _context_width("dcp", dcp)
+        if cp_slot.present and dcp_slot.present and cp_slot.value != dcp_slot.value:
+            raise ModelingError(f"cp_dcp_conflict:{cp_slot.value}!={dcp_slot.value}")
+        resolved_cp = cp_slot.value_or(dcp_slot.value_or(1))
         for name, width in (
             ("dp", dp), ("tp", tp), ("ep", ep), ("pp", pp), ("pcp", pcp), ("external_dp", external_dp),
         ):
@@ -332,9 +362,8 @@ class ParallelSpec(_ParallelSpecFields):
                 if tp <= 1:
                     raise ModelingError("dsa_cp_query_token_sp_requires_tp")
                 plan = "dsa_cp"
-        policy = str(pcp_lane_policy or "park_extra_lanes").strip().lower()
-        if policy not in {"park_extra_lanes", "replica_lanes", "shard_decode_requests"}:
-            raise ModelingError(f"pcp_lane_policy_unsupported:{policy}")
+        raw_policy = str(pcp_lane_policy).strip().lower() if pcp_lane_policy else "park_extra_lanes"
+        policy = parse_pcp_lane_policy(raw_policy)
         for name, override in (("expert_tp", expert_tp), ("expert_dp", expert_dp)):
             if override.present and (type(override.value) is not int or override.value < 1):
                 raise ModelingError(f"{name}_invalid:{override.value}")
@@ -621,6 +650,13 @@ class ParallelSpec(_ParallelSpecFields):
             if self.ep > local_domain and self.ep % local_domain != 0:
                 raise ModelingError(f"ep_not_multiple_of_tp_pcp:{self.ep}%{local_domain}")
 
+    @property
+    def rank_lattice(self) -> RankLatticeSpec:
+        """Return the rank algebra for the canonical placement order."""
+        return rank_lattice(
+            self.tp, self.dp, self.pp, self.pcp, self.dcp, self.ep, self.etp, self.external_dp,
+        )
+
     def ep_group_coords(
         self,
         replica: int,
@@ -630,39 +666,10 @@ class ParallelSpec(_ParallelSpecFields):
         """Return ``(replica, stage, local_rank)`` coordinates for one EP group."""
         if self.rank_table.present:
             raise ModelingError("ep_group_coords_requires_implicit_placement")
-        total_replicas = self.external_dp * self.dp
-        width = self.tp * self.pcp
-        lane_int = int(lane)
-        if not (0 <= replica < total_replicas and 0 <= stage < self.pp):
-            raise ModelingError(f"placement_coordinate_unknown:{replica}:{stage}")
-        if not 0 <= lane_int < width:
-            raise ModelingError(f"placement_lane_unknown:{lane_int}")
         self.validate_expert_placement()
-        if not (self.ep_spans_dp or self.ep_spans_pcp):
-            start = (lane_int // self.ep) * self.ep
-            return tuple(
-                (replica, stage, ReplicaLocalRank(idx))
-                for idx in range(start, start + self.ep)
-            )
-        ep_dp_w = max(1, self.ep_dp_width)
-        ep_tp_w = max(1, self.tp // self.etp)
-        if self.ep_spans_pcp:
-            ep_local = self.ep // ep_dp_w
-            tp_span = math.gcd(ep_local, ep_tp_w)
-            copy_count = ep_local // tp_span
-        else:
-            tp_span = ep_tp_w
-            copy_count = 1
-        copy, tp_lane = divmod(lane_int, self.tp)
-        offset = (tp_lane // tp_span) * tp_span
-        ext_base = (replica // self.dp) * self.dp
-        first_rep = ext_base + ((replica - ext_base) // ep_dp_w) * ep_dp_w
-        first_copy = (copy // copy_count) * copy_count
         return tuple(
-            (rep, stage, ReplicaLocalRank(c * self.tp + t))
-            for rep in range(first_rep, first_rep + ep_dp_w)
-            for c in range(first_copy, first_copy + copy_count)
-            for t in range(offset, offset + tp_span)
+            (rep, stg, ReplicaLocalRank(local))
+            for rep, stg, local in self.rank_lattice.ep_group_coords(replica, stage, int(lane))
         )
 
     def to_dict(self) -> JsonObject:
@@ -715,6 +722,7 @@ class ParallelSpec(_ParallelSpecFields):
         expert_dp = self.expert_dp.value if self.expert_dp.present else self.ep_domain // (self.ep * self.etp)
         return ParallelTopology(
             self.tp, self.dp, self.ep, self.pp, sp, self.pcp, self.dcp,
+            rank_grid_order=CANONICAL_RANK_GRID_ORDER,
             expert_tp=self.etp, external_dp=self.external_dp, pp_layer_partition=pp_layer_partition,
             expert_dp=expert_dp, rank_table=rank_table, cp_plan=self.cp_plan,
             pcp_lane_policy=self.pcp_lane_policy,
@@ -757,43 +765,9 @@ def expert_tp_groups(
     """
     parallel = topology.parallel
     sources = tuple(int(rank) for rank in topology.ranks(replica, stage))
-    if not sources:
-        raise ModelingError(f"expert_tp_stage_has_no_ranks:{stage}")
-    tp = max(1, int(parallel.tp))
-    etp = max(1, int(parallel.etp))
-    if tp % etp != 0:
-        raise ModelingError(f"expert_tp_not_divisor_of_tp:{etp}!|{tp}")
-    if etp <= 1:
-        return tuple((rank,) for rank in sources)
     table = parallel.rank_table
-    if table.present:
-        ep_pos = {
-            int(rank): pos
-            for ep_group in table.value
-            for pos, rank in enumerate(ep_group)
-        }
-        groups: list[tuple[int, ...]] = []
-        for base in range(0, len(sources), tp):
-            tp_slice = sources[base : base + tp]
-            if all(rank in ep_pos for rank in tp_slice):
-                by_pos: dict[int, list[int]] = {}
-                for rank in tp_slice:
-                    by_pos.setdefault(ep_pos[rank], []).append(rank)
-                groups.extend(tuple(members) for members in by_pos.values() if members)
-                continue
-            stride = tp // etp
-            groups.extend(
-                group
-                for offset in range(stride)
-                if (group := tp_slice[offset::stride])
-            )
-        return tuple(groups)
-    stride = tp // etp
-    return tuple(
-        group
-        for base in range(0, len(sources), tp)
-        for offset in range(stride)
-        if (group := sources[base + offset : base + tp : stride])
+    return parallel.rank_lattice.expert_tp_groups_for_stage(
+        sources, stage, rank_table=table.value if table.present else None,
     )
 
 
@@ -805,6 +779,8 @@ def local_tp_groups(
         raise ModelingError(f"local_tp_width_invalid:{width}")
     if isinstance(stride, bool) or not isinstance(stride, int) or stride < 1:
         raise ModelingError(f"local_tp_stride_invalid:{stride}")
+    if width > 1:
+        validate_fine_grained_tp_groups(parallel.rank_lattice, width)
     groups: list[tuple[int, ...]] = []
     buckets = _stage_rank_buckets(machine, parallel, stage=stage, stride=stride)
     for (ext, node, lane, _tp_off), ranks in sorted(buckets.items()):
@@ -832,11 +808,12 @@ def _stage_rank_buckets(
     devices = {int(die.rank): die for die in machine.dies}
     tp = max(1, int(parallel.tp))
     lane_stride = max(1, int(stride))
+    lattice = parallel.rank_lattice
     for ext in range(ext_dp):
         for local_rep in range(internal_replicas):
             replica = ext * internal_replicas + local_rep
             width = parallel.tp * parallel.pcp
-            start = (replica * parallel.pp + stage) * width
+            start = lattice.stage_rank(replica, stage, 0)
             ranks = tuple(die.rank for die in machine.dies[start:start + width])
             if not ranks:
                 if ext == 0:

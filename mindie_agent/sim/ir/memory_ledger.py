@@ -16,10 +16,14 @@ from typing import Literal
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
 from mindie_agent.sim.ir.total_values import JsonObject
 
+from .bindings import (
+    DTypeCode,
+    ModelingError,
+    cached_canonical_sha256,
+)
 from .bindings import L2AccessIdentity as L2AccessIdentity
 from .bindings import L2AccessKind as L2AccessKind
 from .bindings import L2OperandRole as L2OperandRole
-from .bindings import cached_canonical_sha256
 from .leaf_linkage import StatePlaneKind
 
 BufferProvenance = Literal[
@@ -209,7 +213,7 @@ class StatePlaneResidency:
     """Per-plane residency & paging record for one of the 6 canonical StatePlaneKind planes."""
 
     plane: StatePlaneKind
-    dtype: str
+    dtype: DTypeCode
     allocated_hbm_bytes: int          # Physical page/pool-aligned HBM bytes (incl. lookahead & KVPP/scratch)
     valid_hbm_bytes: int              # Logical live token/state payload bytes
     host_dram_bytes: int = 0          # Offloaded tier bytes in Host DRAM
@@ -221,6 +225,8 @@ class StatePlaneResidency:
     sized_by_max_num_seqs: bool = False  # True for RecoverSSM (H1-2-05) & GDN K+1 slots (H1-4-06)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.dtype, DTypeCode):
+            raise ModelingError(f"state_plane_dtype_requires_dtype_code:{self.dtype!r}")
         if any(
             v < 0
             for v in (

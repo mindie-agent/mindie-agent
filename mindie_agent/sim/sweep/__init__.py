@@ -35,6 +35,7 @@ from functools import partial
 from pathlib import Path
 from typing import BinaryIO, TypeAlias, TypedDict, TypeVar, Unpack
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.dfx_progress import SimHeartbeatEmitter
 from mindie_agent.core.outcome import Deadline
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
@@ -312,6 +313,7 @@ def _derivation_row(machine: Hardware) -> SweepRow:
 
 
 class _SweepInputs(TypedDict, total=False):
+    admission_mode: SimulationAdmissionMode
     candidates: Sequence[Mapping[str, JsonTree]] | None
     num_devices: int | None
     num_devices_grid: Sequence[int] | None
@@ -394,6 +396,7 @@ def _sweep_topologies_iter(
     context: int | None = None,
     phase: str = "decode",
     scope: str = "model",
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
     tokens_per_seq: int | None = None,
     output_budget: int | None = None,
     max_sequences_per_dp: int = DEFAULT_MAX_SEQUENCES,
@@ -475,11 +478,11 @@ def _sweep_topologies_iter(
                 base, sla_ms=sla_ms, context=context, phase=phase,
                 scope=scope, tokens_per_seq=base_q,
                 output_budget=output_budget,
-                max_sequences_per_dp=max_sequences_per_dp)
+                max_sequences_per_dp=max_sequences_per_dp, admission_mode=admission_mode)
         if base_emit is None:
             raise ModelingError("speculative_acceptance_length_required:sweep")
         yield from _sweep_hardware_derivations(
-            base, hardware_derivations, output_jsonl=output_jsonl, resume=resume,
+            base, hardware_derivations, output_jsonl=output_jsonl, resume=resume, admission_mode=admission_mode,
             _raw_case=raw_source,
             candidates=candidates, num_devices=num_devices, num_devices_grid=num_devices_grid,
             sla_ms=sla_ms, context=context, phase=phase, scope=scope,
@@ -500,7 +503,7 @@ def _sweep_topologies_iter(
         if owns_finalists and finalist_sink is not None and finalist_top_k is not None:
             yield from _run_finalist_stage(
                 finalist_sink, finalist_top_k=finalist_top_k,
-                cache=SweepEvaluationCache(screen_step=screen_step), output_jsonl=output_jsonl,
+                cache=SweepEvaluationCache(screen_step=screen_step, admission_mode=admission_mode), output_jsonl=output_jsonl,
                 progress_callback=progress_callback,
                 isolate_workers=isolate_workers,
                 candidate_timeout_s=candidate_timeout_s,
@@ -511,7 +514,7 @@ def _sweep_topologies_iter(
                 max_sequences_per_dp=max_sequences_per_dp)
         return
     parsed = parsed_pre
-    cache = SweepEvaluationCache(screen_step=screen_step)
+    cache = SweepEvaluationCache(screen_step=screen_step, admission_mode=admission_mode)
     base_q, base_emit = _resolve_speculative_tokens(
         parsed, output_budget=output_budget, tokens_per_seq=tokens_per_seq,
         emitted_tokens_per_seq=None, phase=phase)
@@ -622,7 +625,8 @@ def _parallel_batch_eval(
             parsed, cand_p, cand_devices=cand_devices, ranks_per_node=ranks,
             phase=phase, scope=scope, context=context, q_tokens=base_q,
             emit_tokens=base_emit, output_budget=output_budget, sla_ms=sla_ms,
-            max_sequences_per_dp=max_sequences_per_dp, lock_parallel=False)
+            max_sequences_per_dp=max_sequences_per_dp, lock_parallel=False,
+            admission_mode=cache.admission_mode, ledger_sha256=cache.ledger_sha256)
         sweep_info: SweepRow = {
             "num_devices": int(cand_devices), "sla_ms": float(sla_ms),
             "context": int(context), "phase": phase, "scope": scope,
@@ -638,9 +642,10 @@ def _parallel_batch_eval(
                 "derived_sku": parsed.machine.sku, "derivation": _derivation_row(parsed.machine),
             }
         if resume and stream is not None and cand_id in checkpoint and checkpoint[cand_id].stage != STAGE_SCREEN:
-            row = read_checkpoint_row(stream, checkpoint[cand_id])
-            prepared.append((row, sweep_info))
-            continue
+            row = read_checkpoint_row(stream, checkpoint[cand_id], candidate_id=cand_id, cache=cache)
+            if row is not None:
+                prepared.append((row, sweep_info))
+                continue
         common: SweepRow = {
             CANDIDATE_ID_KEY: cand_id,
             "parallel": _parallel_short(cand_p),
@@ -658,6 +663,7 @@ def _parallel_batch_eval(
             "part": tuple(part or ()),
             "common": common,
             "probe": probe,
+            "admission_mode": cache.admission_mode,
         })
         prepared.append((None, sweep_info))
     if pending_tasks:
@@ -705,6 +711,7 @@ def _parallel_batch_eval(
 
 def _sweep_candidate_description(
     parsed: CaseSpec, raw_candidate: Mapping[str, JsonTree], locked: _LockedPlan | None, *,
+    cache: SweepEvaluationCache,
     devices: int, pinned_devices: bool, phase: str, scope: str, context: int,
     base_q: int, base_emit: float, output_budget: int, sla_ms: float, max_sequences_per_dp: int,
     lock_parallel: bool, allow_dp: bool, allow_ep: bool, allow_pp: bool, allow_pcp: bool,
@@ -732,7 +739,8 @@ def _sweep_candidate_description(
         context=context, q_tokens=base_q, emit_tokens=base_emit,
         output_budget=output_budget, sla_ms=sla_ms,
         max_sequences_per_dp=max_sequences_per_dp,
-        lock_parallel=lock_parallel, locked_plan=locked, two_stage=two_stage)
+        lock_parallel=lock_parallel, locked_plan=locked, two_stage=two_stage,
+        admission_mode=cache.admission_mode, ledger_sha256=cache.ledger_sha256)
     sweep_info: SweepRow = {
         "num_devices": int(cand_devices), "sla_ms": float(sla_ms),
         "context": int(context), "phase": phase, "scope": scope,
@@ -779,7 +787,7 @@ def _evaluate_validated_sweep_candidate(
             b_vram_max=b_vram, static=static)
         if two_stage:
             row = b1_screen(
-                parsed, cand_case, cand_p, screen_step=cache.screen_step, **args)
+                parsed, cand_case, cand_p, screen_step=cache.screen_step, admission_mode=cache.admission_mode, **args)
             if row["b1_screen_eligible"]:
                 promoted.append(SweepFinalist(
                     dict(row), parsed, cand_case, tuple(part or ()), sweep_info=sweep_info,
@@ -822,7 +830,7 @@ def _evaluate_validated_sweep_candidate(
                     candidate_id=cand_id)
             else:
                 row = full_row(
-                    parsed, cand_case, cand_p, **args)
+                    parsed, cand_case, cand_p, admission_mode=cache.admission_mode, **args)
                 if key is not None:
                     cache.store_replica_result(key, row)
     return row
@@ -863,7 +871,7 @@ def _run_sweep_candidate(
                 stage=(STAGE_SCREEN if two_stage else STAGE_FULL),
                 timeout_s=candidate_timeout_s,
                 deadline_monotonic=deadline_monotonic,
-                raw_case=raw_case)
+                raw_case=raw_case, admission_mode=cache.admission_mode)
             if row.get("evaluation_stage") == STATIC_STAGE:
                 if row.get("feasibility_status") == "capacity_infeasible":
                     cache.static_capacity_rejections += 1
@@ -971,7 +979,7 @@ def _run_pareto_finalists(
                     context, base_q, base_emit, sla_ms,
                     output_budget, max_sequences_per_dp,
                     stage=STAGE_FULL, timeout_s=candidate_timeout_s,
-                    deadline_monotonic=deadline_monotonic)
+                    deadline_monotonic=deadline_monotonic, admission_mode=cache.admission_mode)
             else:
                 if finalist.candidate is None:
                     raise ModelingError("sweep_finalist_missing_candidate")
@@ -984,7 +992,7 @@ def _run_pareto_finalists(
                     max_sequences_per_dp=max_sequences_per_dp,
                     b_vram_max=_sweep_integer(item["b_vram_max"]),
                     static=finalist_capacity(item),
-                    screening=True, evaluate_step=cache.screen_step)
+                    screening=True, evaluate_step=cache.screen_step, admission_mode=cache.admission_mode)
         except SimulationDeadlineExceeded:
             if (deadline_monotonic is not None
                     and time.monotonic() >= deadline_monotonic):
@@ -1045,7 +1053,7 @@ def _sweep_one_device_count(
                 parsed, sla_ms=sla_ms, context=context, phase=phase,
                 scope=scope, tokens_per_seq=base_q,
                 output_budget=output_budget,
-                max_sequences_per_dp=max_sequences_per_dp)
+                max_sequences_per_dp=max_sequences_per_dp, admission_mode=cache.admission_mode)
     cand_list: Sequence[Mapping[str, JsonTree]]
     if locked is not None:
         cand_list = [dict(locked["parallel"].to_dict())]
@@ -1095,29 +1103,26 @@ def _sweep_one_device_count(
                     and time.monotonic() >= deadline_monotonic):
                 raise TimeoutError("sweep_outer_deadline_exceeded")
             cand_p, cand_devices, part, ranks, cand_id, sweep_info = _sweep_candidate_description(
-                parsed, raw_candidate, locked, devices=devices, pinned_devices=pinned_devices,
+                parsed, raw_candidate, locked, cache=cache, devices=devices, pinned_devices=pinned_devices,
                 phase=phase, scope=scope, context=context, base_q=base_q, base_emit=base_emit,
                 output_budget=output_budget, sla_ms=sla_ms, max_sequences_per_dp=max_sequences_per_dp,
                 lock_parallel=lock_parallel, allow_dp=allow_dp, allow_ep=allow_ep,
                 allow_pp=allow_pp, allow_pcp=allow_pcp, two_stage=two_stage,
                 fixed_parallel=fixed_parallel, raw_case=raw_case,
             )
-            if (resume and stream is not None and cand_id in checkpoint
-                    and checkpoint[cand_id].stage != STAGE_SCREEN):
-                if two_stage and cand_id in screen_checkpoint:
-                    screen_row = read_checkpoint_row(stream, screen_checkpoint[cand_id])
-                    _screen_row_meta(screen_row, cache, sweep_info)
-                    if finalist_sink is not None and finalist_top_k is not None:
-                        retain_finalist(
-                            finalist_sink,
-                            SweepFinalist(screen_row),
-                            finalist_top_k,
-                        )
-                    yield screen_row
-                row = read_checkpoint_row(stream, checkpoint[cand_id])
-                _screen_row_meta(row, cache, sweep_info)
-                yield row
-                continue
+            if resume and stream is not None and cand_id in checkpoint and checkpoint[cand_id].stage != STAGE_SCREEN:
+                row = read_checkpoint_row(stream, checkpoint[cand_id], candidate_id=cand_id, cache=cache)
+                if row is not None:
+                    if two_stage and cand_id in screen_checkpoint:
+                        screen_row = read_checkpoint_row(stream, screen_checkpoint[cand_id], candidate_id=cand_id, cache=cache)
+                        if screen_row is not None:
+                            _screen_row_meta(screen_row, cache, sweep_info)
+                            if finalist_sink is not None and finalist_top_k is not None:
+                                retain_finalist(finalist_sink, SweepFinalist(screen_row), finalist_top_k)
+                            yield screen_row
+                    _screen_row_meta(row, cache, sweep_info)
+                    yield row
+                    continue
             yield from _run_sweep_candidate(
                 parsed, cache, cand_p, cand_devices, part, ranks, cand_id, sweep_info, promoted,
                 locked=locked, index=index, phase=phase, scope=scope, context=context,

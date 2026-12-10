@@ -67,19 +67,29 @@ def test_surplus_descriptors_cannot_complete_abi():
     assert [item.shape for item in spec.extra_unmatched_inputs] == [(4,)]
 
 
-def test_cann_taxonomy_uses_type_and_retains_hccl_scheduling():
+def test_cann_taxonomy_uses_type_and_distinguishes_hccl_physical_receive():
     assert classify_event(name="AivKernel", op_type="SwiGlu").cann_family == "GEMM_FFN"
     assert classify_event(name="unseen", task_type="SDMA").block == "SDMA"
     assert classify_event(name="unseen").block == "Unclassified"
     name = "hcom_receive_AicpuKernel_2"
-    scheduler = classify_event(name=name)
-    assert scheduler.cann_family == "HCCL_AICPU_Sched"
+    physical = classify_event(name=name)
+    assert physical.cann_family == "HCCL_AICPU_Sched"
+    assert (physical.is_comm, physical.is_aicpu, physical.is_hccl_aicpu_shadow) == (True, True, False)
     findings = scan_aicpu_fallbacks(events=[{
         "name": name, "op_type": name, "task_type": "AI_CPU", "is_aicpu": True,
         "start_ns": 1, "end_ns": 50_001,
     }])
-    assert findings["hccl_schedule_aicpu_count"] == 1
+    assert findings["hccl_schedule_aicpu_count"] == 0
     assert not findings["findings"]
+
+
+def test_cann_taxonomy_retains_hccl_scheduler_shadow():
+    scheduler = classify_event(name="allreduceAicpuKernel")
+    assert scheduler.cann_family == "HCCL_AICPU_Sched"
+    assert (scheduler.is_comm, scheduler.is_aicpu, scheduler.is_hccl_aicpu_shadow) == (False, True, True)
+    assert (scheduler.block, scheduler.mapping_rule, scheduler.execution_engine) == (
+        "Unclassified", "hccl_aicpu_schedule_shadow", "aicpu",
+    )
 
 
 @pytest.mark.parametrize(

@@ -24,7 +24,14 @@ from math import ceil, inf, isfinite
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeAlias, TypeVar
 
-from mindie_agent.contracts.abi_invocation import AbiAttrArg, AbiInvocationSpec, AbiTensorArg
+from mindie_agent.contracts.abi_invocation import (
+    AbiAttrArg,
+    AbiInvocationSpec,
+    AbiTensorArg,
+    L1BackendKind,
+)
+from mindie_agent.contracts.diagnostic import OnboardingGapLedger
+from mindie_agent.contracts.stage_e_admission import ProvenanceTier, StackReleasePin
 from mindie_agent.core.memo_scope import memoized_operation
 from mindie_agent.sim.hub.abi_resolver import (
     SUPERKERNEL_FAMILY,
@@ -65,6 +72,7 @@ from mindie_agent.sim.ir.bindings import (
     FabricTierSpec,
     OccurrenceKey,
     PortName,
+    ResolvedAbiCapability,
     ResolvedHardwareEnv,
     ResourceKey,
 )
@@ -84,7 +92,6 @@ from mindie_agent.sim.ir.leaf_program import (
     MAX_WAVE_PHASES,
     ComputePrecision,
     DirectionalHbmAccess,
-    FabricPipeWork,
     LeafExecutionProgram,
     LeafStageSpec,
     MemoryFootprintDelta,
@@ -92,18 +99,22 @@ from mindie_agent.sim.ir.leaf_program import (
     ResourceWorkTerms,
     TileWaveSpec,
     WavePhaseSpec,
+    fabric_pipe_work,
 )
 from mindie_agent.sim.ir.leaf_specs import (
     LEAF_SPEC_KINDS,
+    MatrixKernelSpec,
     MoeDispatchKernelSpec,
 )
 from mindie_agent.sim.ir.op_contracts import OpQuantContract, OpShardingContract
+from mindie_agent.sim.ir.op_enums import parse_kernel_family
 from mindie_agent.sim.ir.op_execution_contracts import OpMemoryContract, OpMoeContract
 from mindie_agent.sim.ir.op_extended_contracts import TransportExecutionDeclaration
 from mindie_agent.sim.ir.origin_receipt import (
     EvaluatedKernelReceipt,
     EvaluatedOriginReceipt,
     MemoryCapacityReceipt,
+    ObsWallTiming,
     ReceiptScope,
     StepCaptureSummary,
     StepStreamSyncEdge,
@@ -118,8 +129,14 @@ from mindie_agent.sim.ir.physical_plan import (
     ReplaySsmBoundary,
     ReplayStars,
     SealedDiePhysics,
+    SealedExecutionEnvelope,
     SealedRegionProgram,
     SealedRunnerTransfers,
+    implicit_weight_scale_demand,
+)
+from mindie_agent.sim.ir.subgraph_conservation import (
+    SubgraphConservationReceipt,
+    verify_declared_work_and_scale_conservation,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot, scalar_present
 from mindie_agent.sim.prediction.capacity.ledger import (
@@ -149,12 +166,15 @@ from mindie_agent.sim.prediction.runtime.engine import (
 )
 from mindie_agent.sim.prediction.runtime.host_submission import (
     NS_PER_MS,
+    DispatchInterval,
     StarsDescriptorQueue,
     SubmissionPolicy,
     _calibrated_stars_spec,
     _stars_is_noop_placeholder,
+    clock_ns,
     framework_dispatch_proxy_ms,
     net_stars_pacing,
+    settle_obs_wall,
 )
 from mindie_agent.sim.prediction.runtime.l2_residency import (
     AdmissionMemoryView,
@@ -186,7 +206,7 @@ from mindie_agent.sim.prediction.runtime.memory_physics import (
 )
 from mindie_agent.sim.prediction.runtime.primitive_program import primitive_work
 from mindie_agent.sim.primitives.schema import PrimitiveTable, parse_primitive_table
-from mindie_agent.sim.schema.common import ModelingError, align_up
+from mindie_agent.sim.schema.common import ModelingError, align_up, dtype_bytes
 from mindie_agent.sim.schema.compute_arch import ComputeArchSpec
 from mindie_agent.sim.schema.device_input import (
     MemoryAccessBurstPenalty,
@@ -200,6 +220,7 @@ from mindie_agent.sim.schema.operators import (
     OpSpec,
 )
 from mindie_agent.sim.schema.overrides import Override
+from mindie_agent.sim.schema.stack import validate_admission_commitment
 from mindie_agent.sim.schema.step import RankOps
 from mindie_agent.sim.schema.workload import PrefixIdentity, RecoverSsmBoundary, RequestView
 
@@ -227,6 +248,8 @@ class _Replay:
     scheduled_by_die: tuple[tuple[int, tuple[ScheduledLeafMemory, ...]], ...] = ()
     step_span_ns: int = 0
     kernel_work: tuple[KernelResourceWork, ...] = ()
+    subgraph_conservation: Slot[SubgraphConservationReceipt] = EMPTY_SLOT
+    obs_wall: Slot[ObsWallTiming] = EMPTY_SLOT
 
 
 def leaf_occurrence(op: PhysicalKernelOp, registry: LeafFamilyRegistry) -> PhysicalKernelOp:
@@ -234,7 +257,7 @@ def leaf_occurrence(op: PhysicalKernelOp, registry: LeafFamilyRegistry) -> Physi
     implementation = op.abi_binding.implementation_id
     owner = next((descriptor.family_name for descriptor in registry.descriptors()
                   if implementation in descriptor.owned_implementation_ids), op.family)
-    return replace(op, family=owner) if owner != op.family else op
+    return replace(op, family=parse_kernel_family(owner)) if owner != op.family else op
 
 
 def leaf_native_binder(program: LeafExecutionProgram) -> NativePeerBinder:
@@ -713,7 +736,10 @@ def _cube_service_hardware(hw: ResolvedHardwareEnv) -> ResolvedHardwareEnv:
     overlay = hw.rate_overlay.value if hw.rate_overlay.present else None
     if overlay is None:
         return hw
-    native_dtypes = frozenset(hw.microarch.value.native_matrix_dtypes) if hw.microarch.present else frozenset()
+    native_dtypes: frozenset[str] = (
+        frozenset(dtype.value for dtype in hw.microarch.value.native_matrix_dtypes)
+        if hw.microarch.present else frozenset()
+    )
     bound_peaks = ComputeArchSpec.bind_calibrated_cube_peaks(
         hw.cube_peaks_tflops,
         overlay.compute_peaks,
@@ -753,9 +779,9 @@ def _fabric_group(hw: ResolvedHardwareEnv, op: PhysicalKernelOp, source: LeafExe
         raise ModelingError(f"link_fabric_tier_missing:{op.occurrence_key}")
     if group is None:
         # The leaf may publish wire work even when the original OpSpec declared zero bytes.
-        tiers = {term.port.port_or_rail_id.partition(":")[0]
+        tiers = {term.fabric.value.port.port_or_rail_id.partition(":")[0]
                  for stage, _ in source.stage_runs() for term in stage.work.extended
-                 if isinstance(term, FabricPipeWork)}
+                 if term.fabric.present}
         if len(tiers) > 1:
             raise ModelingError(f"link_fabric_tier_ambiguous:{op.occurrence_key}")
         tier = (tier_result.value if (tier_result := fabric.tier(next(iter(tiers)))).found else None) if tiers else None
@@ -778,7 +804,7 @@ def _bind_fabric(hw: ResolvedHardwareEnv, op: PhysicalKernelOp, leaf: LoweredLea
     source = leaf.source
     group = fabric_group.value if (fabric_group := _fabric_group(hw, op, source)).present else None
     if group is None and not any(
-        stage.work.hccl_bytes or any(isinstance(term, FabricPipeWork)
+        stage.work.hccl_bytes or any(term.fabric.present
                                      for term in stage.work.extended)
         for stage, _ in source.stage_runs()
     ):
@@ -810,21 +836,22 @@ def _bind_fabric(hw: ResolvedHardwareEnv, op: PhysicalKernelOp, leaf: LoweredLea
             if default_tier.scope == "host":
                 direction: Literal["d2h", "h2d"] = "d2h" if default_tier.tier == "host_d2h" else "h2d"
                 port = FabricPortKey("pcie_rc", die // fabric.ranks_per_node, default_tier.tier, direction)
-                terms.append(FabricPipeWork("hccl_tx", work.hccl_bytes, "bytes", port))
+                terms.append(fabric_pipe_work("hccl_tx", work.hccl_bytes, port))
             else:
                 tx = _port_key(default_tier, die, peer, fabric.ranks_per_node, "tx")
                 rx = _port_key(default_tier, peer, die, fabric.ranks_per_node, "rx")
-                terms.extend((FabricPipeWork("hccl_tx", work.hccl_bytes, "bytes", tx),
-                              FabricPipeWork("hccl_rx", work.hccl_bytes, "bytes", rx)))
+                terms.extend((fabric_pipe_work("hccl_tx", work.hccl_bytes, tx),
+                              fabric_pipe_work("hccl_rx", work.hccl_bytes, rx)))
         rows: set[str] = set()
         switch_load: dict[FabricPortKey, float] = defaultdict(float)
         for term in terms:
-            if not isinstance(term, FabricPipeWork):
+            if not term.fabric.present:
                 continue
-            port = term.port
+            binding = term.fabric.value
+            port = binding.port
             tier_name = port.port_or_rail_id.partition(":")[0]
             tier = ((tier_result.value if (tier_result := fabric.tier(tier_name)).found else None) if fabric else None) or default_tier
-            register(port, Slot.of(tier) if tier is not None else EMPTY_SLOT, term.port_rate)
+            register(port, Slot.of(tier) if tier is not None else EMPTY_SLOT, binding.port_rate)
             rows.add(port.engine_resource_name)
             if fabric is not None and tier is not None and tier.switch_capacity_gbps.present and port.resource_kind != "switch_rail":
                 domain = port.node_id * fabric.ranks_per_node // tier.domain_max_ranks
@@ -833,14 +860,14 @@ def _bind_fabric(hw: ResolvedHardwareEnv, op: PhysicalKernelOp, leaf: LoweredLea
                 switch_load[switch] += term.amount
         if source.native_peer.present or not rows:
             return stage
-        terms.extend(FabricPipeWork("switch_plane", amount, "bytes", port) for port, amount in switch_load.items())
-        link_cap = min((cap.max_rate for cap in stage.caps if cap.pipe in {"link", "hccl"}), default=inf)
-        caps = tuple(cap for cap in stage.caps if cap.pipe not in {"link", "hccl"} and (
-            cap.pipe not in rows or link_cap == inf
+        terms.extend(fabric_pipe_work("switch_plane", amount, port) for port, amount in switch_load.items())
+        link_cap = min((cap.max_rate for cap in stage.caps if cap.pipe_name in {"link", "hccl"}), default=inf)
+        caps = tuple(cap for cap in stage.caps if cap.pipe_name not in {"link", "hccl"} and (
+            cap.pipe_name not in rows or link_cap == inf
         ))
         if link_cap != inf:
-            caps += tuple(PipeCapTerm(row, min(link_cap, min(
-                (cap.max_rate for cap in stage.caps if cap.pipe == row), default=inf,
+            caps += tuple(PipeCapTerm(ResourceKey(row), min(link_cap, min(
+                (cap.max_rate for cap in stage.caps if cap.pipe_name == row), default=inf,
             ))) for row in sorted(rows))
         if work.hccl_bytes or switch_load or caps != stage.caps:
             changed = True
@@ -1751,6 +1778,30 @@ def _launch_groups(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowered: Mappin
         raise ModelingError(f"physical_plan_cohort_dependency_cycle:{exc}") from exc
 
 
+def _l1_backend_overheads(op: PhysicalKernelOp, envelope: Slot[DispatchEnvelopeSpec]) -> tuple[float, float, float]:
+    """Return extra host submission, device launch, and completion synchronization time."""
+    backend = op.abi_binding.l1_backend
+    if op.capture_mode != "eager" or not envelope.present or (op.spec.kind == "aicpu_comm" and not op.spec.transfers):
+        return 0.0, 0.0, 0.0
+    dispatch = envelope.value
+    match backend:
+        case L1BackendKind.CUSTOM_CSRC:
+            # The extension submits a device command on the current stream.
+            return dispatch.host_submit_burst_ms, dispatch.issue_interval_ms, 0.0
+        case L1BackendKind.TRITON_ASCEND:
+            # The generated launcher adds a stream event for its program boundary.
+            return dispatch.host_submit_ms, dispatch.issue_interval_ms, dispatch.stream_event_ms
+        case L1BackendKind.TILELANG_PTO:
+            # The launcher hands off to the device program and synchronizes paired cores.
+            return dispatch.host_submit_ms, dispatch.issue_interval_ms + dispatch.stream_event_ms, dispatch.paired_sync_ms
+        case L1BackendKind.COMM_FABRIC_OFFLOAD:
+            # A device queue handoff and a completion event surround fabric service.
+            return 0.0, dispatch.issue_interval_ms + dispatch.stream_event_ms, dispatch.stream_event_ms
+        case _:
+            # The baseline uses the existing dispatch and completion policies.
+            return 0.0, 0.0, 0.0
+
+
 def _dispatch_terms(op: PhysicalKernelOp, source: LeafExecutionProgram, envelope: Slot[DispatchEnvelopeSpec], policy: SubmissionPolicy, primitive_table: Slot[PrimitiveTable], *, burst: bool, framework_default: Slot[float],
                     source_dram: Callable[[LeafExecutionProgram], DramService] = dram_service) -> tuple[float, float, float, float]:
     if op.capture_mode == "eager" and companion_parent_id(op) != op.occurrence_key[-1]:
@@ -1765,6 +1816,8 @@ def _dispatch_terms(op: PhysicalKernelOp, source: LeafExecutionProgram, envelope
         framework_default=framework_default,
         piecewise=op.capture_mode == "aclgraph_piecewise",
     )
+    if not captured and not policy.device_only:
+        host += _l1_backend_overheads(op, envelope)[0]
     if captured or source.floor.dispatch_floor_ms or source.floor.provenance == "p15_dispatch_envelope":
         return framework, host, 0.0, 0.0
     work = source.total_work
@@ -1875,7 +1928,7 @@ def event_start(event: Event) -> float:
 
 
 def _ns(time_ms: float) -> int:
-    return round(time_ms * NS_PER_MS)
+    return clock_ns(time_ms)
 
 
 def _exposed_buckets(
@@ -1939,6 +1992,10 @@ class _SubmittedIteration:
     traffic: Mapping[ReplayKey, _SettledTraffic]
     native: Mapping[ReplayKey, LeafNativeStatus]
     dram_by_occurrence: Mapping[ReplayKey, DramService]
+    start_ns: int
+    forward_ends: Mapping[ReplayKey, Event]
+    dispatch_intervals: Sequence[DispatchInterval]
+    subgraph_conservation: Slot[SubgraphConservationReceipt] = EMPTY_SLOT
 
 
 def _normalized_replica_ports(ports: tuple[TensorPortContract, ...], die: int) -> tuple[TensorPortContract, ...]:
@@ -1991,14 +2048,14 @@ def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowere
                     or stage_spec.cohort.present):
                 return {}
             for term in stage_spec.work.extended:
-                if isinstance(term, FabricPipeWork):
-                    row = term.port.engine_resource_name
+                if term.fabric.present:
+                    row = term.fabric.value.port.engine_resource_name
                     if service_die != die or port_owners.setdefault(row, die) != die:
                         return {}
                     if row not in ports:
                         resource = fabric_resources[row]
                         ports[row] = (len(ports), resource.rate, resource.unit, resource.policy, resource.units)
-            if any(":" in cap.pipe and cap.pipe not in ports for cap in stage_spec.caps):
+            if any(":" in cap.pipe_name and cap.pipe_name not in ports for cap in stage_spec.caps):
                 return {}
             checked_stages.add(stage_key)
 
@@ -2010,11 +2067,15 @@ def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowere
                 return local_stages[identity]
             extended: list[Hashable] = []
             for term in stage.work.extended:
-                if not isinstance(term, FabricPipeWork):
+                if not term.fabric.present:
                     extended.append(term)
                     continue
-                extended.append((term.pipe, term.amount, term.unit, ports[term.port.engine_resource_name]))
-            caps = tuple((ports.get(cap.pipe, cap.pipe), cap.max_rate, cap.rate_scope) for cap in stage.caps)
+                extended.append((term.pipe, term.amount, term.unit, ports[term.fabric.value.port.engine_resource_name]))
+            caps = tuple(
+                (port_sig if (port_sig := ports.get(cap.pipe_name)) is not None else cap.pipe_name,
+                 cap.max_rate, cap.rate_scope)
+                for cap in stage.caps
+            )
             work = replace(stage.work, extended=()) if extended else stage.work
             accesses = tuple(replace(access, die=0) for access in stage.hbm_accesses)
             normalized = (replace(stage, work=work, caps=(), hbm_accesses=()), tuple(extended), caps, accesses)
@@ -2053,6 +2114,23 @@ def _replica_replay_sources(by_key: Mapping[ReplayKey, PhysicalKernelOp], lowere
 _DEFAULT_SUBMISSION = SubmissionPolicy()
 
 
+def _dispatch_scale_traffic(
+    spec: MoeDispatchKernelSpec, source: LeafExecutionProgram, *, reading: bool,
+) -> int:
+    if spec.stage != "dispatch" or not spec.activation_scale_bytes_per_row.present:
+        return 0
+    row_scale = spec.activation_scale_bytes_per_row.value
+    row_bytes = ceil(spec.hidden_size * dtype_bytes(spec.dispatch_dtype)) + row_scale
+    total = 0
+    for stage, repeats in source.stage_runs():
+        transferred = round(stage.work.hbm_read_bytes if reading else stage.work.hbm_write_bytes)
+        if stage.stage_id == "scales_alltoallv":
+            total += repeats * transferred
+        elif stage.stage_id == "dispatch":
+            total += repeats * (transferred // row_bytes) * row_scale
+    return total
+
+
 @memoized_operation
 def submit_iteration_plan(
     plan: PhysicalKernelPlan, kernels: tuple[PhysicalKernelOp, ...],
@@ -2065,6 +2143,24 @@ def submit_iteration_plan(
     reuse_replay: bool = False, runner_step: bool | None = None,
 ) -> _SubmittedIteration:
     """[Cohesive-Pipeline] Submit typed occurrences and native peer cohorts onto a shared clock."""
+    _reject_diagnostic_input(plan)
+    if not plan.execution_envelope.present:
+        raise ModelingError("physical_plan_execution_envelope_required")
+    _validate_admission(plan.execution_envelope.value, stack_id=plan.stack_id)
+    bound_kernels = tuple(kernel for _, group in plan.kernels_by_rank for kernel in group)
+    if kernels != bound_kernels:
+        def occurrence_key(kernel: PhysicalKernelOp) -> OccurrenceKey:
+            return kernel.occurrence_key
+
+        if (len(kernels) != len(bound_kernels)
+                or sorted(kernels, key=occurrence_key) != sorted(bound_kernels, key=occurrence_key)):
+            raise ModelingError("physical_plan_submission_kernels_mismatch")
+    demand = plan.subgraph_demand
+    source_keys = {(op.occurrence_key[0], op.occurrence_key[-1]): op.subgraph_source_key for op in bound_kernels}
+    required = {
+        (entry.replica, entry.pp_stage, entry.die, entry.source_id, entry.semantic_role): entry
+        for entry in demand.value.entries if entry.has_positive_work_demand or entry.has_positive_scale_demand
+    } if demand.present else {}
     hw = _cube_service_hardware(plan.hardware_env)
     owns_engine = not engine.present
     ranks_to_dies = die_map.value if die_map.present else None
@@ -2111,6 +2207,7 @@ def submit_iteration_plan(
         return _bind_fabric(hardware, op, lower(op, hardware), resources)
     validated_sources = set()
     baseline_dram: dict[int, tuple[LeafExecutionProgram, DramService]] = {}
+    scale_accesses: dict[int, tuple[LeafExecutionProgram, dict[tuple[str, str], int], dict[str, int]]] = {}
 
     def source_dram(source: LeafExecutionProgram) -> DramService:
         # A leaf template's traffic is unchanged by occurrence lineage and
@@ -2120,10 +2217,96 @@ def submit_iteration_plan(
             entry = baseline_dram[identity] = source, dram_service(source)
         return entry[1]
 
+    def subgraph_supply(key: ReplayKey, op: PhysicalKernelOp, source: LeafExecutionProgram) -> tuple[int, int, int]:
+        source_key = source_keys[key]
+        work_demand = required.get((*source_key, f"{key[-1]}:compute"))
+        op.validate_subgraph_declarations(
+            required_aic=work_demand.required_aic_flops if work_demand is not None else 0,
+            required_aiv=work_demand.required_aiv_ops if work_demand is not None else 0,
+        )
+        aic = source.total_work.total_aic_flops
+        aiv = source.total_work.total_aiv_ops
+        if op.declared_work.total_aic_flops > 0 and not aic > 0:
+            raise ModelingError(f"subgraph_conservation_violation:zero_leaf_aic_flops:{op.occurrence_key}")
+        if ((work_demand is not None and work_demand.required_aiv_ops > 0)
+                or (op.declared_work.total_aiv_ops > 0 and op.spec.kind in {"vector_norm", "diffusion"})) and not aiv > 0:
+            raise ModelingError(f"subgraph_conservation_violation:zero_leaf_aiv_ops:{op.occurrence_key}")
+        scale_traffic = 0
+        for direction, ports in (("input", op.input_ports), ("output", op.output_ports)):
+            for index, port in enumerate(ports):
+                entry = required.get((*source_key, f"{key[-1]}:{direction}:{index}:{port.port_name}"))
+                implicit = direction == "input" and implicit_weight_scale_demand(op, port).present
+                count = op.implicit_weight_scale_bytes if implicit else port.scale_bytes
+                scale_demand = entry.required_scale_bytes if entry is not None else 0
+                if count < scale_demand:
+                    raise ModelingError(
+                        f"subgraph_conservation_violation:zero_or_underdeclared_scale_bytes:"
+                        f"{op.occurrence_key}:{port.port_name}"
+                    )
+                if not (implicit or (port.scale_dtype.strip().lower() not in {"", "none"} and count)):
+                    continue
+                if id(source) not in scale_accesses:
+                    accesses: defaultdict[tuple[str, str], int] = defaultdict(int)
+                    untagged: defaultdict[str, int] = defaultdict(int)
+                    for stage, repeats in source.stage_runs():
+                        for access in stage.hbm_accesses:
+                            amount = repeats * access.logical_bytes
+                            if access.operand_port.present:
+                                accesses[access.direction, access.operand_port.value.value] += amount
+                            else:
+                                untagged[access.direction] += amount
+                    scale_accesses[id(source)] = source, dict(accesses), dict(untagged)
+                _, access_map, untagged_map = scale_accesses[id(source)]
+                transfer = "read" if direction == "input" else "write"
+                explicit = tuple(
+                    side.port_name for side in ports
+                    if side is not port and side.dtype == port.scale_dtype
+                    and (not port.producer_op_id or side.producer_op_id == port.producer_op_id)
+                    and ("scale" in side.port_name or "scale" in side.producer_port_name)
+                )
+                packed = isinstance(op.spec, MatrixKernelSpec) and op.spec.grouped.present
+                names: tuple[str, ...]
+                if implicit:
+                    names = ("scale_b", "weight_scale", "weight_scales", "x2_scale", "scale")
+                elif explicit:
+                    names = explicit
+                else:
+                    names = ()
+                directional = {name: size for (access_direction, name), size in access_map.items()
+                               if access_direction == transfer}
+                if packed and port.port_name == "weight" and (implicit or count):
+                    weight_tags = (*names, "scale_b", "weight_scale", "weight_scales", "antiquant_scale",
+                                   "scale_weight", "dequant_scale", "x2_scale")
+                    directional = {name: size for name, size in directional.items()
+                                   if name in weight_tags or name == port.port_name}
+                scale_tagged = any("scale" in name or name in names for name in directional)
+                actual = sum(size for name, size in directional.items() if "scale" in name or name in names)
+                if not implicit or packed:
+                    payload = directional.get(port.port_name)
+                    if payload is not None:
+                        actual += max(0, payload - port.physical_bytes)
+                if source.family == "moe_transport" and isinstance(op.spec, MoeDispatchKernelSpec):
+                    actual += _dispatch_scale_traffic(op.spec, source, reading=transfer == "read")
+                if actual < scale_demand and not scale_tagged and not (implicit and directional):
+                    service = source_dram(source)
+                    executed = (service.read_bytes if transfer == "read" else
+                                service.write_bytes + source.total_work.fixpipe_bytes)
+                    untagged_bytes = untagged_map.get(transfer)
+                    actual = max(actual, int(executed + service.l2_hit_bytes),
+                                 0 if untagged_bytes is None else untagged_bytes)
+                if actual < scale_demand:
+                    raise ModelingError(
+                        f"subgraph_conservation_violation:insufficient_leaf_scale_traffic:{op.occurrence_key}:{port.port_name}"
+                    )
+                scale_traffic += min(actual, count)
+        return round(aic), round(aiv), scale_traffic
+
+    supplies: dict[ReplayKey, tuple[int, int, int]] = {}
     for key, op in by_key.items():
         op, leaf = bind(op, hw, fabric_resources)
         by_key[key], lowered[key] = op, leaf
         source = leaf.source
+        supplies[key] = subgraph_supply(key, op, source)
         if id(source) in validated_sources:
             continue
         if source.total_work.fixpipe_bytes:
@@ -2166,8 +2349,19 @@ def submit_iteration_plan(
                         bound.source, lineage=replace(bound.source.lineage, capture=capture),
                     ))
                 lowered[key] = bound
+                supplies[key] = subgraph_supply(key, by_key[key], bound.source)
+    supplied_aic: defaultdict[OccurrenceKey, int] = defaultdict(int)
+    supplied_aiv: defaultdict[OccurrenceKey, int] = defaultdict(int)
+    supplied_scales: defaultdict[OccurrenceKey, int] = defaultdict(int)
+    for key, (aic, aiv, scales) in supplies.items():
+        source_key = source_keys[key]
+        supplied_aic[source_key] += aic
+        supplied_aiv[source_key] += aiv
+        supplied_scales[source_key] += scales
+    conservation = _subgraph_supply_receipt(plan, supplied_aic, supplied_aiv, supplied_scales)
     clock, queues, views = _cohort_engine(hw, lowered, ranks, fabric_resources, engine_slot=engine,
                                          stars_by_die=stars_by_die)
+    start_ns = _ns(clock.now)
     scoped_queues = _scoped_stars_queues(clock, kernels, devices, stars_by_die, namespace)
     names = {key: f"{namespace}r{key[0]}:{key[1]}" for key in by_key
              if not replay_dies or ranks[key] == replay_dies[ranks[key]]}
@@ -2266,9 +2460,11 @@ def submit_iteration_plan(
     graph_launches: dict[CaptureGroup, Event] = {}
     host_tails: dict[int, Event] = {}
     dispatch_waits: list[tuple[Event, Event]] = []
+    dispatch_intervals: list[DispatchInterval] = []
     dispatch: dict[ReplayKey, tuple[Event, Event, Event, Event]] = {}
     task_updates: dict[ReplayKey, Event] = {}
     events: dict[ReplayKey, tuple[Event, Event, LeafExecutionProgram]] = {}
+    forward_ends: dict[ReplayKey, Event] = {}
     dram_by_occurrence: dict[ReplayKey, DramService] = {}
     admitted: dict[ReplayKey, tuple[str, Event]] = {}
     traffic: dict[ReplayKey, _SettledTraffic] = {}
@@ -2277,10 +2473,16 @@ def submit_iteration_plan(
     inputs: dict[int, Event] = {}
     transfers: dict[int, SealedRunnerTransfers] = {}
     dma_paths: dict[int, tuple[tuple[str, ...], tuple[str, ...]]] = {}
+    dma_band = hw.primitive_band("P20_host_dma_sync", "pinned_dma_startup_ns")
+    dma_startup_ms = dma_band.value / NS_PER_MS if dma_band.found else 0.0
 
     def submit_dma(die: int, name: str, direction: Literal["h2d", "d2h"], size: int, after: tuple[Event, ...]) -> Event:
         names = dma_paths[die][0 if direction == "h2d" else 1]
-        return clock.submit(name, dict.fromkeys(names, float(size)), after=after)
+        ready = (clock.submit(f"{name}:startup", after=after, latency=dma_startup_ms),) if dma_startup_ms else after
+        copied = clock.submit(name, dict.fromkeys(names, float(size)), after=ready)
+        if direction == "d2h":
+            dispatch_intervals.append(DispatchInterval("d2h", copied, Slot.of(after)))
+        return copied
 
     if runner_io and schedule is not None and placement is not None:
         by_replica = dict(schedule.transfers_by_replica)
@@ -2309,8 +2511,11 @@ def submit_iteration_plan(
         deps.extend(predecessor_events)
         if die in inputs:
             deps.append(inputs[die])
-        deps.extend(stream_events[wait.event_id] for wait in leaf.source.stream_overlap.wait_events
-                    if native or not wait.wait_stage)
+        waits = tuple(stream_events[wait.event_id] for wait in leaf.source.stream_overlap.wait_events
+                      if native or not wait.wait_stage)
+        if waits:
+            dispatch_intervals.extend(DispatchInterval("sync", signal, Slot.of(tuple(deps))) for signal in waits)
+            deps.extend(waits)
         name = names[key]
         data_ready = clock.submit(f"{name}:data_ready", after=tuple(dict.fromkeys(deps, True)))
         raw = declarations.get(key, _EMPTY_CAPTURE)
@@ -2337,6 +2542,7 @@ def submit_iteration_plan(
                      else schedule.synchronize_full_replay)
             )
             if synchronous or piecewise_sync or host_read or pre_replay_sync:
+                dispatch_intervals.append(DispatchInterval("sync", data_ready, Slot.of(after)))
                 after = (*after, data_ready)
             if framework:
                 dispatched = views[die].submit(f"{name}:framework_dispatch", {"framework_dispatch": framework}, after=after)
@@ -2346,6 +2552,10 @@ def submit_iteration_plan(
                 dispatched = submitted = views[die].submit(f"{name}:host_submit", {"host_dispatch": host}, after=after)
             else:
                 dispatched = submitted = clock.submit(f"{name}:host_ready", after=after)
+            if framework:
+                dispatch_intervals.append(DispatchInterval("host", dispatched))
+            if host:
+                dispatch_intervals.append(DispatchInterval("host", submitted))
             if framework or host or host_read:
                 host_tails[die] = submitted
             # A piecewise segment waits for its entry dependencies before
@@ -2368,6 +2578,8 @@ def submit_iteration_plan(
             descriptor_start, issued = queue.submit_ready(
                 clock, name, eligible, credit_until, interval_ms=interval, first_ms=first,
             )
+            if interval or first:
+                dispatch_intervals.append(DispatchInterval("stars", issued))
             dispatch[key] = dispatched, submitted, descriptor_start, issued
             if group is not None:
                 graph_launches[group] = issued
@@ -2377,12 +2589,19 @@ def submit_iteration_plan(
                     for layer, members in updates_by_graph.get(group, {}).items():
                         submitted = views[die].submit(f"{name}:task_update:{layer}", {"host_dispatch": update_ms},
                                                       after=(submitted,))
+                        dispatch_intervals.append(DispatchInterval("host", submitted))
                         task_updates.update(dict.fromkeys(members, submitted))
                         host_tails[die] = submitted
         after = (data_ready, issued)
         if update := task_updates.get(key):
             after = (*after, update)
         ready = clock.submit(f"{name}:ready", after=after)
+        if group is not None and envelope is not None and envelope.graph_task_issue_ms:
+            ready = clock.submit(f"{name}:graph_task_issue", after=(ready,), latency=envelope.graph_task_issue_ms)
+            dispatch_intervals.append(DispatchInterval("stars", ready))
+        _, launch_ms, _ = _l1_backend_overheads(op, hw.dispatch_envelope)
+        if launch_ms:
+            ready = clock.submit(f"{name}:backend_launch", after=(ready,), latency=launch_ms)
         if key in rank_arrivals:
             event, signal = rank_arrivals[key]
             if not signal.present:
@@ -2403,6 +2622,11 @@ def submit_iteration_plan(
         return count
 
     def publish(key: ReplayKey, ready: Event, done: Event, source: LeafExecutionProgram, service: DramService) -> None:
+        forward_ends[key] = done
+        _, _, dcci_ms = _l1_backend_overheads(by_key[key], hw.dispatch_envelope)
+        if dcci_ms:
+            done = clock.submit(f"{names[key]}:backend_completion_sync", after=(done,), latency=dcci_ms)
+            dispatch_intervals.append(DispatchInterval("sync", done))
         events[key] = ready, done, source
         dram_by_occurrence[key] = service
         status = native_status[key]
@@ -2544,7 +2768,8 @@ def submit_iteration_plan(
                                _capture_summary(kernels, declarations, lowered, Slot.of(envelope) if envelope is not None else Slot(),
                                                 graph_replays=len(graph_launches) * max(1, len(replay_dies)),
                                                 updates=sum(map(len, updates_by_graph.values()))), replay_dies,
-                               tuple(result_ready), traffic, native_status, dram_by_occurrence)
+                               tuple(result_ready), traffic, native_status, dram_by_occurrence,
+                               start_ns, forward_ends, dispatch_intervals, conservation)
 
 
 def _sync_edges(submitted: _SubmittedIteration, segments: Mapping[OccurrenceKey, CaptureSegmentKey]) -> tuple[StepStreamSyncEdge, ...]:
@@ -2603,6 +2828,21 @@ def _settled_memory_schedule(
         yield die, tuple(settled)
 
 
+def _subgraph_supply_receipt(
+    plan: PhysicalKernelPlan, aic: Mapping[OccurrenceKey, int],
+    aiv: Mapping[OccurrenceKey, int], scales: Mapping[OccurrenceKey, int],
+) -> Slot[SubgraphConservationReceipt]:
+    if not plan.subgraph_demand.present:
+        return EMPTY_SLOT
+    envelope = plan.execution_envelope.value
+    return Slot.of(verify_declared_work_and_scale_conservation(
+        plan.subgraph_demand.value, aic, aiv, scales,
+        provenance_tier=envelope.provenance_tier, five_tuple=envelope.five_tuple_key,
+        enforcement_mode="strict_fail_closed" if envelope.provenance_tier == ProvenanceTier.SEALED_SIMULATION
+        else "probe_record_only",
+    ))
+
+
 def build_typed_replay(
     plan: PhysicalKernelPlan, kernels: tuple[PhysicalKernelOp, ...],
     lower: _LowerLeaf | PeriodicLeafLowering, *,
@@ -2612,7 +2852,7 @@ def build_typed_replay(
 ) -> _Replay:
     """[Cohesive-Pipeline] Replay scheduled occurrences and collect their timing and resource receipts."""
     if not kernels:
-        return _Replay((), 0.0, 0.0, frozenset())
+        return _Replay((), 0.0, 0.0, frozenset(), subgraph_conservation=_subgraph_supply_receipt(plan, {}, {}, {}))
     hw = plan.hardware_env
     submitted = submit_iteration_plan(plan, kernels, lower, machine=machine, submission=submission,
                                       primitive_table=primitive_table, external_events=external_events,
@@ -2750,6 +2990,12 @@ def build_typed_replay(
             scalars.add(die)
     max_time = max(map(event_time, (*submitted.completion.values(), *submitted.result_ready)))
     step_span_ns = max(_ns(max_time), max((receipt.end_ns for receipt in receipts), default=0))
+    obs_wall = settle_obs_wall(
+        submitted.start_ns,
+        min(_ns(event_time(ready)) for ready, _, _ in submitted.events.values()),
+        max(_ns(event_time(done)) for done in submitted.forward_ends.values()),
+        step_span_ns, submitted.dispatch_intervals,
+    )
     serviced: Mapping[str, float] = engine.serviced
     floors = dict(zip(submitted.occurrences, (receipt.l_star_us for receipt in receipts), strict=True))
     exposure, buckets = _exposed_buckets(
@@ -2778,7 +3024,8 @@ def build_typed_replay(
                    next(bucket.duration_ns for bucket in buckets if bucket.resource == "host_bubble") / US_PER_MS,
                    submitted.capture, buckets, _sync_edges(submitted, segments),
                    memory, step_span_ns=step_span_ns,
-                   kernel_work=tuple(kernel_work))
+                   kernel_work=tuple(kernel_work), subgraph_conservation=submitted.subgraph_conservation,
+                   obs_wall=Slot.of(obs_wall))
 
 
 def _feature_receipt(plan: PhysicalKernelPlan, receipts: Iterable[EvaluatedKernelReceipt], logical_ids: set[ReplayKey]) -> Slot[FeatureExecutionReceipt]:
@@ -2787,13 +3034,22 @@ def _feature_receipt(plan: PhysicalKernelPlan, receipts: Iterable[EvaluatedKerne
         return EMPTY_SLOT
     evaluated = {receipt.occurrence_key: receipt for receipt in receipts}
     evidence: dict[str, list[PhysicalKernelOp]] = defaultdict(list)
+    disabled_features = feature_plan.disabled_feature_ids
+    enabled_features = feature_plan.enabled_feature_ids
+    shared_expert_flags = {"shared_expert_multistream_overlap", "multistream_overlap_shared_expert"}
     for _, kernels in plan.kernels_by_rank:
         for kernel in kernels:
             receipt = evaluated[kernel.occurrence_key]
             flags = set(kernel.feature_lineage_ids).union(receipt.active_feature_flags)
-            if receipt.capture_lineage.present and receipt.capture_lineage.value.capture.effective_capture_mode != "eager":
+            if (flags & shared_expert_flags or (kernel.stream_overlap.present
+                    and kernel.stream_overlap.value.stream_domain == "compute_shared_expert")):
+                flags.update(shared_expert_flags)
+            if (feature_plan.phase == "decode" and receipt.capture_lineage.present
+                    and receipt.capture_lineage.value.capture.effective_capture_mode != "eager"):
                 flags.add("aclgraph_decode_capture")
-            for feature in sorted(flags & feature_plan.enabled_feature_ids):
+            if leaked := flags & disabled_features:
+                raise ModelingError(f"disabled_feature_leak:{min(leaked)}:{kernel.occurrence_key}")
+            for feature in sorted(flags & enabled_features):
                 evidence[feature].append(kernel)
     entries = []
     for state in feature_plan.features:
@@ -2810,12 +3066,54 @@ def _feature_receipt(plan: PhysicalKernelPlan, receipts: Iterable[EvaluatedKerne
                                    feature_plan.phase, feature_plan.role, tuple(entries)))
 
 
+_BoundaryInput = TypeVar("_BoundaryInput")
+
+
+def _reject_diagnostic_input(*values: _BoundaryInput) -> None:
+    if any(isinstance(value, OnboardingGapLedger) for value in values):
+        raise ModelingError("diagnostic_unsealed_execution_forbidden")
+
+
+def _validate_admission(
+    commitment: SealedExecutionEnvelope | EvaluatedOriginReceipt, *, stack_id: str,
+) -> None:
+    _reject_diagnostic_input(commitment)
+    validate_admission_commitment(commitment, stack_id=stack_id)
+
+
+def _validate_plan_admission(plan: PhysicalKernelPlan) -> SealedExecutionEnvelope:
+    _reject_diagnostic_input(plan)
+    if not plan.execution_envelope.present:
+        raise ModelingError("physical_plan_execution_envelope_required")
+    envelope = plan.execution_envelope.value
+    _validate_admission(envelope, stack_id=plan.stack_id)
+    if envelope.five_tuple_key.value.hw_sku != plan.hardware_env.canonical_sku:
+        raise ModelingError("stage_e_admission_hardware_mismatch")
+    plan.validate_executable_abis()
+    return envelope
+
+
+def _validate_receipt_plan(receipt: EvaluatedOriginReceipt, plan: PhysicalKernelPlan, scope: ReceiptScope) -> None:
+    _reject_diagnostic_input(receipt, plan)
+    if receipt.provenance_tier == ProvenanceTier.DIAGNOSTIC_UNSEALED:
+        raise ModelingError("diagnostic_unsealed_execution_forbidden")
+    envelope = plan.execution_envelope.value
+    if (receipt.physical_plan_sha256 != plan.physical_plan_sha256 or receipt.scope != scope
+            or receipt.hardware_env != plan.hardware_env
+            or receipt.workload_binding_sha256 != plan.workload_binding_sha256
+            or receipt.resolved_deployment_sha256 != plan.resolved_deployment_sha256
+            or receipt.admission_mode != envelope.admission_mode or receipt.provenance_tier != envelope.provenance_tier
+            or receipt.five_tuple_key != envelope.five_tuple_key or receipt.scope_sha256 != envelope.scope_sha256
+            or receipt.ledger_sha256 != envelope.ledger_sha256):
+        raise ModelingError("origin_evaluation_plan_mismatch")
+
+
 def evaluate_plan(
     plan: PhysicalKernelPlan, scope: ReceiptScope, *,
     registry: LeafFamilyRegistry, lower: _LowerLeaf | PeriodicLeafLowering,
     primitive_table: Slot[PrimitiveTable] = EMPTY_SLOT, reuse_replay: bool = False,
 ) -> EvaluatedOriginReceipt:
-    plan.validate_executable_abis()
+    _validate_plan_admission(plan)
     return _evaluate_admitted_plan(plan, scope, registry=registry, lower=lower,
                                    primitive_table=primitive_table, reuse_replay=reuse_replay)
 
@@ -2827,7 +3125,8 @@ def _evaluate_admitted_plan(
 ) -> EvaluatedOriginReceipt:
     kernels = tuple(kernel for _, planned in plan.kernels_by_rank for kernel in planned)
     context = plan.replay_context.value
-    placement = plan.execution_envelope.value.placement_physics
+    envelope = plan.execution_envelope.value
+    placement = envelope.placement_physics
     requests_by_replica = physical_request_views(plan)
     logical_ids = set(context.logical_op_ids)
     admitted = set()
@@ -2873,6 +3172,7 @@ def _evaluate_admitted_plan(
         goodput_tps_per_allocated_die=ratio(prefill + committed, seconds_per_fleet),
         goodput_tps_per_used_die=ratio(prefill + committed, seconds * used_dies),
         goodput_tps_per_node=ratio(prefill + committed, seconds * placement.node_count),
+        obs_wall=replay.obs_wall,
     )
     return EvaluatedOriginReceipt(
         plan.physical_plan_sha256, plan.hardware_env, scope, replay.kernels,
@@ -2885,6 +3185,12 @@ def _evaluate_admitted_plan(
         stream_sync_edges=replay.stream_sync_edges,
         resolved_deployment_sha256=plan.resolved_deployment_sha256,
         workload_binding_sha256=plan.workload_binding_sha256,
+        admission_mode=envelope.admission_mode,
+        provenance_tier=envelope.provenance_tier,
+        five_tuple_key=envelope.five_tuple_key,
+        scope_sha256=envelope.scope_sha256,
+        ledger_sha256=envelope.ledger_sha256,
+        subgraph_conservation=replay.subgraph_conservation,
     )
 
 
@@ -3047,15 +3353,34 @@ def _align_kv_scatter_read(program: LeafExecutionProgram, arch: DieMicroarchSpec
     )
 
 
+class _IdealLeafOccurrence(PhysicalKernelOp):
+    """Carry the replay boundary's ideal permission across typed leaf calls."""
+
+    __slots__ = ()
+
+    def validate_executable_abi(self, *, allow_ideal: bool = True) -> ResolvedAbiCapability:
+        return super().validate_executable_abi(allow_ideal=allow_ideal)
+
+
+def _ideal_leaf_occurrence(op: PhysicalKernelOp) -> PhysicalKernelOp:
+    return _IdealLeafOccurrence(
+        op.occurrence_key, op.source_logical_ids, op.family, op.abi_binding, op.inputs, op.outputs, op.spec,
+        op.workspace_bytes, op.hccl_group, op.stream_id, op.capture_mode, op.data_deps, op.control_deps,
+        op.input_ports, op.output_ports, op.stream_overlap, op.declared_work, op.feature_lineage_ids,
+        op.capture_eligibility, op.semantics, op.logical_attrs,
+    )
+
+
 def lower_physical_kernel(
     op: PhysicalKernelOp, hw: ResolvedHardwareEnv, registry: LeafFamilyRegistry, *,
     bind_native_peer: Slot[NativePeerBinder] = EMPTY_SLOT,
     sealed_leaf: Slot[LeafExecutionProgram] = EMPTY_SLOT,
     sealed_region: Slot[SealedRegionProgram] = EMPTY_SLOT,
+    allow_ideal: bool = False,
 ) -> LoweredLeafProgram:
     """Compile an occurrence through its registered typed physics leaf."""
     families = registry
-    abi = op.validate_executable_abi()
+    abi = op.validate_executable_abi(allow_ideal=allow_ideal)
     if isinstance(abi, SuperKernelAbiBinding):
         if not sealed_region.present or not isinstance(sealed_region.value, SealedSuperKernelProgram):
             superkernel_capability_gap(abi.aclnn_symbol, "superkernel_sealed_phases_required", entry="evaluator")
@@ -3085,14 +3410,15 @@ def lower_physical_kernel(
                           if port.port_name not in destinations)
             op = replace(op, inputs=tuple(layout for layout, _ in reads), input_ports=tuple(port for _, port in reads))
     leaf_hw = hw
-    if (op.family == "aicpu_comm" and hw.soc_arch == "A3" and hw.dispatch_envelope.present
+    if (op.family == "aicpu_comm" and hw.soc_arch in {"A3", "A5"} and hw.dispatch_envelope.present
             and not hw.dispatch_envelope.value.aicpu_launch_floor_ms and hw.microarch.present):
-        # Bundled A3 tables do not carry a measured P17 expansion floor.
+        # Bundled A3/A5 tables do not carry a measured P17 expansion floor.
         # Use the device's general non-cube invocation floor.
         floor = next((value for name, value in hw.microarch.value.invocation_floors_ms if name == "vector"), 0.0)
         envelope = replace(hw.dispatch_envelope.value, aicpu_launch_floor_ms=floor)
         leaf_hw = replace(hw, primitive_binding=replace(hw.primitive_binding, dispatch_envelope=Slot.of(envelope)))
-    program = sealed_leaf.value if sealed_leaf.present else descriptor.kernel.build_program(op, leaf_hw)
+    leaf_op = _ideal_leaf_occurrence(op) if allow_ideal else op
+    program = sealed_leaf.value if sealed_leaf.present else descriptor.kernel.build_program(leaf_op, leaf_hw)
     if not sealed_leaf.present:
         if program.family in {"matrix", "mx_quant_matrix"} and len(op.output_ports) == 1:
             program = _bind_matrix_result_port(program, op)
@@ -3116,7 +3442,12 @@ def lower_physical_kernel(
             placement: dict[str, tuple[int, ...]] = {term.pipe: term.units for term in stage.placement}
             return replace(stage, caps=tuple(
                 replace(cap, rate_scope="chip_total", max_rate=cap.resolved_chip_rate(
-                    hw.microarch.value, active_units=len(placement.get(cap.pipe, ())) or "installed",
+                    hw.microarch.value,
+                    active_units=(
+                        len(placement[cap.pipe_name])
+                        if cap.pipe_name in placement and placement[cap.pipe_name]
+                        else "installed"
+                    ),
                 )) if cap.rate_scope != "chip_total" else cap for cap in stage.caps
             ))
         service = map_leaf_stages(service, resolve_caps)
@@ -3131,14 +3462,20 @@ def replay_primitive_table(plan: PhysicalKernelPlan) -> Slot[PrimitiveTable]:
     return Slot.of(parse_primitive_table(decode_json_object(envelope), verify_envelope=False)) if envelope else EMPTY_SLOT
 
 
-@memoized_operation
 def evaluate_physical_plan(
     plan: PhysicalKernelPlan, *, scope: ReceiptScope | None = None, reuse_replay: bool = False,
 ) -> EvaluatedOriginReceipt:
     """Replay a byte-sealed plan under INV-CASE-FREE-REPLAY."""
-    plan.validate_executable_abis()
-    if not plan.replay_context.present or not plan.execution_envelope.present:
-        raise ModelingError("physical_plan_execution_envelope_required")
+    _validate_plan_admission(plan)
+    if not plan.replay_context.present:
+        raise ModelingError("physical_plan_replay_context_required")
+    return _evaluate_physical_plan(plan, scope=scope, reuse_replay=reuse_replay)
+
+
+@memoized_operation
+def _evaluate_physical_plan(
+    plan: PhysicalKernelPlan, *, scope: ReceiptScope | None, reuse_replay: bool,
+) -> EvaluatedOriginReceipt:
     check_active_deadline()
     sealed_leaves = dict(plan.sealed_leaf_programs)
     sealed_regions = dict(plan.sealed_region_programs)
@@ -3166,6 +3503,7 @@ def evaluate_physical_plan(
             op, hw, registry,
             sealed_leaf=Slot.of(sealed_leaves[key]) if key in sealed_leaves else EMPTY_SLOT,
             sealed_region=Slot.of(sealed_regions[key]) if key in sealed_regions else EMPTY_SLOT,
+            allow_ideal=plan.stack_id == StackReleasePin.IDEAL_TARGET.value,
         )
 
     return _evaluate_admitted_plan(

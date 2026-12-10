@@ -19,15 +19,17 @@ from mindie_agent.sim.catalog.checkpoint_reader import (
     lookup_curated_checkpoint,
     resolve_checkpoint_tensor_tag,
 )
-from mindie_agent.sim.catalog.ops import gemm_op, vector_op
+from mindie_agent.sim.catalog.ops import gemm_op, matrix_output_format, vector_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, PortName
+from mindie_agent.sim.ir.affine_legalize import AffinePortRealization
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import SymbolName
-from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract
+from mindie_agent.sim.ir.op_contracts import EMPTY_OP_PORT_CONTRACT, OpPortContract, OpQuantContract
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
     NativeCallDeclaration,
     TensorGeometry,
+    TensorLayoutDeclaration,
 )
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpExecutionContract,
@@ -43,10 +45,12 @@ from mindie_agent.sim.ir.op_semantics import ActivationScalarSpec, NormPointwise
 from mindie_agent.sim.ir.provenance import OpaqueProvenance
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.prediction.lowering import Builder
+from mindie_agent.sim.prediction.ssa_builder import MatmulParams, infer_outputs
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.model_types import QuantSpec
+from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -179,11 +183,31 @@ RMS_NORM_SOURCE: JsonObject = {
 }
 
 
-def _batched_matrix_ports(tokens: int, heads: int, input_width: int, output_width: int) -> OpPortContract:
+def _batched_matrix_shapes(
+    tokens: int, heads: int, input_width: int, output_width: int,
+) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+    input_dims = (tokens, heads, input_width)
+    input_value = TensorValue("", DTypeCode.BF16, TensorLayout.contiguous(input_dims))
+    (inferred,) = infer_outputs((input_value,), MatmulParams((output_width, input_width)))
+    out_dims = inferred.shape
+    return input_dims, (out_dims[0], out_dims[1], out_dims[2])
+
+
+def _batched_matrix_ports(
+    tokens: int, heads: int, input_width: int, output_width: int, *,
+    output_dtype: Slot[DTypeCode] = EMPTY_SLOT,
+    output_layout: Slot[TensorLayoutDeclaration] = EMPTY_SLOT,
+) -> OpPortContract:
+    input_dims, output_dims = _batched_matrix_shapes(tokens, heads, input_width, output_width)
     return OpPortContract(
-        input_shape=Slot.of((tokens, heads, input_width)),
-        output_shape=Slot.of((tokens, heads, output_width)),
-        tensor_inputs=(TensorGeometry(PortName("weight"), shape=Slot.of((heads, input_width, output_width))),),
+        output_layout=output_layout,
+        tensor_inputs=(
+            TensorGeometry(PortName("input"), shape=Slot.of(input_dims)),
+            TensorGeometry(PortName("weight"), shape=Slot.of((heads, input_width, output_width))),
+        ),
+        tensor_outputs=(
+            TensorGeometry(PortName("output"), dtype=output_dtype, shape=Slot.of(output_dims), layout=output_layout),
+        ),
     )
 
 
@@ -191,16 +215,17 @@ def batched_matrix_metadata(
     *, tokens: int, heads: int, input_width: int, output_width: int, role: str,
 ) -> OpExecutionContract:
     source = GROUPED_OUTPUT_SOURCE if role == "grouped_output" else BATCHED_MATRIX_SOURCE
-    ports = _batched_matrix_ports(tokens, heads, input_width, output_width)
+    input_dims, output_dims = _batched_matrix_shapes(tokens, heads, input_width, output_width)
+    weight_port = TensorGeometry(PortName("weight"), shape=Slot.of((heads, input_width, output_width)))
     return OpExecutionContract(
         matrix=Slot.of(MatrixExecutionDeclaration(
             matrix_shape=Slot.of((heads, tokens, output_width, input_width)),
-            matrix_input_capacity_shape=ports.input_shape, matrix_output_capacity_shape=ports.output_shape,
+            matrix_input_capacity_shape=Slot.of(input_dims), matrix_output_capacity_shape=Slot.of(output_dims),
         )),
         lowering=OpLoweringContract(
             matrix_groups=Slot.of(heads),
             native_implementation=Slot.of(NativeCallDeclaration(
-                implementation=Slot.of("TransposeBatchMatMul"), inputs=ports.tensor_inputs,
+                implementation=Slot.of("TransposeBatchMatMul"), inputs=(weight_port,),
             )),
             native_source=Slot.of(DeclarationSource(
                 "transpose_batchmatmul", repository=source["repository"], revision=source["revision"],
@@ -214,6 +239,7 @@ def absorption_matrix(
     builder: _AbsorptionBuilder, name: str, deps: Iterable[str], *, tokens: int, heads: int,
     input_width: int, output_width: int, role: str, ports: OpPortContract | None = None,
     execution: OpExecutionContract | None = None,
+    output_layout: Slot[TensorLayoutDeclaration] = EMPTY_SLOT,
 ) -> str:
     """Use the checkpoint's dense KV-B slice when the descriptor declares FLOAT."""
     model = builder.model
@@ -235,11 +261,18 @@ def absorption_matrix(
     )
     if execution is not None:
         base = replace(base, attention=execution.attention, operands=execution.operands)
+    out_code = parse_dtype_code(
+        matrix_output_format(quant, "mla_absorb", prequant=quant.native_format or ""),
+    )
     return builder.add(gemm_op(
         op_id=builder.prefix + "." + name, deps=tuple(deps),
         m=tokens * heads, n=output_width, k=input_width, weight_count=heads,
         quant=quant, category="mla_absorb", recipe=name,
-        ports=ports or _batched_matrix_ports(tokens, heads, input_width, output_width),
+        output_dtype=out_code.value,
+        ports=ports or _batched_matrix_ports(
+            tokens, heads, input_width, output_width,
+            output_dtype=Slot.of(out_code), output_layout=output_layout,
+        ),
         execution=base, provenance=source, **builder.common,
     ))
 
@@ -268,6 +301,7 @@ FP32_BYTES = int(dtype_bytes("fp32"))
 def _index_norm(
     builder: _NormalizationBuilder, source: str, rows: int, width: int, *,
     dtype: str, output_dtype: str, weight_dtype: str, rms: bool, native: bool,
+    ports: OpPortContract = EMPTY_OP_PORT_CONTRACT,
 ) -> str:
     gamma = width * int(dtype_bytes(weight_dtype))
     beta = 0 if rms else gamma
@@ -287,6 +321,7 @@ def _index_norm(
         family=kind, dtype=dtype, recipe="index_norm", shape=Slot.of((rows, width)),
         read_bytes_override=Slot.of(rows * width * dtype_bytes(dtype) + (gamma + beta if rows or not rms else 0)),
         write_bytes_override=Slot.of(rows * width * dtype_bytes(output_dtype)),
+        ports=ports,
         quant_contract=OpQuantContract(
             norm_parameter_dtype=Slot.of(DTypeCode(weight_dtype)),
             norm_weight_dtype=Slot.of(DTypeCode(weight_dtype)),
@@ -324,37 +359,31 @@ def index_rms_norm(
                        weight_dtype=weight_dtype or dtype, rms=True, native=True)
 
 
-def _norm_cast(
-    builder: _NormalizationBuilder, name: str, source: str, rows: int, width: int,
-    input_dtype: str, output_dtype: str,
-) -> str:
-    elements = rows * width
-    return builder.add(vector_op(
-        op_id=builder.prefix + "." + name, deps=(source,), elements=elements, ops_per_element=1,
-        family="cast", dtype=output_dtype, recipe=name, shape=Slot.of((rows, width)),
-        read_bytes_override=Slot.of(elements * dtype_bytes(input_dtype)),
-        write_bytes_override=Slot.of(elements * dtype_bytes(output_dtype)),
-        quant_contract=OpQuantContract(input_format=Slot.of(op_enums.parse_numeric_format(input_dtype)), output_format=Slot.of(op_enums.parse_numeric_format(output_dtype))),
-        **builder.common,
-    ))
-
-
 def index_layer_norm(
     builder: _NormalizationBuilder, *, source: str, rows: int, width: int,
     input_dtype: str | None = None, output_dtype: str | None = None, native: bool = True,
     explicit_fp32_wrapper: bool | None = None,
 ) -> str:
-    """Lower native LayerNorm or the caller's explicit FP32 wrapper."""
+    """Lower native LayerNorm or FP32 LayerNorm with affine input legalization."""
     dtype = input_dtype or builder.model.activation_dtype
-    output_dtype = output_dtype or dtype
-    if native or explicit_fp32_wrapper is False:
-        return _index_norm(builder, source, rows, width, dtype=dtype, output_dtype=output_dtype,
-                           weight_dtype="fp32", rms=False, native=True)
-    ready = source
-    if dtype != "fp32":
-        ready = _norm_cast(builder, "index_norm_input_fp32", ready, rows, width, dtype, "fp32")
-    ready = _index_norm(builder, ready, rows, width, dtype="fp32", output_dtype="fp32",
-                        weight_dtype="fp32", rms=False, native=False)
-    if output_dtype != "fp32":
-        ready = _norm_cast(builder, "index_norm_output_cast", ready, rows, width, "fp32", output_dtype)
-    return ready
+    resolved_output = output_dtype or dtype
+    use_fp32 = (not native) if explicit_fp32_wrapper is None else explicit_fp32_wrapper
+    if not use_fp32:
+        ports = (
+            OpPortContract(affine_realizations=(AffinePortRealization("output", accepts_strided=False),))
+            if rows > 0 else EMPTY_OP_PORT_CONTRACT
+        )
+        return _index_norm(
+            builder, source, rows, width, dtype=dtype, output_dtype=resolved_output,
+            weight_dtype="fp32", rms=False, native=True, ports=ports,
+        )
+    ports = (
+        OpPortContract(affine_realizations=(
+            AffinePortRealization("output", required_dtype=DTypeCode.FP32, accepts_strided=False),
+        ))
+        if rows > 0 else EMPTY_OP_PORT_CONTRACT
+    )
+    return _index_norm(
+        builder, source, rows, width, dtype="fp32", output_dtype="fp32",
+        weight_dtype="fp32", rms=False, native=False, ports=ports,
+    )

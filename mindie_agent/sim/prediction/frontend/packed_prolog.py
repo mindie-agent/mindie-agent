@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Literal
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.domain_types import NodeId
+from mindie_agent.sim.ir.leaf_specs import grouped_cache_conversion_work
 from mindie_agent.sim.ir.op_contracts import CacheRepresentation
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
@@ -141,10 +142,6 @@ QUERY_GROUP_SIZES = {INT8_QUERY_FORMAT: 128, MXFP8_QUERY_FORMAT: 32}
 SUPPORTED_QUERY_FORMATS = frozenset(QUERY_GROUP_SIZES)
 NATIVE_KIND_V3 = ABI_V3_NZ
 NATIVE_KIND_V4 = ABI_V4_NZ
-#: The analytic writer charges normalization, group amax/clip and conversion
-#: separately from one 64-bit slot index and one scalar row prefix.
-QUANT_NORM_OPS_PER_ELEMENT = 9
-QUANT_GROUP_RENORM_OPS = 4
 TOKEN_PROJECTION_COUNT = 3
 BF16_BYTES = int(dtype_bytes('bf16'))
 INT64_BYTES = int(dtype_bytes('int64'))
@@ -255,13 +252,7 @@ def _packed_plan(
     width = plan.kv_lora_rank
     query_groups = -(-width // QUERY_GROUP_SIZES[query_format])
     groups = width // cache['group_size']
-    # The semantic norm producer is BF16. The native source uses FP32 norm
-    # scratch; this analytic producer includes widening, group abs/max, clip,
-    # normalize and three-step low-precision conversion, without instruction
-    # tiling.  MXFP8 groups 32 columns per E8M0 scale; C8 cache scales stay
-    # one per 128 payload columns.
-    vector = rows * (QUANT_NORM_OPS_PER_ELEMENT * width
-                     + QUANT_GROUP_RENORM_OPS * query_groups)
+    vector = grouped_cache_conversion_work(rows, width, cache["group_size"])
     read = (rows * ((width + plan.qk_rope_head_dim) * BF16_BYTES + INT64_BYTES)
             + INT32_BYTES)
     return {
@@ -378,6 +369,10 @@ def store(
         read=spec['read'], write=spec['write'], vector=spec['vector'],
     )
     op = builder.ops[-1]
+    op = replace(
+        op,
+        quant=replace(op.quant, input_dtype=Slot.of(DTypeCode.BF16)),
+    )
     builder.ops[-1] = op.with_execution(replace(
         op.execution,
         attention=replace(

@@ -217,11 +217,11 @@ def test_overlap_union_exposed_comm_and_host_gap(tmp_path):
     row = _window_row(report, 4)
     assert row["observed_event_span_ms"] == 0.045
     assert row["device_busy_union_ms"] == 0.040
-    assert row["device_activity_sum_ms"] == 0.061
+    assert row["device_activity_sum_ms"] == 0.048
     assert row["exposed_comm_ms"] == 0.010
     assert row["device_uncovered_ms"] == 0.005
-    assert row["total_cost_ms"] == 0.066
-    assert row["comm_event_count"] == 4
+    assert row["total_cost_ms"] == 0.053
+    assert row["comm_event_count"] == 2
     assert row["underfeed_bubble_ratio"] == pytest.approx(0.005 / 0.045, abs=1e-6)
 
 

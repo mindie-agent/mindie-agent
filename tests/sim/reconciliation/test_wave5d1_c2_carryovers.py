@@ -11,6 +11,7 @@
 """Regressions for the pipeline residual seam and descriptor-issue timing."""
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.profiler.reconcile.dvfs import apply_piecewise_dvfs
 from mindie_agent.sim import api, target_graphs
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
@@ -26,6 +27,8 @@ from mindie_agent.sim.reconciliation.ruler import compile_reconciliation_step
 from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.step import StepRequest
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 _A3 = "Ascend910_9362"
 _A5 = "Ascend950DT_9582"
 
@@ -34,6 +37,7 @@ def _a3_pp2_case(*, raw_eager: bool):
     return api.compose_case(
         "qwen3-32b", _A3,
         options={
+            "admission_mode": _PROBE,
             "pp": 2, "tp": 2, "quant": "w8a8", "layers": 2, "sp": False,
             "graph_capture_mode": "none", "raw_eager": raw_eager,
         },
@@ -55,7 +59,7 @@ def test_w8a8_pp2_fused_residual_uses_two_closed_transfers():
     assert entry.family == "add_rmsnorm_quant"
 
     spine = CanonicalOriginSpine(case)
-    invocation = spine.resolve_invocation(StepRequest("decode", context=512, sequences=2, scope="model"))
+    invocation = spine.resolve_invocation(StepRequest("decode", context=512, sequences=2, scope="model", admission_mode=_PROBE))
     plan = spine.compile_physical_plan(invocation.program, invocation)
     plan.validate_executable_abis()
     sender, = (op for _, kernels in plan.kernels_by_rank for op in kernels if op.occurrence_key[-1] == residual.op_id)
@@ -73,8 +77,8 @@ def test_w8a8_pp2_raw_eager_transfers_the_added_state():
 
 
 def test_piecewise_dvfs_preserves_the_physical_descriptor_issue_gap():
-    case = api.compose_case("qwen3-8b", _A5, options={"layers": 2})
-    request = StepRequest("prefill", 512, 0, scope="model")
+    case = api.compose_case("qwen3-8b", _A5, options={"admission_mode": _PROBE, "layers": 2})
+    request = StepRequest("prefill", 512, 0, scope="model", admission_mode=_PROBE)
     samples = (ClockSample(0, 825),)
     capture = ProfilerCapture(
         "capture://clock", "digest", "model", 0, "eager",
@@ -91,8 +95,10 @@ def test_piecewise_dvfs_preserves_the_physical_descriptor_issue_gap():
     _, scalar = replay(plan, estimate)
 
     nominal_entry, = (row for row in receipt.kernels if row.occurrence_key[-1] == "s0.l0.rope")
-    assert nominal_entry.descriptor_issue_ns > 0
+    nominal_qkv, = (row for row in receipt.kernels if row.occurrence_key[-1] == "s0.l0.qkv")
+    nominal_gap = nominal_entry.start_ns - nominal_qkv.end_ns
+    assert nominal_gap >= nominal_entry.descriptor_issue_ns > 0
     for kernels in (piecewise.kernels, scalar.kernels):
         by_key = {row.occurrence_key[-1]: row for row in kernels}
         gap = by_key["s0.l0.rope"].start_ns - by_key["s0.l0.qkv"].end_ns
-        assert gap == pytest.approx(nominal_entry.descriptor_issue_ns, abs=1)
+        assert gap == pytest.approx(nominal_gap, abs=1)

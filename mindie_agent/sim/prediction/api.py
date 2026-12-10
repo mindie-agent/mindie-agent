@@ -24,12 +24,24 @@ import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from functools import partial
 from hashlib import sha256
-from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, TypedDict, Unpack, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypedDict,
+    TypeGuard,
+    Unpack,
+    runtime_checkable,
+)
 
+from mindie_agent.contracts.diagnostic import OnboardingGapLedger
+from mindie_agent.contracts.stage_e_admission import ProvenanceTier, SimulationAdmissionMode
 from mindie_agent.sim.coverage import model_coverage
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT
 from mindie_agent.sim.prediction.execution.submission import ScheduledIteration, SubmissionPolicy
 from mindie_agent.sim.prediction.frontend.driver import Frontend, attention_policy_from_fields
+from mindie_agent.sim.prediction.runtime.host_submission import DispatchInterval
 from mindie_agent.sim.prediction.scheduler.batching import Scheduler
 from mindie_agent.sim.primitives.schema import PrimitiveTable
 from mindie_agent.sim.schema.case import Case as CaseSpec
@@ -50,6 +62,7 @@ from .evaluation import (
     select_callback_programs,
     select_execution_programs,
 )
+from .execution import AdmissionIdentity, serving_admission
 from .execution.serving_io import ServingIO, _quota_boundary, _quota_scope
 from .graph_analysis import DeclaredGraphReplay
 from .network.metrics import serving_boundaries, summarize
@@ -60,6 +73,8 @@ from .structure import parse_case
 
 if TYPE_CHECKING:
     from .disaggregated.serving import _PdPredictionResult
+    from .disaggregated.serving import _Report as _PdServingReport
+    from .execution import IterationAdmission
     from .execution.cohort import _JointObservation, _ReadinessObservation, _UnresolvedReadiness
     from .execution.cohort_native import _NativeGroupSummary
     from .execution.dispatch import _BindingRecord, _Lower
@@ -122,6 +137,7 @@ class _ServingOptions(TypedDict, total=False):
     memory_stage: int
     token_quotas: _ReplicaQuota | None
     primitive_table: _PrimitiveTableOverride
+    admission_mode: SimulationAdmissionMode
 
 
 class _PredictionOptions(_ServingOptions, total=False):
@@ -421,6 +437,7 @@ def _submit_ready_cohorts(
                         r, schedulers[r].iteration, comp_ev, engine.now,
                         "retire", 0, 0, EMPTY_SLOT, "none", 0, {}, comp_ev,
                         {}, {}, (),
+                        dispatch_intervals=(DispatchInterval("host", sched_ev), DispatchInterval("host", comp_ev)),
                     )
             continue
         steps = submit_batch(
@@ -489,6 +506,7 @@ def run_cohort(
     max_model_steps: int | None = None, observer: _Observer | None = None,
     token_quotas: _ReplicaQuota | None = None, selected_allocations: Iterable[_AllocationEffect] | None = None,
     selected_replica: int = 0, selected_stage: int = 0,
+    admit_iteration: IterationAdmission | None = None,
 ) -> _CohortRun:
     """Event-driven cohort frontier shared by predict/service/assemble adapters.
 
@@ -544,7 +562,7 @@ def run_cohort(
     from .execution.dispatch import cohorts, submit_batch
     groups_to_schedule = cohorts(parallel, case.machine)
     # Dispatch indexes the scheduler collection by replica.
-    dispatch: _DispatchBatch = partial(submit_batch)
+    dispatch: _DispatchBatch = partial(submit_batch, admit_iteration=admit_iteration)
 
     while True:
         # 1. Commit only completed actual steps and remove their callbacks.
@@ -662,6 +680,7 @@ class _PdPrediction(Protocol):
         recipes: _Recipes | None, submission: SubmissionPolicy | None, memory_policy: MemoryPolicy | None,
         lower: _Lowerer | None, trace_limit: int, event_limit: int, token_quotas: _ReplicaQuota | None,
         primitive_table: _PrimitiveTableOverride, resource_fusion: bool,
+        admit_iteration: IterationAdmission | None,
     ) -> _PdPredictionResult: ...
 
 
@@ -684,6 +703,7 @@ def predict(
     memory_replica: int = 0, memory_stage: int = 0,
     token_quotas: Mapping[str, int] | None = None,
     primitive_table: _PrimitiveTableOverride = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> PredictionResult:
     # A declared attention core without a physical model may be inspected
     # structurally, but no latency/throughput entry may fabricate its work.
@@ -710,16 +730,21 @@ def predict(
             case, scope=scope, phase=phase, tokens=tokens, context=context,
             sequences=sequences, primitives=primitives, recipes=recipes, lower=lower,
             event_limit=event_limit, primitive_table=primitive_table, resource_fusion=resource_fusion,
+            admission_mode=admission_mode,
         )
     if scope != "serving":
         raise ModelingError(f"invalid_prediction_scope:{scope}")
+    admit_iteration, admission = serving_admission(admission_mode, primitive_table, resource_fusion)
     if isinstance(case, Mapping) and "pools" in case:
         from mindie_agent.sim.prediction.disaggregated.serving import predict_pd
         pd_prediction: _PdPrediction = partial(predict_pd)
-        return pd_prediction(case, primitives=primitives, recipes=recipes, submission=submission,
+        pd_report = pd_prediction(case, primitives=primitives, recipes=recipes, submission=submission,
                           memory_policy=memory_policy, lower=lower, trace_limit=trace_limit,
                           event_limit=event_limit, token_quotas=token_quotas,
-                          primitive_table=primitive_table, resource_fusion=resource_fusion)
+                          primitive_table=primitive_table, resource_fusion=resource_fusion, admit_iteration=admit_iteration)
+        if _is_pd_serving_report(pd_report):
+            return _publish_service_admission(pd_report, admission)
+        return pd_report
     serving_case: CaseSpec = parse_case(case)
     if serving_case.model.is_standalone_draft:
         raise ModelingError("draft_requires_target_model:attach_auxiliary_to_target;catalog_inspection_available")
@@ -803,10 +828,11 @@ def predict(
         trace_limit=trace_limit, max_model_steps=max_model_steps,
         observer=observer, token_quotas=quota,
         selected_allocations=selected_allocations,
-        selected_replica=memory_replica, selected_stage=memory_stage,
+        selected_replica=memory_replica, selected_stage=memory_stage, admit_iteration=admit_iteration,
     )
-    return _serving_result(serving_case, execution, engine, schedulers, memory, cost, run,
-                           quota=quota, event_limit=event_limit)
+    report = _serving_result(serving_case, execution, engine, schedulers, memory, cost, run,
+                             quota=quota, event_limit=event_limit)
+    return _publish_service_admission(report, admission)
 
 
 class _ServingBoundaries(Protocol):
@@ -906,22 +932,40 @@ def _serving_result(
     }
 
 
+def _is_pd_serving_report(report: _PdPredictionResult) -> TypeGuard[_PdServingReport]:
+    return "metrics" in report
+
+
+def _publish_service_admission(
+    report: _ServingReport | _PdServingReport, identities: set[AdmissionIdentity],
+) -> PredictionResult:
+    if len(identities) == 1:
+        mode, tier, digest = next(iter(identities))
+        report["admission_mode"] = mode
+        report["provenance_tier"] = tier
+        report["ledger_sha256"] = digest
+    return report
+
+
 def run_service_replay(
     case: _CaseInput, replay: ReplayOptions, /, **options: Unpack[_ServingOptions],
 ) -> PredictionResult:
     from .evaluation import ACTIVE_DEADLINE_MONO, check_active_deadline
 
+    admission_mode = options.setdefault("admission_mode", SimulationAdmissionMode.CERTIFIED_SHIPPING)
+    if isinstance(case, OnboardingGapLedger) or str(admission_mode) == ProvenanceTier.DIAGNOSTIC_UNSEALED:
+        raise ModelingError("diagnostic_unsealed_execution_forbidden")
+    if any(value is not None for value in (options.get("phase"), options.get("tokens"),
+                                           options.get("context"), options.get("sequences"))):
+        raise ModelingError("service_replay_requires_serving_workload")
     if replay.isolated:
         raise ModelingError("service_replay_requires_shared_execution")
-    if isinstance(case, Mapping) and "pools" not in case:
+    if not isinstance(case, Mapping) or "pools" not in case:
         case = parse_case(case)
-    if isinstance(case, CaseSpec) and next(
-        (value is False for key, value in reversed(case.runtime.metadata) if key == "scenario_declared"),
-        False,
-    ):
-        from mindie_agent.sim.schema.scenario import missing_scenario_error
+        if next((value is False for key, value in reversed(case.runtime.metadata) if key == "scenario_declared"), False):
+            from mindie_agent.sim.schema.scenario import missing_scenario_error
 
-        raise missing_scenario_error(("prompt_tokens", "output_tokens"))
+            raise missing_scenario_error(("prompt_tokens", "output_tokens"))
     token = ACTIVE_DEADLINE_MONO.set(replay.deadline_mono if replay.deadline_mono.present else ACTIVE_DEADLINE_MONO.get())
     try:
         check_active_deadline()

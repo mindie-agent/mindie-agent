@@ -44,7 +44,7 @@ def _abi() -> ResolvedAbiCapability:
 
 def test_repeated_record_chunks_preserve_canonical_wire() -> None:
     abi = _abi()
-    layout = PhysicalTensorLayout("activation", (2, 16), (2, 16), "ND", "bf16", 64, 64)
+    layout = PhysicalTensorLayout("activation", (2, 16), (2, 16), "ND", DTypeCode.BF16, 64, 64)
     quant = OpQuantContract(input_dtype=Slot.of(DTypeCode.BF16))
     assert canonical_sha256(layout) == _wire_digest(layout)
     assert cached_canonical_sha256(quant) == _wire_digest(quant)

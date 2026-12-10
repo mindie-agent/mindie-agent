@@ -68,7 +68,11 @@ def live(monkeypatch, tmp_path_factory, cann_cache):
     monkeypatch.setenv(
         "TORCHINDUCTOR_CACHE_DIR", str(tmp_path_factory.getbasetemp() / "torchinductor")
     )
-    torch, context, executor = live_operator_executor(allocate=False, allowed_phy_ids=(5,))
+    from tests.profiler.live_npu_bench_support import visible_live_phy_ids
+
+    torch, context, executor = live_operator_executor(
+        allocate=False, allowed_phy_ids=(visible_live_phy_ids()[0],),
+    )
     try:
         yield torch, context, executor
     finally:

@@ -14,8 +14,12 @@ from math import isfinite
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
+from mindie_agent.sim.schema.stack import compute_model_checkpoint_fingerprint
 from mindie_agent.sim.schema.step import OriginStepRow, StepEvaluation, StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 _A2 = "Ascend910B4-1"
 _A3 = "Ascend910_9362"
@@ -27,11 +31,13 @@ _GBSA_METADATA_WORDS = 1024
 
 def _decode_step(model: str, hardware: str, quant: str) -> StepEvaluation:
     case = api.compose_case(model, hardware, options={
+        "admission_mode": _PROBE,
         "layers": 4, "quant": quant, "dp": 1, "tp": 4, "ep": 4, "pp": 1,
         "prompt_tokens": _PROMPT_TOKENS, "output_tokens": 32, "concurrency": _CONCURRENCY,
         "graph_capture_mode": "decode_only_graph_capture",
     })
-    result = api.evaluate_step(case, StepRequest("decode", 1, _PROMPT_TOKENS, _CONCURRENCY, scope="model"))
+    result = api.evaluate_step(case, StepRequest("decode", 1, _PROMPT_TOKENS, _CONCURRENCY, scope="model", admission_mode=_PROBE))
+    assert result.five_tuple_key.value.model_checkpoint_fingerprint == compute_model_checkpoint_fingerprint(case.model)
     assert result.operators
     assert isfinite(result.span_ms) and result.span_ms > 0
     return result

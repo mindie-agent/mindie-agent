@@ -34,6 +34,7 @@ from contextvars import Token
 from dataclasses import replace
 from typing import NotRequired, Protocol, TypeAlias, TypedDict, TypeVar
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.catalog.context_parallel import validate_parallel
 from mindie_agent.sim.catalog.weights import stage_weight_bytes
 from mindie_agent.sim.compose.runtime import rebind_sequence_parallel
@@ -67,6 +68,7 @@ from mindie_agent.sim.schema.parallel import (
     local_kv_heads,
     local_query_heads,
 )
+from mindie_agent.sim.schema.stack import load_five_tuple_ledger
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.sweep.resize import (
     enumerate_parallel_candidates,
@@ -138,6 +140,8 @@ def compute_sweep_candidate_id(
     max_sequences_per_dp: int, lock_parallel: bool,
     locked_plan: LockedPlanIdentity | None = None,
     two_stage: bool = False,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
+    ledger_sha256: str | None = None,
 ) -> str:
     """Deterministic 32-hex identity before any static or graph evaluation."""
     model = parsed.model
@@ -169,6 +173,8 @@ def compute_sweep_candidate_id(
     }
     payload: SweepRow = {
         "model_runtime_digest": _digest(model_runtime),
+        "admission_mode": admission_mode.value,
+        "ledger_sha256": load_five_tuple_ledger().ledger_sha256 if ledger_sha256 is None else ledger_sha256,
         "hardware_identity": hardware_identity,
         "phase_boundary": phase_boundary,
         "parallel_spec": parallel_report(cand_p),
@@ -273,8 +279,15 @@ def _pareto_step(row: Mapping[str, JsonTree]) -> float | None:
 class SweepEvaluationCache:
     """Zero-mutation cross-candidate reuse accounting."""
 
-    def __init__(self, *, screen_step: ScreenStep = CanonicalOriginSpine._evaluate_sla_step) -> None:
+    def __init__(
+        self, *, screen_step: ScreenStep = CanonicalOriginSpine._evaluate_sla_step,
+        admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
+    ) -> None:
+        if not isinstance(admission_mode, SimulationAdmissionMode):
+            raise ModelingError(f"five_tuple_invalid_admission_mode:{admission_mode!r}")
         self.screen_step = screen_step
+        self.admission_mode = admission_mode
+        self.ledger_sha256 = load_five_tuple_ledger().ledger_sha256
         self.model_spec_reuses = 0
         self.machine_materialization_hits = 0
         self.machine_materialization_misses = 0
@@ -526,13 +539,15 @@ def b1_screen(parsed: CaseSpec, cand_case: CaseSpec, cand_p: ParallelSpec,
               emit_tokens: float, sla_ms: float, b_vram_max: int,
               max_sequences_per_dp: int, output_budget: int = 0,
               static: CandidateCapacity | None = None,
-              screen_step: ScreenStep = CanonicalOriginSpine._evaluate_sla_step) -> SweepRow:
+              screen_step: ScreenStep = CanonicalOriginSpine._evaluate_sla_step,
+              admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING) -> SweepRow:
     """Measure a canonical one-sequence step for screening only."""
     start = time.monotonic()
     check_active_deadline()
     request = StepRequest(
         operator_choice(phase, ("decode", "prefill", "denoise_step", "text_encode", "vae_decode", "vision_encode")),
         tokens=q_tokens, context=context, sequences=SCREEN_BATCH, scope=operator_choice(scope, ("model", "body")),
+        admission_mode=admission_mode,
     )
     receipt = screen_step(cand_case, request)
     step = receipt.summary.step_span_ns / NS_PER_MS
@@ -585,7 +600,8 @@ def full_row(parsed: CaseSpec, cand_case: CaseSpec, cand_p: ParallelSpec,
              emit_tokens: float, sla_ms: float, output_budget: int,
              max_sequences_per_dp: int, b_vram_max: int,
              static: CandidateCapacity, screening: bool = False,
-             evaluate_step: ScreenStep = CanonicalOriginSpine._evaluate_sla_step) -> SweepRow:
+             evaluate_step: ScreenStep = CanonicalOriginSpine._evaluate_sla_step,
+             admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING) -> SweepRow:
     start = time.monotonic()
     check_active_deadline()
     result = solve_sla_sizing(
@@ -593,7 +609,7 @@ def full_row(parsed: CaseSpec, cand_case: CaseSpec, cand_p: ParallelSpec,
         tokens_per_seq=q_tokens, output_budget=output_budget,
         emitted_tokens_per_seq=emit_tokens,
         max_sequences_per_dp=max_sequences_per_dp,
-        scenarios=BASELINE_SCENARIO, evaluate_step=evaluate_step)
+        scenarios=BASELINE_SCENARIO, evaluate_step=evaluate_step, admission_mode=admission_mode)
     scen = result["scenarios"][0]
     payload = scen.get("feasible_candidate")
     candidate = payload if isinstance(payload, Mapping) else None
@@ -806,6 +822,7 @@ class CandidateTask(TypedDict):
     part: tuple[int, ...]
     common: SweepRow
     probe: SweepProbe
+    admission_mode: SimulationAdmissionMode
 
 
 def evaluate_candidate_worker(task: CandidateTask) -> SweepRow:
@@ -845,7 +862,7 @@ def evaluate_candidate_worker(task: CandidateTask) -> SweepRow:
         q_tokens=probe["q_tokens"], emit_tokens=probe["emit_tokens"],
         sla_ms=probe["sla_ms"], output_budget=probe["output_budget"],
         max_sequences_per_dp=probe["max_sequences_per_dp"],
-        b_vram_max=int(static["b_vram_max_joint"]), static=static)
+        b_vram_max=int(static["b_vram_max_joint"]), static=static, admission_mode=task["admission_mode"])
     return row
 
 

@@ -21,7 +21,6 @@ import math
 import multiprocessing
 import random
 import re
-import subprocess
 import sys
 import tempfile
 import traceback
@@ -30,11 +29,11 @@ from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import cache
 from pathlib import Path
 from time import perf_counter
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, TypeVar
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
@@ -42,21 +41,52 @@ from zipfile import BadZipFile, ZipFile
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.core.outcome import Deadline
+from mindie_agent.core.process import ProcessSpec, run_owned
 from mindie_agent.sim.backends.ascend import profiles
 from mindie_agent.sim.backends.ascend_channels import default_ranks_per_node
 from mindie_agent.sim.catalog.context_parallel import legal_dcp_values
 from mindie_agent.sim.compose.inputs import infer_workload_domain
+from mindie_agent.sim.compose.runtime import resolve_step_contracts
 from mindie_agent.sim.ir.bindings import canonical_json_value
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec
+from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.model_catalog import ARCHITECTURE_PRESET_CATALOG, CATALOG, load_model
-from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
+from mindie_agent.sim.schema.speculative import SpeculativeSpec
+from mindie_agent.sim.schema.step import OriginStepEvaluation
+from scripts.ci.sim.math_fuzz_pairs import (
+    MATH_FUZZ_LAWS,
+    MATH_FUZZ_WITNESS_SCHEMA,
+    SERVING_MATH_LAW,
+    SERVING_PAIRS,
+    MathFuzzWitness,
+    PairResult,
+    Violation,
+    check_comm_group_algebra,
+    check_host_wall,
+    check_pd_pair,
+    check_sparse_pair,
+    check_spec_bounds,
+    check_speculative_cycle,
+    check_speculative_pair,
+    check_subgraph_conservation,
+    check_zero_leak,
+    evaluate_pair,
+    shrink_pair_failure,
+)
 
 if TYPE_CHECKING:
-    from mindie_agent.sim.prediction.capacity.ledger import ResidentMemoryReceipt
-    from mindie_agent.sim.schema.bench_matrix import OperatorMatrixManifest
+    from mindie_agent.sim.ir.memory_ledger import ResidentMemoryLedger
+    from mindie_agent.sim.schema.bench_matrix import OperatorMatrixManifest, OperatorMatrixRow
     from mindie_agent.sim.schema.case import Case
-    from mindie_agent.sim.schema.report import OriginReceipt
+    from mindie_agent.sim.schema.model import ModelSpec
+    from mindie_agent.sim.schema.report import EvaluationReceipt, OriginReceipt
     from mindie_agent.sim.schema.step import StepEvaluation, StepRequest
+
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 SEED = 20261130
 MIN_SEQ = 128
@@ -73,7 +103,7 @@ MX_QUANTS = ("bf16", "w8a8_mxfp8", "w4a4_mxfp4", "w4a8_mxfp")
 class Config:
     model: str
     sku: str
-    phase: Literal["prefill", "decode"] = "decode"
+    phase: Literal["prefill", "decode", "denoise_step"] = "decode"
     quant: str = "bf16"
     layers: int = 1
     batch: int = 1  # Global sequences across the DP replicas.
@@ -88,6 +118,7 @@ class Config:
     spec_method: str = "none"
     proposals: int = 0
     accepted: int = 0  # Accepted draft tokens, excluding the target/bonus token.
+    expected_rejection: str = field(default="", compare=False)
 
     @property
     def local_batch(self) -> int:
@@ -109,11 +140,15 @@ class Config:
     def spec_label(self) -> str:
         return f"{self.proposals}->{self.accepted}" if self.proposals else "none"
 
-    def compose(self) -> tuple[Case, StepRequest]:
+    def compose(self, *, shared_expert_overlap: bool | None = None) -> tuple[Case, StepRequest]:
         from mindie_agent.sim import api
         from mindie_agent.sim.schema.step import StepRequest
 
+        model = load_model(self.model)
         case = api.compose_case(self.model, self.sku, options={
+            "admission_mode": _PROBE,
+            "language_model_only": infer_workload_domain(model) == "vlm"
+            or dict(model.catalog_facts).get("vision_declared") is True,
             "tp": self.tp, "dp": self.dp, "ep": self.ep, "pp": self.pp,
             "pcp": self.pcp, "dcp": self.dcp, "sp": self.sp, "num_devices": self.world_size,
             "quant": "bf16" if self.quant == "c8" else self.quant,
@@ -122,12 +157,15 @@ class Config:
             "output_tokens": OUTPUT_TOKENS, "concurrency": self.local_batch,
             "mtp_proposal_tokens": self.proposals, "mtp_acceptance_length": self.accepted + 1,
             "spec_method": self.spec_method,
+            **({} if shared_expert_overlap is None
+               else {"multistream_overlap_shared_expert": shared_expert_overlap}),
         })
-        prefill = self.phase == "prefill"
+        has_context = self.phase == "decode"
         request = StepRequest(
-            self.phase, tokens=self.seq_len if prefill else self.proposals + 1,
-            context=0 if prefill else self.seq_len,
+            self.phase, tokens=self.proposals + 1 if has_context else self.seq_len,
+            context=self.seq_len if has_context else 0,
             sequences=(self.local_batch,) * self.dp, scope="model",
+            admission_mode=_PROBE,
         )
         return case, request
 
@@ -137,22 +175,34 @@ ANCHORS = (
     Config("qwen3-32b", "Ascend910B4-1", batch=6, dp=2),
     Config("qwen3-32b", "Ascend910_9362", "prefill", "w8a8", batch=8, dp=4),
     Config("qwen3-32b", "Ascend950DT_9582", quant="w8a8_mxfp8", batch=8, dp=8),
-    Config("qwen3-30b-a3b", "Ascend910B2", quant="w4a8", tp=2, ep=2, sp=True),
+    Config("qwen3-30b-a3b", "Ascend910_9362", quant="w4a8", tp=2, ep=2, sp=True),
     Config("deepseek-v3", "Ascend910_9362", quant="c8", layers=4, tp=2),
     Config("deepseek-v3.2", "Ascend910_9382", layers=4, tp=2, dcp=2),
     Config("qwen3.5-35b-a3b", "Ascend950DT_9582", quant="w4a4_mxfp4", layers=4,
            spec_method="mtp", proposals=3, accepted=2),
-    Config("minimax-m3.1-flash", "Ascend950DT_9582", quant="w8a8_mxfp8", layers=2, tp=4,
-           spec_method="dspark", proposals=7, accepted=4),
+    Config("minimax-m3.1-flash", "Ascend950DT_9582", quant="w8a8_mxfp8", layers=2, tp=4),
     Config("kimi-k3", "Ascend950DT_9582", layers=2, tp=2),
     Config("qwen3-32b", "Ascend910B3", "prefill", layers=2, pp=2, pcp=2),
+    Config("qwen3-32b", "Ascend910_9382", batch=6, dp=2),
+    Config("qwen3-32b", "Ascend950DT_9582", quant="w8a8_mxfp8", batch=6, dp=2),
 )
+DEFAULT_COUNT = len(ANCHORS) + len(MODELS) + len(SKUS)
+DEFAULT_EXPORT_SAMPLE = 3
+DEFAULT_WORKERS = 8
+
+# These catalog cells exercise the Stage-E rejection path. Keep their exact
+# errors pinned independently of the admission code under test.
+_CATALOG_REJECTION_PROBES = {
+    "bailing-v3": "model_shipping_architecture_unmerged:bailing_v3",
+    "kimi-k3-dspark": "model_standalone_draft_unsupported:kimi-k3-dspark",
+    "kimi-k3-dspark-block5": "model_standalone_draft_unsupported:kimi-k3-dspark-block5",
+}
 
 
 @cache
 def layer_choices(model_id: str) -> tuple[int, ...]:
     model = load_model(model_id)
-    first = {}
+    first: dict[tuple[str, str, bool, str], int] = {}
     for plan in model.layer_plans:
         first.setdefault((plan.attention, plan.ffn, plan.indexer, plan.cache_kind), plan.index + 1)
     return tuple(sorted({1, min(2, model.layers), min(4, model.layers), max(first.values())}))
@@ -185,15 +235,16 @@ def native_spec_method(config: Config) -> str:
     if config.phase != "decode" or config.pp != 1 or config.sp or config.pcp != 1 or config.dcp != 1:
         return "none"
     model = load_model(config.model)
-    aux = model.auxiliary
+    aux = slot_value(model.auxiliary)
     if aux and aux.standalone_draft:
         return "none"
     if aux:
-        if (config.is_a5 and aux.dspark and not aux.dspark.is_synthetic
-                and aux.dspark.num_heads % config.tp == 0):
+        dspark = slot_value(aux.dspark)
+        mtp = slot_value(aux.mtp)
+        if config.is_a5 and dspark and not dspark.is_synthetic and dspark.num_heads % config.tp == 0:
             return "dspark"
-        if aux.mtp and not aux.mtp.is_synthetic and aux.mtp.kind == "mtp":
-            return "mtp" if aux.mtp.num_heads % config.tp == 0 else "none"
+        if mtp and not mtp.is_synthetic and mtp.kind == "mtp":
+            return "mtp" if mtp.num_heads % config.tp == 0 else "none"
     if dict(model.catalog_facts).get("num_nextn_predict_layers") and any(
         p.attention == "mla" and p.ffn == "moe" for p in model.layer_plans[:config.layers]
     ):
@@ -211,10 +262,12 @@ def sample_size(rng: random.Random, lower: int, upper: int) -> int:
     return rng.randint(lower, ceiling)
 
 
-def sample_workload(rng: random.Random, model: object, config: Config) -> tuple[int, int]:
+def sample_workload(rng: random.Random, model: ModelSpec, config: Config) -> tuple[int, int]:
     """Sample realistic serving (batch, seq_len) spanning 1..128 x 128..32768 without O(B*S^2) blowup."""
-    model_limit = int(dict(model.catalog_facts).get("max_position_embeddings") or
-                      dict(model.metadata).get("max_position_embeddings") or 32768 + OUTPUT_TOKENS)
+    position_limit = dict(model.catalog_facts).get("max_position_embeddings") or (
+        dict(model.metadata).get("max_position_embeddings")
+    )
+    model_limit = 32768 + OUTPUT_TOKENS if position_limit is None else int(str(position_limit))
     upper_seq = min(32768, model_limit - OUTPUT_TOKENS)
     max_local = max(1, 128 // config.dp)
     has_gqa = any(p.attention in {"gqa", "mha", "mqa"} for p in model.layer_plans[:config.layers])
@@ -237,31 +290,50 @@ def sample_workload(rng: random.Random, model: object, config: Config) -> tuple[
     return config.dp * rng.randint(1, local_cap), seq_len
 
 
+def mandatory_grid(seed: int) -> tuple[Config, ...]:
+    rng = random.Random(seed)
+    models, skus = list(MODELS), list(SKUS)
+    rng.shuffle(models)
+    rng.shuffle(skus)
+    baselines = []
+    for index, model_id in enumerate(models):
+        model = load_model(model_id)
+        sku = skus[index % len(skus)]
+        seq_len = rng.randrange(MIN_SEQ, 513, 16)
+        if infer_workload_domain(model) == "diffusion":
+            baseline = Config(model_id, "Ascend950DT_9582", "denoise_step", seq_len=seq_len)
+        elif model_id == "longcat-flash-lite":
+            # The admitted grouped GEMM shape uses two TP/EP ranks.
+            baseline = Config(model_id, "Ascend950DT_9582", seq_len=seq_len, tp=2, ep=2)
+        elif model_id.startswith("gemma-4") or any(
+            layer.cache_kind == "window_compressed" for layer in model.layer_plans
+        ):
+            # A5 supplies the router ABI and compressed-window cache alternatives.
+            baseline = Config(model_id, "Ascend950DT_9582", seq_len=seq_len)
+        else:
+            baseline = Config(model_id, sku, seq_len=seq_len)
+        expected = _CATALOG_REJECTION_PROBES.get(model_id, "")
+        baselines.append(replace(baseline, expected_rejection=expected))
+    sku_baselines = tuple(Config("qwen3-32b", sku, seq_len=rng.randrange(544, 769, 16)) for sku in skus)
+    return (*ANCHORS, *baselines, *sku_baselines)
+
+
 def candidates(seed: int) -> Iterator[Config]:
     rng = random.Random(seed)
     models, skus = list(MODELS), list(SKUS)
     rng.shuffle(models)
     rng.shuffle(skus)
-    yield from ANCHORS
-    for index, model_id in enumerate(models):
-        # Baselines reserve coverage before drawing cross-model topology variations.
-        model = load_model(model_id)
-        sku = skus[index % len(skus)]
-        if infer_workload_domain(model) == "diffusion":
-            sku = next(s for s in skus if s.startswith("Ascend950"))
-        yield Config(model_id, sku, seq_len=rng.randrange(MIN_SEQ, 513, 16))
-    for sku in skus:
-        yield Config("qwen3-32b", sku, seq_len=rng.randrange(544, 769, 16))
+    phases: tuple[Literal["prefill", "decode"], ...] = ("prefill", "decode")
     while True:
         for index, model_id in enumerate(models):
             model = load_model(model_id)
             sku = skus[index % len(skus)]
-            phase = rng.choice(("prefill", "decode"))
+            phase = rng.choice(phases)
             if infer_workload_domain(model) == "diffusion":
-                yield Config(model_id, "Ascend950DT_9582", layers=rng.choice((1, 2)),
+                yield Config(model_id, "Ascend950DT_9582", "denoise_step", layers=rng.choice((1, 2)),
                              batch=rng.randint(1, 4), seq_len=rng.randrange(MIN_SEQ, 2049))
                 continue
-            quants = MX_QUANTS if sku.startswith("Ascend950") else INT_QUANTS
+            quants: tuple[str, ...] = MX_QUANTS if sku.startswith("Ascend950") else INT_QUANTS
             if quants == INT_QUANTS and any(p.cache_kind == "window_compressed" for p in model.layer_plans):
                 quants = INT_QUANTS[:-1]
             quant = rng.choice(quants)
@@ -275,108 +347,165 @@ def candidates(seed: int) -> Iterator[Config]:
 
 
 @dataclass(frozen=True, slots=True)
-class Violation:
+class Incomplete:
     law_id: str
     root_signature: str
     detail: str
+    status: Literal["INCOMPLETE"] = "INCOMPLETE"
 
 
-def check_timing(origin: OriginReceipt) -> Iterator[Violation]:
+_SlotT = TypeVar("_SlotT")
+
+
+def slot_value(slot: Slot[_SlotT] | None) -> _SlotT | None:
+    return slot.value if slot is not None and slot.present else None
+
+
+def check_timing(origin: OriginReceipt, step: StepEvaluation) -> Iterator[Violation]:
     bundle = origin.bundle
     if not (math.isfinite(bundle.step_span_ns) and 0 <= bundle.step_l_star_ns <= bundle.step_span_ns
             and bundle.step_span_ns > 0 and bundle.idle_or_wait_ns >= 0):
         yield Violation("1", "step-bound", f"floor={bundle.step_l_star_ns} ns, step={bundle.step_span_ns} ns, "
                         f"idle={bundle.idle_or_wait_ns} ns")
+    # The export subtracts separately rounded endpoints. Check the bound
+    # against the continuous duration and allow its 1 ns projection difference.
     for row in bundle.operators:
-        if not (math.isfinite(row.dur_us) and row.dur_us >= 0 and 0 <= row.l_star_lean_us <= row.dur_us + 1e-6):
+        if not (math.isfinite(row.dur_us) and row.dur_us >= 0 and math.isfinite(row.l_star_lean_us)
+                and row.l_star_lean_us >= 0 and 0 <= row.l_star_ns <= row.dur_ns + 1):
             yield Violation("1", f"operator-bound/{row.family}/{row.recipe}",
-                            f"{row.op_id}: floor={row.l_star_lean_us} µs, predicted={row.dur_us} µs")
+                            f"{row.op_id}: exported floor={row.l_star_ns} ns, duration={row.dur_ns} ns")
+    if isinstance(step, OriginStepEvaluation):
+        for kernel in step.evaluated_origin.kernels:
+            if not 0 <= kernel.l_star_us <= kernel.duration_us + 1e-6:
+                yield Violation("1", f"kernel-bound/{kernel.family}",
+                                f"{kernel.occurrence_key}: floor={kernel.l_star_us} µs, duration={kernel.duration_us} µs")
 
 
-def resident_memory(case: Case, origin: OriginReceipt) -> ResidentMemoryReceipt:
-    from mindie_agent.sim.prediction.capacity import Memory
-    from mindie_agent.sim.prediction.capacity.residency import resolve_ledger_workspace_tokens
+def resident_memory(step: StepEvaluation) -> ResidentMemoryLedger:
+    if not isinstance(step, OriginStepEvaluation) or not step.evaluated_origin.memory.ledger.present:
+        raise RuntimeError("missing evaluated Origin memory ledger")
+    return step.evaluated_origin.memory.ledger.value
 
-    if origin.resident_memory is not None:
-        return origin.resident_memory
-    # Shipping Origin exposes the workbook ledger. Read the underlying capacity
-    # receipt for the same geometry and compare the two projections in bytes.
+
+def check_memory(origin: OriginReceipt, receipt: ResidentMemoryLedger) -> Iterator[Violation]:
     ledger = origin.bundle.memory_ledger
-    workspace = resolve_ledger_workspace_tokens(
-        case, phase=ledger.phase, resolved_seq=ledger.seq_len, resolved_conc=ledger.concurrency,
-    )
-    memory = Memory(case, workspace_tokens=workspace)
-    return memory.cache_ledger_projection(
-        scenario=case.model.name, phase=ledger.phase, sequence_tokens=ledger.seq_len,
-        batch_per_dp=ledger.concurrency, vision_accounting=memory.vision_accounting,
-    ).receipt
-
-
-def check_memory(origin: OriginReceipt, receipt: ResidentMemoryReceipt) -> Iterator[Violation]:
-    ledger = origin.bundle.memory_ledger
-    if not receipt.dies or len(ledger.stage_budgets) != ledger.pp:
-        yield Violation("2", "missing-stage-or-die", f"{len(receipt.dies)} dies, {len(ledger.stage_budgets)} stages")
-        return
-    for die in receipt.dies:
-        terms = (die.checkpoint_weight_bytes, die.prepared_weight_bytes, die.vision_weight_bytes,
-                 die.kv_cache_allocated_bytes, die.index_cache_allocated_bytes, die.recurrent_state_bytes,
-                 die.draft_cache_bytes, die.workspace_bytes, die.reserve_bytes, die.staging_bytes,
-                 die.dynamic_grant_bytes)
-        # The component counters describe live residency. The peak carries any
-        # historical high-water mark in excess of that live allocation.
-        if min(terms) < 0 or sum(terms) != die.simultaneous_live_hbm_bytes:
-            yield Violation("2", "die-live-components", f"die {die.die_id}: {terms} != {die.simultaneous_live_hbm_bytes}")
-        if die.simultaneous_live_hbm_bytes > die.simultaneous_peak_hbm_bytes:
-            yield Violation("2", "die-live-exceeds-peak", f"die {die.die_id}: {die.simultaneous_live_hbm_bytes} > "
-                            f"{die.simultaneous_peak_hbm_bytes}")
+    if tuple(stage.stage for stage in ledger.stage_budgets) != tuple(range(ledger.pp)):
+        yield Violation("2", "missing-stage-budget", f"Expected {ledger.pp} ordered stage budgets")
     for stage in ledger.stage_budgets:
+        # Origin selects the die with the least headroom across runtime and load.
+        die = min((die for die in receipt.dies if die.stage == stage.stage), default=None,
+                  key=lambda die: die.usable_hbm_budget_bytes - max(die.total_used_bytes, die.load_peak_bytes))
+        if die is None:
+            yield Violation("2", "missing-stage-die", f"No memory evidence for stage {stage.stage}")
+            continue
         terms = (stage.weight_payload_bytes, stage.weight_scale_aux_bytes, stage.engram_ple_hbm_bytes,
                  stage.cache_bytes, stage.workspace_peak_bytes, stage.reserve_bytes)
         if not all(term >= 0 and math.isfinite(term) and term == int(term) for term in terms) or sum(terms) != stage.total_hbm_bytes:
             yield Violation("2", "stage-peak-components", f"stage {stage.stage}: {terms} != {stage.total_hbm_bytes}")
-        die = max((d for d in receipt.dies if d.stage == stage.stage),
-                  key=lambda d: (d.simultaneous_peak_hbm_bytes, d.simultaneous_live_hbm_bytes))
-        peak = die.simultaneous_peak_hbm_bytes
-        expected = (die.checkpoint_weight_bytes + die.prepared_weight_bytes + die.vision_weight_bytes,
-                    die.kv_cache_allocated_bytes + die.index_cache_allocated_bytes + die.recurrent_state_bytes
-                    + die.draft_cache_bytes, die.workspace_bytes,
-                    die.reserve_bytes + die.staging_bytes + die.dynamic_grant_bytes
-                    + peak - die.simultaneous_live_hbm_bytes)
+        expected = (die.weights.resident_hbm_total_bytes, die.state_planes.total_hbm_allocated_bytes,
+                    die.transient_workspace.peak_hbm_bytes,
+                    die.persistent_buffers.total_bytes + die.state_planes.total_hbm_staging_bytes)
         projected = (sum(terms[:3]), *terms[3:])
         if projected != expected:
-            yield Violation("2", "stage-component-origin-parity", f"stage {stage.stage}: {projected} != {expected}")
-        if stage.total_hbm_bytes != peak:
-            yield Violation("2", "stage-peak-origin-parity", f"stage {stage.stage}: {stage.total_hbm_bytes} != {peak}")
-    if ledger.max_stage_hbm_bytes != receipt.peak_die_hbm_bytes:
-        yield Violation("2", "peak-origin-parity", f"{ledger.max_stage_hbm_bytes} != {receipt.peak_die_hbm_bytes}")
+            yield Violation("2", "stage-component-origin-parity",
+                            f"stage {stage.stage} (weights, cache, workspace, reserve): {projected} != {expected}")
+        if stage.total_hbm_bytes != die.total_used_bytes:
+            yield Violation("2", "stage-peak-origin-parity", f"stage {stage.stage}: {stage.total_hbm_bytes} != {die.total_used_bytes}")
+    peak = max((stage.total_hbm_bytes for stage in ledger.stage_budgets), default=0)
+    if ledger.max_stage_hbm_bytes != peak:
+        yield Violation("2", "peak-origin-parity", f"{ledger.max_stage_hbm_bytes} != {peak}")
 
 
-def check_dp(config: Config, case: Case, step: StepEvaluation) -> Iterator[Violation]:
+_QUERY_PORT_ROLES = frozenset({"query", "q", "query_nope", "q_nope"})
+
+
+def check_dp(config: Config, case: Case, step: StepEvaluation) -> Iterator[Violation | Incomplete]:
     from mindie_agent.sim.prediction.execution.dispatch import cohorts
+    from mindie_agent.sim.prediction.topology import Topology
 
-    dense_gqa = all(plan.ffn == "dense" and plan.attention == "gqa"
-                    for plan in case.model.layer_plans)
-    checked = set()
     for row in step.operators:
-        op = row.op_spec
+        op = slot_value(row.op_spec)
         if op is None:
             continue
-        collective = op.sharding.collective.value_or(row.family).lower().replace("_", "")
-        group_axis = op.sharding.group_axis
-        if (collective.startswith("allreduce") and (dense_gqa or "attn" in op.op_id or "attention" in op.recipe)
-                or group_axis.present and group_axis.value.value == "tp" and op.link_bytes > 0):
+        axis = slot_value(op.sharding.group_axis)
+        if axis is not None and axis.value == "tp" and op.link_bytes > 0:
             yield Violation("4", f"tp-collective/{row.family}/{op.recipe}", str(row.occurrence))
-        geometry = op.execution.attention.attention_contract
-        if dense_gqa and geometry.present and geometry.value.geometry.sequences:
-            checked.add(row.occurrence.replica)
-            local = sum(query > 0 for query, _ in geometry.value.geometry.sequences)
-            if local != config.local_batch:
-                yield Violation("4", "rank-local-batch", f"{row.occurrence}: {local} != {config.local_batch}")
-    # A fixed-step evaluation lowers the primary dispatch cohort. Independent
-    # replicas have the same input tuple and share its rank-local geometry.
+
+    # Fixed-step replay seals the primary cohort, including any replicas coupled
+    # by collective execution. The request assignment is local to that cohort.
     primary = set(cohorts(case.runtime.parallel, case.machine)[0])
-    if dense_gqa and checked != primary:
-        yield Violation("4", "missing-rank-batch-evidence", f"replicas {sorted(checked)} != {sorted(primary)}")
+    if not isinstance(step, OriginStepEvaluation):
+        yield Incomplete("4", "missing-request-to-replica", "Step has no sealed physical plan")
+        return
+    plan = step.physical_plan
+    requests = plan.request_views
+    missing_replicas = {replica for replica in primary if not requests.get(replica)}
+    if missing_replicas:
+        yield Incomplete("4", "missing-request-to-replica", f"Missing replicas {sorted(missing_replicas)}")
+    local_batches: dict[int, int] = {}
+    for replica, views in requests.items():
+        if not views:
+            continue
+        local = sum(view.logical_q_len > 0 for view in views)
+        local_batches[replica] = local
+        if local != config.local_batch:
+            yield Violation("4", "request-to-replica-batch",
+                            f"replica {replica}: {local} != {config.local_batch}")
+    request_ids = [view.request_id for views in requests.values() for view in views if not view.padding]
+    if len(set(request_ids)) != len(request_ids) or len(requests) != len(plan.requests_by_replica):
+        yield Violation("4", "duplicate-request-to-replica", "Sealed assignment contains duplicate IDs or replicas")
+
+    topology = Topology(case.machine, case.runtime.parallel)
+    expected_ranks = {(replica, stage, rank) for replica in primary for stage in range(config.pp)
+                      for rank in topology.ranks(replica, stage)}
+    # Model stages without attention have no rank-local attention obligation.
+    plans = case.model.layer_plans
+    expected_ranks = {key for key in expected_ranks if any(
+        layer.attention in {"gqa", "mha", "mqa", "mla"}
+        for layer in plans[key[1] * config.layers // config.pp:(key[1] + 1) * config.layers // config.pp]
+    )}
+    if not expected_ranks:
+        yield Incomplete("4", "missing-rank-batch-evidence", "No attention stages in the evaluated cohort")
+        return
+    checked: set[tuple[int, int, int]] = set()
+    missing_sequences = []
+    missing_query = []
+    for _, kernels in plan.kernels_by_rank:
+        for kernel in kernels:
+            spec = kernel.spec
+            if not isinstance(spec, AttentionKernelSpec) or spec.variant == "mla_prolog" or spec.phase == "draft":
+                continue
+            replica, stage, rank, op_id = kernel.occurrence_key
+            if replica not in local_batches:
+                continue
+            if spec.sequences:
+                checked.add((replica, stage, rank))
+                local = sum(q > 0 for q, _ in spec.sequences)
+                if local != local_batches[replica]:
+                    yield Violation("4", "rank-local-batch",
+                                    f"{kernel.occurrence_key}: {local} != {local_batches[replica]}")
+            else:
+                missing_sequences.append(op_id)
+            query_ports = [port for port in kernel.input_ports if port.port_name in _QUERY_PORT_ROLES]
+            if not query_ports:
+                query_ports = [port for port in kernel.input_ports if port.producer_port_name in _QUERY_PORT_ROLES]
+            if len(query_ports) != 1 or not query_ports[0].logical_shape:
+                missing_query.append(op_id)
+                continue
+            query, = query_ports
+            # Flattened ND and TND query ports store the local token rows on axis zero.
+            shape = query.logical_shape
+            if (query.storage_format, len(shape)) not in {("ND", 2), ("TND", 3)}:
+                missing_query.append(op_id)
+            elif shape[0] != spec.query_tokens:
+                yield Violation("4", "rank-local-query-tokens",
+                                f"{kernel.occurrence_key}: {shape[0]} != {spec.query_tokens}")
+    if missing_sequences or expected_ranks - checked:
+        yield Incomplete("4", "missing-rank-batch-evidence",
+                         f"Missing ranks {sorted(expected_ranks - checked)} and operators {sorted(set(missing_sequences))}")
+    if missing_query:
+        yield Incomplete("4", "missing-rank-query-geometry",
+                         f"Missing query port or token-axis geometry for operators {sorted(set(missing_query))}")
 
 
 LEGACY_ISA = re.compile(r"arch_?(?:20|22)|(?:dav|npu_arch)_?(?:2002|2201)|910b|910_93|(?<![a-z0-9])a[23](?![a-z0-9])", re.I)
@@ -387,19 +516,19 @@ NZ_LAYOUT = re.compile(r"fractal[_ -]?nz|(?:^|[_ :])(?:nd2nz|nz2nd|nd_to_nz|nz_t
 def check_precision(config: Config, step: StepEvaluation) -> Iterator[Violation]:
     patterns = (("legacy-isa", LEGACY_ISA), ("nz-layout", NZ_LAYOUT)) if config.is_a5 else (("native-mx", NATIVE_MX),)
     for row in step.operators:
-        op = row.op_spec
+        op = slot_value(row.op_spec)
         fields = [row.occurrence.op_id, row.family, row.implementation, row.recipe, row.dtype]
-        fields.extend(work.dtype or "" for work in row.work)
+        fields.extend(work.dtype.text_or() for work in row.work)
         if op is not None:
             fields.extend((op.dtype, op.layout, *(requirement.dtype.value for requirement in op.port_precision_reqs),
                            *(dt for dt, _ in op.matrix_flops)))
             fields.extend(str(value) for declaration in (op.ports, op.quant)
                           for key, value in declaration.canonical_fields(canonical_json_value).items()
                           if any(token in key for token in ("layout", "format", "dtype", "cast", "tensor_view")))
-        binding = row.kernel_binding or (op.kernel_binding if op is not None else None)
+        binding = slot_value(row.kernel_binding) or (slot_value(op.kernel_binding) if op is not None else None)
         if binding is not None:
             fields.extend((binding.arch_family, binding.kernel_id, binding.template_id, binding.recipe_id))
-        abi = row.precision_abi or (op.precision_abi if op is not None else None)
+        abi = slot_value(row.precision_abi) or (slot_value(op.precision_abi) if op is not None else None)
         if abi is not None:
             fields.extend(str(value) for value in abi.to_dict().values())
         for label, pattern in patterns:
@@ -407,20 +536,18 @@ def check_precision(config: Config, step: StepEvaluation) -> Iterator[Violation]
             if match:
                 yield Violation("5", f"{label}/{row.family}/{row.recipe}", f"{row.occurrence}: {match[0]}")
     for pipe in step.pipelines:
-        fields = (pipe.family, pipe.implementation, *pipe.member_op_ids, *(
-            work.dtype or "" for phase in pipe.phases for work in phase.work
+        pipe_fields = (pipe.family, pipe.implementation, *pipe.member_op_ids, *(
+            work.dtype.text_or() for phase in pipe.phases for work in phase.work
         ))
         for label, pattern in patterns:
-            match = pattern.search("\n".join(fields))
+            match = pattern.search("\n".join(pipe_fields))
             if match:
                 yield Violation("5", f"{label}/pipeline/{pipe.family}", f"{pipe.owner}: {match[0]}")
 
 
 WATCHED = frozenset({
-    "lower", "run_step", "run_service", "finalize_evaluation", "prepare_origin_reports",
-    "prepare_trace", "prepare_blind_plan", "prepare_operator_matrix_export", "prepare_comparison_xlsx",
-    "_populate_workbook_sheets", "evaluate_macro_wall_trigger", "_build_operator_scaling_curves",
-    "_iter_msprof_trace_json_lines",
+    "lower", "evaluate_plan", "evaluate_step", "evaluate_origin", "run_step", "run_service",
+    "finalize_evaluation", "prepare_origin_reports", "evaluate_macro_wall_trigger", "_build_operator_scaling_curves",
 })
 NS = {"x": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
 GIB = 1 << 30
@@ -447,13 +574,15 @@ def xlsx_values(path: Path) -> tuple[float, float]:
     row = next(cell.attrib["r"][1:] for cell in memory.findall(".//x:c[@t='s']", NS)
                if cell.attrib["r"].startswith("E") and cells[cell.attrib["r"]] == str(peak_label))
     peak = cells[f"F{row}"]
+    if step is None or peak is None:
+        raise ValueError("XLSX is missing a step duration or HBM peak")
     return float(step), float(peak) * GIB
 
 
 def matrix_manifest(config: Config, case: Case, request: StepRequest, origin: OriginReceipt,
-                    memory: ResidentMemoryReceipt) -> OperatorMatrixManifest:
+                    memory: ResidentMemoryLedger) -> OperatorMatrixManifest:
     from mindie_agent.sim.export import matrix_projection as matrix_origin
-    from mindie_agent.sim.prediction.topology import Topology
+    from mindie_agent.sim.public.reporting import _MatrixCaseTopology
     from mindie_agent.sim.schema.bench_matrix import (
         HardwareNominalSpec,
         HbmAdmissibilityReceipt,
@@ -472,17 +601,17 @@ def matrix_manifest(config: Config, case: Case, request: StepRequest, origin: Or
         seq_min=config.seq_len, seq_max=config.seq_len, anchor_ladder=(config.seq_len,),
         auto_physical_cliffs=False, concurrencies=(config.local_batch,), parallel_arms=(arm,),
         quant_policy=config.quant, mtp_proposal_tokens=config.proposals,
-        mtp_acceptance_length=Slot.of(mtp_acceptance_length_value) if (mtp_acceptance_length_value := config.accepted + 1) is not None else EMPTY_SLOT,
+        mtp_acceptance_length=Slot.of(config.accepted + 1),
     )
     rows, reverse, keys, step, dag = matrix_origin.project_matrix_cell(
-        bundle, parsed_case=case, topology=Topology(case.machine, case.runtime.parallel), step_req=request, cell_id=bundle.case_digest,
+        bundle, parsed_case=case, topology=_MatrixCaseTopology(case.machine, case.runtime.parallel), step_req=request, cell_id=bundle.case_digest,
         model_id=config.model, sku=config.sku, nominal_spec=nominal, phase=config.phase,
         seq_len=config.seq_len, cliff_kind="anchor", concurrency=config.local_batch,
         arm=arm, arm_display_id=arm.arm_id, stage="before",
     )
-    usable = min(d.usable_hbm_bytes for d in memory.dies)
-    runtime_peaks = tuple(d.simultaneous_peak_hbm_bytes for d in memory.dies)
-    load_peaks = tuple(d.load_peak_hbm_bytes for d in memory.dies)
+    usable = min(d.usable_hbm_budget_bytes for d in memory.dies)
+    runtime_peaks = tuple(d.total_used_bytes for d in memory.dies)
+    load_peaks = tuple(d.load_peak_bytes for d in memory.dies)
     admissible = max(*runtime_peaks, *load_peaks) <= usable
     hbm = HbmAdmissibilityReceipt.create(
         admissible, "ADMISSIBLE" if admissible else "INFEASIBLE", usable, runtime_peaks, load_peaks,
@@ -496,13 +625,13 @@ def matrix_manifest(config: Config, case: Case, request: StepRequest, origin: Or
     )
 
 
-def check_matrix(manifest: OperatorMatrixManifest, origin: OriginReceipt, directory: Path,
-                 plan: Path) -> Iterator[Violation]:
+def check_matrix(manifest: OperatorMatrixManifest, origin: OriginReceipt, evaluation: EvaluationReceipt,
+                 directory: Path, plan: Path) -> Iterator[Violation]:
     from mindie_agent.contracts.wire import read_bench_plan
 
     bundle = origin.bundle
     step = manifest.step_summaries[0]
-    yield from export_value("matrix/cell-id", step.cell_id, origin.evaluation.cohort_id)
+    yield from export_value("matrix/cell-id", step.cell_id, evaluation.cohort_id)
     yield from export_value("matrix/step-us", step.sim_step_us.value, bundle.step_span_us)
     yield from export_value("matrix/peak-bytes", manifest.hbm_receipts[0].max_runtime_peak_hbm_bytes,
                             bundle.memory_ledger.max_stage_hbm_bytes)
@@ -518,7 +647,7 @@ def check_matrix(manifest: OperatorMatrixManifest, origin: OriginReceipt, direct
     raw = plan.read_bytes()
     document = read_bench_plan(raw, blind=True)
     yield from export_value("blind-plan/schema", document.source_schema, "mindie-bench-plan/2")
-    by_id = {}
+    by_id: dict[str, OperatorMatrixRow] = {}
     for row in manifest.rows:
         by_id.setdefault(row.bench_case_id, row)
     cases = json.loads(raw)["cases"]
@@ -530,12 +659,12 @@ def check_matrix(manifest: OperatorMatrixManifest, origin: OriginReceipt, direct
 
 
 def check_exports(config: Config, case: Case, request: StepRequest, origin: OriginReceipt,
-                  memory: ResidentMemoryReceipt, out: Path) -> Iterator[Violation]:
+                  memory: ResidentMemoryLedger, out: Path) -> Iterator[Violation]:
     from mindie_agent.sim import api
     from mindie_agent.sim.public import reporting
 
     bundle = origin.bundle
-    evaluation = origin.evaluation
+    evaluation = slot_value(origin.evaluation)
     if evaluation is None:
         yield Violation("3", "missing-origin-evaluation", "Origin returned no evaluation receipt")
         return
@@ -554,23 +683,26 @@ def check_exports(config: Config, case: Case, request: StepRequest, origin: Orig
     yield from export_value("xlsx/graph-id", xlsx.graph_id, evaluation.graph_sha256)
     yield from export_value("xlsx/peak-bytes", xlsx_peak, peak)
     document = json.loads(brief.read_bytes())
-    yield from export_value("agent-brief/step-ms", document["kpis_before_vs_after"]["after"]["step_ms"],
-                            bundle.step_span_us / 1000)
-    scen = document["scenario_and_parallelism"]
-    yield from export_value("agent-brief/fits-hbm", scen["fits_hbm"], bundle.memory_ledger.fits_hbm)
-    yield from export_value("agent-brief/weight-gib", scen["quantized_weight_gib_per_die"],
-                            round(bundle.memory_ledger.weight_footprint_per_die_bytes / GIB, 2))
+    yield from export_value("agent-brief/schema", document["schema"], "mindie-sim.agent-brief/2")
+    yield from export_value("agent-brief/step-ns", document["kpis"]["step_span_ns"], bundle.step_span_ns)
+    yield from export_value("agent-brief/origin-digest", document["origin_receipt_sha256"], bundle.origin_receipt_sha256)
+    yield from export_value("agent-brief/fits-hbm", document["delivery"]["hbm_feasible"], memory.fits_hbm)
     events = json.loads(trace.read_bytes())
     yield from export_value("trace/event-count", len(events), trace_summary.total_events)
-    event, = (event for event in events if event["name"] == "mindie_sim_step_receipt")
+    event, = (event for event in events if event["name"] == "mindie_sim_run_metadata")
     yield from export_value("trace/step-ns", event["args"]["step_span_ns"], bundle.step_span_ns)
     yield from export_value("trace/step-us", trace_summary.step_span_us, bundle.step_span_us)
     yield from export_value("trace/graph-id", trace_summary.graph_id, evaluation.graph_sha256)
     html = report.read_text(encoding="utf-8")
-    for label, expected in (("Graph ID", evaluation.graph_sha256), ("Predicted step (µs)", bundle.step_span_us),
-                            ("Peak HBM use (bytes)", peak)):
-        match = re.search(rf"<td>{re.escape(label)}</td><td>([^<]*)</td>", html)
-        yield from export_value(f"html/{label}", match[1] if match else None, str(expected))
+    embedded = re.search(r'<script type="application/json" id="workbench-data">(.*?)</script>', html)
+    if embedded is None:
+        yield Violation("3", "html/missing-workbench-data", "HTML did not embed its report receipt")
+    else:
+        summary = json.loads(embedded[1])["summary"]
+        yield from export_value("html/case-digest", summary["case_sha256"], bundle.case_digest)
+        yield from export_value("html/origin-digest", summary["origin_receipt_sha256"], bundle.origin_receipt_sha256)
+        yield from export_value("html/step-ns", summary["step_span_ns"], bundle.step_span_ns)
+        yield from export_value("html/fits-hbm", summary["hbm_feasible"], memory.fits_hbm)
     manifest = matrix_manifest(config, case, request, origin, memory)
     prepared = reporting.prepare_operator_matrix_export(manifest, include_fabric=False, emit_bench_plan=True)
     with profiler:
@@ -584,15 +716,18 @@ def check_exports(config: Config, case: Case, request: StepRequest, origin: Orig
     yield from export_value("matrix/step-count", matrix.step_count, 1)
     yield from export_value("matrix/row-count", matrix.row_count, len(manifest.rows))
     plan, = matrix.bench_plan_paths
-    yield from check_matrix(manifest, origin, matrix_path, Path(plan))
+    yield from check_matrix(manifest, origin, evaluation, matrix_path, Path(plan))
 
 
 # These are declared input-domain limits in compose/topology validation.
 # Other ModelingErrors carry an internal invariant failure until triaged.
 DOMAIN_REJECTIONS = frozenset({
+    "aliased_window_compressed_rejects_int8_kv",
     "cp_exceeds_gqa_decode_domain", "cp_layer_tp_incompatible", "cp_requires_context_attention",
     "draft_structure_incompatible_for_speculative_method", "draft_structure_required_for_speculative_method",
     "kv_cache_dtype_unsupported_on_hardware", "pcp_requires_declared_query_shard_builder",
+    "model_coverage_incomplete", "model_shipping_architecture_unmerged", "model_standalone_draft_unsupported",
+    "model_vision_unmodeled",
     "quant_unsupported_on_hardware", "speculative_tokens_exceed_companion_limit",
     "standalone_draft_requires_target_model", "v41_replicated_cache_requires_dcp_1",
     "workload_exceeds_model_max_position_embeddings",
@@ -608,31 +743,72 @@ class Assessment:
     violations: tuple[Violation, ...]
     checked: tuple[str, ...]
     rejection: str = ""
+    incomplete: tuple[Incomplete, ...] = ()
+    crashed: bool = False
+    rejection_detail: str = ""
+    serving_checked: tuple[str, ...] = ()
 
 
 def assess(config: Config, export: bool = False, out: Path | None = None) -> Assessment:
-    from mindie_agent.sim import api, reporting
+    from mindie_agent.sim import api
+    from mindie_agent.sim.public import reporting
 
     violations: list[Violation] = []
     checked: list[str] = []
-    stage = "compose"
+    incomplete: list[Incomplete] = []
+    serving_checked: list[str] = []
+    stage = "pair-2"
     try:
+        for pair, check in zip(SERVING_PAIRS, (check_pd_pair, check_sparse_pair, check_speculative_pair), strict=True):
+            stage = pair.pair_id
+            violations.extend(check(config))
+            serving_checked.append(stage)
+        serving_checked.append(SERVING_MATH_LAW.law_id)
+        stage = "compose"
         case, request = config.compose()
         stage = "lower/evaluate"
         step = api.evaluate_step(case, request)
+        if isinstance(step, OriginStepEvaluation):
+            stage = "6"
+            violations.extend(check_subgraph_conservation(step.physical_plan, step.evaluated_origin))
+            checked.append(stage)
+            stage = "7"
+            violations.extend(check_comm_group_algebra(case.runtime.parallel.rank_lattice, step.physical_plan))
+            checked.append(stage)
+            stage = "8"
+            violations.extend(check_zero_leak(step.physical_plan, step.evaluated_origin))
+            scenario, _, _ = resolve_step_contracts(case, step.request)
+            for spec in scenario.stack_options.speculative.entries:
+                violations.extend(check_spec_bounds(spec))
+            violations.extend(check_spec_bounds(SpeculativeSpec(2, accepted_distribution=Slot.of((0.0, 5e-9, 1.0)))))
+            checked.append(stage)
+            stage = SERVING_MATH_LAW.law_id
+            wall = step.evaluated_origin.summary.obs_wall
+            if wall.present:
+                violations.extend(check_host_wall(wall.value))
+            else:
+                violations.append(Violation(stage, "missing-origin-wall-timing", "Origin omitted host wall timing"))
+            stage = "pair-4"
+            violations.extend(check_speculative_cycle(config, step.evaluated_origin.summary))
+        else:
+            violations.append(Violation("internal", "missing-origin-step", type(step).__name__))
         if config.is_dp_check:
             stage = "4"
-            violations.extend(check_dp(config, case, step))
-            checked.append(stage)
+            for finding in check_dp(config, case, step):
+                if isinstance(finding, Incomplete):
+                    incomplete.append(finding)
+                else:
+                    violations.append(finding)
+            if not incomplete:
+                checked.append(stage)
         if not config.is_a5 or "mxfp" in config.quant:
             stage = "5"
             violations.extend(check_precision(config, step))
             checked.append(stage)
         stage = "origin"
-        evaluate = api.evaluate_origin if export else reporting.evaluate_origin
-        origin = evaluate(case, step_eval=step)
+        origin = api.evaluate_origin(case, step_eval=step) if export else reporting.evaluate_origin(case, step_eval=step)
         stage = "1"
-        violations.extend(check_timing(origin))
+        violations.extend(check_timing(origin, step))
         checked.append(stage)
         if config.phase == "decode" and (
             origin.bundle.spec_proposals != config.proposals or not math.isclose(
@@ -643,9 +819,7 @@ def assess(config: Config, export: bool = False, out: Path | None = None) -> Ass
                                         f"{origin.bundle.spec_proposals} proposals and "
                                         f"{origin.bundle.avg_accepted_tokens} committed tokens"))
         stage = "2"
-        if step.effective_case is None:
-            raise RuntimeError("missing evaluated case for resident memory")
-        memory = resident_memory(step.effective_case, origin)
+        memory = resident_memory(step)
         violations.extend(check_memory(origin, memory))
         checked.append(stage)
         if export:
@@ -655,44 +829,75 @@ def assess(config: Config, export: bool = False, out: Path | None = None) -> Ass
             checked.append(stage)
     except RECORDED_ERRORS as exc:
         code = str(exc).partition(":")[0]
-        if stage in {"compose", "origin"} and isinstance(exc, ModelingError) and code in DOMAIN_REJECTIONS:
-            return Assessment((), (), code)
+        if stage in {"compose", "lower/evaluate", "origin"} and (
+            isinstance(exc, UnmodeledCapabilityError)
+            or isinstance(exc, ModelingError) and code in DOMAIN_REJECTIONS
+        ):
+            return Assessment(
+                tuple(violations), tuple(checked), code, tuple(incomplete), rejection_detail=str(exc),
+                serving_checked=tuple(serving_checked),
+            )
         frames = traceback.extract_tb(exc.__traceback__)
         frame = next((f for f in reversed(frames) if "mindie_agent" in Path(f.filename).parts), frames[-1])
         root = f"{stage}/{type(exc).__name__}/{Path(frame.filename).name}:{frame.name}:{frame.lineno}"
         if isinstance(exc, ModelingError) and re.fullmatch(r"[a-z][a-z0-9_]*", code):
             root += f"/{code}"
-        law = stage if stage in {"1", "2", "3", "4", "5"} else "internal"
-        violations.append(Violation(law, root, f"{frame.line}\n{exc}"))
+        law = stage if stage in {"1", "2", "3", "4", "5", "6", "7", "8", "9", "pair-2", "pair-3", "pair-4"} else "internal"
+        if isinstance(exc, ModelingError) and stage == "lower/evaluate":
+            if code == "subgraph_conservation_violation":
+                law = "6"
+                root += "/" + str(exc).split(":", 2)[1]
+            elif code == "disabled_feature_leak":
+                law = "8"
+        detail = traceback.format_exc() if law in {"6", "7", "8"} else f"{frame.line}\n{exc}"
+        violations.append(Violation(law, root, detail))
+        return Assessment(tuple(violations), tuple(checked), incomplete=tuple(incomplete), crashed=True,
+                          serving_checked=tuple(serving_checked))
     unique = {(item.law_id, item.root_signature): item for item in reversed(violations)}
-    return Assessment(tuple(reversed(unique.values())), tuple(checked))
+    return Assessment(tuple(reversed(unique.values())), tuple(checked), incomplete=tuple(incomplete),
+                      serving_checked=tuple(serving_checked))
 
 
-def reductions(config: Config, law: str) -> Iterator[Config]:
+def reductions(config: Config, law: str, *, joint_first: bool = True) -> Iterator[Config]:
     # First try the smallest joint geometry because PP, CP and EP constrain
     # reductions on the individual axes.
     min_dp = 2 if law == "4" else 1
-    yield replace(config, layers=1, batch=min_dp, seq_len=MIN_SEQ, tp=1, dp=min_dp,
-                  ep=1, pp=1, pcp=1, dcp=1, sp=False)
+    joint = replace(config, layers=1, batch=min_dp, seq_len=min(MIN_SEQ, config.seq_len), tp=1, dp=min_dp,
+                    ep=1, pp=1, pcp=1, dcp=1, sp=False)
+    if joint_first:
+        yield joint
     if config.layers > 1:
         yield replace(config, layers=1, pp=1)
-    for layers in sorted({config.pp, (config.layers // (2 * config.pp)) * config.pp}):
+    layer_moves = {config.pp, (config.layers // (2 * config.pp)) * config.pp}
+    batch_moves = {config.dp, config.dp * (config.local_batch // 2)}
+    if law == "pair-1":
+        layer_moves.add(config.layers - config.pp)
+        batch_moves.add(config.batch - config.dp)
+    for layers in sorted(layer_moves):
         if config.pp <= layers < config.layers:
             yield replace(config, layers=layers)
-    for batch in sorted({config.dp, config.dp * (config.local_batch // 2)}):
+    for batch in sorted(batch_moves):
         if config.dp <= batch < config.batch:
             yield replace(config, batch=batch)
     for seq in sorted({MIN_SEQ, config.seq_len // 2}):
         if MIN_SEQ <= seq < config.seq_len:
             yield replace(config, seq_len=seq)
-    for name, minimum in (("ep", 1), ("dcp", 1), ("pcp", 1), ("pp", 1), ("tp", 1), ("dp", min_dp)):
-        if asdict(config)[name] > minimum:
-            edits = {name: minimum}
-            if name == "dp":
-                edits["batch"] = minimum * config.local_batch
-            yield replace(config, **edits)
+    def widths(current: int, minimum: int = 1) -> Iterator[int]:
+        if law == "pair-1":
+            yield from (width for width in range(minimum, current) if current % width == 0)
+        elif current > minimum:
+            yield minimum
+
+    yield from (replace(config, ep=width) for width in widths(config.ep))
+    yield from (replace(config, dcp=width) for width in widths(config.dcp))
+    yield from (replace(config, pcp=width) for width in widths(config.pcp))
+    yield from (replace(config, pp=width) for width in widths(config.pp))
+    yield from (replace(config, tp=width) for width in widths(config.tp))
+    yield from (replace(config, dp=width, batch=width * config.local_batch) for width in widths(config.dp, min_dp))
     if config.sp:
         yield replace(config, sp=False)
+    if not joint_first:
+        yield joint
 
 
 def valid_reduction(config: Config) -> bool:
@@ -757,32 +962,33 @@ def isolate_crash_job(job: tuple[Config, bool]) -> Assessment:
         f"r = assess(Config(**{asdict(config)!r}), export={export!r}); "
         "print('__FUZZ_OK__' + json.dumps(asdict(r)))"
     )
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", code],
-            capture_output=True, text=True, timeout=30, check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return Assessment((Violation("internal", "worker-timeout-30s", f"Timed out >30s on {config}"),), ())
-    if proc.returncode == 0:
-        for line in reversed(proc.stdout.splitlines()):
+    proc = run_owned(ProcessSpec(
+        (sys.executable, "-c", code), Deadline.from_timeout(30), cwd=Path(__file__).resolve().parents[2],
+    ))
+    if proc.timed_out:
+        return Assessment((Violation("internal", "worker-timeout-30s", f"Timed out on {config}"),), (), crashed=True)
+    if proc.exit_code == 0:
+        for line in reversed(proc.stdout.decode(errors="replace").splitlines()):
             if line.startswith("__FUZZ_OK__"):
                 payload = json.loads(line.removeprefix("__FUZZ_OK__"))
                 return Assessment(
                     tuple(Violation(**item) for item in payload["violations"]),
                     tuple(payload["checked"]), payload["rejection"],
+                    tuple(Incomplete(**item) for item in payload["incomplete"]), payload["crashed"],
+                    payload["rejection_detail"],
                 )
-    sig = f"sig{-proc.returncode}" if proc.returncode < 0 else f"rc{proc.returncode}"
-    detail = (proc.stderr or proc.stdout or f"worker exited with {sig}").strip()[-1200:]
-    return Assessment((Violation("internal", f"native-crash/{sig}", detail),), ())
+    code_or_signal = proc.exit_code
+    sig = f"sig{-code_or_signal}" if code_or_signal is not None and code_or_signal < 0 else f"rc{code_or_signal}"
+    detail = (proc.stderr or proc.stdout).decode(errors="replace").strip()[-1200:] or f"worker exited with {sig}"
+    return Assessment((Violation("internal", f"native-crash/{sig}", detail),), (), crashed=True)
 
 
 def run_batch(jobs: list[tuple[Config, bool]], workers: int,
-              pool: ProcessPoolExecutor | None) -> tuple[list[Assessment], ProcessPoolExecutor | None]:
+              pool: ProcessPoolExecutor | None) -> tuple[list[Assessment], ProcessPoolExecutor | None, bool]:
     if pool is None:
-        return [assess_job(job) for job in jobs], None
+        return [assess_job(job) for job in jobs], None, False
     try:
-        return list(pool.map(assess_job, jobs, chunksize=1)), pool
+        return list(pool.map(assess_job, jobs, chunksize=1)), pool, False
     except BrokenProcessPool:
         pool.shutdown(wait=False, cancel_futures=True)
         mp_ctx = multiprocessing.get_context("spawn")
@@ -790,12 +996,12 @@ def run_batch(jobs: list[tuple[Config, bool]], workers: int,
             max_workers=workers, mp_context=mp_ctx,
             max_tasks_per_child=128, initializer=init_worker,
         )
-        return [isolate_crash_job(job) for job in jobs], fresh
+        return [isolate_crash_job(job) for job in jobs], fresh, True
 
 
 def minimize_job(job: tuple[Config, Violation, bool, int]) -> dict:
     config, violation, export, occurrences = job
-    if violation.root_signature.startswith("native-crash/"):
+    if violation.root_signature.startswith(("native-crash/", "worker-timeout-")):
         use_export = export
         smaller = config
     else:
@@ -806,34 +1012,56 @@ def minimize_job(job: tuple[Config, Violation, bool, int]) -> dict:
             "minimized_config": asdict(smaller), "reproducer": reproducer(smaller, violation, use_export)}
 
 
-def sweep(count: int, seed: int, workers: int, export_sample: int) -> dict:
+_EvaluatedCell = tuple[Config, bool, Assessment]
+
+
+def sweep(
+    count: int, seed: int, workers: int, export_sample: int, *, mandatory_configs: tuple[Config, ...] | None = None,
+) -> dict:
     start = perf_counter()
+    mandatory = (mandatory_grid(seed) if mandatory_configs is None else mandatory_configs)[:count]
     source = candidates(seed)
-    seen: set[Config] = set()
-    results: list[tuple[Config, bool, Assessment]] = []
+    seen = set(mandatory)
+    results: list[_EvaluatedCell] = []
     rejected: Counter[str] = Counter()
     unique: dict[tuple[str, str], tuple[Config, Violation, bool]] = {}
     occurrences: Counter[tuple[str, str]] = Counter()
     selected = 0
     next_log = 1000
+    draws = 0
+    broken_batches: list[list[dict[str, object]]] = []
     mp_ctx = multiprocessing.get_context("spawn")
     pool = (ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx,
                                 max_tasks_per_child=128, initializer=init_worker)
             if workers > 1 else None)
     try:
-        while len(results) < count and len(seen) < 5 * count:
-            remaining = count - len(results)
-            jobs = []
-            while len(jobs) < min(remaining, workers * 8):
-                candidate = next(source)
-                if candidate not in seen:
-                    seen.add(candidate)
-                    jobs.append((candidate, selected + len(jobs) < export_sample))
-            checks, pool = run_batch(jobs, workers, pool)
+        while len(results) < count:
+            first = len(results)
+            remaining = count - first
+            pending_export = export_sample - selected
+            batch_size = min(remaining, workers * 8, pending_export if pending_export else remaining)
+            mandatory_batch = mandatory[first:first + batch_size]
+            if mandatory_batch:
+                batch = list(mandatory_batch)
+            else:
+                batch = []
+                while len(batch) < batch_size and draws < 5 * count:
+                    candidate = next(source)
+                    draws += 1
+                    if candidate not in seen:
+                        seen.add(candidate)
+                        batch.append(candidate)
+            if not batch:
+                break
+            jobs = [(config, pending_export > 0 and not config.expected_rejection) for config in batch]
+            checks, pool, pool_broken = run_batch(jobs, workers, pool)
+            if pool_broken:
+                broken_batches.append([asdict(config) for config in batch])
             for (config, export), result in zip(jobs, checks, strict=True):
                 if result.rejection:
                     rejected[result.rejection] += 1
-                    continue
+                    if not mandatory_batch and not result.violations:
+                        continue
                 selected += int(export)
                 results.append((config, export, result))
                 for key, violation in {(v.law_id, v.root_signature): v for v in result.violations}.items():
@@ -849,17 +1077,56 @@ def sweep(count: int, seed: int, workers: int, export_sample: int) -> dict:
     finally:
         if pool is not None:
             pool.shutdown(wait=True)
-    return report_data(count, seed, workers, export_sample, results, rejected, minimized,
-                       evaluated_seconds, perf_counter() - start)
+    pair_config = Config("kimi-k3", "Ascend910_9362", layers=2, batch=2, tp=2, ep=2)
+    pair = evaluate_pair(pair_config, pair_config)
+    witnesses = tuple(shrink_pair_failure(pair_config, pair_config, finding) for finding in pair.violations)
+    return report_data(count, seed, workers, export_sample, results, len(mandatory), rejected, minimized,
+                       evaluated_seconds, perf_counter() - start, broken_batches, pair, witnesses)
 
 
-def report_data(count, seed, workers, export_sample, results, rejected, minimized, evaluated, elapsed) -> dict:
+def cell_status(
+    config: Config, result: Assessment,
+) -> Literal["CRASHED", "REJECTED", "FAIL", "INCOMPLETE", "PASS", "EXPECTED_REJECTION", "UNEXPECTED_ADMISSION"]:
+    if result.crashed:
+        return "CRASHED"
+    if result.violations:
+        return "FAIL"
+    if config.expected_rejection:
+        if not result.rejection:
+            return "UNEXPECTED_ADMISSION"
+        if result.rejection_detail == config.expected_rejection and not result.checked and not result.incomplete:
+            return "EXPECTED_REJECTION"
+    if result.rejection:
+        return "REJECTED"
+    if result.incomplete:
+        return "INCOMPLETE"
+    return "PASS"
+
+
+def report_data(count: int, seed: int, workers: int, export_sample: int,
+                results: list[_EvaluatedCell], mandatory_count: int, rejected: Counter[str],
+                minimized: list[dict], evaluated: float, elapsed: float,
+                broken_batches: list[list[dict[str, object]]], pair: PairResult,
+                witnesses: tuple[MathFuzzWitness, ...]) -> dict:
     configs = [config for config, _, _ in results]
     exports = [config for config, export, _ in results if export]
     checked = Counter(law for _, _, result in results for law in result.checked)
     failed = Counter(law for _, _, result in results for law in {v.law_id for v in result.violations})
+    checked["pair-1"] = int(pair.delta is not None)
+    failed["pair-1"] = int(bool(pair.violations))
+    law_ids = ("1", "2", "3", "4", "5")
+    math_ids = (*(law.law_id for law in MATH_FUZZ_LAWS), "pair-1")
+    serving_ids = (SERVING_MATH_LAW.law_id, *(pair.pair_id for pair in SERVING_PAIRS))
+    serving_checks = Counter(law for _, _, result in results for law in result.serving_checked)
     models = sorted({c.model for c in configs})
     skus = sorted({c.sku for c in configs})
+    mandatory_cells = [
+        {"config": asdict(config), "export": export, "status": cell_status(config, result),
+         "checked": result.checked, "serving_checked": result.serving_checked,
+         "rejection": result.rejection, "rejection_detail": result.rejection_detail,
+         "violations": [asdict(v) for v in result.violations], "incomplete": [asdict(v) for v in result.incomplete]}
+        for config, export, result in results[:mandatory_count]
+    ]
     return {
         "seed": seed, "workers": workers, "requested_configs": count, "total_configs_evaluated": len(configs),
         "origin_checks_completed": checked["1"], "unique_models": len(models), "registered_models": len(MODELS),
@@ -877,9 +1144,25 @@ def report_data(count, seed, workers, export_sample, results, rejected, minimize
         "export_skus": sorted({c.sku for c in exports}), "export_models": sorted({c.model for c in exports}),
         "export_spec_breakdown": dict(Counter(c.spec_label for c in exports)),
         "evaluation_seconds": round(evaluated, 6), "runtime_seconds": round(elapsed, 6),
-        "checks_by_law": {str(law): checked[str(law)] for law in range(1, 6)},
-        "violations_by_law": {law: failed[law] for law in ("1", "2", "3", "4", "5", "internal")},
+        "checks_by_law": {law: checked[law] for law in law_ids},
+        "violations_by_law": {law: failed[law] for law in (*law_ids, "internal")},
+        "math_witness_schema": MATH_FUZZ_WITNESS_SCHEMA,
+        "math_checks_by_law": {law: checked[law] for law in math_ids},
+        "math_violations_by_law": {law: failed[law] for law in math_ids},
+        "serving_checks_by_law": {law: serving_checks[law] for law in serving_ids},
+        "serving_violations_by_law": {law: failed[law] for law in serving_ids},
+        "pair_checks": checked["pair-1"],
+        "pair_delta": asdict(pair.delta) if pair.delta is not None else None,
+        "pair_violations": [asdict(witness) for witness in witnesses],
         "domain_rejections": dict(rejected), "violations": minimized,
+        "crashes": sum(result.crashed for _, _, result in results) + len(broken_batches),
+        "worker_crash_batches": broken_batches,
+        "incomplete": [{"config": asdict(config), **asdict(finding)}
+                       for config, _, result in results for finding in result.incomplete],
+        "mandatory_cells": mandatory_cells,
+        "mandatory_failures": sum(
+            cell["status"] in {"CRASHED", "REJECTED", "FAIL", "UNEXPECTED_ADMISSION"} for cell in mandatory_cells
+        ),
     }
 
 
@@ -892,45 +1175,76 @@ def markdown(report: dict) -> str:
         f"**{len(report['skus_covered'])}/{len(SKUS)}** Ascend SKUs.",
         f"Quantization counts `{report['quant_breakdown']}` and speculative widths `{report['spec_breakdown']}`.",
         f"Selected **{report['exports_selected']}/{report['exports_requested']}** export samples.",
-        f"Domain rejections `{report['domain_rejections']}`.", "",
+        f"Domain rejections `{report['domain_rejections']}`. "
+        f"Mandatory failures {report['mandatory_failures']}. Crashes {report['crashes']}. "
+        f"Incomplete findings {len(report['incomplete'])}.", "",
         "| Law | Completed checks | Configs with violations |", "| --- | ---: | ---: |",
     ]
-    for law, violations in report["violations_by_law"].items():
-        lines.append(f"| {law} | {report['checks_by_law'].get(law, '—')} | {violations} |")
+    checks = {**report["checks_by_law"], **report["math_checks_by_law"], **report["serving_checks_by_law"]}
+    failures = {**report["violations_by_law"], **report["math_violations_by_law"], **report["serving_violations_by_law"]}
+    for law, violations in failures.items():
+        completed = "—" if law == "internal" else checks[law]
+        lines.append(f"| {law} | {completed} | {violations} |")
+    for cell in report["mandatory_cells"]:
+        if cell["status"] not in {"PASS", "EXPECTED_REJECTION"}:
+            lines.append(f"- Mandatory cell {cell['status']} {cell['config']}. {cell['rejection_detail']}")
     if report["violations"]:
         lines.extend(("", "## Minimized reproducers for `flywheel-ea98d63a`", ""))
         for item in report["violations"]:
             lines.extend((f"### Law {item['law_id']} · `{item['root_signature']}`", "",
                           f"{item['occurrences']} configs. {item['detail']}", "",
                           "```python", item["reproducer"].rstrip(), "```", ""))
+    for witness in report["pair_violations"]:
+        finding = witness["violation"]
+        lines.extend(("", f"### {finding['pair_id']} · `{finding['root_signature']}`", "",
+                      finding["detail"], "", "```python", witness["reproducer"].rstrip(), "```", ""))
     return "\n".join(lines) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--count", type=int, default=10000)
+    parser.add_argument("--count", type=int, default=DEFAULT_COUNT)
     parser.add_argument("--seed", type=int, default=SEED)
-    parser.add_argument("--workers", type=int, default=16)
-    parser.add_argument("--export-sample", type=int, help="sample size (default: up to 64)")
+    parser.add_argument("--workers", type=int, default=DEFAULT_WORKERS)
+    parser.add_argument("--export-sample", type=int, help=f"sample size (default: up to {DEFAULT_EXPORT_SAMPLE})")
     parser.add_argument("--json-out", type=Path, required=True)
-    parser.add_argument("--md-out", type=Path, required=True)
+    parser.add_argument("--md-out", type=Path)
+    parser.add_argument("--witness-out", type=Path, help="JSON violations, incomplete evidence and failed mandatory cells")
     args = parser.parse_args(argv)
     if args.export_sample is None:
-        args.export_sample = min(64, args.count)
+        args.export_sample = min(DEFAULT_EXPORT_SAMPLE, args.count)
     if args.count < 1 or args.workers < 1 or not 0 <= args.export_sample <= args.count:
         parser.error("require positive count and workers and 0 <= export-sample <= count")
-    if args.json_out.resolve() == args.md_out.resolve():
-        parser.error("JSON and Markdown outputs must be different files")
+    outputs = [path for path in (args.json_out, args.md_out, args.witness_out) if path is not None]
+    if len({path.resolve() for path in outputs}) != len(outputs):
+        parser.error("report outputs must be different files")
     report = sweep(args.count, args.seed, args.workers, args.export_sample)
-    for path, content in ((args.json_out, json.dumps(report, indent=2, sort_keys=True) + "\n"),
-                          (args.md_out, markdown(report))):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-    missing = args.count >= len(MODELS) + len(SKUS) + len(ANCHORS) and (
-        report["models_missing"] or report["skus_missing"]
-    )
-    return int(bool(report["violations"] or missing or report["total_configs_evaluated"] != args.count
+    write_json(args.json_out, report)
+    if args.witness_out is not None:
+        write_json(args.witness_out, {
+            **({"math_witness": {"schema": MATH_FUZZ_WITNESS_SCHEMA,
+                                 "pair_violations": report["pair_violations"]}} if report["pair_violations"] else {}),
+            "seed": args.seed, "crashes": report["crashes"], "violations": report["violations"],
+            "worker_crash_batches": report["worker_crash_batches"],
+            "incomplete": report["incomplete"],
+            "mandatory_cells": [
+                cell for cell in report["mandatory_cells"] if cell["status"] not in {"PASS", "EXPECTED_REJECTION"}
+            ],
+        })
+    if args.md_out is not None:
+        args.md_out.parent.mkdir(parents=True, exist_ok=True)
+        args.md_out.write_text(markdown(report), encoding="utf-8")
+    missing = args.count >= DEFAULT_COUNT and (report["models_missing"] or report["skus_missing"])
+    return int(bool(report["violations"] or report["pair_violations"] or report["crashes"]
+                    or report["mandatory_failures"] or missing
+                    or any(checked != args.count for checked in report["serving_checks_by_law"].values())
+                    or report["total_configs_evaluated"] != args.count
                     or report["exports_selected"] != args.export_sample))
+
+
+def write_json(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":

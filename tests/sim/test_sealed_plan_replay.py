@@ -14,6 +14,7 @@ import json
 from dataclasses import fields, replace
 from time import monotonic
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import analyze_network_efficiency, api
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import canonical_json_value
@@ -30,6 +31,8 @@ from mindie_agent.sim.rewrite.apply import resolve_scenario
 from mindie_agent.sim.schema.report import US_PER_MS
 from mindie_agent.sim.schema.step import NS_PER_MS, ReplayOptions, StepRequest
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 _SKU = "Ascend950DT_9582"
 
 
@@ -40,8 +43,8 @@ def _reconstruct(plan):
 
 
 def test_private_l2_candidate_replays_from_sealed_leaf_programs():
-    case = api.compose_case("qwen3-8b", _SKU, options={"layers": 1, "quant": "w8a8"})
-    request = StepRequest("decode", context=64)
+    case = api.compose_case("qwen3-8b", _SKU, options={"admission_mode": _PROBE, "layers": 1, "quant": "w8a8"})
+    request = StepRequest("decode", admission_mode=_PROBE, context=64)
     baseline = api.evaluate_step(case, request)
     candidate = private_l2_trial(baseline, allow_stream_fences=True)
     assert candidate.sealed_leaf_programs
@@ -68,9 +71,10 @@ def test_private_l2_candidate_replays_from_sealed_leaf_programs():
 
 def test_contracted_region_replays_from_sealed_phases():
     case = api.compose_case("qwen3-8b", _SKU, options={
+        "admission_mode": _PROBE,
         "layers": 1, "quant": "bf16", "runtime_stack": "vllm_ascend",
     })
-    request = StepRequest("decode", context=128, scope="model")
+    request = StepRequest("decode", admission_mode=_PROBE, context=128, scope="model")
     baseline = api.evaluate_step(case, request)
     scenario = resolve_scenario(case, request)
     groups = _collect_physical_contractions(baseline, scenario, _CROSS_UNIT_LEVEL, monotonic() + 10)
@@ -87,14 +91,14 @@ def test_contracted_region_replays_from_sealed_phases():
 
 
 def test_network_overlays_preserve_modeled_work_without_receipt_identity():
-    case = api.compose_case("qwen3-8b", _SKU, options={"layers": 1, "runtime_stack": "vllm_ascend"})
-    step = api.evaluate_step(case, StepRequest("decode", context=64, scope="model"))
+    case = api.compose_case("qwen3-8b", _SKU, options={"admission_mode": _PROBE, "layers": 1, "runtime_stack": "vllm_ascend"})
+    step = api.evaluate_step(case, StepRequest("decode", admission_mode=_PROBE, context=64, scope="model"))
     origin = step.evaluated_origin
-    baseline = analyze_network_efficiency(case, context=64, scope="model")
+    baseline = analyze_network_efficiency(case, admission_mode=_PROBE, context=64, scope="model")
     kernel = next(row for row in baseline["operators"] if row["operator_kind"] == "cv_fused")
     op_id = kernel["op_id"]
     overlay = analyze_network_efficiency(
-        case, context=64, scope="model",
+        case, admission_mode=_PROBE, context=64, scope="model",
         observed_durations_ms={op_id: 0.25},
         pmu_by_op={op_id: {"aic_mac_time_us": 4.0, "aiv_vec_time_us": 4.0, "compute_span_us": 5.0}},
     )
@@ -117,16 +121,16 @@ def test_network_overlays_preserve_modeled_work_without_receipt_identity():
 
 
 def test_network_external_graph_cannot_claim_canonical_receipt():
-    case = api.compose_case("qwen3-8b", _SKU, options={"layers": 1})
-    request = StepRequest("decode", context=64, scope="model")
+    case = api.compose_case("qwen3-8b", _SKU, options={"admission_mode": _PROBE, "layers": 1})
+    request = StepRequest("decode", admission_mode=_PROBE, context=64, scope="model")
     step = api.evaluate_step(case, request)
     origin = step.evaluated_origin
-    baseline = analyze_network_efficiency(case, context=64, scope="model")
+    baseline = analyze_network_efficiency(case, admission_mode=_PROBE, context=64, scope="model")
     graph = _receipt_graph_report(step.physical_plan, origin, None)
     first, *_ = graph["timeline"]
     truncated_graph = {**graph, "timeline": [first], "duration_ms": first["complete_ms"]}
 
-    external = analyze_network_efficiency(case, context=64, scope="model", graph_report=truncated_graph)
+    external = analyze_network_efficiency(case, admission_mode=_PROBE, context=64, scope="model", graph_report=truncated_graph)
 
     assert baseline["receipt_sha256"] == origin.receipt_sha256
     assert baseline["physical_plan_sha256"] == origin.physical_plan_sha256

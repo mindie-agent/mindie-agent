@@ -460,6 +460,8 @@ class SemanticRegion:
     state_slots: tuple[StateSlotRef, ...] = ()
     irreducible_reshards: tuple[ReshardAction, ...] = ()
     moe_phase_op_ids: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    replica: int = 0
+    die: int = 0
     def __post_init__(self) -> None:
         validate_kind(self.subgraph_kind)
         _int(self.stage, "semantic_region_stage_invalid", minimum=0)
@@ -483,7 +485,7 @@ class SemanticRegion:
             raise ModelingError("semantic_region_attachments_invalid")
 
     def to_dict(self) -> JsonObject:
-        return {
+        fields: JsonObject = {
             "region_id": self.region_id, "kind": self.kind, "subgraph_kind": self.subgraph_kind,
             "scope": self.scope, "stage": self.stage, "layer": self.layer,
             "op_ids": list(self.op_ids), "entry_op_ids": list(self.entry_op_ids), "exit_op_ids": list(self.exit_op_ids),
@@ -492,6 +494,9 @@ class SemanticRegion:
             "irreducible_reshards": [_reshard_fields(action) for action in self.irreducible_reshards],
             "moe_phase_op_ids": [[phase, list(ids)] for phase, ids in self.moe_phase_op_ids],
         }
+        if self.replica or self.die:
+            fields.update(replica=self.replica, die=self.die)
+        return fields
 
 
 @dataclass(frozen=True, slots=True)

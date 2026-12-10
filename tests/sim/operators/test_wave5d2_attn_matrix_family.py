@@ -16,10 +16,11 @@ from pathlib import Path
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.evaluator import _access_stream, _typed_engine
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.ir import ResolvedAbiCapability, ResolvedHardwareEnv
-from mindie_agent.sim.ir.bindings import PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, parse_dtype_code
 from mindie_agent.sim.ir.leaf_linkage import StorageFormat, TensorPortContract
 from mindie_agent.sim.ir.leaf_program import DirectionalHbmAccess, LeafExecutionProgram
 from mindie_agent.sim.ir.leaf_specs import (
@@ -41,14 +42,16 @@ from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import StepRequest
 from scripts.ci.check_sim_total_typing import scan_tree
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 _A3 = "Ascend910_9382"
 _A5 = "Ascend950DT_9582"
 
 
 def _port(
-    name: str, shape: tuple[int, ...], dtype: str, byte_count: int, layout: StorageFormat = "ND",
+    name: str, shape: tuple[int, ...], dtype: str | DTypeCode, byte_count: int, layout: StorageFormat = "ND",
 ) -> TensorPortContract:
-    return TensorPortContract(name, layout, dtype, shape, shape, byte_count, byte_count)
+    return TensorPortContract(name, layout, parse_dtype_code(dtype), shape, shape, byte_count, byte_count)
 
 
 def _op(
@@ -114,8 +117,8 @@ def test_attention_binds_declared_inputs_output_and_lse() -> None:
 
 @pytest.mark.tier0
 def test_qwen3_decode_stream_binds_packed_kv_cache():
-    case = compose_case("qwen3-32b", _A5, options={"tp": 4, "layers": 1, "quant": "bf16"})
-    request = StepRequest("decode", tokens=1, sequences=4, context=4096, scope="body")
+    case = compose_case("qwen3-32b", _A5, options={"admission_mode": _PROBE, "tp": 4, "layers": 1, "quant": "bf16"})
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=4096, scope="body")
     _, env, _, plan = compile_origin_step(case, request)
     op = next(op for _, ops in plan.kernels_by_rank for op in ops if op.occurrence_key == (0, 0, 0, "s0.l0.attention"))
     program = ATTENTION_LEAF_DESCRIPTOR.kernel.build_program(op, env.hardware)
@@ -132,7 +135,7 @@ def test_qwen3_decode_stream_binds_packed_kv_cache():
 def test_qfa_binds_each_declared_scale_plane() -> None:
     spec = AttentionKernelSpec(
         variant="gqa_mxfp8_qfa", phase="prefill", query_tokens=2, sequences=((2, 512),),
-        num_q_heads=4, num_kv_heads=2, kv_layout="PA_NZ", kv_dtype="mxfp8", fa_quant_mode="mxfp8_qfa",
+        num_q_heads=4, num_kv_heads=2, kv_layout="PA_NZ", kv_dtype=DTypeCode.MXFP8, fa_quant_mode="mxfp8_qfa",
     )
     layout, shape = qfa_query_scale(2, 4, 2, 128, 2)
     assert (layout, shape) == ("N2TGD", (2, 2, 2, 2, 2))
@@ -181,8 +184,8 @@ def test_sharedkv_preserves_gather_and_scratch_identities() -> None:
 
 @pytest.mark.tier0
 def test_mx_matrix_binds_panels_scales_and_direct_output() -> None:
-    spec = MatrixKernelSpec(m=128, n=256, k=1024, dtype_a="mxfp8", dtype_b="mxfp8",
-                            compute_dtype="mxfp8", transpose_b=True, tile_k=256)
+    spec = MatrixKernelSpec(m=128, n=256, k=1024, dtype_a=DTypeCode.MXFP8, dtype_b=DTypeCode.MXFP8,
+                            compute_dtype=DTypeCode.MXFP8, transpose_b=True, tile_k=256)
     op = _op(
         "mx_quant_matrix", "mxfp8_gemm", symbols.QuantMatmulV5, spec,
         (_port("x1", (128, 1024), "mxfp8", 131072), _port("x2", (256, 1024), "mxfp8", 262144),
@@ -202,7 +205,7 @@ def test_mx_matrix_binds_panels_scales_and_direct_output() -> None:
 
 @pytest.mark.tier0
 def test_flat_quant_binds_activation_and_kronecker_factors() -> None:
-    spec = MatrixKernelSpec(m=2, n=1, k=64, dtype_a="bf16")
+    spec = MatrixKernelSpec(m=2, n=1, k=64, dtype_a=DTypeCode.BF16)
     op = _op(
         "mx_quant_matrix", symbols.FlatQuantV2, symbols.FlatQuantV2, spec,
         (_port("x", (2, 64), "bf16", 256), _port("p1", (8, 8), "bf16", 128), _port("p2", (8, 8), "bf16", 128)),

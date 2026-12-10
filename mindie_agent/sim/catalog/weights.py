@@ -39,17 +39,15 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
 
-from mindie_agent.sim.catalog.expert_slots import ExpertSlotPlan
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.catalog.config import _int, _required_int, entry_value
-from mindie_agent.sim.schema.json_wire import JsonNull
-from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.catalog.draft_weights import (
     draft_terms,
     draft_weight_summary,
     require_model_quant,
 )
 from mindie_agent.sim.catalog.engram import engram_table_parameter_id
+from mindie_agent.sim.catalog.expert_slots import ExpertSlotPlan
+from mindie_agent.sim.catalog.glm import GQA_WITH_QKV_BIAS
 from mindie_agent.sim.catalog.ownership import (
     external_shared_weight_bytes,
     external_shared_weight_terms,
@@ -69,7 +67,9 @@ from mindie_agent.sim.catalog.weight_layer_terms import (
     dit_output_terms,
     gemma4_ple_layer_terms,
     gemma4_ple_terms,
-    layer_weight_terms,
+)
+from mindie_agent.sim.catalog.weight_layer_terms import (
+    layer_weight_terms as _layer_weight_terms,
 )
 from mindie_agent.sim.catalog.weight_terms import (
     WeightTerm,
@@ -82,14 +82,18 @@ from mindie_agent.sim.catalog.weight_terms import (
     term_payload_bytes,
 )
 from mindie_agent.sim.ir.linear_sharding import (
-    ParameterBackingAlloc, ParameterPlacementEntry,
+    ParameterBackingAlloc,
+    ParameterPlacementEntry,
     ParameterPlacementTable,
     PerLinearShardingPolicy,
     QuantFormatSpec,
 )
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError
-from mindie_agent.sim.schema.model import ModelSpec, LayerPlan
-from mindie_agent.sim.schema.model_types import QuantSpec, DraftSpec, VisionSpec
+from mindie_agent.sim.schema.json_wire import JsonNull
+from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
+from mindie_agent.sim.schema.model_types import DraftSpec, QuantSpec, VisionSpec
 from mindie_agent.sim.schema.parallel import ParallelSpec
 
 from .qwen4_components import (
@@ -123,22 +127,18 @@ def _require_model_quant(model: ModelSpec) -> QuantSpec:
 
 
 def _resident_parallel(
-    term: WeightTerm, parallel: ParallelSpec, shared_expert_dp: bool,
+    term: WeightTerm, parallel: ParallelSpec,
     *, pcp_o_proj_weight_sharding: bool = False,
     dcp_q_replicate: bool = False,
 ) -> ParallelSpec:
     """Placement used for one resident term.
 
-    Shared-expert DP executes those matrices with ``tp=1``. Each rank keeps
-    the full shared-expert copy instead of a TP shard.  When
-    ``enable_pcp_o_proj_weight_sharding`` is enabled with ``pcp > 1``, attention
+    When ``enable_pcp_o_proj_weight_sharding`` is enabled with ``pcp > 1``, attention
     output weights (``o_proj`` / ``wo_a`` / ``wo_b``) are sharded across PCP.
     When ``dcp_q_replicate`` is active, dense MLA Q projection weights
     (``mla.q_b`` / ``mla.q_proj``) replicate across ``dcp_tp_gather``.
     """
     placed = parallel
-    if shared_expert_dp and term.category == "shared_expert":
-        placed = replace(placed, tp=1)
     if (dcp_q_replicate and term.category in {"mla.q_b", "mla.q_proj"}
             and int(placed.dcp_tp_gather) > 1
             and int(placed.dcp_pcp_factor) == 1
@@ -161,8 +161,11 @@ def _expand_resident_terms(
     model: Slot[ModelSpec] = EMPTY_SLOT,
 ) -> tuple[tuple[WeightTerm, ParallelSpec], ...]:
     """Return placed ``(term, parallel)`` pairs, splitting ``W_UK_T`` when replicated under DCP."""
+    if shared_expert_dp and term.category == "shared_expert":
+        return ((replace(term, shard="replicated"),
+                 replace(parallel, linear_sharding=parallel.linear_sharding.with_width("shared_expert", 1))),)
     placed = _resident_parallel(
-        term, parallel, shared_expert_dp,
+        term, parallel,
         pcp_o_proj_weight_sharding=pcp_o_proj_weight_sharding,
         dcp_q_replicate=dcp_q_replicate,
     )
@@ -197,6 +200,29 @@ def _expand_resident_terms(
     return ((term, placed),)
 
 
+def layer_weight_terms(plan: LayerPlan, model: ModelSpec) -> list[WeightTerm]:
+    """Declare checkpoint weights and the per-layer geometry used by residency."""
+    terms = _layer_weight_terms(plan, model)
+    if plan.attention == "mla":
+        return [
+            replace(term, units=plan.num_heads, unit_width=plan.qk_nope_head_dim)
+            if term.name == "kv_b" and term.category == "mla_absorb" and term.shard == "out_tp"
+            else term
+            for term in terms
+        ]
+    if plan.architecture != GQA_WITH_QKV_BIAS:
+        return terms
+    dtype = model.activation_dtype
+    bias_quant = QuantSpec(name=dtype, weight_format=dtype, activation_format=dtype, native_format=dtype)
+    return terms + [
+        replace(
+            term, name=f"{term.name}_bias", cols=1, category="qkv_bias",
+            quant=Slot.of(bias_quant), runtime_quant=EMPTY_SLOT, runtime_dtype=dtype,
+        )
+        for term in terms if term.name in {"q_proj", "k_proj", "v_proj"}
+    ]
+
+
 def _special_layer_keys(model: ModelSpec) -> tuple[set[str], set[str]]:
     by_index: set[str] = set()
     by_native: set[str] = set()
@@ -227,23 +253,6 @@ def _special_layer_keys(model: ModelSpec) -> tuple[set[str], set[str]]:
     return by_index, by_native
 
 
-def _tag_mla_kv_b_terms(plan: LayerPlan, terms: Sequence[WeightTerm]) -> tuple[WeightTerm, ...]:
-    """Attach per-layer ``(num_heads, qk_nope_head_dim)`` to MLA ``kv_b`` terms for DCP split."""
-    if plan.attention != "mla":
-        return tuple(terms)
-    if int(plan.qk_nope_head_dim or 0) + int(plan.v_head_dim or 0) <= 0:
-        return tuple(terms)
-    num_heads = int(plan.num_heads)
-    nope_dim = int(plan.qk_nope_head_dim)
-    out: list[WeightTerm] = []
-    for term in terms:
-        if term.name == "kv_b" and term.category == "mla_absorb" and term.shard == "out_tp":
-            out.append(replace(term, units=num_heads, unit_width=nope_dim))
-        else:
-            out.append(term)
-    return tuple(out)
-
-
 def _iter_model_layer_terms(model: ModelSpec) -> Iterator[tuple[int, list[WeightTerm] | tuple[WeightTerm, ...]]]:
     if entry_value(model.metadata, "dit_config").present:
         for plan in model.layer_plans:
@@ -254,14 +263,14 @@ def _iter_model_layer_terms(model: ModelSpec) -> Iterator[tuple[int, list[Weight
     for plan in model.layer_plans:
         native_id = int(plan.native_layer_id)
         if str(plan.index) in special_idx or (native_id >= 0 and str(native_id) in special_native):
-            yield plan.index, _tag_mla_kv_b_terms(plan, layer_weight_terms(plan, model))
+            yield plan.index, layer_weight_terms(plan, model)
             continue
         shares_kv = 0 <= plan.kv_owner_layer_id < plan.index
         layer_quant = _layer_resolved_quant(model, plan)
         ck = (replace(plan, index=0, native_layer_id=0), shares_kv, layer_quant)
         cached = memo.get(ck)
         if cached is None:
-            cached = _tag_mla_kv_b_terms(plan, layer_weight_terms(plan, model))
+            cached = tuple(layer_weight_terms(plan, model))
             memo[ck] = cached
         yield plan.index, cached
 
@@ -644,7 +653,7 @@ def _draft_routed_terms_for_rank(
     ep_rank: Slot[int],
 ) -> list[WeightTerm]:
     """Resolve draft terms with per-EP-rank expert IDs when mixed-quant or sharded unevenly."""
-    if parallel.pp > 1 and entry_value(draft.source, "embedding_owned_on_pp").value_or("") == "true":
+    if parallel.pp > 1 and draft.embedding_owned_on_pp:
         draft = replace(draft, embedding_owned=True, embedding_count=1, target_shared_embedding=False)
     raw_terms = [
         term for term in draft_terms(draft, model, ep=parallel.ep)
@@ -1038,8 +1047,8 @@ def weight_breakdown(
         for term in terms:
             val = byte_memo.get(term)
             if val is None:
-                placed = _resident_parallel(term, parallel, enable_shared_expert_dp)
-                val = term_bytes(term, quant, placed, node_ranks)
+                val = sum(term_bytes(subterm, quant, placed, node_ranks)
+                          for subterm, placed in _expand_resident_terms(term, parallel, enable_shared_expert_dp))
                 byte_memo[term] = val
             groups[term.category] = groups.get(term.category, 0.0) + val
     return groups

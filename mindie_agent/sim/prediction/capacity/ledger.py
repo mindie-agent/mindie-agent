@@ -29,8 +29,22 @@ from collections.abc import Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal, Protocol, TypedDict
 
+from mindie_agent.contracts.ir.spine import LinearShardingRole
+from mindie_agent.sim.catalog.cache_format import cache_format
+from mindie_agent.sim.catalog.cache_index import index_row_parts
 from mindie_agent.sim.catalog.cache_pages import Allocation
-from mindie_agent.sim.catalog.cache_pools import HybridPoolReceipt, exact_element_bytes
+from mindie_agent.sim.catalog.cache_pools import (
+    DEFAULT_MANAGER_BLOCK_ALIGN,
+    FP8_PACKED_KV_DTYPES,
+    INT8_PACKED_KV_DTYPES,
+    KPOOL_BLOCK_QUANTUM,
+    LINEAR_ATTENTION_KINDS,
+    TAIL_BUFFER_SIDES,
+    HybridPoolReceipt,
+    PoolAllocatorContract,
+    exact_element_bytes,
+    resolve_pool_allocator_contract,
+)
 from mindie_agent.sim.catalog.config import entry_value
 from mindie_agent.sim.ir import (
     DieResidentMemoryLedger,
@@ -47,13 +61,24 @@ from mindie_agent.sim.ir import (
     TransientWorkspacePeak,
     WeightResidencyBreakdown,
 )
-from mindie_agent.sim.ir.bindings import HBM, HOST_DRAM, SSD_NVME, CacheDtypeBinding, StoragePoolId
+from mindie_agent.sim.ir.bindings import (
+    HBM,
+    HOST_DRAM,
+    SSD_NVME,
+    CacheDtypeBinding,
+    CachePoolRegion,
+    DTypeCode,
+    StoragePoolId,
+    parse_dtype_code,
+)
+from mindie_agent.sim.ir.cache_abi import CacheStateABI
 from mindie_agent.sim.ir.feature_plan import SpeculativeExecutionPolicy
 from mindie_agent.sim.ir.leaf_linkage import StatePlaneKind
 from mindie_agent.sim.ir.memory_ledger import BufferProvenance, LeafCapacityError
 from mindie_agent.sim.ir.physical_plan import ReplayRequestView
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.schema.case import Case, Software
+from mindie_agent.sim.schema.common import dtype_bytes
 from mindie_agent.sim.schema.hardware import Device
 from mindie_agent.sim.schema.memory import (
     CacheLedgerProjection,
@@ -127,6 +152,15 @@ from .residency import (
 )
 
 _MIB = 1024 * 1024
+_GIB = 1024 * _MIB
+_HCCL_DEFAULT_BUFFER_MIB = 200
+_HCCL_DEFAULT_BUFFER_BYTES = _HCCL_DEFAULT_BUFFER_MIB * _MIB
+_ACL_CONTEXT_BYTES = {
+    "A3": round(1.48 * _GIB) - 3 * _HCCL_DEFAULT_BUFFER_BYTES,
+    "A5": round(1.65 * _GIB) - 3 * _HCCL_DEFAULT_BUFFER_BYTES,
+}
+_STAGED_MOE_PROFILE_TOKENS = 2048
+_STAGED_MOE_PROFILE_PEAK_BYTES = round(2.02 * _GIB)
 _DieEvents = list[list[list[set[str]]]]
 _SortedDieEvents = list[list[list[tuple[str, ...]]]]
 _DieByteCounts = list[list[list[int]]]
@@ -136,6 +170,73 @@ _HbmBackingKey = tuple[int, int, int, str, str, str, Hashable]
 _HostBackingKey = tuple[int, int, int, str, str, Hashable]
 _TimedHbmGrant = tuple[int, int, _BackingRef, float, bool, str]
 _RequestViewInput = RequestView | ReplayRequestView | Mapping[str, JsonValue]
+
+
+def _usable_hbm_bytes(hbm_bytes: int, gpu_memory_utilization: float) -> int:
+    return math.floor(hbm_bytes * gpu_memory_utilization)
+
+
+@dataclass(frozen=True, slots=True)
+class StartupMemoryProfile:
+    """Worker memory observed before CUDA/NPU graph pool allocation."""
+
+    total_hbm_bytes: int
+    peak_activation_bytes: int
+    non_torch_bytes: int
+
+
+def _startup_non_torch_bytes(runtime: Software, die: Device) -> int:
+    """Account for ACL context and the communicator buffers active at startup."""
+    parallel = runtime.parallel
+    arch = die.arch_family
+    axes = (
+        ("world", parallel.world_size, 1),
+        ("tp", parallel.tp, 1),
+        ("ep", parallel.ep, 1),
+        ("dcp", parallel.dcp, 1),
+        ("pcp", parallel.pcp, 2),
+        ("dp", parallel.dp, 2),
+        ("pp", parallel.pp if arch == "A5" else 1, 2),
+    )
+    env = runtime.environment_declaration
+    buffer_mib = env.configured_hccl_buffsize_mib.value_or(_HCCL_DEFAULT_BUFFER_MIB)
+    ep_bytes = env.hccl_buffsize_ep_mib.value_or(buffer_mib) * _MIB
+    return _ACL_CONTEXT_BYTES[arch] + sum(
+        copies * (ep_bytes if axis == "ep" else buffer_mib * _MIB)
+        for axis, width, copies in axes if width > 1
+    )
+
+
+def compute_kv_pool_blocks(
+    *,
+    hbm_bytes: int,
+    gpu_memory_utilization: float,
+    bytes_per_manager_block: int,
+    weight_bytes: int,
+    workspace_bytes: int,
+    graph_capture_bytes: int = 0,
+    recurrent_state_bytes: int = 0,
+    other_reserved_bytes: int = 0,
+    kv_cache_memory_bytes: Slot[int] = EMPTY_SLOT,
+    num_gpu_blocks_override: Slot[int] = EMPTY_SLOT,
+    coupled_rank_limit: Slot[int] = EMPTY_SLOT,
+) -> int:
+    """Compute allocator IDs from one rank's resolved physical page and startup budget."""
+    reservations = (weight_bytes, workspace_bytes, graph_capture_bytes, recurrent_state_bytes, other_reserved_bytes)
+    if (
+        type(hbm_bytes) is not int or hbm_bytes <= 0
+        or not 0 < gpu_memory_utilization <= 1
+        or type(bytes_per_manager_block) is not int or bytes_per_manager_block <= 0
+        or any(type(size) is not int or size < 0 for size in reservations)
+        or any(type(value.value) is not int or value.value < 0
+               for value in (kv_cache_memory_bytes, num_gpu_blocks_override, coupled_rank_limit) if value.present)
+    ):
+        raise ValueError("invalid_kv_pool_allocation_inputs")
+    budget = kv_cache_memory_bytes.value_or(_usable_hbm_bytes(hbm_bytes, gpu_memory_utilization) - sum(reservations))
+    blocks = num_gpu_blocks_override.value_or(max(0, budget // bytes_per_manager_block))
+    return min(blocks, coupled_rank_limit.value_or(blocks))
+
+
 class _ClassifiedBacking(TypedDict):
     ranges: list[tuple[float, float]]
     kinds: set[str]
@@ -535,6 +636,147 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
     ) -> _PlacedStageWeights: ...
 
     def _recurrent_snapshot_bytes(self, replica: int, stage: int, rank: int) -> int: ...
+
+    def kpool_startup_layout(self) -> Slot[PoolAllocatorContract]:
+        """Resolve the physical page classes for a compressed MLA index pool."""
+        model, runtime = self.case.model, self.case.runtime
+        index_layers = tuple(
+            layer for layer in model.layer_plans
+            if layer.attention == "mla" and layer.owns_index_k and layer.index_kpool > 1
+        )
+        if not index_layers:
+            return EMPTY_SLOT
+
+        block_alignment = math.lcm(DEFAULT_MANAGER_BLOCK_ALIGN, index_layers[0].index_kpool * KPOOL_BLOCK_QUANTUM)
+        requested_block = _aligned_bytes(runtime.kv_block_size, block_alignment)
+        has_recurrent = any(layer.attention in LINEAR_ATTENTION_KINDS for layer in model.layer_plans)
+        has_packed_mla = any(
+            cache_format(model, "mla_kv", plan=Slot.of(layer), phase="decode").dtype
+            in (INT8_PACKED_KV_DTYPES | FP8_PACKED_KV_DTYPES)
+            for layer in index_layers
+        )
+        if has_recurrent and has_packed_mla:
+            # C8 uses the smallest aligned MLA page that can host KDA.
+            # Larger requests would only coarsen scheduling.
+            requested_block = block_alignment
+        # The catalog contract already models manager block normalization, KDA
+        # state pitch, speculative lookahead and global group formation.
+        layout = resolve_pool_allocator_contract(
+            model, runtime.parallel, runtime=Slot.of(runtime),
+            block_size=Slot.of(requested_block), query_tokens=Slot.of(self.query_tokens),
+        )
+        if all(layer.index_kpool_always_select_tail for layer in index_layers):
+            return Slot.of(layout)
+
+        # The request-side contract assumes a tail for every index. For startup,
+        # only declared tail owners contribute to the small-page maximum/alignment.
+        storage_rows = layout.normalized_block_size // layout.kpool_ratio
+        row_widths = tuple(
+            index_row_parts(model, layer.index_dim, plan=Slot.of(layer), phase="decode")
+            for layer in index_layers
+        )
+        tail_rows = tuple(
+            exact_element_bytes(TAIL_BUFFER_SIDES * layer.index_dim, "fp32")
+            for layer in index_layers if layer.index_kpool_always_select_tail
+        )
+        ring_rows = layout.kpool_ratio + self.query_tokens - 1
+        small_page = max(
+            storage_rows * max(map(sum, row_widths)),
+            ring_rows * max(tail_rows, default=0),
+        )
+        scale_strides = tuple(storage_rows * scale for _, scale, _ in row_widths if scale)
+        if scale_strides:
+            small_page = _aligned_bytes(small_page, math.lcm(*scale_strides, *tail_rows))
+        return Slot.of(replace(layout, small_page_bytes=small_page))
+
+    def kv_pool_blocks(
+        self,
+        abis: Sequence[CacheStateABI],
+        regions: Sequence[CachePoolRegion],
+        prepared_weights: Sequence[PreparedWeightSpec],
+        *,
+        startup_profile: Slot[StartupMemoryProfile] = EMPTY_SLOT,
+        profile_worker_startup: bool = False,
+    ) -> int:
+        """Project startup reservations onto ranks and couple their manager capacity."""
+        runtime = self.case.runtime
+        kpool_layout = self.kpool_startup_layout()
+        by_owner = {region.producer_key: region for region in regions}
+        stage_pages: dict[int, int] = {}
+        if kpool_layout.present:
+            layout = kpool_layout.value
+            # Independent scheduler groups share physical slots. Each global
+            # block ID covers every local main/small slot and any private draft.
+            stage_pages = {
+                stage: page_bytes
+                for stage, (main, small, draft) in enumerate(zip(
+                    layout.local_slot_counts, layout.small_slot_counts,
+                    layout.draft_page_bytes_by_stage, strict=True,
+                ))
+                if (page_bytes := main * layout.main_page_bytes + small * layout.small_page_bytes + draft)
+            }
+        stage_recurrent = [0] * runtime.parallel.pp
+        prepared, _, _ = self._stage_prepared_weight_totals(prepared_weights)
+        for abi in abis:
+            stage = abi.placement.pp_stage
+            has_region = abi.producer_key in by_owner
+            if not kpool_layout.present and has_region:
+                stage_pages[stage] = by_owner[abi.producer_key].slab_bytes_per_pool_block
+            pooled = has_region or (kpool_layout.present and abi.scope == "target")
+            stage_recurrent[stage] += sum(
+                plane.exact_bytes() * (runtime.max_num_seqs if plane.allocation_frequency == "request_slot" else 1)
+                for plane in abi.planes
+                if plane.plane_id == "replay_records" or abi.component_role == "transient_state"
+                or (abi.component_role == "recurrent_state" and not pooled)
+            )
+
+        memory_budget = entry_value(runtime.metadata, "kv_cache_memory_bytes")
+        block_override = entry_value(runtime.metadata, "num_gpu_blocks_override")
+        def rank_blocks(replica: int, stage: int, rank: int, die: Device, page_bytes: int) -> int:
+            workspace_bytes = round(self.rank_workspace[replica][stage][rank] + self.temporary_dequant[stage])
+            reserved = round(
+                self.policy.workspace_bytes + self.policy.communication_buffer_bytes + self.policy.runtime_bytes
+                + self.c8_static_channel_scale_by_stage[stage]
+            )
+            hbm_bytes = die.hbm_bytes
+            if startup_profile.present:
+                profile = startup_profile.value
+                hbm_bytes, workspace_bytes, reserved = (
+                    profile.total_hbm_bytes, profile.peak_activation_bytes, profile.non_torch_bytes,
+                )
+            elif profile_worker_startup and die.arch_family in _ACL_CONTEXT_BYTES:
+                hbm_bytes = die.aclrt_total_hbm_bytes
+                reserved += _startup_non_torch_bytes(runtime, die)
+                if not kpool_layout.present and stage == runtime.parallel.pp - 1:
+                    model = self.case.model
+                    logit_tp = next(
+                        (width for role, width in runtime.parallel.linear_sharding.placements if role == LinearShardingRole.LOGITS),
+                        runtime.parallel.tp,
+                    )
+                    logits_width = math.ceil(model.vocab_size / logit_tp)
+                    float_logits = die.arch_family == "A3" and model.weight_dtype == model.activation_dtype
+                    bytes_per_token = dtype_bytes(model.activation_dtype) * model.hidden_size
+                    if float_logits:
+                        bytes_per_token += dtype_bytes("fp32") * logits_width
+                    extra_tokens = max(0, runtime.max_num_batched_tokens - _STAGED_MOE_PROFILE_TOKENS)
+                    workspace_bytes = round(_STAGED_MOE_PROFILE_PEAK_BYTES + extra_tokens * bytes_per_token)
+            return compute_kv_pool_blocks(
+                hbm_bytes=hbm_bytes,
+                gpu_memory_utilization=runtime.gpu_memory_utilization,
+                bytes_per_manager_block=page_bytes,
+                weight_bytes=self._weights_on_die(replica, stage, rank, include_vision=True).hbm_bytes + prepared[stage],
+                workspace_bytes=workspace_bytes,
+                recurrent_state_bytes=stage_recurrent[stage] + self._recurrent_snapshot_bytes(replica, stage, rank),
+                other_reserved_bytes=reserved,
+                kv_cache_memory_bytes=Slot.of(_wire_int(memory_budget.value)) if memory_budget.present else EMPTY_SLOT,
+                num_gpu_blocks_override=Slot.of(_wire_int(block_override.value)) if block_override.present else EMPTY_SLOT,
+            )
+        return min(
+            rank_blocks(replica, stage, rank, die, page_bytes)
+            for replica in range(runtime.parallel.dp)
+            for stage, page_bytes in stage_pages.items()
+            for rank, die in enumerate(self._stage_dies(replica, stage))
+        )
 
     def _init_storage_pools(self) -> None:
         configured = _storage_pool_specs(self.case, self.policy)
@@ -2689,6 +2931,8 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         valid_pools["target_kv_bytes"] += float(cohort_valid.get("kv", 0.0))
         valid_pools["indexer_k_bytes"] += float(cohort_valid.get("index", 0.0))
 
+        if hybrid_b is not None and hybrid_b.contract.subsumed_draft_kv:
+            comp_per_req.pop("draft_kv", None)
         unscaled_draft_kv = comp_per_req.get("draft_kv", 0.0)
         unscaled_draft_state = comp_per_req.get("draft_state", 0.0)
         for name, val in list(comp_per_req.items()):
@@ -2710,14 +2954,14 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                 int(hybrid_b.total_pool_bytes_by_stage[stage])
                 + int(hybrid_b.outside_replay_bytes_by_stage[stage])
             )
-            sub_draft_kv = bool(hybrid_b.contract.subsumed_draft_kv)
-            expected_non_c8 = int(round(outside_subsumed * hbm_ratio))
-            if not sub_draft_kv:
-                expected_non_c8 += comp_batch.get("draft_kv", 0)
-            expected_non_c8 += comp_batch.get("draft_state", 0)
+            outside_components = ("draft_kv", "draft_state", "dcp_dp_cohort_kv",
+                                  "dcp_dp_cohort_index", "dcp_dp_cohort_draft")
+            expected_non_c8 = int(round(outside_subsumed * hbm_ratio)) + sum(
+                value for name, value in comp_batch.items() if name in outside_components
+            )
             expected_total = expected_non_c8 + c8_static_b
             gross = outside_subsumed + b_int * (
-                (0.0 if sub_draft_kv else unscaled_draft_kv) + unscaled_draft_state
+                unscaled_draft_kv + unscaled_draft_state + cohort_alloc_kv + cohort_alloc_idx + cohort_alloc_drf
             )
             page_reserve_total = stride_res_b
         else:
@@ -3297,7 +3541,7 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
         req_reclaim_events: Sequence[str] = (),
     ) -> DieResidentReceipt:
         """[Cohesive-Pipeline] Reconcile cache, grants, and peaks into one die receipt."""
-        usable = int(math.floor(die_obj.hbm_bytes * self.case.runtime.gpu_memory_utilization))
+        usable = _usable_hbm_bytes(die_obj.hbm_bytes, self.case.runtime.gpu_memory_utilization)
         rank_ws = self.rank_workspace
         die_ws = (
             rank_ws[replica][stage][rank]
@@ -3876,12 +4120,25 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
             stage == row.stage and owner == row.rank
             for stage, owner in zip(self.layer_stage, layer_owners, strict=True)
         ) if layer_owners else 0
-        kv_dtype = model.kv_dtype
         if cache is not None:
             kv_dtype = cache.main_kv_dtype
-        elif model.quant.present and model.quant.value.kv_dtype:
-            kv_dtype = model.quant.value.kv_dtype
+        else:
+            raw_kv_dtype = (
+                model.quant.value.kv_dtype
+                if model.quant.present and model.quant.value.kv_dtype
+                else model.kv_dtype
+            )
+            kv_dtype = (
+                DTypeCode.INT4
+                if raw_kv_dtype.strip().lower() == "turboquant_4bit_nc"
+                else parse_dtype_code(raw_kv_dtype)
+            )
         idx_dtype = (cache.index_cache_dtype.value if cache.index_cache_dtype.present else None) if cache is not None else None
+        ssm_dtype = (
+            cache.mamba_ssm_state_dtype
+            if cache is not None and isinstance(cache.mamba_ssm_state_dtype, DTypeCode)
+            else DTypeCode.FP32
+        )
         snapshot_bytes = roles.get("recurrent_snapshot", 0)
         ssd_backings: dict[tuple[str, int], int] = {}
         for grant in row.grants:
@@ -3896,10 +4153,10 @@ class _MemoryLedgerMixin(_MemoryRequestsMixin, _MemoryReportingMixin, Protocol):
                 page_block_tokens=cache.kv_block_size_tokens if cache is not None else self.case.runtime.kv_block_size,
                 owned_layer_count=owned_layer_count,
             ),
-            StatePlaneResidency("index_k", idx_dtype or kv_dtype,
+            StatePlaneResidency("index_k", idx_dtype if idx_dtype is not None else kv_dtype,
                                 row.index_cache_allocated_bytes, row.index_cache_valid_bytes),
             # The reserved checkpoint pool is the unoccupied part of the recurrent allocation.
-            StatePlaneResidency("ssm_state", cache.mamba_ssm_state_dtype if cache is not None else "fp32",
+            StatePlaneResidency("ssm_state", ssm_dtype,
                                 row.recurrent_state_bytes + snapshot_bytes, row.recurrent_state_bytes),
         ), row.draft_cache_bytes)
         previous_persistent = row.reserve_bytes + sum(roles.values()) - snapshot_bytes

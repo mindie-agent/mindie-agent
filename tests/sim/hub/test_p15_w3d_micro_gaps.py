@@ -14,6 +14,8 @@
 from dataclasses import replace
 
 import pytest
+from _support.kernel_invocation import seal_kernel_probe
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.hub.evaluator import build_typed_replay, evaluate_plan, leaf_occurrence
 from mindie_agent.sim.hub.feature_resolver import FeatureRequestOptions
@@ -21,7 +23,7 @@ from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.lowering import _kernel_spec, _symmetric_receive_buffers
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir import DispatchEnvelopeSpec
+from mindie_agent.sim.ir import DispatchEnvelopeSpec, DTypeCode
 from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
 from mindie_agent.sim.ir.feature_plan import DiffusionFeatureConfig
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
@@ -50,8 +52,12 @@ from mindie_agent.sim.ir.leaf_specs import (
     SharedKvParams,
 )
 from mindie_agent.sim.ir.logical_graph import SpeculativeContract
-from mindie_agent.sim.ir.op_contracts import OpShardingContract, PeerTraffic, PeerTrafficRow
-from mindie_agent.sim.ir.op_domain_contracts import MoeTransportGeometry
+from mindie_agent.sim.ir.op_contracts import (
+    FusedExpertTransportGeometry,
+    OpShardingContract,
+    PeerTraffic,
+    PeerTrafficRow,
+)
 from mindie_agent.sim.ir.op_execution_contracts import (
     NativeAttentionContract,
     OpAttentionContract,
@@ -75,29 +81,28 @@ from mindie_agent.sim.schema.operators import OpSpec, TensorPrecisionABI
 from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.step import StepRequest
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 
 def _case(model="qwen3-32b", **parallel):
-    return compose_case(model, "A3", layers=1, prompt_tokens=16, output_tokens=2, **parallel)
+    return compose_case(model, "A3", admission_mode=_PROBE, layers=1, prompt_tokens=16, output_tokens=2, **parallel)
 
 
-class _ProjectionScope:
-    name = "admitted_projection_scope"
-
-    def apply(self, ops, base, /):
-        allowed = {op.op_id for op in ops if (op.family == "allreduce" and op.dtype) or op.op_id in {"s0.l0.norm1", "logits"}}
-        return tuple(replace(op, deps=tuple(dep for dep in op.deps if dep in allowed))
-                     for op in ops if op.op_id in allowed)
+def _projection_scope(ops):
+    allowed = {op.op_id for op in ops if (op.family == "allreduce" and op.dtype) or op.op_id in {"s0.l0.norm1", "logits"}}
+    return tuple(replace(op, deps=tuple(dep for dep in op.deps if dep in allowed))
+                 for op in ops if op.op_id in allowed)
 
 
 def _compile(case, request=None, *, project=True, **options):
     spine = CanonicalOriginSpine(parse_case(case), **options)
-    step = request or StepRequest("decode", context=16, scope="model")
+    step = request or StepRequest("decode", admission_mode=_PROBE, context=16, scope="model")
     env = spine.resolve_environment(step)
     invocation = spine.resolve_invocation(step, environment=env)
     graph = invocation.logical_graph
-    compiled = spine.compile_invocation(
-        invocation.program, invocation, rewrite_plan=(_ProjectionScope(),) if project else (),
-    )
+    if project:
+        invocation.graphs.update({replica: _projection_scope(ops) for replica, ops in invocation.graphs.items()})
+    compiled = spine.compile_invocation(invocation.program, invocation)
     return spine, env, graph, compiled.physical_plan, compiled
 
 
@@ -229,10 +234,10 @@ def _rewritten_graph(case, request, **options):
 
 
 def test_diffusion_feature_config_controls_graph_and_leaf(compiled):
-    case = compose_case("hunyuan-video-dit", "Ascend950DT_9582", tp=1, layers=1, num_devices=1)
+    case = compose_case("hunyuan-video-dit", "Ascend950DT_9582", admission_mode=_PROBE, tp=1, layers=1, num_devices=1)
     features = DiffusionFeatureConfig(infer_steps=3, sparse_attention_op="block_sparse",
                                       sparse_attention_block_size=16, sparse_attention_keep_blocks=2)
-    env, logical, rewritten = _rewritten_graph(case, StepRequest("denoise_step", tokens=32, scope="model"),
+    env, logical, rewritten = _rewritten_graph(case, StepRequest("denoise_step", admission_mode=_PROBE, tokens=32, scope="model"),
                                               feature_options=Slot.of(FeatureRequestOptions(diffusion=Override.of(features))))
     graph = rewritten.target_graphs
     assert graph.plan.computed_steps == (0, 1, 2)
@@ -248,7 +253,7 @@ def test_diffusion_feature_config_controls_graph_and_leaf(compiled):
 @pytest.mark.parametrize("sequences", (1, 2))
 def test_deepseek_dcp_decode_lowers_indexer_geometry(sequences, compiled):
     env, graph, rewritten = _rewritten_graph(_case("deepseek-v3.2", tp=2, dcp=2),
-                                            StepRequest("decode", context=4096, scope="model", sequences=sequences))
+                                            StepRequest("decode", admission_mode=_PROBE, context=4096, scope="model", sequences=sequences))
     abi = compiled[3].kernels_by_rank[0][1][0].abi_binding
     op, = (op for entry in rewritten.executable for op in entry.ops if op.family == "indexer")
     requests = next(iter(rewritten.request_views.values()))
@@ -274,13 +279,20 @@ def test_symmetric_buffer_billed_once_per_group_rank(compiled):
         execution = base.execution
         op = replace(base, family=family, execution=replace(
             execution,
-            moe=OpMoeContract(megamoe_geometry=Slot.of(MoeTransportGeometry()) if variant == "megamoe_fused" else EMPTY_SLOT),
+            moe=OpMoeContract(megamoe_geometry=Slot.of(FusedExpertTransportGeometry()) if variant == "megamoe_fused" else EMPTY_SLOT),
             transport=Slot.of(TransportExecutionDeclaration(moe_dispatch=Slot.of(MoeDispatchKernelSpec(
                 variant=variant, symmetric_recv_buffer_bytes=buffer_bytes, tokens=1, hidden_size=512,
             )))),
         ))
-        spec = _kernel_spec(op, graph, kernel.abi_binding, (), Slot.of(step.case),
-                            feature_plan=Slot.of(env.feature_plan), comm_group=kernel.hccl_group)
+        if variant == "megamoe_fused":
+            with pytest.raises(ModelingError, match="^megamoe_compute_abi_required:"):
+                _kernel_spec(op, graph, kernel.abi_binding, (), Slot.of(step.case),
+                             feature_plan=Slot.of(env.feature_plan), comm_group=kernel.hccl_group)
+            spec = replace(op.execution.transport.value.moe_dispatch.value, stage="fused_dispatch_ffn_combine")
+            family = "megamoe"
+        else:
+            spec = _kernel_spec(op, graph, kernel.abi_binding, (), Slot.of(step.case),
+                                feature_plan=Slot.of(env.feature_plan), comm_group=kernel.hccl_group)
         kernels.append(replace(kernel, family=family, spec=spec))
     persistent = _symmetric_receive_buffers({kernel.occurrence_key[2]: kernels})
     assert tuple((buf.rank, buf.layout.physical_bytes) for buf in persistent) == ((0, 8192), (1, 8192))
@@ -319,9 +331,9 @@ def test_canonical_registry_rejects_unregistered_occurrences_before_lowering():
 
 
 def test_embedding_without_a_sealed_abi_fails_closed():
-    case = compose_case("qwen3-32b", "Ascend950DT_9581", tp=2, layers=1, prompt_tokens=16, output_tokens=2)
+    case = compose_case("qwen3-32b", "Ascend950DT_9581", admission_mode=_PROBE, tp=2, layers=1, prompt_tokens=16, output_tokens=2)
     spine = CanonicalOriginSpine(parse_case(case))
-    request = StepRequest("decode", context=16, scope="model")
+    request = StepRequest("decode", admission_mode=_PROBE, context=16, scope="model")
     env = spine.resolve_environment(request)
     env = replace(env, abi_snapshot=replace(env.abi_snapshot, available_symbols=frozenset()))
     invocation = spine.resolve_invocation(request, environment=env)
@@ -375,8 +387,9 @@ def test_typed_replay_overlaps_host_dispatch_and_batches_graph_launches(compiled
         "vector", frozenset({"vector_norm"}), frozenset({"torch_npu.npu_rms_norm"}), _Leaf(),
     ),))
     spine = CanonicalOriginSpine(parse_case(_case(tp=2)), leaf_registry=Slot.of(registry))
-    replay = build_typed_replay(replace(plan, hardware_env=hw, kernels_by_rank=((rank, ops),), replay_context=EMPTY_SLOT,
-                                        execution_envelope=EMPTY_SLOT), ops, spine.lower_kernel)
+    probe_plan = seal_kernel_probe(replace(plan, hardware_env=hw, kernels_by_rank=((rank, ops),),
+                                          replay_context=EMPTY_SLOT))
+    replay = build_typed_replay(probe_plan, ops, spine.lower_kernel)
     assert replay.host_dispatch_work_us == pytest.approx(host_work)
     assert replay.exposed_host_bubble_us == pytest.approx(bubble)
     assert replay.duration_us == pytest.approx(10 + bubble)
@@ -390,10 +403,11 @@ def test_replay_moves_reused_versioned_port_reads_from_hbm_to_l2(compiled):
     rank, base = plan.kernels_by_rank[0]
     vector = next(op for op in base if op.family == "rmsnorm")
     width = 1024
-    port = TensorPortContract("x", "ND", "uint8", (width,), (width,), width, width,
+    port = TensorPortContract("x", "ND", DTypeCode.UINT8, (width,), (width,), width, width,
                               producer_op_id="analysis_input", producer_port_name="output")
     ops = tuple(replace(vector, occurrence_key=(0, 0, rank, f"reader{i}"), data_deps=(), control_deps=(),
-                        input_ports=(port,), stream_overlap=Slot.of(StreamOverlapContract(0, "compute_main"))) for i in range(2))
+                        input_ports=(port,), declared_work=ResourceWorkTerms(hbm_read_bytes=width),
+                        stream_overlap=Slot.of(StreamOverlapContract(0, "compute_main"))) for i in range(2))
 
     def lower(op, hw):
         source = _Leaf().build_program(op, hw)

@@ -17,7 +17,7 @@ from dataclasses import replace
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.ir.bindings import PortName, ResolvedAbiCapability
+from mindie_agent.sim.ir.bindings import DTypeCode, PortName, ResolvedAbiCapability
 from mindie_agent.sim.ir.leaf_linkage import TensorPortContract
 from mindie_agent.sim.ir.leaf_program import DirectionalHbmAccess, LeafExecutionProgram
 from mindie_agent.sim.ir.leaf_specs import (
@@ -47,7 +47,7 @@ _A5 = "Ascend950DT_9582"
 
 
 def _port(name: str, size: int = 256) -> TensorPortContract:
-    return TensorPortContract(name, "ND", "bf16", (size // 2,), (size // 2,), size, size)
+    return TensorPortContract(name, "ND", DTypeCode.BF16, (size // 2,), (size // 2,), size, size)
 
 
 def _op(
@@ -235,7 +235,10 @@ def test_sparse_indexer_equal_sized_outputs_and_workspace_keep_distinct_identiti
     op = _op(
         "sparse_indexer", "index_scores", "index_scores", spec,
         inputs=tuple(_port(name) for name in ("weights", "key", "query", "block_table")),
-        outputs=(_port("candidate_scores"), _port("sparse_indices")),
+        outputs=(
+            TensorPortContract("candidate_scores", "ND", DTypeCode.FP32, (2, 32), (2, 32), 256, 256),
+            TensorPortContract("sparse_indices", "ND", DTypeCode.INT32, (2, 32), (2, 32), 256, 256),
+        ),
     )
     program = SPARSE_INDEXER_LEAF.kernel.build_program(op, resolve_hardware_env(_A3))
     assert _ports(_accesses(program, "load_index_inputs")) == _named("query", "key", "weights", "block_table")

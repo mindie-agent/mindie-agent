@@ -44,6 +44,7 @@ from mindie_agent.sim.ir.origin_receipt import (
     AccuracyGateVerdict,
     LayerOccurrenceDelta,
     NonKernelRecordLedger,
+    ObsWallTiming,
     PerDieSummaryMetrics,
     RepresentativeDetailRef,
     StepCaptureSummary,
@@ -55,6 +56,7 @@ from mindie_agent.sim.ir.pipeline_schedule import (
     KernelPipelineSchedule,
 )
 from mindie_agent.sim.ir.sla_ramp import SlaMetric, SlaRampSeries, SolveCoverageReceipt
+from mindie_agent.sim.ir.subgraph_conservation import SubgraphConservationReceipt
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Metric, Slot
 from mindie_agent.sim.ir.workload_distribution import (
     FeatureProductionViability,
@@ -98,6 +100,7 @@ class WorkbookParts(Protocol):
 class TraceProjection:
     chunks: tuple[bytes, ...]
     summary: TraceExportSummary
+    ledger_sha256: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +109,7 @@ class XlsxProjection:
     summary: XlsxExportSummary
     agent_brief: Slot[bytes]
     workbook_zh: Slot[WorkbookParts] = EMPTY_SLOT
+    ledger_sha256: str = ""
 
 
 
@@ -263,7 +267,7 @@ SUB_ATTN_RES = "AttnRes / Residual Norm"
 SUB_MLA_PROLOG = "MLA Prolog (Q/KV Low-Rank & RoPE/NoPE)"
 SUB_DSA_LI = "DSA Lightning Indexer (LI)"
 SUB_LATENT_ATTN = "Latent Attention & DCP"
-SUB_GATED_MLA_O = "Gated-MLA O-Proj & TP Comm"
+SUB_GATED_MLA_O = "MLA / DSA O-Proj, Gate & TP Comm"
 SUB_KDA = "KDA Linear Attention"
 SUB_GDN = "GDN Linear Attention"
 SUB_STD_ATTN = "Standard GQA / SWA Attention"
@@ -284,7 +288,7 @@ MACRO_MOD_KDA_GDN = "KDA / GDN Linear Attention"
 MACRO_MOD_MLA_PROLOG = "MLA Prolog (Q/KV Low-Rank & Absorb)"
 MACRO_MOD_DSA_LI = "DSA / Sparse Indexer (LI)"
 MACRO_MOD_LATENT_ATTN = "Latent / Core Attention & DCP"
-MACRO_MOD_GATED_O_PROJ = "Gated-MLA / Attention O-Proj"
+MACRO_MOD_GATED_O_PROJ = "MLA / DSA O-Proj & Output Gate"
 MACRO_MOD_MOE_ROUTER = "MoE Router & Dispatch/Combine"
 MACRO_MOD_MOE_ROUTED = "MoE Routed Experts (GMM1 / Act / GMM2)"
 MACRO_MOD_MOE_SHARED = "MoE Shared Experts (MSO Overlapped vs Exposed)"
@@ -1346,6 +1350,7 @@ class StepKpiReceipt:
     model_mbu_pct: Metric[float] = Metric.unobserved()
     model_traffic_ranks: tuple[int, ...] = ()
     model_hbm_peak_bytes_per_s: Metric[float] = Metric.unobserved()
+    obs_wall: Slot[ObsWallTiming] = field(default=EMPTY_SLOT, kw_only=True)
 
     def __post_init__(self) -> None:
         exposed = (
@@ -1421,6 +1426,7 @@ class StepKpiReceipt:
             "exposed_comm_ns": encode(self.exposed_comm_ns),
             "exposed_aicpu_ns": encode(self.exposed_aicpu_ns),
             "exposed_host_bubble_ns": encode(self.exposed_host_bubble_ns),
+            "obs_wall": encode(self.obs_wall),
             "goodput_cluster_tps": encode(self.goodput_cluster_tps),
             "goodput_tps_per_allocated_die": encode(self.goodput_tps_per_allocated_die),
             "goodput_tps_per_used_die": encode(self.goodput_tps_per_used_die),
@@ -1757,13 +1763,14 @@ class ExportBundle:
     cache_abi_summary: tuple[CacheStateABI, ...] = ()
     feature_receipt: Slot[FeatureExecutionReceipt] = EMPTY_SLOT
     tiered_optimization_ladder: Slot[JsonObject] = EMPTY_SLOT
+    subgraph_conservation: Slot[SubgraphConservationReceipt] = EMPTY_SLOT
 
     def __post_init__(self) -> None:
         if self.schema == EXPORT_BUNDLE_V3_SCHEMA and not self.kpi_receipt.present:
             raise ModelingError("export_bundle_v3_requires_step_kpi_receipt")
 
     def wire_fields(self, encode: WireEncoder) -> JsonObject:
-        return {
+        fields = {
             "schema": encode(self.schema),
             "model_name": encode(self.model_name),
             "hardware_sku": encode(self.hardware_sku),
@@ -1884,6 +1891,19 @@ class ExportBundle:
             "feature_receipt": encode(self.feature_receipt),
             "tiered_optimization_ladder": encode(self.tiered_optimization_ladder),
         }
+        if self.subgraph_conservation.present:
+            audit = self.subgraph_conservation.value
+            fields["subgraph_conservation"] = {
+                "provenance_tier": audit.provenance_tier.value,
+                "enforcement_mode": audit.enforcement_mode,
+                "demand_ledger_sha256": audit.demand_ledger_sha256,
+                "five_tuple": encode(audit.five_tuple.value.canonical_dict() if audit.five_tuple.present else None),
+                "checked_entries": audit.checked_entries,
+                "violations": encode(audit.violations),
+                "receipt_sha256": audit.receipt_sha256,
+                "is_clean": audit.is_clean,
+            }
+        return fields
 
 
 @dataclass(frozen=True, slots=True)

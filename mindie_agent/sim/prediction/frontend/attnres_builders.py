@@ -13,9 +13,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
-from functools import partial
 from typing import TYPE_CHECKING, NamedTuple
 
+from mindie_agent.sim.hub.abi_resolver import is_shipping_abi_available
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.domain_types import NodeId, SymbolName
 from mindie_agent.sim.ir.leaf_specs import AttnResParams, HyperConnKernelSpec
@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
     from typing import NotRequired, Self, TypedDict
 
+    from mindie_agent.sim.ir.feature_plan import ResolvedFeaturePlan
     from mindie_agent.sim.ir.total_values import JsonValue
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.hardware import Hardware
@@ -121,15 +122,6 @@ def _attnres_arch_supported(
             and shipping_available(NATIVE_KIND, norm))
 
 
-def _shipping_attnres_on_arch(shipping_arch: str, symbol: str, arch: str) -> bool:
-    return symbol == NATIVE_KIND and arch == shipping_arch
-
-
-def _runtime_shipping_arch(runtime: Software) -> str:
-    return next((value for key, value in reversed(runtime.metadata)
-                 if key == SHIPPING_ARCH_KEY and isinstance(value, str)), "")
-
-
 def source_eligible(
     model: ModelSpec, arch: str, phase: str, *,
     shipping_available: Callable[[str, str], bool] | None = None,
@@ -145,17 +137,25 @@ def source_eligible(
     return not any(p.engram or p.hyper_connections for p in model.layer_plans)
 
 
-def is_excluded(runtime: Software | None, *, automatic: bool = True) -> bool:
+def is_excluded(
+    runtime: Software | None, *, automatic: bool = True,
+    feature_plan: ResolvedFeaturePlan | None = None,
+) -> bool:
     """True when runtime exclusions or execution policy disable auto AttnRes prefix fusion."""
+    if feature_plan is not None:
+        return (
+            "attn_res_prefix_fusion" in feature_plan.disabled_feature_ids
+            or (automatic and (feature_plan.capture.raw_eager_baseline or not feature_plan.fusions.attn_res_prefix))
+        )
     entries = runtime.metadata if runtime is not None else ()
     report_field = declared_field(entries, "feature_track_report").value_or({})
     report: Mapping[str, JsonValue] = report_field if isinstance(report_field, dict) else {}
-    excluded = report.get("explicit_excluded") or ()
+    excluded = report["explicit_excluded"] if "explicit_excluded" in report and report["explicit_excluded"] else ()
     if "attn_res_prefix_fusion" in _kernel_names(excluded, for_membership=True):
         return True
     policy_field = declared_field(entries, "execution_policy").value_or({})
     policy: Mapping[str, JsonValue] = policy_field if isinstance(policy_field, dict) else {}
-    return automatic and policy.get("automatic_optional_fusions") is False
+    return automatic and ("automatic_optional_fusions" in policy and policy["automatic_optional_fusions"] is False)
 
 
 def _kernel_names(
@@ -184,6 +184,7 @@ def selection(
     runtime: Software, *, model: ModelSpec | None = None, phase: str | None = None,
     machine: Hardware | None = None,
     shipping_available: Callable[[str, str], bool] | None = None,
+    feature_plan: ResolvedFeaturePlan | None = None,
 ) -> dict[str, bool] | None:
     """Return explicit or source-backed options, or None.
 
@@ -192,15 +193,11 @@ def selection(
     priced on A2/A3.  Auto selection requires the shared A5 decode domain.
     """
     bindings = runtime.kernels.get("lowerings", {})
-    arch = str(
-        (machine.arch_family if machine is not None else "")
-        or declared_field(runtime.metadata, "arch_family").value_or("")
-        or ""
-    ).strip().upper()
+    arch = str(machine.arch_family if machine is not None else "").strip().upper()
     if shipping_available is None:
-        shipping_available = partial(_shipping_attnres_on_arch, _runtime_shipping_arch(runtime))
+        shipping_available = is_shipping_abi_available
     if "attention_residual" in _kernel_names(bindings, for_membership=True):
-        if is_excluded(runtime, automatic=False):
+        if is_excluded(runtime, automatic=False, feature_plan=feature_plan):
             return None
         if (arch and arch not in {"GENERIC", "SYNTHETIC"}
                 and not _attnres_arch_supported(arch, shipping_available=shipping_available)):
@@ -214,7 +211,8 @@ def selection(
         if not isinstance(value, bool):
             raise ModelingError("attn_res_optimize_prefill_must_be_boolean")
         return {"optimize_prefill": value}
-    if model is None or phase is None or explicit_generic(runtime.kernels) or is_excluded(runtime):
+    if (model is None or phase is None or explicit_generic(runtime.kernels)
+            or is_excluded(runtime, feature_plan=feature_plan)):
         return None
     if not source_eligible(model, arch, phase, shipping_available=shipping_available):
         return None
@@ -338,12 +336,6 @@ def _point_view(
     return view, banks
 
 
-_RMS_SCALAR_OPS = 3
-_SOFTMAX_OPS_PER_ROW = 5
-_CAST_AND_ADD_OPS = 4
-_NORM_OPS_PER_ELEMENT = 7
-
-
 def _attnres_work(
     op: OpSpec, *, rows: int, hidden: int, history: int, fuse_add: bool,
     output_norm: bool, bank_write: bool, save_materialized: bool,
@@ -355,16 +347,9 @@ def _attnres_work(
     weights = (2 * bool(history) + output_norm) * row
     reads = rows * (1 + fuse_add + history) * row + weights
     writes = rows * (1 + fuse_add + bank_write + save_materialized) * row
-    norm = _NORM_OPS_PER_ELEMENT * hidden + _RMS_SCALAR_OPS if output_norm else 0
-    add = _CAST_AND_ADD_OPS * hidden * fuse_add
-    if history:
-        scores = history + 1
-        per_score = 2 * (hidden - 1) + _CAST_AND_ADD_OPS * hidden + _RMS_SCALAR_OPS
-        per_token = scores * per_score + add + _SOFTMAX_OPS_PER_ROW * scores - 1 + 2 * scores * hidden + norm
-    else:
-        per_token = add + 2 * hidden + norm
+    work = AttnResParams(history, history, fuse_add=fuse_add, output_norm=output_norm).arithmetic(rows, hidden)
     return replace(op, hbm_bytes=float(reads + writes), mte2_bytes=float(reads),
-                   mte3_bytes=float(writes), vector_ops=float(rows * per_token))
+                   mte3_bytes=float(writes), vector_ops=float(sum(work)))
 
 
 def attn_res_point(
@@ -428,14 +413,18 @@ def attn_res_point(
             PortName("block_residual"), dtype, Slot.of((tokens_local, bank_capacity, hidden)),
             data_version=Slot.of(write_slot),
         ))
+    mode = str(view["phase"])
+    requests = tuple(context["requests"]) if "requests" in context else ()
+    raw_shipping_arch = context.get("attnres_shipping_arch")
+    shipping_arch = raw_shipping_arch if raw_shipping_arch is not None else ""
     op = OpSpec(
         op_id=op_id, family="attn_res_prefix",
-        phase=context.get("mode", "prefill"), stage=context["stage"],
-        layer=context["layer"], requests=tuple(context.get("requests", ())),
-        semantic_shape=(tokens_local, context["model"].hidden_size),
-        local_shape=(tokens_local, context["model"].hidden_size),
-        padded_shape=(tokens_local, context["model"].hidden_size),
-        launch_shape=(tokens_local, context["model"].hidden_size),
+        phase=mode, stage=context["stage"],
+        layer=context["layer"], requests=requests,
+        semantic_shape=output_shape,
+        local_shape=output_shape,
+        padded_shape=output_shape,
+        launch_shape=output_shape,
         deps=deps, recipe=RECIPE, source_boundary="kernel",
         dtype=context["model"].activation_dtype, precision_abi=EMPTY_SLOT,
         layout="contiguous",
@@ -462,7 +451,7 @@ def attn_res_point(
             )))),
         ),
         provenance=OpaqueProvenance.from_pairs((
-            (SHIPPING_ARCH_KEY, context.get("attnres_shipping_arch", "")),
+            (SHIPPING_ARCH_KEY, shipping_arch),
             *(("limitation", limitation) for limitation in LIMITATIONS),
         )),
         notes=(
@@ -518,6 +507,7 @@ class AttnResFrontendState:
     def start(
         cls, *, model: ModelSpec, runtime: Software, ready: str, tokens: int,
         mode: str, requests: Iterable[str], optimize_prefill: bool = False,
+        machine: Hardware | None = None,
     ) -> Self:
         if runtime.parallel.pp < 1:
             raise ModelingError("attn_res_source_caller_requires_pp1")
@@ -529,10 +519,19 @@ class AttnResFrontendState:
                 or plan.hyper_connections) for plan in model.layer_plans):
             raise ModelingError("attn_res_selected_semantics_unsupported_for_layer")
         capacity = bank_capacity(model)
+        shipping_arch = ""
+        if machine is not None:
+            arch = str(machine.arch_family or "").strip().upper()
+            if _attnres_arch_supported(arch, shipping_available=is_shipping_abi_available):
+                shipping_arch = arch
+        else:
+            raw_arch = declared_field(runtime.metadata, SHIPPING_ARCH_KEY).value_or("")
+            if isinstance(raw_arch, str):
+                shipping_arch = raw_arch
         return cls(model, runtime, tokens, tokens, mode,
                    tuple(requests), bool(optimize_prefill and mode == "prefill"), capacity,
                    block_token_stride(model, capacity), block, ready,
-                   (None,) * capacity, shipping_arch=_runtime_shipping_arch(runtime))
+                   (None,) * capacity, shipping_arch=shipping_arch)
 
     def _context(
         self, prefix: str, layer: LayerPlan, stage: int, structure_block: str | None,

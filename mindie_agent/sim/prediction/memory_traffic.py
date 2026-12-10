@@ -608,7 +608,7 @@ def _plan_block_table_unknown_topk(
         _causal_pairs(int(q), int(c), access.window, access.noncausal, access.topk)
         for q, c in zip(access.q_lengths, access.context_lengths, strict=True)
     )
-    if access.selected_rows > 0:
+    if access.selected_rows_known or access.selected_rows > 0:
         gather_rows = float(max(0, access.selected_rows))
     elif access.refill_rows_known or access.refill_rows > 0:
         gather_rows = float(max(0, access.refill_rows))
@@ -789,14 +789,14 @@ def plan_attention_traffic(access: AttentionAccessSpec,
                 0 if int(q) <= 0 else int(c) + int(q)
                 for q, c in zip(access.q_lengths, access.context_lengths, strict=True)
             )
-    if access.selected_rows > 0:
+    if access.selected_rows_known or access.selected_rows > 0:
         logical_rows = float(max(0, access.selected_rows))
     elif access.refill_rows_known or access.refill_rows > 0:
         logical_rows = float(max(0, access.refill_rows))
     else:
         logical_rows = pairs
     logical = logical_rows * row_bytes
-    working_set = float(unique_rows) * row_bytes
+    working_set = 0.0 if access.selected_rows_known and not logical_rows else float(unique_rows) * row_bytes
     private_refill = logical
     effective_l2 = hierarchy.effective_l2_bytes
     # Scalar selected_rows_known=True without a real selector cannot prove

@@ -16,6 +16,6 @@
 [Side-Effect Policy] Zero import side effects.
 """
 
+from mindie_agent.sim.ir.leaf_specs import RecurrentStateTransfer as RecurrentStateTransfer
+
 from .leaf import RECURRENT_DESCRIPTOR as RECURRENT_DESCRIPTOR
-from .leaf import PlacedRecurrentKernelSpec as PlacedRecurrentKernelSpec
-from .leaf import RecurrentStateTransfer as RecurrentStateTransfer

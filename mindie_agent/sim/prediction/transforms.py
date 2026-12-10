@@ -30,13 +30,20 @@ from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol, TypedDict, Unpack
 
+from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.catalog.ops import vector_op
+from mindie_agent.sim.compose.bindings import binding_origin
 from mindie_agent.sim.ir import ResolvedFeaturePlan, op_enums
 from mindie_agent.sim.ir.bindings import NodeId, PortName
 from mindie_agent.sim.ir.domain_types import dtype_flop_entries
 from mindie_agent.sim.ir.feature_plan import CaptureSegmentKey
+from mindie_agent.sim.ir.leaf_specs import group_quant_work
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpQuantContract, PortBindingRecord
-from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
+from mindie_agent.sim.ir.op_execution_contracts import (
+    OpExecutionContract,
+    OpLoweringContract,
+    OpTokenWorkContract,
+)
 from mindie_agent.sim.ir.op_extended_contracts import OperandExecutionDeclaration
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.norm_quant_rewrite import (
@@ -44,12 +51,14 @@ from mindie_agent.sim.prediction.frontend.norm_quant_rewrite import (
     norm_quant,
     residual_norm,
 )
+from mindie_agent.sim.prediction.frontend.shared_expert_builders import lower_shared_experts
+from mindie_agent.sim.prediction.lowering import is_raw_eager
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.hardware import Hardware
 from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, declared_field
 from mindie_agent.sim.schema.operators import OpSpec, replace_input_ports
-from mindie_agent.sim.schema.stack import StackValue
+from mindie_agent.sim.schema.stack import STACK_HOOKS, StackValue
 
 from .fusion_regions import fold_fusion_execution
 from .program.implementation_audit import (
@@ -217,10 +226,6 @@ def _clean_float_matmul_stale_scales(op: OpSpec) -> tuple[OpSpec, bool]:
     )), True
 
 
-_QUANT_VEC_OPS_PER_ELEM = 4
-_QUANT_VEC_OPS_PER_GROUP = 3
-
-
 @dataclass(frozen=True, slots=True)
 class _ActivationScaleGeometry:
     group_size: int
@@ -236,8 +241,7 @@ def _build_activation_quantizer_op(
 ) -> OpSpec:
     """Materialize one explicit dynamic activation-quantization op."""
     output = expected_rows * cols * dtype_bytes(output_dtype) + scale.byte_count
-    groups = expected_rows * math.ceil(cols / scale.group_size)
-    vector = _QUANT_VEC_OPS_PER_ELEM * expected_rows * cols - groups + _QUANT_VEC_OPS_PER_GROUP * groups
+    vector = sum(group_quant_work(expected_rows, cols, scale.group_size))
     operands = op.execution.operands.value_or(OperandExecutionDeclaration())
     deps = op.deps[:operands.activation_concat_inputs.value_or(len(op.deps))]
     source = op.execution.lowering
@@ -249,6 +253,7 @@ def _build_activation_quantizer_op(
         read_bytes_override=Slot.of(read_bytes), write_bytes_override=Slot.of(output),
         returns=("activation_scales",), capture=op.capture,
         execution=OpExecutionContract(
+            token_work=OpTokenWorkContract(expected_rows=op.execution.token_work.expected_rows),
             lowering=OpLoweringContract(structure_block=source.structure_block, structure_role=source.structure_role),
             operands=Slot.of(OperandExecutionDeclaration(
                 activation_concat_inputs=operands.activation_concat_inputs,
@@ -257,6 +262,7 @@ def _build_activation_quantizer_op(
         ),
         ports=OpPortContract(primary_output=Slot.of(PortName("payload"))),
         quant_contract=OpQuantContract(
+            input_format=Slot.of(op_enums.parse_numeric_format(read_dtype)),
             output_format=Slot.of(op_enums.parse_numeric_format(output_dtype)), activation_group_size=Slot.of(scale.group_size),
             activation_scale_shape=Slot.of(scale.shape), activation_scale_format=Slot.of(op_enums.parse_scale_format(scale.format)),
             activation_scale_bytes=Slot.of(scale.byte_count),
@@ -294,7 +300,8 @@ def activation_quantization(ops: Sequence[OpSpec], source_dtype: str) -> list[Op
             result.append(op)
             continue
         rows, _, cols = op.local_shape
-        expected_rows = op.execution.token_work.expected_rows.value_or(float(rows))
+        declared_expected_rows = op.execution.token_work.expected_rows
+        expected_rows = declared_expected_rows.value_or(float(rows))
         shape_rows = int(math.ceil(expected_rows)) if expected_rows > 0 else 0
         output_dtype = quant.activation_format.value.value if quant.activation_format.present else op.dtype
         scale = _ActivationScaleGeometry(
@@ -327,7 +334,7 @@ def activation_quantization(ops: Sequence[OpSpec], source_dtype: str) -> list[Op
         signature = (
             op.deps, op.stage, op.phase, op.layer, op.requests, op.stream,
             rows, cols, op.dtype, source_dtype, read_dtype, output_dtype,
-            scale, expected_rows,
+            scale, declared_expected_rows.present, expected_rows,
             input_value.get("producer"), input_value.get("output"),
             tuple(layout.get("strides", ())) if layout is not None else (),
             layout.get("offset", 0) if layout is not None else 0,
@@ -566,6 +573,20 @@ def lower_implementations(
     entries = runtime.metadata
     qkv_fx_only = declared_field(entries, "qkv_norm_rope_mode").value_or("") == "fx"
     lowering_passes = tuple(runtime.lowering_passes)
+    shared_expert = select(bindings, "shared_expert")
+    spine = declared_field(runtime.metadata, "single_spine").value_or({})
+    stack_id = spine.get("stack_id") if isinstance(spine, Mapping) else None
+    stack = feature_plan.stack_id if feature_plan is not None else (
+        stack_id if isinstance(stack_id, str) else runtime.stack_impl
+    )
+    default_stack = STACK_HOOKS.get().default_stack_id.replace("_", "-")
+    on_default_stack = stack.replace("_", "-") == default_stack
+    shared_caller = not is_raw_eager(runtime) and (shared_expert is not None or on_default_stack)
+    revision = runtime.stack_version
+    if on_default_stack:
+        revision = revision.strip().lower().removeprefix(f"{default_stack}-")
+        if revision in {"", "shipping"}:
+            revision = StackReleasePin.ASCEND_V0340RC1.value
     for pass_index, name in enumerate(lowering_passes):
         if name in skip_passes:
             continue
@@ -575,9 +596,16 @@ def lower_implementations(
             continue
         if name == "qkv_norm_rope" and qkv_fx_only and not enable_npugraph_ex:
             continue
+        if shared_caller and activation_quantized and name in {"activation_quant", "gmm_swiglu_quant"}:
+            ops = lower_shared_experts(ops, revision, explicit=shared_expert is not None)
+            shared_caller = False
         excluded_roles = NATIVE_EXCLUSION_ROLES.get(name)
-        excluded = (_native_group_members(ops, excluded_roles & native_roles)
-                    if excluded_roles else frozenset())
+        if name == "mhc_boundary_pr":
+            # ABI admission runs after capture binding. Preserve its complete HC regions.
+            excluded = _native_group_members(ops, NATIVE_EXCLUSION_ROLES[name])
+        else:
+            excluded = (_native_group_members(ops, excluded_roles & native_roles)
+                        if excluded_roles else frozenset())
         activation_quantized |= name == "activation_quantization"
         state = None
         if name in {"norm_quant", "residual_norm"}:
@@ -618,10 +646,13 @@ def lower_implementations(
     from mindie_agent.sim.prediction.sharding.context_parallel import rewrite_quantized_allreduce
     ops = rewrite_quantized_allreduce(ops, runtime, source_dtype)
     ops = lower_operators(ops, bindings, activation_quantized=activation_quantized, final=True)
-    shared_expert = select(bindings, "shared_expert")
-    if shared_expert:
-        lower_shared: Callable[[Sequence[OpSpec]], tuple[OpSpec, ...]] = shared_expert.module.lower_shared_experts
-        ops = lower_shared(ops)
+    if shared_caller and (activation_quantized or shared_expert is not None):
+        ops = lower_shared_experts(ops, revision, explicit=shared_expert is not None)
+    if _resolve_runtime_arch_family(runtime, machine=machine) == "a5":
+        from mindie_agent.sim.prediction.frontend.gated_activation import (
+            expand_a5_clipped_swiglu_chain,
+        )
+        ops = expand_a5_clipped_swiglu_chain(ops)
     grouped_int8 = select(bindings, "grouped_int8_caller")
     if grouped_int8:
         lower_int8: Callable[[Sequence[OpSpec], Mapping[str, StackValue], Collection[str]], tuple[OpSpec, ...]] = (
@@ -683,7 +714,10 @@ def apply_resource_fusion(
         options = native.options
     from .frontend.mla_resource_fusion import lower_native_fusions
 
-    return lower_native_fusions(ops, runtime, options, public_outputs=public_outputs)
+    return lower_native_fusions(
+        ops, runtime, options, public_outputs=public_outputs,
+        binding_required=binding_origin(runtime, "lowerings", "native_fusion") == "caller",
+    )
 
 
 def lower_implementations_with_capture(

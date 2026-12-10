@@ -32,18 +32,21 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping
-from typing import TypedDict
 from dataclasses import replace
 from pathlib import Path
+from typing import TypedDict
 
-from mindie_agent.sim.schema.json_wire import normalize_json_object
-from mindie_agent.sim.schema.json_wire import wire_required_integer
-from mindie_agent.sim.schema.json_wire import wire_array, wire_integer, wire_number
-from mindie_agent.sim.ir.total_values import JsonValue
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.catalog.config import _int
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
+from mindie_agent.sim.schema.json_wire import (
+    normalize_json_object,
+    wire_array,
+    wire_integer,
+    wire_number,
+    wire_required_integer,
+)
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec, merge_source
 
@@ -224,7 +227,7 @@ def _kimi_plans(config: Mapping[str, JsonValue]) -> list[LayerPlan]:
                 # K3 keeps a 64-element learned positional tail in the cache
                 # row but executes no rotary operator on it.
                 mla_use_nope=bool(c.get("mla_use_nope", True)),
-                mla_qkv_a_gate_fused=True,
+                mla_qkv_a_gate_fused=False,
                 kv_cache_elements=kv_rank + rope,
                 intermediate_size=dense_i if ffn == "dense" else 0,
                 num_experts=experts if ffn == "moe" else 0,
@@ -255,7 +258,10 @@ def kimi_dspark_for_checkpoint(
     model: ModelSpec, checkpoint_id: str,
 ) -> Slot[DraftSpec]:
     """Use the selected companion's MLA geometry on both K3 targets."""
-    if not any(plan.mla_qkv_a_gate_fused for plan in model.layer_plans):
+    if not any(plan.attention == "kda" for plan in model.layer_plans) or not any(
+        plan.attention == "mla" and plan.mla_output_gate and plan.mla_use_nope
+        for plan in model.layer_plans
+    ):
         return EMPTY_SLOT
     companion = _external_dspark_config("kimi-k3-dspark-block5.json")
     c: dict[str, JsonValue] = {

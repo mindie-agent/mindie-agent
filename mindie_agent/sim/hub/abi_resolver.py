@@ -34,7 +34,7 @@ from re import fullmatch
 from types import MappingProxyType
 from typing import Literal, NoReturn, Protocol, TypeAlias
 
-from mindie_agent.contracts.abi_invocation import AbiEcosystem
+from mindie_agent.contracts.abi_invocation import AbiEcosystem, L1BackendKind
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.abi_registry.symbols import (
     CANN_API_BACKEND,
@@ -49,9 +49,12 @@ from mindie_agent.contracts.abi_registry.vllm_ascend_csrc import (
 from mindie_agent.contracts.abi_signatures import lookup_abi_signature
 from mindie_agent.contracts.cann_abi import CannVersionSpec, parse_cann_version
 from mindie_agent.contracts.ir.capability import CapabilityGap
+from mindie_agent.contracts.stage_e_admission import StackReleasePin
 from mindie_agent.sim.backends.abi_registry import ProbedAbiRegistry as ProbedAbiRegistry
 from mindie_agent.sim.backends.abi_registry import default_abi_registry
+from mindie_agent.sim.backends.abi_registry import mqsmla_heads_supported as mqsmla_heads_supported
 from mindie_agent.sim.catalog import implementation_evidence as evidence
+from mindie_agent.sim.catalog.expert_slots import NGP18_REASON
 from mindie_agent.sim.catalog.paired_sfa import PAIRED_SFA_FLOAT_RECIPE
 from mindie_agent.sim.ir.bindings import (
     CanonicalValueEncoder,
@@ -74,23 +77,41 @@ from mindie_agent.sim.ir.hub_contracts import (
     AbiEntryRecord,
     CannAbiSnapshot,
     LayerQuantBinding,
+    LeafFamilyRegistry,
     ResolvedAbiCapability,
     ResolvedHardwareEnv,
     StackBindingPolicy,
     validate_executable_abi,
 )
-from mindie_agent.sim.ir.leaf_specs import KdaCallerAbi, SpecializedVectorAbi
+from mindie_agent.sim.ir.leaf_specs import (
+    GBSA_GQA_IMPLEMENTATION,
+    TRITON_QK_NORM_ROPE_CACHE_ABI,
+    KdaCallerAbi,
+    SpecializedVectorAbi,
+)
 from mindie_agent.sim.ir.logical_graph import (
     LogicalOpNode,
     SuperKernelRegionSpec,
+    TensorSpec,
     routed_activation_dtype,
 )
 from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
 from mindie_agent.sim.ir.op_extended_contracts import LogicalAbiDeclaration
-from mindie_agent.sim.ir.op_semantics import CollectiveSemantics, NormPointwiseSemantics
+from mindie_agent.sim.ir.op_semantics import (
+    CollectiveSemantics,
+    NormPointwiseSemantics,
+    VectorSemantics,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
-from mindie_agent.sim.schema.abi import AbiQueryKey, OperandPortSig, ProbedAbiEntry, SocArch
-from mindie_agent.sim.schema.common import UnmodeledCapabilityError, dtype_bytes
+from mindie_agent.sim.schema.abi import (
+    AbiBackendKind,
+    AbiQueryKey,
+    OperandPortSig,
+    ProbedAbiEntry,
+    SocArch,
+    resolve_l1_backend_kind,
+)
+from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError, dtype_bytes
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.stack import ManifestBinding, StackTrack
@@ -101,6 +122,21 @@ _Launch = Literal[
     "ascendc", "tilelang", "pto", "third_party_wheel", "ascend_custom_ops", "torch_npu",
 ]
 _Origin = Literal["caller", "stack_policy", "auto_default"]
+_ABI_BACKEND_BY_LAUNCH: Mapping[_Launch, AbiBackendKind] = MappingProxyType({
+    CANN_CALL_NAMESPACE: CANN_API_BACKEND,
+    "catlass": "catlass",
+    "triton": "triton",
+    "fla_npu": "third_party_wheel",
+    "hccl": "hccl_mc2",
+    "shmem": "hccl_mc2",
+    "megamoe": "hccl_mc2",
+    "ascendc": "ascendc",
+    "tilelang": "tilelang",
+    "pto": L1BackendKind.TILELANG_PTO.value,
+    "third_party_wheel": "third_party_wheel",
+    "ascend_custom_ops": "ascend_custom_ops",
+    "torch_npu": "torch_npu",
+})
 _ARCH22 = frozenset({"A2", "A3"})
 _FLOAT16 = frozenset({"bf16", "bfloat16", "fp16", "float16"})
 _MXFP4 = frozenset({"mxfp4", "mx_fp4", "fp4_e2m1", "float4_e2m1fn_x2"})
@@ -178,11 +214,6 @@ def _source_ref(row: ProbedAbiEntry) -> str:
     return f"{ref.repository}@{ref.revision}:{ref.relative_path}"
 
 
-def mqsmla_heads_supported(heads: int) -> bool:
-    """Accept the padded eight-head shard and complete sixteen-head faces."""
-    return heads == 8 or (heads >= 16 and heads % 16 == 0)
-
-
 def gdn_chunk64_supported(keys: int, values: int, key_dim: int, value_dim: int) -> bool:
     """Check the BF16/FP32 stack wrapper's local GDN geometry."""
     return (
@@ -216,17 +247,27 @@ class _Abi:
         elif verified_ports:
             basis = row.verification_basis(_release(snapshot)).value
         expansion = row.device_kernel_expansion
-        if row.symbol_or_kernel == SCATTER_PA_KV_CACHE and "ScatterPaKvCache" not in expansion:
+        if row.symbol_or_kernel == SCATTER_PA_KV_CACHE and snapshot.soc_arch == "A2" and "ScatterPaKvCache" not in expansion:
             expansion = ("ScatterPaKvCache", *expansion)
+        elif self == _INDEX_SCALE_SCATTER:
+            expansion = ("ScatterNdUpdate",)
         return ResolvedAbiCapability(
             self.implementation, self.cann_entry or row.symbol_or_kernel, True, reason,
             self.launch, origin, Slot(), upstream_source_ref=_source_ref(row), abi_id=row.abi_id,
             abi_verification_basis=basis, device_kernel_expansion=expansion,
+            l1_backend=resolve_l1_backend_kind(
+                row.backend_kind, role=row.role, abi_id=row.abi_id, symbol=row.symbol_or_kernel,
+            ),
         )
 
 
 _AFFINE_SLICE = _Abi(cann_symbols.InplaceCopy, "aclnnSlice")
 _AFFINE_CONTIGUOUS = _Abi(cann_symbols.InplaceCopy, "aclnnContiguous")
+_EMBEDDING = _Abi("embedding", "aclnnEmbedding")
+_KV_RMS_ROPE_CACHE = _Abi(cann_symbols.KvRmsNormRopeCacheV2, cann_symbols.KvRmsNormRopeCacheV2)
+_EMBEDDING_SIMT_ROW_BYTES = 2048
+_EMBEDDING_GATHER_MIN_INDICES = 32
+_EMBEDDING_MAX_ELEMENTS = (1 << 31) - 1
 
 
 _FIA = _Abi("fused_infer_attention_score", cann_symbols.FusedInferAttentionScore)
@@ -270,6 +311,16 @@ _MQSMLA = _Abi(
     cann_symbols.MixedQuantSparseFlashMla,
     source=evidence.SOURCE_ATTENTION_DSA_V41_PY_692_705_802.reference,
 )
+_MQSMLA_DSL_SYMBOL = "tilelang_dsl.mixed_quant_sparse_flash_mla"
+_MQSMLA_DSL = _Abi(
+    _MQSMLA_DSL_SYMBOL,
+    _MQSMLA_DSL_SYMBOL,
+    "third_party_wheel",
+    source=evidence.SOURCE_ATTENTION_DSA_V41_PY_692_705_802.reference,
+)
+_NEG_SIG = lookup_abi_signature("Neg")
+NEG_ABI_ID: str = _NEG_SIG.abi_id if _NEG_SIG is not None else "Neg"
+_NEG = _Abi("ssa_vector", NEG_ABI_ID)
 _FLASH_MLA = _Abi(
     "flash_mla_tnd_pa_bbnd_ntd",
     cann_symbols.FlashMla,
@@ -293,15 +344,29 @@ _GDN_ARCH22 = _Abi(
     "fla_npu",
     evidence.SOURCE_OPS_GDN_PY_59_65_825_946.reference,
 )
-_GDN_ARCH35 = _Abi("gdn_prefill_arch35", cann_symbols.ChunkGatedDeltaRuleArch35)
+_GDN_A3 = replace(_GDN_ARCH22, symbol=cann_symbols.ChunkGatedDeltaRule, launch=CANN_CALL_NAMESPACE)
+_GDN_A5 = _Abi("gdn_prefill_arch35", cann_symbols.ChunkGatedDeltaRule)
+_GDN_PREFILL_BY_ARCH: Mapping[_Soc, _Abi] = MappingProxyType({
+    "A2": _GDN_ARCH22, "A3": _GDN_A3, "A5": _GDN_A5,
+})
 _GDN_DECODE = _Abi("ascend_gdn_decode", cann_symbols.RecurrentGatedDeltaRule)
 _GDN_OUTPUT = _Abi("gdn_recurrent_output", "chunk_fwd_kernel_o", "triton")
+# The registered cache-transfer leaf models the same directional byte flow
+# for every catalog entry. The binding retains each entry's own ABI ID.
+_OFFLOAD_TRANSFER_LEAF = "OffloadKVExchangeKernel"
+_OFFLOAD_EXCHANGE = _Abi(_OFFLOAD_TRANSFER_LEAF, _OFFLOAD_TRANSFER_LEAF, "third_party_wheel")
+_OFFLOAD_GATHER = _Abi(_OFFLOAD_TRANSFER_LEAF, "OffloadEntryGatherKernel", "third_party_wheel")
+_OFFLOAD_SPARSE_KV = _Abi(_OFFLOAD_TRANSFER_LEAF, "OffloadKVSparseCopyKernel", "third_party_wheel")
+_OFFLOAD_SPARSE_MOE = _Abi(_OFFLOAD_TRANSFER_LEAF, "OffloadMoeSparseCopyKernel", "third_party_wheel")
+_SWAP_BLOCKS = _Abi(_OFFLOAD_TRANSFER_LEAF, "_C_ascend.swap_blocks_batch", "ascend_custom_ops")
+_OFFLOAD_ABIS = frozenset({_OFFLOAD_EXCHANGE, _OFFLOAD_GATHER, _OFFLOAD_SPARSE_KV, _OFFLOAD_SPARSE_MOE, _SWAP_BLOCKS})
 _KDA = _Abi("kda_recurrent_raw_beta", cann_symbols.RecurrentKda, source=evidence.SOURCE_OPS_KDA_PY_28_55.reference)
 _KIMI_KDA = replace(
     _KDA,
     implementation="kda_recurrent_fp32_preprocessed_beta",
     source=evidence.SOURCE_OPS_KIMI_KDA_PY_194_202_570_596_677_689.reference,
 )
+_KDA_VERIFY = _Abi("_kda_recoverssm_verify_kernel", "_kda_recoverssm_verify_kernel", "triton")
 _KDA_PREFILL = _Abi("kda_chunk_fla", "fla_npu_stable::npu_chunk_kda_fwd", "fla_npu")
 _MEGA = _Abi(
     "cann_megamoe_fusion",
@@ -358,26 +423,74 @@ _MC2 = MappingProxyType({
 _GROUPED_GEMM = _Abi("grouped_gemm", cann_symbols.GroupedMatmulV4)
 _GROUPED_SWIGLU = _Abi("grouped_matmul_swiglu_quant_v2", cann_symbols.GroupedMatmulSwigluQuantV2)
 _GROUPED_SWIGLU_A5 = replace(_GROUPED_SWIGLU, symbol=cann_symbols.GroupedMatmulSwigluQuantWeightNzV2)
+_GROUPED_SWIGLU_A3 = replace(_GROUPED_SWIGLU, symbol=cann_symbols.GroupedMatmulSwigluQuant)
+_GROUPED_SWIGLU_RECIPE = "grouped_gate_up_swiglu_quant"
+SHARED_SWIGLU_RECIPE = "ascend_shared_dequant_swiglu_quant"
+SHARED_SWIGLU_GATE_RECIPE = "shared_gate_up_int32"
+SwiGluBoundary: TypeAlias = Literal["shared_dequant", "shared_accumulator", "grouped_epilogue"]
+_LEGACY_GROUPED_SWIGLU_BOUNDARY: Mapping[str, Slot[SwiGluBoundary]] = MappingProxyType({
+    _GROUPED_SWIGLU_RECIPE: Slot.of("grouped_epilogue"),
+})
+_SHARED_SWIGLU = _Abi(cann_symbols.DequantSwigluQuant, cann_symbols.DequantSwigluQuant)
+_SWIGLU_GROUP_QUANT = _Abi(cann_symbols.SwiGluQuant, "_C_ascend.npu_swiglu_group_quant", "ascend_custom_ops")
+_SHARED_SWIGLU_ALIGNMENT = 64
+_SHARED_SWIGLU_MIN_GATE_WIDTH = 128
 _GROUPED_CAT = _Abi("catlass_grouped_gemm_bf16", "catlass::gemm::BlockMmad", "catlass")
 _ADD_NORM_QUANT = _Abi(cann_symbols.AddRmsNormDynamicQuant, cann_symbols.AddRmsNormDynamicQuant)
 _ADD_NORM_MX = _Abi(cann_symbols.AddRmsNormDynamicMxQuant, cann_symbols.AddRmsNormDynamicMxQuant)
 _BLOCK_QUANT = _Abi(cann_symbols.DynamicBlockQuantV2, cann_symbols.DynamicBlockQuantV2)
+_RMS_NORM_MX = replace(_BLOCK_QUANT, symbol=cann_symbols.RmsNormDynamicMxQuant)
 _NORM_QUANT_KINDS = frozenset({"add_rmsnorm_quant", "rmsnorm_quant", "ascend_native_norm_quant"})
 _L2NORM = _Abi("l2norm_fwd_kernel2_loop", "l2norm_fwd_kernel2_loop", "triton")
 _PAGED_CACHE_SCATTER = _Abi(SCATTER_PA_KV_CACHE, SCATTER_PA_KV_CACHE, "ascend_custom_ops")
 _TORCH_CACHE_SCATTER = replace(_PAGED_CACHE_SCATTER, launch="torch_npu")
 _SCATTER_PA_CACHE = _Abi("ScatterPaCache", "ScatterPaCache")
-_SPARSE_FLOAT_ATTENTION = _Abi("SparseFlashAttentionVllm", "aclnnSparseFlashAttentionVllm")
+_SCATTER_ND_SK = _Abi("ScatterNdUpdateSk", "_C_ascend.npu_scatter_nd_update_sk", "ascend_custom_ops")
+_KV_COMPRESS_EPILOG_V2 = _Abi(cann_symbols.KvCompressEpilog, "KvCompressEpilogV2", "ascend_custom_ops")
+_GATING_TOPK_MAX_SCORE_OPERANDS = 2
+_INDEX_SCALE_SCATTER = _Abi("index_scale_scatter", cann_symbols.ScatterNdUpdate)
+_GBSA = _Abi(GBSA_GQA_IMPLEMENTATION, cann_symbols.BlockSparseAttention)
+_MINIMAX_QK_CACHE = _Abi(TRITON_QK_NORM_ROPE_CACHE_ABI, TRITON_QK_NORM_ROPE_CACHE_ABI, "triton")
+_GEMMA_RMS_NORM = _Abi("torch_npu.npu_rms_norm", cann_symbols.GemmaRmsNorm)
+_GEMMA_RMS_KERNEL = cann_symbols.GemmaRmsNorm.removeprefix(cann_symbols.CANN_CALL_NAMESPACE)
+_SPARSE_FLOAT_ATTENTION = _Abi(
+    "SparseFlashAttentionVllm", cann_symbols.SparseFlashAttentionVllm, "ascend_custom_ops",
+)
+_PAIRED_FLOAT_ATTENTION = replace(_SPARSE_FLOAT_ATTENTION, implementation=PAIRED_SFA_FLOAT_RECIPE)
+_PAIRED_QUANT_ATTENTION = _Abi(
+    cann_symbols.KvQuantSparseFlashAttention, cann_symbols.KvQuantSparseFlashAttentionVllm, "ascend_custom_ops",
+)
+_PACKED_SFA_CALLER = "npu_kv_quant_sparse_flash_attention_vllm"
+_PACKED_SFA_DTYPES = frozenset({"int8", "fp8_e4m3fn", "fp8_e5m2"})
 _SPARSE_PREFILL = _Abi("pcp_sparse_mla_prefill", cann_symbols.SparseFlashAttention)
 _PAGED_CACHE_SCATTER_NZ = _Abi(cann_symbols.ScatterPaKvCache, cann_symbols.ScatterPaKvCache)
 _C8_ROUND = _Abi(cann_symbols.Clamp, cann_symbols.Round)
 _TRANSPOSE_BATCHMATMUL = _Abi("torch_npu.npu_transpose_batchmatmul", "torch_npu.npu_transpose_batchmatmul", "torch_npu")
 _MATRIX_NZ = _Abi(cann_symbols.MatmulWeightNz, cann_symbols.MatmulWeightNz)
+_DCP_BATCHED_PACK_MAX_HEAD_DIM = 2048
+_DCP_BATCHED_PACK_ROWS_PER_CORE = 8
+_DCP_HEAD_SCATTER_MAX_HEAD_DIM = 512
+_DCP_PACK_TENSOR_RANK = 3
+_DCP_VECTOR_CORES_BY_ARCH: Mapping[str, int] = MappingProxyType({"A2": 48, "A3": 48, "A5": 64})
+_DCP_OUTPUT_PACK_BATCHED = _Abi(
+    "_pack_dcp_output_lse_batched_kernel", "_pack_dcp_output_lse_batched_kernel", "triton",
+)
+_DCP_LSE_MERGE_HEAD_SCATTER = _Abi(
+    "_fused_dcp_lse_combine_head_scatter_kernel", "_fused_dcp_lse_combine_head_scatter_kernel", "triton",
+)
+_TRITON_INDEXER_QUANT_CACHE_INT8 = _Abi(
+    "_indexer_quant_cache_int8_kernel", "_indexer_quant_cache_int8_kernel", "triton",
+)
+_FUSED_EH_NORM = _Abi("_fused_eh_norm_kernel", "_fused_eh_norm_kernel", "triton")
 _STATIC_ABIS = MappingProxyType({
     "pad": _Abi("constant_pad_nd", cann_symbols.ConstantPadNd),
     "add": _Abi(cann_symbols.Add, cann_symbols.Add),
+    "neg": _NEG,
     "scalar_add": _Abi(cann_symbols.Adds, cann_symbols.Adds),
     "mul": _Abi(cann_symbols.Mul, cann_symbols.Mul),
+    "argmax": _Abi(cann_symbols.ArgMax, cann_symbols.ArgMax),
+    "not_equal": _Abi(cann_symbols.NeTensor, cann_symbols.NeTensor),
+    "inplace_index_copy": _Abi(cann_symbols.InplaceIndexCopy, cann_symbols.InplaceIndexCopy),
     "dcp_query_pack": _Abi("_q_gather_prep_head_major_kernel", "_q_gather_prep_head_major_kernel", "triton"),
     "dcp_output_pack": _Abi("_pack_dcp_output_lse_kernel", "_pack_dcp_output_lse_kernel", "triton"),
     "dcp_lse_merge": _Abi("_fused_dcp_lse_combine_kernel", "_fused_dcp_lse_combine_kernel", "triton"),
@@ -390,7 +503,7 @@ _STATIC_ABIS = MappingProxyType({
     "routing": _Abi(cann_symbols.MoeInitRoutingV3, cann_symbols.MoeInitRoutingV3),
     "mean": _Abi(cann_symbols.Mean, cann_symbols.Mean),
     "triangular_solve": _Abi(cann_symbols.TriangularSolve, cann_symbols.TriangularSolve),
-    "embedding": _Abi("embedding", cann_symbols.Index),
+    "embedding": _EMBEDDING,
     "tensor_fill": _Abi("tensor_fill", cann_symbols.InplaceZero),
     "fill": _Abi("tensor_fill", _FILL_SCALAR),
     "softplus": _Abi(_SOFTPLUS, _SOFTPLUS),
@@ -477,6 +590,7 @@ _KIND_ALIASES = MappingProxyType({
     "kda_prefill": "kda",
 })
 _MATRIX = _Abi(cann_symbols.Matmul, cann_symbols.Matmul)
+_MATRIX_FP32_OUTPUT = replace(_MATRIX, symbol=cann_symbols.Mm)
 _QUANT_MATRIX = _Abi(cann_symbols.QuantMatmulV5, cann_symbols.QuantMatmulV5)
 _WEIGHT_ONLY_INT4 = _Abi(cann_symbols.Matmul, cann_symbols.WeightQuantBatchMatmulV2)
 _GDN_COMMIT = _Abi("gdn_recoverssm_commit", "_commit_gdn_state_kernel", "triton")
@@ -490,6 +604,7 @@ _ENGRAM_GATE = _Abi("_engram_gate_kernel", "_engram_gate_kernel", "triton")
 _ENGRAM_GATE_A3 = replace(_ENGRAM_GATE, symbol="_engram_gate_a3_kernel")
 _ENGRAM_BROADCAST = _Abi("engram_broadcast", "HcclBroadcast", "hccl")
 _INDEX_LIGHTNING = _Abi(cann_symbols.LightningIndexer, cann_symbols.LightningIndexer)
+_INDEX_QUANT_LIGHTNING = _Abi(cann_symbols.InnerQuantLightningIndexer, cann_symbols.InnerQuantLightningIndexer)
 _INDEX_SCORES = _Abi("index_scores", "_glm5_next_lightning_indexer_score_kernel", "triton")
 _ATTENTION_GATE = _Abi("_flash_attention_gate_kernel", "_flash_attention_gate_kernel", "triton")
 _KDA_SCAN = _Abi("chunk_gated_delta_rule_fwd_kernel_h_blockdim64_kda",
@@ -552,6 +667,11 @@ _BASE_SOURCE_ABIS = MappingProxyType({
                                      PACKAGED_QUANT_SPARSE_LIGHTNING_INDEXER, "ascend_custom_ops"),
     "cann_pool_key_indexer": _Abi(cann_symbols.PoolKeyIndexer, cann_symbols.PoolKeyIndexer),
     "indexer_quant_cache": _PAGED_CACHE_SCATTER,
+    "triton_indexer_quant_cache_int8": _TRITON_INDEXER_QUANT_CACHE_INT8,
+    "_indexer_quant_cache_int8_kernel": _TRITON_INDEXER_QUANT_CACHE_INT8,
+    "draft_eh_norm": _FUSED_EH_NORM,
+    "_fused_eh_norm_kernel": _FUSED_EH_NORM,
+    "kda_spec_output_scatter": _STATIC_ABIS["inplace_index_copy"],
     "cann_indexer_quant_cache_c8": _Abi("cann_indexer_quant_cache_c8", cann_symbols.IndexerQuantCache),
     "hc_inv_rms": _Abi("hc_inv_rms", "hc_inv_rms", "triton"),
     "hc_affine": _Abi("hc_affine", "hc_affine", "triton"),
@@ -561,6 +681,7 @@ _BASE_SOURCE_ABIS = MappingProxyType({
     "router_correction_bias": _STATIC_ABIS["add"],
     "router_bias": _STATIC_ABIS["add"],
     "router_group_mask": _STATIC_ABIS["masked_fill"],
+    "vocab_embedding_mask": _STATIC_ABIS["masked_fill"],
     "index_key_basis_scale": _STATIC_ABIS["mul"],
     "index_query_basis_scale": _STATIC_ABIS["mul"],
     "index_weights_scale": _STATIC_ABIS["mul"],
@@ -609,7 +730,7 @@ _BASE_SOURCE_ABIS = MappingProxyType({
     "compress_norm": _STATIC_ABIS["rmsnorm"],
     "final_norm": _STATIC_ABIS["rmsnorm"],
     "gate_alpha_softplus": _STATIC_ABIS["softplus"],
-    "index_query_quantize": _Abi("_quantize_indexer_query_kernel", "_quantize_indexer_query_kernel", "triton"),
+    "index_query_quantize": _STATIC_ABIS["quantize"],
     "linear_output_norm_gate": _Abi("_layer_norm_fwd_1pass_kernel_npu", "_layer_norm_fwd_1pass_kernel_npu", "triton"),
     "delta_gates": _Abi("kda_gate_fwd_kernel", "kda_gate_fwd_kernel", "triton"),
     "hc_combine": _Abi("_hc_combine_kernel", "_hc_combine_kernel", "triton"),
@@ -676,12 +797,14 @@ _KNOWN_ABIS = (
     _FIA,
     _DENSE_C8,
     _MQSMLA,
+    _MQSMLA_DSL,
     _FLASH_MLA,
     _DSA,
     _QFA_N2TGD,
     _QFA_TND,
     _GDN_ARCH22,
-    _GDN_ARCH35,
+    _GDN_A3,
+    _GDN_A5,
     _GDN_DECODE,
     _GDN_OUTPUT,
     _KDA,
@@ -694,6 +817,7 @@ _KNOWN_ABIS = (
     _GROUPED_GEMM,
     _GROUPED_SWIGLU,
     _GROUPED_SWIGLU_A5,
+    _SWIGLU_GROUP_QUANT,
     _GROUPED_CAT,
     _ADD_NORM_QUANT,
     _ADD_NORM_MX,
@@ -706,6 +830,10 @@ _KNOWN_ABIS = (
     _MXFP4_INDEX_QUERY,
     _MXFP4_INDEX_STORE,
     _MXFP4_QLI,
+    _SCATTER_ND_SK,
+    _KV_COMPRESS_EPILOG_V2,
+    _INDEX_SCALE_SCATTER,
+    _MINIMAX_QK_CACHE,
     _REGION_SCORE,
     _MATRIX,
     _MATRIX_NZ,
@@ -740,6 +868,7 @@ class SourceLogicalAbi(LogicalAbiDeclaration):
     value_head_dim: Slot[int] = EMPTY_SLOT
     scale_count: Slot[int] = EMPTY_SLOT
     metadata_batch: Slot[int] = EMPTY_SLOT
+    swiglu_boundary: Slot[SwiGluBoundary] = EMPTY_SLOT
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -763,6 +892,7 @@ class SourceLogicalAbi(LogicalAbiDeclaration):
             "value_head_dim": encode(self.value_head_dim),
             "scale_count": encode(self.scale_count),
             "metadata_batch": encode(self.metadata_batch),
+            "swiglu_boundary": encode(self.swiglu_boundary),
         }
 
 
@@ -791,7 +921,7 @@ class _Call:
 
     @property
     def moe_comm_method(self) -> str:
-        if self.feature_plan.present:
+        if self.feature_plan.present and self.feature_plan.value.moe.moe_comm_policy != "auto":
             return self.feature_plan.value.moe.moe_comm_policy
         return self.source.moe_comm_method.value_or("")
 
@@ -813,6 +943,17 @@ class _Call:
     @property
     def source_recipe(self) -> str:
         return self.op.logical_attrs.source_recipe.value_or("")
+
+    @property
+    def swiglu_boundary(self) -> Slot[SwiGluBoundary]:
+        """Decode older logical graphs that used a grouped epilogue recipe."""
+        typed = self.source.swiglu_boundary
+        if self.source_recipe not in _LEGACY_GROUPED_SWIGLU_BOUNDARY:
+            return typed
+        declared = _LEGACY_GROUPED_SWIGLU_BOUNDARY[self.source_recipe]
+        if typed.present and typed != declared:
+            raise ModelingError(f"swiglu_boundary_conflict:{self.op.op_id}")
+        return declared
 
     @property
     def native_kind(self) -> str:
@@ -877,13 +1018,42 @@ def _attention(call: _Call, query_binding: Slot[AbiQueryKey]) -> tuple[tuple[_Ab
     return (_FIA,), ""
 
 
+def _sparse_mla_caller(call: _Call, query: AbiQueryKey | None) -> _Abi | None:
+    caller = call.source.kernel.value_or("")
+    if caller == _PACKED_SFA_CALLER or (query is not None and query.abi_id == _PAIRED_QUANT_ATTENTION.symbol):
+        return _PAIRED_QUANT_ATTENTION
+    if call.abi.paired_float_sfa.value_or(False):
+        if call.arch in {"A3", "A5"} and (caller == "mla_attention" or call.native_kind == _SPARSE_FLOAT_ATTENTION.symbol):
+            return _PAIRED_FLOAT_ATTENTION
+        return _Abi(PAIRED_SFA_FLOAT_RECIPE, cann_symbols.SparseFlashAttention)
+    if query is not None and query.abi_id == _SPARSE_FLOAT_ATTENTION.symbol:
+        return _SPARSE_FLOAT_ATTENTION
+    return None
+
+
+def _is_vector_neg(call: _Call) -> bool:
+    if call.native_kind in {NEG_ABI_ID, "Neg"}:
+        return True
+    if call.op.semantic_kind not in {"elementwise", "neg"}:
+        return False
+    semantics = call.op.semantics
+    if semantics.present and isinstance(vector := semantics.value, VectorSemantics):
+        return len(vector.terms) == 1 and vector.terms[0].operation == "neg"
+    return False
+
+
 def _mla(call: _Call, kind: str, query_binding: Slot[AbiQueryKey]) -> tuple[tuple[_Abi, ...], str]:
     query = query_binding.value if query_binding.present else None
     if call.op.logical_attrs.program_kind.text_or("") == "dense_latent_attention_generic":
         return (_mla_fia(call),), ""
+    is_dsl_mqsmla = (
+        (query is not None and query.abi_id == _MQSMLA_DSL.symbol)
+        or call.native_kind == _MQSMLA_DSL.symbol
+        or call.layout == "MIXED_FP8_FP4_544_320"
+    )
     # The generic MLA cache plan uses PACKED_LATENT on every architecture.
     # An explicit sparse packed request still requires the A5 kernel.
-    requires_mqsmla = call.op.semantic_kind == "mqsmla_attention" or (
+    requires_mqsmla = is_dsl_mqsmla or call.op.semantic_kind == "mqsmla_attention" or (
         kind == "dsa" and call.layout == "PACKED_LATENT"
     )
     packed_payload = query is None or any(
@@ -891,18 +1061,28 @@ def _mla(call: _Call, kind: str, query_binding: Slot[AbiQueryKey]) -> tuple[tupl
         for port in query.operands
     )
     if requires_mqsmla or (call.arch == "A5" and call.layout == "PACKED_LATENT" and packed_payload):
+        target_abi = _MQSMLA_DSL if is_dsl_mqsmla else _MQSMLA
+        heads = call.op.logical_attrs.local_q_heads.value_or(0)
+        if not heads and query is not None and query.operands and len(query.operands[0].shape) >= 3:
+            heads = query.operands[0].shape[-2]
+        if requires_mqsmla and call.arch == "A5" and not mqsmla_heads_supported(heads):
+            return (), f"{target_abi.implementation}:mqsmla_local_q_heads={heads}:requires_n1_ge_64_aligned_16"
+        valid_layout = (
+            call.layout in {"PA_BBND", "MIXED_FP8_FP4_544_320", "PACKED_LATENT", "ND"}
+            if is_dsl_mqsmla else call.layout == "PACKED_LATENT"
+        )
         if (
             call.arch == "A5"
-            and call.layout == "PACKED_LATENT"
+            and valid_layout
             and call.quant.activation_dtype in {"bf16", "bfloat16"}
             and call.source.kv_heads.value_or(1) == 1
             and call.op.logical_attrs.head_dim.value_or(512) == 512
             and call.abi.rope_dim.value_or(64) == 64
-            and mqsmla_heads_supported(call.op.logical_attrs.local_q_heads.value_or(8))
+            and mqsmla_heads_supported(heads)
         ):
-            return (_MQSMLA,), ""
+            return (target_abi,), ""
         if requires_mqsmla:
-            return (), f"{_MQSMLA.implementation}:requires_a5_packed_latent_geometry"
+            return (), f"{target_abi.implementation}:requires_a5_packed_latent_geometry"
     if kind == "dsa":
         return (_DSA,), ""
     fia = _mla_fia(call) if kind == "mla" else _PAGED_MLA_FIA
@@ -936,15 +1116,17 @@ def _recurrent(call: _Call, kind: str, query: Slot[AbiQueryKey]) -> tuple[tuple[
         return (native, _KDA_SCAN), ""
     if call.decode or kind == "gdn_decode":
         return (_GDN_DECODE,), ""
-    gdn = _GDN_ARCH22 if call.arch in _ARCH22 else _GDN_ARCH35
+    gdn = _GDN_PREFILL_BY_ARCH[call.arch]
     # The packed recurrent call consumes the ABI's Q slice. A layer-wide
     # activation binding can describe the quantized expert projections.
     activation_dtype = call.quant.activation_dtype
+    state_dtype = call.source.state_dtype.value_or("")
     if query.present:
         activation_dtype = next((port.dtype for port in query.value.operands if port.role == "query"), activation_dtype)
+        state_dtype = next((port.dtype for port in query.value.operands if port.role == "initial_state"), state_dtype)
     if not (
         activation_dtype in {"bf16", "bfloat16"}
-        and call.source.state_dtype.value_or("fp32") == "fp32"
+        and state_dtype in {"", "bf16", "bfloat16", "fp32"}
         and gdn_chunk64_supported(
             call.abi.local_k_heads.value_or(1),
             call.abi.local_v_heads.value_or(1),
@@ -953,37 +1135,42 @@ def _recurrent(call: _Call, kind: str, query: Slot[AbiQueryKey]) -> tuple[tuple[
         )
     ):
         return (), f"{gdn.implementation}:ineligible_chunk64_geometry_or_dtype"
-    if call.arch in _ARCH22 and not call.abi.fla_npu_available.value_or(True):
+    if (call.arch == "A3" and state_dtype == "fp32"
+            and call.policy.stack_id != StackReleasePin.IDEAL_TARGET.value):
+        return (), f"{gdn.implementation}:canonical_chunk_requires_bf16_state"
+    if call.arch == "A2" and not call.abi.fla_npu_available.value_or(True):
         return (), f"{gdn.implementation}:fla_npu_unavailable"
     return (gdn,), ""
 
 
 def _ordinary_moe(call: _Call) -> tuple[_Abi, ...]:
     ep = call.op.logical_attrs.ep.value_or(1)
+    method = call.moe_comm_method
     gather = _MOE_ALLGATHER[call.combine, (call.feature_plan.value.parallel.sp_enabled if call.feature_plan.present else call.source.sp.value_or(False))]
-    if call.moe_comm_method == "allgather" or ep <= 1:
+    if method == "allgather" or ep <= 1:
         return (gather,)
-    if call.moe_comm_method == "alltoallv":
+    if method == "alltoallv":
         return (_ALL_TO_ALL_V, _ALL_TO_ALL)
-    fallback = _ALL_TO_ALL
-    if call.arch == "A2" or (call.arch == "A5" and ep <= call.op.logical_attrs.top_k.value_or(1)):
-        fallback = gather
-    if call.source.lora.value_or(False) or call.moe_comm_method == "alltoall":
+    if call.source.lora.value_or(False) or method == "alltoall":
         return (_ALL_TO_ALL,)
     capacity_ok = call.op.logical_attrs.num_tokens.value_or(0) <= call.abi.mc2_capacity.value_or(256)
     density_ok = call.arch != "A2" or (ep >= 16 and call.op.logical_attrs.num_experts.value_or(0) <= 24 * ep)
-    if call.moe_comm_method in {"mc2", "always_mc2"} or (capacity_ok and density_ok):
+    if method in {"mc2", "always_mc2"} or (capacity_ok and density_ok):
         stage = "combine" if call.combine else "dispatch"
         native = _MC2.get((call.arch, stage))
         transport = (native,) if native is not None else (_MC2["A3", stage], _MC2["A5", stage])
-        return (*transport, fallback)
-    return (fallback,)
+        return transport if call.arch == "A5" else (*transport, gather if call.arch == "A2" else _ALL_TO_ALL)
+    if call.arch == "A2" or (call.arch == "A5" and ep <= call.op.logical_attrs.top_k.value_or(1)):
+        return (gather,)
+    return (_ALL_TO_ALL,)
 
 
 def _fused_moe(call: _Call, abi: _Abi, mode: int) -> str:
     ep = call.op.logical_attrs.ep.value_or(1)
     if mode == 1:
-        if call.arch == "A3" and 1 < ep <= 32 and not call.source.lora.value_or(False):
+        if (call.arch == "A3" and 1 < ep <= 32 and not call.source.lora.value_or(False)
+                and (call.op.semantic_kind != "megamoe"
+                     or call.op.logical_attrs.megamoe_geometry_eligible.value_or(False))):
             return ""
         return f"{abi.implementation}:ineligible_arch_or_geometry"
     if mode not in {2, 3}:
@@ -1013,38 +1200,60 @@ def _fused_moe(call: _Call, abi: _Abi, mode: int) -> str:
 
 def _moe(call: _Call) -> tuple[tuple[_Abi, ...], str]:
     mode = call.fused_mode
-    materialized_megamoe = call.op.semantic_kind == "megamoe" and call.op.logical_attrs.megamoe_geometry_eligible.value_or(False)
-    if materialized_megamoe:
-        reason = _fused_moe(call, _MEGA, mode)
-        return (_ordinary_moe(call), reason) if reason else ((_MEGA,), "")
-    ordinary = _ordinary_moe(call)
-    if not mode or call.moe_comm_method in {
-        "allgather",
-        "alltoall",
-        "alltoallv",
-        "mc2",
-        "always_mc2",
-    }:
-        return ordinary, ""
     fused = _FUSED_MC2 if mode == 1 else _MEGA
-    reason = _fused_moe(call, fused, mode)
-    return (ordinary, reason) if reason else ((fused, *ordinary), "")
+    if call.op.semantic_kind == "megamoe":
+        reason = _fused_moe(call, fused, mode)
+        return ((), reason) if reason else ((fused,), "")
+    return _ordinary_moe(call), ""
 
 
-def _grouped_moe(call: _Call) -> tuple[tuple[_Abi, ...], str]:
+def grouped_swiglu_abi(arch: str, *, weight_dtype: str = "") -> _Abi | None:
+    if arch in _ARCH22:
+        return _GROUPED_SWIGLU if weight_dtype == "int4" else _GROUPED_SWIGLU_A3
+    return _GROUPED_SWIGLU_A5 if arch == "A5" else None
+
+
+def shared_swiglu_fused_width(revision: str, width: int) -> bool:
+    """Apply the selected shared caller's local-width contract."""
+    release, _, commit = revision.strip().lower().partition("+")[0].partition("@")
+    rc1, _, rc1_commit = StackReleasePin.ASCEND_V0340RC1.value.partition("@")
+    nightly, _, nightly_commit = StackReleasePin.ASCEND_NIGHTLY.value.partition("@")
+    gate_width = 2 * width
+    if gate_width % _SHARED_SWIGLU_ALIGNMENT and (
+        release in {rc1, rc1.removeprefix("v"), "rc1"}
+        or commit.startswith(rc1_commit) or release.startswith(rc1_commit)
+    ):
+        raise ModelingError(
+            f"NGP#17:dequant_swiglu_quant_v2_lastdim_alignment:{rc1}:"
+            f"lastdim={gate_width}:requires_multiple_of_{_SHARED_SWIGLU_ALIGNMENT}"
+        )
+    if release in {"nightly", nightly} or commit.startswith(nightly_commit) or release.startswith(nightly_commit):
+        return gate_width >= _SHARED_SWIGLU_MIN_GATE_WIDTH and gate_width % _SHARED_SWIGLU_ALIGNMENT == 0
+    return True
+
+
+def _grouped_moe(call: _Call, query: Slot[AbiQueryKey]) -> tuple[tuple[_Abi, ...], str]:
     activation = routed_activation_dtype(call.quant)
     weight = call.quant.ffn_routed_weight
-    if (call.feature_plan.value.fusions.gmm_swiglu_quant if call.feature_plan.present else call.abi.fuse_swiglu_quant.value_or(False)):
-        fused = _GROUPED_SWIGLU_A5 if call.arch == "A5" else _GROUPED_SWIGLU
-        int8 = activation == "int8" and weight in (
-            {"int8"} if call.arch == "A5" else {"int4", "int8"}
-        )
+    contracted = call.swiglu_boundary.text_or() == "grouped_epilogue"
+    if contracted:
+        weight_layout = call.layout
+        if query.present and len(query.value.operands) >= 2:
+            payload, matrix = query.value.operands[:2]
+            activation = payload.quant_mode if payload.quant_mode in {"mx_fp4", "mx_fp8"} else payload.dtype
+            weight = matrix.quant_mode if matrix.quant_mode in {"mx_fp4", "mx_fp8"} else matrix.dtype
+            weight_layout = matrix.layout
+        fused = grouped_swiglu_abi(call.arch, weight_dtype=weight)
+        if fused is None:
+            return (), "grouped_swiglu_quant:unsupported_arch"
+        int8 = activation == "int8" and weight == "int8"
+        int4 = activation == "int8" and weight == "int4" and call.arch in _ARCH22
         mx = call.arch == "A5" and any(
             activation in group and weight in group for group in (_MXFP4, _MXFP8)
         )
-        if (int8 or mx) and call.layout in {"NZ", "FRACTAL_NZ"}:
-            return (fused, _GROUPED_GEMM), ""
-        return (_GROUPED_GEMM,), f"{fused.implementation}:ineligible_dtype_or_layout"
+        if (int8 or int4 or mx) and (call.layout in {"NZ", "FRACTAL_NZ"} or weight_layout in {"NZ", "FRACTAL_NZ"}):
+            return (fused,), ""
+        return (), f"{fused.implementation}:ineligible_dtype_or_layout"
     if (
         call.abi.catlass_grouped_gemm.value_or(False)
         and activation == weight == "bf16"
@@ -1063,10 +1272,12 @@ _OBSERVED_ABIS = MappingProxyType({
     _GDN_GROUPED_COMMIT.symbol: _GDN_GROUPED_COMMIT,
     **{symbol: _Abi(symbol, symbol, "triton") for symbol in (
         "_triton_rope", "split_qkv_rmsnorm_rope_kernel", "_map_to_physical_kernel",
+        "precopy_mamba_align_fused_kernel", "_compact_conv_state_kernel",
+        "_commit_kda_state_kernel", "_commit_kda_state_grouped_kernel",
         "_record_expert_tokens_kernel", "_ngram_scan_kernel", "_ngram_finalize_kernel",
         "_prepare_commit_plan_kernel",
         "_selector_walk_kernel_ascend", "_post_update_num_computed_tokens_kernel", "_write_output",
-        "_prepare_gdn_kernel", "fused_qkvzba_split_reshape_cat_kernel", "_fused_merge_kernel",
+        "_write_keypool_caches_kernel", "_prepare_gdn_kernel", "fused_qkvzba_split_reshape_cat_kernel", "_fused_merge_kernel",
         "_dcp_local_seq_lens_kernel", "_penalties_kernel", "split_qkv_rmsnorm_rope_simt_kernel",
         "_pack_prompt_bin_mask_kernel", "_bincount_kernel", "_pack_t1_peer",
     )},
@@ -1134,6 +1345,13 @@ _EP_COLLECTIVE_ABIS = MappingProxyType({
     for kind in ("alltoall", "alltoallv", "allgather", "reduce_scatter")
 })
 
+_CATALOG_ABI_ALIASES = MappingProxyType({
+    "KvCompressEpilogV2": _STATIC_ABIS["kv_compress_epilog"].implementation,
+    "ScatterNdUpdateSk": _STATIC_ABIS["state_scatter"].implementation,
+    cann_symbols.AddRmsNorm: _STATIC_ABIS["add_rmsnorm"].implementation,
+    cann_symbols.MoeGatingTopKHash: _STATIC_ABIS["moe_gating_topk_hash"].implementation,
+})
+
 # Direct catalog requests use the entry ID as their implementation. The
 # capability matrix also contains evidence-only entries with no physics leaf.
 _CATALOG_DIRECT_IMPLEMENTATIONS = frozenset({
@@ -1146,8 +1364,7 @@ _CATALOG_DIRECT_IMPLEMENTATIONS = frozenset({
     "_gdn_recoverssm_verify_kernel", "_glm5_next_lightning_indexer_score_kernel", "_hc_combine_norm_kernel",
     "_kda_recoverssm_verify_kernel", "_prepare_nonempty_keypool_inputs_kernel", "_remap_sort",
     "_swiglustep_kernel", "_triton_rope_siso", cann_symbols.AllGatherMatmulV2, cann_symbols.CausalConv1d,
-    cann_symbols.ChunkGatedDeltaRule, cann_symbols.ChunkGatedDeltaRuleArch22,
-    cann_symbols.ChunkGatedDeltaRuleArch35, cann_symbols.ChunkGatedDeltaRuleFwd,
+    cann_symbols.ChunkGatedDeltaRule, cann_symbols.ChunkGatedDeltaRuleFwd,
     cann_symbols.DequantSwigluQuant, cann_symbols.Div, cann_symbols.DynamicMxQuant,
     cann_symbols.GenericBlockSparseAttention, cann_symbols.GroupedMatmulSwigluQuant,
     cann_symbols.GroupedMatmulSwigluQuantV2, cann_symbols.Index, cann_symbols.IndexerQuantCache,
@@ -1164,8 +1381,20 @@ _CATALOG_IMPLEMENTATIONS = frozenset(
 ) | _CATALOG_DIRECT_IMPLEMENTATIONS
 
 
+_SEALED_MSO_SUPERKERNEL_MARKERS = frozenset({
+    "sk_scope_kernel_begin_dav_2201",
+    "sk_placeholder_kernel_dav_2201",
+    "sk_scope_kernel_end_dav_2201",
+    "sk_scope_kernel_begin_dav_3510",
+    "sk_placeholder_kernel_dav_3510",
+    "sk_scope_kernel_end_dav_3510",
+})
+
+
 def _is_superkernel_primitive(name: str) -> bool:
     lower = name.casefold()
+    if lower in _SEALED_MSO_SUPERKERNEL_MARKERS:
+        return False
     compact = lower.replace("_", "").replace("-", "")
     return lower.startswith("sk_") or "superkernel" in compact
 
@@ -1239,6 +1468,11 @@ def superkernel_dcci_floor(
     return floor
 
 
+def _has_metadata_input(op: LogicalOpNode) -> bool:
+    return any(value_id == f"{producer}.metadata" and op.logical_inputs[index].name == value_id
+               for index, producer, value_id in op.input_producers)
+
+
 def _candidates(call: _Call, query_binding: Slot[AbiQueryKey]) -> tuple[tuple[_Abi, ...], str]:
     """[Cohesive-Pipeline] Select ordered ABI candidate bindings for a logical operator call.
 
@@ -1249,7 +1483,94 @@ def _candidates(call: _Call, query_binding: Slot[AbiQueryKey]) -> tuple[tuple[_A
     kind = _KIND_ALIASES.get(call.op.semantic_kind, call.op.semantic_kind).removeprefix(
         "mindie_sd_"
     )
+    if call.arch == "A5" and kind in {"megamoe", "moe_dispatch", "moe_combine", "mc2_protocol"}:
+        requested = call.feature_plan.value.moe.enable_fused_mc2 if call.feature_plan.present else call.fused_mode
+        if requested == 3 and routed_activation_dtype(call.quant) == "int8" and call.quant.ffn_routed_weight in {"int8", "w8a8"}:
+            raise ModelingError(NGP18_REASON)
     source_recipe = call.source_recipe
+    if kind == "mla_prolog" and call.native_kind == cann_symbols.MlaPrologV4WeightNz:
+        return (_Abi("ascend_mla_prolog_v4", cann_symbols.MlaPrologV4WeightNz),), ""
+    if call.native_kind == _KV_RMS_ROPE_CACHE.symbol:
+        return (_KV_RMS_ROPE_CACHE,), ""
+    if kind == "embedding" and call.arch == "A2":
+        return (_Abi("embedding", cann_symbols.Index),), ""
+    if call.source.kernel == Slot.of(_KDA_VERIFY.symbol):
+        return (_KDA_VERIFY,), ""
+    if (sparse_mla := _sparse_mla_caller(call, query)) is not None:
+        return (sparse_mla,), ""
+    if _is_vector_neg(call) or (query is not None and query.abi_id == _NEG.symbol):
+        return (_NEG,), ""
+    cache_kind = call.op.logical_attrs.cache_kind.value_or("none")
+    if (
+        call.native_kind in {_SCATTER_ND_SK.symbol, _SCATTER_ND_SK.implementation}
+        or (query is not None and query.abi_id in {_SCATTER_ND_SK.symbol, _SCATTER_ND_SK.implementation})
+    ):
+        return (_SCATTER_ND_SK,), ""
+    if call.op.semantic_kind in {"cache_store", "kv_cache_write"} and cache_kind == "index_scale_store":
+        if (
+            query is not None
+            and not query.has_kpool_indexer
+            and call.op.logical_attrs.kv_plane_count.value_or(1) == 1
+            and len(query.operands) == 3
+            and (query.operands[0].role, query.operands[1].role) == ("key_cache", "slot_mapping")
+        ):
+            return (_SCATTER_ND_SK, _INDEX_SCALE_SCATTER), ""
+        return (_INDEX_SCALE_SCATTER,), ""
+    if (call.op.semantic_kind in {"cache_store", "kv_cache_write"} and cache_kind == "index_store"
+            and call.op.logical_attrs.kv_plane_count.value_or(1) == 1 and query is not None
+            and len(query.operands) == 3
+            and (query.operands[0].role, query.operands[1].role) == ("key_cache", "slot_mapping")):
+        if call.arch == "A5" and query.operands[-1].dtype == "bf16":
+            return (_SCATTER_PA_CACHE, _SCATTER_ND_SK), ""
+        return (_SCATTER_ND_SK, _INDEX_SCALE_SCATTER), ""
+    if call.op.semantic_kind == "cache_store" and call.source.kernel == Slot.of(_COMPRESSOR_RING_UPDATE.symbol):
+        return (_COMPRESSOR_RING_UPDATE,), ""
+    if call.op.logical_attrs.native_kind == Slot.of(SymbolName(_DCP_FP32_INDEXER.symbol)):
+        return (_DCP_FP32_INDEXER,), ""
+    if call.op.logical_attrs.native_kind == Slot.of(SymbolName(_MINIMAX_QK_CACHE.symbol)):
+        return (_MINIMAX_QK_CACHE,), ""
+    if kind == "rmsnorm" and call.op.logical_attrs.native_kind == Slot.of(SymbolName(_GEMMA_RMS_KERNEL)):
+        return (_GEMMA_RMS_NORM,), ""
+    if (kind == "attention" and call.op.logical_attrs.native_kind == Slot.of(SymbolName(cann_symbols.GenericBlockSparseAttention))
+            and call.op.logical_attrs.fa_quant_mode.text_or("") != "mxfp8_qfa"):
+        return (_GBSA,), ""
+    if kind == "moe_gating_topk_hash" or (
+        kind == "moe_gating_topk"
+        and call.op.logical_attrs.native_kind == Slot.of(SymbolName(cann_symbols.MoeGatingTopKHash))
+    ):
+        return (_STATIC_ABIS["moe_gating_topk_hash"],), ""
+    if kind == "moe_gating_topk" and call.op.logical_attrs.native_kind == Slot.of(SymbolName(cann_symbols.MoeGatingTopK)):
+        return (_STATIC_ABIS["moe_gating_topk"],), ""
+    semantics = call.op.semantics
+    if (kind == "swiglu" and semantics.present
+            and isinstance(semantics.value, NormPointwiseSemantics)
+            and semantics.value.activation.kind == "clipped_swiglu"
+            and query is not None and len(query.operands) == len(query.outputs) == 1
+            and query.operands[0].shape and query.outputs[0].shape
+            and query.operands[0].shape[-1] == 2 * query.outputs[0].shape[-1]):
+        return (_SOURCE_ABIS["clipped_swiglu"],), ""
+    if call.op.semantic_kind == "megamoe":
+        return _moe(call)
+    boundary = call.swiglu_boundary.text_or()
+    if boundary == "grouped_epilogue":
+        return _grouped_moe(call, query_binding)
+    if boundary == "shared_dequant":
+        return (_SHARED_SWIGLU,), ""
+    if boundary == "shared_accumulator":
+        return (_QUANT_MATRIX,), ""
+    if kind in {"kv_offload_h2d", "memfabric_entry_gather"} and source_recipe == "memfabric_entry_gather":
+        return (_OFFLOAD_GATHER,), ""
+    if kind in {"kv_offload_d2h", "kv_offload_h2d", "memfabric_sparse_copy_d2h", "memfabric_sparse_copy_h2d"}:
+        sparse = (_OFFLOAD_SPARSE_KV, _OFFLOAD_SPARSE_MOE)
+        if query is not None:
+            transfer = tuple(abi for abi in sparse if query.abi_id == abi.symbol)
+            if transfer:
+                return transfer, ""
+        return (_SWAP_BLOCKS,), ""
+    if kind in {"kv_offload_exchange", "memfabric_kv_exchange"}:
+        return (_OFFLOAD_EXCHANGE,), ""
+    if kind == "memfabric_entry_gather":
+        return (_OFFLOAD_GATHER,), ""
     if kind == "slice":
         return (_AFFINE_SLICE,), ""
     if kind == "contiguous_tensor_move":
@@ -1276,8 +1597,6 @@ def _candidates(call: _Call, query_binding: Slot[AbiQueryKey]) -> tuple[tuple[_A
         return (_STATIC_ABIS["add"],), ""
     if source_recipe == "catalog_vision_merge" and domain_id_text(call.source.semantic_family) == "spatial_merge_concat":
         return (_STATIC_ABIS["tensor_copy"],), ""
-    if source_recipe == PAIRED_SFA_FLOAT_RECIPE and call.abi.paired_float_sfa.value_or(False):
-        return (_Abi(PAIRED_SFA_FLOAT_RECIPE, cann_symbols.SparseFlashAttention),), ""
     if kind == _SPARSE_PREFILL.symbol and query is not None and query.graph_motif == "sparse_mla_attention":
         return (_SPARSE_PREFILL,), ""
     if source_recipe == "draft_d2t_scatter" and call.op.role == "draft" and kind == "elementwise":
@@ -1285,8 +1604,10 @@ def _candidates(call: _Call, query_binding: Slot[AbiQueryKey]) -> tuple[tuple[_A
     if source_recipe == "route_normalize" and kind in {"elementwise", _ROUTE_NORMALIZE.symbol} and query is not None:
         return (_ROUTE_NORMALIZE,), ""
     if (kind == "kv_compress_epilog" and query is not None and query.operands
-            and query.operands[0].role == "cache" and query.operands[0].dtype == "uint8"
+            and query.operands[0].role == "cache" and query.operands[0].dtype in {"uint8", "fp8_e4m3fn"}
             and (call.abi.native_quantize_and_scatter.value_or(False) or call.op.semantic_kind == "kv_compress")):
+        if call.arch == "A5":
+            return (_KV_COMPRESS_EPILOG_V2, _STATIC_ABIS["kv_compress_epilog"]), ""
         return (_STATIC_ABIS["kv_compress_epilog"],), ""
     if source_recipe == "cann_keypool_state_gather":
         return (_STATIC_ABIS["tensor_select"],), ""
@@ -1294,6 +1615,10 @@ def _candidates(call: _Call, query_binding: Slot[AbiQueryKey]) -> tuple[tuple[_A
         return (_STATIC_ABIS["tensor_select"],), ""
     if source_recipe == "index_cache_fold":
         return (_INDEX_CACHE_FOLD,), ""
+    for declared in (_INDEX_SCALE_SCATTER, _SCATTER_ND_SK, _BLOCK_QUANT):
+        if (query is not None and query.abi_id in {declared.symbol, declared.implementation}
+                or call.native_kind in {declared.symbol, declared.symbol.removeprefix(CANN_CALL_NAMESPACE), declared.implementation}):
+            return (declared,), ""
     if source_recipe == "cann_keypool_nonempty_inputs":
         symbol = "_prepare_nonempty_keypool_inputs_kernel"
         return (_Abi(symbol, symbol, "triton"),), ""
@@ -1304,6 +1629,13 @@ def _candidates(call: _Call, query_binding: Slot[AbiQueryKey]) -> tuple[tuple[_A
     if source_recipe == "index_pack" and call.native_kind == "_pack_qsa_group_indices_kernel":
         # Both packers execute the same declared sparse-index memory stages.
         return (_Abi("_pack_indices_kernel", "_pack_qsa_group_indices_kernel", "triton"),), ""
+    if query and query.abi_id in {_MQSMLA_DSL.symbol, _MQSMLA_DSL.implementation}:
+        heads = call.op.logical_attrs.local_q_heads.value_or(0)
+        if not heads and query.operands and len(query.operands[0].shape) >= 3:
+            heads = query.operands[0].shape[-2]
+        if call.arch == "A5" and not mqsmla_heads_supported(heads):
+            return (), f"{_MQSMLA_DSL.implementation}:mqsmla_local_q_heads={heads}:requires_n1_ge_64_aligned_16"
+        return (_MQSMLA_DSL,), ""
     if query and query.abi_id in {_MQSMLA.symbol, _MQSMLA.implementation}:
         return (_MQSMLA,), ""
     if call.op.logical_attrs.kv_pointwise_kind.value_or("cast_int8") == "round":
@@ -1359,19 +1691,31 @@ def _candidates(call: _Call, query_binding: Slot[AbiQueryKey]) -> tuple[tuple[_A
         return (_SOURCE_ABIS["sparse_lightning_indexer"],), ""
     if (source_recipe == "latent_attention0" and call.op.logical_attrs.program_kind.text_or("") == "indexed_attention"
             and any(dep.endswith(".dcp_query_allgather") for dep in call.op.data_deps)
-            and any(dep.endswith(".ai_cpu_meta_SparseFlashMlaMetadata") for dep in call.op.data_deps)):
+            and _has_metadata_input(call.op)):
         return (_DSA,), ""
-    if source_recipe == "compress_ring_cache_update" and call.source.kernel.value_or("") == _COMPRESSOR_RING_UPDATE.symbol:
-        return (_COMPRESSOR_RING_UPDATE,), ""
-    if (source_recipe == "quant_lightning_indexer" and call.arch == "A3"
+    if call.native_kind == cann_symbols.SparseFlashMla and kind in {"mla", "dsa", "paged_mla", "attention"}:
+        return (_DSA,), ""
+    if (call.op.logical_attrs.native_kind == Slot.of(SymbolName(cann_symbols.QuantLightningIndexerV2)) and call.arch == "A3"
             and call.abi.candidate_scores_dtype.text_or("") == "fp32" and call.abi.dcp_int8_indexer_ports.value_or(False)):
         return (_DCP_FP32_INDEXER,), ""
+    if source_recipe == "quant_lightning_indexer" and query is not None:
+        if (call.arch == "A5" and query.dcp_size > 1 and call.abi.candidate_scores_dtype.text_or("") == "bf16"
+                and tuple(port.dtype for port in query.outputs) == ("int32", "bf16")):
+            operands = _fp8_indexer_query(query).operands
+            if tuple(port.dtype for port in operands) == ("fp8_e4m3fn", "fp8_e4m3fn", "fp32", "fp32", "fp32"):
+                return (_DCP_FP32_INDEXER,), ""
+        if (call.arch == "A3" and query.dcp_size == 1 and len(query.operands) == 5
+                and query.operands[0].dtype == query.operands[1].dtype == "int8" and len(query.outputs) == 1):
+            return (_INDEX_QUANT_LIGHTNING,), ""
     if call.op.op_id.rsplit(".", 1)[-1].startswith("candidate_sort_prepare"):
         return (_SOURCE_ABIS["candidate_sort_prepare"],), ""
     if query is not None and query.abi_id == _DYNAMIC_MX_QUANT.symbol:
         return (_DYNAMIC_MX_QUANT,), ""
     if source_recipe in {"ascend_paged_mla_decode_arch22", "ascend_paged_mla_decode_arch35"}:
         return (_PAGED_MLA_FIA,), ""
+    if (call.arch == "A5" and kind == "rmsnorm_quant"
+            and call.native_kind in {"RmsNormDynamicMxQuant", _RMS_NORM_MX.symbol}):
+        return (_RMS_NORM_MX,), ""
     if kind in _NORM_QUANT_KINDS or source_recipe == "ascend_native_norm_quant":
         ports = query.operands if query is not None else ()
         inputs = sum(port.role not in {"gamma", "weight"} for port in ports)
@@ -1422,6 +1766,9 @@ def _candidates(call: _Call, query_binding: Slot[AbiQueryKey]) -> tuple[tuple[_A
     if source_recipe == "router" and query and len(query.operands) == 2 and query.outputs:
         if query.operands[1].layout in {"NZ", "FRACTAL_NZ"} and query.outputs[0].dtype == "fp32":
             return (_MATRIX_NZ,), ""
+        if (call.arch == "A3" and query.outputs[0].dtype == "fp32"
+                and all(port.dtype in _FLOAT16 and port.layout == "ND" for port in query.operands)):
+            return (_MATRIX_FP32_OUTPUT,), ""
         return (_MATRIX,), ""
     if kind == "swiglu" and (query.activation_kind if query else call.op.logical_attrs.activation_kind.text_or("")) == "swiglustep":
         return (_SWIGLUSTEP,), ""
@@ -1469,12 +1816,32 @@ def _candidates(call: _Call, query_binding: Slot[AbiQueryKey]) -> tuple[tuple[_A
         if query.operands and query.outputs and query.operands[0].dtype != query.outputs[0].dtype:
             return (_STATIC_ABIS["cast"],), ""
         return (_STATIC_ABIS["tensor_copy"],), ""
+    if source_recipe == "dcp_output_pack" and query is not None and query.operands and query.outputs:
+        out_shape = query.outputs[0].shape
+        if (query.operands[0].dtype == "bf16"
+                and call.arch in _DCP_VECTOR_CORES_BY_ARCH
+                and len(out_shape) == _DCP_PACK_TENSOR_RANK
+                and out_shape[-1] <= _DCP_BATCHED_PACK_MAX_HEAD_DIM
+                and out_shape[0] * out_shape[1] >= _DCP_BATCHED_PACK_ROWS_PER_CORE * _DCP_VECTOR_CORES_BY_ARCH[call.arch]):
+            return (_DCP_OUTPUT_PACK_BATCHED, _STATIC_ABIS["dcp_output_pack"]), ""
+        return (_STATIC_ABIS["dcp_output_pack"],), ""
+    if source_recipe == "dcp_lse_merge" and query is not None and query.outputs:
+        out_shape = query.outputs[0].shape
+        if (call.arch in {"A3", "A5"}
+                and query.outputs[0].dtype == "bf16"
+                and len(out_shape) == _DCP_PACK_TENSOR_RANK
+                and out_shape[-1] <= _DCP_HEAD_SCATTER_MAX_HEAD_DIM):
+            return (_DCP_LSE_MERGE_HEAD_SCATTER, _STATIC_ABIS["dcp_lse_merge"]), ""
+        return (_STATIC_ABIS["dcp_lse_merge"],), ""
     if source_recipe == "moe_receive_reorder" and query is not None and query.abi_id == cann_symbols.InplaceCopy:
         return (_STATIC_ABIS["tensor_copy"],), ""
+    if (call.arch == "A5" and source_recipe == "swiglu_quantize"
+            and (call.source.kernel == Slot.of(_SWIGLU_GROUP_QUANT.symbol)
+                 or (query is not None and query.outputs
+                     and query.outputs[0].dtype in _MXFP8 | {"fp8_e4m3", "fp8_e4m3fn"}))):
+        return (_SWIGLU_GROUP_QUANT,), ""
     source_abi = _SOURCE_ABIS.get(source_recipe) or _SOURCE_ABIS.get(kind)
     if source_abi is not None and not (kind == "add_rmsnorm" and source_abi == _STATIC_ABIS["rmsnorm"]):
-        if source_recipe == "swiglu_quantize" and source_abi.symbol == cann_symbols.SwiGluQuant:
-            return (source_abi, _BLOCK_QUANT), ""
         return (source_abi,), ""
     if kind == "attention":
         return _attention(call, query_binding)
@@ -1485,7 +1852,7 @@ def _candidates(call: _Call, query_binding: Slot[AbiQueryKey]) -> tuple[tuple[_A
     if kind == "moe_transport":
         return _moe(call)
     if kind == "grouped_moe":
-        return _grouped_moe(call)
+        return _grouped_moe(call, query_binding)
     if kind in {"mc2_all_gather_matmul", "mc2_matmul_reduce_scatter"}:
         return (_STATIC_ABIS[kind],), ""
     if call.op.logical_attrs.program_kind.text_or("") == "matmul" or kind in {"matrix", "gemm"}:
@@ -1548,6 +1915,9 @@ def _release(snapshot: CannAbiSnapshot) -> CannVersionSpec:
 
 _LAUNCH_BY_BACKEND: Mapping[str, _Launch] = MappingProxyType({
     CANN_API_BACKEND: CANN_CALL_NAMESPACE, "hccl_mc2": "hccl", "triton": "triton", "catlass": "catlass",
+    L1BackendKind.CUSTOM_CSRC: "ascend_custom_ops",
+    L1BackendKind.TRITON_ASCEND: "triton",
+    L1BackendKind.TILELANG_PTO: "pto",
     "ascendc": "ascendc", "tilelang": "tilelang", "third_party_wheel": "third_party_wheel",
     "ascend_custom_ops": "ascend_custom_ops", "torch_npu": "torch_npu",
     "pto": "pto", "fla_npu": "fla_npu", "shmem": "shmem", "megamoe": "megamoe",
@@ -1878,11 +2248,17 @@ def _recurrent_gdn_query(call: _Call, query: AbiQueryKey) -> AbiQueryKey:
 def _paged_cache_scatter_query(call: _Call, query: AbiQueryKey) -> AbiQueryKey:
     source_recipe = call.source_recipe
     cache_dtypes = {"bfloat16": "bf16", "float16": "fp16", "float8_e4m3fn": "fp8_e4m3", "fp8_e4m3fn": "fp8_e4m3"}
-    if len(query.operands) >= 2 or source_recipe in {"kv_store", "scatter_pa_kv_cache", "cann_keypool_cache_write"}:
+    if (call.op.logical_attrs.cache_kind == Slot.of("index_store") and call.op.logical_attrs.kv_plane_count == Slot.of(1)
+            and len(query.operands) == 3 and len(query.outputs) == 1):
+        cache, slots, key = query.operands
+        if ((cache.role, slots.role) == ("key_cache", "slot_mapping") and key.dtype == cache.dtype == "bf16"
+                and slots.dtype in {"int32", "int64"}):
+            return _project_ports(replace(query, operands=(key,)), ("key",), ("key_cache",))
+    if len(query.operands) >= 2 or source_recipe in {"kv_store", "scatter_pa_kv_cache"}:
         query = replace(query,
                         operands=tuple(replace(port, dtype=cache_dtypes.get(port.dtype, port.dtype)) for port in query.operands),
                         outputs=tuple(replace(port, dtype=cache_dtypes.get(port.dtype, port.dtype)) for port in query.outputs))
-    if call.source_recipe == "index_store" and len(query.operands) == 2 and len(query.outputs) == 1:
+    if call.op.logical_attrs.cache_kind == Slot.of("index_store") and len(query.operands) == 2 and len(query.outputs) == 1:
         payload, scale = query.operands
         # The index payload is cached in both planes of the shared buffer. Its
         # separate descale tensor is consumed by the indexer, not this call.
@@ -1930,6 +2306,9 @@ def _paged_cache_scatter_query(call: _Call, query: AbiQueryKey) -> AbiQueryKey:
 # A leading "-" marks an unquantized metadata operand rather than a dense tensor.
 _CALLER_PORT_ROLES = MappingProxyType({
     cann_symbols.Cast: (("x",), ("y",)),
+    _GEMMA_RMS_NORM.symbol: (("x", "gamma"), ("y", "rstd")),
+    _MINIMAX_QK_CACHE.symbol: (("packed", "cos_sin", "-positions", "q_weight", "k_weight"),
+                               ("query", "key_cache", "value_cache")),
     cann_symbols.GenericBlockSparseAttentionMetadata: (("-sparse_block_idx", "-sparse_block_count"), ("metadata",)),
     cann_symbols.CausalConv1dFn: (("x", "weight"), ("y",)),
     "_swiglustep_kernel": (("x",), ("out",)),
@@ -1979,10 +2358,19 @@ _CALLER_PORT_ROLES = MappingProxyType({
     cann_symbols.SparseFlashMlaMetadata: (("-seq_lens",), ("metadata",)),
     "SparseFlashMlaMetadata": (("-seq_lens",), ("metadata",)),
     cann_symbols.KvCompressEpilog: (("-cache", "x", "-slot_mapping"), ("cache",)),
+    "KvCompressEpilogV2": (("-cache", "x", "-slot_mapping"), ("cache",)),
     cann_symbols.QuantLightningIndexerV2: (("q", "k", "w", "q_descale", "k_descale"), ("sparse_indices", "sparse_values")),
     "_quantize_indexer_query_kernel": (("query",), ("payload", "index_scales")),
+    "_indexer_quant_cache_int8_kernel": (("x", "slots", "key_cache", "scale_cache"), ("key_cache", "scale_cache")),
+    "_fused_eh_norm_kernel": (("pos_ptr", "embeds_ptr", "prev_ptr", "enorm_w_ptr", "hnorm_w_ptr"), ("out_ptr",)),
+    cann_symbols.NeTensor: (("x1", "x2"), ("out",)),
+    cann_symbols.ArgMax: (("self",), ("out",)),
+    cann_symbols.InplaceIndexCopy: (("var", "indices", "updates"), ("var",)),
     cann_symbols.Add: (("x1", "x2"), ("y",)),
+    NEG_ABI_ID: (("self",), ("out",)),
     cann_symbols.Adds: (("x",), ("y",)),
+    cann_symbols.Clamp: (("self",), ("out",)),
+    cann_symbols.Muls: (("self",), ("out",)),
     cann_symbols.Mul: (("x1", "x2"), ("y",)),
     cann_symbols.Sigmoid: (("x",), ("y",)),
     cann_symbols.GeGlu: (("self",), ("out", "out_gelu")),
@@ -1991,6 +2379,7 @@ _CALLER_PORT_ROLES = MappingProxyType({
     cann_symbols.GatherV2: (("self", "indices"), ("out",)),
     cann_symbols.IndexSelect: (("self", "indices"), ("out",)),
     cann_symbols.ScatterNdUpdate: (("var", "indices", "updates"), ("var",)),
+    _SCATTER_ND_SK.symbol: (("var", "indices", "updates"), ("var",)),
     cann_symbols.MoeInitRoutingV3: (("x", "expert_idx"), ("expanded_x", "expanded_row_idx", "expert_tokens_count")),
     "_layer_norm_fwd_1pass_kernel_npu": (("x", "w", "z"), ("y",)),
     cann_symbols.Mean: (("x",), ("y",)),
@@ -2035,7 +2424,8 @@ def _pool_key_indexer_query(call: _Call, query: AbiQueryKey) -> AbiQueryKey:
         port.quant_mode not in {"dense", "none"} or port.scale_dtype != "none" for port in (query.operands[0], query.operands[1])
     ):
         return query
-    query = _project_ports(query, ("query", "key", "weights"), ("sparse_indices",))
+    outputs = ("sparse_indices", "sparse_values") if len(query.outputs) == 2 else ("sparse_indices",)
+    query = _project_ports(query, ("query", "key", "weights"), outputs)
     if call.source_recipe != "cann_pool_key_indexer" or len(query.operands) != 3:
         return query
     q, key, weights = query.operands
@@ -2131,13 +2521,20 @@ def _index_cache_fold_query(call: _Call, query: AbiQueryKey) -> AbiQueryKey:
 
 
 def _fia_query(call: _Call, query: AbiQueryKey) -> AbiQueryKey:
-    if len(query.outputs) != 1 or len(query.operands) not in {2, 3}:
+    if len(query.outputs) != 1 or len(query.operands) < 2:
         return query
     q_port = next((port for port in query.operands if port.role in {"q", "query"}), query.operands[0])
     kv = tuple(port for port in query.operands if port is not q_port)
-    if call.source_recipe == "latent_attention0" and len(kv) == 2 and kv[1].dtype == "int32":
-        # The trailing graph value contains selection metadata for the shared KV buffer.
-        kv = kv[:1]
+    if query.mla_variant == "latent_mla" and call.op.logical_attrs.program_kind.text_or("") == "indexed_attention":
+        payload = tuple(port for port in kv if port.dtype not in {"int32", "int64"})
+        if tuple(port.role for port in payload) != ("k", "v"):
+            if not payload or len(payload) > 2 or any(port.shape != payload[-1].shape for port in payload):
+                return query
+            kv = (payload[-1],)
+        else:
+            kv = payload
+    if len(kv) not in {1, 2}:
+        return query
     if len(kv) == 1:
         kv = (kv[0], kv[0])
     kv_ports = tuple(
@@ -2165,6 +2562,10 @@ def _gating_topk_query(query: AbiQueryKey) -> AbiQueryKey:
 
 def _ordered_caller_query(symbol: str, query: AbiQueryKey) -> AbiQueryKey:
     inputs, outputs = _CALLER_PORT_ROLES[symbol]
+    if symbol == _MINIMAX_QK_CACHE.symbol:
+        query = replace(query, operands=tuple(
+            replace(port, quant_mode="none") if port.role == "positions" else port for port in query.operands
+        ))
     if symbol == cann_symbols.MoeInitRoutingV3 and any(port.role == "activation_scales" for port in query.outputs):
         # The scale-bearing pack publishes (payload, scales, inverse map) to CANN.
         aliases = {"expanded_x": "output", "expanded_row_idx": "inverse_indices"}
@@ -2339,6 +2740,84 @@ def _step5_gbsa_metadata_query(call: _Call, query: AbiQueryKey) -> AbiQueryKey:
                    outputs=(replace(query.outputs[0], role="metadata"),))
 
 
+def _paired_sparse_query(call: _Call, abi: _Abi, query: AbiQueryKey) -> AbiQueryKey:
+    if query.abi_id == abi.symbol or query.world_size != 1:
+        return query
+    declared_roles = tuple(port.role for port in query.operands)
+    if abi == _PAIRED_FLOAT_ATTENTION:
+        if declared_roles != ("query", "key", "value", "sparse_indices"):
+            return query
+        outputs = query.outputs[:1]
+        if call.source.dcp.value_or(query.dcp_size) > 1:
+            if len(query.outputs) != 3 or len(query.operands[0].shape) != 3:
+                raise ModelingError(f"sparse_mla_statistics_required:{call.op.op_id}")
+            rows, heads, _ = query.operands[0].shape
+            kv_heads = call.source.kv_heads.value_or(1)
+            if not kv_heads or heads % kv_heads:
+                raise ModelingError(f"sparse_mla_statistics_head_group_invalid:{call.op.op_id}")
+            output, maximum, total = query.outputs
+            statistics_shape = (kv_heads, rows, heads // kv_heads)
+            outputs = (output, replace(maximum, shape=statistics_shape), replace(total, shape=statistics_shape))
+        return replace(query, outputs=outputs, graph_motif="custom_sparse_mla_attention")
+    if declared_roles[:4] == ("query", "key", "value", "sparse_indices"):
+        return query
+    if len(query.outputs) != 1 or not query.operands:
+        return query
+    output = query.outputs[0]
+    if len(output.shape) != 3 or output.dtype != "bf16":
+        return query
+    cache_dtype = canonical_format(query.kv_cache_dtype)
+    if cache_dtype in {"fp8", "fp8_e4m3"}:
+        cache_dtype = "fp8_e4m3fn"
+    if cache_dtype not in _PACKED_SFA_DTYPES:
+        return query
+    rows, heads, latent = output.shape
+    query_port = query.operands[0]
+    if (query_port.dtype != "bf16" or len(query_port.shape) != 3
+            or query_port.shape[0] != rows or query_port.shape[1] != heads):
+        return query
+    rope = query.qk_rope_head_dim or call.abi.rope_dim.value_or(0)
+    if query_port.shape[-1] == latent and not rope:
+        rope = next((port.shape[-1] - latent for port in query.operands[1:]
+                     if port.dtype == "bf16" and port.shape and port.shape[-1] > latent), 0)
+    width = max(query_port.shape[-1], latent + rope)
+    indices = next((port for port in query.operands if port.role == "sparse_indices"), None)
+    if indices is None:
+        indices = next((port for port in query.operands if port.dtype == "int32"), None)
+    if indices is None:
+        return query
+    packed_query = replace(_dense_port(query_port, "query"), layout="TND", shape=(rows, heads, width))
+    cache = OperandPortSig.create("key", cache_dtype, "PA_BBND", False, (), "none", (), "none", ())
+    operands = (packed_query, cache, replace(cache, role="value"),
+                replace(indices, role="sparse_indices", quant_mode="none"))
+    kv_heads = call.source.kv_heads.value_or(1)
+    if not kv_heads or heads % kv_heads:
+        raise ModelingError(f"sparse_mla_statistics_head_group_invalid:{call.op.op_id}")
+    stats = OperandPortSig.create("softmax_max", "fp32", "ND", False, (kv_heads, rows, heads // kv_heads), "none", (), "none", ())
+    outputs = (replace(output, role="attention_out", layout="TND"), stats, replace(stats, role="softmax_sum"))
+    return replace(query, operands=operands, outputs=outputs, graph_motif="packed_sparse_mla_attention")
+
+
+def _fp8_indexer_query(query: AbiQueryKey) -> AbiQueryKey:
+    if len(query.operands) != 3:
+        return query
+    q, weights, packed_key = query.operands
+    if (q.dtype != "fp8_e4m3fn" or packed_key.dtype != q.dtype or weights.dtype != "fp32"
+            or not query.outputs or query.outputs[0].dtype != "int32"
+            or len(q.shape) != 2 or len(packed_key.shape) != 2
+            or packed_key.shape[1] != q.shape[1] + dtype_bytes(weights.dtype)):
+        return query
+    # The caller splits the cached row's FP32 descale suffix from its FP8 key.
+    key = replace(packed_key, shape=(packed_key.shape[0], q.shape[1]))
+    q = replace(q, quant_mode="per_token_fp8", scale_dtype="fp32")
+    key = replace(key, quant_mode=q.quant_mode, scale_dtype=q.scale_dtype)
+    scales = tuple(
+        OperandPortSig.create(role, "fp32", "ND", False, tensor.shape[:-1], "dense", (), "none", ())
+        for role, tensor in (("q_descale", q), ("k_descale", key))
+    )
+    return replace(query, operands=(q, key, weights, *scales))
+
+
 def _caller_query(call: _Call, abi: _Abi, query: AbiQueryKey) -> AbiQueryKey:
     """[Cohesive-Pipeline] Project caller-specific tensor ports onto a resolved ABI query.
 
@@ -2347,6 +2826,86 @@ def _caller_query(call: _Call, abi: _Abi, query: AbiQueryKey) -> AbiQueryKey:
     """
     symbol = abi.symbol
     source_recipe = call.source_recipe
+    if abi == _EMBEDDING and len(query.operands) == 2 and len(query.outputs) == 1:
+        return _project_ports(query, ("weight", "-indices"), ("out",))
+    if symbol == cann_symbols.InplaceMaskedFillScalar and source_recipe == "vocab_embedding_mask":
+        return _project_ports(query, ("self", "mask"), ("self",))
+    if abi == _RMS_NORM_MX and len(query.operands) == len(query.outputs) == 2:
+        source, gamma = query.operands
+        payload, scale = query.outputs
+        if gamma.role in {"gamma", "weight"} and scale.role in {"activation_scales", "mxscale", "scale"}:
+            statistics = OperandPortSig.create("rstd", "fp32", "ND", False, (0,), "none", (), "none", ())
+            return replace(query, operands=(_dense_port(source, "x"), _dense_port(gamma, "gamma")),
+                           outputs=(replace(payload, role="y"), replace(scale, role="mxscale"), statistics))
+    if abi == _SWIGLU_GROUP_QUANT and len(query.operands) == 1 and len(query.outputs) == 2:
+        source, = query.operands
+        payload, scale = query.outputs
+        if scale.role in {"activation_scales", "mxscale", "scale"}:
+            y_origin = OperandPortSig.create("y_origin", source.dtype, "ND", False, (0,), "none", (), "none", ())
+            return replace(
+                query, graph_motif="swiglu_group_quant",
+                operands=(_dense_port(source, "x"),),
+                outputs=(replace(payload, role="y"), replace(scale, role="scale"), y_origin),
+            )
+    if abi == _KDA_VERIFY and query.graph_motif == "recurrent_kda":
+        if tuple(port.role for port in query.operands) != ("q", "k", "v") or len(query.outputs) != 1:
+            return query
+        q, k, v = query.operands
+        requests = call.abi.active_requests.value_or(0)
+        state_dtype = call.source.state_dtype.value_or("")
+        if not requests or state_dtype != "fp32" or len(q.shape) != 3 or len(v.shape) != 3:
+            return query
+        rows, heads, value_width = v.shape
+        gate = replace(q, role="raw_g")
+        beta = replace(q, role="raw_beta", shape=(rows, heads))
+        state = replace(q, role="state", dtype=state_dtype, shape=(requests, heads, value_width, q.shape[-1]))
+        return replace(query, operands=(q, k, v, gate, beta, state), graph_motif="kda_recoverssm_verify")
+    if abi in {_PAIRED_FLOAT_ATTENTION, _PAIRED_QUANT_ATTENTION}:
+        return _paired_sparse_query(call, abi, query)
+    if abi == _SCATTER_PA_CACHE and len(query.outputs) == 1:
+        if tuple(port.role for port in query.operands) == ("key_cache", "slot_mapping", "updates"):
+            cache, slots, key = query.operands
+            rows, width = cache.shape
+            cache = replace(cache, shape=(rows, 1, 1, width))
+            key = replace(key, shape=(prod(slots.shape), 1, width))
+            slots = replace(slots, shape=(prod(slots.shape),), quant_mode="none")
+            query = replace(query, operands=(key, slots, cache), outputs=(cache,))
+        return _project_ports(query, ("key", "-slot_mapping", "key_cache"), ("key_cache",))
+    if abi == _GBSA:
+        return _project_ports(replace(
+            query, operands=tuple(replace(port, layout="ND") for port in query.operands),
+            outputs=tuple(replace(port, layout="ND") for port in query.outputs),
+            graph_motif="block_sparse_attention",
+        ), ("query", "key", "value"), ("out",))
+    if abi == _INDEX_QUANT_LIGHTNING:
+        return _project_ports(query, ("-query", "-key", "weights", "query_dequant_scale", "key_dequant_scale"),
+                              ("sparse_indices",))
+    if abi == _DCP_FP32_INDEXER and call.arch == "A5":
+        return _project_ports(replace(_fp8_indexer_query(query), graph_motif="sharded_qli_v2"),
+                              ("-q", "-k", "w", "q_descale", "k_descale"), ("sparse_indices", "sparse_values"))
+    if abi == _DCP_FP32_INDEXER and tuple(port.role for port in query.operands) == ("q", "k", "w", "q_descale", "k_descale"):
+        q, k, w, q_scale, k_scale = query.operands
+        indexer_operands = (replace(q, quant_mode="per_token_int8", scale_dtype=q_scale.dtype, group_shape=()),
+                            replace(k, quant_mode="per_token_int8", scale_dtype=k_scale.dtype, group_shape=()),
+                            w, q_scale, k_scale)
+        return _project_ports(replace(query, operands=indexer_operands),
+                              ("q", "k", "w", "q_descale", "k_descale"), ("sparse_indices", "sparse_values"))
+    if symbol == cann_symbols.MoeDistributeCombineV3 and len(query.operands) == 6:
+        # The sealed row covers the five required operands. Check the live
+        # optional buffer against the dispatch frame before matching that row.
+        *required, expand_scales = query.operands
+        if expand_scales != replace(required[2], role="expand_scales", dtype="fp32"):
+            raise ModelingError("mc2_combine_v3_expand_scales_signature_mismatch")
+        return replace(query, operands=tuple(required))
+    if abi == _SHARED_SWIGLU and call.swiglu_boundary.text_or() == "shared_dequant":
+        accumulator, _, row_scale = query.operands
+        output, scale = query.outputs
+        return replace(query, operands=(replace(
+            accumulator, role="x", quant_mode="per_token_int8", group_shape=(),
+            scale_dtype=row_scale.dtype, scale_shape=row_scale.shape,
+        ),), outputs=(replace(output, role="y"), replace(scale, role="scale")))
+    if call.swiglu_boundary.text_or() == "grouped_epilogue":
+        return query
     if symbol in {_ALL_GATHER.symbol, _REDUCE_SCATTER.symbol}:
         # Physical lowering binds the communicator; logical ranks can still describe a TP shard.
         world_size = (query.comm_domain_width if query.comm_group_id != "none"
@@ -2367,21 +2926,8 @@ def _caller_query(call: _Call, abi: _Abi, query: AbiQueryKey) -> AbiQueryKey:
         scores = replace(query.operands[0], role="x1", quant_mode="none")
         denominator = replace(scores, role="x2", shape=(*scores.shape[:-1], 1))
         return replace(query, operands=(scores, denominator), outputs=(replace(output, role="y"),))
-    if symbol == cann_symbols.QuantLightningIndexerV2 and len(query.operands) == 3:
-        q, weights, packed_key = query.operands
-        if (q.dtype == packed_key.dtype == "fp8_e4m3fn" and weights.dtype == "fp32"
-                and bool(query.outputs) and query.outputs[0].dtype == "int32"
-                and len(q.shape) == len(packed_key.shape) == 2
-                and packed_key.shape[1] == q.shape[1] + dtype_bytes(weights.dtype)):
-            # The caller splits the cached row's FP32 descale suffix from its FP8 key.
-            key = replace(packed_key, shape=(packed_key.shape[0], q.shape[1]))
-            q = replace(q, quant_mode="per_token_fp8", scale_dtype="fp32")
-            key = replace(key, quant_mode=q.quant_mode, scale_dtype=q.scale_dtype)
-            scales = tuple(
-                OperandPortSig.create(role, "fp32", "ND", False, tensor.shape[:-1], "dense", (), "none", ())
-                for role, tensor in (("q_descale", q), ("k_descale", key))
-            )
-            query = replace(query, operands=(q, key, weights, *scales))
+    if symbol == cann_symbols.QuantLightningIndexerV2:
+        query = _fp8_indexer_query(query)
     if abi == _INDEX_CACHE_FOLD and source_recipe == "index_cache_fold":
         return _index_cache_fold_query(call, query)
     if symbol == _FILL_SCALAR and len(query.outputs) == 1:
@@ -2435,15 +2981,34 @@ def _caller_query(call: _Call, abi: _Abi, query: AbiQueryKey) -> AbiQueryKey:
                 query = replace(query, operands=(grouped,), outputs=(values, replace(values, dtype="int64")))
     if abi == _GBSA_METADATA and call.abi.region_csa.value_or(False):
         return _step5_gbsa_metadata_query(call, query)
-    if (abi == _DSA and source_recipe == "latent_attention0"
-            and len(query.operands) == 4 and len(query.outputs) in {1, 2}):
-        output = query.outputs[0]
-        lse = query.outputs[1] if len(query.outputs) == 2 else replace(
-            output, dtype="fp32", shape=output.shape[:-1],
-        )
-        return _project_ports(replace(query, outputs=(output, lse)),
-                              ("q", "ori_kv", "-ori_sparse_indices", "-metadata"),
-                              ("attn_out", "softmax_lse"))
+    if abi == _DSA and query.operands and len(query.outputs) in {1, 2}:
+        by_role = {port.role: port for port in query.operands}
+        if "metadata" in by_role and len(query.operands) >= 4:
+            output = query.outputs[0]
+            lse = query.outputs[1] if len(query.outputs) == 2 else replace(
+                output, dtype="fp32", shape=output.shape[:-1],
+            )
+            ops_in: tuple[OperandPortSig, ...]
+            if {"ori_kv", "sparse_indices", "metadata"} <= by_role.keys():
+                ops_in = (query.operands[0], by_role["ori_kv"], by_role["sparse_indices"], by_role["metadata"])
+            else:
+                ops_in = query.operands
+            return _project_ports(replace(query, operands=ops_in, outputs=(output, lse)),
+                                  ("q", "ori_kv", "-ori_sparse_indices", "-metadata"),
+                                  ("attn_out", "softmax_lse"))
+        q_port = query.operands[0]
+        if "q" in by_role:
+            q_port = by_role["q"]
+        if "ori_kv" in by_role:
+            kv_ports: list[OperandPortSig] = [by_role["ori_kv"]]
+            if "cmp_kv" in by_role:
+                kv_ports.append(by_role["cmp_kv"])
+        else:
+            kv_ports = [port for port in query.operands[1:] if port.dtype == "bf16"][:2]
+        ops_in = (q_port, *kv_ports)
+        in_roles = ("q", "ori_kv", "cmp_kv")[:len(ops_in)]
+        out_roles = ("attn_out", "softmax_lse")[:len(query.outputs)]
+        return _project_ports(replace(query, operands=ops_in), in_roles, out_roles)
     if (symbol == cann_symbols.InplaceMaskedFillScalar and source_recipe == "router_group_mask"
             and len(query.operands) == 2 and len(query.outputs) == 1):
         groups, scores = query.operands
@@ -2518,7 +3083,7 @@ def _caller_query(call: _Call, abi: _Abi, query: AbiQueryKey) -> AbiQueryKey:
         source, output = query.operands[0], query.outputs[0]
         return replace(query, operands=(replace(_dense_port(source, "x"), shape=(prod(source.shape, start=1),)),),
                        outputs=(replace(output, role="y", shape=(prod(output.shape, start=1),)),))
-    if symbol == _MQSMLA.symbol:
+    if symbol in {_MQSMLA.symbol, _MQSMLA_DSL.symbol}:
         operands = tuple(
             replace(port, dtype="fp8_e4m3fn") if port.role in {"ori_kv", "cmp_kv"} and
             port.dtype in {"fp8_e4m3", "float8_e4m3fn"} else port for port in query.operands
@@ -2554,13 +3119,6 @@ def _caller_query(call: _Call, abi: _Abi, query: AbiQueryKey) -> AbiQueryKey:
     if symbol == cann_symbols.ConstantPadNd and len(query.operands) == len(query.outputs) == 1:
         role = "-x" if query.operands[0].dtype == "bool" else "x"
         return _project_ports(query, (role,), ("y",))
-    if (call.op.semantic_kind == "megamoe" and abi == _ALL_TO_ALL
-            and query.graph_motif == "moe_mc2_frame"
-            and (payload := next((port for port in query.operands if port.role == "x"), None)) is not None):
-        # The transport ABI binds only the payload from the fused caller frame.
-        query = replace(query, operands=(payload,), outputs=query.outputs[:1],
-                        activation_kind="none")
-        return _project_ports(query, ("x",), ("y",))
     if abi.implementation.startswith("moe_allgather_"):
         if len(query.operands) == 2:
             payload, weights = query.operands
@@ -2573,16 +3131,22 @@ def _caller_query(call: _Call, abi: _Abi, query: AbiQueryKey) -> AbiQueryKey:
         return _project_ports(query, ("query", "key", "weights"), ("output",))
     if symbol == _FIA.symbol:
         return _fia_query(call, query)
-    if symbol == cann_symbols.MoeGatingTopK:
+    if symbol == cann_symbols.MoeGatingTopK or (
+        symbol == cann_symbols.MoeGatingTopKHash and len(query.operands) <= _GATING_TOPK_MAX_SCORE_OPERANDS
+    ):
         return _gating_topk_query(query)
+    if symbol == _STATIC_ABIS["quantize"].symbol and len(query.operands) == 1 and len(query.outputs) == 2:
+        return _project_ports(query, ("x",), ("y", "scale"))
     if symbol == _STATIC_ABIS["dcp_query_pack"].symbol:
         return _project_ports(query, ("q_nope", "q_rope"), ("packed_q",))
-    if symbol == _STATIC_ABIS["dcp_output_pack"].symbol and len(query.operands) == 1 and len(query.outputs) == 1:
+    if (symbol in {_STATIC_ABIS["dcp_output_pack"].symbol, _DCP_OUTPUT_PACK_BATCHED.symbol}
+            and len(query.operands) == len(query.outputs) == 1
+            and query.operands[0].layout in {"ND", "TND"}):
         out_port, send_port = query.operands[0], query.outputs[0]
         lse = OperandPortSig.create("lse", "fp32", "ND", False, send_port.shape[:2], "dense", (), "none", ())
-        return replace(query, operands=(_dense_port(out_port, "output"), lse),
+        return replace(query, operands=(replace(_dense_port(out_port, "output"), layout="ND"), lse),
                        outputs=(replace(send_port, role="send", layout="ND"),))
-    if symbol == _STATIC_ABIS["dcp_lse_merge"].symbol and len(query.outputs) == 1:
+    if symbol in {_STATIC_ABIS["dcp_lse_merge"].symbol, _DCP_LSE_MERGE_HEAD_SCATTER.symbol} and len(query.outputs) == 1:
         # Fuse local/remote partial output and LSE merge operands onto _fused_dcp_lse_combine_kernel.
         out_port = query.outputs[0]
         act_dtype = query.operands[0].dtype if query.operands else out_port.dtype
@@ -2663,7 +3227,7 @@ def _caller_query(call: _Call, abi: _Abi, query: AbiQueryKey) -> AbiQueryKey:
             # The scale is supplied by the activation or router config.
             scalar = OperandPortSig.create("x2", value.dtype, "ND", False, (1,), "dense", (), "none", ())
             query = replace(query, operands=(value, scalar))
-        if symbol == cann_symbols.ClippedSwiglu and query.activation_kind == "swiglu_clamped":
+        if symbol == cann_symbols.ClippedSwiglu and query.activation_kind in {"swiglu_clamped", "swigluoai"}:
             query = replace(query, activation_kind="clipped_swiglu")
         if symbol in {cann_symbols.Matmul, cann_symbols.MatmulWeightNz} and len(query.operands) == 2:
             x, weight = query.operands
@@ -2699,6 +3263,12 @@ def _caller_query(call: _Call, abi: _Abi, query: AbiQueryKey) -> AbiQueryKey:
                        outputs=(replace(query.outputs[0], role="output"),))
     if symbol == _PAGED_CACHE_SCATTER.symbol:
         return _paged_cache_scatter_query(call, query)
+    if abi in {_SCATTER_ND_SK, _INDEX_SCALE_SCATTER} and len(query.operands) == 3:
+        cache, slots, key = query.operands
+        return _project_ports(replace(
+            query, operands=(cache, slots, replace(key, quant_mode="dense", group_shape=(),
+                                                   scale_dtype="none", scale_shape=())),
+        ), ("var", "indices", "updates"), ("var",))
     if symbol == _PAGED_CACHE_SCATTER_NZ.symbol:
         projected = _paged_cache_scatter_query(call, query)
         if len(projected.operands) in (2, 5):
@@ -2715,7 +3285,7 @@ def _caller_query(call: _Call, abi: _Abi, query: AbiQueryKey) -> AbiQueryKey:
         if roles is not None:
             return replace(query, operands=tuple(_dense_port(port, role)
                                                  for port, role in zip(query.operands, roles, strict=True)),
-                           outputs=(replace(query.outputs[0], role="y"),))
+                           outputs=(replace(query.outputs[0], role="out" if query.outputs[0].dtype == "int8" else "y"),))
     if symbol == cann_symbols.InplaceZero and call.op.semantic_kind == "tensor_fill" and len(query.outputs) == 1:
         # The ABI takes the destination buffer as its sole in-place operand.
         destination = _dense_port(query.outputs[0], "self")
@@ -2745,6 +3315,7 @@ def _affine_copy_binding(
         abi.implementation, abi.symbol, True, EMPTY_SLOT, abi.launch, origin, EMPTY_SLOT,
         upstream_source_ref=signature.notes, abi_id=signature.abi_id,
         abi_verification_basis="range_inferred_shipping", device_kernel_expansion=(kernel,),
+        l1_backend=resolve_l1_backend_kind(CANN_API_BACKEND),
     )))
 
 
@@ -2768,6 +3339,7 @@ def _gelu_binding(
         _GELU.implementation, _GELU.symbol, True, Slot(), _GELU.launch,
         origin, Slot(), upstream_source_ref=_GELU.source, abi_id=_GELU.symbol,
         abi_verification_basis="range_inferred_shipping", device_kernel_expansion=("Gelu",),
+        l1_backend=resolve_l1_backend_kind(CANN_API_BACKEND),
     )))
 
 
@@ -2857,6 +3429,64 @@ def _source_vector_binding(
         upstream_source_ref=abi.source, abi_id=abi.symbol,
         abi_verification_basis="caller_unverified" if triton else "range_inferred_shipping",
         device_kernel_expansion=(call.native_kind,),
+        l1_backend=resolve_l1_backend_kind(_ABI_BACKEND_BY_LAUNCH[abi.launch], symbol=abi.symbol),
+    )))
+
+
+def _shared_swiglu_signature(query: AbiQueryKey) -> bool:
+    if len(query.operands) != 3 or len(query.outputs) != 2 or query.has_bias:
+        return False
+    accumulator, weight_scale, row_scale = query.operands
+    output, scale = query.outputs
+    if len(accumulator.shape) != 2:
+        return False
+    rows, columns = accumulator.shape
+    return (
+        rows > 0 and columns > 0 and columns % 2 == 0
+        and accumulator.dtype == "int32" and output.dtype == "int8"
+        and weight_scale.role == "weight_scale" and row_scale.role == "activation_scales"
+        and weight_scale.dtype == row_scale.dtype == scale.dtype == "fp32"
+        and weight_scale.shape == (columns,) and row_scale.shape == scale.shape == (rows,)
+        and output.shape == (rows, columns // 2) and scale.role == "activation_scales"
+        and all(port.layout == "ND" and not port.transposed for port in (*query.operands, *query.outputs))
+    )
+
+
+def _shared_int32_matmul(
+    query: AbiQueryKey, snapshot: CannAbiSnapshot, rows: tuple[ProbedAbiEntry, ...], origin: _Origin,
+) -> Slot[ResolvedAbiCapability]:
+    """Bind the documented INT32 tuple against snapshot evidence for the V5 entry."""
+    if (len(query.operands) != 3 or len(query.outputs) != 1 or query.has_bias
+            or query.abi_id != _QUANT_MATRIX.symbol or query.soc_arch != snapshot.soc_arch
+            or query.rank_placement != "local" or query.world_size != 1
+            or query.activation_kind != "none"):
+        return EMPTY_SLOT
+    activation, weight, scale = query.operands
+    output, = query.outputs
+    if (
+        (activation.role, weight.role, scale.role, output.role) != ("x1", "x2", "x2_scale", "y")
+        or activation.dtype != "int8" or weight.dtype != "int8" or output.dtype != "int32"
+        or activation.layout != "ND" or weight.layout not in {"ND", "FRACTAL_NZ"} or output.layout != "ND"
+        or scale.dtype not in {"bf16", "fp32"} or scale.layout != "ND"
+        or activation.transposed or scale.transposed or output.transposed
+        or any(port.scale_dtype != "none" or port.scale_shape for port in (*query.operands, output))
+        or len(activation.shape) != 2 or len(weight.shape) != 2 or len(output.shape) != 2
+        or min(*activation.shape, *weight.shape, *output.shape) <= 0
+    ):
+        return EMPTY_SLOT
+    tokens, reduction = activation.shape
+    columns, weight_reduction = weight.shape
+    if not weight.transposed:
+        columns, weight_reduction = weight_reduction, columns
+    if weight_reduction != reduction or output.shape != (tokens, columns) or scale.shape != (columns,):
+        return EMPTY_SLOT
+    reference = f"matmul/quant_batch_matmul_v4/docs/{cann_symbols.QuantMatmulV5}_en.md"
+    documented = tuple(row for row in rows if row.source_ref.relative_path == reference)
+    if len(documented) != 1:
+        return EMPTY_SLOT
+    row, = documented
+    return Slot.of(validate_executable_abi(replace(
+        _QUANT_MATRIX.binding(origin, EMPTY_SLOT, snapshot, row), abi_id=query.abi_id,
     )))
 
 
@@ -2869,28 +3499,148 @@ def _binding_for(entries: tuple[AbiPinBinding | StackBindingEntry, ...], op: Log
     return Slot()
 
 
-def _matches_pin(abi: _Abi, pin: str, rows: tuple[ProbedAbiEntry, ...]) -> bool:
-    return pin in {abi.implementation, abi.symbol, abi.cann_entry} or any(
+def _matches_pin_symbol(abi: _Abi, pin: str, rows: tuple[ProbedAbiEntry, ...]) -> bool:
+    return pin in {abi.symbol, abi.cann_entry} or any(
         pin in (row.abi_id, row.symbol_or_kernel) for row in rows
     )
 
 
+def _select_pin(
+    candidates: tuple[_Abi, ...], pin: str, rows_for: Callable[[str], tuple[ProbedAbiEntry, ...]],
+) -> _Abi | None:
+    exact = next((item for item in candidates if _matches_pin_symbol(item, pin, rows_for(item.symbol))), None)
+    if exact is not None:
+        return exact
+    return next((item for item in candidates if pin == item.implementation), None)
+
+
 def _catalog_candidate(symbol: str, rows: tuple[ProbedAbiEntry, ...]) -> Slot[_Abi]:
-    if rows and rows[0].abi_id in _CATALOG_IMPLEMENTATIONS and (
-        launch := _LAUNCH_BY_BACKEND.get(rows[0].backend_kind)
-    ):
-        return Slot.of(_Abi(rows[0].abi_id, symbol, launch))
+    if not rows:
+        return Slot()
+    abi_id = rows[0].abi_id
+    alias = _CATALOG_ABI_ALIASES.get(abi_id)
+    implementation = abi_id if alias is None else alias
+    if implementation in _CATALOG_IMPLEMENTATIONS and (launch := _LAUNCH_BY_BACKEND.get(rows[0].backend_kind)):
+        return Slot.of(_Abi(implementation, symbol, launch))
     return Slot()
 
 
 AbiCompileKey: TypeAlias = tuple[
-    str, str, bool, str, int, LogicalOpAttributes,
+    str, str, bool, str, int, bool, LogicalOpAttributes,
     tuple[str, ...], Slot[str], Slot[str], str, str, str, int,
 ]
 
 
+def _ideal_ports_match(logical: tuple[TensorSpec, ...], physical: tuple[OperandPortSig, ...] | None) -> bool:
+    roles = {port.name for port in logical}
+    if len(roles) != len(logical) or "" in roles or any(
+        not port.dtype or port.logical_bytes < 0 or any(dim < 0 for dim in port.shape) for port in logical
+    ):
+        return False
+    if physical is None:
+        return True
+    return len(physical) == len(logical) and {
+        (port.name, canonical_format(port.dtype), port.shape) for port in logical
+    } == {
+        (port.role, canonical_format(port.dtype), port.shape) for port in physical
+    }
+
+
+_IDEAL_PRIMITIVES: Mapping[str, _Abi] = MappingProxyType({
+    "embedding": _EMBEDDING,
+    "add": _Abi(cann_symbols.Add, cann_symbols.Add),
+    "neg": _NEG,
+    "mul": _Abi(cann_symbols.Mul, cann_symbols.Mul),
+    "cast": _Abi(cann_symbols.Cast, cann_symbols.Cast),
+    "tensor_copy": _Abi(cann_symbols.InplaceCopy, cann_symbols.InplaceCopy),
+    "rmsnorm": _Abi("torch_npu.npu_rms_norm", "torch_npu.npu_rms_norm", "torch_npu"),
+    "add_rmsnorm": _Abi("add_rmsnorm", "torch_npu.npu_add_rms_norm", "torch_npu"),
+    "layernorm": _Abi(cann_symbols.LayerNorm, cann_symbols.LayerNorm),
+    "rotary": _Abi("torch_npu.npu_rotary_mul", "torch_npu.npu_rotary_mul", "torch_npu"),
+    "swiglu": _Abi("swiglu", cann_symbols.SwiGlu),
+    "situ": _SWIGLUSTEP,
+    "sigmoid": _Abi(cann_symbols.Sigmoid, cann_symbols.Sigmoid),
+    "silu": _Abi(cann_symbols.Silu, cann_symbols.Silu),
+    "gelu": _GELU,
+    "quantize": _Abi("torch_npu.npu_dynamic_quant", "torch_npu.npu_dynamic_quant", "torch_npu"),
+    "paged_cache_scatter": _PAGED_CACHE_SCATTER,
+    "kv_compress_epilog": _PAGED_CACHE_SCATTER,
+    "gather": _Abi(cann_symbols.GatherV2, cann_symbols.GatherV2),
+    "tensor_select": _Abi(cann_symbols.IndexSelect, cann_symbols.IndexSelect),
+    "allreduce": _Abi("allreduce", "HcclAllreduce", "hccl"),
+    "allgather": _ALL_GATHER,
+    "reduce_scatter": _REDUCE_SCATTER,
+    "alltoall": _ALL_TO_ALL,
+    "alltoallv": _ALL_TO_ALL_V,
+    "pp_p2p": _HCCL_SEND,
+    "dcp_query_pack": _Abi("_q_gather_prep_head_major_kernel", "_q_gather_prep_head_major_kernel", "triton"),
+    "dcp_output_pack": _Abi("_pack_dcp_output_lse_kernel", "_pack_dcp_output_lse_kernel", "triton"),
+    "dcp_lse_merge": _Abi("_fused_dcp_lse_combine_kernel", "_fused_dcp_lse_combine_kernel", "triton"),
+    "grouped_moe": _GROUPED_GEMM,
+    "indexer": _INDEX_LIGHTNING,
+    "index_pool": _Abi("_pool_kernel", "_pool_kernel", "triton"),
+    "moe_gating_topk": _Abi("moe_gating_topk", cann_symbols.MoeGatingTopK),
+    "moe_gating_topk_hash": _Abi("moe_gating_topk_hash", cann_symbols.MoeGatingTopKHash),
+    "topk": _Abi(cann_symbols.Topk, cann_symbols.Topk),
+    "kda_recurrent_raw_beta": _KDA,
+    "linear_output_norm_gate": _Abi("_layer_norm_fwd_1pass_kernel_npu", "_layer_norm_fwd_1pass_kernel_npu", "triton"),
+    "rotary_position_embedding": _Abi("torch_npu.npu_rotary_mul", "torch_npu.npu_rotary_mul", "torch_npu"),
+    "short_convolution": _Abi("ascend_causal_conv1d_update", cann_symbols.CausalConv1d),
+    "route_pack": _Abi(cann_symbols.MoeInitRoutingV3, cann_symbols.MoeInitRoutingV3),
+    "route_unpack": _Abi(cann_symbols.MoeTokenUnpermute, cann_symbols.MoeTokenUnpermute),
+    "residual_add": _Abi(cann_symbols.Add, cann_symbols.Add),
+    "expert_add": _Abi(cann_symbols.Add, cann_symbols.Add),
+})
+
+
+def _ideal_primitive(call: _Call, query: AbiQueryKey | None) -> _Abi | None:
+    kind = call.op.semantic_kind
+    if kind in _KIND_ALIASES:
+        kind = _KIND_ALIASES[kind]
+    program = call.op.logical_attrs.program_kind.text_or("")
+    if call.source.kernel == Slot.of(_KDA_VERIFY.symbol):
+        return _KDA_VERIFY
+    if _is_vector_neg(call):
+        return _NEG
+    if kind == "grouped_moe":
+        return _GROUPED_GEMM
+    if program == "matmul" or kind in {"gemm", "matrix"}:
+        if query is not None and query.graph_motif == "transpose_batchmatmul":
+            return _TRANSPOSE_BATCHMATMUL
+        weight = call.op.logical_attrs.weight_dtype
+        if weight.present and weight.value.value in {"int4", "int8"} | _NATIVE_MX:
+            return _QUANT_MATRIX
+        return _MATRIX
+    if kind in {"attention", "mla", "paged_mla", "dsa"}:
+        if (sparse := _sparse_mla_caller(call, query)) is not None:
+            return sparse
+        if call.source_recipe in {"ascend_paged_mla_decode_arch22", "ascend_paged_mla_decode_arch35"}:
+            return _PAGED_MLA_FIA
+        if kind in {"mla", "paged_mla", "dsa"} or call.abi.is_mla.value_or(False):
+            return _mla_fia(call)
+        return _FIA
+    if kind == "kda":
+        return _KDA if call.decode else _KDA_PREFILL
+    if kind in {"gdn", "gdn_decode", "recurrent_vector"}:
+        return _KDA if call.abi.recurrent_attention_kind.text_or("") == "kda" else _GDN_DECODE
+    if kind == "recurrent_scan" and call.abi.recurrent_attention_kind.text_or("") == "kda":
+        return _KDA if call.decode else _KDA_SCAN
+    if kind == "topk" and call.source_recipe == "moe_gating_topk":
+        return _IDEAL_PRIMITIVES["moe_gating_topk"]
+    if call.source_recipe == "swiglu_quantize" and call.source.kernel == Slot.of(_SWIGLU_GROUP_QUANT.symbol):
+        return _SWIGLU_GROUP_QUANT
+    return _IDEAL_PRIMITIVES.get(kind) or _IDEAL_PRIMITIVES.get(call.source_recipe)
+
+
 class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
-    """Resolve caller pins, stack bindings and native candidates against one matrix."""
+    """Resolve shipping ABIs and ideal hardware primitives under their stack policy."""
+
+    def __init__(self, *, leaf_registry: LeafFamilyRegistry | None = None) -> None:
+        self._ideal_owners = None if leaf_registry is None else MappingProxyType({
+            key: descriptor
+            for descriptor in leaf_registry.descriptors()
+            for key in descriptor.owned_implementation_ids
+        })
 
     @staticmethod
     def compile_key(op: LogicalOpNode, quant: LayerQuantBinding, policy: StackBindingPolicy,
@@ -2904,7 +3654,7 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
                    and parts[1].startswith("l") and parts[1][1:].isdigit())
         pins = features.value.resolved_abi_pins if features.present else policy.stack_bindings
         return (
-            op.semantic_kind, op.role, layered, parts[2] if layered else op_id, len(op.logical_inputs), op.logical_attrs,
+            op.semantic_kind, op.role, layered, parts[2] if layered else op_id, len(op.logical_inputs), _has_metadata_input(op), op.logical_attrs,
             tuple(dep.rsplit(".", 1)[-1] for dep in op.data_deps if "." in dep),
             _binding_for(policy.caller_pins, op), _binding_for(pins, op),
             quant.activation_dtype, routed_activation_dtype(quant), quant.ffn_routed_weight,
@@ -2959,7 +3709,48 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
             upstream_source_ref=_source_ref(row), abi_id=row.abi_id, abi_verification_basis="verified_shipping",
             device_kernel_expansion=row.device_kernel_expansion, region=region, query=query, core_type=core_type,
             dcci_enabled=dcci_enabled, ecosystem=ecosystem, snapshot_sha256=snapshot.manifest_sha256,
+            l1_backend=resolve_l1_backend_kind(row.backend_kind, role=row.role, abi_id=row.abi_id, symbol=symbol),
         )
+
+    def _resolve_ideal_abi(
+        self, call: _Call, hw: ResolvedHardwareEnv, abi_query: Slot[AbiQueryKey],
+    ) -> ResolvedAbiCapability:
+        owners = self._ideal_owners
+        op = call.op
+        if owners is None:
+            raise ModelingError(f"ideal_abi_leaf_registry_required:{op.op_id}")
+        seal = hw.primitive_binding
+        if (seal.mode == "disabled" or not seal.sku_id or not seal.band_entries or not seal.verified_member_hashes
+                or not fullmatch(r"[0-9a-f]{64}", seal.manifest_sha256) or not seal.manifest_sha256.strip("0")
+                or not hw.microarch.present or not isfinite(hw.hbm_peak_gbps) or hw.hbm_peak_gbps <= 0):
+            raise ModelingError(f"ideal_abi_hardware_envelope_required:{op.op_id}:{hw.canonical_sku}")
+        query = abi_query.value if abi_query.present else None
+        if query is not None and (query.soc_arch != hw.soc_arch or query.sku_id != hw.canonical_sku.lower()):
+            raise ModelingError(f"ideal_abi_hardware_mismatch:{op.op_id}")
+        if query is not None and query.world_size > 1 and not hw.fabric.present:
+            raise ModelingError(f"ideal_abi_fabric_required:{op.op_id}")
+        if not (_ideal_ports_match(op.logical_inputs, query.operands if query is not None else None)
+                and _ideal_ports_match(op.logical_outputs, query.outputs if query is not None else None)):
+            raise ModelingError(f"ideal_abi_port_bijection_mismatch:{op.op_id}")
+        pin = _binding_for(call.policy.caller_pins, op)
+        abi = _ideal_primitive(call, query)
+        descriptor = owners.get(abi.implementation) if abi is not None else None
+        if abi is None or descriptor is None or (pin.present and pin.value not in {
+            abi.implementation, abi.symbol, abi.cann_entry,
+        }):
+            raise ModelingError(f"ideal_abi_semantic_binding_unavailable:{op.op_id}:{op.semantic_kind}:{pin.value_or('')}")
+        flags = call.feature_plan.value.enabled_feature_ids if call.feature_plan.present else frozenset()
+        binding = ResolvedAbiCapability(
+            abi.implementation, abi.cann_entry or abi.symbol, True, EMPTY_SLOT, abi.launch,
+            "ideal_hardware_primitive", EMPTY_SLOT, abi_id=abi.symbol,
+            upstream_source_ref=f"primitive_table:{seal.sku_id}@{seal.manifest_sha256}",
+            abi_verification_basis="theoretical_hardware_envelope",
+            active_feature_flags=flags & descriptor.declared_feature_flags,
+            l1_backend=resolve_l1_backend_kind(
+                _ABI_BACKEND_BY_LAUNCH[abi.launch], role=op.semantic_kind, symbol=abi.symbol,
+            ),
+        )
+        return validate_executable_abi(_comm_modes(call, binding), allow_ideal=True)
 
     def resolve_abi(
         self,
@@ -2976,13 +3767,14 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
     ) -> ResolvedAbiCapability:
         """[Cohesive-Pipeline] Resolve and verify one logical operator's executable ABI binding.
 
-        Evaluates stack pins, candidate precedence, typed port signatures, and CANN
-        snapshot availability in one ordered pass, returning a sealed capability record.
+        The ideal stack requires an injected leaf registry. It validates the
+        selected primitive and ports against the hardware environment and uses
+        no CANN snapshot evidence. Other stacks verify against their snapshot.
         """
         features = feature_plan.value if feature_plan.present else None
-        providers = frozenset(
-            row.optional_provider_pkg for row in cann_abi_snapshot.entries if row.optional_provider_pkg
-        ) if hw.soc_arch == cann_abi_snapshot.soc_arch else frozenset()
+        ideal = stack_policy.stack_id == StackReleasePin.IDEAL_TARGET.value
+        env = hw.runtime_env.value if hw.runtime_env.present else None
+        providers = frozenset(env.installed_providers) if env is not None else frozenset()
         call = _Call(
             logical_op, hw.soc_arch, quant_binding, requested_layout.upper(), stack_policy,
             feature_plan, providers,
@@ -3003,7 +3795,7 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
         ):
             reason = f"Unsupported capability: {primitive} is not modeled in the current simulator"
             gap = CapabilityGap(f"simulation:{primitive}", "SIM_CAPABILITY_GAP_V021", "simulation", "sim_core",
-                                _release(cann_abi_snapshot).raw_version, primitive, reason,
+                                stack_policy.stack_id if ideal else _release(cann_abi_snapshot).raw_version, primitive, reason,
                                 hw_arch=hw.soc_arch)
             raise UnmodeledCapabilityError(capability=primitive, entry="resolve_abi", code=gap.code,
                                            message=gap.reason, blockers=({
@@ -3014,14 +3806,17 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
                                                "phase": gap.phase, "role": gap.role, "hw_arch": gap.hw_arch,
                                                "remediation": gap.remediation,
                                            },))
+        if ideal:
+            return self._resolve_ideal_abi(call, hw, abi_query)
         snapshot = cann_abi_snapshot
-        env = hw.runtime_env.value if hw.runtime_env.present else None
         reasons: list[str] = []
         if hw.soc_arch != snapshot.soc_arch:
             reasons.append(f"snapshot_arch_mismatch:{snapshot.soc_arch}!={hw.soc_arch}")
             snapshot = replace(snapshot, available_symbols=SortedLabels(), entries=())
         registry = default_abi_registry()
         release = _release(snapshot)
+        if env is not None and (release < env.cann_version or env.cann_version < release):
+            raise ModelingError(f"snapshot_runtime_cann_version_mismatch:{release.raw_version}:{env.cann_version.raw_version}")
         track: StackTrack = features.feature_track if features else "shipping"
         enabled_ids = features.enabled_feature_ids if features else frozenset()
         enabled_passes = abi_query.value.enabled_stack_passes if abi_query.present else frozenset()
@@ -3039,6 +3834,10 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
         ):
             enabled_passes |= {"norm_quant_fusion"}
         candidates, rejection = _candidates(call, abi_query)
+        boundary = call.swiglu_boundary
+        contracted = (logical_op.semantic_kind == "megamoe" or boundary.present
+                      or _SOURCE_ABIS["swiglu_quantize"] in candidates
+                      or _SWIGLU_GROUP_QUANT in candidates)
         admitted_entries = frozenset(entry.entry_id for entry in snapshot.entries)
 
         def rows_for(symbol: str) -> tuple[ProbedAbiEntry, ...]:
@@ -3053,7 +3852,7 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
                 ))
             )
 
-        def bind(abi: _Abi, origin: _Origin) -> Slot[ResolvedAbiCapability]:
+        def bind(abi: _Abi, origin: _Origin, pin: str = "") -> Slot[ResolvedAbiCapability]:
             if abi in {_AFFINE_SLICE, _AFFINE_CONTIGUOUS}:
                 affine_binding = _affine_copy_binding(abi, abi_query, snapshot, origin)
                 if not affine_binding.present:
@@ -3077,6 +3876,7 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
                 return Slot.of(ResolvedAbiCapability(
                     abi.implementation, abi.symbol, True, EMPTY_SLOT, abi.launch, origin, EMPTY_SLOT,
                     upstream_source_ref=abi.source, abi_verification_basis="caller_unverified",
+                    l1_backend=resolve_l1_backend_kind(_ABI_BACKEND_BY_LAUNCH[abi.launch], symbol=abi.symbol),
                 ))
             rows = rows_for(abi.symbol)
             # The sealed matrix records this CANN dispatch through its
@@ -3086,14 +3886,32 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
                 lookup_symbol = _STATIC_ABIS["add_rmsnorm"].symbol
                 rows = tuple(row for row in rows_for(lookup_symbol)
                              if "AddRmsNorm" in row.device_kernel_expansion)
+            pinned_rows = tuple(row for row in rows if pin in (row.abi_id, row.symbol_or_kernel))
+            if pinned_rows:
+                rows = pinned_rows
             reason = f"symbol_unavailable:{abi.symbol}"
+            if boundary.text_or() == "shared_dequant" and (
+                not abi_query.present or not _shared_swiglu_signature(abi_query.value)
+            ):
+                reasons.append("shared_dequant_swiglu_quant_signature_unsupported")
+                return EMPTY_SLOT
+            if rows and abi == _QUANT_MATRIX and boundary.text_or() == "shared_accumulator":
+                supply = _shared_int32_matmul(abi_query.value, snapshot, rows, origin) if abi_query.present else EMPTY_SLOT
+                if not supply.present:
+                    reasons.append("shared_gate_up_int32_signature_unsupported")
+                return supply
             query = _caller_query(call, abi, abi_query.value) if abi_query.present else None
             dtypes = {(call.op.logical_attrs.weight_dtype.value.value if call.op.logical_attrs.weight_dtype.present else "")}
             if query is not None:
                 dtypes.update(port.dtype for port in (*query.operands, *query.outputs))
             if hw.soc_arch in _ARCH22 and (dtypes & _NATIVE_MX or abi.symbol == _QFA_PROVIDER):
                 rows, reason = (), "unsupported_hardware_precision"
-            if rows and origin == "caller" and not abi_query.present:
+            if rows and (origin == "caller" or abi in _OFFLOAD_ABIS
+                         or (not (origin == "auto_default" and abi in {
+                             _STATIC_ABIS[SpecializedVectorAbi.UNIT_OFFSET_RMS],
+                             _STATIC_ABIS["moe_gating_topk_hash"],
+                         })
+                             and any(row.abi_id in _CATALOG_ABI_ALIASES for row in rows))) and not abi_query.present:
                 rows, reason = (), "caller_abi_query_required"
             if rows and query is not None:
                 query = replace(
@@ -3104,14 +3922,37 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
                 )
                 verdict = registry.verify(
                     query, installed_providers=providers, manifest_bindings=manifest_bindings,
+                    entry_ids=frozenset(row.entry_id for row in rows),
                 )
                 rows = tuple(row for row in rows if row.entry_id == verdict.matched_entry_id) if verdict.status in {
                     "admitted_shipping", "admitted_proposed_pr",
                 } else ()
                 reason = verdict.rejection_reason or "entry_outside_snapshot"
             if rows:
+                verified_ports = abi_query.present and not (
+                    abi in {_PAIRED_FLOAT_ATTENTION, _PAIRED_QUANT_ATTENTION}
+                    and query is not None and len(query.operands) == 4
+                )
                 binding = abi.binding(origin, Slot.of(" -> ".join(reasons)) if reasons else Slot(),
-                                      snapshot, rows[0], verified_ports=abi_query.present)
+                                      snapshot, rows[0], verified_ports=verified_ports)
+                if abi == _EMBEDDING and call.arch == "A5" and query is not None:
+                    weight, indices = query.operands
+                    if weight.shape and (
+                        (weight.shape[-1] * dtype_bytes(weight.dtype) >= _EMBEDDING_SIMT_ROW_BYTES
+                         and prod(indices.shape) >= _EMBEDDING_GATHER_MIN_INDICES)
+                        or max(prod(weight.shape), prod(indices.shape) * weight.shape[-1]) > _EMBEDDING_MAX_ELEMENTS
+                    ):
+                        binding = replace(binding, device_kernel_expansion=("GatherV2",))
+                if (abi.symbol == cann_symbols.ConstantPadNd and query is not None
+                        and call.source_recipe in {"sequence_parallel_right_pad", "sequence_parallel_reduce_scatter_pad"}):
+                    if call.arch == "A5":
+                        binding = replace(binding, device_kernel_expansion=("PadV3",))
+                    elif call.arch == "A3":
+                        expansion = (("Cast", "Cast", "MemSet", "PadV3", "Cast")
+                                     if query.operands[0].dtype == "bool" else ("MemSet", "PadV3"))
+                        binding = replace(binding, device_kernel_expansion=expansion)
+                if abi == _DSA and call.source.kernel == Slot.of("SparseFlashMlaVllm"):
+                    binding = replace(binding, device_kernel_expansion=("SparseFlashMlaVllm",))
                 feature_id = _FEATURE_BY_IMPLEMENTATION.get(abi.implementation)
                 flags = enabled_ids & {feature_id, rows[0].required_mechanism_id}
                 binding = replace(binding, active_feature_flags=SortedLabels(flags))
@@ -3139,16 +3980,18 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
         caller_binding = _binding_for(stack_policy.caller_pins, logical_op)
         if caller_binding.present:
             caller_pin = caller_binding.value
-            abi = next((item for item in (*candidates, *_KNOWN_ABIS)
-                        if _matches_pin(item, caller_pin, rows_for(item.symbol))), None)
-            if abi is None:
+            pin_candidates = candidates if contracted else (*candidates, *_KNOWN_ABIS)
+            abi = _select_pin(pin_candidates, caller_pin, rows_for)
+            if abi is None and not contracted:
                 abi = candidate_slot.value if (candidate_slot := _catalog_candidate(caller_pin, rows_for(caller_pin))).present else None
             if abi is not None:
-                binding = bind(abi, "caller")
+                binding = bind(abi, "caller", caller_pin)
                 if binding.present:
                     return binding.value
             else:
                 reasons.append(f"symbol_unavailable:{caller_pin}")
+            if rejection:
+                reasons.append(rejection)
             reject("caller_abi_unavailable", caller_pin)
         if stack_policy.stack_id == "raw-eager" or track == "eager":
             reasons.append("raw-eager:stack_defaults_disabled")
@@ -3157,17 +4000,23 @@ class DefaultAbiCapabilityResolver(AbiCapabilityResolver):
             stack_binding = _binding_for(pins, logical_op)
             if stack_binding.present:
                 stack_pin = stack_binding.value
-                abi = next((item for item in candidates if _matches_pin(item, stack_pin, rows_for(item.symbol))), None)
-                if abi is None and not candidates:
-                    abi = candidate_slot.value if (candidate_slot := _catalog_candidate(stack_pin, rows_for(stack_pin))).present else None
+                abi = _select_pin(candidates, stack_pin, rows_for)
+                if abi is None and not contracted and not rejection:
+                    stack_rows = rows_for(stack_pin)
+                    if not candidates or any(row.abi_id in _CATALOG_ABI_ALIASES for row in stack_rows):
+                        abi = candidate_slot.value if (candidate_slot := _catalog_candidate(stack_pin, stack_rows)).present else None
                 if abi is not None:
-                    binding = bind(abi, "stack_policy")
+                    binding = bind(abi, "stack_policy", stack_pin)
                     if binding.present:
                         return binding.value
                 reasons.append(f"{stack_pin}:stack_binding_unavailable_or_ineligible")
         if rejection:
             reasons.append(rejection)
-        if not candidates and not rejection:
+        if abi_query.present and not rejection and not contracted:
+            requested = abi_query.value.abi_id
+            if requested in _CATALOG_ABI_ALIASES:
+                candidates = (*_catalog_candidate(requested, rows_for(requested)).entries, *candidates)
+        if not candidates and not rejection and not contracted:
             candidates = _catalog_candidate(logical_op.semantic_kind, rows_for(logical_op.semantic_kind)).entries
         for candidate in candidates:
             binding = bind(candidate, "auto_default")

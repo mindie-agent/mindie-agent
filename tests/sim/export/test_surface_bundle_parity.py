@@ -18,6 +18,7 @@ from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.cli import _main
 from mindie_agent.sim.cli import export as export_cli
 from mindie_agent.sim.export.bundle import seal_pd_delivery
@@ -42,12 +43,14 @@ from mindie_agent.sim.schema.step import StepRequest
 from openpyxl import load_workbook
 from test_html_json_brief2_parity import bundle as bundle
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 pytestmark = pytest.mark.tier0
 
 _OUTPUT_TPS = 32.16954279500126
 _INPUT_TPS = 256 * _OUTPUT_TPS
 _CLI = ["export", "--model", "qwen3-32b", "--hardware", "950dt",
-        "--prompt-tokens", "256", "--output-tokens", "1", "--quiet", "--json"]
+        "--prompt-tokens", "256", "--output-tokens", "1", "--quiet", "--json", "--admission-mode", _PROBE.value]
 
 
 @pytest.fixture
@@ -74,9 +77,10 @@ def _install_arm(monkeypatch, bundle):
 @pytest.fixture(scope="module")
 def sealed_prefill():
     case = compose_case("qwen3-32b", "950dt", options={
+        "admission_mode": _PROBE,
         "layers": 1, "prompt_tokens": 256, "output_tokens": 1, "concurrency": 1,
     })
-    origin = reporting.evaluate_origin(case, request=StepRequest("prefill", tokens=256, scope="model"))
+    origin = reporting.evaluate_origin(case, request=StepRequest("prefill", admission_mode=_PROBE, tokens=256, scope="model"))
     bundle = reporting.build_export_bundle(origin)
     assert isinstance(bundle, OriginExportBundle)
     return bundle

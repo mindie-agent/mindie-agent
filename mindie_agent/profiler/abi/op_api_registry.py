@@ -52,8 +52,10 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from mindie_agent.contracts.abi_invocation import AbiEcosystem, L1BackendKind
 from mindie_agent.contracts.abi_registry import resolve_captured_signature
 from mindie_agent.contracts.abi_signatures import DEFAULT_ABI_REGISTRY
+from mindie_agent.contracts.cann_op_taxonomy import classify_cann_broadcast
 from mindie_agent.profiler.sources.errors import ProfilerUsageError
 from mindie_agent.profiler.sources.values import bounded_mapping
 
@@ -85,6 +87,14 @@ CARD_TOKEN_LIMIT = 250
 DIRECT_CARD_LIMIT = 20000
 PADDING_MODES = ("masked_varlen", "grouped_prefix", "full_padded_tensor")
 SURFACES = ("aclnn_c_api", "torch_npu_op", "vllm_ascend_op", "hccl_collective")
+
+_L1_BACKEND_BY_ECOSYSTEM: dict[AbiEcosystem, L1BackendKind] = {
+    "cann_aclnn": L1BackendKind.CANN_ACLNN,
+    "vllm_ascend_csrc": L1BackendKind.CUSTOM_CSRC,
+    "triton": L1BackendKind.TRITON_ASCEND,
+    "tilelang": L1BackendKind.TILELANG_PTO,
+    "pto": L1BackendKind.TILELANG_PTO,
+}
 
 
 def _text(value: Any) -> str:
@@ -285,7 +295,8 @@ def _registry_tables(path_str: str, mtime_ns: int, size: int) -> dict[str, Any]:
         entry_version_clauses.append(tuple(clauses))
 
     ndjson_bytes, ndjson_offsets = build_registry_ndjson_index(ndjson_rows)
-    paging_raw = doc.get("paging") if isinstance(doc.get("paging"), dict) else {}
+    paging = doc.get("paging")
+    paging_raw = paging if isinstance(paging, dict) else {}
     max_tokens = int(paging_raw.get("max_tokens") or CARD_TOKEN_LIMIT)
     default_span_bytes = int(paging_raw.get("default_span_bytes") or max_tokens)
     return {
@@ -866,14 +877,25 @@ def bind_captured_occurrence(row: Any, *, cann_version: str | None = None,
     target = path if path is not None else (catalog if isinstance(catalog, (str, Path))
                                             else None)
     name = operator_name(row)
+    capture_name = _text(_field(row, "name"))
+    core = _text(_field(row, "core_type")) or _text(_field(row, "core"))
+    tensor_broadcast = classify_cann_broadcast(capture_name, name, core=core) == "Copy_Layout"
     match = catalog_operator(name, cann_version=version, abi_id=captured_abi, path=target)
-    if match is None:
-        signature = resolve_captured_signature(
-            DEFAULT_ABI_REGISTRY, op_type=name, name=_text(_field(row, "name")),
+    signature = resolve_captured_signature(DEFAULT_ABI_REGISTRY, op_type=name, name=capture_name)
+    if match is None and signature is not None:
+        match = catalog_operator(signature.abi_id, cann_version=version, abi_id=captured_abi, path=target)
+    if tensor_broadcast and match is not None and match["entry"]["surface"] == "hccl_collective":
+        match = None
+    binding = bind_resolved_occurrence(row, match, cann_version=version, inspect_trace=inspect_trace)
+    if signature is not None:
+        backend = (
+            L1BackendKind.COMM_FABRIC_OFFLOAD
+            if signature.family == L1BackendKind.COMM_FABRIC_OFFLOAD.value
+            else _L1_BACKEND_BY_ECOSYSTEM.get(signature.ecosystem)
         )
-        if signature is not None:
-            match = catalog_operator(signature.abi_id, cann_version=version, abi_id=captured_abi, path=target)
-    return bind_resolved_occurrence(row, match, cann_version=version, inspect_trace=inspect_trace)
+        if backend is not None:
+            binding["l1_backend_kind"] = backend.value
+    return binding
 
 
 def _compact_slots(slots: list[dict[str, Any]], limit: int = 24) -> str:

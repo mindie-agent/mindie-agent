@@ -74,10 +74,10 @@ DEPLOYMENT_MODES = frozenset(_DEPLOYMENT_MODE_LOOKUP)
 DEPLOYMENT_MODE_LIST_TEXT = "{colocated, pd_disaggregated, pd_prefill, pd_decode}"
 
 DeploymentModeOrigin = Literal[
-    "cli_flag", "api_argument", "launch_script", "comparison_branch",
+    "cli_flag", "api_argument", "launch_script", "comparison_branch", "serving_pool",
 ]
 DEPLOYMENT_MODE_ORIGINS = frozenset({
-    "cli_flag", "api_argument", "launch_script", "comparison_branch",
+    "cli_flag", "api_argument", "launch_script", "comparison_branch", "serving_pool",
 })
 
 OptimizationMode = Literal["simulation", "modeling"]
@@ -1056,6 +1056,10 @@ class _DeploymentOutcomeFields:
     search_coverage: tuple[tuple[str, int], ...] = ()
 
 
+_UNOBSERVED_FLOAT: Metric[float] = Metric.unobserved()
+_UNOBSERVED_INT: Metric[int] = Metric.unobserved()
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class DeploymentOutcome(_DeploymentOutcomeFields):
     """Honest solver deployment outcome separating feasible winners from infeasible/incomplete runs."""
@@ -1070,8 +1074,8 @@ class DeploymentOutcome(_DeploymentOutcomeFields):
         configured_max_num_seqs: int = 0,
         feasible_b_per_dp: int = 0,
         requested_concurrency: Slot[int] = EMPTY_SLOT,
-        verified_ttft_ms: Metric[float] = Metric.unobserved(),
-        verified_tpot_ms: Metric[float] = Metric.unobserved(),
+        verified_ttft_ms: Metric[float] = _UNOBSERVED_FLOAT,
+        verified_tpot_ms: Metric[float] = _UNOBSERVED_FLOAT,
         ttft_availability: Literal['measured', 'unconstrained', 'unavailable'] = 'measured',
         tpot_availability: Literal['measured', 'unconstrained', 'unavailable'] = 'measured',
         winner_case: Slot[Case] = EMPTY_SLOT,
@@ -1162,7 +1166,7 @@ def _validate_pools_and_mode(contract: ScenarioContract) -> None:
             raise ModelingError(
                 "pd_prefill_rejects_decode_sla:tpot_ms and itl_ms are not measurable at pd_prefill boundary"
             )
-        if not contract.sla.ttft_ms.present:
+        if not contract.sla.ttft_ms.present and contract.deployment_mode_origin != "serving_pool":
             raise ModelingError("pd_prefill_requires_ttft_slo_ms")
         if contract.ready_state.present:
             raise ModelingError("pd_prefill_forbids_ready_state_assumption")
@@ -1482,7 +1486,7 @@ class DualTrackBoundSummary(_DualTrackBoundSummaryFields):
         l_cur_fused_ns: int,
         u_cur_ns: int,
         u_fused_ns: int,
-        t_obs_ns: Metric[int] = Metric.unobserved(),
+        t_obs_ns: Metric[int] = _UNOBSERVED_INT,
         bound_scope: BoundScope = 'global_pre_lowering',
         attributions: tuple[EngineeringAttributionRecord, ...] = (),
     ) -> None:

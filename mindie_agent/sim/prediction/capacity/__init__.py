@@ -358,7 +358,7 @@ class Memory(_MemoryLedgerMixin):
         if cache_state_abi is not None and cache_state_abi.prefill_kv_handoff_dtype.present:
             representations = entry_value(case.model.metadata, "cache_representations").value_or(JsonNull.NULL)
             formats = dict(representations) if isinstance(representations, dict) else {}
-            formats["gqa_kv:prefill"] = {"dtype": cache_state_abi.main_kv_dtype}
+            formats["gqa_kv:prefill"] = {"dtype": cache_state_abi.main_kv_dtype.value}
             fields = replace_declarations(case.model.metadata, {"cache_representations": formats})
             case = replace(case, model=replace(case.model, metadata=fields))
         self.case = case

@@ -16,12 +16,28 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
-from functools import partial, update_wrapper
+from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, TypedDict, TypeGuard, Unpack
+from typing import (
+    TYPE_CHECKING,
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypedDict,
+    TypeGuard,
+    TypeVar,
+    Unpack,
+)
 
+from mindie_agent.contracts.diagnostic import OnboardingGapLedger
+from mindie_agent.contracts.stage_e_admission import (
+    ProvenanceTier,
+    SimulationAdmissionMode,
+    StackReleasePin,
+)
 from mindie_agent.sim.compose import compose_case as _compose_case_dict
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.optimization.dual_bound import certify_global_pre_lowering_bound
 from mindie_agent.sim.optimization.ladder import DEFAULT_LADDER_TRIALS
 from mindie_agent.sim.prediction.program.primitives import PrimitiveStore
@@ -33,10 +49,10 @@ from mindie_agent.sim.reconciliation import (
     project_observed_step_bundle,
     reconcile_four_layer,
 )
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.schema.case import Case, reject_diagnostic_case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.defaults import MODE_MODELING
-from mindie_agent.sim.schema.json_codec import FrozenJsonMapping
+from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, declared_field
 from mindie_agent.sim.schema.json_wire import (
     JsonTree,
     PlainJsonValue,
@@ -57,9 +73,9 @@ from mindie_agent.sim.schema.scenario import (
 from mindie_agent.sim.schema.step import (
     NS_PER_MS,
     CaseInput,
-    EngineStepReceipt,
     HardwareInput,
     ModelInput,
+    OriginStepEvaluation,
     ReplayOptions,
     ServiceEvaluation,
     SlaCandidate,
@@ -80,6 +96,7 @@ from mindie_agent.sim.schema.step import (
 from .api_support import (
     _context,
     _invoke,
+    _is_mapping,
     _provider,
     _service_case,
     compile_origin_step,
@@ -102,7 +119,7 @@ if TYPE_CHECKING:
     from mindie_agent.sim.ir import FirstTokenCommitBoundary
     from mindie_agent.sim.ir.workload_distribution import WorkloadDistributionSpec
     from mindie_agent.sim.optimization.ladder import FiveLevelReport
-    from mindie_agent.sim.public.reporting import _SolveOptions
+    from mindie_agent.sim.public.reporting import _OriginOptions, _SolveOptions
     from mindie_agent.sim.rewrite.schema import RewritePlan
     from mindie_agent.sim.schema.bench_matrix import (
         BenchJson,
@@ -138,6 +155,7 @@ class _Compose(Protocol):
 
 
 class _OptimalOptions(TypedDict, total=False):
+    admission_mode: SimulationAdmissionMode
     num_devices: int | None
     prompt_tokens: int | None
     output_tokens: int | None
@@ -193,36 +211,6 @@ class _OptimalOptions(TypedDict, total=False):
     workload_distribution: WorkloadDistributionSpec | None
 
 
-class _OriginOptions(TypedDict, total=False):
-    request: StepRequest | None
-    step_eval: StepEvaluation | None
-    engine_step_receipt: EngineStepReceipt | None
-    replay: ReplayOptions
-    observations_path: str | Path | None
-    weight_quant: str | None
-    cache_dtype: str | None
-    engram_host_offload: bool | None
-    include_vision_tower: bool | None
-    apply_preset_to_ignored: bool
-    apply_target_envelope: bool | None
-    target_synthesis: bool
-    comparison_baseline: StepEvaluation | None
-    target_max_trials: int
-    rewrite_plan: RewritePlan | Mapping[str, PlainJsonValue] | str | Path | None
-    allow_unbound_formula: bool
-    top_k_radar: int
-    primitive_table: _PrimitiveInput
-    streams: tuple[StreamPlan, ...]
-    handoff_tpot_ms: float | None
-    deployment_total_dies: int | None
-    pd_pool_summary: Mapping[str, PlainJsonValue] | None
-    serve_script_supplied: bool
-    five_level_report: FiveLevelReport | None
-    dual_track_bounds: DualTrackBoundSummary | None
-    include_dual_track_bounds: bool
-    t_obs_ns: int | None
-
-
 class _BenchOptions(TypedDict, total=False):
     layers: int | None
     feature_track: str
@@ -232,6 +220,7 @@ class _MatrixOptions(_BenchOptions, total=False):
     campaign: _CampaignInput | None
     include_abi_rejection: bool
     usable_host_ddr_bytes: int | None
+    admission_mode: SimulationAdmissionMode
 
 
 class _BenchPlanOptions(_BenchOptions, total=False):
@@ -240,6 +229,7 @@ class _BenchPlanOptions(_BenchOptions, total=False):
 
 
 class _MatrixExportOptions(_BenchOptions, total=False):
+    admission_mode: SimulationAdmissionMode
     campaign: _CampaignInput | None
     plan_only: bool
     compat_v1: bool
@@ -262,8 +252,35 @@ class _ComparisonOptions(TypedDict, total=False):
     comparison_plan: ComparisonPlan | None
 
 
+_BoundaryInput = TypeVar("_BoundaryInput")
+_DIAGNOSTIC_FIELDS = ("provenance_tier", "admission_mode", "stage_e_admission_mode")
+
+
+def _reject_diagnostic(*values: _BoundaryInput) -> None:
+    error = "diagnostic_unsealed_execution_forbidden"
+    for value in values:
+        match value:
+            case Case():
+                reject_diagnostic_case(value)
+            case (
+                OnboardingGapLedger()
+                | ProvenanceTier.DIAGNOSTIC_UNSEALED
+                | StepRequest(admission_mode=ProvenanceTier.DIAGNOSTIC_UNSEALED)
+                | StepEvaluation(provenance_tier=ProvenanceTier.DIAGNOSTIC_UNSEALED)
+            ):
+                raise ModelingError(error)
+            case _ if _is_mapping(value):
+                if (any(value.get(name) == ProvenanceTier.DIAGNOSTIC_UNSEALED for name in _DIAGNOSTIC_FIELDS)
+                        or value.get("production_prediction") is False or value.get("diagnostic_mode") is True):
+                    raise ModelingError(error)
+                _reject_diagnostic(*(value.get(field) for field in ("runtime", "metadata", "effective_config")))
+                pools = value.get("pools")
+                if _is_mapping(pools):
+                    _reject_diagnostic(*pools.values())
+
 
 def _to_case(case: CaseInput) -> Case:
+    _reject_diagnostic(case)
     if isinstance(case, Case):
         return case
     return parse_case(deepcopy(dict(case)))
@@ -294,9 +311,7 @@ def compose_case(
         {key: deepcopy(val) for key, val in options.items()}
         if options is not None else {}
     )
-    # Composition options are open-ended here. The composer owns keyword binding
-    # and validation, including the diagnostic for unknown names.
-    compose: _Compose = update_wrapper(partial(_compose_case_dict), _compose_case_dict)
+    compose: _Compose = partial(_compose_case_dict)
     try:
         raw = compose(model=model_arg, hardware=hw_arg, **kwargs)
     except TypeError as exc:
@@ -304,12 +319,6 @@ def compose_case(
             raise ModelingError(f"compose_case_unknown_options:{exc}") from exc
         raise
     return parse_case(raw)
-
-
-def _require_step_report(value: CaseInput | StepEvaluation, request: StepRequest) -> StepEvaluation:
-    if not isinstance(value, StepEvaluation) or value.request != request:
-        raise ExtensionError("extension_step_result_requires_matching_step_evaluation")
-    return value
 
 
 def evaluate_step(
@@ -325,24 +334,31 @@ def evaluate_step(
     provider: str | None = None,
 ) -> StepEvaluation:
     """Lower and evaluate one fixed step on ``runtime.Engine``."""
+    _reject_diagnostic(request)
+    if not isinstance(request.admission_mode, SimulationAdmissionMode):
+        raise ModelingError(f"five_tuple_invalid_admission_mode:{request.admission_mode!r}")
+    parsed = _to_case(case)
     context: ExtensionContext | None = _context(extensions)
     selected: Provider | None = _provider("step", provider, context)
     if selected is not None:
-        supplied = _invoke(selected.factory, context, case=_to_case(case), request=request,
+        supplied = _invoke(selected.factory, context, case=parsed, request=request,
                            replay=replay, primitives=primitives, primitive_table=primitive_table,
                            streams=streams)
+        _reject_diagnostic(supplied)
         if selected.purpose == "report":
-            if not isinstance(supplied, StepEvaluation):
+            if not isinstance(supplied, OriginStepEvaluation):
                 raise ExtensionError("extension_step_report_invalid")
-            return _require_step_report(supplied, request)
-        case = supplied if isinstance(supplied, Case) else normalize_json_object(supplied)
+            _reject_diagnostic(supplied.effective_case.value_or(parsed))
+            from .reporting import require_step_report
+
+            return require_step_report(supplied, request, parsed)
+        parsed = _to_case(supplied if isinstance(supplied, Case) else normalize_json_object(supplied))
     if streams:
         raise ModelingError("canonical_step_stream_override_unavailable")
     if replay.include_submission:
         raise ModelingError("canonical_step_submission_override_unavailable")
     if replay.event_limit:
         raise ModelingError("canonical_step_event_capture_unavailable")
-    parsed = _to_case(case)
     spine, environment, _, plan = compile_origin_step(
         parsed, request, primitives=primitives, primitive_table=primitive_table,
     )
@@ -352,6 +368,82 @@ def evaluate_step(
         rewritten=plan,
         primitive_table=spine.primitive_table.value if spine.primitive_table.present else None,
         scenario_digest=plan.resolved_deployment_sha256,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SimulatorVsModelerHeadroom:
+    model_id: str
+    hw_sku: str
+    phase: str
+    scope: str
+    units: Literal["us"]
+    simulator_provenance_tier: ProvenanceTier
+    modeler_provenance_tier: ProvenanceTier
+    simulator_admission_mode: SimulationAdmissionMode
+    simulator_step_us: float
+    modeler_ideal_step_us: float
+    roofline_floor_us: float
+    roofline_resource_cut_us: float
+    roofline_critical_path_us: float
+    headroom_vs_ideal_us: float
+    headroom_vs_roofline_us: float
+    headroom_vs_ideal_ratio: float
+    headroom_vs_roofline_ratio: float
+    simulator_evaluation: StepEvaluation
+    modeler_evaluation: StepEvaluation
+
+
+def compare_simulator_vs_modeler_headroom(
+    case: CaseInput, request: StepRequest, /, *,
+    ideal_case: CaseInput | None = None, replay: ReplayOptions = _DEFAULT_REPLAY,
+    primitives: PrimitiveStore | None = None, primitive_table: _PrimitiveInput = None,
+) -> SimulatorVsModelerHeadroom:
+    """Compare modeled step latency and the ideal arm's physical roofline in microseconds."""
+    from .reporting import require_headroom_alignment, require_headroom_modeler
+
+    sim = _to_case(case)
+    stack = StackReleasePin.IDEAL_TARGET.value
+    simulator = evaluate_step(sim, request, replay=replay, primitives=primitives, primitive_table=primitive_table)
+    if not isinstance(simulator, OriginStepEvaluation) or simulator.stack_id == stack:
+        raise ModelingError("headroom_simulator_requires_plane_one")
+    role = simulator.physical_plan.replay_context.value.role
+    if ideal_case is None:
+        p = sim.runtime.parallel
+        options: dict[str, _ComposeOption] = {
+            "runtime_stack": stack, "dp": p.dp, "tp": p.tp, "ep": p.ep, "pp": p.pp, "pcp": p.pcp, "dcp": p.cp,
+            "_stack_phase": request.phase,
+            "role": role,
+            "language_model_only": declared_field(sim.runtime.metadata, "language_model_only").value_or(False) is True,
+        }
+        if role == "pd_prefill":
+            options["ttft_slo_ms"] = sim.slo.ttft_ms.value
+        elif role == "pd_decode":
+            from mindie_agent.sim.compose.runtime import resolve_step_contracts
+
+            scenario, _, _ = resolve_step_contracts(sim, request)
+            options.update(prompt_tokens=scenario.ready_state.value.context_tokens, output_tokens=1)
+        ideal = compose_case(sim.model.to_dict(), sim.machine.to_dict(), options=options)
+        runtime = replace(ideal.runtime, parallel=p, pp_layer_partition=sim.runtime.pp_layer_partition)
+        ideal = replace(ideal, machine=sim.machine, workload=sim.workload, slo=sim.slo, runtime=runtime)
+    else:
+        ideal = _to_case(ideal_case)
+        require_headroom_alignment(sim, ideal)
+    require_headroom_modeler(ideal, request, role)
+    modeler = evaluate_step(
+        ideal, replace(request, admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE),
+        replay=replay, primitives=primitives, primitive_table=primitive_table,
+    )
+    if not isinstance(modeler, OriginStepEvaluation) or modeler.provenance_tier != ProvenanceTier.THEORETICAL_UPPER_BOUND:
+        raise ModelingError("headroom_modeler_requires_theoretical_upper_bound")
+    actual, summary = simulator.evaluated_origin.summary.step_span_us, modeler.evaluated_origin.summary
+    ideal_us, floor_us = summary.step_span_us, summary.l_star_step_us
+    return SimulatorVsModelerHeadroom(
+        sim.model.name, sim.machine.sku or sim.machine.name, request.phase, request.scope, "us",
+        simulator.provenance_tier, modeler.provenance_tier, simulator.admission_mode, actual, ideal_us,
+        floor_us, summary.l_star_resource_cut_us, summary.l_star_critical_path_us, actual - ideal_us,
+        actual - floor_us, actual / ideal_us if ideal_us > 0 else 0.0, actual / floor_us if floor_us > 0 else 0.0,
+        simulator, modeler,
     )
 
 
@@ -394,27 +486,12 @@ def optimize_ladder(
     """Solve the five-level ladder over canonical evaluated physical plans."""
     from mindie_agent.sim.optimization.ladder import solve_five_level_ladder
 
+    _reject_diagnostic(request)
     return solve_five_level_ladder(
         _to_case(case), request, replay=replay, primitives=primitives,
         primitive_table=primitive_table, stack_id=stack_id, max_trials=max_trials,
         allow_unbound_formula=allow_unbound_formula,
     )
-
-
-def _replay_service(
-    case: CaseInput,
-    replay: ReplayOptions,
-    /,
-    *,
-    primitives: PrimitiveStore | None = None,
-    primitive_table: PrimitiveTable | Literal[False] | None = None,
-) -> JsonObject:
-    from mindie_agent.sim.prediction.api import run_service_replay
-
-    if replay.isolated:
-        raise ModelingError("service_replay_requires_shared_execution")
-    report = run_service_replay(_service_case(case), replay, primitives=primitives, primitive_table=primitive_table)
-    return wire_mapping(project_json(report), "service_report_object_required")
 
 
 def evaluate_service(
@@ -424,9 +501,18 @@ def evaluate_service(
     replay: ReplayOptions = _DEFAULT_REPLAY,
     primitives: PrimitiveStore | None = None,
     primitive_table: PrimitiveTable | Literal[False] | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> ServiceEvaluation:
     """Evaluate a complete serving workload on shared simulation resources."""
-    summary = freeze_json(_replay_service(case, replay, primitives=primitives, primitive_table=primitive_table))
+    from mindie_agent.sim.prediction.api import run_service_replay
+
+    _reject_diagnostic(case, admission_mode)
+    if replay.isolated:
+        raise ModelingError("service_replay_requires_shared_execution")
+    report = run_service_replay(
+        _service_case(case), replay, primitives=primitives, primitive_table=primitive_table, admission_mode=admission_mode,
+    )
+    summary = freeze_json(wire_mapping(project_json(report), "service_report_object_required"))
     if not isinstance(summary, FrozenJsonMapping):
         raise ModelingError("service_report_object_required")
     metrics = summary["metrics"]
@@ -461,7 +547,7 @@ def solve_sla(case: CaseInput, request: SlaRequest, /) -> SlaEvaluation:
     report = CanonicalOriginSpine.solve_sla_sizing(
         parsed, sla_ms=request.latency_ms, context=request.step.context, tokens_per_seq=request.step.tokens,
         max_sequences_per_dp=request.max_sequences_per_dp, phase=request.step.phase,
-        scope=request.step.scope, output_budget=request.output_budget,
+        scope=request.step.scope, output_budget=request.output_budget, admission_mode=request.step.admission_mode,
     )
     candidates: list[SlaCandidate] = []
     hw_label = str(parsed.machine.sku or parsed.machine.name)
@@ -498,9 +584,7 @@ def solve_optimal_deployment(
     from mindie_agent.sim.sweep.pd import solve_optimal_deployment as _solve_optimal
 
     model_arg = _composition_model(model)
-    hw_arg = deepcopy(dict(hardware)) if isinstance(hardware, Mapping) else hardware
-    result: _DeploymentResult = _solve_optimal(model_arg, hw_arg, **kwargs)
-    return result
+    return _solve_optimal(model_arg, _composition_hardware(hardware), **kwargs)
 
 
 def solve_deployment(
@@ -511,9 +595,7 @@ def solve_deployment(
     """One-shot agent entrypoint: capacity ledger, PD/colocated optimum, 4-track waterfall, roofline."""
     from .reporting import solve_deployment as _solve_deployment
 
-    model_arg = _composition_model(model)
-    hw_arg = deepcopy(dict(hardware)) if isinstance(hardware, Mapping) else hardware
-    return _solve_deployment(model_arg, hw_arg, **kwargs)
+    return _solve_deployment(_composition_model(model), _composition_hardware(hardware), **kwargs)
 
 
 def model_target_ceiling(
@@ -564,7 +646,7 @@ def sweep_topology(
             output_tokens=output,
             ttft_sla_ms=(None if explicit_dep == "pd_decode" else ttft),
             tpot_sla_ms=(None if explicit_dep == "pd_prefill" else tpot),
-            deployment_mode=explicit_dep,
+            deployment_mode=explicit_dep, admission_mode=request.sla.step.admission_mode,
             allow_unconstrained_ttft=(ttft is None),
         )
         frontier: list[TopologyPoint] = []
@@ -595,7 +677,7 @@ def sweep_topology(
         sla_ms=request.sla.latency_ms, context=request.sla.step.context,
         tokens_per_seq=request.sla.step.tokens, output_budget=request.sla.output_budget,
         max_sequences_per_dp=request.sla.max_sequences_per_dp,
-        phase=request.sla.step.phase, scope=request.sla.step.scope,
+        phase=request.sla.step.phase, scope=request.sla.step.scope, admission_mode=request.sla.step.admission_mode,
     )
     rows = list(source_rows)
     frontier_rows: list[_DeploymentResult] = compute_pareto_frontier(rows)
@@ -665,7 +747,7 @@ def _sweep_pd(case: Case, request: SweepRequest, *, decode_case: Case | None) ->
             case, decode_case or case, total_dies=budget,
             prompt_tokens=max(1, request.sla.step.context or request.sla.step.tokens),
             output_tokens=max(1, request.sla.output_budget), tpot_sla_ms=request.sla.latency_ms,
-            max_sequences_per_dp=request.sla.max_sequences_per_dp,
+            max_sequences_per_dp=request.sla.max_sequences_per_dp, admission_mode=request.sla.step.admission_mode,
         )
         evaluated += _sweep_count(report["candidates"])
         ranked.extend(
@@ -708,12 +790,17 @@ def evaluate_origin(case: CaseInput, /, **kwargs: Unpack[_OriginOptions]) -> Ori
     from mindie_agent.sim.public.origin import prepare_origin_reports
     from mindie_agent.sim.public.reporting import evaluate_origin as _evaluate_origin
 
+    _reject_diagnostic(case, kwargs.get("admission_mode"), kwargs.get("step_eval"), kwargs.get("comparison_baseline"))
     return prepare_origin_reports(_evaluate_origin(case, **kwargs))
 
 
 def build_export_bundle(case: CaseInput | OriginReceipt | ExportBundle, /, **kwargs: Unpack[_OriginOptions]) -> ExportBundle:
     """Evaluate via ``PredictionSpine`` and project a pure read-only ``ExportBundle``."""
     from mindie_agent.sim.public.reporting import build_export_bundle as _build_bundle
+    from mindie_agent.sim.schema.report import ExportBundle, OriginReceipt
+    bundle = case.bundle if isinstance(case, OriginReceipt) else case
+    _reject_diagnostic(bundle.effective_config if isinstance(bundle, ExportBundle) else bundle,
+                       kwargs.get("admission_mode"), kwargs.get("step_eval"), kwargs.get("comparison_baseline"))
     return _build_bundle(case, **kwargs)
 
 
@@ -767,34 +854,15 @@ def export_html_report(source: OriginReceipt | ExportBundle, output_path: str | 
 
 
 __all__ = [
-    "BoundScope",
-    "DualTrackBoundSummary",
-    "EngineeringAttributionRecord",
-    "PhysicalFeasibilityVerdict",
-    "ResolvedLayerGeometry",
-    "build_bench_plan",
-    "build_export_bundle",
-    "build_operator_matrix",
-    "certify_global_pre_lowering_bound",
-    "compose_case",
-    "evaluate_service",
-    "evaluate_step",
-    "evaluate_three_tiers",
-    "evaluate_origin",
-    "export_comparison_xlsx",
-    "export_html_report",
-    "export_msprof_trace",
-    "export_operator_matrix",
-    "export_structure",
-    "model_target_ceiling",
-    "optimize_ladder",
-    "project_expected_step_plan",
-    "project_observed_capture_pair",
-    "project_observed_step_bundle",
-    "reconcile_four_layer",
-    "resolve_layer_geometry",
-    "solve_deployment",
-    "solve_optimal_deployment",
-    "solve_sla",
-    "sweep_topology",
+    "BoundScope", "DualTrackBoundSummary", "EngineeringAttributionRecord",
+    "PhysicalFeasibilityVerdict", "ResolvedLayerGeometry", "SimulatorVsModelerHeadroom",
+    "build_bench_plan", "build_export_bundle", "build_operator_matrix",
+    "certify_global_pre_lowering_bound", "compare_simulator_vs_modeler_headroom", "compose_case",
+    "evaluate_service", "evaluate_step", "evaluate_three_tiers",
+    "evaluate_origin", "export_comparison_xlsx", "export_html_report",
+    "export_msprof_trace", "export_operator_matrix", "export_structure",
+    "model_target_ceiling", "optimize_ladder", "project_expected_step_plan",
+    "project_observed_capture_pair", "project_observed_step_bundle", "reconcile_four_layer",
+    "resolve_layer_geometry", "solve_deployment", "solve_optimal_deployment",
+    "solve_sla", "sweep_topology",
 ]

@@ -22,7 +22,7 @@ from mindie_agent.sim.schema.defaults import (
     MODE_SIMULATION,
 )
 
-from .options import STEP_PHASES, positive_budget
+from .options import STEP_PHASES, add_admission_mode, positive_budget
 
 
 class _ReportSubparsers(Protocol):
@@ -65,6 +65,7 @@ def parse_token_shorthand(raw: str | int) -> int:
 def add_report_commands(subparsers: _ReportSubparsers) -> None:
     """Register turnkey ``report`` and ``quickstart`` commands."""
     rep = subparsers.add_parser("report", help="turnkey one-shot evaluation -> .xlsx + trace_view.json + agent_brief.json")
+    add_admission_mode(rep)
     rep.add_argument("--model", default=None, help="catalog model, alias, HuggingFace config.json, or local directory")
     rep.add_argument("--from-script", default=None, help="audit a static shell, JSON argv or YAML launch file (zero-exec)")
     rep.add_argument("--hardware", default="a3", help="hardware SKU or alias (950dt, a5, a3, 910c, a2, 910b)")

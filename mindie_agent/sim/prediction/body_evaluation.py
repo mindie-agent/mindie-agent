@@ -22,14 +22,18 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, NotRequired, TypeAlias, TypedDict, TypeGuard, Unpack
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.core.memo_scope import ScopedMemo, memoized_operation
 from mindie_agent.sim.coverage import _ModelCoverage
 from mindie_agent.sim.ir.total_values import JsonObject
 from mindie_agent.sim.prediction.body_defaults import BodySelection, TargetGraphSet
 from mindie_agent.sim.prediction.structure import parse_case
-from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.schema.case import Case, reject_diagnostic_case
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.operators import operator_choice
+from mindie_agent.sim.schema.step import Phase, StepRequest
 
+from .execution import admit_prediction, require_admission_mode
 from .frontend.body_spec import (
     _GRAPH_CACHE_LIMIT,
     describe_included_components,
@@ -48,6 +52,7 @@ _HC_COMBINE_OPS_PER_ELEMENT = 4
 _RESIDUAL_SOFTMAX_OPS_PER_ELEMENT = 5
 _FP32_BYTES = 4
 FINAL_LAYER = -1
+_BODY_PHASES: tuple[Phase, ...] = ("prefill", "decode", "denoise_step")
 
 if TYPE_CHECKING:
     from mindie_agent.sim.primitives.schema import PrimitiveTable
@@ -79,6 +84,8 @@ class _BodyOptions(TypedDict, total=False):
     compact: bool
     padded_idle: bool
     primitive_table: PrimitiveTable | Literal[False] | None
+    admission_mode: SimulationAdmissionMode
+    resource_fusion: bool
 
 
 class _BodyGeometry(TypedDict):
@@ -180,13 +187,32 @@ def body_forward(
     sequences: _SequenceCounts = 1, scope: str = "body", recipes: _Recipes | None = None,
     primitives: PrimitiveStore | None = None, event_limit: int = 0, compact: bool = False,
     padded_idle: bool = False, primitive_table: PrimitiveTable | Literal[False] | None = None,
+    admission_mode: SimulationAdmissionMode | None = None, resource_fusion: bool = True,
 ) -> _BodyReport:
     if scope not in {"body", "model"}:
         raise ModelingError(f"invalid_forward_scope:{scope}")
+    if admission_mode is not None:
+        require_admission_mode(admission_mode)
+        case = parse_case(case)
+        reject_diagnostic_case(case)
     parsed, graphs = _declared_graphs(
         case, phase=phase, tokens=tokens, context=context, sequences=sequences,
         scope=scope, apply_body_defaults=recipes is None,
         padded_idle=padded_idle)
+    if admission_mode is not None:
+        step = StepRequest(
+            operator_choice(phase, _BODY_PHASES), tokens, context, sequences if isinstance(sequences, int) else tuple(sequences),
+            "model" if scope == "model" else "body", requests_by_replica=tuple(graphs.request_views.items()),
+            admission_mode=admission_mode,
+        )
+        captures = frozenset(
+            replay.mode.value_or("aclgraph_full" if replay.graph_replay_scope.value_or("none") == "full"
+                                 else "aclgraph_piecewise")
+            for ops in graphs.values() for op in ops
+            if (replay := op.capture_replay).graph_captured.value_or(replay.graph_replay_scope.value_or("none") == "full")
+        )
+        admit_prediction(parsed, step, mode=admission_mode, table=primitive_table,
+                         resource_fusion=resource_fusion, captures=captures)
     if parsed.model.is_standalone_draft:
         raise ModelingError("draft_requires_target_model:attach_auxiliary_to_target;catalog_inspection_available")
     default_selection: BodySelection = (dict(graphs.default_selection) if recipes is None else
@@ -355,7 +381,9 @@ def predict_body(
     context: int | None, sequences: int | None, primitives: PrimitiveStore | None,
     recipes: _Recipes | None, lower: _Lower | Frontend | None, event_limit: int,
     primitive_table: PrimitiveTable | Literal[False] | None, resource_fusion: bool,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> _BodyReport | _PdBodyReport:
+    require_admission_mode(admission_mode)
     if lower is not None:
         raise ModelingError("body_scope_uses_target_frontend_not_custom_serving_lowerer")
     options: _BodyOptions = {
@@ -363,6 +391,7 @@ def predict_body(
         "context": 0 if context is None else context, "sequences": 1 if sequences is None else sequences,
         "scope": "model" if scope == "model" else "body", "primitives": primitives,
         "recipes": recipes, "event_limit": event_limit, "primitive_table": primitive_table,
+        "admission_mode": admission_mode, "resource_fusion": resource_fusion,
     }
     if isinstance(case, Mapping) and "pools" in case:
         return pd_body_forward(_pd_body_prediction_case(case, resource_fusion=resource_fusion), **options)

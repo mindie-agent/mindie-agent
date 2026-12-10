@@ -24,6 +24,7 @@ from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import LayerSequence, QuantSpec
 
 from .checkpoint_models import CHECKPOINT_MODELS
+from .checkpoint_reader import lookup_curated_checkpoint
 from .fleet import (
     ARCHITECTURE_PRESET_ALIASES,
     ARCHITECTURE_PRESET_CATALOG,
@@ -34,6 +35,7 @@ from .fleet import (
 from .fleet import (
     CORE_MODEL_ALIASES as MODEL_ALIASES,
 )
+from .npu_checkpoints import normalize_model_key
 from .specs import build_model_spec
 
 CONFIG_DIR = Path(__file__).resolve().parent.parent / "_data" / "model_configs"
@@ -89,7 +91,17 @@ def normalize_model(model: ModelSpec) -> ModelSpec:
         if len(model.layer_plans) != model.layers:
             raise ModelingError("layer_plan_count_differs_from_layers")
         from .paired_sfa import normalize_formats
-        return normalize_formats(replace(model, quant=Slot.of(quant)))
+
+        plans = model.layer_plans
+        # Ratio-one projection writes long KV without retaining gated-ring state.
+        if any(plan.compressor_kind == "gated_ring" and plan.compress_ratio == 1
+               and plan.compressor_state_rows for plan in plans):
+            plans = LayerSequence.from_layers(
+                replace(plan, compressor_state_rows=0)
+                if plan.compressor_kind == "gated_ring" and plan.compress_ratio == 1 else plan
+                for plan in plans
+            )
+        return normalize_formats(replace(model, quant=Slot.of(quant), layer_plans=plans))
     attention = {"mha": "gqa", "dsa": "mla", "csa": "mla"}.get(model.attention, model.attention)
     base = LayerPlan(
         index=0, attention=attention, ffn=model.ffn, architecture=attention,
@@ -148,6 +160,7 @@ class ModelCatalogMiss(ModelingError):
 
 
 def load_model(key: str, *, config_root: Slot[Path] = EMPTY_SLOT) -> ModelSpec:
+    """Load catalog geometry, including structural lookup by a curated repository ID."""
     key = str(key)
     key = _catalog_key(key)
     entries = {**CATALOG, **ARCHITECTURE_PRESET_CATALOG}
@@ -158,6 +171,10 @@ def load_model(key: str, *, config_root: Slot[Path] = EMPTY_SLOT) -> ModelSpec:
     if path.is_dir():
         path = path / "config.json"
     if key not in entries and not path.is_file():
+        if "/" in key and lookup_curated_checkpoint(key).present:
+            canonical = normalize_model_key(key)
+            if has_builtin_model(canonical):
+                return load_model(canonical, config_root=config_root)
         pool = sorted(set(entries) | set(MODEL_ALIASES) | set(ARCHITECTURE_PRESET_ALIASES) | set(CHECKPOINT_MODELS))
         matches = difflib.get_close_matches(key.lower(), pool, n=3, cutoff=0.45) or sorted(CATALOG)[:3]
         raise ModelCatalogMiss(

@@ -36,6 +36,11 @@ from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias, TypedDict
 from mindie_agent.contracts.abi_invocation import AbiInvocationSpec
 from mindie_agent.contracts.ir.types import DeploymentRole
 from mindie_agent.contracts.ir.types import Phase as Phase
+from mindie_agent.contracts.stage_e_admission import (
+    FiveTupleKey,
+    ProvenanceTier,
+    SimulationAdmissionMode,
+)
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
 from mindie_agent.sim.ir.op_execution_contracts import OpMemoryContract
 from mindie_agent.sim.ir.op_extended_contracts import RegionTensorObligation
@@ -384,6 +389,7 @@ class _StepRequestFields:
     overlap_cohort_id: int = 0
     state_version: int = 0
     workload_profile_sha256: str = ""
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING
 
 
 class _SequenceContext(TypedDict):
@@ -404,12 +410,13 @@ class StepRequest(_StepRequestFields):
         *, requests_by_replica: tuple[tuple[int, tuple[RequestView, ...]], ...] = (),
         chunk_id: int = 0, pp_microbatch_id: int = 0, overlap_cohort_id: int = 0,
         state_version: int = 0, workload_profile_sha256: str = "",
+        admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
     ) -> None:
         _StepRequestFields.__init__(
             self, phase, tokens, context, sequences, scope, media_tokens_per_sequence,
             draft_prepare, tuple(requests), padded_tokens, layout,
             requests_by_replica, chunk_id, pp_microbatch_id, overlap_cohort_id,
-            state_version, workload_profile_sha256,
+            state_version, workload_profile_sha256, admission_mode,
         )
 
     def wire_fields(self, encode: WireEncoder) -> WireJsonObject:
@@ -417,6 +424,7 @@ class StepRequest(_StepRequestFields):
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> CanonicalJsonObject:
         return {
+            "admission_mode": encode(self.admission_mode),
             "chunk_id": encode(self.chunk_id),
             "context": encode(self.context),
             "draft_prepare": encode(self.draft_prepare),
@@ -888,6 +896,12 @@ class StepEvaluation:
     transport_obligations: JsonObject = field(
         default_factory=FrozenJsonMapping, repr=False, kw_only=True, metadata=_HIDDEN_WIRE,
     )
+    provenance_tier: ProvenanceTier = ProvenanceTier.UNCERTIFIED_STRUCTURAL_PROBE
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+    five_tuple_key: Slot[FiveTupleKey] = EMPTY_SLOT
+    scope_sha256: str = ""
+    ledger_sha256: str = ""
+
     def wire_fields(self, encode: WireEncoder) -> WireJsonObject:
         return {
             "graph_id": encode(self.graph_id),
@@ -899,6 +913,11 @@ class StepEvaluation:
             "wave_breakdown": encode(self.wave_breakdown),
             "accel_backend": encode(self.accel_backend),
             "native_steps": encode(self.native_steps),
+            "provenance_tier": encode(self.provenance_tier.value),
+            "admission_mode": encode(self.admission_mode.value),
+            "five_tuple_key": encode(self.five_tuple_key.value.canonical_dict()) if self.five_tuple_key.present else JsonNull.NULL,
+            "scope_sha256": encode(self.scope_sha256),
+            "ledger_sha256": encode(self.ledger_sha256),
         }
 
 
@@ -967,6 +986,11 @@ class OriginStepEvaluation(StepEvaluation):
             "primitive_table_digest": self.primitive_table_digest,
             "effective_case": self.effective_case,
             "transport_obligations": self.transport_obligations,
+            "provenance_tier": self.provenance_tier,
+            "admission_mode": self.admission_mode,
+            "five_tuple_key": self.five_tuple_key,
+            "scope_sha256": self.scope_sha256,
+            "ledger_sha256": self.ledger_sha256,
             "evaluated_origin": self.evaluated_origin,
             "physical_plan": self.physical_plan,
             "deployment_role": self.deployment_role,
@@ -994,6 +1018,11 @@ class _OriginStepState(TypedDict):
     primitive_table_digest: str
     effective_case: Slot[Case]
     transport_obligations: JsonObject
+    provenance_tier: ProvenanceTier
+    admission_mode: SimulationAdmissionMode
+    five_tuple_key: Slot[FiveTupleKey]
+    scope_sha256: str
+    ledger_sha256: str
     evaluated_origin: EvaluatedOriginReceipt
     physical_plan: PhysicalKernelPlan
     deployment_role: DeploymentRole
@@ -1648,6 +1677,7 @@ __all__ = (
     "OriginKind",
     "Phase",
     "PipelinePhase",
+    "ProvenanceTier",
     "RankOps",
     "ReplayOptions",
     "ResolvedBase",
@@ -1657,6 +1687,7 @@ __all__ = (
     "SlaCandidate",
     "SlaEvaluation",
     "SlaRequest",
+    "SimulationAdmissionMode",
     "StageCommitStatus",
     "StageId",
     "StageReceipt",

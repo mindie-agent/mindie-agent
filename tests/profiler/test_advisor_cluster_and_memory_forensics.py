@@ -46,6 +46,7 @@ def _make_event(
     block: str = "Norm_Act_Elem",
     is_comm: bool = False,
     is_aicpu: bool = False,
+    is_hccl_aicpu_shadow: bool = False,
     input_shapes: str | None = '"128,4096"',
     input_dtypes: str | None = "FP16",
     pmu: dict[str, float | None] | None = None,
@@ -72,6 +73,7 @@ def _make_event(
         bound_family=bound_family,
         is_comm=is_comm,
         is_aicpu=is_aicpu,
+        is_hccl_aicpu_shadow=is_hccl_aicpu_shadow,
         input_shapes=input_shapes,
         input_dtypes=input_dtypes,
         input_formats="ND",
@@ -189,7 +191,7 @@ def test_advisor_recognizes_a5_collective_envelope_by_engine(scheduler_start_us,
     )
     scheduler = _make_event(
         scheduler_start_us, scheduler_start_us + 10, "HcclLaunchAicpuKernel", "HcclLaunchAicpuKernel",
-        core="AI_CPU", stream_id="27", is_aicpu=True, is_comm=True,
+        core="AI_CPU", stream_id="27", is_aicpu=True, is_hccl_aicpu_shadow=True,
     )
     result = scan_aicpu_fallbacks(events=[envelope, scheduler])
     assert result["hccl_schedule_aicpu_count"] == expected

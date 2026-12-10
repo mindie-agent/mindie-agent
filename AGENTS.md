@@ -18,9 +18,11 @@ Runtime dependencies stay purely `PyYAML>=6.0,<7` and `packaging>=24.0` (`<= 12 
 - Keep paired `.md` and `.en.md` living docs synchronized with 1:1 `##` H2 counts, `docs/glossary.md` terminology, and RFC 5737 / `.example` placeholders.
 - Commit LF-only files with a signed Ascend CLA email and explicit `git add <paths>`, keeping remote push opt-in on user request.
 
-## Scoped Subtree Charters & Fast Verification
-- Scoped charters: [contracts](mindie_agent/contracts/AGENTS.md), [remote](mindie_agent/remote/AGENTS.md), [coord](mindie_agent/coord/AGENTS.md), [profiler](mindie_agent/profiler/AGENTS.md), [sim](mindie_agent/sim/AGENTS.md) ([prediction](mindie_agent/sim/prediction/AGENTS.md), [operators](mindie_agent/sim/prediction/operators/AGENTS.md), [runtime](mindie_agent/sim/prediction/runtime/AGENTS.md), [catalog](mindie_agent/sim/catalog/AGENTS.md), [stacks](mindie_agent/sim/stacks/AGENTS.md), [export](mindie_agent/sim/export/AGENTS.md)), [tests](tests/AGENTS.md), [corpora](corpora/AGENTS.md).
-- Isolate `HOME`/`USERPROFILE`/`APPDATA`/`LOCALAPPDATA`/`XDG_*`/`MINDIE_*`/`UV_CACHE_DIR`/`TMPDIR` in tests (`tests/conftest.py`), and run diff-scoped gates before handoff:
+## Scoped Subtree Charters, PR Criteria & Fast Verification
+- Scoped charters: [contracts](mindie_agent/contracts/AGENTS.md), [remote](mindie_agent/remote/AGENTS.md), [coord](mindie_agent/coord/AGENTS.md), [profiler](mindie_agent/profiler/AGENTS.md), [sim](mindie_agent/sim/AGENTS.md) ([ir](mindie_agent/sim/ir/AGENTS.md), [prediction](mindie_agent/sim/prediction/AGENTS.md), [operators](mindie_agent/sim/prediction/operators/AGENTS.md), [runtime](mindie_agent/sim/prediction/runtime/AGENTS.md), [catalog](mindie_agent/sim/catalog/AGENTS.md), [stacks](mindie_agent/sim/stacks/AGENTS.md), [export](mindie_agent/sim/export/AGENTS.md)), [tests](tests/AGENTS.md), [corpora](corpora/AGENTS.md).
+- **Mandatory NPU PR & Anti-Mock Criterion**: Any PR adding or modifying NPU-facing features (operators, quantization, parallelisms, stack pins, capture/calibration/closure tooling) MUST ship fast reproducible `@pytest.mark.live_npu` (`MINDIE_LIVE_NPU=1`, `<90s`) hardware tests alongside zero-mock (`ZH006`/`ZH009`) real-artifact unit tests — CPU-mock-only validation is insufficient.
+- **Test Isolation & Execution**: Keep offline control-plane tests `torch_npu`-free (`tests/conftest.py`), run `MINDIE_LIVE_NPU=1 pytest -m live_npu` (or `scripts/ci/run_live_npu_pytest.py`) on real A3/A5 hardware before landing NPU PRs, and offload heavy suites to full-core cluster workers (`p2-pytest` / `-n auto`).
+- Run diff-scoped gates before handoff:
   ```bash
   python3 scripts/ci/pre_gate_check.py --base HEAD~1
   python3 scripts/ci/select_tests.py --base HEAD~1

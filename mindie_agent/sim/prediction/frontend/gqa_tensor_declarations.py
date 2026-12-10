@@ -17,6 +17,7 @@ from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, TypeAlias, TypedDict
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.catalog.cache_format import CacheFormat, gqa_kv_formats
 from mindie_agent.sim.catalog.npu_checkpoints import (
     DENSE_C8_NZ_D0,
@@ -26,6 +27,7 @@ from mindie_agent.sim.catalog.npu_checkpoints import (
 from mindie_agent.sim.catalog.ops import vector_op
 from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName
+from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.op_contracts import AttentionTensorView, OpPortContract
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
@@ -321,6 +323,14 @@ def _contiguous_tensor_view(
     }),)
 
 
+def _cache_write_version(views: Sequence[RequestView]) -> Slot[int]:
+    versions = {view.state_version + 1 for view in views if view.logical_q_len}
+    if len(versions) != 1:
+        return EMPTY_SLOT
+    version, = versions
+    return Slot.of(version)
+
+
 def _attention_tensor_view(
     views: Sequence[RequestView], heads: int, kv_heads: int, width: int,
     model: ModelSpec, quant: QuantSpec, parallel: ParallelSpec, policy: AttentionPolicy,
@@ -432,6 +442,9 @@ def _attention_tensor_view(
         **({"cache_representations": resolved_regions} if resolved_regions else {}),
         **({"native_paged_fia": native} if native is not None else {}),
     }
+    version = _cache_write_version(active_views)
+    if kv_layout == "PA_NZ" and version.present:
+        tensor_view["cache_data_version"] = version.value
     return (("attention_tensor_view", tensor_view), *c8_meta)
 
 
@@ -439,6 +452,34 @@ def _typed_attention_view(
     view: Mapping[str, StackValue | _FiaPlan],
 ) -> AttentionTensorView:
     """Read the FIA geometry shared with the batch builder's wire projection."""
+    native = view.get("native_paged_fia")
+    if view.get("kv_layout") == "PA_NZ" and isinstance(native, dict):
+        ports = native.get("ports")
+        if isinstance(ports, dict):
+            version = view.get("cache_data_version")
+
+            def native_tensor(name: str, role: str) -> Slot[TensorGeometry]:
+                port = ports.get(name)
+                if not isinstance(port, dict):
+                    return EMPTY_SLOT
+                shape, dtype = port.get("shape"), port.get("dtype")
+                layout = port.get("layout")
+                if not isinstance(shape, (list, tuple)) or not isinstance(dtype, str) or not isinstance(layout, str):
+                    return EMPTY_SLOT
+                geometry = tuple(dimension for dimension in shape if isinstance(dimension, int))
+                dense = TensorLayout.contiguous(geometry)
+                return Slot.of(TensorGeometry(
+                    PortName(role), Slot.of(DTypeCode(canonical_format(dtype))), Slot.of(geometry),
+                    Slot.of(replace(_tensor_layout(dense), format=op_enums.parse_tensor_layout(layout))),
+                    data_version=Slot.of(version) if layout == "PA_NZ" and isinstance(version, int) else EMPTY_SLOT,
+                ))
+
+            return AttentionTensorView(
+                kind=Slot.of("paged_gqa"), query_layout=Slot.of("BNSD"), kv_layout=Slot.of("PA_NZ"),
+                query=native_tensor("query", "query"), output=native_tensor("output", "output"),
+                key=native_tensor("key_cache", "key"), value=native_tensor("value_cache", "value"),
+            )
+
     def tensor(name: str, fallback_shape: str = "") -> Slot[TensorGeometry]:
         shape = view.get(name + "_shape") or view.get(fallback_shape)
         dtype = view.get(name + "_dtype")
@@ -551,9 +592,33 @@ def _store_cache(
     plan: LayerPlan | None = None,
 ) -> str:
     """Use T07 store: BF16 source and packed output are separate ledgers."""
-    del quant, views, kv_heads, head_width, parallel, key_fmt, value_fmt, shared_format, v_head_width
     producer = _CacheProducer(
         ops, prefix=prefix, stage=stage, layer=layer,
         requests=requests, phase=phase, model=model, plan=plan,
     )
-    return representation_store(producer, name, deps, rows, width, region)
+    stored = representation_store(producer, name, deps, rows, width, region)
+    if (shared_format and region == "gqa_kv" and key_fmt == value_fmt
+            and key_fmt.dtype == model.activation_dtype == "bf16" and not key_fmt.group_size):
+        op = ops[-1]
+        ops[-1] = replace(op, execution=replace(op.execution, lowering=replace(
+            op.execution.lowering, native_kind=Slot.of(SymbolName(cann_symbols.ScatterPaKvCache)),
+        )))
+    if (plan is not None and plan.attention == "gqa" and not plan.indexer
+            and parallel.cp == parallel.pcp == 1 and key_fmt == value_fmt
+            and key_fmt.dtype == "int8" and not key_fmt.group_size and shared_format and kv_heads
+            and declared_kv_quant_tag(quant, plan).casefold() in {"c8", "kv_c8"}
+            and head_width % DENSE_C8_NZ_D0 == (v_head_width or head_width) % DENSE_C8_NZ_D0 == 0):
+        op = ops[-1]
+        ops[-1] = replace(
+            op,
+            ports=replace(op.ports, tensor_outputs=(TensorGeometry(
+                PortName("output"), Slot.of(DTypeCode.INT8), Slot.of(op.local_shape),
+                data_version=_cache_write_version(views),
+            ),)),
+            execution=replace(
+                op.execution,
+                attention=replace(op.execution.attention, kv_layout=Slot.of("PA_NZ")),
+                lowering=replace(op.execution.lowering, native_kind=Slot.of(SymbolName(cann_symbols.ScatterPaKvCache))),
+            ),
+        )
+    return stored

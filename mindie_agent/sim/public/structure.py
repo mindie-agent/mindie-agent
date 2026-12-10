@@ -18,6 +18,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict, TypeGuard, Unpack, get_args
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.prediction.structure_graph import build_structure_graph
@@ -46,6 +47,7 @@ if TYPE_CHECKING:
 
 
 class _GeometryOptions(TypedDict, total=False):
+    admission_mode: SimulationAdmissionMode
     context: int
     sequences: int | tuple[int, ...]
     scope: Scope
@@ -89,6 +91,7 @@ def export_structure(
     scope: Scope = "model", source: Mapping[str, PlainJsonValue] | None = None,
     expand_calls: bool = True, apply_body_defaults: bool = True, replicas: Sequence[int] | None = None,
     native_evidence: bool = False, draft_prepare: bool = False, media_tokens_per_sequence: int | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> _LegacyRecord:
     """Export the first independent DP cohort as the mindie-model-structure/1 wire.
 
@@ -103,6 +106,7 @@ def export_structure(
         case, phase=phase, tokens=tokens, context=context, sequences=sequences, scope=scope,
         source=source, expand_calls=expand_calls, apply_body_defaults=apply_body_defaults,
         replicas=replicas, draft_prepare=draft_prepare, media_tokens_per_sequence=media_tokens_per_sequence,
+        admission_mode=admission_mode,
     )
     return build_structure_graph(graphs, native_evidence=native_evidence, **options)
 
@@ -112,12 +116,13 @@ def _compile_structure_inputs(
     scope: Scope = "model", source: Mapping[str, PlainJsonValue] | None = None,
     expand_calls: bool = True, apply_body_defaults: bool = True, replicas: Sequence[int] | None = None,
     draft_prepare: bool = False, media_tokens_per_sequence: int | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> tuple[Mapping[int, Sequence[OpSpec]], StructureOptions]:
     if not apply_body_defaults and scope == "body":
         raise ModelingError("canonical_structure_body_default_override_unavailable")
     if not isinstance(draft_prepare, bool):
         raise ValueError("structure_draft_prepare_must_be_bool")
-    step = StepRequest(phase, tokens, context, sequences, scope, draft_prepare=draft_prepare,
+    step = StepRequest(phase, tokens, context, sequences, scope, draft_prepare=draft_prepare, admission_mode=admission_mode,
                        media_tokens_per_sequence=EMPTY_SLOT if media_tokens_per_sequence is None else Slot.of(media_tokens_per_sequence))
     spine, _, _, plan = compile_origin_step(parse_case(case), step)
     source_record: Slot[FrozenJsonMapping] = EMPTY_SLOT

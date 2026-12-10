@@ -45,6 +45,7 @@ class CollectiveMeasurement:
     payload_is_shard: bool = False
     wire_bytes: int | None = None
     launch_child_count: int = 0
+    hccl_op_seq: int | None = None
 
     @property
     def end_ns(self) -> int:

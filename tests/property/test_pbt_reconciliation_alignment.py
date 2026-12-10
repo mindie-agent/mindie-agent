@@ -27,7 +27,7 @@ import pytest
 from mindie_agent.profiler.reconcile.ingest import read_kernel_details
 from mindie_agent.profiler.reconcile.op_align import align_kernels, compare_op
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
-from mindie_agent.sim.ir import ResolvedAbiCapability, ResolvedHardwareEnv
+from mindie_agent.sim.ir import DTypeCode, ResolvedAbiCapability, ResolvedHardwareEnv
 from mindie_agent.sim.ir.leaf_linkage import CoreType
 from mindie_agent.sim.ir.leaf_specs import (
     AttentionKernelSpec,
@@ -156,7 +156,7 @@ def _operator(kind: ShapeOperator, g: _Geometry, *, phase: Phase = "decode") -> 
 
 def _layout(name: str, shape: Shape) -> PhysicalTensorLayout:
     size = 2 * prod(shape)
-    return PhysicalTensorLayout(name, shape, shape, "ND", "bf16", size, size)
+    return PhysicalTensorLayout(name, shape, shape, "ND", DTypeCode.BF16, size, size)
 
 
 def _physical(op: _Operator, index: int) -> PhysicalKernelOp:

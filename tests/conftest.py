@@ -192,6 +192,9 @@ def isolate_host_environment(
     }
     property_test = request.node.path.is_relative_to(Path(__file__).parent / "property")
     live_test = any(request.node.get_closest_marker(mark) is not None for mark in ("live_npu", "live_host"))
+    if live_test:
+        env_map["TORCHINDUCTOR_CACHE_DIR"] = str(xdg_cache / "torchinductor")
+        env_map["TRITON_CACHE_DIR"] = str(xdg_cache / "triton")
     for key in tuple(os.environ):
         if (property_test and key in _PBT_CONTROL_KEYS) or (live_test and key.startswith("MINDIE_LIVE_")):
             continue

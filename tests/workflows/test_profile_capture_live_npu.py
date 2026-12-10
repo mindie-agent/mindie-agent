@@ -19,13 +19,14 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
+import sys
 import threading
 from pathlib import Path
 from typing import Any
 
 import pytest
-
 from mindie_agent.core.outcome import ExitCode
 from mindie_agent.workflows.api import (
     SUMMARY_MAX_BYTES,
@@ -61,10 +62,21 @@ def test_live_npu_profile_capture_interrupt_resume_zero_duplicate(tmp_path: Path
 
     state_dir = tmp_path / "live_campaigns"
     out_dir = tmp_path / "live_out"
-    cmd_str = os.environ.get(
-        "MINDIE_LIVE_NPU_CAPTURE_CMD",
-        "python3 -c \"import torch, torch_npu; x = torch.randn(256, 256, device='npu'); y = x @ x; torch.npu.synchronize()\"",
-    )
+    override_cmd = os.environ.get("MINDIE_LIVE_NPU_CAPTURE_CMD", "").strip()
+    if override_cmd:
+        cmd_str = override_cmd
+    elif host == "local":
+        workload_py = tmp_path / "npu_matmul_smoke.py"
+        workload_py.write_text(
+            "import torch, torch_npu\n"
+            "x = torch.randn(256, 256, device='npu')\n"
+            "y = x @ x\n"
+            "torch.npu.synchronize()\n",
+            encoding="utf-8",
+        )
+        cmd_str = shlex.join((sys.executable, str(workload_py)))
+    else:
+        cmd_str = "python3 -c \"import torch,torch_npu;x=torch.randn(256,256,device='npu');y=x@x;torch.npu.synchronize()\""
     spec_dict: dict[str, Any] = {
         "mode": "msprof",
         "host": host,
@@ -75,6 +87,7 @@ def test_live_npu_profile_capture_interrupt_resume_zero_duplicate(tmp_path: Path
             {"batch": 2, "seq": 256},
         ],
         "analyze": True,
+        "analysis": {"auto_step": False, "full_range": True},
         "thermal_guard": True,
         "lease_required": host != "local",
     }
@@ -110,5 +123,9 @@ def test_live_npu_profile_capture_interrupt_resume_zero_duplicate(tmp_path: Path
     )
     assert resumed.state is CampaignState.SUCCEEDED
     assert resumed.exit_code is ExitCode.OK
-    assert observed_capture_runs["capture_000"] == 1
+    inspected = kernel.inspect("live_prof_cap_01")
+    assert inspected is not None
+    attempts_by_unit = {unit["unit_id"]: unit["attempts"] for unit in inspected["units"]}
+    assert len(attempts_by_unit["capture_000"]) == 1
+    assert len(attempts_by_unit["capture_001"]) == 1
     assert len(json.dumps(resumed.to_dict(), separators=(",", ":")).encode("utf-8")) < SUMMARY_MAX_BYTES

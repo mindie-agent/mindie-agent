@@ -25,7 +25,7 @@ CANN_VERSION_TIMELINE = MappingProxyType({
     "9.0": 900, "9.1": 910, "9.2": 920, "9.3": 930,
     "26.2.rc1": 2620, "26.2.0": 2621,
 })
-_VERSION = re.compile(r"(8|9|26)\.(\d+)(?:\.(\d+))?(?:[.-]?rc(\d+))?", re.IGNORECASE)
+_VERSION = re.compile(r"(8|9|26)\.(\d+)(?:\.(\d+))?(?:(?:[.-]?rc(\d+))|(?:\.P(\d+)))?", re.IGNORECASE)
 _VERSION_CACHE_SIZE = 256
 _Parameters = ParamSpec("_Parameters")
 _Result = TypeVar("_Result")
@@ -50,16 +50,18 @@ class CannVersionSpec:
     patch: int = 0
     rc: int | None = None
     era: CannReleaseEra = "semver_9x"
+    build_patch: int | None = None
 
     def __lt__(self, other: "CannVersionSpec") -> bool:
         return self._order_key < other._order_key
 
     @property
-    def _order_key(self) -> tuple[int, int, bool, int]:
-        return self.timeline_rank, self.patch, self.rc is None, self.rc or 0
+    def _order_key(self) -> tuple[int, int, bool, int, int]:
+        return self.timeline_rank, self.patch, self.rc is None, self.rc or 0, self.build_patch or 0
 
     def canonical_fields(self, encode: Callable[[object], _CanonicalValue]) -> dict[str, _CanonicalValue]:
         return {
+            "build_patch": encode(self.build_patch),
             "era": encode(self.era),
             "major": encode(self.major),
             "minor": encode(self.minor),
@@ -76,19 +78,24 @@ def parse_cann_version(version: str) -> CannVersionSpec:
     match = _VERSION.fullmatch(version.strip())
     if match is None:
         raise ValueError(f"invalid_cann_version:{version}")
-    major, minor = map(int, match.group(1, 2))
-    patch_text, rc_text = match.group(3, 4)
-    patch = int(patch_text or 0)
-    rc = int(rc_text) if rc_text is not None else None
+    major_text, minor_text = match.group(1), match.group(2)
+    patch_text, rc_text, build_patch_text = match.group(3), match.group(4), match.group(5)
+    major = int(major_text) if isinstance(major_text, str) else 0
+    minor = int(minor_text) if isinstance(minor_text, str) else 0
+    patch = int(patch_text) if isinstance(patch_text, str) else 0
+    rc = int(rc_text) if isinstance(rc_text, str) else None
+    build_patch = int(build_patch_text) if isinstance(build_patch_text, str) else None
     era: CannReleaseEra = "semver_8x" if major == 8 else "semver_9x" if major == 9 else "calver_26x"
     base = f"{major}.{minor}"
     tag = f"{base}.{patch}" if patch or rc is None else base
     if rc is not None:
         tag += f".{'rc' if major == 26 else 'RC'}{rc}"
+    if build_patch is not None:
+        tag += f".P{build_patch}"
     rank = CANN_VERSION_TIMELINE.get(base, major * 100 + minor * 10)
     if major == 26 and rc is None:
         rank += 1
-    return CannVersionSpec(rank, tag, major, minor, patch, rc, era)
+    return CannVersionSpec(rank, tag, major, minor, patch, rc, era, build_patch)
 
 
 @_version_cache
@@ -101,12 +108,20 @@ def cann_version_in_window(
     current = parse_cann_version(version) if isinstance(version, str) else version
     minimum = parse_cann_version(min_cann_version) if isinstance(min_cann_version, str) else min_cann_version
     maximum = parse_cann_version(max_cann_version) if isinstance(max_cann_version, str) else max_cann_version
-    return (minimum is None or minimum <= current) and (maximum is None or current <= maximum)
+    min_ok = minimum is None or minimum._order_key <= current._order_key
+    if maximum is None:
+        max_ok = True
+    elif maximum.build_patch is None:
+        # An unpatched upper bound like ``9.3.0`` covers all ``9.3.0.P*`` build patches.
+        max_ok = current._order_key[:4] <= maximum._order_key[:4]
+    else:
+        max_ok = current._order_key <= maximum._order_key
+    return min_ok and max_ok
 
 
 _RELEASE_TOKEN = re.compile(
     r"(?<![\d.])(?:8|9|26)\.\d+(?:\.\d+)*"
-    r"(?:[._-]?(?:rc|alpha|beta|t)\d*)*(?![\d.])",
+    r"(?:\.P\d+|(?:[._-]?(?:rc|alpha|beta|t)\d*)*)(?![\d.])",
     re.IGNORECASE,
 )
 _BUILD_RELEASE = re.compile(r"\[([^\]\n]+)\]")

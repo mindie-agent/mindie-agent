@@ -16,6 +16,7 @@ from dataclasses import replace
 
 import pytest
 from _support.memory_cases import budget_memory, case
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
 from mindie_agent.sim.prediction.network.capacity_window import (
@@ -54,6 +55,8 @@ from mindie_agent.sim.schema.step import (
     StepEvaluation,
     StepRequest,
 )
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
@@ -119,7 +122,7 @@ def test_transport_receipt_deduplicates_shared_source_views() -> None:
     )
     tail = replace(head, occurrence=second, ordinal=1, predecessors=(first,))
     step = StepEvaluation(
-        "transport", StepRequest("decode", 1, 4, 1, "body"), "mainline", 4.0, (head, tail), (),
+        "transport", StepRequest("decode", 1, 4, 1, "body", admission_mode=_PROBE), "mainline", 4.0, (head, tail), (),
     )
     bound = step_transport_bound_ms(step)
     assert bound["occurrence_bounds_ms"] == {first: 2.0, second: 2.0}
@@ -131,13 +134,14 @@ def test_sla_report_preserves_capacity_and_baseline_metrics() -> None:
     from mindie_agent.sim import api
 
     parsed = api.compose_case("qwen3-32b", "a3", options={
+        "admission_mode": _PROBE,
         "layers": 1, "tp": 1, "prompt_tokens": 16, "output_tokens": 2,
     })
     assert _distinct_eval_cohorts(parsed) == ((0,),)
     scaled = scale_case_hardware(parsed, hbm_bw_scale=2.0)
     assert _cohort_hw_signature(parsed, (0,)) != _cohort_hw_signature(scaled, (0,))
     report = CanonicalOriginSpine.solve_sla_sizing(
-        parsed, sla_ms=100.0, context=16, max_sequences_per_dp=1, output_budget=2,
+        parsed, admission_mode=_PROBE, sla_ms=100.0, context=16, max_sequences_per_dp=1, output_budget=2,
         scenarios=DEFAULT_SLA_SCENARIOS[:1], fast_span_probes=False,
     )
     baseline, = report["scenarios"]

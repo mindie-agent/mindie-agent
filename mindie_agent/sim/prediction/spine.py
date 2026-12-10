@@ -195,45 +195,38 @@ def _extract_prepared_semantic_regions(
     runtime_quant_plan: RuntimeQuantPlan | None,
     stack_id: str,
 ) -> tuple[SemanticRegion, ...]:
-    """Thread single-source ``SemanticRegion``s from ``ModelProgram.semantic_regions``."""
-    if not rewritten.executable:
-        return ()
-    first_rank = rewritten.executable[0]
-    if not first_rank.ops:
-        return ()
-    tg = rewritten.target_graphs
-    if _has_program(tg) and callable(tg.program):
-        prog = tg.program(first_rank.replica)
-        regions = tuple(prog.semantic_regions or ()) if isinstance(prog, _SemanticProgram) else ()
-        if regions:
-            exec_ids = {op.op_id for op in first_rank.ops}
-            region_ids = {oid for reg in regions for oid in reg.op_ids}
-            if region_ids == exec_ids:
-                return regions
-            from .frontend.ports import _reattach_semantic_regions
-            return _reattach_semantic_regions(
-                regions,
-                first_rank.ops,
-                parallel=effective_case.runtime.parallel,
-            )
-    if runtime_quant_plan is None:
-        return ()
+    """Attach each prepared semantic boundary to its executable owner."""
     from .frontend.iteration import _resolve_semantic_context
-    from .frontend.ports import build_semantic_regions
+    from .frontend.ports import _reattach_semantic_regions, build_semantic_regions
+    from .topology import Topology
 
-    eff_stack, eff_scope = _resolve_semantic_context(
-        effective_case.model,
-        effective_case.runtime,
-        quant_plan=runtime_quant_plan,
-        stack_id=stack_id,
-    )
-    return build_semantic_regions(
-        first_rank.ops,
-        parallel=effective_case.runtime.parallel,
-        quant_plan=runtime_quant_plan,
-        stack_id=eff_stack,
-        scope=eff_scope,
-    )
+    parallel = effective_case.runtime.parallel
+    topology = Topology(effective_case.machine, parallel)
+    tg = rewritten.target_graphs
+    owned: dict[tuple[int, int, int, str], SemanticRegion] = {}
+    for entry in rewritten.executable:
+        if not entry.ops:
+            continue
+        regions: tuple[SemanticRegion, ...] = ()
+        if _has_program(tg) and callable(tg.program):
+            program = tg.program(entry.replica)
+            if isinstance(program, _SemanticProgram):
+                regions = tuple(program.semantic_regions or ())
+        if regions:
+            if {oid for region in regions for oid in region.op_ids} != {op.op_id for op in entry.ops}:
+                regions = _reattach_semantic_regions(regions, entry.ops, parallel=parallel)
+        elif runtime_quant_plan is not None:
+            eff_stack, eff_scope = _resolve_semantic_context(
+                effective_case.model, effective_case.runtime, quant_plan=runtime_quant_plan, stack_id=stack_id,
+            )
+            regions = build_semantic_regions(
+                entry.ops, parallel=parallel, quant_plan=runtime_quant_plan, stack_id=eff_stack, scope=eff_scope,
+            )
+        for region in regions:
+            die = topology.ranks(entry.replica, region.stage)[0]
+            key = entry.replica, region.stage, die, region.region_id
+            owned.setdefault(key, replace(region, replica=entry.replica, die=die))
+    return tuple(owned.values())
 
 
 @runtime_checkable

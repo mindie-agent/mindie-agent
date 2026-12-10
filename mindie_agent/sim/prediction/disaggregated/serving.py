@@ -25,6 +25,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, TypeAlias, TypedDict
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.coverage import combine_coverage
 from mindie_agent.sim.ir import FirstTokenCommitBoundary
 from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
@@ -38,20 +39,23 @@ from mindie_agent.sim.prediction.program.binding import Recipe
 from mindie_agent.sim.prediction.program.catalog import submit_pipeline_catalog
 from mindie_agent.sim.prediction.program.primitives import PrimitiveStore
 from mindie_agent.sim.prediction.runtime.engine_types import TaskSubmissionFields
-from mindie_agent.sim.prediction.runtime.host_submission import SubmissionPolicy
+from mindie_agent.sim.prediction.runtime.host_submission import DispatchInterval, SubmissionPolicy
 from mindie_agent.sim.prediction.scheduler.batching import Scheduler
 from mindie_agent.sim.prediction.scheduler.progress import Progress
 from mindie_agent.sim.primitives.schema import PrimitiveTable
-from mindie_agent.sim.schema.case import Case, Software
+from mindie_agent.sim.schema.case import Case, Software, reject_diagnostic_case
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import PlainJsonValue, project_json, wire_mapping
 from mindie_agent.sim.schema.model import RequestSpec, SloSpec
 from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.stack import PdKvTransferSpec
+from mindie_agent.sim.schema.step import NS_PER_MS
 from mindie_agent.sim.schema.workload import IterationPlan, RequestView
 
 from ..capacity import Memory
 from ..engine import Engine, Event
 from ..evaluation import check_active_deadline, context_for
+from ..execution import serving_admission
 from ..execution.dispatch import _DeliveryPolicy, cohorts, submit_batch
 from ..graph_analysis import DeclaredGraphReplay, _wire_value
 from ..network.metrics import serving_boundaries, summarize
@@ -92,16 +96,7 @@ _PdPredictionResult: TypeAlias = "_Report | _BodyReport | _PdBodyReport"
 _RankLocations = Mapping[str, Mapping[int, tuple[int, int, int]]]
 
 
-class _SourceRelease:
-    __slots__ = ("remaining", "released")
-
-    def __init__(self, remaining: set[int]) -> None:
-        self.remaining = remaining
-        self.released = False
-
-
-_SourceReleases = dict[str, _SourceRelease]
-_SourceCallback = Callable[[str, int, _SourceRelease, int], Callable[[], None]]
+_SourceReleases = dict[str, Event]
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +104,8 @@ class _HandoffRecord:
     request_id: str
     transport: Event
     report: _Report
+    wire_complete: Event | None = None
+    source_release: Event | None = None
 
 
 class _DeclaredBatchReplay:
@@ -204,6 +201,7 @@ def _pd_cases(raw: Mapping[str, ReplayValue], *, apply_defaults: bool) -> dict[s
     cases = {name: parse_case({**common, **wire_mapping(pools[name], f"pd_{name}_pool_required"), "model": raw["model"], "workload": raw["workload"]})
              for name in ("prefill", "decode")}
     for name, case in cases.items():
+        reject_diagnostic_case(case)
         entries = tuple((key, value) for key, value in case.runtime.metadata if key != "deployment_role") + (
             ("deployment_role", f"pd_{name}"),
         )
@@ -225,7 +223,10 @@ def _completed_handoff_records(
     return [
         record.report | {"complete_ms": record.transport.time,
                          "consumer_ready_ms": record.transport.time,
+                         "transport_complete_ms": record.wire_complete.time if record.wire_complete is not None else None,
+                         "source_release_ms": record.source_release.time if record.source_release is not None else None,
                          "transfer_start_ms": connector.handoff_start_ms(record.request_id),
+                         "transfer_service_lower_bound_ms": connector.handoff_service_bound_ms(record.request_id),
                          "first_decode_itl_ms": first_itl.get(record.request_id)}
         for record in records
     ]
@@ -266,6 +267,9 @@ class PdReplayOptions(TypedDict, total=False):
     evaluate_isolated_prefill: IsolatedStep | None
     evaluate_isolated_decode: IsolatedStep | None
     rank_endpoints: tuple[tuple[int, float | None, str | None], ...]
+    admit_iteration: Callable[[Case, Mapping[int, IterationPlan]], None] | None
+    admission_mode: SimulationAdmissionMode
+    transfer_spec: PdKvTransferSpec | None
 
 
 def predict_pd(raw: Mapping[str, ReportValue], *,
@@ -282,7 +286,10 @@ def predict_pd(raw: Mapping[str, ReportValue], *,
                first_token_boundary: FirstTokenCommitBoundary = "prefill_commit",
                rank_nodes: tuple[tuple[int, int], ...] = (), max_concurrency: int | None = None,
                evaluate_isolated_prefill: IsolatedStep | None = None, evaluate_isolated_decode: IsolatedStep | None = None,
-               rank_endpoints: tuple[tuple[int, float | None, str | None], ...] = ()) -> _PdPredictionResult:
+               rank_endpoints: tuple[tuple[int, float | None, str | None], ...] = (),
+               admit_iteration: Callable[[Case, Mapping[int, IterationPlan]], None] | None = None,
+               admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
+               transfer_spec: PdKvTransferSpec | None = None) -> _PdPredictionResult:
     # The direct PD entry enforces the same structural timing gate as predict.
     from ..network.unmodeled_gate import assert_timing_supported
     assert_timing_supported(wire_mapping(project_json(raw), "pd_case_mapping_required"), entry="predict")
@@ -294,13 +301,15 @@ def predict_pd(raw: Mapping[str, ReportValue], *,
             raw, scope=resolved_scope, phase=phase, tokens=tokens, context=context,
             sequences=sequences, primitives=primitives, recipes=recipes,
             lower=lower, event_limit=event_limit, primitive_table=primitive_table,
-            resource_fusion=resource_fusion,
+            resource_fusion=resource_fusion, admission_mode=admission_mode,
         )
     if scope != "serving":
         raise ModelingError(f"invalid_prediction_scope:{scope}")
     if first_token_boundary not in ("prefill_commit", "post_handoff_commit"):
         raise ModelingError(f"invalid_first_token_boundary:{first_token_boundary}")
     cases = _pd_cases(raw, apply_defaults=recipes is None)
+    if admit_iteration is None:
+        admit_iteration, _ = serving_admission(admission_mode, primitive_table, resource_fusion)
     if cases["prefill"].model.is_standalone_draft:
         raise ModelingError("draft_requires_target_model:attach_auxiliary_to_target;catalog_inspection_available")
     identifiers = [r.request_id for r in cases["prefill"].workload.requests]
@@ -319,7 +328,7 @@ def predict_pd(raw: Mapping[str, ReportValue], *,
         node_offset = max(nodes.values()) + 1 if set(nodes.values()).intersection(decode_nodes.values()) else 0
         nodes.update((rank, node + node_offset) for rank, node in decode_nodes.items())
     connector_raw = wire_mapping(project_json(raw["connector"]), "pd_connector_mapping_required")
-    connector = PDConnector(connector_raw, nodes=nodes, rank_endpoints=rank_endpoints)
+    connector = PDConnector(connector_raw, nodes=nodes, rank_endpoints=rank_endpoints, transfer_spec=transfer_spec)
     engine = Engine(
         (), trace_limit=event_limit, accel_eager_attach=event_limit == 0,
         pipeline_catalog_submitter=Slot.of(submit_pipeline_catalog),
@@ -439,7 +448,8 @@ def predict_pd(raw: Mapping[str, ReportValue], *,
         quota=quota, first_token_boundary=first_token_boundary, first_itl=first_itl,
         handoff_demands=handoff_demands, rank_locations=rank_locations, rank_offset=offset,
         fleet_admitted=fleet_admitted, max_concurrency=max_concurrency, peak_batch=peak_batch,
-        isolated_steps=isolated_steps, isolated_counts=isolated_counts, shared_counts=shared_counts)
+        isolated_steps=isolated_steps, isolated_counts=isolated_counts, shared_counts=shared_counts,
+        admit_iteration=admit_iteration)
     rows, boundaries = serving_boundaries(
         states, slo,
         host_results=any(pool.serving_io.enabled for pool in execution.values()),
@@ -497,6 +507,7 @@ def _schedule_pd_pools(
     consumer_callbacks: _ConsumerCallbacks, iterations: int, quota: Mapping[str, int], *,
     isolated_steps: Mapping[str, IsolatedStep], peak_batch: _Counts,
     isolated_counts: _Counts, shared_counts: _Counts,
+    admit_iteration: Callable[[Case, Mapping[int, IterationPlan]], None] | None,
 ) -> int:
     from ..execution.serving_io import _quota_scope
 
@@ -532,13 +543,15 @@ def _schedule_pd_pools(
                 view = plan.requests[0]
                 next_runtime: Callable[[IterationPlan], Software] = schedulers[name][replica].next_runtime
                 runtime = next_runtime(plan)
+                if admit_iteration is not None:
+                    admit_iteration(case, dict(active_plans))
                 origin = isolated_steps[name](replace(case, runtime=runtime), view)
                 steps = {replica: execution[name].submit_isolated_step(plan, view, origin, replica=replica)}
                 isolated_counts[name] += len(steps)
             else:
                 steps = submit_batch(
                     case, {rep: schedulers[name][rep] for rep in plans}, plans, _DeclaredBatchReplay(execution[name]),
-                    lowerers[name], engine.now,
+                    lowerers[name], engine.now, admit_iteration=admit_iteration,
                 )
                 shared_counts[name] += len(steps)
             flights.update({(name, replica): step for replica, step in steps.items()})
@@ -579,6 +592,7 @@ def _run_pd_loop(
     rank_offset: int, quota: Mapping[str, int] | None = None, fleet_admitted: set[str],
     max_concurrency: int | None, isolated_steps: Mapping[str, IsolatedStep], peak_batch: _Counts,
     isolated_counts: _Counts, shared_counts: _Counts,
+    admit_iteration: Callable[[Case, Mapping[int, IterationPlan]], None] | None,
 ) -> tuple[float, int, int, int, list[_HandoffRecord], list[_Report], str, int]:
     from ..execution.serving_io import _quota_boundary, _quota_exhausted, _quota_scope
 
@@ -597,25 +611,12 @@ def _run_pd_loop(
     source_ready: dict[str, Event] = {}
     consumer_release: _Releases = {}
     consumer_callbacks: _ConsumerCallbacks = {}
-    source_release_state: _SourceReleases = {}
+    source_releases: _SourceReleases = {}
     consumer_registered: set[tuple[str, int]] = set()
     handoff_records: list[_HandoffRecord] = []
     handoff_bytes, handoffs, iterations = 0, 0, 0
     stop_reason = "drained"
     peak_active = 0
-
-    def source_release_callback(
-        request_id: str, source_rank: int, source_state: _SourceRelease, prefill_replica: int,
-    ) -> Callable[[], None]:
-        def release_source() -> None:
-            if source_state.released:
-                return
-            source_state.remaining.discard(source_rank)
-            if source_state.remaining:
-                return
-            source_state.released = True
-            memory["prefill"].release(prefill_replica, request_id)
-        return release_source
 
     while True:
         check_active_deadline()
@@ -653,7 +654,7 @@ def _run_pd_loop(
                 volume = _admit_pd_handoff(
                     state, request, cases, engine, connector, memory, execution,
                     schedulers, placement, published, source_ready, consumer_release,
-                    consumer_callbacks, source_release_state, source_release_callback,
+                    consumer_callbacks, source_releases,
                     transfers, handoff_records, handoff_demands.get(request), rank_locations,
                     rank_offset, terminal=terminal)
                 if volume is not None:
@@ -663,7 +664,7 @@ def _run_pd_loop(
                 cases, engine, memory, execution, lowerers, schedulers, states,
                 flights, consumer_release, consumer_registered, consumer_callbacks,
                 iterations, quota, isolated_steps=isolated_steps, peak_batch=peak_batch,
-                isolated_counts=isolated_counts, shared_counts=shared_counts,
+                isolated_counts=isolated_counts, shared_counts=shared_counts, admit_iteration=admit_iteration,
             )
         peak_active = max(peak_active, sum(not state.done and state.admission_ms is not None for state in states))
         arrivals = []
@@ -721,12 +722,13 @@ def _run_pd_loop(
                     if not state.done and state.first_token_ms is not None and state.location == "prefill":
                         state.location = "waiting_transfer"
             if step.mode != "retire" and len(traces) < trace_limit:
-                traces.append({"pool": name, **{key: _wire_value(value) for key, value in step.to_dict().items()}})
+                traces.append({"pool": name, **{key: _wire_value(value) for key, value in step.to_dict().items()},
+                               **_iteration_endpoints_ns(step)})
             del flights[key]
         for request, event in list(transfers.items()):
             if event.done:
                 # An empty handoff has no per-rank read to release the source.
-                if source_release_state.get(request) is None:
+                if request not in source_releases:
                     memory["prefill"].release(
                         placement["prefill", request], request)
                 state = shared[request]
@@ -757,10 +759,9 @@ def _run_pd_loop(
     final_releases: list[Event] = []
     for request, releases in list(consumer_release.items()):
         _schedule_pd_final_releases(
-            engine, memory, placement, request, releases, consumer_callbacks,
-            source_release_state, final_releases)
+            engine, request, releases, consumer_callbacks, final_releases)
     serving_end = _drain_pd_tails(
-        engine, memory, consumer_release, transfers, client_tails, final_releases)
+        engine, memory, consumer_release, transfers, client_tails, final_releases, source_releases)
     return serving_end, iterations, handoffs, handoff_bytes, handoff_records, traces, stop_reason, peak_active
 
 
@@ -791,8 +792,8 @@ def _admit_pd_handoff(
     state: Progress, request: str, cases: _Cases, engine: Engine, connector: PDConnector,
     memory: _Memory, execution: _PdExecution, schedulers: _Schedulers, placement: _Placement,
     published: PublishedRows | None, source_ready: Mapping[str, Event], consumer_release: _Releases,
-    consumer_callbacks: _ConsumerCallbacks, source_release_state: _SourceReleases,
-    source_release_callback: _SourceCallback, transfers: dict[str, Event], handoff_records: list[_HandoffRecord],
+    consumer_callbacks: _ConsumerCallbacks, source_releases: _SourceReleases,
+    transfers: dict[str, Event], handoff_records: list[_HandoffRecord],
     requested_demand: HandoffDemand | None, rank_locations: _RankLocations, rank_offset: int, *, terminal: bool,
 ) -> int | None:
     target = placement["decode", request]
@@ -855,14 +856,12 @@ def _admit_pd_handoff(
         offset=rank_offset,
     )
     wire_before = connector.wire_bytes
-    transfers[request] = _submit_rank_handoff(
+    wire_complete = transfers[request] = _submit_rank_handoff(
         engine, connector, handoff, request, source_ranks, destination_ranks,
         source_event, target, state, memory, placement,
-        consumer_release, consumer_callbacks, source_release_state,
-        source_release_callback, storage_holds, flow_memory_work)
+        consumer_release, consumer_callbacks, source_releases, storage_holds, flow_memory_work)
     if staging:
-        copy_work = {grant["resource"]: 2 * grant["bytes"]
-                     for grants in staging.values() for grant in grants}
+        copy_work = _staging_copy_work(staging)
 
         def copy_complete(_event: Event) -> None:
             for replica, grants in staging.items():
@@ -925,7 +924,7 @@ def _admit_pd_handoff(
         "storage_holds": storage_holds,
         "memory_work": dict(demands), "demand": _demand_report(handoff.demand),
         "chunk_bytes": connector.chunk_bytes,
-    }))
+    }, wire_complete, source_releases[request]))
     state.location = "transferring"
     return volume
 
@@ -936,6 +935,14 @@ class _StagingGrant(TypedDict):
     stage: int
     rank: int
     resource: str
+
+
+def _staging_copy_work(staging: Mapping[int, Sequence[_StagingGrant]]) -> dict[str, int]:
+    copy_work: defaultdict[str, int] = defaultdict(int)
+    for grants in staging.values():
+        for grant in grants:
+            copy_work[grant["resource"]] += 2 * grant["bytes"]
+    return dict(copy_work)
 
 
 def _handoff_memory_work(
@@ -1038,8 +1045,7 @@ def _submit_rank_handoff(
     engine: Engine, connector: PDConnector, handoff: PDHandoff, request: str,
     source_ranks: Sequence[int], destination_ranks: Sequence[int], source_event: Event,
     target: int, state: Progress, memory: _Memory, placement: _Placement, consumer_release: _Releases,
-    consumer_callbacks: _ConsumerCallbacks, source_release_state: _SourceReleases,
-    source_release_callback: _SourceCallback, storage_holds: dict[int, str],
+    consumer_callbacks: _ConsumerCallbacks, source_releases: _SourceReleases, storage_holds: dict[int, str],
     flow_memory_work: Sequence[Mapping[str, float]],
 ) -> Event:
     grant_by_rank = {
@@ -1101,22 +1107,47 @@ def _submit_rank_handoff(
         # identity; never re-derived from a display name later.
         consumer_callbacks[request, rank] = release_hold
         release_callbacks[rank] = release_hold
-    source_state = _SourceRelease(set(source_ranks))
-    source_release_state[request] = source_state
-    source_callbacks = {}
     prefill_replica = placement["prefill", request]
-    for source_rank in source_ranks:
-        source_callbacks[source_rank] = source_release_callback(
-            request, source_rank, source_state, prefill_replica)
-    return connector.submit_handoff(
+    source_ledger = memory["prefill"]
+    source_generation = source_ledger.request_versions.get((prefill_replica, request))
+    if source_generation is None:
+        raise ModelingError(f"pd_prefill_source_generation_missing:{request}")
+    source_reader = f"pd:{request}:prefill_source"
+    rank_releases: dict[int, Event] = {}
+    transfer = connector.submit_handoff(
         engine, handoff,
         source_ready_by_rank={rank: source_event
                               for rank in source_ranks},
         destination_ready_by_rank=grant_by_rank,
         release_events=releases,
-        source_release_callbacks=source_callbacks,
+        source_releases_out=rank_releases,
         release_callbacks_by_rank=release_callbacks, flow_memory_work=flow_memory_work,
         name="pd:" + request)
+
+    def release_source(event: Event) -> None:
+        source_ledger.release(prefill_replica, request)
+        source_ledger.release_async_consumer(
+            prefill_replica, request, source_reader, generation=source_generation, event=event)
+
+    release = engine.submit(source_reader, after=tuple(rank_releases.values()), on_complete=release_source)
+    if not source_ledger.hold_for_async_consumer(
+        prefill_replica, request, source_reader, generation=source_generation, event=release,
+    ):
+        raise ModelingError(f"pd_prefill_memory_hold_rejected:{request}")
+    source_releases[request] = release
+    return transfer
+
+
+def _iteration_endpoints_ns(step: ScheduledIteration) -> dict[str, int]:
+    device_start = step.device_complete.started
+    first_submit = min((_resolved_ms(event) for _, _, event in step.host_submits),
+                       default=device_start if device_start is not None else step.start_ms)
+    endpoints = tuple(round(time * NS_PER_MS) for time in (
+        step.start_ms, first_submit, _resolved_ms(step.device_complete), _resolved_ms(step.completion),
+    ))
+    if endpoints != tuple(sorted(endpoints)):
+        raise ModelingError("pd_iteration_endpoints_out_of_order")
+    return dict(zip(("start_ns", "first_submit_ns", "device_end_ns", "end_ns"), endpoints, strict=True))
 
 
 def _submit_pd_retirements(
@@ -1141,14 +1172,16 @@ def _submit_pd_retirements(
             )
             flights[name, r] = ScheduledIteration(
                 r, schedulers[name][r].iteration, comp_ev, engine.now,
-                "retire", 0, 0, EMPTY_SLOT, "none", 0, {}, comp_ev, {}, {}, (),
+                "retire", 0, 0, EMPTY_SLOT, "none", 0, {}, sched_ev, {}, {}, (),
+                host_submits=((r, 0, engine.start_boundary(sched_ev, f"{sched_ev.name}:start")),),
+                dispatch_intervals=(DispatchInterval("host", sched_ev), DispatchInterval("host", comp_ev)),
             )
 
 
 def _schedule_pd_final_releases(
-    engine: Engine, memory: _Memory, placement: _Placement, request: str,
+    engine: Engine, request: str,
     releases: Mapping[int, Event], consumer_callbacks: _ConsumerCallbacks,
-    source_release_state: _SourceReleases, final_releases: list[Event],
+    final_releases: list[Event],
 ) -> None:
     for rank, release in releases.items():
         if release.done:
@@ -1156,20 +1189,13 @@ def _schedule_pd_final_releases(
         suffix = ("" if len(releases) == 1 and rank == 1
                   else f":r{rank}")
         cancel = consumer_callbacks.get((request, rank))
-        source_done = source_release_state.get(request)
         def finish(
             _event: Event, target: Event = release, cancel_callback: Callable[[], None] | None = cancel,
-            source_state: _SourceRelease | None = source_done,
         ) -> None:
             if not target.done:
                 engine.resolve(target)
             if cancel_callback is not None:
                 cancel_callback()
-            if source_state is not None and not source_state.released:
-                source_state.remaining.clear()
-                source_state.released = True
-                memory["prefill"].release(
-                    placement["prefill", request], request)
         final_releases.append(engine.submit(
             f"pd:{request}:final_release{suffix}",
             metadata=TaskSubmissionFields({"boundary": "pd_unconsumed_final_release",
@@ -1180,6 +1206,7 @@ def _schedule_pd_final_releases(
 def _drain_pd_tails(
     engine: Engine, memory: _Memory, consumer_release: _Releases, transfers: Mapping[str, Event],
     client_tails: Mapping[str, Event], final_releases: Sequence[Event],
+    source_releases: _SourceReleases,
 ) -> float:
     serving_end = engine.now
     # Complete only this service's causal tail.  An unrelated long timer is
@@ -1191,6 +1218,9 @@ def _drain_pd_tails(
     if device_tail:
         engine.advance(until=device_tail, first=False, horizon=serving_end)
     engine.advance(horizon=serving_end)
+    source_tail = tuple(event for event in source_releases.values() if not event.done)
+    if source_tail:
+        engine.advance(until=source_tail, first=False)
     delivery_tail = tuple(event for event in client_tails.values() if event is not None)
     if delivery_tail:
         engine.advance(until=delivery_tail, first=False)

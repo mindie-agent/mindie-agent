@@ -88,7 +88,7 @@ _LINEAR_CONSUMERS = MappingProxyType({
     "lm_head": ("lm_head",),
     "draft.lm_head": ("lm_head", "draft_output_head", "confidence_head", "markov_head"),
     "draft.projection.features": ("draft_features", "draft_input_proj"),
-    "gqa.qkv": ("q_proj", "k_proj", "v_proj"),
+    "gqa.qkv": ("q_proj", "k_proj", "v_proj", "q_proj_bias", "k_proj_bias", "v_proj_bias"),
     "gqa.output": ("o_proj",),
     "dense_mlp.gate_up": ("dense_gate", "dense_up"),
     "dense_mlp.down": ("dense_down",),
@@ -130,6 +130,9 @@ _OP_CONSUMERS = MappingProxyType({
     "index_q": ("indexer_wq",),
     "index_wq": ("indexer_wq", "index_qk_proj", "sparse_indexer_q"),
     "index_k": ("indexer_wk",),
+    "index_k_weights": ("indexer_wk", "indexer_weights"),
+    "index_pool_gate": ("indexer_pool_gate",),
+    "index_pool_compress": ("indexer_pool_ape",),
     "index_wk": ("indexer_wk", "sparse_indexer_k"),
     "index_wz": ("sparse_indexer_z",),
     "index_norm": ("indexer_k_norm", "indexer_k_norm_bias"),
@@ -146,6 +149,7 @@ _OP_CONSUMERS = MappingProxyType({
     "compress_values": ("compressor_wkv",),
     "compress_gates": ("compressor_gate",),
     "moe_gating_topk": ("router_correction_bias",),
+    "router_correction_bias": ("router_correction_bias",),
     "route_scale": ("router_scale",),
     "router_norm": ("router_scale",),
     "hc_head_proj": ("hc_head_fn",),
@@ -175,11 +179,17 @@ _OP_CONSUMERS = MappingProxyType({
     "ple_short_conv": ("ple_conv1d", "ple_norm_conv"),
 })
 
+_INPUT_NORM_OPERANDS = frozenset({"input_norm", "input_norm_weight", "weight_input_norm", "rmsnorm_gamma_input"})
+_SHARED_EXPERT_OPERANDS = ("shared_gate", "shared_up", "shared_down")
 
-def parameter_consumer_roles(node: LogicalOpNode) -> Iterator[str]:
+
+def parameter_consumer_roles(node: LogicalOpNode, packed_projection_ports: tuple[PortName, ...] = ()) -> Iterator[str]:
     name = sub(r"^(?:draft[^.]*\.)?(?:s\d+\.l\d+\.|dit\.l\d+\.)", "", node.op_id)
+    linear_role = domain_id_text(node.logical_attrs.linear_role)
+    packed_kda = packed_projection_ports if linear_role.startswith("kda.") else ()
     yield name
-    yield from _OP_CONSUMERS.get(name, ())
+    if not packed_kda:
+        yield from _OP_CONSUMERS.get(name, ())
     table_op, _, table = name.rpartition("_t")
     if table.isdecimal():
         yield table_op
@@ -188,15 +198,20 @@ def parameter_consumer_roles(node: LogicalOpNode) -> Iterator[str]:
             yield f"engram_table_{table}"
         if table_op in {"ple_host_uva", "ple_gather"}:
             yield f"ple_table_{table}"
-    linear_role = domain_id_text(node.logical_attrs.linear_role)
     if linear_role:
         yield from _LINEAR_CONSUMERS.get(linear_role, ())
-        if linear_role.startswith("kda."):
+        if packed_kda:
+            for port in packed_kda:
+                if port.value == "f":
+                    yield from ("kda_f_a", "kda_f_b")
+                else:
+                    yield f"kda_{port.value}"
+        elif linear_role.startswith("kda."):
             yield linear_role.replace(".", "_")
             if name == "linear_qkv" and linear_role == "kda.q":
                 yield from ("kda_k", "kda_v")
     if node.semantic_kind in {"rmsnorm_quant", "add_rmsnorm_quant"}:
-        if name.startswith(("q_a.", "qkv.", "qkv_a.", "linear_qkv", "linear_q.")):
+        if name.startswith(("q_proj.", "q_a.", "qkv.", "qkv_a.", "qkv_a_proj.", "linear_qkv", "linear_q.")):
             yield "input_norm"
         elif name.startswith("q_b."):
             yield "q_a_norm"
@@ -206,8 +221,15 @@ def parameter_consumer_roles(node: LogicalOpNode) -> Iterator[str]:
             yield "post_attn_norm"
     if node.semantic_kind == "mla_prolog":
         yield from ("q_proj", "q_a", "q_a_norm", "q_b", "kv_a", "kv_a_norm", "kv_b", "wkv")
+        if any(view.port.value in _INPUT_NORM_OPERANDS
+               and (not view.producer.present or view.producer.value.value not in node.data_deps)
+               for view in node.logical_attrs.source_views):
+            yield "input_norm"
     if node.semantic_kind == "megamoe":
         yield from ("expert_gate", "expert_up", "expert_down")
+        operands = {view.port.value for view in node.logical_attrs.source_views}
+        if all(operand in operands for operand in _SHARED_EXPERT_OPERANDS):
+            yield from _SHARED_EXPERT_OPERANDS
     if name.startswith("dual."):
         yield name.removeprefix("dual.").replace("image.", "img.").replace("text.", "txt.")
 

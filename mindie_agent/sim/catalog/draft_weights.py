@@ -85,9 +85,8 @@ def lowrank_hc_draft_head_terms(draft: DraftSpec) -> list[WeightTerm]:
 
 
 def _resolved_input_width(draft: DraftSpec) -> int:
-    targets = draft.target_layer_ids
-    if len(targets) >= MULTI_TARGET_CONCAT_MIN:
-        return int(len(targets) * draft.hidden_size)
+    if len(draft.target_layer_ids) >= MULTI_TARGET_CONCAT_MIN and draft.execution_mode != "block_dspark":
+        return len(draft.target_layer_ids) * draft.hidden_size
     return int(draft.input_width)
 
 def _local_draft_experts(num_experts: int, ep: int) -> int:
@@ -273,7 +272,7 @@ def _draft_plan_terms(
 def draft_feature_projection_shard(draft: DraftSpec) -> Literal["replicated", "out_tp"]:
     """Resolve draft input projection sharding from the declared source geometry."""
     replicated = bool(
-        next((value for key, value in reversed(draft.source) if key == "feature_projection"), "") == "replicated"
+        draft.feature_projection_replicated
         or draft.kind in {"eagle", "eagle3"}
         or (draft.kind in {"dspark", "mtp_dspark", "standalone_draft"} and draft.attention_kind == "gqa")
     )
@@ -371,7 +370,7 @@ def draft_terms(
         terms.append(_t("markov_head", draft.vocab_size, draft.markov_rank,
                         "lm_head"))
         if draft.confidence_enabled:
-            width = draft.confidence_input_width or (h + draft.markov_rank)
+            width = draft.confidence_input_width or (h + draft.markov_rank * draft.confidence_head_with_markov.value_or(True))
             terms.append(_t("confidence_head", 1, width, "norm"))
     from mindie_agent.sim.catalog.projection_roles import projection_role
     return [replace(term, quant=Slot.of(dq),

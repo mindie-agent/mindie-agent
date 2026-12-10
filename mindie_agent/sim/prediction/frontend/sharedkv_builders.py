@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Literal
 
 from mindie_agent.sim.catalog.cache_format import cache_format
 from mindie_agent.sim.ir import op_enums
+from mindie_agent.sim.ir.bindings import parse_dtype_code
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, SharedKvParams
 from mindie_agent.sim.ir.op_domain_contracts import (
@@ -90,8 +91,8 @@ def lower_op(
         variant="sharedkv", phase="prefill", query_tokens=view.q_len,
         num_q_heads=heads, num_kv_heads=1, head_dim=plan.head_dim, v_head_dim=plan.head_dim,
         sequences=((view.q_len, view.context + view.q_len),),
-        window_size=plan.window, kv_layout="ND", kv_dtype=quant.kv_dtype,
-        query_dtype=model.activation_dtype, output_dtype=model.activation_dtype,
+        window_size=plan.window, kv_layout="ND", kv_dtype=parse_dtype_code(quant.kv_dtype),
+        query_dtype=parse_dtype_code(model.activation_dtype), output_dtype=parse_dtype_code(model.activation_dtype),
         sharedkv=Slot.of(SharedKvParams(
             prefix_tokens=min(plan.window, view.context), suffix_tokens=plan.index_topk,
             shared_batch_size=1, scratch_policy=scratch_policy, cmp_ratio=plan.compress_ratio,

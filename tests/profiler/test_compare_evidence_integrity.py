@@ -172,7 +172,7 @@ def test_local_duration_survives_without_a_sourced_clock_mapping(tmp_path):
     assert clock["status"] == "match"
     assert clock["timeline_alignment_available"] is False
     assert clock["timeline_alignment_reason"] == "clock_coverage_incomplete"
-    assert clock["source_clock_evidence"]["baseline"]["event_count"] == 13
+    assert clock["source_clock_evidence"]["baseline"]["event_count"] == 10
     assert clock["source_clock_evidence"]["baseline"]["comparable_event_count"] == 0
     assert receipt["step_accounting"]["metrics"]["observed_event_span_ms_p50"]["status"] == "compared"
 
@@ -677,7 +677,7 @@ def test_report_projects_clock_source_facts_and_cross_rank_evidence(tmp_path):
     assert source["source_kind"] == "ascend_pytorch_profiler_db"
     assert source["clock"]["domain"] == "db_task_ns"
     assert source["clock_domains"][0]["reference_domain"] is None
-    assert source["raw_ticks"]["retained_count"] == 13
+    assert source["raw_ticks"]["retained_count"] == 10
     assert source["raw_ticks"]["samples"]
     assert source["raw_ticks"]["samples"][0]["step"] in (4, 5)
     assert source["read_errors"]["rows_read"] == 19

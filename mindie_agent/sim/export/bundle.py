@@ -18,6 +18,7 @@ from pathlib import Path
 from sys import float_info
 from typing import Protocol, TypeAlias, TypeGuard
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.ir.memory_ledger import ResidentMemoryLedger
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot, scalar_present
 from mindie_agent.sim.schema.common import ModelingError
@@ -197,6 +198,7 @@ def compose_export_case(
     prefix_tokens: int | None = None,
     local_tp_axes: Mapping[str, int] | None = None,
     diffusion_options: Mapping[str, _CaseValue] | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> tuple[_CaseRecord, StepRequest]:
     """Compose a 4-mode validated scenario returning ``(case_dict, StepRequest)``."""
     from mindie_agent.sim.compose import compose_case
@@ -230,6 +232,7 @@ def compose_export_case(
     )
     model_len = max(p_tok + o_tok + DEFAULT_MODEL_LEN_HEADROOM, DEFAULT_MIN_MODEL_LEN)
     compose_kw: dict[str, _CaseValue | Path] = {
+        "admission_mode": admission_mode,
         "tp": max(1, int(tp)),
         "dp": max(1, int(dp)),
         "ep": max(1, int(ep)),
@@ -323,12 +326,15 @@ def compose_export_case(
             raise ModelingError("denoise_step_forbids_llm_slo_and_speculation")
         if not isinstance(latent_tokens, int):
             raise ModelingError("denoise_step_requires_integer_latent_patches")
-        step_req = StepRequest(phase="denoise_step", tokens=latent_tokens, context=0, sequences=conc, scope="model")
+        step_req = StepRequest(phase="denoise_step", tokens=latent_tokens, context=0, sequences=conc,
+                               scope="model", admission_mode=admission_mode)
     elif eff_phase == "prefill":
-        step_req = StepRequest(phase="prefill", tokens=p_tok, context=0, sequences=conc, scope="model")
+        step_req = StepRequest(phase="prefill", tokens=p_tok, context=0, sequences=conc,
+                               scope="model", admission_mode=admission_mode)
     else:
         step_req = StepRequest(
             phase="decode", tokens=1 + spec_toks, context=p_tok, sequences=conc, scope="model",
+            admission_mode=admission_mode,
         )
     _, _, lowering = resolve_step_contracts(case_dict, step_req)
     feature_report = rt_meta.get("feature_track_report")
@@ -484,6 +490,7 @@ def _surface_bundle(
         cache_abi_summary=bundle.cache_abi_summary,
         feature_receipt=bundle.feature_receipt,
         tiered_optimization_ladder=bundle.tiered_optimization_ladder,
+        subgraph_conservation=bundle.subgraph_conservation,
         winner_origin_sha256=winner_origin_sha256,
         challenger_origin_sha256=challenger_origin_sha256,
     )

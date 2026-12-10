@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict
 if TYPE_CHECKING:
     from typing_extensions import TypeIs
 
+from mindie_agent.sim.ir.leaf_specs import pool_index_publication_work, pool_index_wave_work
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.mechanism import Work
 from mindie_agent.sim.prediction.runtime.memory_physics import (
@@ -103,6 +104,7 @@ class _PoolIndexerLedger(TypedDict):
     output_width: int
     wave_cache_bytes_by_wave: NotRequired[Sequence[float] | None]
     wave_score_pairs: NotRequired[Sequence[float] | None]
+    scanned_pools_by_wave: NotRequired[tuple[int, ...]]
     wave_descale_bytes: NotRequired[float]
     pool_row_bytes: NotRequired[float]
     l2_rescan_bytes: NotRequired[float]
@@ -336,8 +338,11 @@ def _pool_wave_work(ledger: _PoolIndexerLedger, index: int) -> _PoolWaveWork:
     wave_mte2_cache = _wave_pool_cache_bytes(ledger, index)
     wave_descale = float(ledger.get("wave_descale_bytes", 0.0))
     query_payload = float(rows) * heads * width * elem_bytes
-    query_scale = (float(rows) * heads * FP32_ELEMENT_BYTES
-                   if dtype in _FP8_SCORE_DTYPES else 0.0)
+    query_scale = (
+        float(rows) * heads * FP32_ELEMENT_BYTES
+        if dtype in _FP8_SCORE_DTYPES
+        else (float(rows) * heads * BF16_ELEMENT_BYTES if dtype == "int8" else 0.0)
+    )
     query_bytes = query_payload + query_scale
     pool_row_bytes = float(ledger.get("pool_row_bytes", 0) or 0)
     payload_row_bytes = float(width) * elem_bytes
@@ -357,7 +362,17 @@ def _pool_wave_work(ledger: _PoolIndexerLedger, index: int) -> _PoolWaveWork:
     wave_evicted_hbm = float(ledger.get("evicted_hbm_reload_bytes", 0.0)) / float(waves)
     sort_selected = bool(ledger.get("sort_selected", False))
     sparse_count = int(ledger.get("sparse_count", 0) or 0)
-    sort_ops = (scanned_pools + float(rows * sparse_count)) if (sort_selected and scanned_pools > 0.0) else 0.0
+    wave_scans = ledger.get("scanned_pools_by_wave")
+    matrix_ops: float
+    head_ops: float
+    sort_ops: float
+    if wave_scans is not None:
+        matrix_ops, head_ops, sort_ops = pool_index_wave_work(
+            wave_scans[index], rows, heads, width, sparse_count, sort_selected,
+        )
+    else:
+        matrix_ops, head_ops = 2.0 * pairs * width, pairs * SCORE_HEAD_REDUCE_MULTIPLIER
+        sort_ops = (scanned_pools + float(rows * sparse_count)) if (sort_selected and scanned_pools > 0.0) else 0.0
     return {
         "rows": rows,
         "dtype": dtype,
@@ -373,9 +388,9 @@ def _pool_wave_work(ledger: _PoolIndexerLedger, index: int) -> _PoolWaveWork:
             "mte2": aic_read + aiv_read,
         },
         "tiles": {
-            dtype: 2.0 * pairs * width,
+            dtype: float(matrix_ops),
             "mte1": mte1_bytes,
-            "vector": pairs * SCORE_HEAD_REDUCE_MULTIPLIER,
+            "vector": float(head_ops),
         },
     }
 
@@ -386,7 +401,7 @@ def _pool_selection_work(ledger: _PoolIndexerLedger) -> dict[str, float]:
     return {
         "hbm": output + float(ledger["weight_bytes"]),
         "mte3": output,
-        "vector": float(ledger["query_rows"]) * idx_cols * SELECTION_OPS,
+        "vector": float(pool_index_publication_work(ledger["query_rows"], idx_cols)),
     }
 
 

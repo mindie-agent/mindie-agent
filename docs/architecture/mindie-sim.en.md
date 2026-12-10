@@ -15,6 +15,12 @@ Rather than fitting empirical per-model multipliers or back-solving kernel param
 2. **Causal Timing**: Advances all compute units, memory controllers, and interconnect links on a single discrete-event clock governed by true predecessor readiness and shared-resource contention, supporting both rapid screening recipes and detailed tiled pipeline schedules (`OwnerScheduleSpec`).
 3. **Calibration vs. Blind Generalization**: Operates directly from nominal silicon specifications when uncalibrated; when custody-verified silicon calibration bundles are supplied, updates only declared primitive service curves while keeping held-out shapes and topologies strictly blind for generalization grading.
 
+Stage E exposes three admission planes. Plane 1 defaults to `CERTIFIED_SHIPPING`. The sealed five-tuple ledger binds the model family and checkpoint fingerprint, effective quantization, SKU, stack pin and CANN version, and verified workload scope. An explicit `UNCERTIFIED_STRUCTURAL_PROBE` runs with its own provenance. Archived A2 targets are outside shipping certification.
+
+Plane 2 uses `ideal-target` to model the hardware primitive envelope and emits `THEORETICAL_UPPER_BOUND`. Use `mindie sim headroom` to compare shipping-stack and ideal-target timings for the same workload and inspect the roofline floor. Pass `--admission-mode uncertified_structural_probe` for a structural comparison while shipping evidence is pending.
+
+Plane 3 records onboarding gaps as `DIAGNOSTIC_UNSEALED`. Execution and export reject that provenance. The developer closure skill documents how to collect scoped evidence and audit a proposed ledger.
+
 ### 1.1 Five-Layer Causal Modeling Pipeline & Runtime Stack Firewall
 
 Every CLI command (`report`, `solve`, `export`, `matrix`) and Python SDK call resolves inputs once through the **Unified Prediction Spine**, freezing an immutable scenario contract and physical plan before executing bottom-up across the **Five-Layer Causal Modeling Pipeline**:
@@ -95,7 +101,7 @@ Distributed communication spans all four physical Ascend interconnect tiers—in
 
 ### 3.3 Single Track A Execution Core
 
-The frontend builders in `prediction/frontend/` assemble the logical graph (`LogicalModelGraph`). `hub/lowering.py` builds the physical kernel plan. `hub/abi_resolver.py` resolves the CANN ABI, and `hub/leaf_registry.py` binds the plan to the L3 operator leaf implementations. The leaf package under `prediction/operators/` contains 48 Python modules. Its boundary is designed for pure kernel modeling from typed inputs. `hub/evaluator.py` submits the lowered leaf programs to the discrete-event `Engine` in `prediction/runtime/engine.py`.
+The frontend builders in `prediction/frontend/` assemble the logical graph (`LogicalModelGraph`). `hub/lowering.py` builds the physical kernel plan. `hub/abi_resolver.py` resolves the CANN ABI, and `hub/leaf_registry.py` binds the plan to the L3 operator leaf implementations. The leaf package under `prediction/operators/` contains 51 Python modules. Its boundary is designed for pure kernel modeling from typed inputs. `hub/evaluator.py` submits the lowered leaf programs to the discrete-event `Engine` in `prediction/runtime/engine.py`.
 
 Wave 4B retired the Track B operator shell and three legacy registries (`prediction/operators/registry.py`, `prediction/operators/diffusion/registry.py`, and `prediction/physical_recipe_registry.py`). It refactored `prediction/program/implementation_registry.py` into the L4 frontend binding table `prediction/frontend/software_bindings.py`. Of the five affected files in `prediction/execution/`, `runner.py`, `lazy_submit.py`, `lazy_dag.py`, and `state.py` were retired, and `split_barrier.py` moved to `prediction/runtime/split_barrier.py`. `AG015-B` uses `hub/leaf_registry.py:_DEFAULT_DESCRIPTORS` as the witness root for leaf reachability.
 
@@ -203,6 +209,10 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
 - `ir/op_semantics.py` defines `OpAlgebraicSemantics` as a closed 12-branch union. In `ir/leaf_specs.py`, `AicpuCommKernelSpec` is the standalone 12th variant of the closed `LeafKernelSpec` union.
 - `ir/window_lag.py` defines `TransferOffloadSemantics` and `PositiveLagWindowSpec`. The credit-lag and cut law states four axioms for positive-lag windows.
 - `ir/bindings.py` defines the bijective tagged wire codec `sim.canonical_wire/2`, with `$slot`, `$f64`, `$tuple`, and `$type` tags. The `TT09_CODEC_BIJECTION` static gate checks these wire markers and requires `canonical_fields()` to emit inherited and declared dataclass fields unconditionally. In `ir/` it also forbids `compare=False`. In `schema/` it requires fields that participate in equality.
+- `ir/comm_group_algebra.py` defines ordered mixed-radix rank-lattice fibers in `("tp", "pcp", "pp", "dp")` order. Its Fine-Grained TP guard rejects groups that cross pipeline stages.
+- `ir/subgraph_conservation.py` defines the L0 `SemanticWorkItem`, `SubgraphDemandLedger`, and `SubgraphConservationReceipt` contracts. Positive demand for work and scale bytes must be backed by kernel declarations and evaluated leaf supply.
+- `catalog/subgraph_obligations.py` derives subgraph demand independently under D1 isolation. Its MXFP `E8M0` accounting uses global pre-shard scale boxes and includes the full pairs touched by each box.
+- `ir/graph_rewriter.py` provides controlled def-use SSA rewriting primitives (`replace_all_uses_with`, `replace_subgraph`, `rewire_port_contract`) for `LogicalOpNode` and `LogicalModelGraph`, preserving topological order, ports, and state ownership across frontend transforms and fusion witnesses.
 
 <!-- ag015:architecture-manifest:start -->
 ```json
@@ -216,6 +226,7 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
       "interface": "ir/stack_protocol.py declares stack hooks. ir/total_values.py owns total values. schema/json_wire.py and schema/overrides.py own JSON and overrides at ingress.",
       "selectors": [
         "mindie_agent/sim/schema/**",
+        "mindie_agent/sim/_data/certification/*.json",
         "mindie_agent/sim/coverage/**",
         "mindie_agent/sim/ir/**"
       ],
@@ -302,7 +313,6 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
       "selectors": [
         "mindie_agent/sim/prediction/program/**",
         "mindie_agent/sim/prediction/scheduling/**",
-        "mindie_agent/sim/prediction/fusion/ports.py",
         "mindie_agent/sim/prediction/values/**",
         "mindie_agent/sim/prediction/mechanism.py",
         "mindie_agent/sim/prediction/native_binding.py",
@@ -311,6 +321,7 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
         "mindie_agent/sim/prediction/streams.py",
         "mindie_agent/sim/prediction/tensors.py",
         "mindie_agent/sim/prediction/lowering.py",
+        "mindie_agent/sim/prediction/ssa_builder.py",
         "mindie_agent/sim/prediction/structure_groups.py",
         "mindie_agent/sim/prediction/fusion_regions.py",
         "mindie_agent/sim/prediction/ownership.py",
@@ -600,7 +611,7 @@ The Sim pre-gate enforces the full module import DAG with strict L3 leaf purity.
 
 ```mermaid
 flowchart TD
-    L0_SCHEMA["L0_SCHEMA (L0)\nir/**, schema/** (incl. bench_matrix.py: CampaignCaseRecord cold_coverage_verified=False fail-closed default, CanonicalKernelKey, ReverseIndexEntry.occurrence_key), coverage/**\nServingStackAdapter and stack hooks (ir/stack_protocol.py), HardwareIngress, PhysicalRankMap, TensorPrecisionABI, CacheStateABI (kv_block_size + kernel_block_size), CaptureBucketRule (canonical mode/full/piecewise projection), StateSlotRef,\nSemanticRegion, ShardingIR (axis-bound AxisPartition/TensorShardingSpec, ReshardAction exact elems/packed width/per-axis intervals & transpose rect intersections + derive_reshard), commit_tokens_for_view (workload.py),\nDualTrackBoundSummary, PhysicalFeasibilityVerdict, ResolvedLayerGeometry, CANN 9.3"]
+    L0_SCHEMA["L0_SCHEMA (L0)\nir/** (incl. ir/graph_rewriter.py), schema/** (incl. bench_matrix.py: CampaignCaseRecord cold_coverage_verified=False fail-closed default, CanonicalKernelKey, ReverseIndexEntry.occurrence_key), coverage/**\nServingStackAdapter and stack hooks (ir/stack_protocol.py), HardwareIngress, PhysicalRankMap, TensorPrecisionABI, CacheStateABI (kv_block_size + kernel_block_size), CaptureBucketRule (canonical mode/full/piecewise projection), StateSlotRef,\nSemanticRegion, ShardingIR (axis-bound AxisPartition/TensorShardingSpec, ReshardAction exact elems/packed width/per-axis intervals & transpose rect intersections + derive_reshard), commit_tokens_for_view (workload.py),\nDualTrackBoundSummary, PhysicalFeasibilityVerdict, ResolvedLayerGeometry, CANN 9.3"]
 
     L1_WORKLOAD["L1_WORKLOAD (L1)\nworkload/**, _data/workloads/*.json\nJoint session profiles and bounded token-count dataset ingress"]
     L1_HW_PRIM_ABI["L1_HW_PRIM_ABI (L1)\nbackends/**, primitives/**, hardware_derivation.py,\n_data/abi/*.json, _data/primitives/*.json, _data/profiles/*.json\nAscend + Neutral Primitives ONLY (0 NVIDIA/CUDA), Single PrimitiveTable SSOT (AG019), OperatorAbiValidator,\nprimitives/loader.py:resolve_gather_cold_bw (sealed P01_datacopy gather_v2_cold_surface), ascend_channels.py physical ceiling preserved separate from service overrides"]
@@ -608,11 +619,11 @@ flowchart TD
     L3_TEMPLATES["L3_TEMPLATES (L3)\ntemplates/**\nFormulaKernelSpec, CATLASS/DSL Live+Static Periodic & Streaming Oracle, 216K/248K UB,\nCompact Row-Aligned Wave Repetition (fuse_region.py), dsl_catalog -> L0 commit_tokens_for_view (AG010)"]
 
     L2_ENGINE_RUNTIME["L2_ENGINE_RUNTIME (L2)\nprediction/{runtime,engine_periodic}/**, execution/capture_barriers.py, engine.py, graph.py + L2 metrics\nTrack A discrete-event Engine (Python and C11 ABI v2), EngineObserver,\nAdmissionMemoryView.{max,commit}_folded_read_periods, directional (die, alloc, ver, sector interval) admission preservation (retiring scalar ByteLedger ambiguity),\nAdmission-time exposed blocking cold read-miss first-line HBM RTT strictly in engine_submit.py (never warm hit/writeback), Exposed Metrics"]
-    L2_PROGRAM_SCHED["L2_PROGRAM_SCHED (L2)\nprediction/program/**, scheduling, values, fusion/ports.py\nStreamOwners, LiveBufferSpec, RefillPipeline, PipelineProgram, Mechanism\nprediction/program/primitive_lowering.py lowers primitives including Sort32 and MrgSort4"]
+    L2_PROGRAM_SCHED["L2_PROGRAM_SCHED (L2)\nprediction/program/**, scheduling, values, ssa_builder.py\nStreamOwners, LiveBufferSpec, RefillPipeline, PipelineProgram, Mechanism\nprediction/program/primitive_lowering.py lowers primitives including Sort32 and MrgSort4"]
     L2_COLLECTIVES["L2_COLLECTIVES (L2)\nprediction/collectives/**, sharding/{local_tp,routing,sequence_parallel}.py\nPhysical Directional Ports (host_solo:dir:dR), RootComplexKey, Uncapped Issuance,\nExact shard packing once, (owner, round) clockwise/reverse ring chunks, explicit rank-shard hierarchical_2d & selected-rail lookup,\nSingle JSON-safe physical invocation receipt (ordered communicator ranks in groups & invocation_id; sorted participants for set ops only; deduplicated per-source TX/RX/switch demands preserving pair-only traffic; dual physical directional ceiling vs matched service rate, zero P18 link-capacity overwrite/cross-scope fallback/unproven 280 GB/s cut; single boundary-matched startup publisher; ledger total_wire_bytes)"]
     L2_CAPACITY_OFFLOAD["L2_CAPACITY_OFFLOAD (L2)\nprediction/{capacity,cache_path,cache_execution,offload}/**\nResidentMemoryReceipt (current/reclaimable/peak + allocation_digest), Full-Duplex H2D/D2H,\noffload/policy.py:resolve_sku_host_dma_rates calibrated service rate & provenance separate from 64 GB/s physical die & RootComplexKey cuts"]
 
-    L3_OPERATORS_SHARDING["L3_OPERATORS_SHARDING (L3)\nprediction/operators/** owns 48 leaf-package Python modules for kernel modeling.\nprediction/frontend/** builds the LogicalModelGraph and projects native operand ports.\nSharding, fusion, and scheduling include EP volume and exchange, Paged-MLA ABI, request-bound FIA, and source-selected owner tiles.\nexecution/submission.py owns STARS launch eligibility. execution/operator_replay.py returns evaluated fabric receipts and durations.\nnetwork/peaks.py deduplicates receipt demands by invocation, source, and resource before aggregating directional ceilings."]
+    L3_OPERATORS_SHARDING["L3_OPERATORS_SHARDING (L3)\nprediction/operators/** owns 51 leaf-package Python modules (incl. collectives/fabric_physics.py, mc2/{ep_dispatch_combine,megamoe,tp_mc2}.py) for kernel modeling.\nprediction/frontend/** builds the LogicalModelGraph and projects native operand ports.\nSharding, fusion, and scheduling include EP volume and exchange, Paged-MLA ABI, request-bound FIA, and source-selected owner tiles.\nexecution/submission.py owns STARS launch eligibility. execution/operator_replay.py returns evaluated fabric receipts and durations.\nnetwork/peaks.py deduplicates receipt demands by invocation, source, and resource before aggregating directional ceilings."]
 
     L4_STACKS["L4_STACKS (L4 — Core Firewall)\nstacks/**, _data/stacks/*.json (incl. checkpoint_registry.py)\nRuntimeStackAdapter, registry.py bootstraps stack hooks, vllm_ascend/wire.py translates legacy fields, diffusion-native, ideal-target, raw-eager,\nSource ABI selection, CaptureBucketRule and StarsSubmitPolicy per occurrence or captured segment,\nvllm_ascend/{adapter,quant_policy}.py publishes backend index kernel page in per-layer CacheStateABI.kernel_block_size"]
 

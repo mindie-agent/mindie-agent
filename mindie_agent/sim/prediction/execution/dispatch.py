@@ -756,6 +756,7 @@ def submit_batch(
     case: Case, schedulers: Mapping[int, _Scheduler], plans: Mapping[int, _Plan],
     execution: _Execution, lower: _Lower | Frontend, now: float, *,
     bindings_out: list[_BindingRecord] | None = None, selections_out: list[SelectionSummary] | None = None,
+    admit_iteration: Callable[[Case, Mapping[int, IterationPlan]], None] | None = None,
 ) -> dict[int, ScheduledIteration]:
     from mindie_agent.sim.prediction.frontend.driver import Frontend
     policy = microbatch_policy(case.runtime)
@@ -769,6 +770,8 @@ def submit_batch(
     for microbatch in range(count):
         local, batch_bindings = _microbatch_plans(
             schedulers, plans, microbatch, count, bindings_out, partitions=partitions)
+        if admit_iteration is not None:
+            admit_iteration(case, local)
         logical_local, context = _cohort_lowering_context(
             case, schedulers, local, is_frontend=isinstance(lower, Frontend))
         works = {}

@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import replace
+from fractions import Fraction
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict
 
 from mindie_agent.contracts.abi_registry.symbols import CANN_ARCH22_BINARY_SUPPORT
@@ -26,7 +27,12 @@ from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import project_json, wire_mapping
 from mindie_agent.sim.schema.operators import OpSpec
 
-from .sparse_offload_memory import IMPLEMENTATION, SparseOffloadConfig, _resolve_options
+from .sparse_offload_memory import (
+    IMPLEMENTATION,
+    SparseOffloadConfig,
+    _resolve_options,
+    sparse_miss_fraction,
+)
 from .sparse_offload_memory import prepare_case as prepare_case
 
 if TYPE_CHECKING:
@@ -60,6 +66,10 @@ HOST_SLOT_INDEX_BYTES = 4
 
 
 KV_COPY_MIN_ENTRIES = 64
+
+_OFFLOAD_SPARSE_COPY = "OffloadSparseCopyOps"
+_OFFLOAD_KV_EXCHANGE = "OffloadKvExchangeOps"
+_OFFLOAD_ENTRY_GATHER = "OffloadEntryGatherOps"
 
 
 LIMIT_SCAN_OPS_PER_ENTRY = 6
@@ -134,7 +144,7 @@ def lower_prefill_offload(
         return store_id
     valid_tokens = sum(v.q_len for v in views)
     page_size = budget.integer("block_size")
-    pages = max(1, math.ceil(valid_tokens / page_size))
+    pages = max(1, (valid_tokens + page_size - 1) // page_size)
     layer_kv_row_bytes = _kv_row_bytes(budget, plan.index)
     payload_bytes = float(valid_tokens * layer_kv_row_bytes)
     op_id = b.work(
@@ -142,7 +152,7 @@ def lower_prefill_offload(
         read=payload_bytes, write=payload_bytes, family="kv_offload_exchange", dtype=b.model.kv_dtype,
     )
     b.ops[-1] = replace(_bind_transfer(
-        b.ops[-1], recipe="memfabric_kv_exchange", kernel="OffloadKVExchangeKernel",
+        b.ops[-1], recipe="memfabric_kv_exchange", kernel=_OFFLOAD_KV_EXCHANGE,
         direction="d2h", entries=pages, payload_bytes=payload_bytes, budget=budget,
         pages=Slot.of(pages), page_size=Slot.of(page_size), rows=Slot.of(valid_tokens),
     ), stream="offload")
@@ -213,7 +223,7 @@ class _RequestOffloadStats(TypedDict):
     miss_fraction: float
     resident_fill_tokens: int
     h2d_tokens: int
-    miss_h2d_bytes: float
+    miss_h2d_bytes: int
 
 
 class _DecodeOffloadStats(TypedDict):
@@ -235,7 +245,7 @@ def _classify_decode_requests(
     topk_width: int,
     block_size: int,
     kv_row_bytes: int,
-    miss_rate: float,
+    miss_rate: int | float | str | Fraction,
     slot_ready_by_request: Mapping[str, bool] | None,
     slot_residency_by_request: Mapping[str, tuple[int, int]] | None,
 ) -> _DecodeOffloadStats:
@@ -247,6 +257,7 @@ def _classify_decode_requests(
     pool_entries: list[int | None] = []
     per_request: dict[str, _RequestOffloadStats] = {}
     blk = max(1, int(block_size))
+    fraction = sparse_miss_fraction(miss_rate)
     for v in views:
         req_id = str(v.request_id)
         q_len = max(1, int(v.q_len or 1))
@@ -273,7 +284,7 @@ def _classify_decode_requests(
             )
             if ready:
                 state = OFFLOAD_STEADY_LONG_DECODE
-                miss_per_q = int(math.ceil(active_topk * miss_rate))
+                miss_per_q = math.ceil(active_topk * fraction)
                 miss_pairs = q_len * miss_per_q
                 hit_pairs = max(0, q_len * active_topk - miss_pairs)
                 resident_fill = 0
@@ -299,7 +310,7 @@ def _classify_decode_requests(
                 "miss_fraction": (float(miss_pairs) / float(req_pairs)) if req_pairs > 0 else 0.0,
                 "resident_fill_tokens": resident_fill,
                 "h2d_tokens": h2d_tokens,
-                "miss_h2d_bytes": float(h2d_tokens * kv_row_bytes),
+                "miss_h2d_bytes": h2d_tokens * kv_row_bytes,
             }
     return {
         "short_requests": short_reqs,
@@ -412,7 +423,9 @@ def lower_decode_offload(
     kv_row_bytes = _kv_row_bytes(budget, plan.index)
     topk_buffer_size = budget.integer("topk_buffer_size")
     block_size = budget.integer("block_size", opts.integer("page_size"))
-    miss_rate = opts.number("miss_rate")
+    miss_rate = opts.entry("miss_rate").value_or(0)
+    if isinstance(miss_rate, bool) or not isinstance(miss_rate, (int, float, str)):
+        raise ModelingError("sparse_kv_offload_invalid_option:miss_rate")
     tp = max(1, int((parallel.tp if parallel is not None else 0) or budget.integer("tp", 1) or 1))
     tp_rank = _resolve_tp_rank(
         physical_rank, tp, tp_group=tp_group, tp_groups=budget.rows("tp_groups"),
@@ -424,13 +437,12 @@ def lower_decode_offload(
     if tp_rank == 0:
         d2h_bytes = float(valid_tokens * kv_row_bytes)
         d2h_entries = max(1, 2 * valid_tokens)
-        kernel = "OffloadKVSparseCopyKernel" if d2h_entries >= KV_COPY_MIN_ENTRIES else "OffloadMoeSparseCopyKernel"
         d2h_id = b.work(
             "memfabric_sparse_copy_d2h", (store_id,), (valid_tokens, plan.cache_row_elements),
             read=d2h_bytes, write=d2h_bytes, family="kv_offload_d2h", dtype=b.model.kv_dtype,
         )
         b.ops[-1] = _bind_transfer(
-            b.ops[-1], recipe="memfabric_sparse_copy_d2h", kernel=kernel, direction="d2h",
+            b.ops[-1], recipe="memfabric_sparse_copy_d2h", kernel=_OFFLOAD_SPARSE_COPY, direction="d2h",
             entries=d2h_entries, payload_bytes=d2h_bytes, budget=budget, rows=Slot.of(valid_tokens),
         )
 
@@ -488,20 +500,19 @@ def lower_decode_offload(
 
     # 4. H2D miss / cold-resident fill gather from MemFabric Host DRAM into NPU topk_buffers.
     #    Use the identical opt-in predicate for standalone-copy suppression and recipe publication.
-    miss_h2d_bytes = float(total_h2d_tokens * kv_row_bytes)
+    miss_h2d_bytes = total_h2d_tokens * kv_row_bytes
     fuse_copy_sfa_now = bool(is_arch22_copy_sfa and fuse_copy_sfa_attention)
     h2d_folded_into_sfa = bool(opts.flag("use_fused_overlap") or fuse_copy_sfa_now)
     h2d_id = d2h_id
     if has_decode_hot_buffer and total_h2d_tokens > 0 and not h2d_folded_into_sfa:
         h2d_entries = 2 * total_h2d_tokens
-        kernel = "OffloadKVSparseCopyKernel" if h2d_entries >= KV_COPY_MIN_ENTRIES else "OffloadMoeSparseCopyKernel"
         deps = tuple(dict.fromkeys((dep for dep in (d2h_id, lim_id) if dep), False))
         h2d_id = b.work(
             "memfabric_sparse_copy_h2d", deps, (total_h2d_tokens, plan.cache_row_elements),
             read=miss_h2d_bytes, write=miss_h2d_bytes, family="kv_offload_h2d", dtype=b.model.kv_dtype,
         )
         b.ops[-1] = _bind_transfer(
-            b.ops[-1], recipe="memfabric_sparse_copy_h2d", kernel=kernel, direction="h2d",
+            b.ops[-1], recipe="memfabric_sparse_copy_h2d", kernel=_OFFLOAD_SPARSE_COPY, direction="h2d",
             entries=h2d_entries, payload_bytes=miss_h2d_bytes, budget=budget, rows=Slot.of(total_h2d_tokens),
         )
 
@@ -539,6 +550,12 @@ _OFFLOAD_CALLS = frozenset({
     "memfabric_kv_exchange", "memfabric_entry_gather", "fused_lightning_indexer_manage",
     "copy_sfa_attention", "fused_sparse_attention_overlap",
 })
+_OFFLOAD_TRANSFER_CALLS: Mapping[str, tuple[str, str, Literal["d2h", "h2d"]]] = {
+    "memfabric_sparse_copy_d2h": ("kv_offload_d2h", _OFFLOAD_SPARSE_COPY, "d2h"),
+    "memfabric_sparse_copy_h2d": ("kv_offload_h2d", _OFFLOAD_SPARSE_COPY, "h2d"),
+    "memfabric_kv_exchange": ("kv_offload_exchange", _OFFLOAD_KV_EXCHANGE, "d2h"),
+    "memfabric_entry_gather": ("kv_offload_h2d", _OFFLOAD_ENTRY_GATHER, "h2d"),
+}
 
 
 def lower_op(op: OpSpec, **options: JsonValue | None) -> OpSpec:
@@ -550,10 +567,19 @@ def lower_op(op: OpSpec, **options: JsonValue | None) -> OpSpec:
     declared = memory.memfabric_call.value_or(MemfabricCallDeclaration())
     rows = op.local_shape[0] if op.local_shape else 1
     resolved = _resolve_options(options)
+    family, lowering = op.family, op.execution.lowering
+    direction = declared.direction
+    if transfer := _OFFLOAD_TRANSFER_CALLS.get(recipe):
+        family, kernel, expected_direction = transfer
+        if direction.present and direction.value != expected_direction:
+            raise ModelingError(f"sparse_kv_offload_direction_mismatch:{op.op_id}:{direction.value}")
+        direction = Slot.of(expected_direction)
+        lowering = replace(lowering, kernel=Slot.of(SymbolName(kernel)), implementation=Slot.of(IMPLEMENTATION))
     execution = replace(op.execution, memory=replace(
         memory,
         memfabric_call=Slot.of(replace(
             declared,
+            direction=direction,
             payload_bytes=Slot.of(declared.payload_bytes.value_or(float(op.hbm_bytes))),
             entries=Slot.of(declared.entries.value_or(max(1, rows * OFFLOAD_DIRECTION_COUNT))),
         )),
@@ -562,5 +588,5 @@ def lower_op(op: OpSpec, **options: JsonValue | None) -> OpSpec:
             enabled=Slot.of(True), overlap=Slot.of(resolved["use_fused_overlap"]),
             page_size=Slot.of(resolved["page_size"]),
         )),
-    ))
-    return replace(op, recipe=recipe, source_boundary="kernel", execution=execution)
+    ), lowering=lowering)
+    return replace(op, family=family, recipe=recipe, source_boundary="kernel", execution=execution)

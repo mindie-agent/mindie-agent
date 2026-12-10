@@ -14,6 +14,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
+from fractions import Fraction
 from typing import TYPE_CHECKING, Protocol, TypedDict
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
@@ -97,7 +98,7 @@ class _SparseOffloadSelection(Protocol):
 class _SparseOffloadOptions(TypedDict):
     dram_size_per_dp_gb: float
     topk_buffer_size: int
-    miss_rate: float
+    miss_rate: int | float | str
     use_fused_copy_sfa: bool
     use_fused_overlap: bool
     keep_device_kv_cache: bool
@@ -155,6 +156,17 @@ class _MemfabricSource(TypedDict):
     caller: str
 
 
+def sparse_miss_fraction(value: int | float | str | Fraction) -> Fraction:
+    """Interpret wire decimals exactly before multiplying them by a token count."""
+    try:
+        fraction = Fraction(str(value))
+    except (ValueError, ZeroDivisionError) as error:
+        raise ModelingError("sparse_kv_offload_miss_rate_must_be_in_0_1") from error
+    if not 0 <= fraction <= 1:
+        raise ModelingError("sparse_kv_offload_miss_rate_must_be_in_0_1")
+    return fraction
+
+
 def _resolve_options(raw_options: Mapping[str, JsonValue | None] | None) -> _SparseOffloadOptions:
     raw = dict(raw_options or {})
     def option(key: str, default: JsonValue) -> JsonValue:
@@ -172,10 +184,14 @@ def _resolve_options(raw_options: Mapping[str, JsonValue | None] | None) -> _Spa
         return value is not JsonNull.NULL and bool(value)
 
     soc = option("soc_family", JsonNull.NULL)
+    miss_rate = option("miss_rate", DEFAULT_OPTIONS["miss_rate"])
+    if isinstance(miss_rate, bool) or not isinstance(miss_rate, (int, float, str)):
+        raise ModelingError("sparse_kv_offload_invalid_option:miss_rate")
+    sparse_miss_fraction(miss_rate)
     opts: _SparseOffloadOptions = {
         "dram_size_per_dp_gb": number("dram_size_per_dp_gb", DEFAULT_OPTIONS["dram_size_per_dp_gb"]),
         "topk_buffer_size": integer("topk_buffer_size", DEFAULT_OPTIONS["topk_buffer_size"]),
-        "miss_rate": number("miss_rate", DEFAULT_OPTIONS["miss_rate"]),
+        "miss_rate": miss_rate,
         "use_fused_copy_sfa": flag("use_fused_copy_sfa", DEFAULT_OPTIONS["use_fused_copy_sfa"]),
         "use_fused_overlap": flag("use_fused_overlap", DEFAULT_OPTIONS["use_fused_overlap"]),
         "keep_device_kv_cache": flag("keep_device_kv_cache", DEFAULT_OPTIONS["keep_device_kv_cache"]),
@@ -190,9 +206,6 @@ def _resolve_options(raw_options: Mapping[str, JsonValue | None] | None) -> _Spa
     topk_buffer_size = int(opts["topk_buffer_size"])
     if topk_buffer_size <= 0:
         raise ModelingError("sparse_kv_offload_requires_positive_topk_buffer_size")
-    miss_rate = float(opts["miss_rate"])
-    if not math.isfinite(miss_rate) or miss_rate < 0.0 or miss_rate > 1.0:
-        raise ModelingError("sparse_kv_offload_miss_rate_must_be_in_0_1")
     if int(opts["num_shared_layers"]) < 1:
         raise ModelingError("sparse_kv_offload_num_shared_layers_must_be_positive")
     if int(opts["page_size"]) < 1:
@@ -266,7 +279,7 @@ def sparse_kv_offload_memory_budget(
     block_size = int(runtime.kv_block_size or opts["page_size"])
     max_seqs = int(runtime.max_num_seqs)
     max_model_len = int(runtime.max_model_len)
-    max_blocks_per_req = math.ceil(max_model_len / block_size)
+    max_blocks_per_req = (max_model_len + block_size - 1) // block_size
     topk_buffer_size = int(opts["topk_buffer_size"])
 
     pool_cap = copy_sfa_pool_capacity(max_seqs)
@@ -329,7 +342,7 @@ def sparse_kv_offload_memory_budget(
     workload_blocks = max_seqs * max_blocks_per_req
     if workload is not None and workload.requests:
         req_blocks = sum(
-            math.ceil((r.prompt_tokens + r.output_tokens) / block_size)
+            (r.prompt_tokens + r.output_tokens + block_size - 1) // block_size
             for r in workload.requests
         )
         workload_blocks = max(workload_blocks, req_blocks)

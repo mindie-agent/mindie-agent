@@ -48,7 +48,7 @@ jobs:
           python3 scripts/ci/check_cann_firewall.py
           python3 scripts/ci/check_primitives_purity.py
           python3 scripts/ci/check_oss_release_redteam.py
-      - name: Zero-fallback, anti-defensive, magic-number, and Sim mypy hard gates (delta)
+      - name: Zero-fallback, anti-defensive, two-skin, magic-number, and Sim mypy hard gates (delta)
         run: |
           BASE_SHA="${{ github.event.pull_request.base.sha || github.event.before }}"
           if [ -z "$BASE_SHA" ] || [ "$BASE_SHA" = "0000000000000000000000000000000000000000" ]; then
@@ -56,11 +56,14 @@ jobs:
           fi
           python3 scripts/ci/check_zero_fallback_hard_gates.py --base "$BASE_SHA"
           python3 scripts/ci/check_anti_defensive_diff.py --base "$BASE_SHA" --head HEAD
+          python3 scripts/ci/check_no_two_skin.py --base "$BASE_SHA"
           python3 scripts/ci/sim/check_no_magic_numbers.py --base "$BASE_SHA"
           python3 scripts/ci/check_sim_typecheck.py --base "$BASE_SHA" --require-mypy
           echo "BASE_SHA=$BASE_SHA" >> "$GITHUB_ENV"
       - name: Sim strict total-typing gate (delta)
         run: python3 scripts/ci/check_sim_total_typing.py --verify --check-locked-mypy --require-mypy --base "$BASE_SHA"
+      - name: External Stage-E typing gate
+        run: python3 scripts/ci/check_sim_total_typing.py --check-external-typing --base "$BASE_SHA"
       - name: Sim DAG, decoupling, and architecture gates
         run: |
           python3 scripts/ci/check_sim_hub_dag.py --phase hub --self-test

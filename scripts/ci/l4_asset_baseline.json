@@ -72,6 +72,13 @@
       "sha256": "fd51647fe5e443be965acf877ede064eb4173dbe4ef71a0f97be283eec56ee59"
     },
     {
+      "source_commit": "c61f97be38c04232e117c06eb5d31363e294e8fc",
+      "source_path": "mindie_agent/sim/_data/certification/five_tuple_ledger.json",
+      "destination_path": "mindie_agent/sim/_data/certification/five_tuple_ledger.json",
+      "byte_length": 2101,
+      "sha256": "fd24c01057e68ca7cfdae199529ca0da69bb3c7ad7e5c3c0297f5d4d4f0330a9"
+    },
+    {
       "source_commit": "4be5e2e663cb7a36d4264107556b3c7cc3fe0088",
       "source_path": "src/mindie_sim/catalog/data/curated_checkpoints.json",
       "destination_path": "mindie_agent/sim/_data/checkpoints/curated_checkpoints.json",
@@ -168,6 +175,20 @@
       "destination_path": "mindie_agent/sim/_data/model_configs/glm-4.5.json",
       "byte_length": 784,
       "sha256": "acb66541818fff102f5a3aa448aff32cc3db3ce4cfca2cb5fde980f7ae072fd1"
+    },
+    {
+      "source_commit": "be72194883d968d7923a07e2f61681ea9a2826d1",
+      "source_path": "https://huggingface.co/zai-org/GLM-4.6/resolve/be72194883d968d7923a07e2f61681ea9a2826d1/config.json",
+      "destination_path": "mindie_agent/sim/_data/model_configs/glm-4.6.json",
+      "byte_length": 1008,
+      "sha256": "7d4fb109d1f6f533724893edfd70c09662c0af3e51bca2d30c91f7cde61c141b"
+    },
+    {
+      "source_commit": "602d01efcdd332c5238ca4bcede555defbe83eb7",
+      "source_path": "https://huggingface.co/zai-org/GLM-4.7/resolve/602d01efcdd332c5238ca4bcede555defbe83eb7/config.json",
+      "destination_path": "mindie_agent/sim/_data/model_configs/glm-4.7.json",
+      "byte_length": 1008,
+      "sha256": "7d4fb109d1f6f533724893edfd70c09662c0af3e51bca2d30c91f7cde61c141b"
     },
     {
       "source_commit": "4be5e2e663cb7a36d4264107556b3c7cc3fe0088",
@@ -296,6 +317,20 @@
       "sha256": "c9c97ce1e4eece60012d5a10ea87717458bfb1f19c2c7a615a3dbff83d090c6b"
     },
     {
+      "source_commit": "89c86200743eec961a297729e7990e8f2ddbc4c5",
+      "source_path": "https://huggingface.co/Qwen/Qwen2.5-VL-72B-Instruct/resolve/89c86200743eec961a297729e7990e8f2ddbc4c5/config.json",
+      "destination_path": "mindie_agent/sim/_data/model_configs/qwen2.5-vl-72b.json",
+      "byte_length": 1375,
+      "sha256": "a63b16b159cdba081a0077e209f6ebdbcb25155a2bef5f8ec8849476401c46bc"
+    },
+    {
+      "source_commit": "c1899de289a04d12100db370d81485cdf75e47ca",
+      "source_path": "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/c1899de289a04d12100db370d81485cdf75e47ca/config.json",
+      "destination_path": "mindie_agent/sim/_data/model_configs/qwen3-0.6b.json",
+      "byte_length": 727,
+      "sha256": "cfbd7059ee9d6c98b5c742823bd9d375f5b516f7948a09b95e741cfcc81b645b"
+    },
+    {
       "source_commit": "4be5e2e663cb7a36d4264107556b3c7cc3fe0088",
       "source_path": "src/mindie_sim/model_configs/qwen3-235b-a22b.json",
       "destination_path": "mindie_agent/sim/_data/model_configs/qwen3-235b-a22b.json",
@@ -392,6 +427,13 @@
       "destination_path": "mindie_agent/sim/_data/model_configs/qwen3.8-flash-next.json",
       "byte_length": 4028,
       "sha256": "c77cfd62621660b25e4c811bf44bf2ad4f63af98f23a874952a99e4e85f189f2"
+    },
+    {
+      "source_commit": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+      "source_path": "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/c93e56b88723044caa5fb44d752795e41f7a0cc8/config.json",
+      "destination_path": "mindie_agent/sim/_data/model_configs/qwen4-35b-a3b.json",
+      "byte_length": 3832,
+      "sha256": "e7a7aa3c2acb6c8f54695e6098522a6b0200af9a9376c4a909965b2985bc5dbc"
     },
     {
       "source_commit": "4be5e2e663cb7a36d4264107556b3c7cc3fe0088",

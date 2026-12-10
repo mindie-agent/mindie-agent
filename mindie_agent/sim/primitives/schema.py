@@ -27,6 +27,7 @@ from types import MappingProxyType
 from typing import Literal, TypeAlias
 
 from mindie_agent.sim.ir import FabricTier, PrimitiveId
+from mindie_agent.sim.ir.op_contracts import CaptureMode
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, FrozenJsonValue, freeze_json
@@ -41,6 +42,7 @@ from mindie_agent.sim.schema.json_wire import (
 PRIMITIVE_SCHEMA_VERSION = "mindie-l0-primitives/1"
 CellStatus = Literal["calibrated", "unmeasured", "unsupported"]
 BoundKind = Literal["rate_upper", "latency_lower"]
+TaskQueueLevel = Literal[0, 1, 2]
 MAX_CALIBRATED_CV_PCT = 5.0
 PRIMITIVE_IDS: tuple[PrimitiveId, ...] = (
     "P01_datacopy", "P02_load_data", "P03_fixpipe", "P04_mte3_store",
@@ -55,6 +57,18 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _CAPTURE = re.compile(r"capture://[a-z0-9][a-z0-9_.-]*/[a-z0-9][a-z0-9_.-]*/[0-9a-f]{64}")
 _PRIVATE = re.compile(r"/(?:Users|home|root)/|@|(?<!\d)\d{1,3}(?:[._-]\d{1,3}){3}(?!\d)")
 _LOWER_BOUND_METRICS = frozenset({"hbm_rw_alpha", "kappa_trans", "transpose_factor"})
+_OBSERVATION_ID = re.compile(r"[A-Z0-9][A-Z0-9-]*/[A-Za-z][A-Za-z0-9_]*")
+_EXECUTION_METRICS = {
+    "P15_rts_stars": frozenset({"issue_interval_ns"}),
+    "P20_host_dma_sync": frozenset({"host_h2d_bytes_per_s", "host_d2h_bytes_per_s"}),
+}
+
+
+def execution_band_mode(capture_mode: CaptureMode, task_queue_level: TaskQueueLevel) -> str:
+    if capture_mode not in literal_names(CaptureMode) or task_queue_level not in (0, 1, 2):
+        raise ModelingError(f"primitive_execution_mode_invalid:{capture_mode}:{task_queue_level}")
+    queue = "async" if task_queue_level else "sync_queue"
+    return queue if capture_mode == "eager" else f"{capture_mode}.{queue}"
 
 
 def _text(value: JsonValue, reason: str) -> str:
@@ -118,6 +132,7 @@ class UncertaintyBand:
     cv_pct: Slot[float] = EMPTY_SLOT
     n_samples: int = 0
     bound_kind: BoundKind = "rate_upper"
+    observation_id: Slot[str] = EMPTY_SLOT
 
     def __post_init__(self) -> None:
         if self.bound_kind not in ("rate_upper", "latency_lower"):
@@ -139,7 +154,20 @@ class UncertaintyBand:
         if quantiles != sorted(quantiles):
             raise ModelingError("uncertainty_band_quantile_order_invalid")
         has_any_sample_stat = any(stat.present for stat in (self.p05, self.p50, self.p95, self.p99, self.cv_pct)) or self.n_samples > 0
-        if has_any_sample_stat:
+        if self.observation_id.present:
+            if (
+                not _OBSERVATION_ID.fullmatch(self.observation_id.value)
+                or not self.p50.present
+                or self.p50.value <= 0
+                or self.n_samples
+                or any(stat.present for name, stat in self._sample_stats() if name != "p50")
+            ):
+                raise ModelingError("uncertainty_band_point_observation_invalid")
+            if self.bound_kind == "rate_upper" and self.certified_upper_capacity < self.p50.value:
+                raise ModelingError("uncertainty_band_upper_below_p50")
+            if self.bound_kind == "latency_lower" and self.certified_upper_capacity > self.p50.value:
+                raise ModelingError("uncertainty_band_lower_above_p50")
+        elif has_any_sample_stat:
             if self.n_samples < 1:
                 raise ModelingError("uncertainty_band_samples_required")
             if any(not stat.present for stat in (self.p05, self.p50, self.p95, self.p99, self.cv_pct)):
@@ -195,6 +223,8 @@ class UncertaintyBand:
             cv_pct=_optional_stat(raw, "cv_pct"),
             n_samples=_integer(raw.get("n_samples", 0), "uncertainty_band_n_samples_invalid"),
             bound_kind="rate_upper" if kind == "rate_upper" else "latency_lower",
+            observation_id=Slot.of(_text(raw["observation_id"], "uncertainty_band_point_observation_invalid"))
+            if "observation_id" in raw else EMPTY_SLOT,
         )
 
     def to_dict(self) -> JsonObject:
@@ -203,6 +233,7 @@ class UncertaintyBand:
             **{name: stat.value for name, stat in self._sample_stats() if stat.present},
             "n_samples": self.n_samples,
             "bound_kind": self.bound_kind,
+            **({"observation_id": self.observation_id.value} if self.observation_id.present else {}),
         }
 
 
@@ -334,6 +365,9 @@ def _check_calibrated(values: Mapping[str, PrimitiveModeValue], primitive_id: st
     measured = 0
     for name, value in values.items():
         if isinstance(value, UncertaintyBand):
+            if value.observation_id.present:
+                measured += 1
+                continue
             has_meas = value.p50.present or value.cv_pct.present or value.n_samples > 0
             if not has_meas:
                 continue
@@ -373,6 +407,10 @@ class PrimitiveCell(_PrimitiveCellFields):
         if any(not isinstance(unit, str) or not unit for unit in units.values()):
             raise ModelingError(f"primitive_units_invalid:{primitive_id}")
         calibrated_bands = 0
+        if "execution_mode_scoped" in parameters and (
+            type(parameters["execution_mode_scoped"]) is not bool or primitive_id not in _EXECUTION_METRICS
+        ):
+            raise ModelingError(f"primitive_execution_scope_invalid:{primitive_id}")
         if status == "calibrated":
             _require_capture(evidence_id, f"primitive_evidence_invalid:{primitive_id}")
             calibrated_bands += _check_calibrated(metrics, primitive_id)
@@ -404,6 +442,16 @@ class PrimitiveCell(_PrimitiveCellFields):
     def supported(self) -> bool:
         return self.status != "unsupported"
 
+    @property
+    def execution_metrics(self) -> frozenset[str]:
+        if self.parameters.get("execution_mode_scoped") is True:
+            return _EXECUTION_METRICS[self.primitive_id]
+        return frozenset()
+
+    def require_sim_mode(self, metric: str, mode: Slot[str]) -> None:
+        if metric in self.execution_metrics and not mode.present:
+            raise ModelingError(f"primitive_execution_mode_required:{self.primitive_id}:{metric}")
+
     def mode_status(self, mode: Slot[str]) -> CellStatus:
         if not mode.present:
             return self.status
@@ -417,16 +465,22 @@ class PrimitiveCell(_PrimitiveCellFields):
             return _status(status, f"primitive_mode_status_invalid:{self.primitive_id}:{name}")
         raise ModelingError(f"primitive_mode_status_invalid:{self.primitive_id}:{name}")
 
+    def _mode_band(self, metric: str, name: str) -> Slot[UncertaintyBand]:
+        entry = self.modes[name]
+        nested = entry.get("metrics")
+        value = entry[metric] if metric in entry else nested.get(metric) if isinstance(nested, Mapping) else None
+        return Slot.of(value) if isinstance(value, UncertaintyBand) else EMPTY_SLOT
+
     def band(self, metric: str, *, mode: Slot[str] = EMPTY_SLOT) -> UncertaintyBand:
         if mode.present:
-            self.mode_status(mode)
             name = mode.value
-            entry = self.modes[name]
-            nested = entry.get("metrics")
-            value = entry.get(metric, nested.get(metric) if isinstance(nested, Mapping) else JsonNull.NULL)
-            if isinstance(value, UncertaintyBand):
-                return value
-            if self.primitive_id == "P18_hccl_collective_band":
+            status = self.mode_status(mode)
+            if metric in self.execution_metrics and status == "unsupported":
+                raise ModelingError(f"primitive_unsupported:{self.primitive_id}:{name}")
+            band = self._mode_band(metric, name)
+            if band.present:
+                return band.value
+            if self.primitive_id == "P18_hccl_collective_band" or metric in self.execution_metrics:
                 raise ModelingError(f"primitive_metric_unknown:{self.primitive_id}:{name}:{metric}")
         try:
             return self.metrics[metric]
@@ -457,8 +511,9 @@ class PrimitiveCell(_PrimitiveCellFields):
 
     def sim_rate_p50(self, metric: str, *, mode: Slot[str] = EMPTY_SLOT,
                      allow_uncalibrated_declaration: bool = False) -> float:
+        self.require_sim_mode(metric, mode)
         return self.band(metric, mode=mode).resolved_sim_rate(
-            allow_uncalibrated_declaration=allow_uncalibrated_declaration,
+            allow_uncalibrated_declaration=allow_uncalibrated_declaration and metric not in self.execution_metrics,
         )
 
     def certified_upper_capacity(self, metric: str, *, mode: Slot[str] = EMPTY_SLOT) -> float:
@@ -572,13 +627,25 @@ class PrimitiveTable(_PrimitiveTableFields):
     def certified_upper_capacity(self, primitive_id: str, metric: str, *, mode: Slot[str] = EMPTY_SLOT) -> float:
         return self.cell(primitive_id).certified_upper_capacity(metric, mode=mode)
 
-    def binding_bands(self) -> tuple[tuple[str, float], ...]:
+    def binding_bands(self, *, execution_mode: Slot[str] = EMPTY_SLOT) -> tuple[tuple[str, float], ...]:
         """Flatten band statistics and measured working-set rates into sorted pairs."""
         values: dict[str, float] = {}
         for primitive_id, cell in self.primitives.items():
             if not cell.supported:
                 continue
-            values.update(_band_values(primitive_id, cell.metrics))
+            scoped = cell.execution_metrics
+            values.update(_band_values(primitive_id, {name: band for name, band in cell.metrics.items() if name not in scoped}))
+            for metric in scoped:
+                if metric in cell.metrics:
+                    values[f"{primitive_id}.{metric}.certified_upper_capacity"] = cell.metrics[metric].certified_upper_capacity
+                if (
+                    execution_mode.present
+                    and execution_mode.value in cell.modes
+                    and cell.mode_status(execution_mode) != "unsupported"
+                ):
+                    band = cell._mode_band(metric, execution_mode.value)
+                    if band.present:
+                        values.update(_band_values(primitive_id, {metric: band.value}))
             for mode, metrics in cell.modes.items():
                 if cell.mode_status(Slot.of(mode)) != "unsupported":
                     values.update(_band_values(f"{primitive_id}.{mode}", metrics))

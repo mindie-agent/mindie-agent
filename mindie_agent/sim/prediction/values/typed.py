@@ -24,7 +24,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, NotRequired, TypeAlias, TypedDict, TypeVar
 
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import DTypeFlops
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry, TensorLayoutDeclaration
 from mindie_agent.sim.ir.op_extended_contracts import (
@@ -38,7 +38,7 @@ from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.json_codec import FrozenJsonMapping
 from mindie_agent.sim.schema.json_wire import project_json
 from mindie_agent.sim.schema.operators import OpSpec, TensorPrecisionABI
-from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
+from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue, parse_tensor_binding_kind
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.tensors import TensorLayoutFields
@@ -199,18 +199,22 @@ def typed_value(
         strides = _contiguous_strides(logical)
     if len(strides) != len(logical):
         raise ModelingError(f"typed_value_strides_rank_mismatch:{producer}:{output}")
+    if not layout_kind:
+        raise ValueError("tensor_value_layout_kind_requires_nonempty_string")
+    raw_dtype = dtype.value if isinstance(dtype, DTypeCode) else dtype
     value = TensorValue(
-        producer=producer, dtype=dtype,
+        producer=producer, dtype=parse_dtype_code(dtype),
         layout=TensorLayout(logical, tuple(strides), int(offset), physical),
-        output=output, quant=quant, layout_kind=layout_kind, storage=storage,
-        alias_of=alias_of, state_version=Slot.of(state_version) if state_version is not None else EMPTY_SLOT, binding=binding,
+        output=output, quant=quant, layout_kind=op_enums.parse_operand_layout_kind(layout_kind), storage=storage,
+        alias_of=alias_of, state_version=Slot.of(state_version) if state_version is not None else EMPTY_SLOT,
+        binding=parse_tensor_binding_kind(binding),
         binding_name=binding_name)
     item_bytes = dtype_bytes(dtype)
     logical_bytes = float(math.prod(logical) * item_bytes)
     storage_bytes = logical_bytes if physical is logical else float(math.prod(physical) * item_bytes)
     descriptor: LoweringValue = {
         "producer": value.producer,
-        "dtype": value.dtype,
+        "dtype": raw_dtype,
         "layout": value.layout.to_dict(),
         "output": output,
         "quant": value.quant,
@@ -580,8 +584,14 @@ def produced_values(op: OpSpec, *, materialized: bool | None = None) -> tuple[Lo
         dtype = quant.topk_ids_dtype.value.value if quant.topk_ids_dtype.present else "int32"
     name = _primary_output_name(op)
     quantization = quant.quantization_scope.text_or("")
-    layout_kind = operands.output_layout_kind.text_or(
-        "strided" if op.layout in {"", "contiguous", "strided"} else op.layout
+    layout_kind: op_enums.OperandLayoutKind = (
+        operands.output_layout_kind.value
+        if operands.output_layout_kind.present
+        else (
+            op.layout
+            if op.layout not in {"", "contiguous", "strided"} and op_enums.is_operand_layout_kind(op.layout)
+            else "strided"
+        )
     )
     layout_name = (declared_layout_name
                    or (declared_layout.format if declared_layout is not None else "")
@@ -656,7 +666,7 @@ def produced_values(op: OpSpec, *, materialized: bool | None = None) -> tuple[Lo
                 output=returned, role="scale", source=f"{op.op_id}:returns.{returned}",
                 materialized=secondary_materialized, contract="declared_scale_value"))
         else:
-            shape = logical
+            shape = storage
             if op.recipe in {"route_pack", "moe_init_routing_v3", "moe_init_routing"}:
                 if returned in {"inverse_indices", "expanded_row_idx"}:
                     shape = (math.prod(op.local_shape[:2]),)

@@ -37,7 +37,7 @@ def _checkpoint(tmp_path: Path) -> Path:
         "architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", "hidden_size": 4096,
         "intermediate_size": 12288, "num_hidden_layers": 2, "num_attention_heads": 32,
         "num_key_value_heads": 8, "head_dim": 128, "vocab_size": 151936,
-        "max_position_embeddings": 32768, "torch_dtype": "bfloat16",
+        "max_position_embeddings": 32768, "torch_dtype": "bfloat16", "qkv_bias": False,
     }), encoding="utf-8")
     return root
 
@@ -236,7 +236,8 @@ def test_vendor_report_reads_minimal_launch_sources(tmp_path, stack, source, sou
 @pytest.mark.parametrize("mode", ("simulation", "modeling"))
 def test_report_recorded_eager_only_applies_to_before(tmp_path, monkeypatch, capsys, mode):
     launcher = tmp_path / "launch.sh"
-    launcher.write_text("vllm serve Qwen/Qwen3-8B --tp 2 --enforce-eager", encoding="utf-8")
+    checkpoint = _checkpoint(tmp_path)
+    launcher.write_text(f"vllm serve {quote(str(checkpoint))} --tp 2 --enforce-eager", encoding="utf-8")
     evaluate = report.evaluate_origin
     runtimes = []
     coverage = []
@@ -252,7 +253,7 @@ def test_report_recorded_eager_only_applies_to_before(tmp_path, monkeypatch, cap
 
     monkeypatch.setattr(report, "evaluate_origin", capture_runtime)
     code = main((
-        "sim", "report", "--from-script", str(launcher), "--hardware", "a5", "--mode", mode,
+        "sim", "report", "--admission-mode", "uncertified_structural_probe", "--from-script", str(launcher), "--hardware", "a5", "--mode", mode,
         "--deployment-mode", "colocated", "--tp", "2", "--dp", "1", "--concurrency", "4",
         "--prompt-tokens", "128", "--output-tokens", "16", "--tpot-ms", "50", "--ttft-ms", "5000",
         "--stdout-only", "--json",
@@ -277,7 +278,7 @@ def test_report_active_sequences_and_zero_draft_are_independent_of_queue_cap(tmp
         encoding="utf-8",
     )
     assert main((
-        "sim", "report", "--from-script", str(script), "--hardware", "a5",
+        "sim", "report", "--admission-mode", "uncertified_structural_probe", "--from-script", str(script), "--hardware", "a5",
         "--deployment-mode", "colocated", "--dp", "1", "--tp", "1", "--concurrency", "4",
         "--prompt-tokens", "128", "--output-tokens", "16", "--tpot-ms", "50", "--mode", "simulation",
         "--spec-method", "eagle3", "--spec-tokens", "0", "--kv-cache-dtype", "bf16", "--stdout-only", "--json",

@@ -13,11 +13,17 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.contracts.abi_registry.vllm_ascend_csrc import (
+    PACKAGED_QUANT_LIGHTNING_INDEXER,
+    PACKAGED_QUANT_SPARSE_LIGHTNING_INDEXER,
+    SHARDED_QUANT_INDEXER_ABI,
+    SHARDED_QUANT_INDEXER_CANN_ALIAS,
+)
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import DTypeFlops, PortName, SymbolName
 from mindie_agent.sim.ir.leaf_linkage import StorageFormat
 from mindie_agent.sim.ir.leaf_specs import SparseIndexerKernelSpec
@@ -26,6 +32,7 @@ from mindie_agent.sim.ir.op_domain_contracts import (
     AttentionIndexGeometry,
     DeclarationSource,
     TensorGeometry,
+    TensorLayoutDeclaration,
 )
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpAttentionContract,
@@ -75,6 +82,9 @@ UPSTREAM_QLI_ABI = "VllmQuantLightningIndexer"
 UPSTREAM_QLI_ABIS = frozenset({UPSTREAM_QLI_ABI, "ascend_quant_lightning_indexer_v2", "npu_quant_lightning_indexer_v2"})
 
 
+_SHARDED_QUANT_ABIS = frozenset({SHARDED_QUANT_INDEXER_ABI, SHARDED_QUANT_INDEXER_CANN_ALIAS})
+
+
 QSA_ABI = cann_symbols.LightningIndexerQSA
 
 
@@ -93,12 +103,16 @@ DSL_QSLI_ABI = "tilelang_dsl.quant_sparse_lightning_indexer"
 MSA_ABIS = frozenset({MSA_ABI, MSA_V2_ABI})
 
 
-QUANT_ABIS = UPSTREAM_QLI_ABIS | {QLI_V2_ABI}
+_DENSE_V2_ABIS = frozenset({LIGHTNING_V2_ABI, cann_symbols.InnerLightningIndexerV2})
 
 
-SUPPORTED_ABIS = MSA_ABIS | QUANT_ABIS | {
-    LIGHTNING_ABI, LIGHTNING_V2_ABI, QSA_ABI, REGION_ABI, DSL_QSLI_ABI,
+QUANT_ABIS = UPSTREAM_QLI_ABIS | _SHARDED_QUANT_ABIS | {
+    QLI_V2_ABI, cann_symbols.InnerQuantLightningIndexer,
+    PACKAGED_QUANT_LIGHTNING_INDEXER,
 }
+
+
+SUPPORTED_ABIS = MSA_ABIS | QUANT_ABIS | _DENSE_V2_ABIS | {LIGHTNING_ABI, QSA_ABI, REGION_ABI, DSL_QSLI_ABI}
 
 
 _CACHE_DTYPES = frozenset({"bf16", "fp16", "fp8_e4m3", "int8", "mxfp4"})
@@ -167,6 +181,18 @@ def unsupported(code: str, message: str) -> UnmodeledCapabilityError:
     )
 
 
+def sparse_values_dtype(abi: str) -> Literal["bf16", "fp32"]:
+    """Return the score output of an ABI that exposes sparse_values."""
+    if abi in _DENSE_V2_ABIS | _SHARDED_QUANT_ABIS | {LIGHTNING_ABI}:
+        return "fp32"
+    if abi in UPSTREAM_QLI_ABIS | {
+        QLI_V2_ABI, PACKAGED_QUANT_LIGHTNING_INDEXER,
+        cann_symbols.QuantSparseLightningIndexer, PACKAGED_QUANT_SPARSE_LIGHTNING_INDEXER,
+    }:
+        return "bf16"
+    raise unsupported("sparse_values_abi", f"{abi!r} has no declared sparse_values output")
+
+
 @dataclass(frozen=True, slots=True)
 class SparseIndexerContract:
     query_tokens: int
@@ -226,7 +252,7 @@ class SparseIndexerContract:
     def effective_head_weight_dtype(self) -> str:
         if self.head_weight_dtype:
             return self.head_weight_dtype
-        if self.abi in {LIGHTNING_V2_ABI, QSA_ABI, REGION_ABI}:
+        if self.abi in _DENSE_V2_ABIS | {QSA_ABI, REGION_ABI}:
             return "fp32"
         if self.cache_dtype in {"bf16", "int8"}:
             return "bf16"
@@ -424,6 +450,8 @@ def validate_contract(contract: SparseIndexerContract) -> None:
         raise ModelingError("sparse_indexer_residual_tokens_must_fit_compress_ratio")
     if contract.abi not in SUPPORTED_ABIS:
         raise unsupported("abi", f"Unsupported sparse indexer ABI {contract.abi!r}")
+    if contract.return_values and not contract.fused_topk:
+        raise ModelingError("sparse_indexer_return_values_requires_fused_topk")
     if contract.cache_dtype not in _CACHE_DTYPES:
         raise unsupported("cache_dtype", f"Unsupported index cache dtype {contract.cache_dtype!r}")
     if contract.query_dtype and contract.query_dtype not in _CACHE_DTYPES:
@@ -455,7 +483,9 @@ def validate_contract(contract: SparseIndexerContract) -> None:
             raise ModelingError(f"sparse_indexer_non_pa_layout_mismatch:{contract.layout_query}!={contract.layout_key}")
         if contract.return_values and contract.layout_key == "PA_BSND":
             raise ModelingError("sparse_indexer_return_values_disallows_pa_bsnd")
-    if contract.abi in QUANT_ABIS | {LIGHTNING_V2_ABI} and contract.has_head_weights is not True:
+    if contract.return_values and contract.output_dtype != V1_OUTPUT_DTYPE:
+        raise ModelingError(f"sparse_indexer_return_values_requires_int32_indices:{contract.output_dtype}")
+    if contract.abi in QUANT_ABIS | _DENSE_V2_ABIS and contract.has_head_weights is not True:
         raise ModelingError(f"sparse_indexer_v2_requires_head_weights:{contract.abi}")
     if contract.abi == QSA_ABI and type(contract.has_head_weights) is not bool:
         raise ModelingError("sparse_indexer_invalid_has_head_weights")
@@ -483,7 +513,7 @@ def validate_contract(contract: SparseIndexerContract) -> None:
             )
 
 
-def _minimum_indexer_io(contract: SparseIndexerContract) -> tuple[float, float, float, float]:
+def _minimum_indexer_io(contract: SparseIndexerContract, value_item_bytes: int) -> tuple[float, float, float, float]:
     """Conservative physical (hbm, mte2, mte3, vector_ops) lower bound for L* soundness."""
     pairs = contract.useful_pairs
     if contract.request_spans:
@@ -539,7 +569,7 @@ def _minimum_indexer_io(contract: SparseIndexerContract) -> tuple[float, float, 
     k_bytes = float(k_rows) * float(contract.cache_row_bytes) if pairs else 0.0
     out_items = contract.topk_items if contract.fused_topk else contract.score_items
     out_heads = contract.msa_score_heads if contract.abi in MSA_ABIS else 1
-    out_elem = float(INT32_BYTES if contract.fused_topk else FP32_BYTES)
+    out_elem = (INT32_BYTES if contract.fused_topk else FP32_BYTES) + value_item_bytes
     out_bytes = float(contract.query_tokens * out_heads * out_items) * out_elem
     if contract.abi in MSA_ABIS:
         head_max = (contract.index_heads - contract.msa_score_heads) * pairs
@@ -576,9 +606,10 @@ def _kernel_spec(contract: SparseIndexerContract) -> SparseIndexerKernelSpec:
         is_sparse_count_over_2k=contract.is_sparse_count_over_2k, shared_prefix=contract.shared_prefix,
         causal=contract.causal, compress_ratio=contract.compress_ratio, residual_tokens=contract.residual_tokens,
         s2_splits=contract.s2_splits, s2_tile_size=contract.s2_tile_size, native_split_core=contract.native_split_core,
-        request_spans=contract.request_spans, query_dtype=contract.effective_query_dtype,
-        cache_dtype=contract.cache_dtype, head_weight_dtype=contract.effective_head_weight_dtype,
-        output_dtype=contract.output_dtype, layout_query=_index_layout(contract.layout_query, "TND"),
+        request_spans=contract.request_spans, query_dtype=parse_dtype_code(contract.effective_query_dtype),
+        cache_dtype=parse_dtype_code(contract.cache_dtype),
+        head_weight_dtype=parse_dtype_code(contract.effective_head_weight_dtype),
+        output_dtype=parse_dtype_code(contract.output_dtype), layout_query=_index_layout(contract.layout_query, "TND"),
         layout_key=_index_layout(contract.layout_key, "PA_BSND"),
         return_values=contract.return_values or contract.return_choice == MSA_RETURN_INDICES_VALUES,
         sparse_mode=Slot.of(contract.effective_sparse_mode), invalid_sentinel=contract.invalid_sentinel,
@@ -630,6 +661,7 @@ def make_op(
     ports = OpPortContract()
     quant = OpQuantContract()
     fusion = OpFusionContract()
+    value_item_bytes = 0
     if contract.abi == LIGHTNING_ABI:
         quant = OpQuantContract(
             query_dtype=Slot.of(DTypeCode(contract.effective_query_dtype)),
@@ -640,9 +672,8 @@ def make_op(
             attention, sparse_mode=Slot.of(contract.effective_sparse_mode),
             invalid_sentinel=Slot.of(contract.invalid_sentinel),
         )
-        returns = ("sparse_values",) if contract.return_values else ()
         ports = OpPortContract(
-            outputs=(PortName("sparse_indices"), *(PortName(name) for name in returns)),
+            outputs=(PortName("sparse_indices"),),
             layout_query=Slot.of(op_enums.parse_tensor_layout(contract.layout_query)) if contract.layout_query else EMPTY_SLOT,
             layout_key=Slot.of(op_enums.parse_tensor_layout(contract.layout_key)) if contract.layout_key else EMPTY_SLOT,
         )
@@ -661,11 +692,21 @@ def make_op(
                 PortName("key"), dtype=Slot.of(DTypeCode(contract.cache_dtype)),
                 shape=Slot.of((phys_pages, contract.page_size, 1, contract.index_dim)),
             ),))
-        if contract.return_values:
-            ports = replace(ports, tensor_outputs=(TensorGeometry(
-                PortName("sparse_values"), dtype=Slot.of(DTypeCode(contract.effective_query_dtype)),
-                shape=Slot.of(shape),
-            ),))
+    if contract.return_values:
+        value_dtype = sparse_values_dtype(contract.abi)
+        value_item_bytes = BF16_BYTES if value_dtype == "bf16" else FP32_BYTES
+        returns = ("sparse_values",)
+        ports = replace(
+            ports, outputs=(PortName("sparse_indices"), PortName("sparse_values")),
+            primary_output=Slot.of(PortName("sparse_indices")),
+            tensor_outputs=(
+                TensorGeometry(PortName("sparse_indices"), Slot.of(DTypeCode.INT32), Slot.of(shape)),
+                TensorGeometry(
+                    PortName("sparse_values"), Slot.of(DTypeCode(value_dtype)), Slot.of(shape),
+                    storage_bytes=Slot.of(contract.query_tokens * items * value_item_bytes),
+                ),
+            ),
+        )
     if contract.request_spans and len(contract.request_spans) == contract.batch_size:
         q_base, q_rem = divmod(contract.query_tokens, contract.batch_size)
         if all(q_i == q_base + (1 if i < q_rem else 0) for i, (q_i, _) in enumerate(contract.request_spans)):
@@ -673,11 +714,16 @@ def make_op(
     if contract.abi in MSA_ABIS:
         shape = (contract.msa_score_heads, *shape)
         padded_shape = shape if contract.fused_topk else (*shape[:-1], contract.msa_score_stride)
-        ports = replace(ports, output_shape=Slot.of(padded_shape))
+        msa_layout = TensorLayoutDeclaration(
+            shape=Slot.of(padded_shape),
+            storage_shape=Slot.of(padded_shape),
+        )
+        ports = replace(ports, output_layout=Slot.of(msa_layout))
         if contract.return_choice == MSA_RETURN_INDICES_VALUES:
             returns = ("values",)
             ports = replace(ports, tensor_outputs=(TensorGeometry(
                 PortName("values"), dtype=Slot.of(DTypeCode.FP32), shape=Slot.of(shape),
+                layout=Slot.of(msa_layout),
             ),))
     if source is not None:
         lowering = replace(lowering, native_source=Slot.of(DeclarationSource(
@@ -690,7 +736,7 @@ def make_op(
             top_k=Slot.of(contract.topk_items), key_block_size=Slot.of(contract.block_size),
             kv_lengths=tuple(kv for _, kv in contract.request_spans),
         )))
-    hbm_bytes, mte2_bytes, mte3_bytes, vector_ops = _minimum_indexer_io(contract)
+    hbm_bytes, mte2_bytes, mte3_bytes, vector_ops = _minimum_indexer_io(contract, value_item_bytes)
     return OpSpec(
         op_id=op_id, deps=deps, family="indexer", recipe=recipe or FAMILY,
         precision_abi=EMPTY_SLOT,

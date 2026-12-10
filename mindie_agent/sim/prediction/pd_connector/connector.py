@@ -28,7 +28,9 @@ from typing import TYPE_CHECKING, Literal, TypedDict
 
 from mindie_agent.sim.ir.bindings import FabricPortKey
 from mindie_agent.sim.ir.total_values import JsonNull, Slot
+from mindie_agent.sim.prediction.runtime.contracts import AllocationKey
 from mindie_agent.sim.prediction.runtime.engine_types import TaskSubmissionFields
+from mindie_agent.sim.prediction.runtime.ledger import Ledger
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.hardware import Link
 from mindie_agent.sim.schema.hardware_links import MessageFlow
@@ -40,6 +42,7 @@ from mindie_agent.sim.schema.json_wire import (
     plain_json_object,
     wire_mapping,
 )
+from mindie_agent.sim.schema.stack import PdKvTransferSpec
 
 from ..collectives.plans import _TopologyPlansMixin
 from ..collectives.transport import FabricTopologySpec, TransportPlan, chunk_size_at
@@ -344,7 +347,9 @@ class PDConnector:
     def __init__(
         self, raw: Mapping[str, JsonValue], *, nodes: Mapping[int, int] | None = None,
         rank_endpoints: _RankEndpoints = (),
+        transfer_spec: PdKvTransferSpec | None = None,
     ) -> None:
+        self.transfer_spec = transfer_spec
         explicit = "link" in raw
         declaration = dict(wire_mapping(raw["link"], "pd_connector_link_mapping_required") if explicit else raw)
         if not explicit:
@@ -395,6 +400,7 @@ class PDConnector:
         self._last_receive_capacity: dict[int, float] = {}
         self._last_receive_buffers: dict[int, str] = {}
         self._handoff_start_ms: dict[str, float] = {}
+        self._handoff_service_bound_ms: dict[str, float] = {}
 
     @staticmethod
     def _optional_positive(value: JsonValue | None, label: str) -> float | None:
@@ -666,6 +672,10 @@ class PDConnector:
         source_ready_by_rank: _RankReady, destination_ready_by_rank: _RankReady,
         release_events: _Releases | None = None,
         source_last_use_by_rank: _ReadyGroups | None = None,
+        source_ack_by_rank: _RankReady | None = None,
+        source_quiesced_by_rank: _RankReady | None = None,
+        source_policy_eligible_by_rank: _RankReady | None = None,
+        source_releases_out: dict[int, Event] | None = None,
         source_release_callbacks: _Callbacks | None = None,
         release_callbacks_by_rank: _Callbacks | None = None,
         flow_memory_work: Sequence[Mapping[str, float]] | None = None,
@@ -706,8 +716,6 @@ class PDConnector:
             max_physical_chunks=Slot.of(_MAX_PHYSICAL_CHUNKS))
         plan = self.topology.transport_plan(handoff.flows(), transport=transport)
         _validate_plan_chunks(plan)
-        self._ensure_engine_resources(engine, plan)
-
         source_last_use = {
             int(rank): ((val,) if isinstance(val, Event) else tuple(val))
             for rank, val in dict(source_last_use_by_rank or {}).items()
@@ -716,6 +724,41 @@ class PDConnector:
                             in dict(source_release_callbacks or {}).items()}
         release_callbacks = {int(rank): cb for rank, cb
                              in dict(release_callbacks_by_rank or {}).items()}
+        source_ranks = {item.source_rank for item in handoff.transfers}
+        spec = self.transfer_spec
+        acks, quiesced, eligibility = (
+            source_ack_by_rank or {}, source_quiesced_by_rank or {}, source_policy_eligible_by_rank or {},
+        )
+        policy = spec.release_policy if spec is not None else "transfer_complete"
+        if (acks.keys() & quiesced.keys() or (acks.keys() | quiesced.keys() | eligibility.keys()) - source_ranks
+                or (policy != "delayed_free" and quiesced)
+                or (policy == "transfer_complete" and acks)
+                or any(event is eligibility.get(rank) for rank, event in (*acks.items(), *quiesced.items()))):
+            raise ModelingError("pd_source_release_fences_invalid")
+        if policy == "delayed_free" and (
+            source_ranks - eligibility.keys() or source_ranks - (acks.keys() | quiesced.keys())
+        ):
+            raise ModelingError("pd_v1_delayed_free_requires_policy_and_protocol_fences")
+        if policy == "ack" and source_ack_by_rank is not None and source_ranks - acks.keys():
+            raise ModelingError("pd_source_ack_missing")
+        if any(event.runtime_uid != engine.uid for event in (
+            *sources.values(), *destinations.values(), *acks.values(), *quiesced.values(), *eligibility.values(),
+            *(event for events in source_last_use.values() for event in events),
+        )):
+            raise ModelingError("pd_source_release_foreign_event")
+        if flow_memory_work is not None and len(flow_memory_work) != len(plan.flows):
+            raise ModelingError("pd_flow_memory_work_shape")
+        self._ensure_engine_resources(engine, plan)
+        source_pool = spec.source_pool_id if spec is not None else "prefill"
+        domain = f"pd:{source_pool}"
+        bindings = handoff.source_ledger_bindings(domain, sources)
+        Ledger.ensure_domain(engine, domain)
+        result = Ledger.try_acquire(
+            engine, tuple(binding for rows in bindings.values() for binding in rows),
+            holder=handoff.request_id, at=sources[min(source_ranks)], exclusive_generations=True,
+        )
+        if not result.granted:
+            raise ModelingError(f"pd_source_reuse_before_free:{handoff.request_id}")
 
         rank_ready, reservations = self._reserve_handoff_receivers(
             engine, handoff, name, sources, destinations, per_rank_pools)
@@ -727,6 +770,7 @@ class PDConnector:
                 flow_index_by_destination[transfer.destination_rank].append(index)
                 hbm_flow_indices.add(index)
         chunk_handlers: dict[int, _ChunkArrival] = {}
+        first_service_ms: float | None = None
 
         def dispatch_chunk(fi: int, dest: int, useful: float, ev: Event) -> None:
             if fi in hbm_flow_indices:
@@ -735,7 +779,9 @@ class PDConnector:
                     handler(useful, float(ev.time if ev.time is not None else engine.now))
 
         def record_first_service(started: float | None) -> None:
+            nonlocal first_service_ms
             if started is not None:
+                first_service_ms = started if first_service_ms is None else min(first_service_ms, started)
                 previous = self._handoff_start_ms.get(handoff.request_id, started)
                 self._handoff_start_ms[handoff.request_id] = min(previous, started)
 
@@ -766,14 +812,31 @@ class PDConnector:
         for rank in sorted(source_flow_events):
             explicit = source_last_use.get(rank, ())
             callback = source_callbacks.get(rank)
+            flows = tuple(source_flow_events[rank])
+            safe = acks.get(rank) or quiesced.get(rank)
+            if safe is None and policy == "ack":
+                safe = engine.submit(
+                    f"{name}:source_ack:r{rank}", after=flows,
+                    metadata=TaskSubmissionFields({"boundary": "pd_source_ack", "source_rank": rank}),
+                )
+            fences = (sources[rank], *flows, *explicit)
+            fences += tuple(event for event in (safe, eligibility.get(rank)) if event is not None)
+            keys = tuple(binding.key for binding in bindings[rank])
+            for key in keys:
+                Ledger.release(engine, key, expected_generation=key.generation, after_all=fences)
 
-            def on_source_release(_event: Event, callback: Callable[[], None] | None = callback) -> None:
+            def on_source_release(
+                _event: Event, callback: Callable[[], None] | None = callback,
+                keys: tuple[AllocationKey, ...] = keys, fences: tuple[Event, ...] = fences,
+            ) -> None:
+                for key in keys:
+                    Ledger.release(engine, key, expected_generation=key.generation, after_all=fences)
                 if callback is not None:
                     callback()
 
             release = engine.submit(
                 f"{name}:source_last_use:r{rank}",
-                after=(sources[rank], *source_flow_events[rank], *explicit),
+                after=fences,
                 owner=f"request:{handoff.request_id}",
                 metadata=TaskSubmissionFields({"boundary": "pd_source_last_use_release",
                           "request_id": handoff.request_id,
@@ -781,8 +844,10 @@ class PDConnector:
                           "explicit_local_readers": len(explicit)}),
                 on_complete=on_source_release)
             source_release_events[rank] = release
+        if source_releases_out is not None:
+            source_releases_out.update(source_release_events)
         return self._finish_handoff(
-            engine, name, handoff, plan, completions, source_release_events)
+            engine, name, handoff, plan, completions, source_release_events, lambda: first_service_ms)
 
     def submit_layerwise(
         self, engine: Engine, name: str, layers: Sequence[PDLayerHandoff],
@@ -890,6 +955,7 @@ class PDConnector:
     def _finish_handoff(
         self, engine: Engine, name: str, handoff: PDHandoff, plan: TransportPlan,
         completions: Sequence[Event], source_release_events: Mapping[int, Event],
+        service_start: Callable[[], float | None],
     ) -> Event:
         self._engine = engine
         wire, transactions, chunks = _plan_wire_and_transactions(
@@ -906,9 +972,20 @@ class PDConnector:
         self._last_receive_buffers = dict(handoff.receive_buffer_ids)
         for rank, buffer_id in plan.receive_buffer_ids:
             self._buffer_ranks[buffer_id].add(int(rank))
+        service_bound_ms = plan.lower_bound()["service_ms"]
+        self._handoff_service_bound_ms[handoff.request_id] = service_bound_ms
+
+        def check_directed_cut(event: Event) -> None:
+            start = service_start()
+            if (start is None or event.time is None
+                    or start + service_bound_ms > event.time + max(
+                        _FLOAT_ABS_TOL, math.ulp(event.time) * chunks)):
+                raise ModelingError(f"pd_handoff_below_directed_cut:{handoff.request_id}")
+
         return engine.submit(
             name, after=completions,
             owner=f"request:{handoff.request_id}",
+            on_complete=check_directed_cut,
             metadata=TaskSubmissionFields({
                 "boundary": "pd_pool_connector_handoff",
                 "request_id": handoff.request_id,
@@ -1085,6 +1162,9 @@ class PDConnector:
     def handoff_start_ms(self, request_id: str) -> float | None:
         return self._handoff_start_ms.get(request_id)
 
+    def handoff_service_bound_ms(self, request_id: str) -> float | None:
+        return self._handoff_service_bound_ms.get(request_id)
+
     def summary(self) -> dict[str, _ConnectorValue]:
         result: dict[str, _ConnectorValue] = {
             "boundary": "pd_pool_connector", "endpoints": {"0": "prefill", "1": "decode"},
@@ -1107,6 +1187,10 @@ class PDConnector:
                 str(rank): value for rank, value in
                 sorted(self._last_receive_buffers.items())},
         }
+        if self.transfer_spec is not None:
+            result["protocol"] = self.transfer_spec.protocol
+            result["transport_path"] = self.transfer_spec.transport_path
+            result["source_release_policy"] = self.transfer_spec.release_policy
         if self._chunks or self._credit_waits:
             reserved = {
                 str(rank): value for rank, value in

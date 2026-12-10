@@ -32,6 +32,7 @@ from mindie_agent.contracts.abi_registry.symbols import CANN_CALL_NAMESPACE
 from mindie_agent.contracts.vocabulary import build_unmodeled_onboarding_hint
 from mindie_agent.sim.ir import ResolvedHardwareEnv
 from mindie_agent.sim.ir.bindings import PortName, ResolvedAbiCapability
+from mindie_agent.sim.ir.cache_abi import PAIRED_SFA_FLOAT_RECIPE
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -223,6 +224,7 @@ _FLASH_KV_LOOKAHEAD = 2
 _FLASH_MXFP4_MIN_UB_BYTES = 259_264
 _CANN_FLASH_L1_KV_SLOTS = 3
 _CANN_SPARSE_KV_WORKSPACE_SLOTS = 3
+_ARCH22_SFA_S2_TILE = 512
 _SPARSE_FLASH_L1_KV_SLOTS = 4
 
 
@@ -334,6 +336,8 @@ def _dtype(dtype: str) -> str:
 
 def _implementation(binding: ResolvedAbiCapability, soc_arch: str) -> str:
     abi = binding.implementation_id
+    if abi == PAIRED_SFA_FLOAT_RECIPE and binding.aclnn_symbol == cann_symbols.SparseFlashAttentionVllm:
+        return cann_symbols.SparseFlashAttentionVllm
     labels = (abi, binding.aclnn_symbol, binding.abi_id, *binding.device_kernel_expansion, *binding.active_feature_flags)
     for label in filter(None, labels):
         normalized = "".join(char for char in label.lower() if char.isalnum())
@@ -517,11 +521,14 @@ class _Work:
 
 
 def _measure(spec: AttentionKernelSpec, paged: PagedAttentionParams, mla: MlaParams, cache: _CacheRows,
-             abi: str, sector: int, precision: ComputePrecision, dispatch: Dispatch | None = None) -> _Work:
+             abi: str, sector: int, precision: ComputePrecision, dispatch: Dispatch | None = None,
+             *, arch35: bool = False) -> _Work:
     sparse_flash = abi in _SPARSE_FLASH
     stock_flash = abi in _DENSE_FLASH
     mixed = abi in _MIXED_SPARSE
     head_tile, key_tile = (64, 64) if sparse_flash else ((96, 112) if stock_flash else (64, 128))
+    if abi in FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS and not arch35:
+        key_tile = _ARCH22_SFA_S2_TILE
     if paged.s2_base_size and not (sparse_flash or stock_flash):
         key_tile = min(paged.s2_base_size, key_tile)
     qk_width = 512 if sparse_flash else mla.kv_lora_rank + mla.qk_rope_head_dim
@@ -603,6 +610,10 @@ def _measure(spec: AttentionKernelSpec, paged: PagedAttentionParams, mla: MlaPar
             if selections:
                 row_logical, row_aligned, row_hits = _selection_traffic(
                     selections[offset:offset + slots], width, sector, sparse_flash)
+            elif abi in FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS:
+                row_logical = count * width
+                row_aligned = count * align_up(width, sector)
+                row_hits = 0
             else:
                 row_hits = 0
                 stride = align_up(paged.page_size * width, lcm(cache.packed_page_alignment, width))
@@ -828,7 +839,7 @@ class PagedMlaPhysics:
         if abi == "paged_mla_attention" and paged.source_split_core and spec.phase == "decode" and spec.sequences:
             contexts = tuple(kv - q for q, kv in spec.sequences)
             dispatch = Dispatch.parse(source_dispatch(contexts, spec.num_q_heads, pairs), contexts, spec.num_q_heads)
-        work = _measure(spec, paged, mla, cache, abi, sector, precision, dispatch)
+        work = _measure(spec, paged, mla, cache, abi, sector, precision, dispatch, arch35=arch35)
         die = op.occurrence_key[2]
         heads = spec.query_tokens * spec.num_q_heads if work.qb_tiles else 0
         q_width = 512 if abi in _SPARSE_FLASH else mla.kv_lora_rank + mla.qk_rope_head_dim
@@ -890,8 +901,14 @@ class PagedMlaPhysics:
         owners = active_aivs if gather_pipe == "mte2_aiv" else active_aics
         copy_kind = "aiv" if gather_pipe == "mte2_aiv" else "aic"
         copy_rate = hw.primitive_band("P01_datacopy", f"mte2_{copy_kind}_hit_bytes_per_s_per_core")
-        if copy_rate.found and copy_rate.value:
-            caps += (PipeCapTerm(gather_pipe, copy_rate.value * len(owners) / 1_000, rate_scope="chip_total"),)
+        copy_bps = copy_rate.value_or(0.0) * len(owners)
+        if abi in FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS and work.gather_entries:
+            random_gather = hw.gather_cold_bw(cache.primary)
+            if random_gather.found:
+                gather_bps = random_gather.value * len(owners) / arch.aiv_count
+                copy_bps = min(copy_bps, gather_bps) if copy_bps else gather_bps
+        if copy_bps:
+            caps += (PipeCapTerm(gather_pipe, copy_bps / 1_000, rate_scope="chip_total"),)
         local_flash = abi in _SPARSE_FLASH | _DENSE_FLASH
         handoff_metric = "mode4_intra_block_ns" if local_flash else "mode2_paired_ns"
         paired_ns = hw.primitive_band("P13_crosscore_sync", handoff_metric).value_or(0.0)
@@ -933,7 +950,9 @@ class PagedMlaPhysics:
                           latency_ms=paired_ns / 1e6 if abi in _SPARSE_FLASH else handoff,
                           placement=vector_placement),
         )
-        if abi in _SPARSE_FLASH or (abi == "sparse_flash_mla" and arch35 and work.gather_entries):
+        if abi in _SPARSE_FLASH or (
+            arch35 and work.gather_entries and (abi == "sparse_flash_mla" or abi in FLOAT_SPARSE_ATTENTION_IMPLEMENTATIONS)
+        ):
             # The vector gather publishes a BF16/NZ tile to L1 (FlashMLA)
             # or a GM mailbox that Cube copies to L1 (CANN sparse MLA).
             payload = ceil(work.qk_l0b * dtype_bytes("bf16") / dtype_bytes(precision))
@@ -984,7 +1003,7 @@ class PagedMlaPhysics:
         write = total.hbm_write_bytes / (1e3 * arch.hbm_write_gbps)
         hbm = max(read + arch.hbm_rw_alpha * write, write + arch.hbm_rw_alpha * read)
         lineage = CaptureAndCalibrationLineage(
-            op.occurrence_key, op.source_logical_ids, op.family, abi, binding.aclnn_symbol, "MIX",
+            op.occurrence_key, op.source_logical_ids, op.family, binding.implementation_id, binding.aclnn_symbol, "MIX",
             op.capture_eligibility.value_or(CaptureEligibility(
                 True, op.capture_mode, "device_kernel" if op.capture_mode == "eager" else "aclgraph_replay")),
             TheoreticalLowerBound(compute, hbm, 0.0, l_star_us=max(compute, hbm)),
@@ -996,7 +1015,7 @@ class PagedMlaPhysics:
                  if local_flash and not partial and handoff_waves > 1 else
                  (TileWaveSpec(0, (0,), (WavePhaseSpec("paged_attention", stages, edges),), slots_depth=2),))
         return LeafExecutionProgram(
-            op.occurrence_key, op.family, abi, "periodic_waves", total, lineage, stream,
+            op.occurrence_key, op.family, binding.implementation_id, "periodic_waves", total, lineage, stream,
             emitted_ports=op.output_ports, tile_waves=waves, use_c11_wave_accel=True,
             memory_delta=MemoryFootprintDelta(
                 workspace_peak_bytes=0 if paged.atomic_split_decode else partial,

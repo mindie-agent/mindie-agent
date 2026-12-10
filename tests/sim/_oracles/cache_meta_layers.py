@@ -17,8 +17,9 @@
 [Side-Effect Policy] Side-effect-free; returns immutable ``RefLayer`` records.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any
 
 INDEX_INTERLEAVE = 128
 PLE_BF16_BYTES = 2
@@ -88,26 +89,67 @@ def config_profile(config: Mapping[str, Any], c: Mapping[str, Any]) -> str:
 @dataclass(frozen=True)
 class RefLayer:
     index: int
-    attention: str = "gqa"; ffn: str = "dense"; arch: str = "gqa"
-    heads: int = 0; kv_heads: int = 0; head_dim: int = 0; window: int = 0
-    compress_ratio: int = 0; q_lora: int = 0; kv_lora: int = 0
-    nope: int = 0; rope: int = 0; v_dim: int = 0
-    o_groups: int = 0; o_lora: int = 0; mla_gate: bool = False; variant: str = "none"
-    dense_i: int = 0; experts: int = 0; moe_i: int = 0; shared: int = 0
-    shared_i: int = 0; shared_gate: bool = False; latent: int = 0
-    qk_norm: bool = False; qgate: bool = False; gate_separate: bool = False
-    k_eq_v: bool = False; mhc: bool = False; hc_mult: int = 0; hc_lowrank: int = 0
+    attention: str = "gqa"
+    ffn: str = "dense"
+    arch: str = "gqa"
+    heads: int = 0
+    kv_heads: int = 0
+    head_dim: int = 0
+    window: int = 0
+    compress_ratio: int = 0
+    q_lora: int = 0
+    kv_lora: int = 0
+    nope: int = 0
+    rope: int = 0
+    v_dim: int = 0
+    o_groups: int = 0
+    o_lora: int = 0
+    mla_gate: bool = False
+    variant: str = "none"
+    dense_i: int = 0
+    experts: int = 0
+    moe_i: int = 0
+    shared: int = 0
+    shared_i: int = 0
+    shared_gate: bool = False
+    latent: int = 0
+    qk_norm: bool = False
+    qgate: bool = False
+    gate_separate: bool = False
+    k_eq_v: bool = False
+    mhc: bool = False
+    hc_mult: int = 0
+    hc_lowrank: int = 0
     hc_final_collapse: str = "learned"
-    residual: int = 0; indexer: bool = False; owns_index_k: bool = False
-    owns_topk: bool = False; index_shared: bool = False; index_query: bool = False
-    index_input: str = "hidden"; index_heads: int = 0; index_dim: int = 0
-    index_topk: int = 0; index_kpool: int = 1; compressor_width: int = 1
-    compressor_rows: int = 0; owns_kv: bool = True
-    lin_heads: int = 0; lin_dim: int = 0; lin_key_heads: int = 0
-    lin_key_dim: int = 0; lin_value_heads: int = 0
-    conv_k: int = 0; conv_width: int = 0; rec_state: int = 0; conv_state: int = 0
-    ssm_dtype: str = "fp32"; gate_rank: int = 0; gemma4: bool = False
-    engram: bool = False; cache_row: int = 0; router_copy: bool = False
+    residual: int = 0
+    indexer: bool = False
+    owns_index_k: bool = False
+    owns_topk: bool = False
+    index_shared: bool = False
+    index_query: bool = False
+    index_input: str = "hidden"
+    index_heads: int = 0
+    index_dim: int = 0
+    index_topk: int = 0
+    index_kpool: int = 1
+    compressor_width: int = 1
+    compressor_rows: int = 0
+    owns_kv: bool = True
+    lin_heads: int = 0
+    lin_dim: int = 0
+    lin_key_heads: int = 0
+    lin_key_dim: int = 0
+    lin_value_heads: int = 0
+    conv_k: int = 0
+    conv_width: int = 0
+    rec_state: int = 0
+    conv_state: int = 0
+    ssm_dtype: str = "fp32"
+    gate_rank: int = 0
+    gemma4: bool = False
+    engram: bool = False
+    cache_row: int = 0
+    router_copy: bool = False
     index_cp_shard: bool = False
     #: DeepSeek ``noaux_tc`` stores one FP32 correction bias per routed expert.
     router_bias: bool = False
@@ -411,6 +453,17 @@ def _qwen(c: Mapping[str, Any]) -> list[RefLayer]:
             **ffn_fields,
         ))
     return out
+
+
+def dedicated_qwen_cache_layers(config: Mapping[str, Any]) -> tuple[int, ...]:
+    """Return the per-layer slots of the non-PLE GQA-KPool and linear cache."""
+    text, _ = flatten_config(config)
+    if text.get("ple_layer_ids"):
+        return ()
+    layers = _qwen(text)
+    pooled = {layer.index for layer in layers if layer.attention == "gqa" and layer.index_kpool > 1}
+    linear = {layer.index for layer in layers if layer.attention == "gdn"}
+    return tuple(sorted(pooled | linear)) if pooled and linear else ()
 
 
 def _standard_qwen(c: Mapping[str, Any]) -> list[RefLayer]:

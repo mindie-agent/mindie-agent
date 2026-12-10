@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from typing import TypedDict, cast
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.ir.bindings import HOST_DRAM, SSD_NVME, StoragePoolId
 from mindie_agent.sim.prediction.offload.policy import (
@@ -29,12 +30,15 @@ from mindie_agent.sim.schema.case import Case
 from mindie_agent.sim.schema.hardware import Device
 from mindie_agent.sim.schema.json_wire import normalize_json_object
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 pytestmark = pytest.mark.tier0
 
 
 @pytest.fixture(scope="module")
 def tp2_case() -> Case:
     return api.compose_case("qwen3-8b", "a5", options={
+        "admission_mode": _PROBE,
         "layers": 1, "prompt_tokens": 32, "output_tokens": 2, "concurrency": 1,
         "tp": 2, "num_devices": 2,
     })
@@ -54,7 +58,7 @@ def test_service_bills_each_tp_die_on_every_kv_offload_hop(tp2_case: Case, tier:
     runtime = replace(tp2_case.runtime, metadata=(
         *tp2_case.runtime.metadata, ("offload", normalize_json_object(options)),
     ))
-    report = simulate_service(replace(tp2_case, runtime=runtime), event_limit=2048)
+    report = simulate_service(replace(tp2_case, runtime=runtime), admission_mode=_PROBE, event_limit=2048)
     assert report["status"] == "modeled"
     events = cast(Sequence[_TraceEvent], report["events"])
 

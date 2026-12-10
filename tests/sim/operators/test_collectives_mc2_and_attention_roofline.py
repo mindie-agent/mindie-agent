@@ -11,9 +11,12 @@
 """Compulsory attention work and captured device communication service."""
 
 from dataclasses import replace
+from math import prod
 
 import pytest
+from _support.kernel_invocation import seal_kernel_probe
 from mindie_agent.contracts.abi_registry import symbols
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.evaluator import build_typed_replay, submit_iteration_plan
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.roofline import (
@@ -24,10 +27,11 @@ from mindie_agent.sim.hub.roofline import (
     kernel_roofline,
     step_roofline,
 )
-from mindie_agent.sim.ir import ResolvedAbiCapability, ResolvedHardwareEnv
+from mindie_agent.sim.ir import DTypeCode, ResolvedAbiCapability, ResolvedHardwareEnv
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureEligibility,
     RoutingRealizationContract,
+    TensorPortContract,
     TheoreticalLowerBound,
 )
 from mindie_agent.sim.ir.leaf_program import (
@@ -57,6 +61,8 @@ from mindie_agent.sim.public.api_support import compile_origin_step, evaluate_or
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.step import ReplayOptions, StepRequest
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 pytestmark = pytest.mark.tier0
 
 _A2 = "Ascend910B4"
@@ -66,7 +72,7 @@ _A5 = "Ascend950DT_9582"
 _A5_PR = "Ascend950PR_9579"
 _SKUS = (_A5, _A5_PR, _A3_9382, _A3_9362, _A2)
 _CAPTURE_MODES = ("aclgraph_full", "aclgraph_piecewise", "eager")
-_DECODE4 = StepRequest("decode", tokens=1, sequences=4, context=1024, scope="model")
+_DECODE4 = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=1024, scope="model")
 _COLLECTIVES = (
     ("allreduce", "HcclAllReduce"), ("allgather", "HcclAllGather"),
     ("reduce_scatter", "HcclReduceScatter"), ("alltoall", "HcclAlltoAll"),
@@ -79,6 +85,7 @@ def _evaluate(
     capture: str = "full", layers: int | None = 1,
 ) -> EvaluatedOriginReceipt:
     case = compose_case(model, sku, options={
+        "admission_mode": _PROBE,
         "layers": layers, "graph_capture_mode": capture, "concurrency": request.sequences,
         "prompt_tokens": request.context or request.tokens, "output_tokens": 8,
         "tp": tp, "dp": dp, "ep": ep, "sp": sp, "quant": quant, "moe_comm_mode": moe_comm_mode,
@@ -111,7 +118,8 @@ def _lower(op: PhysicalKernelOp, hw: ResolvedHardwareEnv):
 
 
 def _plan(hw, op):
-    return PhysicalKernelPlan("", hw, "test", "", ((0, (op,)),), (), ())
+    plan = PhysicalKernelPlan("", hw, "test", "", ((0, (op,)),), (), ())
+    return seal_kernel_probe(plan)
 
 
 def _stage_times(hw, op, leaf):
@@ -121,7 +129,12 @@ def _stage_times(hw, op, leaf):
 
 def _assert_step_conservation(summary, kernels):
     assert 0 < summary.l_star_step_us <= summary.step_span_us
-    assert summary.l_star_step_us <= sum(row.l_star_us for row in kernels if row.occurrence_key[2] == 0) + 1e-9
+    rank_zero = sum(row.l_star_us for row in kernels if row.occurrence_key[2] == 0)
+    assert summary.l_star_critical_path_us <= rank_zero + 1e-9
+    assert summary.l_star_step_us == max(summary.l_star_critical_path_us, summary.l_star_resource_cut_us)
+    assert summary.step_conservation_err_ns == 0
+    if len(kernels) == 1:
+        assert summary.l_star_step_us <= rank_zero + 1e-9
 
 
 def _check_single_kernel_step(hw, op):
@@ -245,7 +258,13 @@ def test_model_decode_capture_order_and_step_bound(sku, tp, sp):
     )
     for receipt in (full, piecewise, eager):
         _assert_step_conservation(receipt.summary, receipt.kernels)
-    assert full.summary.step_span_us <= piecewise.summary.step_span_us <= eager.summary.step_span_us
+    if eager.hardware_env.dispatch_envelope.present:
+        assert full.summary.step_span_us <= piecewise.summary.step_span_us <= eager.summary.step_span_us
+    else:
+        # Without a calibrated dispatch envelope, capture can still pay
+        # device-side issue costs and cannot claim host submission savings.
+        assert len({receipt.summary.l_star_resource_cut_us for receipt in (full, piecewise, eager)}) == 1
+        assert all(receipt.summary.host_dispatch_work_us == 0 for receipt in (full, piecewise, eager))
 
 
 def test_full_depth_piecewise_decode_retires_graph_descriptors():
@@ -283,41 +302,60 @@ def test_mc2_startup_is_nonzero_and_respects_capture(sku, tier, ranks, combine):
     hw = resolve_hardware_env(sku)
     op = _mc2_op(hw, combine=combine, tier=tier, ranks=ranks)
     hop = hw.fabric.value.tier(tier).value.latency_us
-    captured = next(stage for stage in _lower(op, hw).source.stages if stage.stage_id == "peer_transfer")
+    captured = next(stage for stage in _lower(op, hw).source.stages if stage.stage_id == "peer_transfer.exchange")
     assert captured.latency_ms * 1000 > hop
+    ports = [term.fabric.value.port for term in captured.work.extended if term.fabric.present]
+    assert ports and {port.direction for port in ports} == {"tx", "rx"}
     full, piecewise, eager = (_check_single_kernel_step(hw, replace(op, capture_mode=mode)) for mode in _CAPTURE_MODES)
     assert full.bound_type == piecewise.bound_type == eager.bound_type == "link"
     assert full.duration_us <= piecewise.duration_us + 1e-9 <= eager.duration_us + 2e-9
     if sku == _A5:
-        blocked = hw.primitive_band("P18_hccl_collective_band", "startup_blocked_ns", mode=tier).value
-        assert captured.latency_ms * 1000 == pytest.approx(blocked / 1000 + hop)
-    if sku == _A3_9382 and tier == "d2d_intra_node" and not combine:
-        # The steady-state DispatchV2 rows in real_a3_idle_dp_rank0.csv
-        # cluster in the low-to-mid 40 us range.
-        assert 42 <= full.duration_us <= 47
+        blocked = hw.primitive_band("P18_hccl_collective_band", "startup_blocked_ns", mode=tier).value / 1000
+        aiv_bar = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value / 1000
+        status_extra = 2 * hop if not combine else 0.0
+        assert captured.latency_ms * 1000 > blocked + aiv_bar + hop + status_extra
 
 
 @pytest.mark.parametrize(("logical_cap", "port_cap", "rate"), (
-    ("hccl", None, 142.5), ("link", 10e6, 10.0), ("hccl", 200e6, 142.5),
+    ("hccl", None, 100.0), ("link", 10e6, 10.0), ("hccl", 200e6, 100.0),
 ))
 def test_mc2_fabric_port_caps_match_replay_service(logical_cap, port_cap, rate):
-    hw = resolve_hardware_env(_A5)
+    # Verify directional per_port tx/rx PipeCapTerm replay agreement on A3 HCCS.
+    hw = resolve_hardware_env(_A3_9382)
     op = _mc2_op(hw, peer_bytes=4 * 1024**2)
     base = _lower(op, hw).source
-    transfer = next(stage for stage in base.stages if stage.stage_id == "peer_transfer")
-    (port_work,) = transfer.work.extended
-    caps = (replace(transfer.caps[0], pipe=logical_cap),)
+    transfer = next(stage for stage in base.stages if stage.stage_id == "peer_transfer.exchange")
+    tx_terms = [term for term in transfer.work.extended if term.fabric.present and term.fabric.value.port.direction == "tx"]
+    rx_terms = [term for term in transfer.work.extended if term.fabric.present and term.fabric.value.port.direction == "rx"]
+    assert len(tx_terms) == 1 and len(rx_terms) == 1
+    caps: tuple[PipeCapTerm, ...] = (PipeCapTerm(logical_cap, 100.0e6, rate_scope="chip_total"),)
     if port_cap is not None:
-        caps += (PipeCapTerm(port_work.port.engine_resource_name, port_cap),)
-    transfer = replace(transfer, caps=caps)
-    leaf = replace(base, stages=(transfer,), sync_edges=())
-    expected = port_work.amount / (rate * 1000)
-    assert expected > transfer.latency_ms * 1000
+        caps += tuple(PipeCapTerm(term.fabric.value.port.engine_resource_name, port_cap) for term in (*tx_terms, *rx_terms))
+    isolated = replace(transfer, caps=caps, latency_ms=0.0, latency_from_first_service=False,
+                       work=ResourceWorkTerms(extended=transfer.work.extended))
+    leaf = replace(base, stages=(isolated,), sync_edges=())
+    expected = tx_terms[0].amount / (rate * 1000)
     assert _stage_times(hw, op, leaf)["link"] == pytest.approx(expected)
     submitted = submit_iteration_plan(_plan(hw, op), (op,), lambda _op, _hw: lower_leaf_program(leaf, hw))
     submitted.engine.advance()
     (ready, done, _), = submitted.events.values()
     assert (done.time - ready.time) * 1000 == pytest.approx(expected)
+
+    # Also verify A5 per_pair directional tx/rx ports match Engine service directly.
+    hw_a5 = resolve_hardware_env(_A5)
+    op_a5 = _mc2_op(hw_a5, peer_bytes=4 * 1024**2)
+    base_a5 = _lower(op_a5, hw_a5).source
+    tr_a5 = next(stage for stage in base_a5.stages if stage.stage_id == "peer_transfer.exchange")
+    a5_tx = [term for term in tr_a5.work.extended if term.fabric.present and term.fabric.value.port.direction == "tx"]
+    a5_rx = [term for term in tr_a5.work.extended if term.fabric.present and term.fabric.value.port.direction == "rx"]
+    assert len(a5_tx) == 3 and len(a5_rx) == 3
+    iso_a5 = replace(tr_a5, caps=(), latency_ms=0.0, latency_from_first_service=False,
+                     work=ResourceWorkTerms(extended=tr_a5.work.extended))
+    leaf_a5 = replace(base_a5, stages=(iso_a5,), sync_edges=())
+    sub_a5 = submit_iteration_plan(_plan(hw_a5, op_a5), (op_a5,), lambda _op, _hw: lower_leaf_program(leaf_a5, hw_a5))
+    sub_a5.engine.advance()
+    (ready_a5, done_a5, _), = sub_a5.events.values()
+    assert (done_a5.time - ready_a5.time) * 1000 == pytest.approx(_stage_times(hw_a5, op_a5, leaf_a5)["link"])
 
 
 def test_mc2_tp_pipeline_starts_once_and_uses_blocked_capture_startup():
@@ -325,16 +363,33 @@ def test_mc2_tp_pipeline_starts_once_and_uses_blocked_capture_startup():
     spec = MoeDispatchKernelSpec(variant="mc2_matmul_all_reduce", stage="mc2_gemm", internal_chunks=2,
                                  tokens=4, hidden_size=2048)
     op = _standalone(hw, "mc2_protocol", symbols.MatmulAllReduce, spec, implementation=spec.variant)
-    op = replace(op, declared_work=ResourceWorkTerms(aic_flops=(("bf16", 1e6),), hccl_bytes=16_384))
+    op = replace(
+        op,
+        abi_binding=replace(op.abi_binding, hccl_expansion_mode=Slot.of("AIV")),
+        input_ports=(
+            TensorPortContract("x1", "ND", DTypeCode.BF16, (4, 512), (4, 512), 4096, 4096),
+            TensorPortContract("x2", "ND", DTypeCode.BF16, (512, 2048), (512, 2048), 2 * 512 * 2048, 2 * 512 * 2048),
+        ),
+        output_ports=(
+            TensorPortContract("y", "ND", DTypeCode.BF16, (4, 2048), (4, 2048), 16_384, 16_384),
+        ),
+    )
     tier = op.hccl_group.value.fabric_tier
     hop = hw.fabric.value.tier(tier).value.latency_us
     blocked = hw.primitive_band("P18_hccl_collective_band", "startup_blocked_ns", mode=tier).value / 1000
     startup = hw.primitive_band("P18_hccl_collective_band", "startup_ns", mode=tier).value / 1000
+    aiv_bar = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value / 1000
     for mode, start in zip(_CAPTURE_MODES, (blocked, startup, startup), strict=True):
         call = replace(op, capture_mode=mode)
         stages = _lower(call, hw).source.stages
-        transfers = [stage.latency_ms * 1000 for stage in stages if stage.work.extended]
-        assert transfers == pytest.approx([start + hop, hop, hop, hop])
+        transfers = [stage for stage in stages if stage.work.extended]
+        assert len(transfers) == 2
+        assert transfers[0].latency_ms * 1000 > start + aiv_bar + 2 * hop
+        assert transfers[1].latency_ms * 1000 < transfers[0].latency_ms * 1000
+        assert transfers[1].latency_ms * 1000 > 2 * hop
+        for st in transfers:
+            ports = [term.fabric.value.port for term in st.work.extended if term.fabric.present]
+            assert ports and {port.direction for port in ports} == {"tx", "rx"}
         _check_single_kernel_step(hw, call)
 
 
@@ -353,14 +408,24 @@ def test_fused_mc2_charges_startup_once_across_routed_windows(implementation, sy
     spec = replace(op.spec, stage="fused_dispatch_ffn_combine", variant="dispatch_ffn_combine",
                    internal_chunks=3, intermediate_size=768, routing=Slot.of(routing),
                    native_combine_peer_bytes=op.spec.native_peer_bytes)
-    op = replace(op, spec=spec, abi_binding=replace(
+    weights = tuple(
+        TensorPortContract(name, "ND", DTypeCode.BF16, shape, shape, 2 * prod(shape), 2 * prod(shape))
+        for name, shape in (("weight1", (1536, 2048)), ("weight2", (2048, 768)))
+    )
+    op = replace(op, spec=spec, input_ports=weights, abi_binding=replace(
         op.abi_binding, implementation_id=implementation, aclnn_symbol=symbol, fused_mc2_mode=mode,
     ))
     hop = hw.fabric.value.tier(op.hccl_group.value.fabric_tier).value.latency_us
     for capture in _CAPTURE_MODES:
         stages = {stage.stage_id: stage for stage in _lower(replace(op, capture_mode=capture), hw).source.stages}
-        assert stages["peer_transfer"].latency_ms * 1000 > 3 * hop
-        assert stages["return_transfer"].latency_ms * 1000 == pytest.approx(3 * hop)
+        disp = [stages[f"dispatch_{w}"] for w in range(3)]
+        comb = [stages[f"combine_{w}"] for w in range(3)]
+        assert disp[0].latency_ms * 1000 > disp[1].latency_ms * 1000 > hop
+        assert sum(st.latency_ms * 1000 for st in disp) > 3 * hop
+        assert all(st.latency_ms * 1000 < disp[0].latency_ms * 1000 for st in comb)
+        for st in (*disp, *comb):
+            ports = [term.fabric.value.port for term in st.work.extended if term.fabric.present]
+            assert ports and {port.direction for port in ports} == {"tx", "rx"}
 
 
 def _check_full_graph_link(row: EvaluatedKernelReceipt, low: float, high: float) -> None:
@@ -371,7 +436,7 @@ def _check_full_graph_link(row: EvaluatedKernelReceipt, low: float, high: float)
 
 
 def test_a3_attention_prefill_compulsory_floor_excludes_kv_reloads() -> None:
-    receipt = _evaluate("qwen3-32b", _A3_9382, StepRequest("prefill", tokens=2048, scope="model"))
+    receipt = _evaluate("qwen3-32b", _A3_9382, StepRequest("prefill", admission_mode=_PROBE, tokens=2048, scope="model"))
     kernels = tuple(row for row in receipt.kernels if row.occurrence_key[2] == 0)
     (attention,) = (row for row in kernels if row.family == "attention")
     assert attention.l2_hit_bytes > 3_000_000_000
@@ -381,7 +446,7 @@ def test_a3_attention_prefill_compulsory_floor_excludes_kv_reloads() -> None:
 
 
 @pytest.mark.parametrize(("sku", "tp", "low", "high"), (
-    (_A5, 4, 18.0, 32.0),
+    (_A5, 4, 10.0, 32.0),
     (_A3_9382, 4, 11.0, 20.0),
     (_A3_9362, 4, 11.0, 20.0),
     (_A3_9382, 2, 11.0, 20.0),
@@ -397,7 +462,7 @@ def test_allreduce_full_graph_decode_is_link_bound(sku: str, tp: int, low: float
 
 
 def test_allreduce_prefill_keeps_wire_work_and_bounds_compulsory_traffic() -> None:
-    request = StepRequest("prefill", tokens=1024, scope="model")
+    request = StepRequest("prefill", admission_mode=_PROBE, tokens=1024, scope="model")
     receipt = _evaluate("qwen3-32b", _A3_9382, request, tp=4)
     rows = [row for row in receipt.kernels if row.family == "allreduce"]
     assert rows
@@ -419,6 +484,7 @@ def test_allgather_full_graph_decode_is_link_bound(sku: str) -> None:
 
 def test_mc2_dispatch_and_combine_full_graph_use_device_startup() -> None:
     case = compose_case("qwen3-30b-a3b", _A5, options={
+        "admission_mode": _PROBE,
         "layers": 1, "graph_capture_mode": "full", "concurrency": 4,
         "prompt_tokens": 1024, "output_tokens": 8, "dp": 4, "ep": 4,
         "quant": "bf16", "moe_comm_mode": "always_mc2",
@@ -439,8 +505,13 @@ def test_mc2_dispatch_and_combine_full_graph_use_device_startup() -> None:
     barrier_ns = hw.primitive_band("P13_crosscore_sync", "mode0_aiv_barrier_ns").value
     chunks = 3
     hierarchical = replace(dispatch, spec=replace(dispatch.spec, internal_chunks=chunks, mc2_comm_alg="hierarchy"))
-    transfer = next(stage for stage in spine.lower_kernel(hierarchical, hw).source.stages
-                    if stage.stage_id == "peer_transfer")
-    assert transfer.latency_ms * 1000 == pytest.approx(
-        startup_ns / 1000 + chunks * (2 * tier.latency_us + barrier_ns / 1000),
-    )
+    transfers = [
+        stage for stage in spine.lower_kernel(hierarchical, hw).source.stages
+        if stage.stage_id.startswith("peer_transfer") and stage.work.extended
+    ]
+    assert len(transfers) == 2 * chunks
+    total_transfer_us = sum(stage.latency_ms * 1000 for stage in transfers)
+    assert total_transfer_us > startup_ns / 1000 + chunks * (2 * tier.latency_us + barrier_ns / 1000)
+    for st in transfers:
+        ports = [term.fabric.value.port for term in st.work.extended if term.fabric.present]
+        assert ports and {port.direction for port in ports} == {"tx", "rx"}

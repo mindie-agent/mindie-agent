@@ -28,10 +28,15 @@ from mindie_agent.sim.catalog.weight_layer_terms import (
     dit_single_stream_terms,
 )
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import AxisName
 from mindie_agent.sim.ir.feature_plan import DiffusionFeatureConfig
-from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec
+from mindie_agent.sim.ir.leaf_specs import (
+    CollectiveKernelSpec,
+    DiffusionKernelSpec,
+    DiffusionNormRopeParams,
+    gelu_work,
+)
 from mindie_agent.sim.ir.op_contracts import (
     OpPortContract,
     OpQuantContract,
@@ -44,6 +49,7 @@ from mindie_agent.sim.ir.op_execution_contracts import (
     OpExecutionContract,
     OpFusionContract,
     OpLoweringContract,
+    OpPointwiseContract,
 )
 from mindie_agent.sim.ir.op_extended_contracts import (
     CollectiveExecutionDeclaration,
@@ -78,8 +84,6 @@ _SOFTMAX_OPS_PER_SCORE = 5
 _CFG_OPS_PER_EXTRA_BRANCH = 3
 _QK_NORM_OPS_PER_ELEMENT = 5
 _QKV_PLANES = len(_QKV_PORTS)
-_QK_ROTARY_OPS_PER_ELEMENT = 6
-_GELU_OPS_PER_ELEMENT = 8
 _DEPLOYMENT_OPTIONS = frozenset({
     "infer_steps", "dit_cache_method", "teacache_rel_l1_thresh", "teacache_warmup_steps",
     "teacache_rel_l1_distances", "sparse_attention_method", "sparse_attention_block_size",
@@ -419,7 +423,8 @@ class _Shard:
                 lowering=OpLoweringContract(abi_id=Slot.of(abi) if abi else EMPTY_SLOT),
                 transport=Slot.of(TransportExecutionDeclaration(collective=Slot.of(
                     CollectiveExecutionDeclaration(protocol=Slot.of(CollectiveKernelSpec(
-                        algorithm="ring" if axis == "ring" else "auto", payload_bytes=payload, dtype=self.dtype,
+                        algorithm="ring" if axis == "ring" else "auto", payload_bytes=payload,
+                        dtype=parse_dtype_code(self.dtype),
                     ))),
                 ))),
             ),
@@ -457,13 +462,17 @@ class _Shard:
     def vector(
         self, op_id: str, deps: tuple[str, ...], layer: int, shape: tuple[int, ...],
         ops_per_element: float, family: str, *, abi: str = "", read: float | None = None,
-        recipe: str | None = None,
+        recipe: str | None = None, activation: Literal["gelu", "none"] = "none",
     ) -> OpSpec:
         return vector_op(
             op_id=op_id, deps=deps, stage=0, layer=layer, requests=self.requests,
-            elements=prod(shape), ops_per_element=ops_per_element, dtype=self.dtype,
+            elements=prod(shape), ops_per_element=ops_per_element if activation == "none" else sum(gelu_work(1, activation)),
+            dtype=self.dtype,
             family=family, phase=PHASE, recipe=recipe or family, shape=Slot.of(shape), read_bytes_override=Slot.of(read) if read is not None else EMPTY_SLOT,
-            execution=OpExecutionContract(lowering=OpLoweringContract(abi_id=Slot.of(abi) if abi else EMPTY_SLOT)),
+            execution=OpExecutionContract(
+                lowering=OpLoweringContract(abi_id=Slot.of(abi) if abi else EMPTY_SLOT),
+                pointwise=OpPointwiseContract(activation=Slot.of("gelu") if activation == "gelu" else EMPTY_SLOT),
+            ),
         )
 
 
@@ -580,16 +589,21 @@ def _attention(
     plan = shard.plan
     rows = shard.batch * (image + text)
     heads, dim = shard.heads, shard.case.model.head_dim
+    norm_rope = DiffusionNormRopeParams(shard.batch, heads, dim, image, text, rope_axes=plan.rope_axes)
     rope = shard.vector(
-        prefix + ".qk_norm_rope", deps, layer, (2, rows, heads, dim), _QK_NORM_OPS_PER_ELEMENT, "rotary",
+        prefix + ".qk_norm_rope", deps, layer, (2, rows, heads, dim), _QK_NORM_OPS_PER_ELEMENT, "norm_rope_concat",
         abi="RmsNormRopeConcatFused",
         read=(_QKV_PLANES * rows * heads * dim + 4 * shard.batch * image * dim + 2 * dim) * shard.element_bytes,
     )
     rope = replace(
-        rope, execution=replace(rope.execution, attention=replace(
-            rope.execution.attention, rotated_tokens=Slot.of(image),
-        )),
-        vector_ops=rope.vector_ops + _QK_ROTARY_OPS_PER_ELEMENT * shard.batch * image * heads * dim,
+        rope, execution=replace(
+            rope.execution, attention=replace(rope.execution.attention, rotated_tokens=Slot.of(image)),
+            kernels=Slot.of(KernelExecutionDeclarations(diffusion=Slot.of(DiffusionKernelSpec(
+                variant="norm_rope_concat", dtype=parse_dtype_code(shard.dtype),
+                output_dtype=parse_dtype_code(shard.dtype), norm_rope=Slot.of(norm_rope),
+            )))),
+        ),
+        vector_ops=sum(norm_rope.arithmetic()),
         mte3_bytes=_QKV_PLANES * rows * heads * dim * shard.element_bytes,
         hbm_bytes=rope.mte2_bytes + _QKV_PLANES * rows * heads * dim * shard.element_bytes,
         semantics=Slot.of(RotaryPositionalSemantics(
@@ -706,7 +720,8 @@ def _dual_output(
         AuxiliaryModelSemantics("dit_adaln", modulation_dim=hidden),
     )
     fc1 = shard.linear(prefix, (ffn_norm.op_id,), layer, rows, fc1_weight)
-    gelu = shard.vector(prefix + ".gelu", (fc1[-1].op_id,), layer, (rows, inner), _GELU_OPS_PER_ELEMENT, "activation")
+    gelu = shard.vector(prefix + ".gelu", (fc1[-1].op_id,), layer, (rows, inner), 0,
+                        "activation", activation="gelu")
     fc2 = shard.linear(prefix, (gelu.op_id,), layer, rows, fc2_weight)
     final = _gate_residual(shard, prefix + ".ffn", (skip[-1].op_id,), fc2[-1], mod, layer, rows, _FFN_GATE_SLOT)
     return (*out, *skip, ffn_norm, *fc1, gelu, *fc2, *final)
@@ -761,7 +776,8 @@ def _single_block(
     mod, norm = _modulate(shard, prefix, ready, layer, rows, mod_weight)
     expand, = shard.linear(prefix, (norm.op_id,), layer, rows, expand_weight)
     attention = _attention(shard, prefix, (expand.op_id,), layer, image, text)
-    gelu = shard.vector(prefix + ".gelu", (expand.op_id,), layer, (rows, inner), _GELU_OPS_PER_ELEMENT, "activation")
+    gelu = shard.vector(prefix + ".gelu", (expand.op_id,), layer, (rows, inner), 0,
+                        "activation", activation="gelu")
     concat = shard.vector(prefix + ".concat", (attention[-1].op_id, gelu.op_id),
                           layer, (rows, local_hidden + inner), 0, "copy", recipe="qkv_concatenate")
     output = shard.linear(prefix, (concat.op_id,), layer, rows, output_weight)

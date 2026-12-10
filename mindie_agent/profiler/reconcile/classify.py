@@ -10,8 +10,6 @@
 
 """Shared kernel classification and interval primitives for reconciliation."""
 
-from bisect import bisect_left, bisect_right
-from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import replace
 from functools import lru_cache
@@ -20,6 +18,7 @@ from re import compile as re_compile
 from typing import Literal
 
 from mindie_agent.contracts.cann_op_taxonomy import (
+    classify_cann_broadcast,
     extract_cann_compound_api_stem,
     strip_cann_host_api_prefix,
 )
@@ -33,11 +32,22 @@ from mindie_agent.contracts.reconciliation import (
 from mindie_agent.contracts.reconciliation import (
     classify_observed_kernel_signature as _classify_contract_signature,
 )
-from mindie_agent.core.trace_structure import CATEGORICAL_SAMPLER_KERNELS
 from mindie_agent.profiler.sources.comm_normalize import (
     DEFAULT_HCCL_SHADOW_TOLERANCE_NS as DEFAULT_HCCL_SHADOW_TOLERANCE_NS,
 )
-from mindie_agent.profiler.sources.comm_normalize import parse_hccl_wrapper_identity
+from mindie_agent.profiler.sources.comm_normalize import (
+    FUSED_QKV_ROTARY_KERNELS as FUSED_QKV_ROTARY_KERNELS,
+)
+from mindie_agent.profiler.sources.comm_normalize import CommEventRole as CommEventRole
+from mindie_agent.profiler.sources.comm_normalize import capture_compute_family
+from mindie_agent.profiler.sources.comm_normalize import (
+    classify_comm_event_role as classify_comm_event_role,
+)
+from mindie_agent.profiler.sources.comm_normalize import hccl_wrapper_pairs as hccl_wrapper_pairs
+from mindie_agent.profiler.sources.comm_normalize import (
+    parse_hccl_wrapper_identity as parse_hccl_wrapper_identity,
+)
+from mindie_agent.profiler.sources.comm_normalize import pp_direction as pp_direction
 
 LOW_PIPE_UTILIZATION = 0.15
 SHORT_KERNEL_US = 6.0
@@ -50,30 +60,14 @@ _FLOAT_TEXT = re_compile(
     r"(?:[eE][+-]?\d(?:_?\d)*)?[^\S\x1c-\x1f]*"
 )
 
-FUSED_QKV_ROTARY_KERNELS = frozenset({
-    "split_qkv_rmsnorm_rope_kernel",
-    "split_qkv_rmsnorm_rope_simt_kernel",
-    "split_qkv_rmsnorm_mrope_kernel",
-})
 _MHC_PRE = frozenset({"hcpre", "hcpresinkhorn", "mhcpresinkhornpremix", "npu_hc_pre_v2", "hc_pre", "hc_pre_sinkhorn"})
 _MHC_POST = frozenset({"hcpost", "npu_hc_post", "hc_post"})
-_PP_DIRECTION = re_compile(
-    r"(?:hccl|hcom_?)(?P<direction>send|recv|receive)(?:_+(?:[0-9]+(?:_[0-9]+)*|[a-z0-9-]+_[0-9]+_[0-9]+)?)?_?",
-)
 _CAPTURE_FAMILIES: dict[str, ObservedKernelFamily] = {
     "fusedscattercopysparseflashattention": "attention",
     "fusedlightningindexermanage": "sparse_indexer",
     "scatterndupdatesk": "cache_store",
 }
 _RECONCILIATION_FAMILIES = frozenset({"mhc", "rotary", "sampling", *_CAPTURE_FAMILIES.values()})
-
-
-def pp_direction(*labels: str) -> Literal["send", "receive"] | None:
-    """Read point-to-point direction from a host symbol, type, or numbered HCCL name."""
-    for label in labels:
-        if match := _PP_DIRECTION.fullmatch(label.strip().casefold()):
-            return "send" if match["direction"] == "send" else "receive"
-    return None
 
 
 def mhc_stage(*labels: str) -> Literal["hc_pre", "hc_post"] | None:
@@ -89,15 +83,14 @@ def mhc_stage(*labels: str) -> Literal["hc_pre", "hc_post"] | None:
 
 @lru_cache(maxsize=4096)
 def classify_observed_kernel_signature(
-    name: str, kernel_type: str,
+    name: str, kernel_type: str, *, core: str = "",
 ) -> tuple[ObservedKernelFamily | Literal["mhc"], ReconciliationCollectiveKind | None]:
     """Refine the shared capture taxonomy using reconciliation's ABI families."""
+    if core and classify_cann_broadcast(name, kernel_type, core=core) == "HCCL_Comm":
+        return "collective", "broadcast"
     family, collective = _classify_contract_signature(name, kernel_type)
-    labels = {name.strip().casefold(), kernel_type.strip().casefold()}
-    if labels & FUSED_QKV_ROTARY_KERNELS:
-        return "rotary", None
-    if labels & CATEGORICAL_SAMPLER_KERNELS:
-        return "sampling", None
+    if capture_family := capture_compute_family(name, kernel_type):
+        return capture_family, None
     if family in {"elementwise", "unknown"} and mhc_stage(kernel_type, name):
         return "mhc", None
     if collective is None and family != "hccl_aicpu_schedule" and pp_direction(kernel_type, name):
@@ -115,14 +108,20 @@ def with_observed_signature(row: ObservedKernelRecord) -> ObservedKernelRecord:
     """Fill missing identity for captures constructed directly or before classified ingest."""
     if is_superkernel(row):
         return replace(row, family="super_kernel", collective_kind=None)
-    family, collective = classify_observed_kernel_signature(row.name, row.kernel_type)
+    family, collective = classify_observed_kernel_signature(row.name, row.kernel_type, core=row.core_type or "")
     if family == "hccl_aicpu_schedule":
         return replace(row, family=family, collective_kind=None, core_type="AICPU")
-    kind = row.collective_kind or collective
+    observed_family: str
+    if collective == "broadcast" or (
+        family == "elementwise" and classify_cann_broadcast(row.name, row.kernel_type) == "Copy_Layout"
+    ):
+        observed_family, kind = family, collective
+    else:
+        kind = row.collective_kind or collective
+        observed_family = family if family == "sdma" or (
+            row.family in {"elementwise", "norm", "unknown"} and family in _RECONCILIATION_FAMILIES
+        ) else row.family or family
     core = "HCCL" if kind is not None and row.name.casefold() == "aivkernel" else row.core_type
-    observed_family = family if family == "sdma" or (
-        row.family in {"elementwise", "norm", "unknown"} and family in _RECONCILIATION_FAMILIES
-    ) else row.family or family
     if (observed_family, kind, core) == (row.family, row.collective_kind, row.core_type):
         return row
     return replace(row, family=observed_family, collective_kind=kind, core_type=core)
@@ -199,61 +198,3 @@ def union_ns(intervals: Sequence[tuple[int, int]]) -> int:
             total += stop - (start if end is None else max(start, end))
             end = stop
     return total
-
-
-def hccl_wrapper_pairs(
-    rows: Sequence[ObservedKernelRecord], *, endpoint_tolerance_ns: int = DEFAULT_HCCL_SHADOW_TOLERANCE_NS,
-) -> tuple[dict[int, int], set[int]]:
-    """Match HCCL wrappers to unique AIV children by identity and endpoints.
-
-    A nonzero tolerance also allows kind inference and cross-stream matches.
-    """
-    wrappers: defaultdict[tuple[str, int, str, ReconciliationCollectiveKind], list[int]] = defaultdict(list)
-    children: defaultdict[tuple[str, int, str, ReconciliationCollectiveKind], list[int]] = defaultdict(list)
-    identities: dict[int, tuple[str, int | None]] = {}
-    for index, row in enumerate(rows):
-        name, kernel_type = row.name.casefold(), row.kernel_type.casefold()
-        is_child = name == "aivkernel" and (
-            kernel_type.startswith(("hcom", "hccl"))
-            or (kernel_type in {"", "n/a"} and row.collective_kind is not None)
-        )
-        is_wrapper = name.startswith("hcom") and "_aicpukernel" not in name
-        if not (is_child or is_wrapper):
-            continue
-        kind = row.collective_kind
-        if kind is None and endpoint_tolerance_ns:
-            _, kind = classify_observed_kernel_signature(row.name, row.kernel_type)
-        if kind is not None:
-            key = (row.capture_window_id, row.device_id, row.parent_edge_id, kind)
-            (children if is_child else wrappers)[key].append(index)
-            group, seq = parse_hccl_wrapper_identity(row.kernel_type if is_child else row.name)
-            identities[index] = (
-                row.hccl_group_name or group, row.hccl_op_seq if row.hccl_op_seq is not None else seq,
-            )
-    joined: dict[int, int] = {}
-    ambiguous: set[int] = set()
-    for key in wrappers.keys() & children.keys():
-        ordered = sorted((rows[index].start_ns, index) for index in children[key])
-        starts = [start for start, _ in ordered]
-        options = {}
-        for wrapper in wrappers[key]:
-            start, stop = rows[wrapper].interval_ns
-            direction = pp_direction(rows[wrapper].kernel_type, rows[wrapper].name)
-            left = bisect_left(starts, start - endpoint_tolerance_ns)
-            right = bisect_right(starts, start + endpoint_tolerance_ns)
-            group, seq = identities[wrapper]
-            options[wrapper] = [
-                child for _, child in ordered[left:right]
-                if abs(rows[child].interval_ns[1] - stop) <= endpoint_tolerance_ns
-                and (endpoint_tolerance_ns or rows[wrapper].stream_id in (-1, rows[child].stream_id))
-                and (direction is None or pp_direction(rows[child].kernel_type) in (None, direction))
-                and (not group or not identities[child][0] or identities[child][0] == group)
-                and (seq is None or identities[child][1] in (None, seq))
-            ]
-        uses = Counter(child for matches in options.values() for child in matches)
-        for wrapper, matches in options.items():
-            if len(matches) == 1 and uses[matches[0]] == 1:
-                joined[wrapper] = matches[0]
-            elif matches:
-                ambiguous.add(wrapper)
-    return joined, ambiguous

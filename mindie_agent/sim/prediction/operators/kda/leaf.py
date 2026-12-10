@@ -46,6 +46,7 @@ from mindie_agent.sim.ir.leaf_program import (
     WavePhaseSpec,
 )
 from mindie_agent.sim.ir.leaf_specs import (
+    KDA_DIAGONAL_TILE,
     KdaCallerAbi,
     KdaParams,
     RecurrentKernelSpec,
@@ -120,8 +121,7 @@ SOLVE_TRIL_ROW_OPS_MULT = 4  # solve_tril.py:221-236: neg-load, bcast+mul, reduc
 TRITON_SOLVE_SKIP_ROWS = 2  # solve_tril.py:221-236: range(block_start + 2, min(block_end, rows))
 INTER_PAIR_ALU_MULT = 7  # kda.py:736-746: 3*(sub+mul) + scale
 INTER_PAIR_EXP2_MULT = 3  # kda.py:736,739,743: 3 exp2 calls per (pair, i_k)
-INTRA_STEP_ALU_MULT = 7  # kda.py:861-865: sub, bcast, 3*mul, 2*where
-TRITON_DIAG_BLOCK = 16
+TRITON_DIAG_BLOCK = KDA_DIAGONAL_TILE
 TRITON_INV_MERGE_DOTS = 16  # solve_tril.py:255-287: 16 IEEE FP32 16x16x16 dots
 KDA_INTER = "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_inter"
 KDA_INTRA = "chunk_kda_scaled_dot_kkt_fwd_kernel_intra_sub_intra"
@@ -203,6 +203,7 @@ class _ChunkGeometry:
                 dots=(TritonDot(bc, bc, STATE_PANEL_BK, "fp32", 2 * pairs * self.key_panels),),
             )
         scores = _rows(rows, rows * FP32_BYTES, score_stride, masked=rows < bc)
+        vector_ops, sfu_ops, reduction_ops = p.intra_score_work(rows)
         return TritonProgramWork(
             reads=(
                 self.read("q", _rows(rows, p.dk * 2, p.key_heads * p.dk * 2)),
@@ -211,8 +212,7 @@ class _ChunkGeometry:
                 self.read("beta", _rows(rows, beta_bytes, p.heads * beta_bytes)),
             ),
             writes=(self.write("a", scores), self.write("aqk", scores)),
-            vector_ops=(1 + rows * INTRA_STEP_ALU_MULT) * bc * bk,
-            sfu_ops=rows * bc * bk, reduction_ops=2 * rows * bc * bk,
+            vector_ops=vector_ops, sfu_ops=sfu_ops, reduction_ops=reduction_ops,
             ub_working_bytes=bc * bk * FP32_BYTES,
         )
 
@@ -472,6 +472,14 @@ def build_triton_kda_leaf(op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> Leaf
         dtype = "fp16"
     geometry = _ChunkGeometry(p, dtype, int(dtype_bytes(spec.state_dtype)), op.input_ports, op.output_ports)
     groups = _chunk_launches(geometry, spec, kernel, aiv_count, publish=p.inplace_final_state)
+    if spec.fused_qk_l2norm_ops and groups:
+        owners = min(aiv_count, spec.fused_qk_l2norm_ops)
+        per_owner, tail = divmod(spec.fused_qk_l2norm_ops, owners)
+        normalize = tuple(
+            _LaunchGroup((TritonProgramSpec(kernel, count, TritonProgramWork(vector_ops=ops)),))
+            for count, ops in ((owners - tail, per_owner), (tail, per_owner + 1)) if count
+        )
+        groups = (*normalize, *groups)
     return _build_launch_groups(groups, hw, op, implementation=kernel)
 
 
@@ -814,7 +822,7 @@ def _native_chunk_stages(
     inverse_setup = aic_depth * heads_per_task * (
         merge_products * (fix + 2 * load_setup) + pair_sync)
     prepare: tuple[LeafStageSpec, ...] = (
-        LeafStageSpec("prepare_launch", latency_ms=issue, keep_empty=True),
+        LeafStageSpec("prepare_launch", latency_ms=issue, keep_empty=True, stage_role="launch"),
         LeafStageSpec("gate_prefix", _work(read=head_tokens * d * _BYTES[p.gate_dtype] + gate_read,
                                            write=gate_bytes, vector=gk_ops)),
         LeafStageSpec("gate_score_operands", replace(_work(read=2 * panel + gate_bytes, write=2 * panel,
@@ -851,7 +859,7 @@ def _native_chunk_stages(
                      for length, seed, slot in zip(spec.lengths, init, slots, strict=True) if length)
     tasks = len(requests) * p.heads
     waves = [TileWaveSpec(0, (0,), (WavePhaseSpec(
-        "state_launch", (LeafStageSpec("state_launch", latency_ms=issue + barrier, keep_empty=True),),
+        "state_launch", (LeafStageSpec("state_launch", latency_ms=issue + barrier, keep_empty=True, stage_role="launch"),),
     ),), slots_depth=1)]
 
     def stage(
@@ -975,7 +983,7 @@ def _native_chunk_stages(
             waves.append(TileWaveSpec(len(waves), owners[:1], phases, slots_depth=1, wave_repeats=end - previous))
             previous = end
     finalize = (
-        LeafStageSpec("finalize_launch", latency_ms=issue, keep_empty=True),
+        LeafStageSpec("finalize_launch", latency_ms=issue, keep_empty=True, stage_role="launch"),
         LeafStageSpec("finalize_output", (fin_work := replace(_work(
             read=2 * panel + score_bytes + head_chunks * h_snapshot,
             write=panel, cube=2 * (head_tokens * d * d + sum(count * rows**2 * d for rows, count in chunks.items())),

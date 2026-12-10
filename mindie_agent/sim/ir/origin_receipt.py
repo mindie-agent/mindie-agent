@@ -20,15 +20,28 @@ from typing import Generic, Literal, TypeVar
 
 from mindie_agent.contracts.abi_invocation import AbiInvocationSpec
 from mindie_agent.contracts.ir.types import AccuracyTier, DeploymentRole
+from mindie_agent.contracts.stage_e_admission import (
+    FiveTupleKey,
+    ProvenanceTier,
+    SimulationAdmissionMode,
+)
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
 from mindie_agent.sim.ir.total_values import JsonObject
 
-from .bindings import FabricTier, OccurrenceKey, ResolvedHardwareEnv, cached_canonical_sha256
+from .bindings import (
+    FabricTier,
+    OccurrenceKey,
+    ResolvedHardwareEnv,
+    _validate_admission_commitment,
+    cached_canonical_sha256,
+)
 from .feature_plan import CaptureSegmentKey, FeatureExecutionReceipt
 from .leaf_linkage import CaptureAndCalibrationLineage, CaptureMode
 from .leaf_program import ResourceWorkTerms
 from .memory_ledger import RankKVPageLease, ResidentMemoryLedger
+from .op_enums import KernelFamily
 from .pipeline_schedule import KernelMicroarchTelemetry, KernelPipelineSchedule
+from .subgraph_conservation import SubgraphConservationReceipt
 from .total_values import EMPTY_SLOT, IntMetric, Metric, ScalarMetric, Slot, metric_v1_value
 
 _IterationPlan = TypeVar("_IterationPlan", covariant=True)
@@ -46,7 +59,7 @@ BoundType = Literal[
 class _EvaluatedKernelReceiptFields:
     occurrence_key: OccurrenceKey
     aclnn_symbol: str
-    family: str
+    family: KernelFamily
     stream_id: int
     core_type: Literal["AIC", "AIV", "MIX", "HCCL", "AICPU", "LAUNCH"]
     start_us: float
@@ -102,7 +115,7 @@ class EvaluatedKernelReceipt(_EvaluatedKernelReceiptFields):
         self,
         occurrence_key: OccurrenceKey,
         aclnn_symbol: str,
-        family: str,
+        family: KernelFamily,
         stream_id: int,
         core_type: Literal['AIC', 'AIV', 'MIX', 'HCCL', 'AICPU', 'LAUNCH'],
         start_us: float,
@@ -403,6 +416,66 @@ class PerDieSummaryMetrics:
         }
 
 @dataclass(frozen=True, slots=True)
+class ObsWallTiming:
+    """The step wall and its contained forward span on one integer-ns clock."""
+
+    s_ns: int
+    a_ns: int
+    b_ns: int
+    w_ns: int
+    host_dispatch_work_exposed_ns: int
+    stars_uncovered_issue_ns: int
+    stream_sync_edges_ns: int
+    d2h_barriers_ns: int
+    uncovered_gap_ns: int
+    host_dispatch_work_ns: int
+    stars_issue_service_ns: int
+    stream_sync_service_ns: int
+    d2h_barrier_service_ns: int
+
+    def __post_init__(self) -> None:
+        exposed = (self.host_dispatch_work_exposed_ns, self.stars_uncovered_issue_ns,
+                   self.stream_sync_edges_ns, self.d2h_barriers_ns)
+        service = (self.host_dispatch_work_ns, self.stars_issue_service_ns,
+                   self.stream_sync_service_ns, self.d2h_barrier_service_ns)
+        if any(type(value) is not int for value in (
+            self.s_ns, self.a_ns, self.b_ns, self.w_ns, self.uncovered_gap_ns, *exposed, *service
+        )):
+            raise ValueError("obs_wall_requires_integer_ns")
+        if not 0 <= self.s_ns <= self.a_ns <= self.b_ns <= self.w_ns:
+            raise ValueError("obs_wall_forward_outside_wall")
+        if (min(self.uncovered_gap_ns, *exposed) < 0
+                or sum(exposed) + self.uncovered_gap_ns != self.wall_ns - self.forward_ns
+                or any(part > total for part, total in zip(exposed, service, strict=True))):
+            raise ValueError("obs_wall_complement_does_not_conserve_span")
+
+    @property
+    def wall_ns(self) -> int:
+        return self.w_ns - self.s_ns
+
+    @property
+    def forward_ns(self) -> int:
+        return self.b_ns - self.a_ns
+
+    def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            "s_ns": encode(self.s_ns), "a_ns": encode(self.a_ns),
+            "b_ns": encode(self.b_ns), "w_ns": encode(self.w_ns),
+            "host_dispatch_work_exposed_ns": encode(self.host_dispatch_work_exposed_ns),
+            "stars_uncovered_issue_ns": encode(self.stars_uncovered_issue_ns),
+            "stream_sync_edges_ns": encode(self.stream_sync_edges_ns),
+            "d2h_barriers_ns": encode(self.d2h_barriers_ns),
+            "uncovered_gap_ns": encode(self.uncovered_gap_ns),
+            "host_dispatch_work_ns": encode(self.host_dispatch_work_ns),
+            "stars_issue_service_ns": encode(self.stars_issue_service_ns),
+            "stream_sync_service_ns": encode(self.stream_sync_service_ns),
+            "d2h_barrier_service_ns": encode(self.d2h_barrier_service_ns),
+        }
+
+    wire_fields = canonical_fields
+
+
+@dataclass(frozen=True, slots=True)
 class StepSummaryMetrics:
     step_span_us: float
     l_star_step_us: float
@@ -452,6 +525,7 @@ class StepSummaryMetrics:
     python_continuation_count: int = 0
     native_disabled_reasons: tuple[str, ...] = ()
     rebalance_step_spike_ms: float = 0.0
+    obs_wall: Slot[ObsWallTiming] = EMPTY_SLOT
 
     def __post_init__(self) -> None:
         values = (
@@ -507,6 +581,7 @@ class StepSummaryMetrics:
             "mfu": encode(self.mfu),
             "native_disabled_reasons": encode(self.native_disabled_reasons),
             "native_op_count": encode(self.native_op_count),
+            "obs_wall": encode(self.obs_wall),
             "overlap_efficiency": encode(self.overlap_efficiency),
             "peak_die_mbu": encode(self.peak_die_mbu),
             "peak_die_mfu": encode(self.peak_die_mfu),
@@ -568,6 +643,17 @@ class EvaluatedOriginReceipt:
     non_kernel_ledger: Slot[NonKernelRecordLedger] = Slot()
     accuracy_verdict: Slot[AccuracyGateVerdict] = Slot()
     schema_version: Literal["sim.origin_receipt/1"] = field(init=False, default="sim.origin_receipt/1")
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+    provenance_tier: ProvenanceTier = ProvenanceTier.UNCERTIFIED_STRUCTURAL_PROBE
+    five_tuple_key: Slot[FiveTupleKey] = EMPTY_SLOT
+    scope_sha256: str = ""
+    ledger_sha256: str = ""
+    subgraph_conservation: Slot[SubgraphConservationReceipt] = EMPTY_SLOT
+
+    def __post_init__(self) -> None:
+        _validate_admission_commitment(
+            self.admission_mode, self.provenance_tier, self.five_tuple_key, self.scope_sha256, self.ledger_sha256,
+        )
 
     @property
     def receipt_sha256(self) -> str:
@@ -591,6 +677,12 @@ class EvaluatedOriginReceipt:
             "stream_sync_edges": encode(self.stream_sync_edges),
             "summary": encode(self.summary),
             "workload_binding_sha256": encode(self.workload_binding_sha256),
+            "admission_mode": encode(self.admission_mode),
+            "provenance_tier": encode(self.provenance_tier),
+            "five_tuple_key": encode(self.five_tuple_key),
+            "scope_sha256": encode(self.scope_sha256),
+            "ledger_sha256": encode(self.ledger_sha256),
+            "subgraph_conservation": encode(self.subgraph_conservation),
         }
 
 

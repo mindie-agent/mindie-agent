@@ -30,7 +30,13 @@ from collections.abc import Callable, Mapping
 from functools import cache
 from pathlib import Path
 
-from mindie_agent.sim.catalog.expert_slots import resolve_moe_route_policy
+from mindie_agent.sim.catalog.expert_slots import (
+    NGP18_REASON,
+    a5_w8a8_dynamic_level3,
+    megamoe_routed_geometry_supported,
+    resolve_moe_route_policy,
+)
+from mindie_agent.sim.catalog.npu_checkpoints import declared_kv_quant_tag
 from mindie_agent.sim.feature_mechanisms import (
     STACK_MANIFEST_SCHEMA as MANIFEST_SCHEMA,
 )
@@ -68,6 +74,7 @@ from mindie_agent.sim.schema.json_wire import (
     wire_integer,
 )
 from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.overrides import Override
 from mindie_agent.sim.schema.parallel import ParallelSpec
 from mindie_agent.sim.schema.stack import (
     CAPTURE_MODE_TO_RUNTIME,
@@ -79,7 +86,6 @@ from mindie_agent.sim.schema.stack import (
     StackTrack,
 )
 
-from ..protocol import stack_integer
 from .checkpoint_registry import (
     DEFAULT_CHECKPOINTS_BY_MODEL_HW,
     lookup_default_checkpoint_repo,
@@ -309,31 +315,19 @@ def resolve_fused_mc2_and_mso(
     dispositions: list[tuple[str, str, str]] = []
     has_moe = bool(model.num_experts > 0 or any(p.ffn == "moe" for p in model.layer_plans))
     has_shared = bool(model.num_shared_experts > 0 or any(p.num_shared_experts > 0 for p in model.layer_plans))
-    has_gated_shared = any(
-        p.ffn == "moe" and p.shared_expert_gate
-        for p in model.layer_plans
-    )
     eff_mc2 = FUSED_MC2_DISABLED
     if requested_fused_mc2.present:
         lvl = requested_fused_mc2.value
+        if model.quant.present and a5_w8a8_dynamic_level3(hw, lvl, model.quant.value.name):
+            raise ModelingError(NGP18_REASON)
         if not has_moe and lvl > FUSED_MC2_DISABLED:
             dispositions.append(("enable_fused_mc2", "rejected", "dense_model_has_no_moe_mc2"))
         elif parallel.ep <= 1 and lvl > FUSED_MC2_DISABLED:
             dispositions.append(("enable_fused_mc2", "downgraded", "mc2_requires_ep_gt_1"))
-        elif lvl == FUSED_MC2_DISPATCH_FFN_COMBINE and hw != "a3":
-            dispositions.append(("enable_fused_mc2", "rejected", f"level_1_dispatch_ffn_combine_a3_only:hw={hw}"))
-        elif lvl == FUSED_MC2_MEGAMOE_ROUTED and hw not in {"a3", "a5"}:
-            dispositions.append(("enable_fused_mc2", "rejected", f"level_2_megamoe_requires_a3_or_a5:hw={hw}"))
-        elif lvl == FUSED_MC2_MEGAMOE_SHARED and hw != "a5":
-            dispositions.append(("enable_fused_mc2", "downgraded", f"level_3_megamoe_shared_a5_only:hw={hw}"))
-            if hw == "a3" and has_moe and parallel.ep > 1:
-                eff_mc2 = FUSED_MC2_MEGAMOE_ROUTED
-        elif lvl == FUSED_MC2_MEGAMOE_SHARED and not has_shared:
-            eff_mc2 = FUSED_MC2_MEGAMOE_ROUTED
-            dispositions.append(("enable_fused_mc2", "downgraded", "level_3_downgraded_no_shared_experts"))
-        elif lvl == FUSED_MC2_MEGAMOE_SHARED and has_gated_shared:
-            eff_mc2 = FUSED_MC2_MEGAMOE_ROUTED
-            dispositions.append(("enable_fused_mc2", "downgraded", "level_3_downgraded_gated_shared_expert"))
+        elif FUSED_MC2_DISABLED < lvl <= FUSED_MC2_MEGAMOE_SHARED and hw not in {"a3", "a5"}:
+            dispositions.append(("enable_fused_mc2", "rejected", f"fused_mc2_requires_a3_or_a5:hw={hw}:level={lvl}"))
+        elif lvl in {FUSED_MC2_MEGAMOE_ROUTED, FUSED_MC2_MEGAMOE_SHARED} and not megamoe_routed_geometry_supported(model, parallel.ep):
+            dispositions.append(("enable_fused_mc2", "rejected", "MX-05:fused_mc2_arch_mode_or_geometry"))
         elif FUSED_MC2_DISABLED <= lvl <= FUSED_MC2_MEGAMOE_SHARED:
             eff_mc2 = lvl
             dispositions.append(("enable_fused_mc2", "accepted", f"arch={hw}:level={lvl}"))
@@ -354,6 +348,25 @@ def resolve_fused_mc2_and_mso(
     elif eff_mso:
         dispositions.append(("multistream_overlap_shared_expert", "accepted", "aux_stream_shared_expert_overlap"))
     return eff_mc2, eff_mso, tuple(dispositions)
+
+
+C8_KV_TAGS = frozenset({"int8", "c8", "kv_c8", "int8_dynamic", "int8_sym", "faquant", "fakquant"})
+
+
+def gqa_c8_quantization(model: ModelSpec, kv_dtype: str, *, explicit: bool) -> bool:
+    """Resolve the effective C8 flag for GQA caches before transfer admission."""
+    dtype = kv_dtype.strip().lower()
+    if explicit and dtype and dtype not in {"auto", "none"}:
+        return dtype in C8_KV_TAGS and (
+            model.attention == "gqa" or any(layer.attention == "gqa" for layer in model.layer_plans)
+        )
+    quant = model.quant.value if model.quant.present else None
+    fallback = dtype if dtype and dtype not in {"auto", "none"} else quant.kv_dtype if quant else model.kv_dtype
+    gqa_layers = (layer for layer in model.layer_plans if layer.attention == "gqa")
+    return any(
+        ((declared_kv_quant_tag(quant, layer) if quant else "") or fallback).lower() in C8_KV_TAGS
+        for layer in gqa_layers
+    ) or (not model.layer_plans and model.attention == "gqa" and fallback.lower() in C8_KV_TAGS)
 
 
 def simulation_config(
@@ -525,28 +538,45 @@ def sync_moe_route_on_runtime(
     previous_requested = previous.get("requested_enable_fused_mc2", JsonNull.NULL)
     if is_wire_null(requested) and not is_wire_null(previous_requested):
         requested = previous_requested
-    requested_mso = any(
-        value and not is_wire_null(value)
+    mso_field = "multistream_overlap_shared_expert"
+    runtime_mso = runtime_dict.get(mso_field)
+    property_mso = properties.get(mso_field)
+    requested_mso: Override[bool] = next((
+        Override.of(value)
         for value in (
-            runtime_dict.get("multistream_overlap_shared_expert", JsonNull.NULL),
-            properties.get("multistream_overlap_shared_expert", JsonNull.NULL),
+            runtime_mso,
+            property_mso,
             previous.get("requested_multistream_overlap_shared_expert", JsonNull.NULL),
         )
-    )
+        if isinstance(value, bool)
+    ), Override())
     shared_dp = properties.get("enable_shared_expert_dp", False)
     if isinstance(requested, bool):
         raise ModelingError(f"invalid_enable_fused_mc2:{requested!r}")
+    level = EMPTY_SLOT if is_wire_null(requested) else Slot.of(wire_integer(requested, "invalid_enable_fused_mc2"))
+    route_arch = normalize_hw_family(arch)
+    corrected_mode = level.present and (route_arch, level.value) == ("a5", FUSED_MC2_DISPATCH_FFN_COMBINE)
+    rejected_mode = False
+    if corrected_mode:
+        axes = _runtime_record(runtime_dict["parallel"], "runtime parallel") if "parallel" in runtime_dict else {}
+        ep = axes.get("ep")
+        rejected_mode = not isinstance(ep, int) or ep <= 1 or not (
+            model_spec.num_experts > 0 or any(layer.ffn == "moe" for layer in model_spec.layer_plans)
+        )
+        # The stack owns hardware eligibility. The catalog resolves model-level fusion constraints.
+        route_arch = ""
     route = normalize_json_object(resolve_moe_route_policy(
-        arch=arch,
+        arch=route_arch,
         model=model_spec,
-        requested_fused_mc2=EMPTY_SLOT if is_wire_null(requested) else Slot.of(
-            wire_integer(requested, "invalid_enable_fused_mc2"),
-        ),
-        requested_mso=requested_mso,
+        requested_fused_mc2=Slot.of(FUSED_MC2_DISABLED) if rejected_mode else level,
+        requested_mso=requested_mso.value_or(False),
         tp=tp,
         enable_shared_expert_dp=bool(shared_dp) and not is_wire_null(shared_dp),
         strict_level3=strict_level3,
     ))
+    if rejected_mode:
+        route["requested_enable_fused_mc2"] = requested
+        route["shared_fusion_disabled_reason"] = "fused_mc2_requires_moe_and_ep_gt_1"
     if (
         not is_wire_null(previous_requested)
         and requested == previous.get("effective_enable_fused_mc2")
@@ -565,6 +595,9 @@ def sync_moe_route_on_runtime(
     if route["effective_multistream_overlap_shared_expert"]:
         runtime_dict["multistream_overlap_shared_expert"] = True
         properties["multistream_overlap_shared_expert"] = True
+    elif requested_mso == Override.of(False) and (runtime_mso is False or property_mso is False):
+        runtime_dict["multistream_overlap_shared_expert"] = False
+        properties["multistream_overlap_shared_expert"] = False
     else:
         runtime_dict.pop("multistream_overlap_shared_expert", None)
         properties.pop("multistream_overlap_shared_expert", None)
@@ -575,15 +608,12 @@ def sync_moe_route_on_runtime(
 
 def project_recipe_binding(binding: RecipeLoweringBinding, runtime_fields: JsonObject) -> bool:
     """Publish runtime-only options for recipes represented by stack flags."""
-    if binding.recipe_id not in {"vllm_ascend_mlapo_decode", "cann_megamoe_fusion"}:
+    if binding.recipe_id == "cann_megamoe_fusion":
+        return True
+    if binding.recipe_id != "vllm_ascend_mlapo_decode":
         return False
     additional = _runtime_record(runtime_fields.get("stack_extra_config", JsonNull.NULL), "stack extra config")
-    if binding.recipe_id == "vllm_ascend_mlapo_decode":
-        additional["enable_mlapo"] = True
-    else:
-        additional["enable_fused_mc2"] = stack_integer(
-            dict(binding.options)["enable_fused_mc2"], "invalid_enable_fused_mc2",
-        )
+    additional["enable_mlapo"] = True
     runtime_fields["stack_extra_config"] = additional
     return True
 

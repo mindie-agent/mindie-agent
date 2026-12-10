@@ -12,6 +12,7 @@ import sys
 from dataclasses import replace
 from types import FrameType
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api, runtime_advisor, solve
 from mindie_agent.sim.backends.abi_registry import (
     ProbedAbiRegistry,
@@ -25,6 +26,8 @@ from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
 from mindie_agent.sim.schema.abi import AbiCatalogSnapshot
 from mindie_agent.sim.schema.step import NS_PER_MS
 from mindie_agent.sim.sweep import sweep_topologies_iter
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 _EXTENSION_ARCH = "A6-W07"
 
@@ -64,7 +67,7 @@ def test_native_readiness_looks_up_live_fourth_arch() -> None:
 
 
 def test_sweep_screen_projects_one_canonical_receipt() -> None:
-    case = api.compose_case("qwen3-8b", "a3", options={"tp": 1, "layers": 1})
+    case = api.compose_case("qwen3-8b", "a3", options={"tp": 1, "layers": 1, "admission_mode": _PROBE})
     evaluate_code = CanonicalOriginSpine.evaluate.__code__
     receipts: list[EvaluatedOriginReceipt] = []
 
@@ -74,7 +77,7 @@ def test_sweep_screen_projects_one_canonical_receipt() -> None:
 
     rows = sweep_topologies_iter(
         case, candidates=({"tp": 1},), num_devices=1, sla_ms=100,
-        context=32, output_budget=4, max_sequences_per_dp=1, two_stage=True,
+        context=32, output_budget=4, max_sequences_per_dp=1, two_stage=True, admission_mode=_PROBE,
     )
     previous_profile = sys.getprofile()
     sys.setprofile(record_receipt)

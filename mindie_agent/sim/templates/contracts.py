@@ -41,6 +41,15 @@ from mindie_agent.sim.ir.op_semantics import (
     NormPointwiseSemantics,
     TopkScoreSelector,
 )
+from mindie_agent.sim.ir.subgraph_conservation import (
+    MatrixEngine as MatrixEngine,
+)
+from mindie_agent.sim.ir.subgraph_conservation import (
+    SemanticWorkItem as SemanticWorkItem,
+)
+from mindie_agent.sim.ir.subgraph_conservation import (
+    SemanticWorkKind as SemanticWorkKind,
+)
 from mindie_agent.sim.ir.total_values import (
     EMPTY_SLOT,
     JsonObject,
@@ -108,8 +117,6 @@ LOWERING_TIER_KINDS: frozenset[str] = frozenset({
 CatlassScheduler = Literal["dataparallel", "streamk", "multi_core_splitk", "grouped_slice_m"]
 CatlassSwizzle = Literal["Zn", "Nz"]
 CatlassEpilogue = Literal["none", "evg_gm", "evg_ub", "grouped_swiglu_mx_quant", "finalize_routing"]
-MatrixEngine = Literal["cube", "aiv_simd", "aiv_simt"]
-SemanticWorkKind = Literal["matrix_mac", "vector_alu", "vector_sfu", "vector_reduce", "sort_topk"]
 
 _EVG_ARITY = MappingProxyType({
     "acc_load": 0, "aux_load": 0, "row_broadcast": 0, "col_broadcast": 0,
@@ -539,35 +546,6 @@ class FuseRegionSpec:
     backend: FuseRegionBackend
     tilelang_profile: Slot[TileLangLoweringProfile] = EMPTY_SLOT
     feasibility: Slot[MegaKernelFeasibilityProof] = EMPTY_SLOT
-
-
-@dataclass(frozen=True, slots=True)
-class SemanticWorkItem:
-    work_id: str
-    kind: SemanticWorkKind
-    dtype: str
-    logical_ops: int
-    admitted_engines: tuple[MatrixEngine, ...] = ("cube",)
-    admissible_schedulers: tuple[str, ...] = ("dataparallel",)
-    inline_epilogue_absorbable: bool = False
-    die: int = 0
-    replica: int = 0
-    pp_stage: int = 0
-
-    @property
-    def eligible_engines(self) -> tuple[str, ...]:
-        return self.admitted_engines
-
-    def __post_init__(self) -> None:
-        if (
-            not self.work_id or not self.dtype or type(self.logical_ops) is not int or self.logical_ops < 0
-            or not self.admitted_engines or not set(self.admitted_engines) <= {"cube", "aiv_simd", "aiv_simt"}
-            or not self.admissible_schedulers
-            or type(self.inline_epilogue_absorbable) is not bool
-            or any(type(index) is not int or index < 0 for index in (self.die, self.replica, self.pp_stage))
-            or self.kind not in {"matrix_mac", "vector_alu", "vector_sfu", "vector_reduce", "sort_topk"}
-        ):
-            raise ModelingError(f"template_semantic_work_invalid:{self.work_id}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1389,7 +1367,7 @@ def _format_megamoe_equation(
     op: OpSpec,
 ) -> str:
     transport = op.execution.moe.megamoe_geometry
-    ep = op.sharding.ep.value_or(transport.value.world_size.value_or(1) if transport.present else 1)
+    ep = op.sharding.ep.value_or(transport.value.base.world_size.value_or(1) if transport.present else 1)
     has_ep = ep > 1 or op.sharding.collective.value_or("allreduce") in {"alltoall", "alltoallv"}
     precision = op.precision_abi.value if op.precision_abi.present else None
     comp_dt = op.quant.compute_format.text_or("") or op.quant.weight_format.text_or("") or (

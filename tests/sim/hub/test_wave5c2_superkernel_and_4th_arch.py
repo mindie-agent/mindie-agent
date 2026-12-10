@@ -14,6 +14,7 @@ from dataclasses import replace
 import pytest
 from mindie_agent.contracts.abi_registry import resolve_captured_signature
 from mindie_agent.contracts.abi_signatures import DEFAULT_ABI_REGISTRY
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.backends.abi_registry import (
     register_abi_snapshot,
     replace_abi_snapshot,
@@ -55,9 +56,11 @@ from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityErr
 from mindie_agent.sim.schema.step import StepRequest
 from mindie_agent.sim.templates.contracts import UbAdmissionReceipt
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 pytestmark = pytest.mark.tier0
 
-_STEP = StepRequest("decode", tokens=1, context=128, sequences=1, scope="model")
+_STEP = StepRequest("decode", admission_mode=_PROBE, tokens=1, context=128, sequences=1, scope="model")
 _RECIPE = {"layers": 1, "quant": "bf16"}
 _DCCI_FLOOR_MS = 0.025
 _FOURTH_ARCH = "A6-W10"
@@ -66,7 +69,7 @@ _FOURTH_SKU = "W10-Topology"
 
 @pytest.fixture(scope="module")
 def a5_step():
-    return compile_origin_step(compose_case("qwen3-32b", "a5", options=_RECIPE), _STEP)
+    return compile_origin_step(compose_case("qwen3-32b", "a5", options={"admission_mode": _PROBE, **_RECIPE}), _STEP)
 
 
 def _query(op, hw, symbol):
@@ -216,7 +219,7 @@ def test_superkernel_requires_abi_and_hardware_evidence(region_inputs, a5_step):
 
 
 def test_rotary_phase_keeps_its_native_body_with_a_superkernel_capture_label():
-    case = compose_case("deepseek-v3", "a3", options={"layers": 1, "tp": 1, "prompt_tokens": 32, "output_tokens": 4})
+    case = compose_case("deepseek-v3", "a3", options={"admission_mode": _PROBE, "layers": 1, "tp": 1, "prompt_tokens": 32, "output_tokens": 4})
     _, env, _, plan = compile_origin_step(case, _STEP)
     registry = DefaultLeafFamilyRegistry()
     op = next(op for _, ops in plan.kernels_by_rank for op in ops
@@ -284,7 +287,7 @@ def test_superkernel_elimination_checks_transaction_lifetime_and_actual_l2_servi
 
 
 def test_fourth_arch_grounds_symbols_and_compiles_through_public_entry_point():
-    case = compose_case("qwen3-32b", "a2", options=_RECIPE)
+    case = compose_case("qwen3-32b", "a2", options={"admission_mode": _PROBE, **_RECIPE})
     _, a2, _, _ = compile_origin_step(case, _STEP)
     base = resolve_abi_registry().get_snapshot("A2")
     entries = tuple(replace(row, device_arch=_FOURTH_ARCH) for row in base.entries)
@@ -299,19 +302,22 @@ def test_fourth_arch_grounds_symbols_and_compiles_through_public_entry_point():
     machine = replace(case.machine, arch_family=_FOURTH_ARCH, sku=_FOURTH_SKU, dies=dies)
     register_abi_snapshot(catalog)
     try:
-        grounded = resolve_operator_kernel_binding(
-            None, family="embedding", implementation="", arch_family=_FOURTH_ARCH.lower(),
-        )
-        assert grounded is not None and grounded.kernel_id == "aclnnGatherV2"
-        assert grounded.source_ref.present
         _, env, _, plan = compile_origin_step(replace(case, machine=machine), _STEP)
         assert env.hardware.soc_arch == _FOURTH_ARCH
         assert env.hardware.canonical_sku == _FOURTH_SKU
         assert env.abi_snapshot.manifest_sha256 == catalog.payload_sha256
+        embedding = next(kernel for _, kernels in plan.kernels_by_rank for kernel in kernels
+                         if kernel.family == "embedding")
+        grounded = resolve_operator_kernel_binding(
+            None, family=embedding.family, implementation=embedding.abi_binding.implementation_id,
+            arch_family=_FOURTH_ARCH.lower(), abi=embedding.abi_binding, require_executable=True,
+        )
+        assert grounded is not None and grounded.kernel_id == embedding.abi_binding.device_kernel_expansion[0]
+        assert embedding.abi_binding.upstream_source_ref
         receipt = evaluate_physical_plan(plan)
         assert receipt.summary.step_span_ns > 0
         assert any(row.family == "gate_up_projection" and row.aclnn_symbol for row in receipt.kernels)
-        routed = compose_case("qwen3-30b-a3b", "a2", options=_RECIPE)
+        routed = compose_case("qwen3-30b-a3b", "a2", options={"admission_mode": _PROBE, **_RECIPE})
         _, _, _, routed_plan = compile_origin_step(replace(routed, machine=machine), _STEP)
         routed_receipt = evaluate_physical_plan(routed_plan)
         assert any(row.family == "grouped_gemm" and row.aclnn_symbol == "aclnnGroupedMatmulV4"

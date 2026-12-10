@@ -14,10 +14,12 @@ import io
 import json
 import os
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 from mindie_agent.cli.main import main as cli_main
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.mcp.server import create_server
 from mindie_agent.sim.backends.abi_registry import (
     register_abi_snapshot,
@@ -37,10 +39,10 @@ from mindie_agent.sim.hub.spine import CanonicalOriginSpine
 from mindie_agent.sim.ir.bindings import FabricPortKey, canonical_json_value
 from mindie_agent.sim.ir.leaf_linkage import StreamEventHandle
 from mindie_agent.sim.ir.leaf_program import (
-    FabricPipeWork,
     LeafStageSpec,
     ResourceWorkTerms,
     SyncEdge,
+    fabric_pipe_work,
 )
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.capacity import HBM, Memory, StoragePoolId
@@ -65,6 +67,8 @@ from mindie_agent.sim.schema.step import StepRequest, json_payload
 from mindie_agent.sim.sweep import sweep_topologies_iter
 from tests.sim.spec_oracle.test_closure_oracles import decode_plan_fixture
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 _ARCH = "A6-W5D2"
 _SKU = "W5D2-Compute"
 _CXL = StoragePoolId("CXL_POOL")
@@ -72,7 +76,7 @@ _PORT = FabricPortKey("pcie_rc", 0, _CXL.value, "h2d")
 _BYTES = 4096
 _DMA_MS = 0.01
 _LINK_RATE = _BYTES / _DMA_MS
-_STEP = StepRequest("decode", tokens=1, context=32, sequences=1, scope="model")
+_STEP = StepRequest("decode", tokens=1, context=32, sequences=1, scope="model", admission_mode=_PROBE)
 _MOTIF = "cxl_checkpoint_restore"
 _DMA_EVENT = "cxl_checkpoint_restored"
 _PLAN_ENV = "WAVE5D2_CXL_PLAN"
@@ -83,7 +87,7 @@ def extended_case():
     initial = registered_soc_archs()
     assert set(initial) == {"A2", "A3", "A5"}
     assert _ARCH not in initial
-    case = compose_case("qwen3-8b", "a2", options={"tp": 1, "layers": 1, "quant": "bf16"})
+    case = compose_case("qwen3-8b", "a2", options={"tp": 1, "layers": 1, "quant": "bf16", "admission_mode": _PROBE})
     pools = Memory(case).policy.storage_pools
     assert _CXL not in pools
     assert _PORT.engine_resource_name not in Engine([]).resources
@@ -122,7 +126,7 @@ class CxlRestoreLeaf:
     def build_program(self, op, hw):
         ordinary = self.ordinary.build_program(op, hw)
         assert ordinary.execution_kind == "dag" and ordinary.stages
-        transfer = FabricPipeWork("hccl_rx", _BYTES, "bytes", _PORT, _LINK_RATE)
+        transfer = fabric_pipe_work("hccl_rx", _BYTES, _PORT, _LINK_RATE)
         work = ResourceWorkTerms(extended=(transfer,))
         stream = ordinary.stream_overlap
         signal = StreamEventHandle(_DMA_EVENT, op.occurrence_key[-1], stream.stream_id, stream.stream_domain, _MOTIF)
@@ -147,7 +151,7 @@ def _compile_cxl_step(case, request, **options):
     ))
     spine = CanonicalOriginSpine(case, leaf_registry=Slot.of(registry))
     program = spine.lower_kernel(op, env.hardware).source
-    assert program.stages[0].work.extended == (FabricPipeWork("hccl_rx", _BYTES, "bytes", _PORT, _LINK_RATE),)
+    assert program.stages[0].work.extended == (fabric_pipe_work("hccl_rx", _BYTES, _PORT, _LINK_RATE),)
     assert defaults.lookup(bound) is embedding
     plan = replace(ordinary, sealed_leaf_programs=((op.occurrence_key, program),))
     return compiler, env, ordinary, plan, op
@@ -161,8 +165,13 @@ def _restore_step(*, case, request, primitives, primitive_table, **_options):
     assert (request.phase, request.tokens, request.context, request.sequences, request.scope) == (
         _STEP.phase, _STEP.tokens, _STEP.context, _STEP.sequences, _STEP.scope,
     )
-    compiler, env, _, _ = compile_origin_step(case, request, primitives=primitives, primitive_table=primitive_table)
-    plan = _registered_plan()
+    options = {"primitives": primitives, "primitive_table": primitive_table}
+    if request.requests:
+        # SLA supplies explicit request views that need their own sealed workload scope.
+        compiler, env, _, plan, _ = _compile_cxl_step(case, request, **options)
+    else:
+        compiler, env, _, _ = compile_origin_step(case, request, **options)
+        plan = _registered_plan()
     receipt = evaluate_physical_plan(plan)
     return project_origin_step(
         case, request, env, plan, receipt, rewritten=plan,
@@ -200,7 +209,7 @@ def test_fourth_arch_cxl_provider_closure(extended_case, tmp_path, capsys, monke
 
     case_path = tmp_path / "fourth-arch.json"
     case_path.write_text(json.dumps(plain_json_object(case.to_dict())), encoding="utf-8")
-    options = ["--phase", "decode", "--tokens", "1", "--context", "32", "--sequences", "1", "--scope", "model"]
+    options = ["--admission-mode", _PROBE.value, "--phase", "decode", "--tokens", "1", "--context", "32", "--sequences", "1", "--scope", "model"]
     entry_point = "tests.sim.extensions.test_wave5d2_fourth_arch_cxl_pool:cxl_extension"
     assert cli_main(["sim", "predict", "step", str(case_path), *options,
                      "--extension-entry-point", entry_point, "--provider", _MOTIF]) == 0
@@ -237,7 +246,7 @@ def test_fourth_arch_cxl_provider_closure(extended_case, tmp_path, capsys, monke
     request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
         "name": "mindie_workflow", "arguments": {"action": "start", "workflow": "sim", "params": {
             "subcommand": "predict-step", "case": str(case_path), "phase": "decode", "tokens": 1,
-            "context": 32, "sequences": 1, "scope": "model", "discover_installed": True, "provider": _MOTIF,
+            "context": 32, "sequences": 1, "scope": "model", "admission_mode": _PROBE.value, "discover_installed": True, "provider": _MOTIF,
         }},
     }}
     out = io.BytesIO()
@@ -249,7 +258,15 @@ def test_fourth_arch_cxl_provider_closure(extended_case, tmp_path, capsys, monke
     reply = json.loads(result["content"][0]["text"])
     assert not result["isError"], reply
     assert reply["exit_code"] == 0 and reply["subcommand"] == "predict-step"
+    if reply.get("truncated"):
+        stored, = (data_home / "sim" / ".runs").glob("*/result.json")
+        data = stored.read_bytes()
+        artifact = reply["artifact"]
+        assert artifact["artifact_id"] == f"artifact://{stored.parent.name}/report_json"
+        assert artifact["sha256"] == sha256(data).hexdigest()
+        reply = json.loads(data)
     payload = reply["payload"]
+    assert payload["admission_mode"] == _PROBE.value
     assert payload["span_ms"] == sdk["span_ms"]
     assert payload["graph_id"] == cli["graph_id"]
     reported = next(row for row in payload["operators"]["items_preview"] if row["family"] == "embedding")
@@ -259,21 +276,24 @@ def test_fourth_arch_cxl_provider_closure(extended_case, tmp_path, capsys, monke
 
     def screen_step(candidate, step):
         evaluation = evaluate_step(candidate, step, extensions=context, provider=_MOTIF)
-        assert evaluation.physical_plan.physical_plan_sha256 == plan.physical_plan_sha256
+        if step.requests:
+            assert evaluation.physical_plan.sealed_leaf_programs
+        else:
+            assert evaluation.physical_plan.physical_plan_sha256 == plan.physical_plan_sha256
         return evaluation.evaluated_origin
 
-    # This provider replays a sealed context, so use the same context for all SLA probes.
+    # Evaluate both sides of the SLA threshold at the same context.
     for sla_ms, feasible, finalist_top_k in ((2.205, False, None), (2.215, True, 1)):
         screen, full = sweep_topologies_iter(
             case, candidates=({"tp": 1},), num_devices=1, sla_ms=sla_ms,
             context=32, output_budget=0, max_sequences_per_dp=1, two_stage=True,
-            screen_step=screen_step, finalist_top_k=finalist_top_k,
+            screen_step=screen_step, finalist_top_k=finalist_top_k, admission_mode=_PROBE,
         )
         assert screen["evaluation_stage"] == "b1_screen"
         assert screen["step_ms_at_b1"] == pytest.approx(sdk["span_ms"])
         assert screen["b1_sla_pass"] is feasible
         assert full["evaluation_stage"] == "full_sla"
-        assert full["step_ms_at_b1"] == pytest.approx(2.209758)
+        assert full["step_ms_at_b1"] == pytest.approx(2.209758), full.get("error", full.get("rejection_reason"))
         assert full["feasible"] is feasible
 
     _assert_pending_dma_across_restart(case, catalog, plan, op, receipt.receipt_sha256)

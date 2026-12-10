@@ -1225,6 +1225,7 @@ class _OpSpecFields:
     matrix_flops_typed: tuple[DTypeFlops, ...] = ()
     #: Logical port precision requirements prior to executable birth.
     port_precision_reqs: tuple[PortPrecisionReq, ...] = ()
+    contraction_members: tuple[OpSpec, ...] = ()
 
 
 CaptureReplayDeclaration = PhysicalCaptureDeclaration
@@ -1282,6 +1283,7 @@ class OpSpec(_OpSpecFields):
         #: Per-precision work on the same matrix resource.
     matrix_flops_typed: tuple[DTypeFlops, ...] = (),
         port_precision_reqs: tuple[PortPrecisionReq, ...] = (),
+        contraction_members: tuple[OpSpec, ...] = (),
     ) -> None:
         # A single precision uses the scalar work count, including after a
         # sharding pass replaces just flops. Mixed work needs an explicit split.
@@ -1319,6 +1321,7 @@ class OpSpec(_OpSpecFields):
             semantics=semantics, capture=capture, ports=ports, quant=quant, sharding=sharding,
             execution=execution, provenance=provenance, matrix_flops_typed=matrix_flops_typed,
             port_precision_reqs=port_precision_reqs,
+            contraction_members=contraction_members,
         )
 
     @property
@@ -1348,6 +1351,7 @@ class OpSpec(_OpSpecFields):
             "execution": encode(self.execution),
             "matrix_flops": encode(self.matrix_flops),
             "port_precision_reqs": encode(self.port_precision_reqs),
+            "contraction_members": [member.semantic_projection() for member in self.contraction_members],
         }
 
     def with_semantics(self, semantics: OpAlgebraicSemantics) -> OpSpec:
@@ -1534,6 +1538,8 @@ class OpSpec(_OpSpecFields):
 
     def _typed_wire_fields(self, encode: WireEncoder) -> JsonObject:
         fields: JsonObject = {}
+        if self.contraction_members:
+            fields["contraction_members"] = [member.wire_fields(encode) for member in self.contraction_members]
         if self.semantics.present:
             fields["semantics"] = encode(self.semantics)
         if self.capture.present:
@@ -2023,7 +2029,10 @@ def is_control_node(node_id: str, ops_by_name: Mapping[str, OpSpec] = EMPTY_OP_I
     if str(node_id).startswith(("event:", "barrier:")):
         return True
     node = ops_by_name.get(node_id)
-    return node is not None and node.family in _CONTROL_FAMILIES
+    return (
+        node is not None and node.family in _CONTROL_FAMILIES
+        and not (node.sharding.sequence_parallel.present and node.ports.materialization == Slot.of("view"))
+    )
 
 
 def control_dependency_names(op: OpSpec, ops_by_name: Mapping[str, OpSpec] = EMPTY_OP_INDEX

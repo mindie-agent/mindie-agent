@@ -17,8 +17,11 @@ from itertools import pairwise
 from math import ceil, lcm
 from typing import Final, Literal
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.abi_signatures import lookup_abi_signature
 from mindie_agent.sim.ir import FabricPortKey, FabricTierSpec, ResolvedHardwareEnv
+from mindie_agent.sim.ir.bindings import ResourceKey
+from mindie_agent.sim.ir.cache_abi import PAIRED_SFA_FLOAT_RECIPE
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
 from mindie_agent.sim.ir.leaf_linkage import (
     CaptureAndCalibrationLineage,
@@ -30,7 +33,6 @@ from mindie_agent.sim.ir.leaf_program import (
     ComputePrecision,
     DeliveryTerm,
     DirectionalHbmAccess,
-    FabricPipeWork,
     LeafExecutionProgram,
     LeafStageSpec,
     MemoryFootprintDelta,
@@ -39,6 +41,7 @@ from mindie_agent.sim.ir.leaf_program import (
     PipePlacement,
     ResourceWorkTerms,
     SyncEdge,
+    fabric_pipe_work,
 )
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, MlaParams
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
@@ -46,6 +49,7 @@ from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
 from mindie_agent.sim.prediction.operators.paged_mla.paged_mla_dispatch import (
     MlaOperandPorts,
     OperandParts,
+    PagedMlaPhysics,
     contiguous_mla_traffic,
     mla_operand_port,
     tile_stage_share,
@@ -78,18 +82,8 @@ _FIA_SYMBOLS = frozenset(
 )
 _IMPLEMENTATIONS = frozenset({"mla_prefill", "mla_decode"})
 _UPSTREAM_SOURCES = (
-    SourceRef(
-        "vllm-project/vllm-ascend",
-        "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
-        "vllm_ascend/attention/mla_v1.py",
-        "f7f672e001651a748d2e88ef0f36797ef78db63321ac657f1c7a944c0f561c22",
-    ),
-    SourceRef(
-        "vllm-project/vllm-ascend",
-        "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
-        "vllm_ascend/attention/context_parallel/dsa_v41_cp.py",
-        "c1fc6cfbdf9d151ff0587709a3a448ec434025dc78c23bf3956b8954f8cfdb14",
-    ),
+    SourceRef("vllm-project/vllm-ascend", "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb", "vllm_ascend/attention/mla_v1.py", "f7f672e001651a748d2e88ef0f36797ef78db63321ac657f1c7a944c0f561c22"),
+    SourceRef("vllm-project/vllm-ascend", "0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb", "vllm_ascend/attention/context_parallel/dsa_v41_cp.py", "c1fc6cfbdf9d151ff0587709a3a448ec434025dc78c23bf3956b8954f8cfdb14"),
 )
 _FP32_BYTES: Final = int(dtype_bytes("fp32"))
 _INT32_BYTES = int(dtype_bytes("int32"))
@@ -117,6 +111,7 @@ _FIA_MLA_FD_ROWS = 8
 _FIA_MLA_FD_COPY_CALLS = 3  # Max, sum and PV for each split.
 _FIA_MLA_DENSE_LAYOUTS = frozenset({"ND", "BSND", "BNSD", "TND"})
 _DEFAULT_HISTORY_PAGE_SIZE = 128
+_PAIRED_SFA_LSE_WORDS: Final = 2
 
 
 def _precision(dtype: str) -> ComputePrecision:
@@ -259,10 +254,8 @@ def _communication(g: _Geometry, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) 
     if (group is None or group.fabric_tier == "infer" or len(group.ranks) != degree
             or len(set(group.ranks)) != degree or g.rank not in group.ranks):
         raise ValueError(f"mla_context_parallel_group_missing:{op.occurrence_key}")
-    # PCP sends padded compressor projections and gates, whose shape is supplied by the collective binder.
-    payload = op.declared_work.hccl_bytes
-    if dcp:
-        payload = g.query_bytes * (degree - 1)
+    # Honest retention for PCP: ContextParallelParams lacks compressor_width / pcp_c2_send_rows.
+    payload = g.query_bytes * (degree - 1) if dcp else op.declared_work.hccl_bytes
     if payload <= 0:
         raise ValueError(f"mla_context_parallel_payload_missing:{op.occurrence_key}")
     if not hw.fabric.present:
@@ -282,28 +275,19 @@ def _communication(g: _Geometry, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) 
     physical = group.effective_rank_peak_gbps or tier.aggregate_physical_peak_gbps(degree)
     wire_peak = min(physical, tier.physical_peak_gbps * tier.rails)
     service = min(physical, tier.service_bw_gbps * tier.rails)
-    measured = hw.primitive_band(
-        "P18_hccl_collective_band", "startup_blocked_ns", mode=group.fabric_tier,
-    )
+    measured = hw.primitive_band("P18_hccl_collective_band", "startup_blocked_ns", mode=group.fabric_tier)
     propagation = (tier.latency_us + tier.switch_hops * tier.switch_hop_latency_us) / _MS_PER_SECOND
     startup = max(propagation, measured.value / _NS_PER_MS) if measured.found else propagation
     name = "pcp_c2_ring_gather" if pcp else "dcp_query_gather"
     rate = service * _BYTES_PER_GB_PER_MS
     transfer = LeafStageSpec(
         name, ResourceWorkTerms(extended=(
-            FabricPipeWork("hccl_tx", payload, "bytes", ports[0]),
-            FabricPipeWork("hccl_rx", payload, "bytes", ports[-1]),
+            fabric_pipe_work("hccl_tx", payload, ports[0]), fabric_pipe_work("hccl_rx", payload, ports[-1]),
         )),
-        caps=(PipeCapTerm("link", rate), *(
-            PipeCapTerm(port.engine_resource_name, rate) for port in ports
-        )),
+        caps=(PipeCapTerm("link", rate), *(PipeCapTerm(ResourceKey(p.engine_resource_name), rate) for p in ports)),
         deliveries=(DeliveryTerm("hccl_tx_bytes", payload), DeliveryTerm("hccl_rx_bytes", payload)),
     )
-    return _Communication(
-        (g.stage(name + "_startup", latency_ms=startup), transfer),
-        payload / (wire_peak * _BYTES_PER_GB_PER_US),
-        payload,
-    )
+    return _Communication((g.stage(name + "_startup", latency_ms=startup), transfer), payload / (wire_peak * _BYTES_PER_GB_PER_US), payload)
 
 
 def _fabric_port(
@@ -798,7 +782,7 @@ class MlaPhysics:
         prefix: tuple[LeafStageSpec, ...] = ()
         if spec.query_tokens:
             setup_ns = hw.primitive_band("P03_fixpipe", "setup_ns").value_or(_NS_PER_SECOND / arch.clock_hz)
-            prefix = (g.stage("fixpipe_setup", latency_ms=setup_ns / _NS_PER_MS), *communication.stages)
+            prefix = (LeafStageSpec("fixpipe_setup", ResourceWorkTerms(), latency_ms=setup_ns / _NS_PER_MS, stage_role="fixpipe_setup"), *communication.stages)
         chain = (*prefix, *(stages[:1] if decode_edges else stages))
         edges = (*tuple(SyncEdge(a.stage_id, b.stage_id) for a, b in pairwise(chain)), *decode_edges)
         stages = (*prefix, *stages)
@@ -813,18 +797,16 @@ class MlaPhysics:
         fixpipe = sum(w.fixpipe_bytes for w in works)
         accesses = tuple(access for stage in stages for access in stage.hbm_accesses)
         hits = sum(access.hit_bytes for access in accesses)
-        total = ResourceWorkTerms(aic_flops=tuple(cube_by_dtype.items()),
-                                  aiv_ops_by_dtype=(("fp32", vector),) if vector else (),
-                                  mte1_bytes=sum(w.mte1_bytes for w in works),
-                                  mte2_aic_bytes=sum(a.aligned_bytes for a in accesses if a.copy_pipe == "mte2_aic"),
-                                  mte2_aiv_bytes=sum(a.aligned_bytes for a in accesses if a.copy_pipe == "mte2_aiv"),
-                                  mte3_bytes=sum(w.mte3_bytes for w in works) + sum(
-                                      a.aligned_bytes for a in accesses if a.copy_pipe == "mte3"),
-                                  hbm_read_bytes=read, hbm_write_bytes=write, fixpipe_bytes=fixpipe,
-                                  l2_bytes=hits, hccl_bytes=communication.wire_bytes,
-                                  extended=tuple(term for w in works for term in w.extended))
-        cube_us = sum(amount / (hw.native_cube_peak_tflops(dtype) * _US_PER_SECOND)
-                      for dtype, amount in total.aic_flops)
+        total = ResourceWorkTerms(
+            aic_flops=tuple(cube_by_dtype.items()), aiv_ops_by_dtype=(("fp32", vector),) if vector else (),
+            mte1_bytes=sum(w.mte1_bytes for w in works),
+            mte2_aic_bytes=sum(a.aligned_bytes for a in accesses if a.copy_pipe == "mte2_aic"),
+            mte2_aiv_bytes=sum(a.aligned_bytes for a in accesses if a.copy_pipe == "mte2_aiv"),
+            mte3_bytes=sum(w.mte3_bytes for w in works) + sum(a.aligned_bytes for a in accesses if a.copy_pipe == "mte3"),
+            hbm_read_bytes=read, hbm_write_bytes=write, fixpipe_bytes=fixpipe, l2_bytes=hits,
+            hccl_bytes=communication.wire_bytes, extended=tuple(term for w in works for term in w.extended),
+        )
+        cube_us = sum(amount / (hw.native_cube_peak_tflops(dtype) * _US_PER_SECOND) for dtype, amount in total.aic_flops)
         fixpipe_us = fixpipe * _US_PER_SECOND / arch.chip_pipe_rate("fixpipe") if fixpipe else 0.0
         compute_us = max(cube_us, fixpipe_us, total.vector_time_us(dict(hw.vector_peaks_tflops)))
         read_us = read / (arch.hbm_read_gbps * _BYTES_PER_GB_PER_US)
@@ -840,41 +822,63 @@ class MlaPhysics:
         return LeafExecutionProgram(
             op.occurrence_key, op.family, abi.implementation_id, "dag", total, lineage,
             op.stream_overlap.value_or(StreamOverlapContract(op.stream_id, "compute_main")), op.output_ports,
-            stages=stages, sync_edges=edges,
-            useful_flops=Metric.present(useful) if useful is not None else Metric.unobserved(),
-            memory_delta=MemoryFootprintDelta(workspace_peak_bytes=op.workspace_bytes, l2_hit_bytes=hits,
-                                              l2_miss_bytes=round(read + write), hbm_read_bytes=round(read),
-                                              hbm_write_bytes=round(write)),
+            stages=stages, sync_edges=edges, useful_flops=Metric.present(useful) if useful is not None else Metric.unobserved(),
+            memory_delta=MemoryFootprintDelta(
+                workspace_peak_bytes=op.workspace_bytes, l2_hit_bytes=hits,
+                l2_miss_bytes=round(read + write), hbm_read_bytes=round(read), hbm_write_bytes=round(write),
+            ),
         )
 
 
 MLA_DESCRIPTOR = LeafKernelDescriptor(
-    "mla", frozenset({"attention"}), _IMPLEMENTATIONS, MlaPhysics(),
-    frozenset({_DCP_GATHER, _PCP_GATHER}),
+    "mla", frozenset({"attention"}), _IMPLEMENTATIONS, MlaPhysics(), frozenset({_DCP_GATHER, _PCP_GATHER}),
     upstream_sources=tuple(source.relative_path for source in _UPSTREAM_SOURCES),
 )
-PAIRED_SFA_FLOAT_RECIPE = "paired_mla_attention_analytic"
 PCP_SPARSE_PREFILL = "pcp_sparse_mla_prefill"
-_FLOPS_PER_TFLOP_MICROSECOND = 1_000_000
-_BYTES_PER_GB_MICROSECOND = 1_000
 
 
 @dataclass(frozen=True, slots=True)
 class SparseAttentionEnvelopePhysics:
     def build_program(self, op: PhysicalKernelOp, hw: ResolvedHardwareEnv) -> LeafExecutionProgram:
-        """Replay the source-backed work envelope of a rank-local sparse call."""
+        """Derive the physical work envelope of a rank-local sparse MLA call from ``op.spec`` and ports."""
         abi = op.validate_executable_abi()
-        arch = (hw.microarch.value if hw.microarch.present else None)
-        if arch is None:
+        if abi.implementation_id == PAIRED_SFA_FLOAT_RECIPE and abi.aclnn_symbol == cann_symbols.SparseFlashAttentionVllm:
+            return PagedMlaPhysics().build_program(op, hw)
+        if not hw.microarch.present:
             raise ModelingError("sparse_prefill_microarchitecture_required")
-        work = op.declared_work
-        compute_us = max(
-            sum(flops / (hw.native_cube_peak_tflops(dtype) * _FLOPS_PER_TFLOP_MICROSECOND)
-                for dtype, flops in work.aic_flops),
-            work.vector_time_us(dict(hw.vector_peaks_tflops)),
-        )
-        read_us = work.hbm_read_bytes / (arch.hbm_read_gbps * _BYTES_PER_GB_MICROSECOND)
-        write_us = work.hbm_write_bytes / (arch.hbm_write_gbps * _BYTES_PER_GB_MICROSECOND)
+        if op.spec.kind != "attention":
+            raise ModelingError("sparse_prefill_requires_attention_spec")
+        arch, spec = hw.microarch.value, op.spec
+        mla = spec.mla.value if spec.mla.present else None
+        heads = max(spec.num_q_heads, mla.head_padding_to) if mla is not None else spec.num_q_heads
+        qk_w, v_w = spec.arithmetic_widths()
+        visible = spec.visible_pairs()
+        pairs = op.logical_attrs.attention_local_pairs.value if op.logical_attrs.attention_local_pairs.present else (0 if visible is None else visible)
+        flops = _FLOPS_PER_MAC * pairs * heads * (qk_w + v_w)
+        if mla is not None and mla.absorbed:
+            kv_row = (mla.kv_lora_rank + mla.qk_rope_head_dim) * dtype_bytes(spec.kv_dtype)
+        elif mla is not None:
+            kv_row = (heads * (mla.qk_nope_head_dim + mla.v_head_dim) + mla.qk_rope_head_dim) * dtype_bytes(spec.query_dtype)
+        else:
+            kv_row = qk_w * dtype_bytes(spec.kv_dtype)
+        paired_dcp = abi.implementation_id == PAIRED_SFA_FLOAT_RECIPE and spec.cp.present and spec.cp.value.dcp_degree > 1
+        if paired_dcp:
+            # Honest retention: paired_mla_attention_analytic under DCP>1 shards KV reads while spec.sequences/pairs stay unsharded.
+            read_bytes = ceil(op.declared_work.hbm_read_bytes)
+        else:
+            sparse_sel = ((spec.paged.present and spec.paged.value.selected_tokens.present)
+                          or op.logical_attrs.selection_index_read_bytes.present or any(p.port_name == "sparse_indices" for p in op.input_ports))
+            sel_read = max(round(op.logical_attrs.selection_index_read_bytes.value_or(0.0)), pairs * _INT32_BYTES) if sparse_sel else 0
+            read_bytes = (ceil(spec.query_tokens * heads * qk_w * dtype_bytes(spec.query_dtype)) + ceil(pairs * kv_row) + sel_read) if (spec.query_tokens and pairs) else 0
+        out_rows = op.output_ports[0].logical_shape[0] if op.output_ports and op.output_ports[0].logical_shape else spec.query_tokens
+        lse_words = _PAIRED_SFA_LSE_WORDS if (paired_dcp and spec.variant == "mla_decode" and (mla is None or not mla.lse_merge_enabled)) else 1
+        lse_bytes = out_rows * heads * lse_words * _FP32_BYTES if spec.return_lse else 0
+        write_bytes = (ceil(out_rows * heads * v_w * dtype_bytes(spec.output_dtype)) + lse_bytes) if out_rows else 0
+        work = ResourceWorkTerms(aic_flops=((_precision(spec.query_dtype), float(flops)),) if flops else (),
+                                 aiv_ops=_SOFTMAX_OPS_PER_SCORE * pairs * heads,
+                                 mte3_bytes=float(write_bytes), hbm_read_bytes=float(read_bytes), hbm_write_bytes=float(write_bytes))
+        compute_us = max(sum(f / (hw.native_cube_peak_tflops(dt) * _US_PER_SECOND) for dt, f in work.aic_flops), work.vector_time_us(dict(hw.vector_peaks_tflops)))
+        read_us, write_us = read_bytes / (arch.hbm_read_gbps * _BYTES_PER_GB_PER_US), write_bytes / (arch.hbm_write_gbps * _BYTES_PER_GB_PER_US)
         hbm_us = max(read_us + arch.hbm_rw_alpha * write_us, write_us + arch.hbm_rw_alpha * read_us)
         lineage = CaptureAndCalibrationLineage(
             op.occurrence_key, op.source_logical_ids, op.family, abi.implementation_id, abi.aclnn_symbol, "MIX",
@@ -889,10 +893,5 @@ class SparseAttentionEnvelopePhysics:
         )
 
 
-PCP_SPARSE_PREFILL_LEAF = LeafKernelDescriptor(
-    PCP_SPARSE_PREFILL, frozenset({"attention"}), frozenset({PCP_SPARSE_PREFILL}), SparseAttentionEnvelopePhysics(),
-)
-PAIRED_SFA_FLOAT_LEAF = replace(
-    PCP_SPARSE_PREFILL_LEAF, family_name=PAIRED_SFA_FLOAT_RECIPE,
-    owned_implementation_ids=frozenset({PAIRED_SFA_FLOAT_RECIPE}),
-)
+PCP_SPARSE_PREFILL_LEAF = LeafKernelDescriptor(PCP_SPARSE_PREFILL, frozenset({"attention"}), frozenset({PCP_SPARSE_PREFILL}), SparseAttentionEnvelopePhysics())
+PAIRED_SFA_FLOAT_LEAF = replace(PCP_SPARSE_PREFILL_LEAF, family_name=PAIRED_SFA_FLOAT_RECIPE, owned_implementation_ids=frozenset({PAIRED_SFA_FLOAT_RECIPE}))

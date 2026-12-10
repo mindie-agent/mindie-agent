@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import TypeAlias, TypeVar
 
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
@@ -41,6 +42,8 @@ from mindie_agent.sim.schema.json_wire import (
     wire_integer,
     wire_number,
 )
+from mindie_agent.sim.schema.model import ModelSpec
+from mindie_agent.sim.schema.model_types import AuxiliarySpec
 
 T = TypeVar("T")
 ImmutableConfigValue: TypeAlias = (
@@ -106,6 +109,15 @@ def _float(config: Mapping[str, JsonValue], key: str, default: float = 0.0) -> f
     return default if is_wire_null(value) else wire_number(value, f"model_config_invalid_float:{key}")
 
 
+def _bool(config: Mapping[str, JsonValue], key: str, default: bool) -> bool:
+    value = config.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise ModelingError(f"model_config_invalid_bool:{key}")
+    return value
+
+
 def flatten_config(
     config: Mapping[str, JsonValue],
 ) -> tuple[JsonObject, Mapping[str, JsonValue], Mapping[str, JsonValue]]:
@@ -137,85 +149,155 @@ def expand_family_defaults(config: Mapping[str, JsonValue]) -> JsonObject:
     return out
 
 
-_STRUCTURAL_SANDWICH_SLIDING_KEYS = frozenset({
-    "global_head_dim", "attention_k_eq_v", "enable_moe_block",
-    "num_kv_shared_layers", "hidden_size_per_layer_input",
-    "use_double_wide_mlp", "num_global_key_value_heads",
-    "vocab_size_per_layer_input",
-})
-_STRUCTURAL_REGION_SPARSE_KEYS = frozenset({
-    "sparse_config", "use_head_wise_attn_gate", "swiglu_limits",
-    "swiglu_limits_shared", "moe_layer_list",
-    "num_attention_groups", "need_fp32_gate", "use_moe_router_bias",
-    "moe_router_scaling_factor", "share_expert_dim",
-    "head_dim_full_attention", "head_dim_sliding_attention",
-})
+# Class stems and model types share the same spelling after normalization.
+_MODEL_PROFILES = {
+    "standard_llama": ("llama", "llama4", "llama4text", "mistral", "mistral3", "mistral3text",
+                       "ministral", "ministral3", "mixtral"),
+    "standard_longcat": ("longcat", "longcatflash", "longcatflashngram", "longcatflashlite",
+                         "longcatdualsublayer", "dualsublayerlongcat"),
+    "diffusion_dit": ("dit", "ditvideo", "dittransformer2d", "hunyuanvideodit",
+                      "hunyuanvideotransformer", "hunyuanvideotransformer3d"),
+    "bailing_v3": ("bailingv3", "bailingmoev3", "bailinghybrid", "bailingmoev2"),
+    "gemma4": ("gemma4", "gemma4text"),
+    "minimax_m3": ("minimaxm3", "minimaxm3vl", "minimaxm3sparse"),
+    "standard_minimax_m2": ("minimaxm2",),
+    "step5": ("step5", "step5vl", "step3p5", "step3p7"),
+    "deepseek_v41": ("deepseekv41", "deepseekv41text"),
+    "deepseek_v4": ("deepseekv4",),
+    "standard_deepseek": ("deepseekv2", "deepseekv3", "deepseekv32"),
+    "glm": ("glmmoedsa", "glm5next", "glm5nexttext"),
+    "standard_glm": ("glm4", "glm4moe", "chatglm"),
+    "kimi": ("kimik3", "kimik31", "kimilinear"),
+    "standard_kimi": ("kimik2", "kimik25", "kimivl"),
+    "kimi_dspark": ("dsparkdraft", "k3dspark"),
+    "qwen": ("qwen3next", "qwen35", "qwen35moe", "qwen35text", "qwen35moetext",
+             "qwen4exp", "qwen4exptext", "qwen4", "qwen4moe"),
+    "standard_qwen": ("qwen2", "qwen2moe", "qwen25vl", "qwen25vltext", "qwen3", "qwen3moe",
+                      "qwen3vl", "qwen3vlmoe", "qwen3vltext", "qwen3vlmoetext"),
+    "hy4": ("hy4", "hyv4", "hunyuanv4"),
+    "openpangu": ("openpangu",),
+    "hunyuan_dense_v1": ("hunyuandensev1", "hunyuanv1dense"),
+}
+_PROFILE_BY_IDENTIFIER = {
+    identifier: profile for profile, identifiers in _MODEL_PROFILES.items() for identifier in identifiers
+}
+_UNMERGED_SHIPPING_PROFILES = frozenset({"bailing_v3", "hy4", "openpangu"})
+_DRAFT_PROFILES = frozenset({"standalone_draft", "kimi_dspark"})
+_ARCHITECTURE_SUFFIXES = ("forconditionalgeneration", "forcausallm", "model")
+
+
+def _standard_gqa_schema_defaults(config: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    """Apply the implicit attention-bias declaration for sparse HF text configs."""
+    if "attention_bias" not in config and config.get("model_type") in ("qwen3", "qwen3_moe"):
+        return {**config, "attention_bias": False}
+    return config
+
+
+def _declared_architectures(raw: JsonValue | None) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        return (raw.strip(),) if raw.strip() else ()
+    return tuple(str(value) for value in config_sequence(raw, "architectures"))
+
+
+def _identity_profile(name: str) -> str:
+    identifier = name.strip().casefold().replace("_", "").replace("-", "")
+    for suffix in _ARCHITECTURE_SUFFIXES:
+        identifier = identifier.removesuffix(suffix)
+    if any(marker in identifier for marker in ("eagle3", "dflash", "dsparkdraft")):
+        return "kimi_dspark" if identifier == "dsparkdraft" else "standalone_draft"
+    if identifier.startswith("longcatflash"):
+        return "standard_longcat"
+    if identifier.startswith("hunyuanvideotransformer"):
+        return "diffusion_dit"
+    if identifier.startswith("openpangu"):
+        return "openpangu"
+    return _PROFILE_BY_IDENTIFIER.get(identifier) or ""
+
+
+def _profile_for_identity(architectures: tuple[str, ...], model_types: tuple[str, ...]) -> str:
+    arch_profiles = tuple(_identity_profile(name) for name in architectures)
+    type_profiles = tuple(_identity_profile(name) for name in model_types)
+    for profile in (*arch_profiles, *type_profiles):
+        if profile in _DRAFT_PROFILES or profile in _UNMERGED_SHIPPING_PROFILES:
+            return profile
+    if architectures and not all(arch_profiles):
+        raise ModelingError(f"model_architecture_unrecognized:{' '.join(model_types) or ' '.join(architectures)}")
+    # Kimi K2 text backbones declare the shared DeepSeek V3 class.
+    if "standard_kimi" in type_profiles and "standard_deepseek" in arch_profiles:
+        return "standard_kimi"
+    for profile in (*arch_profiles, *type_profiles):
+        if profile:
+            return profile
+    raise ModelingError(f"model_architecture_unrecognized:{' '.join(model_types) or ' '.join(architectures)}")
+
+
+def _model_identity(config: Mapping[str, JsonValue], merged: Mapping[str, JsonValue]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    architectures = tuple(dict.fromkeys((
+        *_declared_architectures(config.get("architectures")),
+        *_declared_architectures(merged.get("architectures")),
+    ), False))
+    model_types = tuple(dict.fromkeys(
+        (value for value in (config.get("model_type"), merged.get("model_type"))
+         if isinstance(value, str) and value), False,
+    ))
+    return architectures, model_types
 
 
 def _profile(config: Mapping[str, JsonValue], merged: Mapping[str, JsonValue]) -> str:
-    archs = " ".join(str(v) for v in config_sequence(config.get("architectures", JsonNull.NULL), "architectures"))
-    layer_types = config_sequence(merged.get("layer_types", JsonNull.NULL), "layer_types")
-    model_type = str(merged.get("model_type", config.get("model_type", ""))).lower()
-    if "DSparkDraftModel" in archs or "K3DSpark" in archs or model_type == "k3_dspark":
-        return "kimi_dspark"
-    if model_type in {"gemma4", "gemma4_text"} or "Gemma4" in archs:
-        return "gemma4"
-    if (model_type == "minimax_m3_vl" or "MiniMaxM3" in archs
-            or merged.get("family") == "minimax_m3"):
-        return "minimax_m3"
-    if model_type in {"step5", "step5_vl", "step3p5"} or "Step5" in archs:
-        return "step5"
-    if "num_layers" in merged and "num_hidden_layers" not in merged:
-        return "generic"
-    if "deepseek_v41" in model_type or "DeepseekV41" in archs:
-        return "deepseek_v41"
-    if "deepseek_v4" in model_type or "DeepseekV4" in archs:
-        return "deepseek_v4"
-    if "glm_moe_dsa" in model_type or "glm5_next" in model_type or "Glm5Next" in archs:
-        # Both GLM releases share the GLM MLA/DSA lowering (full indexers own a
-        # token-level index plane); the Flash release adds KDA layers, which
-        # ``_glm_plans`` dispatches on its native ``layer_types`` schedule.
-        return "glm"
-    if "kimi" in model_type or "Kimi" in archs:
-        return ("kimi" if merged.get("linear_attn_config") else
-                "standard_kimi" if model_type in {"kimi_k2", "kimi_k25", "kimi_vl", "deepseek_v3"}
-                else "generic")
-    if "deepseek" in model_type or "Deepseek" in archs:
-        return ("standard_deepseek" if model_type in {"deepseek_v2", "deepseek_v3", "deepseek_v32"}
-                and merged.get("kv_lora_rank") else "generic")
-    if "glm" in model_type or "Glm" in archs or "ChatGLM" in archs:
-        return ("standard_glm" if model_type in {"glm4", "glm4_moe", "chatglm"}
-                else "generic")
-    if model_type == "minimax_m2":
-        return "standard_minimax_m2"
-    if "qwen" in model_type or "Qwen" in archs:
-        return ("qwen" if ("linear_attention" in layer_types
-                           or _int(merged, "full_attention_interval") > 0)
-                and merged.get("linear_num_key_heads") else
-                "standard_qwen" if model_type in {"qwen2", "qwen2_moe", "qwen3", "qwen3_moe", "qwen3_vl_text", "qwen3_vl_moe_text"}
-                else "generic")
-    # Structural fallbacks when a renamed/unseen HF config carries unambiguous
-    # native schema geometry without a recognized model_type or architecture name.
-    if (
-        ("linear_attention" in layer_types
-         or _int(merged, "full_attention_interval") > 0)
-        and merged.get("linear_num_key_heads")
-        and "mla" not in layer_types
-        and not merged.get("kv_lora_rank")
+    architectures, model_types = _model_identity(config, merged)
+    # Older explicit DiT declarations identify the component through its family tag.
+    if not architectures and merged.get("family") == "dit_video":
+        model_types = (*model_types, "dit_video")
+    profile = _profile_for_identity(architectures, model_types)
+    if merged.get("use_cla") is True and any(
+        _identity_profile(name) == "hunyuan_dense_v1" for name in (*architectures, *model_types)
     ):
-        return "qwen"
-    if merged.get("layer_types"):
-        if any(field in merged for field in _STRUCTURAL_SANDWICH_SLIDING_KEYS):
-            return "gemma4"
-        if any(field in merged for field in _STRUCTURAL_REGION_SPARSE_KEYS):
-            return "step5"
-    if (
-        "sparse_attention_config" in merged
-        or ("num_mtp_modules" in merged and "mla" not in layer_types)
-        or str(merged.get("hidden_act", "")).strip().lower() == "swigluoai"
-    ):
-        return "minimax_m3"
-    return "generic"
+        return "standalone_draft"
+    return profile
+
+
+def _language_model_only(config: Mapping[str, JsonValue], requested: bool) -> bool:
+    text = config.get("text_config")
+    return requested or config.get("language_model_only") is True or (
+        isinstance(text, dict) and text.get("language_model_only") is True
+    )
+
+
+VISION_BACKBONE_ONLY_GAP = "vision_encoder_and_projector:language_backbone_only"
+
+
+def _with_language_model_scope(model: ModelSpec, language_model_only: bool) -> ModelSpec:
+    updates: JsonObject = {"language_model_only": language_model_only}
+    if not language_model_only:
+        return replace(model, metadata=replace_declarations(model.metadata, updates))
+    vision_gaps = {
+        VISION_BACKBONE_ONLY_GAP,
+        "vision_window_attention:full_attention_proxy",
+    }
+    gap_fields = ("unmodeled_features", "degraded_submodules", "coverage_gaps")
+    removed_vision_gap = False
+    has_remaining_gaps = False
+    for field in gap_fields:
+        gaps = entry_value(model.metadata, field).value_or(JsonNull.NULL)
+        if isinstance(gaps, (list, tuple)):
+            kept = [gap for gap in wire_array(gaps, f"model_coverage_invalid:{field}")
+                    if not isinstance(gap, str) or gap not in vision_gaps]
+            removed_vision_gap |= len(kept) != len(gaps)
+            has_remaining_gaps |= bool(kept)
+            updates[field] = kept
+        elif not is_wire_null(gaps):
+            has_remaining_gaps |= bool(gaps)
+    facts = model.catalog_facts
+    if (removed_vision_gap and not has_remaining_gaps
+            and entry_value(model.metadata, "model_coverage").value_or("unknown") == "partial"):
+        updates["model_coverage"] = "complete"
+        if entry_value(facts, "model_coverage").present:
+            facts = replace_declarations(facts, {"model_coverage": "complete"})
+    auxiliary = replace(model.auxiliary.value_or(AuxiliarySpec()), include_vision_weights=False)
+    return replace(model, metadata=replace_declarations(model.metadata, updates), catalog_facts=facts,
+                   auxiliary=Slot.of(auxiliary))
 
 
 def immutable_sequences(value: JsonValue) -> ImmutableConfigValue:

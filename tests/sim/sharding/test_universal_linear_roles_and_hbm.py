@@ -25,6 +25,7 @@ from mindie_agent.sim.catalog.projection_placement import build_parameter_placem
 from mindie_agent.sim.catalog.projection_roles import LinearRole, projection_role
 from mindie_agent.sim.catalog.weight_terms import WeightTerm, placed_weight_shape
 from mindie_agent.sim.catalog.weights import stage_parameter_placement_table, stage_weight_terms
+from mindie_agent.sim.ir.bindings import DTypeCode
 from mindie_agent.sim.ir.linear_sharding import (
     AxisPartition,
     ParameterShardingRule,
@@ -108,7 +109,7 @@ def test_mxfp4_shards_pack_after_k_placement():
     quant = QuantSpec("bf16")
     term = WeightTerm("dense_down", 16, 128, "dense_mlp.down")
     fmt = QuantFormatSpec(
-        "MXFP4", 4, 4, scale_dtype="E8M0", scale_elem_bits=8,
+        "MXFP4", 4, 4, scale_dtype=DTypeCode.FP8_E8M0, scale_elem_bits=8,
         group_shape=(1, 32), scale_pack_multiple=2, fractal_c0_elements=64,
         storage_layout="FRACTAL_NZ",
     )
@@ -140,7 +141,7 @@ def test_fractal_nz_rounds_local_rows_and_k(dtype, bits, c0):
 
 def test_flatquant_and_backing_alias_charge_once():
     fmt = QuantFormatSpec("BF16", 16, 16, transform=TransformSpec(
-        op="flatquant_kronecker", kronecker_factor_shapes=((64, 64), (80, 80)), transform_dtype="BF16",
+        op="flatquant_kronecker", kronecker_factor_shapes=((64, 64), (80, 80)), transform_dtype=DTypeCode.BF16,
     ))
     term = WeightTerm("rotated", 64, 80, "dense", quant_format=Slot.of(fmt), backing_alloc_id="rotated_backing")
     table = build_parameter_placement_table((term, replace(term, name="alias")), QuantSpec("bf16"), ParallelSpec())

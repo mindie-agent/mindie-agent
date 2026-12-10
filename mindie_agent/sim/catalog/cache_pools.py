@@ -12,7 +12,7 @@
 
 [Role]
   Own the single validated ``PoolAllocatorContract`` and ``HybridPoolReceipt``
-  algebra across all four mutually-exclusive structural regimes:
+  algebra across mutually-exclusive structural regimes:
     1. ``dual_pitch_paired_kpool_mamba`` (NoPE/MLA + KPool indexer + KDA runs,
        with ``patch_mamba_config`` manager block normalization),
     2. ``shared_slab_private_aux`` (QSA main/raw/compressed + GDN + private PLE
@@ -20,6 +20,8 @@
     3. ``aliased_window_compressed`` (4 physical backings aliasing SWA, C2
        compressor rings, long/index/folded KV, and optional draft SWA),
     4. ``uniform_independent`` (dense GQA/MLA/DSA/paired-SFA/pure SWA).
+    5. ``dedicated_gqa_kpool_linear`` (independent GQA and compressed-index
+       pages, with per-request index tails and linear-attention state).
   Also expose exact integer dtype byte arithmetic, canonical packed MLA row
   delegation, state/draft pool page pitches, and independent coexistence reports.
 
@@ -47,12 +49,12 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.schema.common import ModelingError
+from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.json_wire import is_wire_null, wire_integer
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import DraftSpec
@@ -113,12 +115,16 @@ REGIME_DUAL_PITCH_KPOOL_MAMBA = "dual_pitch_paired_kpool_mamba"
 REGIME_SHARED_SLAB_PRIVATE_AUX = "shared_slab_private_aux"
 REGIME_ALIASED_WINDOW_COMPRESSED = "aliased_window_compressed"
 REGIME_UNIFORM_INDEPENDENT = "uniform_independent"
+REGIME_DEDICATED_GQA_KPOOL_LINEAR = "dedicated_gqa_kpool_linear"
 VALID_POOL_REGIMES = frozenset({
     REGIME_DUAL_PITCH_KPOOL_MAMBA,
     REGIME_SHARED_SLAB_PRIVATE_AUX,
     REGIME_ALIASED_WINDOW_COMPRESSED,
     REGIME_UNIFORM_INDEPENDENT,
+    REGIME_DEDICATED_GQA_KPOOL_LINEAR,
 })
+_GQA_KPOOL_PAGE_COMPONENTS = frozenset({"gqa_kv", "index_k"})
+_GQA_KPOOL_PRIVATE_COMPONENTS = frozenset({"index_pool_tail", "index_compressor_state", "recurrent_state", "conv_state"})
 
 #: Upstream manager block & slab alignment quanta (grounded in vllm-ascend).
 DEFAULT_MANAGER_BLOCK_ALIGN = 128
@@ -296,6 +302,7 @@ class PoolAllocatorContract:
     stage_main_page_bytes: tuple[int, ...] = ()
     qsa_slot_counts: tuple[int, ...] = ()
     context_shards: int = 1
+    private_state_bytes_by_stage: tuple[int, ...] = field(default_factory=tuple)
 
     def validate_roles(self) -> bool:
         """Verify structural contract integrity invariants."""
@@ -329,12 +336,20 @@ class HybridPoolReceipt:
     per_request_ple_page_bytes: int = 0
 
 
-def _detect_pool_regime(model: ModelSpec) -> str:
+def _detect_pool_regime(model: ModelSpec, runtime: Slot[Software]) -> str:
     """Classify a model into one mutually-exclusive structural pool regime."""
     from mindie_agent.sim.catalog.qwen4_components import is_ple_engram
 
     plans = tuple(model.layer_plans)
-    if declared_field(model.metadata, "cache_allocator").value_or("") == "paired_sfa":
+    model_allocator = declared_field(model.metadata, "cache_allocator").value_or("")
+    runtime_allocator = declared_field(runtime.value.metadata, "cache_allocator").value_or("") if runtime.present else ""
+    shared_slab = any(
+        allocator in ("shared_slab", REGIME_SHARED_SLAB_PRIVATE_AUX) for allocator in (model_allocator, runtime_allocator)
+    )
+    has_ple = model.engram.present and is_ple_engram(model.engram.value)
+    if shared_slab and not has_ple:
+        raise ModelingError("ambiguous_or_incomplete_pool_contract:shared_slab_missing_ple")
+    if model_allocator == "paired_sfa" and not shared_slab:
         return REGIME_UNIFORM_INDEPENDENT
     has_mla_kpool = any(
         p.attention == "mla" and int(p.index_kpool or 1) > 1 and bool(p.owns_index_k)
@@ -353,15 +368,67 @@ def _detect_pool_regime(model: ModelSpec) -> str:
     active_count = sum(bool(flag) for flag in (has_mla_kpool, has_gqa_kpool, has_window_compressed))
     if active_count > 1:
         raise ModelingError("ambiguous_or_incomplete_pool_contract:conflicting_hybrid_roles")
+    if shared_slab and not (has_gqa_kpool and has_linear):
+        raise ModelingError("ambiguous_or_incomplete_pool_contract:shared_slab_incomplete")
     if has_mla_kpool:
         return REGIME_DUAL_PITCH_KPOOL_MAMBA
     if has_gqa_kpool and has_linear:
-        if not model.engram.present or not is_ple_engram(model.engram.value):
-            raise ModelingError("ambiguous_or_incomplete_pool_contract:shared_slab_missing_ple")
-        return REGIME_SHARED_SLAB_PRIVATE_AUX
+        return REGIME_SHARED_SLAB_PRIVATE_AUX if has_ple else REGIME_DEDICATED_GQA_KPOOL_LINEAR
     if has_window_compressed:
         return REGIME_ALIASED_WINDOW_COMPRESSED
     return REGIME_UNIFORM_INDEPENDENT
+
+
+def _resolve_dedicated_gqa_pool_contract(
+    model: ModelSpec, parallel: ParallelSpec, *, raw_block: int, stage_map: tuple[int, ...],
+    runtime: Slot[Software], query_tokens: Slot[int], phase: str,
+) -> PoolAllocatorContract:
+    from mindie_agent.sim.catalog.cache_components import layer_cache_components
+    from mindie_agent.sim.catalog.context_parallel import cp_interleave
+
+    layers = tuple(
+        plan for plan in model.layer_plans
+        if (plan.attention == "gqa" and plan.indexer and plan.index_kpool > 1)
+        or plan.attention in LINEAR_ATTENTION_KINDS
+    )
+    quantum = math.lcm(*(plan.index_kpool for plan in layers if plan.attention == "gqa"))
+    block = _align_up(raw_block, quantum)
+    interleave = cp_interleave(runtime) if parallel.cp > 1 else block
+    pitches = [0] * parallel.pp
+    shareable_pitches = [0] * parallel.pp
+    private = [0] * parallel.pp
+    slots = [0] * parallel.pp
+    for plan in layers:
+        stage = stage_map[plan.index]
+        sizes = layer_cache_components(
+            model, plan, parallel, block, interleave=interleave, block_size=Slot.of(block),
+            runtime=runtime, query_tokens=query_tokens, phase=phase,
+        )
+        pitch = sum(math.ceil(size) for name, size in sizes.items() if name in _GQA_KPOOL_PAGE_COMPONENTS)
+        pitches[stage] += pitch
+        if plan.window <= 0 and parallel.cp == 1 and parallel.pcp == 1:
+            shareable_pitches[stage] += pitch
+        private[stage] += sum(math.ceil(size) for name, size in sizes.items() if name in _GQA_KPOOL_PRIVATE_COMPONENTS)
+        slots[stage] += 1
+
+    contract = PoolAllocatorContract(
+        pool_regime=REGIME_DEDICATED_GQA_KPOOL_LINEAR,
+        raw_block_size=raw_block,
+        normalized_block_size=block,
+        main_page_bytes=max(pitches),
+        small_page_bytes=0,
+        slab_stride_u=0,
+        slab_align_a=1,
+        private_bytes_per_block=0,
+        local_slot_counts=tuple(slots),
+        subsumed_layers=tuple(plan.index for plan in layers),
+        subsumed_components=tuple(sorted(_GQA_KPOOL_PAGE_COMPONENTS | _GQA_KPOOL_PRIVATE_COMPONENTS)),
+        stage_main_page_bytes=tuple(shareable_pitches),
+        private_state_bytes_by_stage=tuple(private),
+        context_shards=parallel.pcp * parallel.cp,
+    )
+    contract.validate_roles()
+    return contract
 
 
 def _mamba_allowance_blocks(runtime: Slot[Software], proposals: int) -> int:
@@ -859,7 +926,7 @@ def resolve_pool_allocator_contract(
     )
     if raw_block <= 0:
         raise ModelingError(f"cache_pool_block_size_invalid:{raw_block}")
-    regime = _detect_pool_regime(model)
+    regime = _detect_pool_regime(model, runtime)
     pp = max(1, int(parallel.pp or 1))
     if regime == REGIME_UNIFORM_INDEPENDENT:
         return PoolAllocatorContract(
@@ -876,6 +943,11 @@ def resolve_pool_allocator_contract(
     stage_map = layer_stage_map(
         model, parallel, runtime.value.pp_layer_partition.value_or(()) if runtime.present else (),
     )
+    if regime == REGIME_DEDICATED_GQA_KPOOL_LINEAR:
+        return _resolve_dedicated_gqa_pool_contract(
+            model, parallel, raw_block=raw_block, stage_map=stage_map,
+            runtime=runtime, query_tokens=query_tokens, phase=phase,
+        )
     if str(phase or "decode").strip().lower() == "prefill":
         proposals = 0
     elif query_tokens.present:
@@ -918,7 +990,7 @@ def _subsumed_and_outside_by_stage(
     """Compute per-stage subsumed logical component bytes and outside replay bytes."""
     from mindie_agent.sim.catalog.cache_components import layer_cache_components, layer_stage_map
     from mindie_agent.sim.catalog.cache_draft import draft_cache_components
-    from mindie_agent.sim.catalog.context_parallel import owned_positions
+    from mindie_agent.sim.catalog.context_parallel import cp_interleave, owned_positions
 
     pp = max(1, int(parallel.pp or 1))
     subsumed = [0] * pp
@@ -936,13 +1008,17 @@ def _subsumed_and_outside_by_stage(
     qsa_rows = owned_positions(
         0, sequence_tokens - 1, contract.context_shards, contract.normalized_block_size, 0,
     ) if shard_qsa else sequence_tokens
+    interleave = (
+        cp_interleave(runtime) if contract.pool_regime == REGIME_DEDICATED_GQA_KPOOL_LINEAR and parallel.cp > 1
+        else contract.normalized_block_size
+    )
     for lp in model.layer_plans:
         st = stage_map[lp.index] if lp.index < len(stage_map) else pp - 1
         qsa = shard_qsa and lp.attention == "gqa" and lp.indexer
         comps = layer_cache_components(
             model, lp, qsa_parallel if qsa else parallel, qsa_rows if qsa else sequence_tokens,
             capacity_padded=True,
-            interleave=contract.normalized_block_size,
+            interleave=interleave,
             block_size=Slot.of(contract.normalized_block_size),
             runtime=runtime,
             query_tokens=query_tokens,
@@ -1161,6 +1237,17 @@ def evaluate_hybrid_pool_receipt(
         sequence_tokens=seq, num_requests=reqs, runtime=runtime,
         query_tokens=query_tokens, draft_kind=eff_draft, phase=phase,
     )
+    if contract.pool_regime == REGIME_DEDICATED_GQA_KPOOL_LINEAR:
+        return HybridPoolReceipt(
+            contract=contract,
+            blocks_per_request=_ceil_div(seq, contract.normalized_block_size),
+            total_pool_bytes_by_stage=subsumed,
+            subsumed_logical_bytes_by_stage=subsumed,
+            stride_reserve_by_stage=(0,) * pp,
+            outside_replay_bytes_by_stage=outside_replay,
+            private_bytes_by_stage=tuple(reqs * size for size in contract.private_state_bytes_by_stage),
+            pool_unit_bytes_by_stage=contract.stage_main_page_bytes,
+        )
     if contract.pool_regime == REGIME_DUAL_PITCH_KPOOL_MAMBA:
         return _eval_kpool_mamba_receipt(
             contract, parallel, seq=seq, reqs=reqs,
@@ -1197,6 +1284,7 @@ __all__ = [
     "PoolAllocatorContract",
     "QSA_SUBPAGE_KERNEL_BLOCK",
     "REGIME_ALIASED_WINDOW_COMPRESSED",
+    "REGIME_DEDICATED_GQA_KPOOL_LINEAR",
     "REGIME_DUAL_PITCH_KPOOL_MAMBA",
     "REGIME_SHARED_SLAB_PRIVATE_AUX",
     "REGIME_UNIFORM_INDEPENDENT",

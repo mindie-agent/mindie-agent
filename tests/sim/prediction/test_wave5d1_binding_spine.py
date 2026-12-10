@@ -15,6 +15,7 @@ from dataclasses import replace
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.prediction.body_defaults import (
     TargetGraphSet,
@@ -168,8 +169,9 @@ def test_native_mixed_attention_layout_keeps_the_abi_spelling() -> None:
 
 
 def test_disaggregated_body_keeps_each_pool_report() -> None:
+    admission_mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
     case = api.compose_case("qwen3-8b", "a5", options={
-        "layers": 1, "prompt_tokens": 4, "output_tokens": 2,
+        "layers": 1, "prompt_tokens": 4, "output_tokens": 2, "admission_mode": admission_mode,
     })
     declaration = {
         **plain_json_object(case.to_dict()),
@@ -178,7 +180,7 @@ def test_disaggregated_body_keeps_each_pool_report() -> None:
     report = predict_body(
         declaration, scope="body", phase="decode", tokens=1, context=4, sequences=1,
         primitives=None, recipes=None, lower=None, event_limit=0,
-        primitive_table=None, resource_fusion=False,
+        primitive_table=None, resource_fusion=False, admission_mode=admission_mode,
     )
     assert report["deployment"] == "disaggregated"
     assert set(report["pools"]) == {"prefill", "decode"}

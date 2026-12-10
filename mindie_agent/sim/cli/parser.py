@@ -43,6 +43,7 @@ from .options import (
     MTP_ACCEPT_HELP,
     STEP_PHASES,
     SimArgumentParser,
+    add_admission_mode,
     add_execution_arguments,
     add_runtime_arguments,
     add_stdout_only_argument,
@@ -75,7 +76,7 @@ CLI_HELP_DESCRIPTION = (
     "  2. Calibration & Hardware Onboarding:\n"
     "       onboard-sku / onboard-operator / observations / accuracy / validate / obs / calibrate\n"
     "  3. Solvers & Comparative Analysis:\n"
-    "       sweep / sla / screen / efficiency / feature-tracks / compare (skus|study|cohorts) / optimize\n"
+    "       sweep / sla / screen / efficiency / feature-tracks / compare (skus|study|cohorts) / optimize / headroom\n"
     "  4. Low-Level Primitives & Readiness:\n"
     "       compose / predict (service|step|tiers|call) / graph / operators / inspect (case|structure) / build-accel / doctor / remote-guide / extensions"
 )
@@ -83,7 +84,7 @@ CLI_HELP_DESCRIPTION = (
 CLI_HELP_EPILOG = "Run 'mindie sim quickstart' for complete report commands with their inputs."
 
 PUBLIC_COMMANDS = frozenset({
-    "extensions", "structure", "compare-cohorts",
+    "extensions", "structure", "compare-cohorts", "headroom",
 })
 
 DELEGATED_COMMANDS = frozenset({
@@ -183,7 +184,7 @@ def _add_step_request_arguments(parser: argparse.ArgumentParser, *, serving: boo
     scopes = ("body", "model", "serving") if serving else ("body", "model")
     parser.add_argument("--scope", choices=scopes)
     parser.add_argument("--step-id", help="select a saved profiler step from the Case")
-    parser.add_argument("--allow-diagnostic", action="store_true", help="evaluate a diagnostic Case with non-production provenance")
+    add_admission_mode(parser)
 
 
 def _add_prediction_arguments(parser: argparse.ArgumentParser) -> None:
@@ -238,6 +239,22 @@ def _add_sdk_step_parsers(sub: argparse._SubParsersAction[_ParserT]) -> None:
     opt.add_argument("--event-limit", type=int, default=0)
     opt.add_argument("--primitives")
     opt.add_argument("--output", "-o")
+    add_admission_mode(opt)
+
+    headroom = sub.add_parser("headroom", help="compare simulator latency, ideal-target latency, and the physical roofline")
+    headroom.add_argument("--model", required=True)
+    headroom.add_argument("--hardware", required=True)
+    headroom.add_argument("--phase", choices=STEP_PHASES, default="decode")
+    headroom.add_argument("--tokens", type=int, default=1)
+    headroom.add_argument("--context", type=int, default=0)
+    headroom.add_argument("--sequences", type=int, default=1)
+    headroom.add_argument("--scope", choices=("body", "model"), default="model")
+    for flag in ("--tp", "--dp", "--ep", "--pp"):
+        headroom.add_argument(flag, type=int, default=1)
+    headroom.add_argument("--quant")
+    headroom.add_argument("--language-model-only", action="store_true")
+    headroom.add_argument("--json", action="store_true", help="emit the result as JSON")
+    add_admission_mode(headroom)
 
 
 def _add_kv_transfer_rate(parser: argparse.ArgumentParser) -> None:
@@ -256,6 +273,7 @@ def _add_catalog_and_solve_parsers(sub: argparse._SubParsersAction[_ParserT]) ->
         help="one-shot deployment solver: capacity ledger, PD/colocated optimum, 4-track waterfall, roofline",
     )
     solve.add_argument("--model", required=True)
+    add_admission_mode(solve)
     solve.add_argument("--hardware", default="a3")
     solve.add_argument("--num-devices", type=int, default=None)
     solve.add_argument("--prompt-tokens", type=int, default=None)
@@ -399,6 +417,7 @@ def _add_eval_and_obs_parsers(sub: argparse._SubParsersAction[_ParserT]) -> None
 
     study = sub.add_parser("study", help="compare explicit candidates across operator or graph probes")
     study.add_argument("manifest")
+    add_admission_mode(study, default=None)
     study.add_argument("--primitives")
     study.add_argument("--output", "-o")
 
@@ -429,6 +448,8 @@ def _add_compose_and_waterfall_parsers(sub: argparse._SubParsersAction[_ParserT]
     compose = sub.add_parser("compose", help="deterministically synthesize a complete simulation Case")
     compose.add_argument("--model")
     compose.add_argument("--hardware")
+    compose.add_argument("--language-model-only", action="store_true")
+    add_admission_mode(compose)
     for flag in ("--tp", "--dp", "--ep", "--pp", "--pcp", "--dcp", "--concurrency"):
         compose.add_argument(flag, type=int)
     compose.add_argument("--sp", action=argparse.BooleanOptionalAction, default=None)
@@ -480,6 +501,7 @@ def _add_compose_and_waterfall_parsers(sub: argparse._SubParsersAction[_ParserT]
     add_runtime_arguments(compose, command="compose")
 
     ft = sub.add_parser("feature-tracks", help="4-level waterfall (eager -> shipping -> proposed -> target -> roofline)")
+    add_admission_mode(ft)
     ft.add_argument("--model", required=True)
     ft.add_argument("--hardware", default="a3")
     ft.add_argument("--stack", default=None)
@@ -555,6 +577,7 @@ def _add_sweep_efficiency_sla_parsers(sub: argparse._SubParsersAction[_ParserT])
     sweep.add_argument("--jobs", default="auto", help="worker budget for independent topology candidates")
     sweep.add_argument("--hardware-derivations", default=None, help="JSON file with named derivation records")
     add_execution_arguments(sweep)
+    add_admission_mode(sweep)
 
     eff = sub.add_parser("efficiency", help="operator-level MBU/MFU decomposition and physical roofline analysis")
     eff.add_argument("case")
@@ -568,6 +591,7 @@ def _add_sweep_efficiency_sla_parsers(sub: argparse._SubParsersAction[_ParserT])
     eff.add_argument("--pmu")
     eff.add_argument("--skip-graph", action="store_true")
     eff.add_argument("--output", "-o")
+    add_admission_mode(eff)
 
     sla = sub.add_parser("sla", help="SLA-constrained concurrency and hardware scaling solver")
     sla.add_argument("case")
@@ -589,6 +613,7 @@ def _add_sweep_efficiency_sla_parsers(sub: argparse._SubParsersAction[_ParserT])
     sla.add_argument("--output", "-o")
     add_runtime_arguments(sla, command="sla")
     add_execution_arguments(sla)
+    add_admission_mode(sla)
 
 
 def parse_placement(command: str, rest: Sequence[str]) -> tuple[argparse.Namespace, tuple[str, ...]]:
@@ -641,6 +666,7 @@ def build_parser(*, prog: str = "mindie sim") -> argparse.ArgumentParser:
     sub = root.add_subparsers(dest="command", required=True)
     _add_report_and_matrix_parsers(sub)
     screen = sub.add_parser("screen", help="screen candidate configurations against modeled capacity and timing")
+    add_admission_mode(screen)
     screen.add_argument("--input-file", required=True, help="JSON candidate array or '-' for stdin")
     screen.add_argument("--metric-name", default="throughput_tok_s")
     screen.add_argument("--direction", choices=("maximize", "minimize"), default="maximize")

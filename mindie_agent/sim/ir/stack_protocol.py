@@ -27,11 +27,12 @@ from mindie_agent.contracts.ir.capability import (
 )
 from mindie_agent.contracts.reconciliation import Qwen4ExpSyncEvidence as Qwen4ExpSyncEvidence
 from mindie_agent.sim.ir.bindings import AdapterGenerationId as AdapterGenerationId
-from mindie_agent.sim.ir.bindings import ModelingError, ValidatedDomainId
-from mindie_agent.sim.ir.feature_plan import EngineFeatureEssenceIR
+from mindie_agent.sim.ir.bindings import ModelingError, ModelKey, ResourceKey, ValidatedDomainId
+from mindie_agent.sim.ir.domain_types import SealedStackState, parse_stack_revision
+from mindie_agent.sim.ir.feature_plan import EngineFeatureEssenceIR, ResolvedFeaturePlan
 from mindie_agent.sim.ir.op_enums import MoeCommMode
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
-from mindie_agent.sim.ir.total_values import JsonObject, JsonValue
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
 
 _LaunchIngress = TypeVar("_LaunchIngress", covariant=True)
 _Hooks = TypeVar("_Hooks")
@@ -41,6 +42,21 @@ _BOOTSTRAP_LOCK = Lock()
 LaunchPlan: TypeAlias = PhysicalKernelPlan | Mapping[str, JsonValue]
 LaunchRuntimeByRole: TypeAlias = Mapping[str, Mapping[str, JsonValue]]
 EMPTY_LAUNCH_RUNTIME: LaunchRuntimeByRole = MappingProxyType({})
+
+
+def project_stack_state(
+    model: ModelKey,
+    features: ResolvedFeaturePlan,
+    *,
+    stack_revision: str,
+) -> SealedStackState:
+    """Seal the stack identity and framework-neutral policies used by a step."""
+    return SealedStackState(
+        model=Slot.of(model), stack=Slot.of(ResourceKey(features.stack_id)),
+        stack_revision=Slot.of(parse_stack_revision(stack_revision)) if stack_revision else EMPTY_SLOT,
+        sequence_parallel=Slot.of(features.essence.sequence_parallel),
+        capture=Slot.of(features.essence.capture), speculation=Slot.of(features.essence.speculative),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +143,9 @@ class ServingStackAdapter(Protocol[_LaunchIngress]):
 
     def resolve_deployment_binding(
         self, qualified: QualifiedPolicy, ctx: QualificationContext,
-    ) -> ResolvedDeploymentBinding: ...
+    ) -> ResolvedDeploymentBinding:
+        """Project qualified feature decisions into a framework-neutral deployment binding."""
+        ...
 
     def emit_launch_bundle(
         self, plan: LaunchPlan,

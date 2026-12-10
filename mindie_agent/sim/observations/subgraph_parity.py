@@ -3084,7 +3084,7 @@ def _select_soc_variant(
         ("MoeDistributeCombineV3", "MoeDistributeCombineV2", "MoeDistributeCombineV3" if is_a5 else "MoeDistributeCombineV2"),
         ("MoeInitRoutingV3", "MoeInitRoutingV2", "MoeInitRoutingV3" if is_a5 else "MoeInitRoutingV2"),
         ("DynamicMxQuant", "DynamicQuantV2", "DynamicMxQuant" if is_a5 else "DynamicQuantV2"),
-        ("ScatterPaKvCache", "ReshapeAndCache", "ScatterPaKvCache" if is_a5 else "ReshapeAndCache"),
+        ("ScatterPaKvCache", "ReshapeAndCache", "ScatterPaKvCache"),
         ("CausalConv1dUpdate", "CausalConv1d", "CausalConv1dUpdate" if is_decode else "CausalConv1d"),
         ("RecurrentGatedDeltaRule", "ChunkGatedDeltaRuleFwd", "RecurrentGatedDeltaRule" if is_decode else "ChunkGatedDeltaRuleFwd"),
         ("RecurrentKda", "ChunkKdaFwd", "RecurrentKda" if is_decode else "ChunkKdaFwd"),

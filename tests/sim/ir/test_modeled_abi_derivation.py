@@ -18,7 +18,7 @@ from mindie_agent.contracts.abi_registry import CANN_EXTENDED_OP_TEMPLATES
 from mindie_agent.contracts.abi_signatures import DEFAULT_ABI_REGISTRY
 from mindie_agent.contracts.ir.capability import CapabilityGap
 from mindie_agent.sim.ir.abi_derivation import derive_modeled_abi_invocation
-from mindie_agent.sim.ir.bindings import ResolvedAbiCapability
+from mindie_agent.sim.ir.bindings import DTypeCode, ResolvedAbiCapability, parse_dtype_code
 from mindie_agent.sim.ir.leaf_specs import (
     CacheCommitKernelSpec,
     CollectiveKernelSpec,
@@ -27,7 +27,12 @@ from mindie_agent.sim.ir.leaf_specs import (
     RotaryParams,
     VectorNormKernelSpec,
 )
-from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp, PhysicalTensorLayout
+from mindie_agent.sim.ir.physical_plan import (
+    HcclCommGroup,
+    PhysicalKernelOp,
+    PhysicalTensorLayout,
+    parse_physical_storage_format,
+)
 from mindie_agent.sim.ir.total_values import Slot
 
 pytestmark = pytest.mark.tier0
@@ -37,16 +42,18 @@ _VECTOR_SPEC = VectorNormKernelSpec(variant="elementwise_generic")
 def _tensor(
     name: str,
     shape: tuple[int, ...],
-    dtype: str = "bf16",
+    dtype: str | DTypeCode = DTypeCode.BF16,
     *,
     layout: str = "ND",
     physical: tuple[int, ...] | None = None,
 ) -> PhysicalTensorLayout:
+    dtype_code = parse_dtype_code(dtype)
     element_bytes = {
-        "bf16": 2, "int8": 1, "int32": 4, "int64": 8, "fp32": 4, "FLOAT8_E4M3FN": 1,
-    }[dtype]
+        DTypeCode.BF16: 2, DTypeCode.INT8: 1, DTypeCode.INT32: 4,
+        DTypeCode.INT64: 8, DTypeCode.FP32: 4, DTypeCode.FP8_E4M3: 1,
+    }[dtype_code]
     physical = shape if physical is None else physical
-    return PhysicalTensorLayout(name, shape, physical, layout, dtype,
+    return PhysicalTensorLayout(name, shape, physical, parse_physical_storage_format(layout), dtype_code,
                                 prod(shape) * element_bytes, prod(physical) * element_bytes)
 
 
@@ -131,7 +138,7 @@ def test_fp8_paged_cache_matches_capture_signature():
         _tensor("cache", (32, 128, 2, 128), fp8, layout="PA_BSND"),
         _tensor("slot_mapping", (3,), "int32"),
     )
-    op = _op("ScatterPaCache", inputs, (inputs[1],), spec=CacheCommitKernelSpec(cache_dtype=fp8))
+    op = _op("ScatterPaCache", inputs, (inputs[1],), spec=CacheCommitKernelSpec(cache_dtype=DTypeCode.FP8_E4M3))
     result = derive_modeled_abi_invocation(op)
     invocation = result.invocation
     captured = derive_captured_abi_invocation(

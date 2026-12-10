@@ -21,11 +21,17 @@ from random import Random
 from typing import Literal, TypeVar
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hardware_derivation import derive_hardware_sku
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.roofline import kernel_receipt
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.bindings import ResolvedAbiCapability, ResolvedHardwareEnv
+from mindie_agent.sim.ir.bindings import (
+    DTypeCode,
+    ResolvedAbiCapability,
+    ResolvedHardwareEnv,
+    parse_dtype_code,
+)
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.leaf_specs import (
     AttentionKernelSpec,
@@ -42,14 +48,23 @@ from mindie_agent.sim.ir.leaf_specs import (
     RotaryParams,
     VectorNormKernelSpec,
 )
+from mindie_agent.sim.ir.logical_graph import logical_boundary_sha256
 from mindie_agent.sim.ir.origin_receipt import EvaluatedKernelReceipt, EvaluatedOriginReceipt
-from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp, PhysicalKernelPlan
-from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.ir.physical_plan import (
+    HcclCommGroup,
+    PhysicalKernelOp,
+    PhysicalKernelPlan,
+    executable_port_bindings,
+)
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.primitives.loader import load_primitives
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.schema.common import UnmodeledCapabilityError
 from mindie_agent.sim.schema.step import StepRequest
 from tests.property._pbt import for_all
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
@@ -133,8 +148,8 @@ def _compile(
 ) -> tuple[CanonicalOriginSpine, PhysicalKernelPlan]:
     spine = CanonicalOriginSpine(case)
     environment = spine.resolve_environment(request)
-    graph = spine.build_logical_graph(request, environment)
-    return spine, spine.compile_physical_plan(graph, environment.hardware)
+    invocation = spine.resolve_invocation(request, environment=environment)
+    return spine, spine.compile_physical_plan(invocation.program, invocation)
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,7 +162,7 @@ class _ModelShape:
     heads: int
     kv_heads: int
 
-    def config(self, *, top_k: int = 2) -> dict[str, str | int | list[str]]:
+    def config(self, *, top_k: int = 2) -> dict[str, str | int | bool | list[str]]:
         return {
             "name": "pbt-inline-moe" if self.experts else "pbt-inline-dense",
             "model_type": "qwen3_moe" if self.experts else "qwen3",
@@ -164,6 +179,8 @@ class _ModelShape:
             "vocab_size": self.vocab_size,
             "torch_dtype": "bfloat16" if self.dtype == "bf16" else "float16",
             "hidden_act": "silu",
+            "attention_bias": False,
+            "qkv_bias": False,
             "max_position_embeddings": 4096,
         }
 
@@ -185,11 +202,18 @@ def test_unseen_model_composes_and_evaluates_with_bound_runtime(
 
     def check(shape: _ModelShape) -> None:
         case = compose_case(shape.config(), _SKUS[arch], options={
+            "admission_mode": _PROBE,
             "num_devices": 1, "tp": 1, "dp": 1, "ep": 1, "prompt_tokens": 16, "output_tokens": 2,
             # The fused split-QKV, RMSNorm and MRoPE Triton ABI requires BF16.
             "exclude_optimizations": ("qkv_norm_rope_fusion",) if dtype == "fp16" else (),
         })
-        request = StepRequest("decode", context=16, sequences=2, scope="model")
+        request = StepRequest("decode", context=16, sequences=2, scope="model", admission_mode=_PROBE)
+        if dtype == "fp16":
+            # The bundled Index ABI covers BF16 embeddings. Check the full-model
+            # rejection and exercise the same FP16 geometry from the body boundary.
+            with pytest.raises(UnmodeledCapabilityError, match="embedding:.*rejected_dtype:operand_tuple_mismatch"):
+                _compile(case, request)
+            request = replace(request, scope="body")
         spine, plan = _compile(case, request)
         assert plan.hardware_env.soc_arch == arch
         assert (case.model.hidden_size, case.model.layers, case.model.num_experts, case.model.vocab_size,
@@ -201,22 +225,22 @@ def test_unseen_model_composes_and_evaluates_with_bound_runtime(
         assert ops
         for op in ops:
             op.validate_executable_abi()
-        receipt = spine.evaluate(plan, "model")
+        receipt = spine.evaluate(plan, request.scope)
         assert receipt.summary.step_span_us > 0
         _assert_bound(receipt.summary.step_span_us, receipt.summary.l_star_step_us)
         assert {row.occurrence_key for row in receipt.kernels} == {op.occurrence_key for op in ops}
         for row in receipt.kernels:
             assert isfinite(row.start_us) and row.start_us >= 0, row.occurrence_key
             _assert_bound(row.duration_us, row.l_star_us)
-            assert row.capture_lineage is not None, row.occurrence_key
+            assert row.capture_lineage.present, row.occurrence_key
             if row.compute_ops or row.vector_ops or row.hbm_total_bytes or row.link_bytes:
                 assert row.duration_us > 0, row.occurrence_key
         binding = receipt.hardware_env.primitive_binding
         assert binding.mode == "bundled"
         calibration = receipt.hardware_env.calibration_receipt
-        assert calibration is not None
-        assert primitives.source is not None and binding.manifest_sha256 == primitives.source.manifest_sha256
-        warnings = (*calibration.warnings, *primitives.warnings)
+        assert calibration.present
+        assert primitives.source.present and binding.manifest_sha256 == primitives.source.value.manifest_sha256
+        warnings = (*calibration.value.warnings, *primitives.warnings)
         assert all("uncalibrated" not in warning.lower() for warning in warnings), warnings
 
     minimum = _ModelShape(512, 1, 8 if moe else 0, 1024, dtype, 4, 1)
@@ -235,11 +259,31 @@ class _Replay:
     plan: PhysicalKernelPlan
 
     def run(self, op: PhysicalKernelOp) -> EvaluatedOriginReceipt:
-        return self.spine.evaluate(replace(
+        replica, _, rank, op_id = op.occurrence_key
+        roots = ((replica, op_id),)
+        kernels = ((rank, (op,)),)
+        envelope = self.plan.execution_envelope.value
+        graph_sha = logical_boundary_sha256(envelope.logical_graph_payload_sha256, roots)
+        envelope = replace(
+            envelope, logical_roots=roots, subgraph_demand_sha256="", pre_contraction_demand_sha256="",
+            runner_schedule=replace(envelope.runner_schedule, runner_io=False, transfers_by_replica=()),
+        ).with_port_bindings(graph_sha, executable_port_bindings(kernels))
+        context = replace(self.plan.replay_context.value, logical_op_ids=roots, runner_io=False)
+        standalone = replace(
             self.plan,
-            kernels_by_rank=((op.occurrence_key[2], (op,)),),
+            logical_graph_sha256=graph_sha,
+            kernels_by_rank=kernels,
+            subgraph_demand=EMPTY_SLOT,
+            pre_contraction_demand=EMPTY_SLOT,
+            semantic_regions=(),
             persistent_buffers=(),
-        ), "model")
+            capture_segments=(),
+            capture_declarations=(),
+            directed_wire_cuts_us=(),
+            replay_context=Slot.of(context),
+            execution_envelope=Slot.of(envelope),
+        )
+        return self.spine.evaluate(standalone, envelope.replay_scope.step_scope)
 
     def measure(self, op: PhysicalKernelOp) -> EvaluatedKernelReceipt:
         result = self.run(op)
@@ -256,10 +300,11 @@ def _prepare_replay(arch: _Arch) -> _Replay:
     # simulator assets. Each evaluation replaces its kernel plan immutably.
     shape = _ModelShape(512, 1, 0, 1024, "bf16", 8, 2)
     case = compose_case(shape.config(), _SKUS[arch], options={
+        "admission_mode": _PROBE,
         "num_devices": 2, "tp": 1, "dp": 1, "ep": 1,
         "prompt_tokens": 16, "output_tokens": 2, "raw_eager": True,
     })
-    spine, plan = _compile(case, StepRequest("decode", context=16, scope="model"))
+    spine, plan = _compile(case, StepRequest("decode", context=16, scope="model", admission_mode=_PROBE))
     return _Replay(spine, plan)
 
 
@@ -275,12 +320,14 @@ def replay(isolate_host_environment: Path) -> _ReplayFor:
 def _matrix(
     m: int, n: int, k: int, dtype: _CubeDtype, *, tiles: tuple[int, int, int] = (16, 32, 64),
 ) -> PhysicalKernelOp:
+    dtype_code = parse_dtype_code(dtype)
     spec = MatrixKernelSpec(
-        m=m, n=n, k=k, dtype_a=dtype, dtype_b=dtype, compute_dtype=dtype,
-        output_dtype="bf16" if dtype == "fp8_e4m3" else dtype,
+        m=m, n=n, k=k, dtype_a=dtype_code, dtype_b=dtype_code, compute_dtype=dtype_code,
+        output_dtype=DTypeCode.BF16 if dtype_code == DTypeCode.FP8_E4M3 else dtype_code,
         layout_b="ND", tile_m=tiles[0], tile_n=tiles[1], tile_k=tiles[2],
     )
-    return _kernel("matrix", spec, "aclnnMatmul", "aclnnMatmul")
+    return _kernel("matrix", spec, "aclnnMatmul", "aclnnMatmul",
+                   work=ResourceWorkTerms(aic_flops=((dtype, 2 * m * n * k),)))
 
 
 def _attention(family: str, shape: _Shape) -> PhysicalKernelOp:
@@ -291,23 +338,27 @@ def _attention(family: str, shape: _Shape) -> PhysicalKernelOp:
         variant, impl = "mla_decode", "mla_decode"
     else:
         variant, impl = "paged_mla", "paged_mla_attention"
+    dtype_code = parse_dtype_code(shape.dtype)
     spec = AttentionKernelSpec(
         variant=variant, batch_size=shape.batch, query_tokens=shape.batch,
         sequences=((1, shape.seq_len),) * shape.batch, num_q_heads=shape.heads,
         head_dim=576 if mla else shape.width, v_head_dim=512 if mla else shape.width,
-        query_dtype=shape.dtype, kv_dtype=shape.dtype, output_dtype=shape.dtype,
+        query_dtype=dtype_code, kv_dtype=dtype_code, output_dtype=dtype_code,
         mla=Slot.of(bound_mla) if (bound_mla := MlaParams(512, v_head_dim=512) if mla else None) is not None else Slot(),
         paged=Slot.of(bound_paged) if (bound_paged := PagedAttentionParams(page_size=128) if family == "paged_mla" else None) is not None else Slot(),
     )
-    return _kernel(family, spec, impl, "aclnnFusedInferAttentionScore")
+    flops = 2 * shape.batch * shape.seq_len * shape.heads * (spec.head_dim + spec.v_head_dim)
+    return _kernel(family, spec, impl, "aclnnFusedInferAttentionScore",
+                   work=ResourceWorkTerms(aic_flops=((shape.dtype, flops),)))
 
 
 def _tiny_kernel(family: str, sample: _Shape) -> PhysicalKernelOp:
     if family == "matrix":
         return _matrix(sample.batch, sample.width, sample.width, sample.dtype)
     if family == "vector":
+        dtype_code = parse_dtype_code(sample.dtype)
         spec = VectorNormKernelSpec(
-            rows=sample.batch, width=sample.width, input_dtype=sample.dtype, output_dtype=sample.dtype,
+            rows=sample.batch, width=sample.width, input_dtype=dtype_code, output_dtype=dtype_code,
         )
         return _kernel("vector", spec, "torch_npu.npu_rms_norm", "aclnnRmsNorm")
     return _attention(family, sample)
@@ -345,8 +396,8 @@ def test_tiny_lstar_has_no_software_floor(request, replay: _ReplayFor, arch: _Ar
         # The same admitted work under two software envelopes must have the same L*.
         # kernel_receipt gets a replay window long enough for both envelopes.
         changed = replace(program, floor=replace(program.floor, minimum_ms=0.02))
-        nominal = kernel_receipt(op, pipeline.plan.hardware_env, 0.0, 100.0, program)
-        delayed = kernel_receipt(op, pipeline.plan.hardware_env, 0.0, 100.0, changed)
+        nominal = kernel_receipt(op, pipeline.plan.hardware_env, 0.0, 100.0, Slot.of(program))
+        delayed = kernel_receipt(op, pipeline.plan.hardware_env, 0.0, 100.0, Slot.of(changed))
         assert delayed.l_star_us == pytest.approx(nominal.l_star_us, abs=_EPS_US, rel=0), (
             f"changing only the software envelope changed L* {nominal.l_star_us} -> {delayed.l_star_us} us"
         )
@@ -381,7 +432,8 @@ def _cube_cut(hw: ResolvedHardwareEnv, sample: _CubeShape) -> EvaluatedKernelRec
         aic_flops=((sample.dtype, 2 * m * n * k),),
         hbm_read_bytes=input_bytes * (m * k + k * n), hbm_write_bytes=output_bytes * m * n,
     ))
-    row = kernel_receipt(op, hw, 0.0, 1e6, None)
+    service_us = 2 * m * n * k / (hw.native_cube_peak_tflops(sample.dtype) * 1e6)
+    row = kernel_receipt(op, hw, 0.0, 2 * service_us, EMPTY_SLOT)
     _assert_bound(row.duration_us, row.l_star_us)
     assert row.bound_type == "aic", f"probe must remain Cube bound: {row.bound_type}"
     return row
@@ -419,7 +471,7 @@ def test_a5_lstar_uses_rated_cube_throughput(
     request, replay: _ReplayFor, sku: str, cores: int, half_peak: float, fp8_peak: float, fp32_peak: float,
 ):
     hw = resolve_hardware_env(sku, mode="disabled")
-    assert hw.microarch is not None and hw.microarch.aic_count == cores
+    assert hw.microarch.present and hw.microarch.value.aic_count == cores
     rated_peaks: tuple[tuple[_CubeDtype, float], ...] = (
         ("bf16", half_peak), ("fp16", half_peak), ("fp8_e4m3", fp8_peak), ("fp32", fp32_peak),
     )
@@ -462,7 +514,7 @@ def test_hbm_lstar_matches_bytes_and_inverse_bandwidth(request):
         # Exercise physical peak vs effective HBM cap end to end in derivation.
         # Read-only streamed weights isolate the HBM resource in the ideal cut.
         io = ResourceWorkTerms(hbm_read_bytes=sample.elements * 2)
-        spec = VectorNormKernelSpec(rows=1, width=sample.elements, input_dtype=sample.dtype)
+        spec = VectorNormKernelSpec(rows=1, width=sample.elements, input_dtype=parse_dtype_code(sample.dtype))
         op = _kernel("vector", spec, "torch_npu.npu_rms_norm", "aclnnRmsNorm", work=io)
         floors = []
         for bandwidth in (sample.bandwidth_gbps, sample.bandwidth_gbps * sample.scale):
@@ -471,10 +523,11 @@ def test_hbm_lstar_matches_bytes_and_inverse_bandwidth(request):
                 hbm_efficiency=0.75,
             )
             hw = resolve_hardware_env(hardware, mode="disabled")
-            row = kernel_receipt(op, hw, 0.0, 100.0, None)
+            service_us = io.hbm_read_bytes / (bandwidth * 1e3)
+            row = kernel_receipt(op, hw, 0.0, 2 * service_us, EMPTY_SLOT)
             _assert_bound(row.duration_us, row.l_star_us)
             assert row.bound_type == "hbm"
-            assert row.l_star_us == pytest.approx(io.hbm_read_bytes / (bandwidth * 1e3), rel=1e-12)
+            assert row.l_star_us == pytest.approx(service_us, rel=1e-12)
             floors.append(row.l_star_us)
         assert floors[0] == pytest.approx(floors[1] * sample.scale, rel=1e-12)
 
@@ -487,11 +540,11 @@ def _gdn(family: str, sample: _Shape) -> PhysicalKernelOp:
     if not prefill:
         implementation = symbol = "aclnnRecurrentGatedDeltaRule"
     elif sample.arch == "A5":
-        implementation, symbol = "gdn_prefill_arch35", "aclnnChunkGatedDeltaRuleArch35"
+        implementation, symbol = "gdn_prefill_arch35", "aclnnChunkGatedDeltaRule"
     else:
-        implementation, symbol = "gdn_prefill_fla_chunk64_external_qk_kv", "aclnnChunkGatedDeltaRuleArch22"
+        implementation, symbol = "gdn_prefill_fla_chunk64_external_qk_kv", "aclnnChunkGatedDeltaRule"
     spec = RecurrentKernelSpec(
-        variant="gdn_prefill_chunk64" if prefill else "gdn_decode", dtype=sample.dtype,
+        variant="gdn_prefill_chunk64" if prefill else "gdn_decode", dtype=parse_dtype_code(sample.dtype),
         lengths=(sample.seq_len,) * sample.batch,
         gdn=Slot.of(GdnParams(sample.heads, sample.heads, sample.heads, sample.width, sample.width)),
     )
@@ -505,37 +558,42 @@ def _scaling_kernel(family: str, sample: _Shape) -> PhysicalKernelOp:
     if family == "mx_quant_matrix":
         spec = MatrixKernelSpec(
             variant="mxfp4_gemm", m=32 * batch, n=width, k=2 * width,
-            dtype_a="mxfp4", dtype_b="mxfp4", compute_dtype="mxfp4", output_dtype=dtype,
+            dtype_a=DTypeCode.MXFP4, dtype_b=DTypeCode.MXFP4, compute_dtype=DTypeCode.MXFP4,
+            output_dtype=parse_dtype_code(dtype),
         )
-        return _kernel(family, spec, "deepgemm_mx4", "aclnnQuantMatmulV5")
+        return _kernel(family, spec, "deepgemm_mx4", "aclnnQuantMatmulV5",
+                       work=ResourceWorkTerms(aic_flops=(("mxfp4", 2 * spec.m * spec.n * spec.k),)))
     if family == "grouped_moe":
         return _grouped((32 * batch,) * sample.heads, width, dtype)
     if family in {"attention", "mla", "paged_mla"}:
         return _attention(family, sample)
     if family == "kda":
         spec = RecurrentKernelSpec(
-            variant="kda_chunk_prefill", lengths=(sample.seq_len,) * batch, dtype=dtype,
+            variant="kda_chunk_prefill", lengths=(sample.seq_len,) * batch, dtype=parse_dtype_code(dtype),
             kda=Slot.of(KdaParams(sample.heads, sample.heads, width, width, use_gate_in_kernel=False)),
         )
         return _kernel(family, spec, "kda_chunk_fla", "fla_npu_stable::npu_chunk_kda_fwd", launch_path="fla_npu")
     if family in {"linear_attention", "recurrent"}:
         return _gdn(family, sample)
     assert family == "rotary"
+    dtype_code = parse_dtype_code(dtype)
     spec = VectorNormKernelSpec(
         variant="rotary_embedding", rows=batch * sample.heads, width=width,
-        input_dtype=dtype, output_dtype=dtype, num_heads=sample.heads, head_dim=width,
+        input_dtype=dtype_code, output_dtype=dtype_code, num_heads=sample.heads, head_dim=width,
         rotary=Slot.of(RotaryParams(width, width, sample.heads, width)),
     )
     return _kernel(family, spec, "rotary_position_embedding", "aclnnRotaryPositionEmbedding")
 
 
 def _grouped(rows: tuple[int, ...], width: int, dtype: _Dtype) -> PhysicalKernelOp:
+    dtype_code = parse_dtype_code(dtype)
     spec = MatrixKernelSpec(
         variant="grouped_gemm", m=sum(rows), n=width, k=width,
-        dtype_a=dtype, dtype_b=dtype, compute_dtype=dtype, output_dtype=dtype,
+        dtype_a=dtype_code, dtype_b=dtype_code, compute_dtype=dtype_code, output_dtype=dtype_code,
         grouped=Slot.of(GroupedMatrixParams(group_rows=rows, allocated_rows=sum(rows), group_list_type="count")),
     )
-    return _kernel("grouped_moe", spec, "grouped_gemm", "aclnnGroupedMatmulV4")
+    return _kernel("grouped_moe", spec, "grouped_gemm", "aclnnGroupedMatmulV4",
+                   work=ResourceWorkTerms(aic_flops=((dtype, 2 * spec.m * spec.n * spec.k),)))
 
 
 def _monotone(
@@ -614,6 +672,8 @@ def test_operator_work_scales(request, replay: _ReplayFor, family: str, axis: st
         # Keep the failing silicon fixed. Its floor and lowering rules differ.
         yield from _shrink_fields(sample, replace(minimum, arch=sample.arch))
 
+    if (family, axis, strict) == ("attention", "batch", False):
+        check(_Shape("A2", "bf16", 1, 1, 32, 1))
     _run(request, generate, check, shrink)
 
 
@@ -655,8 +715,8 @@ class _Collective:
 
 
 def _comm_group(hw: ResolvedHardwareEnv) -> HcclCommGroup:
-    fabric = hw.fabric
-    assert fabric is not None
+    assert hw.fabric.present
+    fabric = hw.fabric.value
     tier = fabric.resolve_tier_for_group(2, spans_packages=fabric.dies_per_package == 1,
                                          spans_nodes=False, spans_pods=False)
     protocol = tier.protocol.upper()
@@ -677,8 +737,8 @@ def test_collective_latency_strictly_scales_with_payload(request, replay: _Repla
         group = _comm_group(pipeline.plan.hardware_env)
 
         def measure(amount: int) -> EvaluatedKernelReceipt:
-            spec = CollectiveKernelSpec(collective="allreduce", payload_bytes=amount, dtype=sample.dtype,
-                                        algorithm="ring")
+            spec = CollectiveKernelSpec(collective="allreduce", payload_bytes=amount,
+                                        dtype=parse_dtype_code(sample.dtype), algorithm="ring")
             return pipeline.measure(_kernel("collectives", spec, "allreduce", "HcclAllReduce", launch_path="hccl",
                                             group=group))
 
@@ -704,15 +764,17 @@ def _transport(
 ) -> tuple[int, float]:
     # Compose and lower from requests so the guard covers construction of the
     # route witness and the transport leaf's consumption of that witness.
-    request = (StepRequest("prefill", tokens=sample.num_tokens, scope="body") if phase == "prefill"
-               else StepRequest("decode", context=16, sequences=sample.num_tokens, scope="body"))
+    request = (StepRequest("prefill", tokens=sample.num_tokens, scope="body", admission_mode=_PROBE) if phase == "prefill"
+               else StepRequest("decode", context=16, sequences=sample.num_tokens, scope="body", admission_mode=_PROBE))
     environment = spine.resolve_environment(request)
-    graph = spine.build_logical_graph(request, environment)
-    plan = spine.compile_physical_plan(graph, environment.hardware)
+    invocation = spine.resolve_invocation(request, environment=environment)
+    plan = spine.compile_physical_plan(invocation.program, invocation)
     (dispatch,) = (op for _, ops in plan.kernels_by_rank for op in ops
                    if isinstance(op.spec, MoeDispatchKernelSpec) and op.spec.stage == "dispatch")
     assert dispatch.hccl_group.present and len(dispatch.hccl_group.value.ranks) == 2
-    isolated = replace(dispatch, data_deps=(), control_deps=(), stream_overlap=Slot.empty())
+    # The isolated dispatch receives the same payload at its external input boundary.
+    inputs = tuple(replace(port, producer_op_id="", producer_port_name="") for port in dispatch.input_ports)
+    isolated = replace(dispatch, input_ports=inputs, data_deps=(), control_deps=(), stream_overlap=EMPTY_SLOT)
     row = _Replay(spine, plan).measure(isolated)
     return row.link_bytes, row.duration_us
 
@@ -721,6 +783,7 @@ def _transport_spine(sample: _Transport) -> CanonicalOriginSpine:
     heads = max(8, sample.hidden // 128)
     shape = _ModelShape(sample.hidden, 1, 16, 1024, sample.dtype, heads, 2)
     case = compose_case(shape.config(top_k=sample.top_k), _SKUS[sample.arch], options={
+        "admission_mode": _PROBE,
         "tp": 2, "dp": 1, "ep": 2, "num_devices": 2, "prompt_tokens": 16, "output_tokens": 2,
         "moe_comm_mode": "alltoall", "enable_fused_mc2": 0,
         # Split live tokens across the two source ranks without capture padding.
@@ -730,6 +793,8 @@ def _transport_spine(sample: _Transport) -> CanonicalOriginSpine:
     return CanonicalOriginSpine(case)
 
 
+# Each case compiles both phases for twelve full multi-die payload pairs.
+@pytest.mark.case_timeout(30)
 @pytest.mark.parametrize("axis", ("num_tokens", "top_k", "hidden"))
 @pytest.mark.parametrize("strict", (False, True), ids=("small", "bandwidth-visible"))
 def test_moe_transport_preserves_assignment_payload(request, axis: str, strict: bool):

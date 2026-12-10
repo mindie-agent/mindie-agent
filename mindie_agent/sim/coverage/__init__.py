@@ -94,8 +94,16 @@ def _feature_names(value: JsonValue | Sequence[JsonValue]) -> list[JsonValue]:
     return list(value)
 
 
+def _prediction_scope(coverage: JsonValue | Sequence[JsonValue]) -> str:
+    if coverage == "complete":
+        return "declared_model_structure"
+    if coverage == "partial":
+        return "known_components_with_declared_degradations"
+    return "unverified_model_structure"
+
+
 def model_coverage(model: _CoverageModel) -> _ModelCoverage:
-    coverage: JsonValue | Sequence[JsonValue] = "complete"
+    coverage: JsonValue | Sequence[JsonValue] = "unknown"
     raw_features: JsonValue | Sequence[JsonValue] = ()
     raw_submodules: JsonValue | Sequence[JsonValue] = ()
     for key, value in model.metadata:
@@ -109,8 +117,7 @@ def model_coverage(model: _CoverageModel) -> _ModelCoverage:
         "model_coverage": coverage,
         "unmodeled_features": _feature_names(raw_features),
         "degraded_submodules": _feature_names(raw_submodules),
-        "prediction_scope": ("known_components_with_declared_degradations"
-                             if coverage == "partial" else "declared_model_structure"),
+        "prediction_scope": _prediction_scope(coverage),
     }
 
 
@@ -136,13 +143,18 @@ def _combined_features(values: Iterable[JsonValue]) -> list[JsonValue]:
 
 def combine_coverage(models: Iterable[_CoverageModel]) -> _ModelCoverage:
     reports = [model_coverage(model) for model in models]
-    partial = any(report["model_coverage"] == "partial" for report in reports)
+    statuses = [report["model_coverage"] for report in reports]
+    if "partial" in statuses:
+        coverage = "partial"
+    elif statuses and all(status == "complete" for status in statuses):
+        coverage = "complete"
+    else:
+        coverage = "unknown"
     return {
-        "model_coverage": "partial" if partial else "complete",
+        "model_coverage": coverage,
         "unmodeled_features": _combined_features(gap for report in reports for gap in report["unmodeled_features"]),
         "degraded_submodules": _combined_features(gap for report in reports for gap in report["degraded_submodules"]),
-        "prediction_scope": ("known_components_with_declared_degradations"
-                             if partial else "declared_model_structure"),
+        "prediction_scope": _prediction_scope(coverage),
     }
 
 

@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.catalog.cache_format import CacheFormat
 from mindie_agent.sim.hub.lowering import (
     _attention_sequences,
@@ -52,11 +53,13 @@ from mindie_agent.sim.public.api_support import compile_origin_step
 from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.step import StepRequest
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 
 def _compile_and_eval(
     model: str, hardware: str, options: dict[str, object], request: StepRequest,
 ):
-    case = api.compose_case(model, hardware, options=options)
+    case = api.compose_case(model, hardware, options={"admission_mode": _PROBE, **options})
     spine, _, _, plan = compile_origin_step(case, request)
     receipt = spine.evaluate(plan, request.scope)
     kernels = [op for _, ops in plan.kernels_by_rank for op in ops]
@@ -69,7 +72,7 @@ def test_swiglu_private_l2_and_multi_output_l2_ledger_parity() -> None:
         "qwen3-32b",
         "Ascend950DT_9582",
         {"quant": "w8a8", "tp": 1, "layers": 2, "graph_capture_mode": "decode_only_graph_capture"},
-        StepRequest("decode", 4, 512, 4, scope="model"),
+        StepRequest("decode", 4, 512, 4, admission_mode=_PROBE, scope="model"),
     )
     swiglu = next(k for k in receipt.kernels if k.family == "swiglu")
     assert swiglu.aclnn_symbol == "aclnnSwiGlu"
@@ -89,7 +92,7 @@ def test_rotary_preserves_multi_head_count_and_coefficient_dtype() -> None:
         "deepseek-v3.2",
         "Ascend910B4",
         {"quant": "w8a8", "tp": 4, "layers": 2, "graph_capture_mode": "decode_only_graph_capture"},
-        StepRequest("decode", 4, 512, 4, scope="model"),
+        StepRequest("decode", 4, 512, 4, admission_mode=_PROBE, scope="model"),
     )
     rotaries = [
         op for op in kernels
@@ -134,8 +137,8 @@ def test_causal_conv_logical_attributes_fallback_from_recurrent_kernel() -> None
                 recurrent=Slot.of(RecurrentKernelSpec(
                     variant="causal_conv_update",
                     lengths=(1,) * 8,
-                    dtype="bf16",
-                    state_dtype="bf16",
+                    dtype=DTypeCode.BF16,
+                    state_dtype=DTypeCode.BF16,
                     causal_conv=Slot.of(conv),
                 )),
             )),
@@ -144,11 +147,11 @@ def test_causal_conv_logical_attributes_fallback_from_recurrent_kernel() -> None
     attrs = _logical_attributes(
         op,
         CacheDtypeBinding(
-            main_kv_dtype="bf16",
+            main_kv_dtype=DTypeCode.BF16,
             prefill_kv_handoff_dtype=EMPTY_SLOT,
-            index_cache_dtype="int8",
-            mamba_ssm_state_dtype="fp32",
-            mamba_conv_state_dtype="bf16",
+            index_cache_dtype=Slot.of(DTypeCode.INT8),
+            mamba_ssm_state_dtype=DTypeCode.FP32,
+            mamba_conv_state_dtype=DTypeCode.BF16,
             gdn_prefill_checkpoint_enabled=False,
             kv_layout="PA_BSND",
             fa_quant_mode="none",
@@ -166,7 +169,7 @@ def test_gdn_causal_conv_and_fla_cast_and_delta_gates_parity() -> None:
         "qwen3.5-27b",
         "Ascend910B4",
         {"quant": "w8a8", "tp": 4, "layers": 4, "graph_capture_mode": "none"},
-        StepRequest("decode", 4, 512, 4, scope="model"),
+        StepRequest("decode", 4, 512, 4, admission_mode=_PROBE, scope="model"),
     )
     conv_ops = [op for op in kernels_dec if op.family == "short_convolution"]
     assert conv_ops
@@ -176,7 +179,7 @@ def test_gdn_causal_conv_and_fla_cast_and_delta_gates_parity() -> None:
         "qwen3.8-27b",
         "Ascend950DT_9582",
         {"quant": "bf16", "tp": 1, "layers": 4, "graph_capture_mode": "piecewise"},
-        StepRequest("prefill", 488, 0, 1, scope="model"),
+        StepRequest("prefill", 488, 0, 1, admission_mode=_PROBE, scope="model"),
     )
     g_head_first = [op for op in kernels_pre if op.occurrence_key[3].endswith(".g_head_first")]
     assert g_head_first
@@ -211,7 +214,7 @@ def test_kv_cache_epilog_sets_direct_cache_write_and_mxfp8_cache_key_symbol() ->
         "qwen3.6-27b",
         "Ascend950DT_9582",
         {"tp": 4, "layers": 4, "graph_capture_mode": "piecewise"},
-        StepRequest("decode", 1, 512, 4, scope="model"),
+        StepRequest("decode", 1, 512, 4, admission_mode=_PROBE, scope="model"),
     )
     cache_keys = [op for op in kernels if op.occurrence_key[3].endswith(".cache_key")]
     assert cache_keys
@@ -299,26 +302,27 @@ def test_indexed_mla_sequences_apply_dcp_sharding_and_query_plus_history() -> No
 
 
 def test_pool_key_indexer_and_kda_prefill_initial_state_parity() -> None:
-    """PoolKeyIndexer stays AIV lightning_indexer_score and KDA prefill records has_initial_state=(False,)."""
+    """PoolKeyIndexer returns indices and KDA prefill starts without prior state."""
     kernels, receipt = _compile_and_eval(
         "glm-5.3-flash",
         "Ascend950DT_9582",
         {
-            "quant": "mxfp8", "kv_cache_dtype": "fp8", "tp": 1, "layers": 12,
+            "quant": "mxfp8", "kv_cache_dtype": "fp8", "tp": 1, "layers": 4,
             "n_routed_experts": 64, "graph_capture_mode": "piecewise",
         },
-        StepRequest("prefill", 244, 0, 1, scope="model"),
+        StepRequest("prefill", 244, 0, 1, admission_mode=_PROBE, scope="model"),
     )
     pool_ops = [op for op in kernels if op.occurrence_key[3].endswith(".cann_pool_key_indexer")]
     assert pool_ops
     assert isinstance(pool_ops[0].spec, SparseIndexerKernelSpec)
-    assert pool_ops[0].spec.variant == "lightning_indexer_score"
-    assert not pool_ops[0].spec.fused_topk
+    assert pool_ops[0].spec.variant == "lightning_indexer_fused_topk"
+    assert pool_ops[0].spec.fused_topk
     assert len(pool_ops[0].data_deps) == 2
 
     pool_rec = next(k for k in receipt.kernels if k.occurrence_key[3].endswith(".cann_pool_key_indexer"))
     assert pool_rec.aclnn_symbol == "aclnnPoolKeyIndexer"
-    assert pool_rec.core_type == "AIV"
+    assert pool_rec.core_type == "MIX"
+    assert pool_ops[0].declared_work.total_aic_flops > 0
 
     scan_ops = [op for op in kernels if op.occurrence_key[3].endswith(".recurrent_scan0")]
     assert scan_ops
@@ -332,7 +336,7 @@ def test_quant_lightning_indexer_defaults_and_sharded_port_guard() -> None:
         "deepseek-v3.2",
         "Ascend910B4",
         {"quant": "w8a8", "tp": 4, "layers": 2, "graph_capture_mode": "decode_only_graph_capture"},
-        StepRequest("decode", 4, 512, 4, scope="model"),
+        StepRequest("decode", 4, 512, 4, admission_mode=_PROBE, scope="model"),
     )
     idx_ops = [
         op for op in kernels
@@ -436,7 +440,7 @@ def test_eagle3_draft_paged_gqa_attention_pads_query_and_output_ports() -> None:
             "graph_capture_mode": "decode_only_graph_capture",
             "concurrency": 3, "prompt_tokens": 512, "output_tokens": 16,
         },
-        StepRequest("decode", 3, 512, 3, scope="model"),
+        StepRequest("decode", 3, 512, 3, admission_mode=_PROBE, scope="model"),
     )
     draft_out = [op for op in kernels if op.occurrence_key[3] == "draft0.s0.l0.output"]
     assert draft_out
@@ -450,15 +454,28 @@ def test_dcp_prefill_quant_lightning_indexer_preserves_full_scanned_rows() -> No
         "deepseek-v3.2",
         "Ascend950DT_9582",
         {"quant": "w8a8", "tp": 4, "layers": 2, "dcp": 2, "graph_capture_mode": "piecewise"},
-        StepRequest("prefill", 20, 512, 4, scope="model"),
+        StepRequest("prefill", 20, 512, 4, admission_mode=_PROBE, scope="model"),
     )
     idx_op = next(op for op in kernels if op.occurrence_key[3] == "s0.l0.index_quant_lightning")
     idx_rec = next(k for k in receipt.kernels if k.occurrence_key[3] == "s0.l0.index_quant_lightning")
+    cast = next(op for op in kernels if op.occurrence_key[3] == "s0.l0.index_weights_fp16")
+    assert cast.output_ports[0].logical_shape == (80, 64)
+    assert cast.declared_work.total_aiv_ops == 80 * 64
     assert isinstance(idx_op.spec, SparseIndexerKernelSpec)
     assert idx_op.spec.scanned_rows == 532
-    assert idx_rec.hbm_read_bytes == 948304
-    assert idx_rec.hbm_write_bytes == 655360
-    assert idx_rec.l2_hit_bytes == 1273856
+    assert idx_op.spec.return_values
+    indices, scores = idx_op.output_ports
+    assert (indices.port_name, scores.port_name, scores.dtype) == ("sparse_indices", "candidate_scores", "bf16")
+    score_spill = 4 * sum(range(513, 533)) * 4
+    assert idx_rec.hbm_read_bytes == 948304 + score_spill
+    assert idx_rec.hbm_write_bytes == score_spill
+    assert idx_rec.l2_hit_bytes == 0
+    sort_prep_rec = next(k for k in receipt.kernels if k.occurrence_key[3] == "s0.l0.candidate_sort_prepare")
+    assert sort_prep_rec.l2_hit_bytes == indices.physical_bytes + scores.physical_bytes
+    assert sort_prep_rec.hbm_read_bytes == 0
+    assert idx_rec.hbm_write_bytes + sort_prep_rec.l2_hit_bytes == (
+        indices.physical_bytes + scores.physical_bytes + score_spill
+    )
 
 
 def test_pcp_batched_indexed_mla_compiles_and_preserves_batch_query_rows() -> None:
@@ -467,7 +484,7 @@ def test_pcp_batched_indexed_mla_compiles_and_preserves_batch_query_rows() -> No
         "deepseek-v3.2",
         "Ascend950DT_9582",
         {"quant": "w8a8", "tp": 4, "layers": 2, "pcp": 2, "graph_capture_mode": "piecewise"},
-        StepRequest("prefill", 64, 512, 4, scope="model"),
+        StepRequest("prefill", 64, 512, 4, admission_mode=_PROBE, scope="model"),
     )
     batched = next(op for op in kernels if op.occurrence_key[3] == "s0.l0.latent_attention_batch")
     assert batched.spec.query_tokens == 128
@@ -549,7 +566,7 @@ def test_auto_va_mla_cache_store_and_fp8_indexer_and_nd_output_layout() -> None:
         "deepseek-v3.2",
         "Ascend950DT_9582",
         {"quant": "auto_va", "tp": 4, "layers": 2, "graph_capture_mode": "piecewise"},
-        StepRequest("decode", 4, 512, 4, scope="model"),
+        StepRequest("decode", 4, 512, 4, admission_mode=_PROBE, scope="model"),
     )
     kv_store = next(op for op in kernels if op.occurrence_key[3] == "s0.l0.kv_store")
     assert kv_store.abi_binding.aclnn_symbol == "_C_ascend.npu_scatter_pa_kv_cache"

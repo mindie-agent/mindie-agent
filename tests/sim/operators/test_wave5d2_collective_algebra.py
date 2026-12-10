@@ -14,11 +14,12 @@
 from dataclasses import replace
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.evaluator import build_typed_replay, leaf_occurrence
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.lowering import _collective_spec, _logical_attributes
-from mindie_agent.sim.ir.bindings import CacheDtypeBinding
+from mindie_agent.sim.ir.bindings import CacheDtypeBinding, DTypeCode
 from mindie_agent.sim.ir.leaf_linkage import StreamOverlapContract, StreamWaitHandle
 from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec
 from mindie_agent.sim.ir.total_values import Slot
@@ -44,6 +45,8 @@ from tests.sim.operators.test_collectives_mc2_and_attention_roofline import (
     _standalone,
 )
 from tests.sim.spec_oracle.oracles import oracle_collective_work
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier0
 
@@ -154,6 +157,7 @@ def test_local_tp_alltoall_uses_full_payload_and_exact_alias_port(alias, offset,
 @pytest.mark.parametrize("declare_evidence", (False, True))
 def test_compose_compile_leaf_evidence(declare_evidence):
     case = compose_case("qwen3-32b", _A5, options={
+        "admission_mode": _PROBE,
         "layers": 1, "graph_capture_mode": "full", "tp": 4, "quant": "bf16",
     })
     if declare_evidence:
@@ -163,7 +167,7 @@ def test_compose_compile_leaf_evidence(declare_evidence):
             "in_place_alias_witness": True, "reduction_op_kind": "max",
             "rank_ready_times_ns": [91, 97, 91, 101],
         }}}))
-    step = StepRequest("decode", tokens=1, sequences=4, context=1024, scope="body")
+    step = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=4, context=1024, scope="body")
     prepared = compile_step(case, LoweringRequest(step=Slot.of(step)))
     logical = next(op for op in prepared.operators if op.family == "allreduce")
     _, _, _, plan = compile_origin_step(case, step)
@@ -205,24 +209,24 @@ def test_engine_readiness_separates_intrinsic_duration_and_ignores_c7_clocks():
 
 
 def test_builder_rejects_none_for_reducing_collective():
-    case = compose_case("qwen3-32b", _A5, options={"layers": 1, "tp": 4, "quant": "bf16"})
+    case = compose_case("qwen3-32b", _A5, options={"admission_mode": _PROBE, "layers": 1, "tp": 4, "quant": "bf16"})
     case = replace(case, runtime=replace(case.runtime, kernels={"hccl": {"allreduce": {"reduction_op_kind": "none"}}}))
     with pytest.raises(ModelingError, match="collective_requires_reduction_op"):
-        compile_origin_step(case, StepRequest("decode", tokens=1, sequences=1, context=32, scope="body"))
+        compile_origin_step(case, StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=1, context=32, scope="body"))
 
 
 def test_quant_allreduce_amax_sync_uses_max_in_abi_and_leaf():
-    case = compose_case("qwen3-32b", "Ascend910B4", options={"layers": 1, "tp": 4, "quant": "bf16"})
+    case = compose_case("qwen3-32b", "Ascend910B4", options={"admission_mode": _PROBE, "layers": 1, "tp": 4, "quant": "bf16"})
     case = replace(case, runtime=replace(case.runtime, metadata=(
         *case.runtime.metadata, ("quantized_all_reduce_config", {"enable": True, "min_numel": 1}),
     )))
-    request = StepRequest("decode", tokens=1, sequences=1, context=32, scope="body")
+    request = StepRequest("decode", admission_mode=_PROBE, tokens=1, sequences=1, context=32, scope="body")
     prepared = compile_step(case, LoweringRequest(step=Slot.of(request)))
     sync = tuple(op for op in prepared.operators if op.op_id.endswith(".quant_ar_amax_sync"))
     assert len(sync) == 2
     hw = resolve_hardware_env("Ascend910B4")
     physical = _standalone(hw, "allreduce", "HcclAllReduce", CollectiveKernelSpec(), ranks=4)
-    cache = CacheDtypeBinding("bf16", Slot(), Slot(), "fp32", "bf16", False, "ND", "none")
+    cache = CacheDtypeBinding(DTypeCode.BF16, Slot(), Slot(), DTypeCode.FP32, DTypeCode.BF16, False, "ND", "none")
     for op in sync:
         assert _logical_attributes(op, cache).reduction_kind == Slot.of("max")
         spec = _collective_spec(op, op.family, "tp", op.dtype, physical.hccl_group, hw.runtime_env)
@@ -300,7 +304,7 @@ def test_tiny_synchronous_hccl_train_cells(sku, kind, ranks, rows, width, tier, 
 def test_a2_fp32_allgather_train_reference(record_property):
     hw = resolve_hardware_env("Ascend910B4")
     op = _standalone(hw, "allgather", "HcclAllGather", CollectiveKernelSpec(
-        collective="allgather", payload_bytes=4 * 128 * 4, dtype="fp32",
+        collective="allgather", payload_bytes=4 * 128 * 4, dtype=DTypeCode.FP32,
     ))
     receipt = _check_single_kernel_step(hw, op)
     assert 0 < receipt.l_star_us <= receipt.duration_us

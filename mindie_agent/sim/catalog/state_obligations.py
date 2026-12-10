@@ -31,6 +31,7 @@ from mindie_agent.sim.ir.conservation import (
     StateObligationPlane,
     StateTransitionObligation,
     StepComponent,
+    is_dsa_index_carry,
 )
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, LogicalStateEffect, call_exit_id
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
@@ -239,7 +240,7 @@ _STATE_READ_PLANES = MappingProxyType({
 
 def state_reader_planes(node: LogicalOpNode) -> Iterator[str]:
     yield from _STATE_READ_PLANES.get(node.semantic_kind, ())
-    if node.semantic_kind == "mla" and node.logical_attrs.selection_index_read_bytes.value_or(0.0) > 0:
+    if node.semantic_kind in {"mla", "dcp"} and node.logical_attrs.selection_index_read_bytes.value_or(0.0) > 0:
         yield "dsa_index"
 
 
@@ -491,7 +492,12 @@ def bind_state_effects(
         component, plans, stages, layers, geometry, replica, measures,
     ):
         key = binding.consumer_layer_exec_idx.value, binding.consumer_port.value
-        if (reader := readers.get(key)) is not None:
+        reader = readers.get(key)
+        if key[1] == "dsa_index":
+            carrier = owners.get((key[0], "dsa_index"))
+            if carrier is not None and is_dsa_index_carry(nodes[carrier]):
+                reader = carrier
+        if reader is not None:
             bindings.setdefault(reader, []).append(binding)
     for layer in sorted(layers):
         plan = plans[layer]

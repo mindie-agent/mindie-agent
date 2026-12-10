@@ -25,10 +25,13 @@ from threading import Barrier
 
 import pytest
 from _support.accel import sku_resources
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import compose_case, parse_case, predict
 from mindie_agent.sim.ir.total_values import Slot
 from mindie_agent.sim.prediction.engine import Engine, Resource
 from mindie_agent.sim.prediction.runtime import accel_build, accel_loader, accel_terms, accel_waves
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier1
 
@@ -73,7 +76,7 @@ class Shape:
 
     def case(self):
         return parse_case(compose_case(
-            self.model, self.sku, tp=self.tp, dp=self.dp, ep=self.ep, pp=1,
+            self.model, self.sku, admission_mode=_PROBE, tp=self.tp, dp=self.dp, ep=self.ep, pp=1,
             layers=self.layers, max_model_len=self.kv_length,
             max_num_seqs=self.batch, max_num_batched_tokens=self.batch,
             graph_capture_mode="none", mtp_proposal_tokens=0,
@@ -138,7 +141,7 @@ def _assert_backend(status: dict, backend: str) -> None:
 def _prediction(case, shape: Shape, backend: str) -> Observation:
     # kv_length includes this decode query, including at the 1M catalog limit.
     result = predict(
-        case, phase="decode", scope="body", tokens=1, context=shape.kv_length - 1,
+        case, admission_mode=_PROBE, phase="decode", scope="body", tokens=1, context=shape.kv_length - 1,
         sequences=shape.sequences, event_limit=0,
     )
     _assert_backend(result["accel_status"], backend)

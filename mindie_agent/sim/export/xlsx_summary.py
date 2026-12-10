@@ -15,6 +15,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal, Protocol, runtime_checkable
 
+from mindie_agent.contracts.diagnostic import OnboardingGapLedger
+from mindie_agent.contracts.stage_e_admission import ProvenanceTier, StackReleasePin
 from mindie_agent.sim.catalog.hardware_family import NS_PER_US
 from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt, StepSummaryMetrics
 from mindie_agent.sim.ir.total_values import Metric
@@ -39,6 +41,7 @@ from mindie_agent.sim.schema.report import (
     bundle_step_int_ns,
 )
 from mindie_agent.sim.schema.scenario import DualTrackBoundSummary
+from mindie_agent.sim.schema.stack import validate_admission_commitment
 from mindie_agent.sim.schema.step import NS_PER_SECOND
 
 from .bundle import ExportBundle as SurfaceBundle
@@ -157,7 +160,7 @@ SUMMARY_ZH = {
     "L2 · MLA Prolog (Q/KV Low-Rank & Absorb)": "L2 · MLA 前置处理（Q/KV 低秩分解与吸收）",
     "L2 · DSA / Sparse Indexer (LI)": "L2 · DSA 与稀疏索引器 (LI)",
     "L2 · Latent / Core Attention & DCP": "L2 · 潜空间注意力、核心注意力与 DCP",
-    "L2 · Gated-MLA / Attention O-Proj": "L2 · 门控 MLA 与注意力输出投影",
+    "L2 · MLA / DSA O-Proj & Output Gate": "L2 · MLA / DSA 输出投影与门控",
     "L2 · MoE Router & Dispatch/Combine": "L2 · MoE 路由与分发、合并",
     "L2 · MoE Routed Experts (GMM1 / Act / GMM2)": "L2 · MoE 路由专家（GMM1 / 激活 / GMM2）",
     "L2 · MoE Shared Experts (MSO Overlapped vs Exposed)": "L2 · MoE 共享专家（MSO 掩盖与暴露）",
@@ -773,6 +776,41 @@ class _SurfaceEvidence(Protocol):
 
 def surface_evidence(bundle: ExportBundle) -> tuple[EvaluatedOriginReceipt, ...]:
     return bundle.evaluated_origins if isinstance(bundle, _SurfaceEvidence) else ()
+
+
+def admission_payload(receipt: EvaluatedOriginReceipt) -> dict[str, str]:
+    return {
+        "provenance_tier": receipt.provenance_tier.value,
+        "admission_mode": receipt.admission_mode.value,
+        "scope_sha256": receipt.scope_sha256,
+        "ledger_sha256": receipt.ledger_sha256,
+    }
+
+
+def validate_export_bundle(bundle: ExportBundle | OnboardingGapLedger) -> ExportBundle:
+    if isinstance(bundle, OnboardingGapLedger) or (
+        bundle.effective_config.get("provenance_tier") == ProvenanceTier.DIAGNOSTIC_UNSEALED
+    ):
+        raise ModelingError("diagnostic_unsealed_execution_forbidden")
+    evidence = surface_evidence(bundle)
+    config: dict[str, JsonValue] = dict(bundle.effective_config)
+    for receipt in evidence:
+        key = receipt.five_tuple_key
+        stack = (StackReleasePin.IDEAL_TARGET.value
+                 if key.present and key.value.stack_pin_and_cann == StackReleasePin.IDEAL_TARGET.value else "")
+        validate_admission_commitment(receipt, stack_id=stack)
+    verify_surface_projection(evidence, bundle)
+    for receipt in evidence:
+        if receipt.receipt_sha256 == bundle.origin_receipt_sha256:
+            if bundle.graph_id != receipt.physical_plan_sha256 or bundle.model_name != receipt.five_tuple_key.value.family:
+                raise ModelingError("export_receipt_plan_mismatch")
+            if bundle.workload_binding_sha256 != receipt.workload_binding_sha256:
+                raise ModelingError("export_receipt_workload_mismatch")
+            for name, expected in admission_payload(receipt).items():
+                if name in config and config[name] != expected:
+                    raise ModelingError(f"export_receipt_admission_mismatch:{name}")
+                config[name] = expected
+    return replace(bundle, effective_config=config) if config != bundle.effective_config else bundle
 
 
 def _verify_scalar(field: str, actual: JsonValue | None, expected: str | int | float) -> None:

@@ -1,0 +1,416 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved.
+# MindIE is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+"""PostMath work conservation and launch-list parity for composed simulator cases."""
+
+from dataclasses import replace
+
+import pytest
+from mindie_agent.contracts.abi_registry import symbols
+from mindie_agent.contracts.cann_abi import parse_cann_version
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
+from mindie_agent.sim import api
+from mindie_agent.sim.catalog.quant import quant_preset
+from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver, load_cann_abi_snapshot
+from mindie_agent.sim.hub.evaluator import leaf_occurrence
+from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
+from mindie_agent.sim.hub.lowering import _kernel_spec
+from mindie_agent.sim.hub.spine import CanonicalOriginSpine
+from mindie_agent.sim.ir.bindings import DTypeCode, RuntimeEnvSemantics, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import AbiPinBinding, KernelId
+from mindie_agent.sim.ir.hub_contracts import LayerQuantBinding, StackBindingPolicy
+from mindie_agent.sim.ir.leaf_specs import (
+    CollectiveKernelSpec,
+    MoeDispatchKernelSpec,
+    MxQuantEpilogueParams,
+    VectorNormKernelSpec,
+    group_quant_work,
+)
+from mindie_agent.sim.ir.logical_graph import LogicalOpNode
+from mindie_agent.sim.ir.op_domain_contracts import LogicalOpAttributes
+from mindie_agent.sim.ir.physical_plan import _kernel_work_budget
+from mindie_agent.sim.ir.subgraph_conservation import SubgraphDemandLedger
+from mindie_agent.sim.ir.total_values import Slot
+from mindie_agent.sim.prediction.frontend.leaf_replay import LeafReplayPrograms
+from mindie_agent.sim.prediction.mechanism import Geometry
+from mindie_agent.sim.prediction.operators.mc2.leaf import _expert_stages
+from mindie_agent.sim.prediction.operators.mx_quant_matrix import _matrix_operand
+from mindie_agent.sim.prediction.program.recipes import ExecutionPrograms
+from mindie_agent.sim.public.environment import _StandaloneCase
+from mindie_agent.sim.public.sdk import evaluate_step
+from mindie_agent.sim.schema.common import ModelingError, UnmodeledCapabilityError
+from mindie_agent.sim.schema.operators import OpSpec
+from mindie_agent.sim.schema.step import StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+_A3 = "Ascend910_9362"
+_A5 = "Ascend950DT_9582"
+
+
+def _invocation(model, hardware, **options):
+    scope = options.pop("scope", "body")
+    tokens = options.pop("step_tokens", 1)
+    case = api.compose_case(model, hardware, options={
+        "admission_mode": _PROBE, "layers": 4, "dp": 2, "tp": 1, "ep": 2,
+        "prompt_tokens": 512, "output_tokens": 8, "concurrency": 2, **options,
+    })
+    spine = CanonicalOriginSpine(case)
+    step = StepRequest("decode", tokens, 512, (1,) * case.runtime.parallel.dp, scope=scope, admission_mode=_PROBE)
+    invocation = spine.resolve_invocation(step)
+    return case, spine, invocation
+
+
+def _compile(model, hardware, **options):
+    _, spine, invocation = _invocation(model, hardware, **options)
+    return spine.compile_physical_plan(invocation.program, invocation)
+
+
+@pytest.mark.parametrize(("model", "quant"), [
+    ("qwen3.6-35b-a3b", "fp8"),
+    ("deepseek-v4.1-flash", "fp8"),
+])
+def test_a5_mc2_defaults_to_unfused_v3(model, quant):
+    plan = _compile(model, _A5, quant=quant, moe_comm_mode="dynamic",
+                    installed_providers=["cann_ops_transformer"])
+    assert plan.feature_plan.value.moe.enable_fused_mc2 == 0
+    for _, kernels in plan.kernels_by_rank:
+        launches = {kernel.abi_binding.aclnn_symbol for kernel in kernels}
+        assert {symbols.MoeDistributeDispatchV3, symbols.MoeDistributeCombineV3} <= launches
+        assert any("GroupedMatmul" in symbol for symbol in launches)
+        assert symbols.MegaMoe not in launches
+
+
+def test_a5_rejected_megamoe_overrides_stale_runtime_metadata():
+    with pytest.raises(ModelingError, match="cann_megamoe_fusion:MX-05"):
+        _invocation("qwen3.6-35b-a3b", _A5, quant="fp8", moe_comm_mode="dynamic", enable_fused_mc2=3,
+                    installed_providers=["cann_ops_transformer"])
+    case, _, _ = _invocation("qwen3.6-35b-a3b", _A5, quant="fp8", moe_comm_mode="dynamic",
+                             installed_providers=["cann_ops_transformer"])
+    metadata = dict(case.runtime.metadata)
+    metadata.update(fused_mc2_level=2, resolved_fused_mc2=3, moe_mega_moe_supported=True)
+    effective_case = replace(case, runtime=replace(case.runtime, metadata=tuple(metadata.items())))
+    spine = CanonicalOriginSpine(effective_case)
+    step = StepRequest("decode", 1, 512, (1, 1), scope="body", admission_mode=_PROBE)
+    invocation = spine.resolve_invocation(step)
+    runtime = invocation.base.case.runtime
+    assert runtime.resolved_moe_comm.value.enable_fused_mc2 == 0
+    assert not runtime.resolved_moe_comm.value.mega_moe_supported
+    assert dict(runtime.metadata)["resolved_fused_mc2"] == 3
+    assert dict(runtime.metadata)["moe_mega_moe_supported"] is True
+    plan = spine.compile_physical_plan(invocation.program, invocation)
+    assert plan.feature_plan.value.moe.enable_fused_mc2 == 0
+    assert all(kernel.abi_binding.aclnn_symbol != symbols.MegaMoe
+               for _, kernels in plan.kernels_by_rank for kernel in kernels)
+
+
+def test_w8a8_force_eplb_active_weight_scale_banks():
+    plan = _compile("qwen3.8-flash-next", _A5, quant="w8a8", dp=8, ep=8, scope="model",
+                    enable_force_eplb=True, moe_comm_mode="mc2")
+    assert plan.verify_work_conservation().value.is_clean
+    scale_demands = [entry for entry in plan.pre_contraction_demand.value.entries
+                     if entry.semantic_role.endswith(".expert_up:weight_scale")]
+    assert scale_demands
+    assert all(entry.scale_demands[0].address_runs for entry in scale_demands)
+
+
+def test_glm_lmhead_tp_binds_hc_pre_residual():
+    plan = _compile("glm-5.3-flash", _A5, quant="mxfp8", scope="model",
+                    scoped_tp_config={"lmhead_tp": 2})
+    calls = [kernel for _, kernels in plan.kernels_by_rank for kernel in kernels
+             if kernel.abi_binding.aclnn_symbol == "_C_ascend.hc_pre"]
+    assert calls
+    assert all(call.input_ports[0].port_name == "x" and call.input_ports[0].producer_op_id for call in calls)
+
+
+def test_a3_sparse_mla_accounts_for_q_absorb_scales():
+    quant = replace(quant_preset("w8a8"), index_dtype="bf16", index_scale_dtype="none").to_dict()
+    case, _, _ = _invocation("deepseek-v3.2", _A3, layers=1, quant=quant, indexer_kv_dtype="auto",
+                             tp=2, dp=1, ep=1)
+    step = StepRequest("decode", 1, 512, 1, scope="body", admission_mode=_PROBE)
+    result = evaluate_step(case, step)
+    plan = result.physical_plan
+    absorb = next(kernel for _, kernels in plan.kernels_by_rank for kernel in kernels
+                  if kernel.occurrence_key[-1].endswith(".q_absorb"))
+    weight = next(port for port in absorb.input_ports if port.port_name == "weight")
+    registry = DefaultLeafFamilyRegistry()
+    bound = leaf_occurrence(absorb, registry)
+    leaf = registry.lookup(bound).kernel.build_program(bound, plan.hardware_env)
+    scale_reads = sum(access.logical_bytes * repeats for stage, repeats in leaf.stage_runs()
+                      for access in stage.hbm_accesses
+                      if access.direction == "read" and access.operand_port.present
+                      and access.operand_port.value.value in {"scale_b", "weight_scale"})
+    assert scale_reads >= weight.scale_bytes > 0
+    assert absorb.spec.kind == "matrix"
+    operand = _matrix_operand(absorb.spec, MxQuantEpilogueParams(), absorb.input_ports, weight, weight=True)
+    assert operand.aux_bytes_per_out_channel * absorb.spec.n == weight.scale_bytes
+
+
+def test_aligned_sequence_parallel_shard_owns_an_alias():
+    plan = _compile("qwen3-30b-a3b", _A5, quant="bf16", scope="model",
+                    tp=2, ep=2, dp=1, sp=True, step_tokens=2,
+                    graph_capture_mode="decode_only_graph_capture")
+    assert any(witness.occurrence[-1] == "sp_shard" for witness in plan.structural_aliases)
+    assert plan.verify_work_conservation().value.is_clean
+
+
+@pytest.mark.parametrize(("hardware", "quant", "mode", "symbol"), [
+    (_A3, "w8a8", 1, "_C_ascend.dispatch_ffn_combine"),
+    (_A3, "w4a8", 1, "_C_ascend.dispatch_ffn_combine"),
+    (_A3, "bf16", 1, "aclnnDispatchFFNCombineBF16"),
+    (_A5, "mxfp8", 2, symbols.MegaMoe),
+    (_A5, "mxfp8", 3, symbols.MegaMoe),
+    (_A5, "w4a8_mxfp", 2, symbols.MegaMoe),
+])
+def test_fused_mc2_launches(hardware, quant, mode, symbol):
+    _, spine, invocation = _invocation(
+        "deepseek-v3.2", hardware, quant=quant, moe_comm_mode="dynamic",
+        enable_torch_compile=hardware == _A3,
+        enable_fused_mc2=mode,
+        config_package_evidence={"cann_ops_transformer": mode != 1},
+        installed_providers=["cann_ops_transformer"] if mode != 1 else [],
+    )
+    plan = spine.compile_physical_plan(invocation.program, invocation)
+    plan.validate_executable_abis()
+    assert plan.verify_work_conservation().value.is_clean
+    for _, kernels in plan.kernels_by_rank:
+        layer = 3
+        expert_ops = tuple(kernel.abi_binding.aclnn_symbol for kernel in kernels
+                           if kernel.occurrence_key[-1].removeprefix(f"s0.l{layer}.") in {
+                               "dispatch", "expert_up", "expert_act", "expert_down.quantize", "expert_down",
+                               "combine", "unpack", "pack.quantize",
+                           } or (isinstance(kernel.spec, MoeDispatchKernelSpec)
+                                 and kernel.occurrence_key[-1] == f"s0.l{layer}.join"))
+        assert expert_ops == (symbol,)
+        (fused,) = (kernel for kernel in kernels
+                    if isinstance(kernel.spec, MoeDispatchKernelSpec)
+                    and kernel.spec.stage == "fused_dispatch_ffn_combine")
+        assert fused.spec.fused_mc2_mode == mode
+        if quant == "w4a8":
+            assert {dtype for dtype, _ in fused.declared_work.aic_flops} == {"int4"}
+        if quant == "w4a8_mxfp":
+            weights = {port.port_name: port for port in fused.input_ports if port.port_name in {"weight1", "weight2"}}
+            assert set(weights) == {"weight1", "weight2"} and all(len(p.logical_shape) == 2 for p in weights.values())
+            gate, _, down = _expert_stages(fused, fused.spec, plan.hardware_env)
+            assert gate.work.hbm_read_bytes == weights["weight1"].physical_bytes + weights["weight1"].scale_bytes
+            assert down.work.hbm_read_bytes == weights["weight2"].physical_bytes + weights["weight2"].scale_bytes
+            assert {dtype for dtype, _ in (*gate.work.aic_flops, *down.work.aic_flops)} == {"mxfp4"}
+            packed = next(port for port in fused.input_ports if port.port_name == "dispatch_source")
+            rows, width = packed.logical_shape
+            _, reductions = group_quant_work(rows, width, packed.scale_group_size)
+            assert _kernel_work_budget(fused).work["vector_reduce", fused.spec.dtype] == reductions > 0
+
+
+@pytest.mark.parametrize(("hardware", "quant", "model", "names", "ep", "expects_transition"), [
+    (_A5, "w8a8", "deepseek-v4.1-flash", ("grouped_output_a",), 2, True),
+    (_A5, "w8a8", "deepseek-v3.2", ("q_absorb", "v_expand"), 1, True),
+    (_A3, "w4a8", "deepseek-v4-flash-0731", ("grouped_output_a",), 2, True),
+    (_A3, "w4a8", "deepseek-v4.1-flash", ("grouped_output_a",), 2, False),
+])
+def test_grouped_output_and_absorption_bind_floating_transpose_matmul(
+    hardware, quant, model, names, ep, expects_transition,
+):
+    layers = 3 if ep > 1 else 1
+    plan = _compile(model, hardware, layers=layers, ep=ep, quant=quant)
+    for _, kernels in plan.kernels_by_rank:
+        by_id = {kernel.occurrence_key[-1]: kernel for kernel in kernels}
+        expected = {f"s0.l{layer}.{name}" for layer in range(layers) for name in names}
+        launches = {op_id for op_id in by_id if op_id.rsplit(".", 1)[-1] in names}
+        assert launches == expected
+        for op_id in sorted(launches):
+            kernel = by_id[op_id]
+            assert kernel.abi_binding.aclnn_symbol == "torch_npu.npu_transpose_batchmatmul"
+            assert kernel.abi_binding.device_kernel_expansion == ("TransposeBatchMatMul",)
+            assert tuple(port.dtype for port in kernel.input_ports) == ("bf16", "bf16")
+            assert tuple(port.dtype for port in kernel.output_ports) == ("bf16",)
+            assert all(by_id[dep].family != "quantize" for dep in kernel.data_deps)
+            if expects_transition:
+                assert kernel.floating_transpose_precision.value.activation.dst_dtype == "bf16"
+            else:
+                # Native BF16 catalog exclusion on deepseek-v4.1-flash w4a8 needs no quantized->BF16 transition.
+                assert not kernel.floating_transpose_precision.present
+
+
+def test_unfused_moe_preserves_expert_and_shared_compute():
+    _, spine, invocation = _invocation("deepseek-v3.2", _A3, quant="w8a8", enable_fused_mc2=2,
+                                      enable_torch_compile=False, config_package_evidence={"cann_ops_transformer": False})
+    plan = spine.compile_physical_plan(invocation.program, invocation)
+    plan.validate_executable_abis()
+    for _, kernels in plan.kernels_by_rank:
+        scope = "s0.l3."
+        ops = {kernel.occurrence_key[-1].removeprefix(scope): kernel for kernel in kernels
+               if kernel.occurrence_key[-1].startswith(scope)}
+        assert {"dispatch", "expert_up", "expert_down", "shared.gate_up", "shared.down"} <= ops.keys()
+        assert any("Combine" in kernel.abi_binding.aclnn_symbol for kernel in ops.values())
+        assert {"expert_act", "expert_down.quantize"} & ops.keys()
+        assert all(kernel.abi_binding.abi_id != symbols.MegaMoe for kernel in ops.values())
+        replica = kernels[0].occurrence_key[0]
+        for name in ("expert_up", "expert_down", "shared.gate_up", "shared.down"):
+            matches = tuple(entry for entry in plan.pre_contraction_demand.value.entries
+                            if entry.replica == replica and entry.source_id == scope + name)
+            assert sum(entry.required_aic_flops for entry in matches) == ops[name].declared_work.total_aic_flops > 0
+
+
+@pytest.fixture(scope="module")
+def a5_environment():
+    case = api.compose_case("deepseek-v4.1-flash", _A5, options={"layers": 1, "admission_mode": _PROBE})
+    return CanonicalOriginSpine(case).resolve_environment(StepRequest("decode", 1, 512, 1, admission_mode=_PROBE))
+
+
+@pytest.mark.parametrize(("mode", "eligible", "providers", "reason"), [
+    (2, True, (), "optional_package_unavailable"),
+    (2, False, ("cann_ops_transformer",), "ineligible_arch_or_geometry"),
+    (9, True, ("cann_ops_transformer",), "unsupported_fused_mc2_mode"),
+])
+def test_contracted_moe_cannot_bind_transport(a5_environment, mode, eligible, providers, reason):
+    hw = a5_environment.hardware
+    snapshot = load_cann_abi_snapshot("A5", installed_providers={"cann_ops_transformer"})
+    node = LogicalOpNode("fused", "megamoe", 0, "decode", (), (), (), (), "moe_transport",
+                         logical_attrs=LogicalOpAttributes(enable_fused_mc2=Slot.of(mode), ep=Slot.of(2),
+                                                           megamoe_geometry_eligible=Slot.of(eligible)))
+    quant = LayerQuantBinding(0, "bf16", "bf16", "mxfp8", "mxfp8", DTypeCode.MXFP8, "stack_default")
+    with pytest.raises(UnmodeledCapabilityError, match=reason):
+        DefaultAbiCapabilityResolver().resolve_abi(
+            logical_op=node, hw=replace(hw, runtime_env=Slot.of(RuntimeEnvSemantics(
+                parse_cann_version("9.3"), installed_providers=providers,
+            ))),
+            cann_abi_snapshot=snapshot, quant_binding=quant, requested_layout="ND",
+            stack_policy=StackBindingPolicy("vllm-ascend", "decode", "colocated",
+                                            (AbiPinBinding("fused", KernelId("alltoall")),)),
+        )
+
+
+@pytest.mark.parametrize(("quant", "layout"), [("bf16", "NZ"), ("int8", "ND"), ("int8", "NZ")])
+def test_contracted_grouped_swiglu_cannot_bind_bare_gemm(a5_environment, quant, layout):
+    env = a5_environment
+    node = LogicalOpNode("fused", "grouped_moe", 0, "decode", (), (), (), (), "matrix",
+                         logical_attrs=LogicalOpAttributes(source_recipe=Slot.of("grouped_gate_up_swiglu_quant")))
+    binding = LayerQuantBinding(0, "bf16", "bf16", quant, quant, parse_dtype_code(quant), "stack_default")
+    with pytest.raises(UnmodeledCapabilityError, match="caller_abi_unavailable"):
+        DefaultAbiCapabilityResolver().resolve_abi(
+            logical_op=node, hw=env.hardware, cann_abi_snapshot=env.abi_snapshot, quant_binding=binding,
+            requested_layout=layout, stack_policy=StackBindingPolicy(
+                "vllm-ascend", "decode", "colocated", (AbiPinBinding("fused", KernelId("grouped_matmul")),),
+            ),
+        )
+
+
+def test_unknown_family_rejected_by_compiler_and_leaf_replay():
+    case, spine, invocation = _invocation("deepseek-v3.2", _A3, layers=1, ep=1, quant="bf16")
+    plan = spine.compile_physical_plan(invocation.program, invocation)
+    kernel = next(kernel for _, kernels in plan.kernels_by_rank for kernel in kernels
+                  if isinstance(kernel.spec, VectorNormKernelSpec))
+    shape = (1, 32)
+    op = OpSpec("unknown", "unknown_family", "decode", 0, 0, (), shape, shape, shape, shape, dtype="bf16")
+    with pytest.raises(ModelingError, match="unmatched_lowering_op_family:unknown:unknown_family"):
+        _kernel_spec(op, invocation.program.graph, kernel.abi_binding, ())
+    with pytest.raises(ModelingError, match="unmatched_lowering_op_family:unknown:unknown_family"):
+        LeafReplayPrograms(ExecutionPrograms(), _StandaloneCase(case.machine, runtime=case.runtime))._physical(
+            op, Geometry(compute_units=1),
+        )
+
+
+@pytest.fixture(scope="module")
+def owner_plans():
+    _, spine, invocation = _invocation("deepseek-v4.1-flash", _A5, layers=1, quant="w8a8")
+    shared = spine.compile_physical_plan(invocation.program, invocation)
+    independent = spine.compile_physical_plan(invocation.program, invocation, reuse_ranks=False)
+    assert shared.kernels_by_rank == independent.kernels_by_rank
+    assert shared.subgraph_demand == independent.subgraph_demand
+    assert shared.pre_contraction_demand == independent.pre_contraction_demand
+    assert shared.verify_work_conservation() == independent.verify_work_conservation()
+    return shared, independent
+
+
+@pytest.mark.parametrize("plan_index", [0, 1], ids=("reuse", "independent"))
+def test_nonfirst_owner_rejects_deleted_repeated_and_wrong_role_supply(owner_plans, plan_index):
+    plan = owner_plans[plan_index]
+    (first, (rank, kernels)) = plan.kernels_by_rank
+    matrix = next(kernel for kernel in kernels if kernel.spec.kind == "matrix")
+    mutations = (
+        (tuple(replace(kernel, declared_work=replace(kernel.declared_work, aic_flops=()))
+               if kernel is matrix else kernel for kernel in kernels), "semantic_work_deficit"),
+        (tuple(kernel for kernel in kernels if kernel is not matrix), "missing_demand_coverage"),
+        ((*kernels, matrix), "duplicate_kernel_supply"),
+        (tuple(replace(kernel, spec=CollectiveKernelSpec()) if kernel is matrix else kernel for kernel in kernels),
+         "ineligible_compute_supply"),
+        (tuple(replace(kernel, spec=VectorNormKernelSpec(variant="elementwise_generic", rows=1024, width=1024))
+               if kernel is matrix else kernel for kernel in kernels), "ineligible_compute_supply"),
+    )
+    for changed, reason in mutations:
+        with pytest.raises(ModelingError, match=rf"post_lowering_work_conservation_violation:{reason}:replica=1"):
+            replace(plan, kernels_by_rank=(first, (rank, changed))).verify_work_conservation()
+    demand = plan.pre_contraction_demand.value
+    entries = tuple(replace(entry, semantic_work=tuple(replace(item, kind="attention_pv")
+                                                      for item in entry.semantic_work))
+                    if entry.replica == 1 and entry.source_id == matrix.occurrence_key[-1] and entry.required_aic_flops
+                    else entry for entry in demand.entries)
+    wrong_role = SubgraphDemandLedger.from_entries(entries)
+    with pytest.raises(ModelingError, match=r"post_lowering_work_conservation_violation:semantic_work_deficit:replica=1"):
+        replace(plan, pre_contraction_demand=Slot.of(wrong_role), execution_envelope=Slot()).verify_work_conservation()
+
+
+def test_a3_bf16_lightning_indexer_has_one_launch_per_layer():
+    plan = _compile("glm-5", _A3, layers=1, ep=1, quant="w8a8", indexer_kv_dtype="bf16")
+    for _, kernels in plan.kernels_by_rank:
+        indexers = tuple(kernel for kernel in kernels if kernel.spec.kind == "sparse_indexer")
+        assert tuple(kernel.abi_binding.aclnn_symbol for kernel in indexers) == (symbols.LightningIndexer,)
+        assert indexers[0].spec.query_dtype == "bf16"
+        assert not any("index" in kernel.occurrence_key[-1] and kernel.family == "quantize" for kernel in kernels)
+
+
+@pytest.mark.parametrize("scale_role", ["weight", "activation"])
+def test_frozen_scale_removal_fails_with_rebuilt_operand_ledger(owner_plans, scale_role):
+    plan, _ = owner_plans
+    rank, kernels = plan.kernels_by_rank[0]
+    source, operand = next(
+        (kernel, port) for kernel in kernels for port in kernel.input_ports
+        if (port.port_name == "weight" and port.scale_dtype == "bf16" if scale_role == "weight" else port.scales.bound_port)
+        and any(
+            entry.semantic_role.endswith(f":{scale_role}_scale")
+            for entry in plan.pre_contraction_demand.value.demand_for(*kernel.occurrence_key)
+        )
+    )
+    if scale_role == "weight":
+        inputs = tuple(
+            replace(port, scales=replace(port.scales, kind="none", dtype="", shape=(), byte_count=0))
+            if port is operand else port
+            for port in source.input_ports
+        )
+    else:
+        inputs = tuple(port for port in source.input_ports if port.port_name != operand.scales.bound_port)
+    mutated = replace(
+        plan, subgraph_demand=Slot.of(SubgraphDemandLedger.from_entries(())),
+        kernels_by_rank=((rank, tuple(replace(kernel, input_ports=inputs) if kernel is source else kernel
+                                     for kernel in kernels)), *plan.kernels_by_rank[1:]),
+    )
+    with pytest.raises(ModelingError, match=r"^post_lowering_work_conservation_violation:scale_bytes_deficit:"):
+        mutated.verify_work_conservation()
+
+
+@pytest.mark.parametrize("hardware", [_A3, _A5])
+def test_local_tp_restores_target_and_draft_logits(hardware):
+    plan = _compile(
+        "deepseek-v3.2", hardware, quant="bf16", scope="model", moe_comm_mode="alltoall",
+        scoped_tp_config={"lmhead_tp": 2}, spec_method="mtp", mtp_proposal_tokens=1,
+        mtp_acceptance_length=1.5,
+    )
+    for _, kernels in plan.kernels_by_rank:
+        heads = [kernel for kernel in kernels if kernel.logical_attrs.source_recipe.value_or("") == "vocab_logits"]
+        assert {kernel.occurrence_key[-1] for kernel in heads} == {"logits", "draft0.logits"}
+        for head in heads:
+            prefix = head.occurrence_key[-1].removesuffix("logits")
+            tail = tuple(kernel for kernel in kernels if kernel.occurrence_key[-1] in {
+                prefix + "logits_hidden_gather", prefix + "logits", prefix + "logits_vocab_gather",
+            })
+            assert tuple(kernel.abi_binding.aclnn_symbol for kernel in tail) == ("HcclAllGather", symbols.Matmul, "HcclAlltoAll")
+            gather, matmul, restore = tail
+            rows, local_vocab = matmul.output_ports[0].logical_shape
+            assert gather.output_ports[0].logical_shape[0] == rows
+            assert restore.output_ports[0].logical_shape == (rows // 2, 2 * local_vocab)

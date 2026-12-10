@@ -16,6 +16,6 @@
 [Side-Effect Policy] Zero import side effects.
 """
 
-from .leaf import COLLECTIVES_DESCRIPTOR, CollectiveLeaf
+from .leaf import AICPU_COMM_LEAF_DESCRIPTOR, COLLECTIVES_DESCRIPTOR, CollectiveLeaf
 
-__all__ = ["COLLECTIVES_DESCRIPTOR", "CollectiveLeaf"]
+__all__ = ["AICPU_COMM_LEAF_DESCRIPTOR", "COLLECTIVES_DESCRIPTOR", "CollectiveLeaf"]

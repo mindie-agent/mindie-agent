@@ -36,14 +36,14 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import replace
+from typing import NotRequired, TypedDict
 
-from typing import TypedDict, NotRequired
-from mindie_agent.sim.schema.json_wire import JsonNull, JsonValue, is_wire_null, wire_integer
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
-from mindie_agent.sim.catalog.config import _int, _float, _required_int, config_sequence
+from mindie_agent.sim.catalog.config import _float, _int, _required_int, config_sequence
 from mindie_agent.sim.catalog.draft_spec import parse_draft_max_position_embeddings
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.datapath import SourceRef
+from mindie_agent.sim.schema.json_wire import JsonNull, JsonValue, is_wire_null, wire_integer
 from mindie_agent.sim.schema.model import LayerPlan
 from mindie_agent.sim.schema.model_types import AuxiliarySpec, DraftSpec, merge_source
 
@@ -110,7 +110,8 @@ def _router_operands(c: Mapping[str, JsonValue], *, v41: bool) -> _RouterOperand
         return {"router_dtype": "", "router_output_dtype": "fp32",
                 "router_precast_weight_copy": False}
     if v41:
-        return {"router_dtype": "", "router_precast_weight_copy": False}
+        return {"router_dtype": "", "router_output_dtype": "fp32",
+                "router_precast_weight_copy": False}
     return {"router_dtype": "fp32", "router_precast_weight_copy": True}
 
 
@@ -252,12 +253,8 @@ def _deepseek_plans(c: Mapping[str, JsonValue], *, v41: bool) -> list[LayerPlan]
             router_input_size=d["h"], router_mode=(
                 "hash"
                 if (
-                    not v41
-                    and (
-                        (index < len(mlp_layer_types) and mlp_layer_types[index] == "hash_moe")
-                        if mlp_layer_types is not None
-                        else (index < hash_layers)
-                    )
+                    index < hash_layers if v41 or mlp_layer_types is None
+                    else index < len(mlp_layer_types) and mlp_layer_types[index] == "hash_moe"
                 )
                 else str(c.get("scoring_func", "softmax"))
             ),
@@ -266,6 +263,7 @@ def _deepseek_plans(c: Mapping[str, JsonValue], *, v41: bool) -> list[LayerPlan]
             **_router_operands(c, v41=v41),
             expert_latent_size=0,
             hyper_connections=True, hc_mult=hc_mult, hc_sinkhorn_iters=hc_iters,
+            hc_final_collapse="none" if v41 else "learned",
             native_layer_id=index, scope="body",
         ))
     return plans
@@ -288,6 +286,12 @@ DSV4_DSPARK_SOURCE: dict[str, str] = SourceRef(
     relative_path="vllm_ascend/models/deepseek_v4/model.py",
     source_sha256="4327e0360c38b63898f107cdb70569ff2aa2bd10099bf324183ca57a3da31f0d",
 ).to_dict()
+DSV4_MTP_SOURCE: dict[str, str] = SourceRef(
+    repository="vllm-project/vllm-ascend",
+    revision="f76408ca5",
+    relative_path="vllm_ascend/models/deepseek_v4/mtp.py",
+    source_sha256="cdc6fe5b6d53dda53a947dcad3ab5128c7bb06cad123e4389be96ce7af4d5a97",
+).to_dict()
 
 
 def _aux_deepseek(c: Mapping[str, JsonValue], *, v41: bool, d: DeepSeekDimensions) -> AuxiliarySpec:
@@ -309,62 +313,50 @@ def _aux_deepseek(c: Mapping[str, JsonValue], *, v41: bool, d: DeepSeekDimension
         tuple(ratios[body_layers : body_layers + layers])
         if len(ratios) >= body_layers + layers else ()
     )
-    # The native V4.1 MTP module is the DSpark module: it uses
-    # dspark_n_routed_experts, not an additional ordinary E384 branch.
-    draft_experts = _int(c, "dspark_n_routed_experts", experts) if v41 else experts
-    draft_topk = _int(c, "dspark_num_experts_per_tok", top_k) if v41 else top_k
-    # The V4/V4.1 auxiliary module is the native DSpark block: it consumes the
-    # concatenated target features through one ``main_proj[H, len(targets)*H]``
-    # projection and one ``main_norm[H]``, not two H x H projections.  It is a
-    # declared DSpark mode selected explicitly through ``draft_kind`` and stays
-    # distinct from an ordinary NextN module.
-    dspark_mode = bool(block > DSPARK_BLOCK_THRESHOLD or markov)
+    draft_experts = _int(c, "dspark_n_routed_experts", experts)
+    draft_topk = _int(c, "dspark_num_experts_per_tok", top_k)
+    dspark_mode = block > DSPARK_BLOCK_THRESHOLD and markov > 0
     dspark_source = DSV41_DSPARK_SOURCE if v41 else DSV4_DSPARK_SOURCE
     draft = DraftSpec(
-        kind="mtp_dspark", layers=layers, hidden_size=h,
+        kind="mtp", layers=layers, hidden_size=h,
         intermediate_size=moe_i, num_heads=d["heads"], num_kv_heads=1,
         head_dim=d["head_dim"], q_width=d["heads"] * d["head_dim"],
         kv_width=d["head_dim"], attention_kind="mla",
         q_lora_rank=d["q_rank"], kv_lora_rank=d["kv_rank"],
         qk_nope_head_dim=d["qk_nope"], qk_rope_head_dim=d["rope"],
         v_head_dim=d["v_dim"], o_lora_rank=d["o_rank"], o_groups=d["o_groups"],
-        num_experts=draft_experts, top_k=draft_topk,
+        num_experts=draft_experts if v41 else experts, top_k=draft_topk if v41 else top_k,
         expert_intermediate_size=moe_i,
-        num_shared_experts=shared if draft_experts else 0,
+        num_shared_experts=shared if (draft_experts if v41 else experts) else 0,
         target_layer_ids=targets or tuple(range(max(0, layers))),
         draft_compress_ratios=draft_ratios,
         sliding_window=_int(c, "sliding_window", 0),
-        block_size=max(1, block), markov_rank=markov,
-        confidence_enabled=bool(markov),
-        confidence_executes=False,
-        confidence_input_width=h + markov if markov else 0,
         target_shared_embedding=True, target_shared_lm_head=True,
         mla_variant=d["variant"], kv_cache_elements=d["kv_cache_elements"],
         input_mode="dual_normalized" if _int(c, "hc_mult") else "concat",
-        base_logits=True, markov_replicated=True,
-        noncausal_query_block=True, pp_capability=DSPARK_PP_CAPABILITY,
+        base_logits=True, pp_capability=DSPARK_PP_CAPABILITY,
         vocab_size=_int(c, "vocab_size"),
         mhc_mult=_int(c, "hc_mult"), mhc_sinkhorn_iters=_int(c, "hc_sinkhorn_iters"),
         input_projection_category="dspark_input",
         max_position_embeddings=parse_draft_max_position_embeddings(c),
         source=merge_source(
-            dspark_source,
+            dspark_source if v41 else DSV4_MTP_SOURCE,
             Slot.of({
-                "kind": "native_mtp_dspark_selected",
+                "kind": "native_serial_mtp",
                 "independent_context": "false",
                 "context_projection_mode": "shared_compressed_kv",
             }),
         ),
-        notes=("native se-tools MTP uses dspark expert geometry; one selected mode",),
         independent_context=False,
         context_projection_mode="shared_compressed_kv",
     )
-    if dspark_mode:
-        # The declared auxiliary for a multi-token block IS the native DSpark
-        # module: one ``main_proj`` over the concatenated targets, not two H x H
-        # NextN projections.  It is selected explicitly through ``draft_kind``.
-        draft = replace(
+    dspark = Slot.of(replace(
             draft, kind=DSPARK_KIND, input_mode=DSPARK_INPUT_MODE,
+            num_experts=draft_experts, top_k=draft_topk, block_size=block, markov_rank=markov,
+            confidence_enabled=True, confidence_executes=False, confidence_input_width=h + markov,
+            markov_replicated=True, noncausal_query_block=True, execution_mode="block_dspark",
+            kv_dtype="bf16" if v41 else "",
+            mhc_final_collapse="none" if v41 else "",
             source=merge_source(
                 dspark_source,
                 Slot.of({
@@ -372,10 +364,9 @@ def _aux_deepseek(c: Mapping[str, JsonValue], *, v41: bool, d: DeepSeekDimension
                     "independent_context": "false",
                     "context_projection_mode": "shared_compressed_kv",
                 }),
-            ))
+            ))) if dspark_mode else EMPTY_SLOT
     return AuxiliarySpec(
-        mtp=Slot.of(draft), dspark=EMPTY_SLOT,
-        notes=("mtp_and_dspark_names_do_not_prove_two_modes",),
+        mtp=Slot.of(draft) if nextn > 0 and not v41 else EMPTY_SLOT, dspark=dspark,
     )
 
 
@@ -468,6 +459,4 @@ def _standard_deepseek_gaps(c: Mapping[str, JsonValue]) -> tuple[str, ...]:
         gaps.append("attention_bias_not_in_layer_plan")
     # ``noaux_tc`` and its routed scaling factor are declared on every MoE
     # LayerPlan (and its draft layers); no separate coverage gap remains.
-    if _int(c, "num_nextn_predict_layers") > 0:
-        gaps.append("optional_mtp_not_modeled")
     return tuple(gaps)

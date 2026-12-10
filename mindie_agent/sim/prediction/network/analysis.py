@@ -29,6 +29,7 @@ from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, NotRequired, TypedDict, TypeVar
 
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.ir.bindings import OccurrenceKey, parse_soc_arch
 from mindie_agent.sim.ir.origin_receipt import EvaluatedKernelReceipt, EvaluatedOriginReceipt
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
@@ -1086,6 +1087,7 @@ def _efficiency_inputs(
     precomputed_graph: _PrecomputedGraph | None, observed_durations_ms: Mapping[str, float] | None,
     pmu_by_op: Mapping[str, Mapping[str, float]] | None, run_graph: bool,
     evaluation_context: EvaluationContext | None, timeline_replicas: Iterable[int] | None,
+    admission_mode: SimulationAdmissionMode,
 ) -> tuple[_OperatorRows, _OperatorRows, Mapping[str, JsonTree] | None, _PhysicalIds | None, EvaluatedOriginReceipt | None]:
     obs_map, pmu_map = observed_durations_ms or {}, pmu_by_op or {}
     if operator_report is None and precomputed_graph is None:
@@ -1093,7 +1095,7 @@ def _efficiency_inputs(
 
         step_phase: Phase = "prefill" if phase == "prefill" else "decode"
         step_scope: Scope = "body" if scope == "body" else "model"
-        request = StepRequest(step_phase, tokens=tokens, context=context, sequences=sequences, scope=step_scope)
+        request = StepRequest(step_phase, tokens, context, sequences, step_scope, admission_mode=admission_mode)
         table = evaluation_context.bindings.primitive_table if evaluation_context is not None else None
         plan, receipt, executable = CanonicalOriginSpine.analyze_network_efficiency(
             case, request, primitive_table=Slot.of(table) if table is not None else Slot(),
@@ -1203,6 +1205,7 @@ def analyze_network_efficiency(
     run_graph: bool = True, _precomputed_graph: _PrecomputedGraph | None = None,
     evaluation_context: EvaluationContext | None = None, _retain_graph: bool = False,
     timeline_replicas: Iterable[int] | None = None,
+    admission_mode: SimulationAdmissionMode = SimulationAdmissionMode.CERTIFIED_SHIPPING,
 ) -> dict[str, JsonTree | PhysicalWorkGraph]:
     """Project network efficiency from the canonical replay under INV-SINGLE-RECEIPT-SURFACE."""
     parsed = parse_case(case)
@@ -1228,7 +1231,7 @@ def analyze_network_efficiency(
         parsed, phase=phase, tokens=tokens, context=context, sequences=sequences, scope=scope,
         operator_report=operator_report, graph_report=graph_report, precomputed_graph=_precomputed_graph,
         observed_durations_ms=observed_durations_ms, pmu_by_op=pmu_by_op, run_graph=run_graph,
-        evaluation_context=evaluation_context, timeline_replicas=timeline_replicas,
+        evaluation_context=evaluation_context, timeline_replicas=timeline_replicas, admission_mode=admission_mode,
     )
     totals, stage_pipes = _sum_operator_work(analyzed_ops)
     operator_sum_ms = sum(_efficiency_number(row["total_ms"]) for row in analyzed_ops)

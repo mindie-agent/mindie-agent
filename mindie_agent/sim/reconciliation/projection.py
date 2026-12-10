@@ -19,6 +19,7 @@ from mindie_agent.sim.hub.abi_resolver import SuperKernelAbiBinding
 from mindie_agent.sim.ir.bindings import ResolvedHardwareEnv, canonical_sha256
 from mindie_agent.sim.ir.feature_plan import StepPhase
 from mindie_agent.sim.ir.leaf_specs import (
+    AicpuCommKernelSpec,
     AttentionKernelSpec,
     CollectiveKernelSpec,
     MatrixKernelSpec,
@@ -37,6 +38,12 @@ from .campaign_integrity import nominal_spec_for_sku
 from .contracts import CapturePair, ProfilerCapture, StepSelection
 
 _FACTORY_NOMINAL_MHZ = {"Ascend910B4": 1500, "Ascend910_9362": 1500}
+
+
+def _is_hccl_aicpu_schedule_companion(op: PhysicalKernelOp) -> bool:
+    if op.family != "aicpu_comm" or not isinstance(op.spec, AicpuCommKernelSpec) or op.spec.transfers:
+        return False
+    return shared.classify_observed_kernel_signature(op.abi_binding.aclnn_symbol, "AI_CPU")[0] == "hccl_aicpu_schedule"
 
 
 def _in_scope(
@@ -254,7 +261,9 @@ def project_expected_step_plan(
 
     physical = {op.occurrence_key: op for op in planned[rank]}
     by_op = index_regions(plan.semantic_regions)
-    allowed = {key for key, op in physical.items() if _in_scope(region_for(op, by_op), scope, subgraph_ids, op.family)}
+    schedule_companions = {key for key, op in physical.items() if _is_hccl_aicpu_schedule_companion(op)}
+    in_scope = {key for key, op in physical.items() if _in_scope(region_for(op, by_op), scope, subgraph_ids, op.family)}
+    allowed = in_scope - schedule_companions
     allowed_by_op = {(key[0], key[1], key[-1]): key for key in allowed}
 
     def project_kernel(row: EvaluatedKernelReceipt) -> shared.ExpectedKernelSpec:
@@ -273,7 +282,14 @@ def project_expected_step_plan(
     predicted = tuple(sorted(
         (row for row in receipt.kernels if row.occurrence_key in allowed), key=start_us,
     ))
-    summary = receipt.summary if scope == "model" else scoped_summary(receipt, predicted)
+    in_scope_companions = {
+        key for key in schedule_companions
+        if key in in_scope or (key[0], key[1], key[2], key[3].removesuffix(".aicpu_comm")) in allowed
+    }
+    in_scope_rows = tuple(
+        row for row in receipt.kernels if row.occurrence_key in allowed or row.occurrence_key in in_scope_companions
+    )
+    summary = receipt.summary if scope == "model" else scoped_summary(receipt, in_scope_rows)
     step_capture = receipt.step_capture_summary
     return shared.ExpectedStepPlan(
         receipt_sha256=receipt.receipt_sha256,

@@ -18,11 +18,13 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Literal
 
 from mindie_agent.sim.catalog.attention_common import comm_op
-from mindie_agent.sim.catalog.ops import barrier_op, vector_op
-from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.catalog.ops import vector_op
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
 from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import OpPortContract, OpShardingContract
+from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
 from mindie_agent.sim.ir.op_execution_contracts import OpExecutionContract, OpLoweringContract
 from mindie_agent.sim.ir.op_extended_contracts import (
     CollectiveExecutionDeclaration,
@@ -31,6 +33,8 @@ from mindie_agent.sim.ir.op_extended_contracts import (
 from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.collectives.readiness import rank_ready_span
+from mindie_agent.sim.prediction.sharding.local_tp import vocab_pad_rows
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.compute_peak_aliases import canonical_format
 from mindie_agent.sim.schema.json_wire import wire_array, wire_integer, wire_number
@@ -63,52 +67,105 @@ _HIERARCHY_TEMPLATES = frozenset({
 })
 
 
+def _ssa_role(phase: str) -> LogicalRole:
+    match phase:
+        case (
+            "prefill" | "decode" | "mixed" | "denoise"
+            | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify"
+        ):
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
+
+
 def vocab_collective(
     *, op_id: str, deps: tuple[str, ...], stage: int, requests: tuple[str, ...],
     phase: str, dtype: str, ranks: int, rows: int, width: int,
-    family: Literal["allgather", "reduce_scatter"], stride: int, columns: bool = False,
+    family: Literal["allgather", "reduce_scatter", "alltoall"], stride: int,
 ) -> OpSpec:
     shard = (rows, width)
-    full = (rows, width * ranks) if columns else (rows * ranks, width)
-    input_shape, output_shape = (shard, full) if family == "allgather" else (full, shard)
-    return comm_op(
-        op_id=op_id, deps=deps, stage=stage, layer=-1, requests=requests,
-        family=family, phase=phase, recipe=f"ring_{family}", dtype=dtype,
-        link_bytes=(ranks - 1) * rows * width * dtype_bytes(dtype), shape=output_shape,
-        sharding=OpShardingContract(
-            group_axis=Slot.of(AxisName("local_tp")), comm_axis=Slot.of(AxisName("tp")),
-            collective=Slot.of(family), comm_group_size=Slot.of(ranks),
-            local_tp_width=Slot.of(ranks), local_tp_stride=Slot.of(stride),
-        ),
-        ports=OpPortContract(input_shape=Slot.of(input_shape), output_shape=Slot.of(output_shape)),
-    ).with_semantics(CollectiveSemantics(collective_kind=family, comm_domain="local_tp", ordered_group_ranks=()))
+    full = (rows * ranks, width)
+    dtype_code = parse_dtype_code(dtype)
+    sharding = OpShardingContract(
+        group_axis=Slot.of(AxisName("local_tp")), comm_axis=Slot.of(AxisName("tp")),
+        collective=Slot.of(family), comm_group_size=Slot.of(ranks),
+        local_tp_width=Slot.of(ranks), local_tp_stride=Slot.of(stride),
+        local_tp_applied=Slot.of(True) if family == "alltoall" else EMPTY_SLOT,
+    )
+    if family == "alltoall":
+        out_shape = (rows, width * ranks)
+        return comm_op(
+            op_id=op_id, deps=deps, stage=stage, layer=-1, requests=requests,
+            family=family, phase=phase, recipe=family, dtype=dtype,
+            link_bytes=(ranks - 1) * rows * width * dtype_bytes(dtype),
+            shape=out_shape, sharding=sharding,
+            ports=OpPortContract(
+                tensor_inputs=(TensorGeometry(PortName("x"), Slot.of(dtype_code), Slot.of(full)),),
+                tensor_outputs=(TensorGeometry(PortName("output"), Slot.of(dtype_code), Slot.of(out_shape)),),
+            ),
+        ).with_semantics(CollectiveSemantics(collective_kind=family, comm_domain="local_tp", ordered_group_ranks=()))
+    builder = LogicalGraphBuilder(
+        layer_idx=-1, role=_ssa_role(phase), stage=stage, requests=requests,
+    )
+    src_val = builder.input(
+        "x", shard if family == "allgather" else full, dtype_code,
+        producer=NodeId(deps[0]) if deps else None,
+    )
+    builder.collective(
+        src_val, kind=family, axis="local_tp", group_size=ranks, dim=0,
+        name=op_id, recipe=f"ring_{family}",
+    )
+    (bridged,) = builder.emit_op_spec_bridge()
+    return replace(
+        bridged,
+        phase=phase,
+        deps=deps,
+        dtype=dtype,
+        sharding=sharding,
+        ports=replace(bridged.ports, input_bindings=EMPTY_SLOT),
+    )
 
 
 def vocab_local_rows(
     source: OpSpec, *, op_id: str, rows: int, width: int,
 ) -> OpSpec:
-    return replace(barrier_op(
-        op_id=op_id, deps=(source.op_id,), stage=source.stage, layer=source.layer,
-        requests=source.requests, phase=source.phase, recipe="vocab_local_rows",
-        shape=(rows, width),
-        ports=OpPortContract(
-            materialization=Slot.of("view"), input_shape=Slot.of(source.local_shape),
-            output_shape=Slot.of((rows, width)),
+    dtype_code = parse_dtype_code(source.dtype)
+    src_shape = source.local_shape
+    builder = LogicalGraphBuilder(
+        layer_idx=source.layer, role=_ssa_role(source.phase),
+        stage=source.stage, requests=source.requests,
+    )
+    if len(src_shape) == 2 and src_shape[1] == width and 0 <= rows <= src_shape[0]:
+        src_val = builder.input("x", src_shape, dtype_code, producer=NodeId(source.op_id))
+        view_val = builder.narrow(src_val, axis=0, start=0, length=rows)
+    else:
+        view_val = builder.input("x", (rows, width), dtype_code, producer=NodeId(source.op_id))
+    builder.materialize_view(view_val, name=op_id, recipe="vocab_local_rows")
+    (bridged,) = builder.emit_op_spec_bridge()
+    return replace(
+        bridged,
+        phase=source.phase,
+        dtype=source.dtype,
+        ports=replace(
+            bridged.ports,
+            materialization=Slot.of("view"),
+            materialized=EMPTY_SLOT,
+            input_bindings=EMPTY_SLOT,
         ),
-    ), dtype=source.dtype)
+    )
 
 
-def vocab_pad_rows(
-    *, op_id: str, deps: tuple[str, ...], stage: int, requests: tuple[str, ...],
-    phase: str, dtype: str, rows: int, padded_rows: int, width: int,
-) -> OpSpec:
+def vocab_mask_embedding(embedding: OpSpec) -> OpSpec:
+    rows, hidden = embedding.local_shape
     return vector_op(
-        op_id=op_id, deps=deps, stage=stage, layer=-1, requests=requests,
-        phase=phase, dtype=dtype, family="tensor_materialization",
-        recipe="tensor_pad", elements=padded_rows * width, ops_per_element=0,
-        shape=Slot.of((padded_rows, width)), read_bytes_override=Slot.of(rows * width * dtype_bytes(dtype)),
-        execution=OpExecutionContract(lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("PadV3")))),
-        ports=OpPortContract(input_shape=Slot.of((rows, width)), output_shape=Slot.of((padded_rows, width))),
+        op_id=embedding.op_id + ".mask", deps=(embedding.op_id,),
+        stage=embedding.stage, layer=embedding.layer, requests=embedding.requests,
+        phase=embedding.phase, dtype=embedding.dtype, family="elementwise",
+        recipe="vocab_embedding_mask", shape=Slot.of((rows, hidden)),
+        elements=rows * hidden, ops_per_element=0,
+        read_bytes_override=Slot.of(rows * hidden * dtype_bytes(embedding.dtype) + rows),
     )
 
 
@@ -133,9 +190,20 @@ def vocab_embedding(
         elements=lookup_rows * hidden, ops_per_element=1, shape=Slot.of((lookup_rows, hidden)),
         execution=OpExecutionContract(lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("GatherV2")))),
         ports=OpPortContract(
-            input_shape=Slot.of((lookup_rows, 1)), output_shape=Slot.of((lookup_rows, hidden)),
+            tensor_inputs=(
+                TensorGeometry(
+                    PortName("indices"), Slot.of(DTypeCode.INT32), Slot.of((lookup_rows, 1)),
+                    producer=Slot.of(NodeId(gathered.op_id)),
+                ),
+            ),
+            tensor_outputs=(
+                TensorGeometry(
+                    PortName("output"), Slot.of(parse_dtype_code(dtype)), Slot.of((lookup_rows, hidden)),
+                ),
+            ),
         ),
     )
+    lookup = replace(lookup, sharding=replace(lookup.sharding, local_tp_width=Slot.of(ranks)))
     restored = vocab_collective(
         op_id="embedding_vocab_scatter", deps=(lookup.op_id,), stage=0, requests=requests,
         phase=phase, dtype=dtype, ranks=ranks, rows=padded_rows, width=hidden,
@@ -256,7 +324,7 @@ def lower_hccl(ops: tuple[OpSpec, ...], runtime: Software, source_dtype: str) ->
         protocol = CollectiveKernelSpec(
             collective=operator_choice(op.family, _BOUND_COLLECTIVES),
             comm_axis=operator_choice(axis, _BOUND_AXES), algorithm=algorithm,
-            payload_bytes=round(payload), dtype=dtype,
+            payload_bytes=round(payload), dtype=parse_dtype_code(dtype),
             in_place_alias_witness=alias_witness, reduction_op_kind=reduction_op, ready_time_skew_ns=skew_ns,
         )
         comm_dtype = next((Slot.of(code) for code in DTypeCode if code.value == canonical_format(dtype)), EMPTY_SLOT)

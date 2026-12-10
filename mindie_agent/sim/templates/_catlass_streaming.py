@@ -28,6 +28,7 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal
 
+from mindie_agent.sim.ir.bindings import parse_dtype_code
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.program.stages import (
     Stage,
@@ -1515,7 +1516,7 @@ def lower_catlass_streaming(
     plan.close_lifetimes()
     rid = region_id or spec.template_id
     semantic = [SemanticWorkItem(
-        rid + ":matrix", "matrix_mac", _cube_dtype(spec), 2 * p.m * p.n * p.k,
+        rid + ":matrix", "matrix_mac", parse_dtype_code(_cube_dtype(spec)), 2 * p.m * p.n * p.k,
         eligible_matrix_engines(p, datapath), (spec.scheduler,),
     )]
     kinds: dict[str, SemanticWorkKind] = {
@@ -1524,7 +1525,7 @@ def lower_catlass_streaming(
     }
     semantic.extend(
         SemanticWorkItem(
-            rid + ":" + pipe, kinds[pipe], dtype_name(spec.dtype_acc), int(ops),
+            rid + ":" + pipe, kinds[pipe], parse_dtype_code(dtype_name(spec.dtype_acc)), int(ops),
             ("aiv_simt",) if pipe == "aiv_simt" else ("aiv_simd",), (spec.scheduler,),
         )
         for pipe, ops in plan.vector.items() if ops

@@ -23,10 +23,11 @@ from mindie_agent.sim.catalog.context_parallel import (
 )
 from mindie_agent.sim.catalog.ops import vector_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode
-from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName, parse_dtype_code
+from mindie_agent.sim.ir.domain_types import AxisName, OpFamilyId, SymbolName
+from mindie_agent.sim.ir.leaf_specs import DcpLseMergeParams, vector_cast
+from mindie_agent.sim.ir.logical_graph import LogicalRole
 from mindie_agent.sim.ir.op_contracts import (
-    OpPortContract,
     OpQuantContract,
     OpShardingContract,
     PeerTraffic,
@@ -40,11 +41,13 @@ from mindie_agent.sim.ir.op_execution_contracts import (
     OpLoweringContract,
     OpMemoryContract,
 )
+from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.op_semantics import CollectiveSemantics
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.context_parallel_builders import (
     pcp_uniform_peer_rows as pcp_uniform_peer_rows,
 )
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.operators import OpSpec
@@ -60,7 +63,6 @@ from .context_parallel_geometry import (
     GENERIC_LSE_WIRE_BYTES,
     INT8_BYTES,
     INT32_BYTES,
-    MERGE_OPS,
     PACK_LSE_OPS,
     QUANT_VECTOR_OPS,
     REMAP_VECTOR_OPS,
@@ -71,6 +73,19 @@ from .context_parallel_geometry import (
     is_fast_sfa_dcp_exchange,
     pcp_quantized_allgather_enabled,
 )
+
+
+def _ssa_role(phase: str) -> LogicalRole:
+    match phase:
+        case (
+            "prefill" | "decode" | "mixed" | "denoise"
+            | "text_encode" | "vae_decode" | "vision_encode" | "draft" | "verify"
+        ):
+            return phase
+        case "draft_prefill":
+            return "draft"
+        case _:
+            raise ModelingError(f"unsupported_ssa_logical_role:{phase}")
 
 
 def emit_dcp_query_gather(
@@ -119,27 +134,17 @@ def emit_dcp_query_gather(
             ag = replace(
                 comm_op(
                     op_id=f"{prefix}.dcp_query_allgather",
-                    deps=cur_deps,
-                    stage=stage,
-                    layer=layer,
-                    requests=requests,
-                    family="allgather",
-                    phase=mode,
-                    recipe="dcp_query_allgather",
-                    link_bytes=wire,
-                    dtype=act_dtype,
-                    shape=(rows, eff_heads, head_width),
-                ),
-                sharding=OpShardingContract(
-                    group_axis=Slot.of(AxisName("dcp_tp")),
-                    collective=Slot.of("allgather"),
-                    tp=Slot.of(tp_gather),
-                    comm_axis=Slot.of(AxisName("dcp")),
-                    comm_group_size=Slot.of(int(tp_gather)),
+                    deps=cur_deps, stage=stage, layer=layer, requests=requests,
+                    family="allgather", phase=mode, recipe="dcp_query_allgather",
+                    link_bytes=wire, dtype=act_dtype, shape=(rows, eff_heads, head_width),
+                    sharding=OpShardingContract(
+                        group_axis=Slot.of(AxisName("dcp_tp")), collective=Slot.of("allgather"),
+                        tp=Slot.of(tp_gather), comm_axis=Slot.of(AxisName("dcp")),
+                        comm_group_size=Slot.of(int(tp_gather)),
+                    ),
                 ),
                 stream=stream,
             )
-            ag = replace(ag, stream=stream)
             ops.append(ag)
             last = ag.op_id
             cur_deps = (last,)
@@ -152,28 +157,16 @@ def emit_dcp_query_gather(
         dp_ag = replace(
             comm_op(
                 op_id=f"{prefix}.dcp_dp_query_allgather",
-                deps=cur_deps,
-                stage=stage,
-                layer=layer,
-                requests=requests,
-                family="allgather",
-                phase=mode,
-                recipe="dcp_dp_query_allgather",
-                link_bytes=wire,
-                dtype=act_dtype,
-                shape=(eff_rows, eff_heads, head_width),
-            ),
-            sharding=OpShardingContract(
-                group_axis=Slot.of(AxisName("dcp_dp")),
-                collective=Slot.of("allgather"),
-                dp=Slot.of(dp_width),
-                comm_axis=Slot.of(AxisName("dcp")),
-                comm_group_size=Slot.of(int(dp_width)),
+                deps=cur_deps, stage=stage, layer=layer, requests=requests,
+                family="allgather", phase=mode, recipe="dcp_dp_query_allgather",
+                link_bytes=wire, dtype=act_dtype, shape=(eff_rows, eff_heads, head_width),
+                sharding=OpShardingContract(
+                    group_axis=Slot.of(AxisName("dcp_dp")), collective=Slot.of("allgather"),
+                    dp=Slot.of(dp_width), comm_axis=Slot.of(AxisName("dcp")),
+                    comm_group_size=Slot.of(int(dp_width)),
+                ),
             ),
             stream=stream,
-        )
-        dp_ag = replace(
-            dp_ag, stream=stream,
             padded_shape=(padded_rows, eff_heads, head_width),
             launch_shape=(padded_rows, eff_heads, head_width),
         )
@@ -318,7 +311,6 @@ DCP_BATCHED_MAX_HEAD_DIM = 512
 
 
 DCP_FAST_MERGE_MAX_BLOCK_D = 512
-DCP_LSE_SCALAR_OPS_PER_PARTIAL = 4
 
 
 def _emit_dcp_lse_merge(
@@ -351,50 +343,47 @@ def _emit_dcp_lse_merge(
     merge_out_dtype = "fp32" if fast else act_dtype
     merge_write = elements * (float(FP32_BYTES) if fast else elem_bytes)
     merge_kernel = "_fused_merge_kernel" if fast else "_fused_dcp_lse_combine_kernel"
-    if fast:
-        merge_vector_ops = float(MERGE_OPS * local_heads * v_dim * (out_rows * dcp_total + current_rows))
-    else:
-        # Each partial scales and accumulates its D-vector. Max, exponent,
-        # and weight accumulation operate on one LSE scalar per head.
-        partial_rows = out_rows * dcp_total + current_rows
-        merge_vector_ops = float(local_heads * (
-            (2 * partial_rows + out_rows) * v_dim + DCP_LSE_SCALAR_OPS_PER_PARTIAL * partial_rows
-        ))
+    merge = DcpLseMergeParams(dcp_total, local_heads, current_rows, fast)
+    merge_shape = (out_rows, local_heads, v_dim)
     merge_op = OpSpec(
         op_id=f"{prefix}.dcp_lse_merge", deps=merge_deps,
         stage=stage, layer=layer, requests=requests, phase=mode,
         family="attention_merge", recipe="dcp_lse_merge",
-        semantic_shape=(out_rows, local_heads, v_dim),
-        local_shape=(out_rows, local_heads, v_dim),
-        padded_shape=(out_rows, local_heads, v_dim),
-        launch_shape=(out_rows, local_heads, v_dim),
-        vector_ops=merge_vector_ops,
+        semantic_shape=merge_shape, local_shape=merge_shape,
+        padded_shape=merge_shape, launch_shape=merge_shape,
+        vector_ops=merge.arithmetic(out_rows * local_heads, v_dim),
         hbm_bytes=merge_read + merge_write, mte2_bytes=merge_read, mte3_bytes=merge_write,
         dtype=merge_out_dtype,
         sharding=OpShardingContract(cp=Slot.of(dcp_total), cp_interleave=cp_interleave),
         quant=OpQuantContract(output_format=Slot.of(op_enums.parse_numeric_format(merge_out_dtype))),
+        execution=OpExecutionContract(kernels=Slot.of(KernelExecutionDeclarations(dcp_lse_merge=Slot.of(merge)))),
         precision_abi=EMPTY_SLOT,
     )
     merge_op = _with_kernel_symbol(merge_op, merge_kernel)
     ops.append(merge_op)
     if fast and str(act_dtype).strip().lower() not in {"fp32", "float32"}:
-        cast_read = elements * float(FP32_BYTES)
-        cast_write = elements * elem_bytes
-        cast_op = OpSpec(
-            op_id=f"{prefix}.dcp_lse_merge_cast", deps=(merge_op.op_id,),
-            stage=stage, layer=layer, requests=requests, phase=mode,
-            family="cast", recipe="dcp_lse_merge_cast",
-            semantic_shape=(out_rows, local_heads, v_dim),
-            local_shape=(out_rows, local_heads, v_dim),
-            padded_shape=(out_rows, local_heads, v_dim),
-            launch_shape=(out_rows, local_heads, v_dim),
-            vector_ops=elements,
-            hbm_bytes=cast_read + cast_write, mte2_bytes=cast_read, mte3_bytes=cast_write,
+        dst_dtype = parse_dtype_code(act_dtype)
+        cast_builder = LogicalGraphBuilder(
+            prefix=prefix, layer_idx=layer, role=_ssa_role(mode), stage=stage, requests=requests,
+        )
+        src_val = cast_builder.input("x", merge_shape, DTypeCode.FP32, producer=NodeId(merge_op.op_id))
+        cast_term = vector_cast("y", "x", merge_shape, DTypeCode.FP32, dst_dtype)
+        cast_builder.vector_ssa(
+            (cast_term,), {PortName("x"): src_val},
+            name="dcp_lse_merge_cast", recipe="dcp_lse_merge_cast", family=OpFamilyId("cast"),
+        )
+        (bridged_cast,) = cast_builder.emit_op_spec_bridge()
+        cast_op = replace(
+            bridged_cast,
+            phase=mode,
             dtype=act_dtype,
             sharding=merge_op.sharding,
-            quant=OpQuantContract(input_format=Slot.of("fp32"), output_format=Slot.of(op_enums.parse_numeric_format(act_dtype))),
+            quant=OpQuantContract(
+                input_format=Slot.of("fp32"),
+                output_format=Slot.of(op_enums.parse_numeric_format(act_dtype)),
+            ),
             execution=OpExecutionContract(lowering=OpLoweringContract(native_kinds=(SymbolName("Cast"),))),
-            precision_abi=EMPTY_SLOT,
+            ports=replace(bridged_cast.ports, input_bindings=EMPTY_SLOT),
         )
         ops.append(cast_op)
         return cast_op.op_id
@@ -691,12 +680,18 @@ def emit_pcp_kv_allgather(
     *, op_id: str, source: str, stage: int, layer: int, requests: tuple[str, ...],
     phase: str, rows: int, width: int, pcp: int, dtype: str,
 ) -> OpSpec:
-    full_shape = (rows * pcp, width)
-    gather = comm_op(
-        op_id=op_id, deps=(source,), stage=stage, layer=layer, requests=requests,
-        family="allgather", phase=phase, recipe="pcp_kv_gather", dtype=dtype,
-        link_bytes=rows * width * dtype_bytes(dtype) * (pcp - 1), shape=full_shape,
-        ports=OpPortContract(input_shape=Slot.of((rows, width)), output_shape=Slot.of(full_shape)),
+    builder = LogicalGraphBuilder(
+        layer_idx=layer, role=_ssa_role(phase), stage=stage, requests=requests,
+    )
+    src_val = builder.input("x", (rows, width), parse_dtype_code(dtype), producer=NodeId(source))
+    builder.collective(
+        src_val, kind="allgather", axis="pcp", group_size=pcp, dim=0,
+        name=op_id, recipe="pcp_kv_gather",
+    )
+    (bridged,) = builder.emit_op_spec_bridge()
+    gather = replace(
+        bridged, phase=phase, dtype=dtype,
+        ports=replace(bridged.ports, input_bindings=EMPTY_SLOT),
     )
     gather = _declare_pcp_allgather(gather, pcp, "attention_cp.gather_kv")
     return replace(gather, sharding=replace(gather.sharding, pcp_peer_rows=Slot.of(rows)))

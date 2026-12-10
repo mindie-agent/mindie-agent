@@ -28,8 +28,8 @@
     populated only from an explicit Host/Runtime correlation argument.
   * Clipped events stay in busy union and activity sum but are excluded from
     per-call P50/P90/Max distributions and counted in ``clipped_event_count``.
-  * Exposed communication is comm-union minus non-comm-union; fused MoE
-    communication is non-comm by classification and therefore not exposed.
+  * Exposed communication is physical comm union minus non-comm union.
+    HCCL scheduler shadows contribute only to the AICPU diagnostics.
   * Empty windows return ``available=False`` and None metrics, never zeros.
 
 [Timeouts & Locks]
@@ -45,9 +45,12 @@ from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from heapq import merge
+from io import BufferedRandom
 from itertools import pairwise
 from struct import Struct
 from tempfile import TemporaryFile
+
+from mindie_agent.profiler.sources.events import Event, Window
 
 from .classify import ALL_BLOCKS, EVENT_BLOCKS
 
@@ -130,8 +133,8 @@ def percentile(values: Sequence[int | float | None], fraction: float) -> float |
 @dataclass(slots=True)
 class Accounting:
     available: bool
-    event_count: int
-    comm_event_count: int
+    event_count: int | None
+    comm_event_count: int | None
     aicpu_event_count: int
     stream_count: int
     window_span_ns: int
@@ -158,6 +161,8 @@ class Accounting:
     first_event_ns: int | None = None
     last_event_ns: int | None = None
     model_ffn_pattern_ns: int = 0
+    aicpu_schedule_shadow_event_count: int = 0
+    aicpu_schedule_shadow_union_ns: int | None = None
 
     def metric_ms(self, name: str) -> float | None:
         value = getattr(self, f"{name}_ns")
@@ -165,8 +170,8 @@ class Accounting:
 
 
 def account_window(
-    events: Sequence,
-    window,
+    events: Sequence[Event],
+    window: Window,
     *,
     request_wall_ns: int | None = None,
     host_dispatch_gap_ns: int | None = None,
@@ -196,7 +201,7 @@ class _IntervalUnion:
         self.resources = resources
         self.pending: list[Interval] = []
         self.runs: list[tuple[int, int]] = []
-        self.file = None
+        self.file: BufferedRandom | None = None
         self.pos = 0
 
     def add(self, left: int, right: int) -> None:
@@ -219,6 +224,7 @@ class _IntervalUnion:
                 self.pending.clear()
 
     def _read_run(self, offset: int, remaining: int):
+        assert self.file is not None
         while remaining:
             self.file.seek(offset)
             data = self.file.read(min(1024, remaining))
@@ -264,28 +270,40 @@ class _IntervalUnion:
 class WindowAccounting:
     """Incremental exact accounting over the clipped interval unions of a window."""
 
-    def __init__(self, window, resources: ExitStack) -> None:
+    def __init__(self, window: Window, resources: ExitStack) -> None:
         self.window = window
         self.comm = _IntervalUnion(resources)
         self.noncomm = _IntervalUnion(resources)
         self.aicpu = _IntervalUnion(resources)
+        self.aicpu_schedule_shadow = _IntervalUnion(resources)
         self.non_aicpu = _IntervalUnion(resources)
         self.block_intervals = {block: _IntervalUnion(resources) for block in EVENT_BLOCKS}
         self.block_duration = dict.fromkeys(EVENT_BLOCKS, 0)
         self.block_events = dict.fromkeys(EVENT_BLOCKS, 0)
         self.event_count = self.complete_count = self.clipped_count = 0
         self.comm_events = self.aicpu_events = self.activity_sum_ns = 0
+        self.aicpu_schedule_shadow_events = 0
         self.model_ffn_pattern_ns = 0
         self.streams: set[str] = set()
-        self.first_ns = self.last_ns = None
+        self.first_ns: int | None = None
+        self.last_ns: int | None = None
 
-    def add(self, event) -> tuple[int, bool] | None:
+    def add(self, event: Event) -> tuple[int, bool] | None:
         clipped = event.clipped(self.window.start_ns, self.window.end_ns)
         if clipped is None:
-            return
+            return None
         left, right = clipped
         duration = right - left
         self.event_count += 1
+        complete = left == event.start_ns and right == event.end_ns
+        if complete:
+            self.complete_count += 1
+        else:
+            self.clipped_count += 1
+        if event.is_hccl_aicpu_shadow:
+            self.aicpu_schedule_shadow_events += 1
+            self.aicpu_schedule_shadow.add(left, right)
+            return duration, complete
         self.activity_sum_ns += duration
         if event.stream_id:
             self.streams.add(str(event.stream_id))
@@ -299,18 +317,15 @@ class WindowAccounting:
         self.block_events[block] += 1
         if event.in_ffn_pattern:
             self.model_ffn_pattern_ns += duration
-        complete = left == event.start_ns and right == event.end_ns
-        if complete:
-            self.complete_count += 1
-        else:
-            self.clipped_count += 1
         self.comm_events += event.is_comm
         (self.comm if event.is_comm else self.noncomm).add(left, right)
         self.aicpu_events += event.is_aicpu
         (self.aicpu if event.is_aicpu else self.non_aicpu).add(left, right)
         return duration, complete
 
-    def finish(self, *, request_wall_ns=None, host_dispatch_gap_ns=None) -> Accounting:
+    def finish(
+        self, *, request_wall_ns: int | None = None, host_dispatch_gap_ns: int | None = None,
+    ) -> Accounting:
         base = Accounting(
             available=bool(self.event_count),
             event_count=self.event_count,
@@ -327,12 +342,14 @@ class WindowAccounting:
             block_event_count={block: 0 for block in EVENT_BLOCKS},
             block_share_pct={block: None for block in ALL_BLOCKS},
             model_ffn_pattern_ns=self.model_ffn_pattern_ns,
+            aicpu_schedule_shadow_event_count=self.aicpu_schedule_shadow_events,
+            aicpu_schedule_shadow_union_ns=self.aicpu_schedule_shadow.length() if self.event_count else None,
         )
-        if not self.event_count or self.first_ns is None or self.last_ns is None:
+        if not self.event_count:
             return base
 
         ordered = merge(self.comm.intervals(), self.noncomm.intervals())
-        left, right = next(ordered)
+        left, right = next(ordered, (0, 0))
         busy_union_ns = largest_bubble_ns = 0
         for start, end in ordered:
             if start > right:
@@ -342,7 +359,9 @@ class WindowAccounting:
             elif end > right:
                 right = end
         busy_union_ns += right - left
-        observed_span_ns = max(0, self.last_ns - self.first_ns)
+        observed_span_ns = (
+            self.last_ns - self.first_ns if self.first_ns is not None and self.last_ns is not None else 0
+        )
         uncovered_ns = max(0, observed_span_ns - busy_union_ns)
         exposed_comm_ns = self.comm.exposed(self.noncomm)
         exposed_aicpu_ns = self.aicpu.exposed(self.non_aicpu)
@@ -432,8 +451,10 @@ class HotspotAccounting:
             complete = True
         self.add_occurrence(event, duration, complete)
 
-    def add_occurrence(self, event, duration: int, complete: bool) -> None:
+    def add_occurrence(self, event: Event, duration: int, complete: bool) -> None:
         """Accumulate an occurrence already clipped by the window accounting."""
+        if event.is_hccl_aicpu_shadow:
+            return
         semantic_block = "FFN" if event.in_ffn_pattern else event.block
         key = variant_key(event, semantic_block=semantic_block)
         row = self.groups.get(key)

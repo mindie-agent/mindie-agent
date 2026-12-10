@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 from mindie_agent.cli.main import main
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.compose import compose_case
 from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
 from mindie_agent.sim.prediction.network.analysis import scale_case_hardware
@@ -33,6 +34,10 @@ from mindie_agent.sim.sweep.stage import (
     locked_row,
     prepare_locked_plan,
 )
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
+_PROBE_FLAGS = ("--admission-mode", _PROBE.value)
 
 PROMPT_TOKENS = 32
 OUTPUT_TOKENS = 4
@@ -52,14 +57,14 @@ def case() -> Case:
     return parse_case(compose_case(
         "qwen3-8b", "a3", deployment="colocated", tp=1, dp=1, ep=1, layers=1,
         prompt_tokens=PROMPT_TOKENS, output_tokens=OUTPUT_TOKENS, concurrency=1,
-        mtp_proposal_tokens=0,
+        mtp_proposal_tokens=0, admission_mode=_PROBE,
     ))
 
 
 def _lock(case: Case, sla_ms: float = SLA_MS):
     return prepare_locked_plan(
         case, sla_ms=sla_ms, context=PROMPT_TOKENS, phase="decode", scope="model",
-        tokens_per_seq=1, output_budget=OUTPUT_TOKENS, max_sequences_per_dp=BATCH_LIMIT,
+        tokens_per_seq=1, output_budget=OUTPUT_TOKENS, max_sequences_per_dp=BATCH_LIMIT, admission_mode=_PROBE,
     )
 
 
@@ -67,7 +72,7 @@ def _lock(case: Case, sla_ms: float = SLA_MS):
 def test_prepare_locked_plan_pins_geometry_and_physical_plan(case: Case) -> None:
     locked = _lock(case)
     retained = locked["plan"]
-    request = StepRequest("decode", 1, PROMPT_TOKENS, BATCH_LIMIT, "model")
+    request = StepRequest("decode", 1, PROMPT_TOKENS, BATCH_LIMIT, "model", admission_mode=_PROBE)
     _, _, _, expected_plan = compile_origin_step(case, request)
 
     assert locked["parallel"] == case.runtime.parallel
@@ -126,10 +131,10 @@ def test_locked_row_reprices_retained_batch_on_candidate_hardware(case: Case) ->
 def test_cli_step_views_project_the_same_evaluated_plan(case: Case, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     path = tmp_path / "case.json"
     path.write_text(json.dumps(plain_json_object(case.to_dict())), encoding="utf-8")
-    request = StepRequest("decode", 1, PROMPT_TOKENS, 1, "model")
+    request = StepRequest("decode", 1, PROMPT_TOKENS, 1, "model", admission_mode=_PROBE)
     spine, _, _, plan = compile_origin_step(case, request)
     receipt = evaluate_origin_step(spine, plan, request, ReplayOptions())
-    arguments = ["sim", "predict-step", str(path), "--phase", "decode", "--scope", "model",
+    arguments = ["sim", "predict-step", str(path), *_PROBE_FLAGS, "--phase", "decode", "--scope", "model",
                  "--tokens", "1", "--context", str(PROMPT_TOKENS), "--sequences", "1"]
     reports = {}
     for view, flags in (
@@ -155,7 +160,7 @@ def test_cli_step_efficiency_accounts_for_submission(case: Case, tmp_path: Path,
     path = tmp_path / "case.json"
     path.write_text(json.dumps(plain_json_object(case.to_dict())), encoding="utf-8")
     arguments = [
-        "sim", "predict-step", str(path), "--phase", "decode", "--scope", "model",
+        "sim", "predict-step", str(path), *_PROBE_FLAGS, "--phase", "decode", "--scope", "model",
         "--tokens", "1", "--context", str(PROMPT_TOKENS), "--sequences", "1", "--view", "efficiency",
     ]
     assert main(arguments) == 0
@@ -172,14 +177,14 @@ def test_cli_step_efficiency_accounts_for_submission(case: Case, tmp_path: Path,
 
 @pytest.mark.tier1
 def test_study_operators_use_kernel_receipts_with_serving(case: Case) -> None:
-    request = StepRequest("decode", 1, PROMPT_TOKENS, 1, "model")
+    request = StepRequest("decode", 1, PROMPT_TOKENS, 1, "model", admission_mode=_PROBE)
     spine, _, _, plan = compile_origin_step(case, request)
     receipt = evaluate_origin_step(spine, plan, request, ReplayOptions())
     report = study(
         [{"id": "baseline", "case": case}],
         [{"id": "decode", "phase": "decode", "tokens": 1, "context": PROMPT_TOKENS}],
         level="operators",
-        serving=True,
+        serving=True, admission_mode=_PROBE,
     )
 
     assert report["status"] == "completed"
@@ -200,7 +205,7 @@ def test_compare_skus_public_projects_each_canonical_winner() -> None:
     report = compare_skus_public(
         "qwen3-8b", skus=("a3", "a5"), mode="simulation", num_devices=1, layers=1,
         prompt_tokens=PROMPT_TOKENS, output_tokens=1, ttft_slo_ms=SLA_MS,
-        max_sequences_per_dp=1, jobs=1,
+        max_sequences_per_dp=1, jobs=1, admission_mode=_PROBE,
         efficiency_options={"phase": "prefill"}, winner_efficiency_projector=project_winner,
     )
 
@@ -218,10 +223,10 @@ def test_compare_skus_public_projects_each_canonical_winner() -> None:
 def test_optimize_publishes_the_same_canonical_incumbent(case: Case, tmp_path, capsys) -> None:
     path = tmp_path / "case.json"
     path.write_text(json.dumps(plain_json_object(case.to_dict())), encoding="utf-8")
-    assert main(["sim", "optimize", str(path), "--phase", "decode", "--tokens", "1",
+    assert main(["sim", "optimize", str(path), *_PROBE_FLAGS, "--phase", "decode", "--tokens", "1",
                  "--context", str(PROMPT_TOKENS), "--max-trials", "0", "--force-local"]) == 0
     envelope = json.loads(capsys.readouterr().out)
-    request = StepRequest("decode", 1, PROMPT_TOKENS, scope="model")
+    request = StepRequest("decode", 1, PROMPT_TOKENS, scope="model", admission_mode=_PROBE)
     spine, _, _, plan = compile_origin_step(case, request)
     receipt = evaluate_origin_step(spine, plan, request, ReplayOptions())
     result = envelope

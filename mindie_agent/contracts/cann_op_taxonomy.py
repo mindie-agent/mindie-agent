@@ -11,13 +11,14 @@
 """Canonical CANN operator families for modeled and captured kernels."""
 
 from dataclasses import dataclass
-from re import compile
+from re import IGNORECASE, compile
 from typing import Literal, get_args
 
 __all__ = [
     "CANN_OP_FAMILIES",
     "CannOpClassification",
     "CannOpFamily",
+    "classify_cann_broadcast",
     "classify_cann_op",
     "extract_cann_compound_api_stem",
     "is_cann_host_api_symbol",
@@ -53,8 +54,9 @@ _DEEP_GEMM = compile(r"zn9deepgemm(?:14bf16|13fp8)gemmimpl.*gemmtypee([01])e")
 _SUPER_KERNEL = compile(r"sk[0-9]+fullmodelstartstatickernel")
 # cannbot-dsl/samples/attention/mixed_quant_sparse_flash_mla/mixed_quant_sparse_flash_mla.py:3375-3398
 _MQSMLA_LAUNCHER = compile(r"^(?:_Z\d+)?kernel_MqsmlaKernel(?:___call__\w*|$)")
+_TENSOR_BROADCAST = compile(r"(?:^|[.:_/])(?:aclnn)?(?:npu_?)?broadcast_?to", IGNORECASE)
 _COLLECTIVES = (
-    "allreduce", "allgather", "reducescatter", "alltoall", "broadcast", "sendrecv",
+    "allreduce", "allgather", "reducescatter", "alltoall", "sendrecv",
     "ringsendrecv", "matmulallreduce", "matmulreducescatter", "allgathermatmul",
 )
 _MC2 = (
@@ -102,7 +104,7 @@ _PREFIXES: tuple[tuple[CannOpFamily, tuple[str, ...]], ...] = (
         "memcpy", "memset", "contiguous", "transpose", "viewcopy", "tensorcopy",
         "tensormove", "reshape", "scatterpacache", "scattercache", "swapblocks",
         "kvtransfer", "scatter", "nonzero", "searchsorted", "cast", "concat",
-        "copy", "foreachcopy", "transdata", "slice", "gather", "pad", "permute", "split",
+        "copy", "inplacecopy", "foreachcopy", "transdata", "slice", "gather", "pad", "permute", "split",
         "tritonrope", "rotarymul", "rotarypositionembedding", "ropewithsincoscache",
         "roepwithsincoscache",
     )),
@@ -133,6 +135,25 @@ def extract_cann_compound_api_stem(symbol: str) -> str | None:
     return stem if suffix and is_cann_host_api_symbol(symbol) else None
 
 
+def classify_cann_broadcast(
+    name: str, kernel_type: str = "", *, core: str = "",
+) -> Literal["Copy_Layout", "HCCL_Comm", "HCCL_AICPU_Sched"] | None:
+    """Recognize local tensor broadcasts and explicit HCCL broadcasts."""
+    labels = (kernel_type.strip(), name.strip())
+    tokens = tuple(_SEPARATOR.sub("", label.casefold()).removeprefix("aclnn") for label in labels)
+    if any(token.startswith(("hcclbroadcast", "hcombroadcast")) for token in tokens):
+        if any("aicpukernel" in token for token in tokens):
+            return "HCCL_AICPU_Sched"
+        return "HCCL_Comm"
+    if "broadcastaicpukernel" in tokens:
+        return "HCCL_AICPU_Sched"
+    if "broadcast" in tokens or any(_TENSOR_BROADCAST.search(label) for label in labels):
+        if core.strip().casefold() in {"hccl", "communication"} or {"hccl", "communication"}.intersection(tokens):
+            return "HCCL_Comm"
+        return "Copy_Layout"
+    return None
+
+
 def classify_cann_op(name: str, kernel_type: str = "") -> CannOpClassification:
     """Classify both trace labels, retaining unrecognized signatures as unknown ABI."""
     tokens = tuple(_SEPARATOR.sub("", label.lower()) for label in (kernel_type, name))
@@ -147,6 +168,8 @@ def classify_cann_op(name: str, kernel_type: str = "") -> CannOpClassification:
         return CannOpClassification("MoE_MC2", "classified")
     if hccl:
         return CannOpClassification("HCCL_Comm", "classified")
+    if broadcast := classify_cann_broadcast(name, kernel_type):
+        return CannOpClassification(broadcast, "classified")
 
     for op in names:
         if gemm := _DEEP_GEMM.match(op):

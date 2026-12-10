@@ -19,7 +19,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, replace
 from itertools import pairwise
-from math import ceil
+from math import ceil, prod
 from typing import Literal
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
@@ -62,7 +62,13 @@ from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import UnmodeledCapabilityError, dtype_bytes
 from mindie_agent.sim.schema.physical_mechanisms import DAV_3510_PRESET
+from mindie_agent.sim.schema.step import MS_PER_SECOND, NS_PER_MS
 
+# Ascend compiler scheduling model (HardwareConfig): GM load response and
+# MTE3 startup in core cycles. GetValue serializes the issuing scalar pipe.
+_GM_LOAD_CYCLES = 200
+_MTE3_STARTUP_CYCLES = 40
+_VECTOR_STARTUP_CYCLES = 35
 COPY_TILE_ELEMENTS = 256
 CONV_TILE_CHANNELS = (4096, 2048, 1024, 512, 384, 192)
 
@@ -97,6 +103,12 @@ _DMA_BLOCK_BYTES = DIM_ALIGN_ELEMS * 2
 _CANN_CONV = cann_symbols.CausalConv1d
 _CANN_FN = cann_symbols.CausalConv1dFn
 _CANN_UPDATE = cann_symbols.CausalConv1dUpdate
+_CANN_CONV_SYMBOLS = frozenset({_CANN_FN, _CANN_CONV, _CANN_UPDATE})
+_VARLEN_CONV_IDS = frozenset({_CANN_FN, "causal_conv1d_fn", "causal_conv1d_arch35_fn"})
+_CONV_INPUT_PORT_NAMES = ("x", "input", "activation", "mixed_qkv", "output")
+_CONV_WEIGHT_PORT_NAMES = ("weight", "weights")
+_CONV_STATE_PORT_NAMES = ("conv_states", "conv_state", "state", "cache")
+_CONV_STATE_3D_RANK = 3
 _STATE_COPY = "triton_noncontiguous_conv_state_copy"
 _DEFERRED_PRIMITIVES = ("superkernel", "load3d", "nddma", "dcci", "updatablegraph", "sqcq")
 _ABI_SYMBOLS = {
@@ -249,16 +261,31 @@ def _wave_occupancy(batch: int, tiles: tuple[int, ...], owners: tuple[int, ...])
 def _rolling_phase(
     params: CausalConvParams, service: _Service, row: int, tokens: int,
     owners: tuple[int, ...], lane_ratio: float, depth: int, repeats: int,
-    input_port: Slot[PortName], output_port: Slot[PortName],
+    input_port: Slot[PortName], output_port: Slot[PortName], residual_port: Slot[PortName],
+    channel_tiles: int = 1,
 ) -> WavePhaseSpec:
-    elems = params.channels * tokens
-    # Each tap is one FP32 multiply-add. SiLU executes negation, exp,
-    # addition and division. Bias initializes the accumulator.
-    sfu = 2 * elems if params.activation != "none" else 0
+    alu, sfu = params.rolling_work(tokens)
+    reads: tuple[_Transfer, ...] = (_Transfer(row, tokens, operand_port=input_port),)
+    if params.has_residual_add:
+        reads += (_Transfer(row, tokens, operand_port=residual_port),)
+    convolution = service.compute("convolution", alu, owners, sfu=sfu, lane_ratio=lane_ratio)
+    if params.mode == "incremental":
+        arch = service.hw.microarch.value
+        cast_rate = service.hw.primitive_band("P09_vec_reduce_cast", "cast_bytes_per_s_per_aiv")
+        # Cast the ring tap to FP32 before the dependent accumulator update.
+        # lane_ratio is useful channels / critical owner's issued channels.
+        channels = params.channels * tokens / lane_ratio
+        cast_ms = channels * dtype_bytes("fp32") * MS_PER_SECOND / cast_rate.value if cast_rate.found else 0.0
+        barrier = service.hw.primitive_band("P12_intracore_flag", "pipe_v_barrier_ns").value_or(0.0)
+        startup = _VECTOR_STARTUP_CYCLES * MS_PER_SECOND / arch.clock_hz
+        # Each owner's separate channel tiles must also drain their tap chains.
+        tile_waves = ceil(tokens * channel_tiles / len(owners))
+        latency = params.kernel_width * (cast_ms + tile_waves * (2 * startup + barrier / NS_PER_MS))
+        convolution = replace(convolution, latency_ms=latency)
     stages = (
-        service.copy("input", "read", (_Transfer(row, tokens, operand_port=input_port),),
+        service.copy("input", "read", reads,
                      owners, flag_ns=service.load_flag_ns),
-        service.compute("convolution", 2 * params.kernel_width * elems + sfu, owners, sfu=sfu, lane_ratio=lane_ratio),
+        convolution,
         service.copy("output", "write", (_Transfer(row, tokens, operand_port=output_port),),
                      owners, flag_ns=service.store_flag_ns),
     )
@@ -277,6 +304,7 @@ def _operand_port(ports: tuple[TensorPortContract, ...], *names: str) -> Slot[Po
 
 def _conv_program(
     op: PhysicalKernelOp, spec: RecurrentKernelSpec, params: CausalConvParams, service: _Service,
+    *, in_place_state_port: bool = False,
 ) -> tuple[tuple[LeafStageSpec, ...], tuple[TileWaveSpec, ...]]:
     lengths = params.seq_lengths or spec.lengths
     slots = tuple(index.value if index.present else None for index in spec.cache_indices) or (None,) * len(lengths)
@@ -284,15 +312,17 @@ def _conv_program(
     if params.channels < 1 or params.kernel_width < 1 or any(length < 0 for length in lengths):
         raise ValueError("invalid_causal_conv_geometry")
     skipped = {params.pad_slot_id, *params.null_block_id.entries}
-    active = Counter(length for length, slot in zip(lengths, slots, strict=True)
-                     if length and slot not in skipped)
+    active = Counter(params.active_lengths(spec.lengths, spec.cache_indices))
     if not active:
         return (), ()
 
     input_port = _operand_port(op.input_ports, "x", "input", "activation", "mixed_qkv", "output")
     output_port = _operand_port(op.output_ports, "y", "output", "out")
+    residual_port = _operand_port(op.input_ports, "residual")
     state_input = _operand_port(op.input_ports, "conv_states", "conv_state", "state", "cache")
     state_output = _operand_port(op.output_ports, "conv_states", "conv_state", "state", "cache")
+    if in_place_state_port and not state_output.present:
+        state_output = state_input
     channels, width = params.channels, params.kernel_width
     row = _row_bytes(channels, spec.dtype)
     state_row = _row_bytes(channels, spec.state_dtype)
@@ -321,12 +351,12 @@ def _conv_program(
         repeats, tail = divmod(total_tokens, token_blocks)
         phases: tuple[WavePhaseSpec, ...] = (
             _rolling_phase(params, service, row, token_blocks, owners, lane_ratio, OUT_SLOTS, repeats,
-                           input_port, output_port),
+                           input_port, output_port, residual_port),
         )
         if tail:
             tail_owners, tail_ratio = _wave_occupancy(tail, tiles, owners)
             phases += (_rolling_phase(params, service, row, tail, tail_owners, tail_ratio, OUT_SLOTS, 1,
-                                      input_port, output_port),)
+                                      input_port, output_port, residual_port),)
         waves = [TileWaveSpec(0, (owners[0],), phases, slots_depth=OUT_SLOTS)]
     else:
         owners, _ = _wave_occupancy(batch, tiles, service.owners)
@@ -336,7 +366,7 @@ def _conv_program(
         for length, completed in sorted(active.items()):
             active_owners, lane_ratio = _wave_occupancy(live, tiles, owners)
             phase = _rolling_phase(params, service, row, live, active_owners, lane_ratio, 1, length - start,
-                                   input_port, output_port)
+                                   input_port, output_port, residual_port, len(tiles))
             # The template carries aggregate work and the stages carry the participating AIV mask.
             waves.append(TileWaveSpec(len(waves), (active_owners[0],), (phase,), slots_depth=1))
             start, live = length, live - completed
@@ -346,12 +376,37 @@ def _conv_program(
         _Transfer(state_row * history, history_reads // history if history else 0, state=True, operand_port=state_input),
     ), owners, flag_ns=service.load_flag_ns)
     loads: tuple[LeafStageSpec, ...] = (setup,)
+    if params.mode == "incremental":
+        # Packed sequences have two boundary offsets. Cache index, initial
+        # state flag and speculative accepted-token offset are optional GM reads.
+        packed = any(port.logical_shape and len(port.logical_shape) == 2 and Slot.of(PortName(port.port_name)) == input_port
+                     for port in op.input_ports)
+        fields = 2 * bool(packed or params.seq_lengths or verify) + bool(spec.cache_indices) + bool(spec.has_initial_state) + verify
+        owner_waves = ceil(batch * len(tiles) / len(owners))
+        scalar_ms = owner_waves * fields * _GM_LOAD_CYCLES * MS_PER_SECOND / service.hw.microarch.value.clock_hz
+        issue = service.hw.dispatch_envelope.value.aiv_first_issue_ms if service.hw.dispatch_envelope.present else 0.0
+        loads = (LeafStageSpec("update_issue", latency_ms=issue),
+                 LeafStageSpec("read_sequence_metadata", latency_ms=scalar_ms), setup)
+    if setup_work := params.setup_work(batch):
+        setup_stage = service.compute("rolling_setup", setup_work, owners)
+        if params.mode == "incremental":
+            _, setup_ratio = _wave_occupancy(batch, tiles, owners)
+            cast = service.hw.primitive_band("P09_vec_reduce_cast", "cast_bytes_per_s_per_aiv")
+            cast_ms = setup_work * dtype_bytes("fp32") * MS_PER_SECOND / (setup_ratio * cast.value) if cast.found else 0.0
+            setup_stage = replace(setup_stage, latency_ms=cast_ms, latency_from_first_service=True)
+        loads += (setup_stage,)
     if verify and params.write_state:
         # UPDATE reloads the retained window before advancing its rolling ring.
         reloads = tuple(replace(transfer, operand_port=state_input) for transfer in state_windows)
         loads += (service.copy("state_reload", "read", reloads, owners, flag_ns=service.load_flag_ns),)
     if any(transfer.row_bytes for transfer in state_windows):
         stage = service.copy("state_writeback", "write", state_windows, owners, flag_ns=service.store_flag_ns)
+        if params.mode == "incremental":
+            max_slots = max(transfer.row_bytes // state_row for transfer in state_windows)
+            startup_ms = _MTE3_STARTUP_CYCLES * MS_PER_SECOND / service.hw.microarch.value.clock_hz
+            # Flush the output queue before copying history rows, then drain
+            # state writes before the next sequence can reuse the rolling ring.
+            stage = replace(stage, latency_ms=owner_waves * (max_slots * startup_ms + 2 * service.store_flag_ns / NS_PER_MS))
         waves.append(TileWaveSpec(len(waves), (owners[0],), (WavePhaseSpec("writeback", (stage,)),), slots_depth=1))
     return loads, tuple(waves)
 
@@ -373,6 +428,110 @@ def _commit_stages(op: PhysicalKernelOp, spec: CacheCommitKernelSpec, service: _
         stages += (service.compute("state_cast", rows * channels, owners, lane_ratio=lane_ratio),)
     return (*stages, service.copy("state_write", "write", (_Transfer(spec.row_bytes, rows, operand_port=dest),), owners,
                                  l2=spec.dest_l2_resident))
+
+
+def _derive_causal_conv_from_vector(
+    op: PhysicalKernelOp, spec: VectorNormKernelSpec, abi: ResolvedAbiCapability,
+) -> tuple[RecurrentKernelSpec, CausalConvParams]:
+    """Derive typed CausalConv1d geometry from a vector-spec op and its port contracts."""
+    x_port = next(
+        (port for port in op.input_ports if port.port_name in _CONV_INPUT_PORT_NAMES),
+        op.input_ports[0] if op.input_ports else None,
+    )
+    w_port = next((port for port in op.input_ports if port.port_name in _CONV_WEIGHT_PORT_NAMES), None)
+    bias_port = next((port for port in op.input_ports if port.port_name == "bias"), None)
+    residual_port = next((port for port in op.input_ports if port.port_name == "residual"), None)
+    state_in = next((port for port in op.input_ports if port.port_name in _CONV_STATE_PORT_NAMES), None)
+    state_out = next((port for port in op.output_ports if port.port_name in _CONV_STATE_PORT_NAMES), None)
+
+    x_shape = x_port.logical_shape if x_port is not None else ()
+    channels = spec.width or (x_shape[-1] if x_shape else 0)
+    tokens = spec.rows or (prod(x_shape[:-1]) if len(x_shape) >= 2 else (1 if x_shape else 0))
+    if channels < 1 or tokens < 0:
+        raise ValueError("invalid_causal_conv_geometry")
+
+    if w_port is not None and w_port.logical_shape:
+        w_shape = w_port.logical_shape
+        if len(w_shape) == 2:
+            kernel_width = (
+                w_shape[0] if w_shape[1] == channels
+                else w_shape[1] if w_shape[0] == channels
+                else min(w_shape)
+            )
+        else:
+            w_elems = prod(w_shape)
+            kernel_width = w_elems // channels if w_elems % channels == 0 else w_shape[-1]
+    elif op.logical_attrs.k.present:
+        kernel_width = op.logical_attrs.k.value
+    elif spec.reduction_extent > 0:
+        kernel_width = spec.reduction_extent
+    elif state_in is not None and len(state_in.logical_shape) >= 2:
+        kernel_width = state_in.logical_shape[-2] + 1
+    else:
+        raise ValueError("causal_conv_requires_kernel_width")
+
+    if kernel_width < 1:
+        raise ValueError("invalid_causal_conv_geometry")
+
+    is_prefill = abi.aclnn_symbol == _CANN_FN or abi.implementation_id in _VARLEN_CONV_IDS
+    mode: Literal["varlen", "incremental"] = "varlen" if is_prefill else "incremental"
+    seq_count = op.logical_attrs.sequence_count.value_or(0)
+    if not is_prefill and seq_count <= 0 and tokens > 1:
+        if (state_in is not None and len(state_in.logical_shape) == _CONV_STATE_3D_RANK
+                and 0 < state_in.logical_shape[0] <= tokens):
+            seq_count = state_in.logical_shape[0]
+        else:
+            seq_count = tokens
+    if seq_count > 1 and tokens > 0:
+        base_len, rem = divmod(tokens, seq_count)
+        lengths = tuple(base_len + (index < rem) for index in range(seq_count))
+    else:
+        lengths = (tokens,) if tokens else ()
+
+    if state_in is not None and len(state_in.logical_shape) >= 2:
+        history_slots = state_in.logical_shape[-2]
+    elif state_out is not None and len(state_out.logical_shape) >= 2:
+        history_slots = state_out.logical_shape[-2]
+    else:
+        history_slots = max(0, kernel_width - 1)
+
+    act_kind = op.logical_attrs.activation_kind.value_or("none")
+    activation: Literal["none", "silu", "swish"] = (
+        "silu" if (act_kind == "silu" or spec.is_sfu)
+        else "swish" if act_kind == "swish"
+        else "none"
+    )
+    has_bias = (
+        spec.has_bias or bias_port is not None
+        or op.logical_attrs.has_bias.value_or(False) or op.logical_attrs.bias.value_or(False)
+    )
+    has_residual = spec.has_residual_add or residual_port is not None
+    state_dtype = (
+        state_in.dtype if state_in is not None
+        else state_out.dtype if state_out is not None
+        else spec.input_dtype
+    )
+    params = CausalConvParams(
+        channels=channels,
+        kernel_width=kernel_width,
+        mode=mode,
+        has_bias=has_bias,
+        activation=activation,
+        write_state=(state_out is not None) or (not is_prefill and state_in is not None),
+        state_history_slots=history_slots,
+        seq_lengths=lengths,
+        has_residual_add=has_residual,
+    )
+    recurrent_spec = RecurrentKernelSpec(
+        variant="causal_conv_prefill" if is_prefill else "causal_conv_update",
+        lengths=lengths,
+        dtype=spec.input_dtype,
+        state_dtype=state_dtype,
+        speculative=spec.speculative,
+        causal_conv=Slot.of(params),
+        has_initial_state=(state_in is not None,) * len(lengths),
+    )
+    return recurrent_spec, params
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,9 +570,11 @@ class _CausalConvLeaf:
             store_flag_ns=hw.primitive_band("P12_intracore_flag", "flag_v_mte3_ns").value_or(0.0),
             hw=hw,
         )
+        conv_variant = ""
         match op.spec:
             case RecurrentKernelSpec(variant="causal_conv_prefill" | "causal_conv_update",
                                      causal_conv=Slot(entries=(CausalConvParams() as params,))) as spec if abi.implementation_id != _STATE_COPY:
+                conv_variant = spec.variant
                 stages, waves = _conv_program(op, spec, params, service)
             case CacheCommitKernelSpec(variant="conv_state_commit", state_plane="conv_state") as spec if (
                 abi.implementation_id == _STATE_COPY
@@ -421,17 +582,10 @@ class _CausalConvLeaf:
                 if spec.dest_l2_resident:
                     arch.chip_pipe_rate("l2")
                 stages, waves = _commit_stages(op, spec, service), ()
-            case VectorNormKernelSpec(variant="elementwise_generic") if abi.aclnn_symbol in {_CANN_FN, _CANN_CONV}:
-                work = op.declared_work
-                inputs, outputs = op.input_ports, op.output_ports
-                source = Slot.of(PortName(inputs[0].port_name)) if len(inputs) == 1 else EMPTY_SLOT
-                dest = Slot.of(PortName(outputs[0].port_name)) if len(outputs) == 1 else EMPTY_SLOT
-                stages = (
-                    service.copy("load_inputs", "read", (_Transfer(ceil(work.hbm_read_bytes), operand_port=source),), owners),
-                    service.compute("compute", ceil(work.total_aiv_ops), owners, lane_ratio=float(len(owners))),
-                    service.copy("store_outputs", "write", (_Transfer(ceil(work.mte3_bytes), operand_port=dest),), owners),
-                )
-                waves = ()
+            case VectorNormKernelSpec() as vec_spec if abi.aclnn_symbol in _CANN_CONV_SYMBOLS:
+                conv_spec, params = _derive_causal_conv_from_vector(op, vec_spec, abi)
+                conv_variant = conv_spec.variant
+                stages, waves = _conv_program(op, conv_spec, params, service, in_place_state_port=True)
             case _:
                 raise ValueError("causal_conv_leaf_spec_mismatch")
         edges = tuple(SyncEdge(src.stage_id, dst.stage_id) for src, dst in pairwise(stages))
@@ -461,6 +615,8 @@ class _CausalConvLeaf:
         read_us, write_us = read / (arch.hbm_read_gbps * 1_000), write / (arch.hbm_write_gbps * 1_000)
         hbm_us = max(read_us, write_us) + arch.hbm_rw_alpha * min(read_us, write_us)
         minimum = hw.dispatch_envelope.value.min_kernel_floor_ms if hw.dispatch_envelope.present else 0.0
+        if not minimum:
+            minimum = next((ms for role, ms in arch.invocation_floors_ms if role == "vector"), 0.0)
         launch_us = minimum * 1_000
         bound = TheoreticalLowerBound(compute_us, hbm_us, 0.0, launch_us,
                                       l_star_us=max(compute_us, hbm_us, launch_us))
@@ -478,7 +634,7 @@ class _CausalConvLeaf:
             op.occurrence_key, op.family, abi.implementation_id, "periodic_waves" if waves else "dag",
             work, lineage, overlap, emitted_ports=op.output_ports, stages=stages, sync_edges=edges,
             tile_waves=waves, floor=LowerBoundFloor(minimum_ms=minimum, provenance="hardware_invocation"),
-            memory_delta=memory, use_c11_wave_accel=bool(waves) and spec.variant == "causal_conv_prefill",
+            memory_delta=memory, use_c11_wave_accel=bool(waves) and conv_variant == "causal_conv_prefill",
         )
 
 

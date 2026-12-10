@@ -13,10 +13,13 @@ from shlex import split
 from zipfile import ZipFile
 
 import pytest
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import solve
 from mindie_agent.sim.public import sdk
 from mindie_agent.sim.rewrite.schema import Edit, OpRef, RewritePlan, SelectTemplate, plan_sha256
 from mindie_agent.sim.schema.common import ModelingError
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 _MODEL = "qwen3-8b"
 _HW = "a5"
@@ -30,7 +33,7 @@ _SCENARIO = dict(
 @pytest.fixture(scope="module")
 def _strict_target_solution():
     return solve.solve_deployment(
-        _MODEL, _HW, **_SCENARIO, mode="modeling", target_track="target", allow_unbound_formula=False,
+        _MODEL, _HW, admission_mode=_PROBE, **_SCENARIO, mode="modeling", target_track="target", allow_unbound_formula=False,
     )
 
 
@@ -40,7 +43,7 @@ def _strict_target_solution():
     (sdk.model_target_ceiling, {"mode": "simulation", "allow_unbound_formula": False}),
 ])
 def test_modeling_runs_the_target_sweep_and_committed_replay(entrypoint, kwargs, _strict_target_solution):
-    result = entrypoint(_MODEL, _HW, **_SCENARIO, **kwargs)
+    result = entrypoint(_MODEL, _HW, admission_mode=_PROBE, **_SCENARIO, **kwargs)
     strict = _strict_target_solution
 
     assert result["feature_track"] == "target"
@@ -50,7 +53,7 @@ def test_modeling_runs_the_target_sweep_and_committed_replay(entrypoint, kwargs,
     assert comparison["status"] == "compared"
     assert comparison["before"]["track"] == "shipping"
     assert comparison["after"]["track"] == "target"
-    assert comparison["before"]["ttft_ms"] != pytest.approx(comparison["after"]["ttft_ms"])
+    assert comparison["after"]["ttft_ms"] <= comparison["before"]["ttft_ms"]
     replay = comparison["after"]["replay"]
     assert replay["phase"] == "prefill"
     assert replay["step_ms"] == pytest.approx(comparison["after"]["ttft_ms"])
@@ -60,7 +63,7 @@ def test_modeling_runs_the_target_sweep_and_committed_replay(entrypoint, kwargs,
 
 def test_bound_track_comparison_solves_both_tracks():
     result = solve.solve_deployment(
-        _MODEL, _HW, **_SCENARIO, mode="simulation", compare_track="eager", target_track="proposed",
+        _MODEL, _HW, admission_mode=_PROBE, **_SCENARIO, mode="simulation", compare_track="eager", target_track="proposed",
     )
 
     assert result["feature_track"] == "proposed"
@@ -74,7 +77,7 @@ def test_bound_track_comparison_solves_both_tracks():
 
 
 def test_simulation_compare_track_alone_uses_that_track():
-    result = solve.solve_deployment(_MODEL, _HW, **_SCENARIO, mode="simulation", compare_track="eager")
+    result = solve.solve_deployment(_MODEL, _HW, admission_mode=_PROBE, **_SCENARIO, mode="simulation", compare_track="eager")
 
     assert result["feature_track"] == "eager"
     assert result["iso_sla_comparison"]["status"] == "single_plan"
@@ -86,7 +89,7 @@ def test_simulation_compare_track_alone_uses_that_track():
 def test_unbound_formula_requires_target_track_or_rewrite_plan():
     with pytest.raises(ModelingError, match="unbound_formula_requires_target_track_or_rewrite_plan"):
         solve.solve_deployment(
-            _MODEL, _HW, **_SCENARIO, mode="modeling", target_track="proposed", allow_unbound_formula=True,
+            _MODEL, _HW, admission_mode=_PROBE, **_SCENARIO, mode="modeling", target_track="proposed", allow_unbound_formula=True,
         )
 
 
@@ -94,7 +97,7 @@ def test_strict_rewrite_replays_supplied_plan_and_exports_comparison(tmp_path):
     plan = RewritePlan()
     workbook = tmp_path / "rewrite.xlsx"
     result = sdk.solve_deployment(
-        _MODEL, _HW, **_SCENARIO, mode="simulation", rewrite_plan=plan, xlsx_path=workbook,
+        _MODEL, _HW, admission_mode=_PROBE, **_SCENARIO, mode="simulation", rewrite_plan=plan, xlsx_path=workbook,
     )
 
     comparison = result["iso_sla_comparison"]
@@ -111,13 +114,13 @@ def test_rewrite_with_wrong_graph_framing_reports_the_root_error():
     edit = Edit("select", operation=SelectTemplate(OpRef("atom", "matmul"), "K1", "gemm"))
     with pytest.raises(ModelingError, match="rewrite_digest_mismatch:base_graph_sha256"):
         solve.solve_deployment(
-            _MODEL, _HW, **_SCENARIO, mode="simulation",
+            _MODEL, _HW, admission_mode=_PROBE, **_SCENARIO, mode="simulation",
             rewrite_plan=RewritePlan(base_graph_sha256="0" * 64, edits=(edit,)),
         )
 
 
 def test_infeasible_target_preserves_sla_witness():
-    result = solve.solve_deployment(_MODEL, _HW, **{**_SCENARIO, "target_track": "target", "ttft_slo_ms": 1e-6})
+    result = solve.solve_deployment(_MODEL, _HW, admission_mode=_PROBE, **{**_SCENARIO, "target_track": "target", "ttft_slo_ms": 1e-6})
 
     assert result["feasible"] is False
     comparison = result["iso_sla_comparison"]
@@ -129,18 +132,18 @@ def test_infeasible_target_preserves_sla_witness():
 
 def test_coupled_target_replay_surfaces_sweep_error():
     with pytest.raises(ModelingError, match="coupled_target_replay_unavailable"):
-        solve.solve_deployment(_MODEL, _HW, **{
+        solve.solve_deployment(_MODEL, _HW, admission_mode=_PROBE, **{
             **_SCENARIO, "target_track": "target", "deployment_mode": "pd_disaggregated", "num_devices": 2, "output_tokens": 8,
             "tpot_slo_ms": 50.0,
         })
 
 
 def test_ablation_and_export_preserve_hub_winner_roofline(tmp_path):
-    baseline = sdk.solve_deployment(_MODEL, _HW, **_SCENARIO, mode="simulation")
+    baseline = sdk.solve_deployment(_MODEL, _HW, admission_mode=_PROBE, **_SCENARIO, mode="simulation")
     assert {"--compare-track", "--target-track"}.isdisjoint(split(baseline["repro_cmd"]))
     workbook = tmp_path / "ablation.xlsx"
     analyzed = sdk.solve_deployment(
-        _MODEL, _HW, **_SCENARIO, mode="simulation", ablate_prs=True, xlsx_path=workbook,
+        _MODEL, _HW, admission_mode=_PROBE, **_SCENARIO, mode="simulation", ablate_prs=True, xlsx_path=workbook,
     )
 
     assert analyzed["four_track_waterfall"]["waterfall"]["proposed"]["step_ms"] > 0

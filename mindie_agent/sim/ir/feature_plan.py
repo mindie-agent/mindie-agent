@@ -12,9 +12,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Literal
+from types import MappingProxyType
+from typing import Literal, get_args
 
 from mindie_agent.contracts.ir.types import KvTransferProtocol, MeshAxisName, Phase
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
@@ -24,12 +25,14 @@ from .bindings import (
     AxisName,
     KernelId,
     LayerGroupId,
+    ModelingError,
     OccurrenceKey,
     RegionId,
     SortedLabels,
     cached_canonical_sha256,
 )
 from .cache_abi import StateEffect
+from .comm_group_algebra import force_eplb_communicator_eligible
 from .leaf_linkage import SpeculativeMethod
 from .linear_sharding import (
     PerLinearShardingPolicy,
@@ -51,7 +54,7 @@ FeatureSourceLayer = Literal[
 ]
 StackBindingMaturity = Literal["merged", "unmerged_pr", "target_ideal", "runtime_knob"]
 FeatureTrack = Literal["eager", "shipping", "proposed", "target"]
-DeploymentRole = Literal["colocated", "pd_prefill", "pd_decode"]
+DeploymentRole = Literal["colocated", "pd_disaggregated", "pd_prefill", "pd_decode"]
 StepPhase = Literal["prefill", "decode", "mixed", "denoise", "text_encode", "vae_decode", "vision_encode"]
 MhcBoundaryMode = Literal["none", "pr", "ideal"]
 EplbMode = Literal["off", "dynamic", "static"]
@@ -59,6 +62,44 @@ ForceEplbMode = Literal["off", "sp_mc2", "mc2_tp", "dp_ep"]
 MoeCommPolicy = Literal["auto", "allgather", "alltoall", "alltoallv", "mc2", "dynamic", "ep_alltoall"]
 QuantAllReduceDtype = Literal["none", "int8", "mxfp8"]
 MambaCacheMode = Literal["none", "align"]
+MambaCacheDtype = Literal["auto", "bf16", "fp16", "fp32"]
+_MAMBA_CACHE_DTYPES: frozenset[str] = frozenset(get_args(MambaCacheDtype))
+_MAMBA_CACHE_DTYPE_ALIASES: Mapping[str, MambaCacheDtype] = MappingProxyType({
+    "": "auto",
+    "auto": "auto",
+    "bf16": "bf16",
+    "bfloat16": "bf16",
+    "fp16": "fp16",
+    "float16": "fp16",
+    "fp32": "fp32",
+    "float32": "fp32",
+})
+
+
+def parse_mamba_cache_dtype(raw: str) -> MambaCacheDtype:
+    """Parse a Mamba/GDN recurrent cache dtype option into ``MambaCacheDtype``."""
+    if not isinstance(raw, str):
+        raise ModelingError(f"invalid_mamba_cache_dtype:{raw!r}")
+    token = raw.strip().lower()
+    if token not in _MAMBA_CACHE_DTYPE_ALIASES:
+        raise ModelingError(f"invalid_mamba_cache_dtype:{raw}")
+    return _MAMBA_CACHE_DTYPE_ALIASES[token]
+KvPoolStorageLayout = Literal["paged", "flat_slab"]
+SpeculativeDraftMode = Literal[
+    "",
+    "none",
+    "mtp",
+    "eagle",
+    "eagle3",
+    "dflash",
+    "dflash2",
+    "dspark",
+    "ngram",
+    "draft_model",
+    "verify",
+    "draft_verify",
+    "custom",
+]
 ConnectorKind = Literal[
     "none",
     "kv_handoff_v1",
@@ -90,6 +131,26 @@ _LegacyPassId = Literal[
     "quantized_allreduce",
     "pcp_w8a8_quantized_allgather",
 ]
+
+
+def qualified_force_eplb_mode(
+    arch: str, moe: bool, sp: bool, tp: int, dp: int, ep: int, dcp: int, pcp: int, *, expert_tp: int,
+) -> ForceEplbMode:
+    if not moe or not force_eplb_communicator_eligible(
+        tp=tp, dp=dp, ep=ep, dcp=dcp, pcp=pcp, expert_tp=expert_tp,
+    ):
+        return "off"
+    arch = arch.upper()
+    if arch == "A3" or (arch == "A2" and tp == pcp == 1 and dp == ep and not sp):
+        return "dp_ep"
+    if arch == "A5" and ep % tp == 0:
+        if sp and tp > 1:
+            return "sp_mc2"
+        if dp == 1 and ep == tp:
+            return "mc2_tp"
+        if dp * pcp > 1:
+            return "dp_ep"
+    return "off"
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,6 +248,7 @@ class ParallelShardingFeatureConfig:
     cp_kv_cache_interleave_size: int = 0
     quantized_allreduce_dtype: QuantAllReduceDtype = "none"
     quantized_allreduce_min_numel: int = 0
+    replicated_sp_dense_ffn: bool = False
 
     def __post_init__(self) -> None:
         # Upstream vllm-ascend@0744daa ascend_config.py:874-885 hard mutex!
@@ -204,10 +266,17 @@ class ParallelShardingFeatureConfig:
             "pcp_w8a8_quantized_allgather": encode(self.pcp_w8a8_quantized_allgather),
             "quantized_allreduce_dtype": encode(self.quantized_allreduce_dtype),
             "quantized_allreduce_min_numel": encode(self.quantized_allreduce_min_numel),
+            "replicated_sp_dense_ffn": encode(self.replicated_sp_dense_ffn),
             "sfa_dcp_sharded_indexer": encode(self.sfa_dcp_sharded_indexer),
             "sp_enabled": encode(self.sp_enabled),
             "universal_dcp_query_gather": encode(self.universal_dcp_query_gather),
         }
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedMoeComm:
+    enable_fused_mc2: Literal[0, 1, 2, 3]
+    mega_moe_supported: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -322,6 +391,7 @@ class SpeculativeRecurrentFeatureConfig:
     """Single source for speculative decoding, RecoverSSM, WY-Cube & Mamba/GDN cache alignment (closes FF-06/22/28)."""
 
     method: SpeculativeMethod | Literal["custom"] = "none"
+    draft_mode: SpeculativeDraftMode = ""
     num_speculative_tokens: int = 0
     draft_tp: int = 1
     draft_max_model_len: int = 0
@@ -330,8 +400,8 @@ class SpeculativeRecurrentFeatureConfig:
     async_recover_ssm_commit: bool = False
     wy_cube_speculative_verify: bool = False
     mamba_cache_mode: MambaCacheMode = "none"
-    mamba_cache_dtype: str = "auto"
-    mamba_ssm_cache_dtype: str = "auto"
+    mamba_cache_dtype: MambaCacheDtype = "auto"
+    mamba_ssm_cache_dtype: MambaCacheDtype = "auto"
     gdn_internal_prefill_checkpoints: bool = False
     latent_moe_dspark_c8_mla: bool = False
     mrv2_enabled: bool = True
@@ -342,6 +412,10 @@ class SpeculativeRecurrentFeatureConfig:
     num_hash_lookahead_tokens: int = 0
 
     def __post_init__(self) -> None:
+        if type(self.mamba_cache_dtype) is not str or self.mamba_cache_dtype not in _MAMBA_CACHE_DTYPES:
+            raise ModelingError(f"invalid_mamba_cache_dtype:{self.mamba_cache_dtype!r}")
+        if type(self.mamba_ssm_cache_dtype) is not str or self.mamba_ssm_cache_dtype not in _MAMBA_CACHE_DTYPES:
+            raise ModelingError(f"invalid_mamba_ssm_cache_dtype:{self.mamba_ssm_cache_dtype!r}")
         # Upstream vllm-ascend@0744daa RecoverSSM & FF-28 WY-Cube invariants!
         if self.recover_ssm_enabled and self.num_speculative_tokens <= 0:
             raise ValueError("recover_ssm_requires_speculative_tokens_gt_0")
@@ -353,6 +427,7 @@ class SpeculativeRecurrentFeatureConfig:
             "async_recover_ssm_commit": encode(self.async_recover_ssm_commit),
             "draft_enforce_eager": encode(self.draft_enforce_eager),
             "draft_max_model_len": encode(self.draft_max_model_len),
+            "draft_mode": encode(self.draft_mode),
             "draft_tp": encode(self.draft_tp),
             "gdn_internal_prefill_checkpoints": encode(self.gdn_internal_prefill_checkpoints),
             "latent_moe_dspark_c8_mla": encode(self.latent_moe_dspark_c8_mla),
@@ -383,6 +458,7 @@ class ServingAndOffloadFeatureConfig:
     use_ubatching: bool = False
     sparse_kv_offload: bool = False
     kv_transfer_connector: ConnectorKind = "none"
+    kv_pool_storage: KvPoolStorageLayout = "paged"
     enable_kv_nz: bool = False
     weight_nz_mode: Literal[0, 1] = 1
     recompute_scheduler_enable: bool = False
@@ -394,6 +470,7 @@ class ServingAndOffloadFeatureConfig:
             "enable_chunked_prefill": encode(self.enable_chunked_prefill),
             "enable_kv_nz": encode(self.enable_kv_nz),
             "enable_prefix_caching": encode(self.enable_prefix_caching),
+            "kv_pool_storage": encode(self.kv_pool_storage),
             "kv_transfer_connector": encode(self.kv_transfer_connector),
             "offload_policy": encode(self.offload_policy),
             "recompute_scheduler_enable": encode(self.recompute_scheduler_enable),
@@ -761,6 +838,17 @@ class SequenceParallelPolicy:
     dcp_q_replicate: bool = False
     kda_pcp_head_sharding: bool = False
     sfa_dcp_sharded_indexer: bool = False
+    replicated_sp_dense_ffn: bool = False
+
+    @classmethod
+    def for_ffn_layers(cls, enabled: bool, layers: Iterable[tuple[str, int]]) -> SequenceParallelPolicy:
+        """Resolve the dense FFN placement used by the hybrid hyperconnection caller."""
+        has_moe = has_dense_hc = False
+        if enabled:
+            for ffn, hc_mult in layers:
+                has_moe |= ffn == "moe"
+                has_dense_hc |= ffn == "dense" and hc_mult > 1
+        return cls(enabled=enabled, replicated_sp_dense_ffn=has_moe and has_dense_hc)
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
@@ -771,6 +859,7 @@ class SequenceParallelPolicy:
             "kda_pcp_head_sharding": encode(self.kda_pcp_head_sharding),
             "pcp_decode_request_sharding": encode(self.pcp_decode_request_sharding),
             "pcp_degree": encode(self.pcp_degree),
+            "replicated_sp_dense_ffn": encode(self.replicated_sp_dense_ffn),
             "sfa_dcp_sharded_indexer": encode(self.sfa_dcp_sharded_indexer),
             "sp_axis": encode(self.sp_axis),
         }
@@ -957,6 +1046,7 @@ class KvCacheExecutionPolicy:
     block_size: int = 128
     enable_prefix_caching: bool = False
     enable_kv_nz: bool = False
+    kv_pool_storage: KvPoolStorageLayout = "paged"
     kv_transfer: KvTransferTransportSpec = field(default_factory=KvTransferTransportSpec)
     kvpp_group_size: int = 1
     host_table_offload_mode: Literal["none", "hbm_resident", "host_ddr_shared", "host_ddr_no_dedup"] = "none"
@@ -977,6 +1067,7 @@ class KvCacheExecutionPolicy:
             "host_table_offload_mode": encode(self.host_table_offload_mode),
             "host_table_transfer_mode": encode(self.host_table_transfer_mode),
             "index_quant_format_id": encode(self.index_quant_format_id),
+            "kv_pool_storage": encode(self.kv_pool_storage),
             "kv_quant_format_id": encode(self.kv_quant_format_id),
             "kv_transfer": encode(self.kv_transfer),
             "kvpp_group_size": encode(self.kvpp_group_size),
@@ -988,7 +1079,10 @@ class KvCacheExecutionPolicy:
 class SpeculativeExecutionPolicy:
     """Separates verify_query_tokens, max_commit_depth, and draft_sequential_steps (closes 14-node 3.75x bug!)."""
 
-    method: Literal["none", "mtp", "eagle", "eagle3", "dflash", "dflash2", "ngram", "dspark", "custom"] = "none"
+    method: Literal[
+        "none", "mtp", "eagle", "eagle3", "dflash", "dflash2", "ngram", "dspark", "draft_model", "custom",
+    ] = "none"
+    draft_mode: SpeculativeDraftMode = ""
     num_speculative_tokens: int = 0                 # tree_depth / chain k
     verify_tree_non_root_nodes: int = 0             # 14 for full binary depth-3 tree -> verify_query_tokens = 15
     tree_parent_indices: tuple[int, ...] = ()       # Explicit parent graph for tree verification masks
@@ -1033,6 +1127,7 @@ class SpeculativeExecutionPolicy:
             "acceptance_mode": encode(self.acceptance_mode),
             "conditional_accept_probs": encode(self.conditional_accept_probs),
             "cube_speculative_verify": encode(self.cube_speculative_verify),
+            "draft_mode": encode(self.draft_mode),
             "draft_sequential_steps": encode(self.draft_sequential_steps),
             "method": encode(self.method),
             "num_hash_lookahead_tokens": encode(self.num_hash_lookahead_tokens),

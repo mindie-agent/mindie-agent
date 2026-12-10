@@ -33,6 +33,8 @@ else:
         out_p = tmp / 'out.json'
         store_d = tmp / 'store'
         plan_p.write_text(json.dumps(p['plan']), encoding='utf-8')
+        if 'LOCAL_RANK' not in os.environ:
+            os.environ['LOCAL_RANK'] = '0'
         rc = campaign_runner.main(['--plan', str(plan_p), '--campaign-dir', str(store_d), '--out', str(out_p)])
         manifest = json.loads(out_p.read_text(encoding='utf-8')) if out_p.is_file() else {}
         obs = []

@@ -36,6 +36,7 @@ from typing import Any
 
 import pytest
 from _support.axes import GEN5_DT_SKU
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.export.agent_brief import (
     AGENT_BRIEF_MAX_BYTES,
@@ -64,13 +65,17 @@ from mindie_agent.sim.export.xlsx_summary import (
 )
 from mindie_agent.sim.ir.bindings import ObservedClockSpec
 from mindie_agent.sim.ir.total_values import Metric, Slot
+from mindie_agent.sim.optimization.ladder import summarize_origin_dual_track_bounds
 from mindie_agent.sim.primitives.loader import CalibratedRateOverlay, load_primitives
 from mindie_agent.sim.public import reporting
 from mindie_agent.sim.public.origin import OriginStepEvaluation, finalize_evaluation
 from mindie_agent.sim.public.reporting import export_comparison_xlsx
 from mindie_agent.sim.schema.case import Case
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.scenario import DualTrackBoundSummary, EngineeringAttributionRecord
 from mindie_agent.sim.schema.step import NS_PER_MS, StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier1
 
@@ -144,6 +149,7 @@ def _compose_compact_case(hardware: str | Mapping[str, object] = GEN5_DT_SKU) ->
         "qwen3-32b",
         hardware,
         options={
+            "admission_mode": _PROBE,
             "layers": TEST_LAYER_COUNT,
             "tp": TEST_TP_SHARD,
             "dp": 1,
@@ -156,7 +162,7 @@ def _compose_compact_case(hardware: str | Mapping[str, object] = GEN5_DT_SKU) ->
             "concurrency": 1,
         },
     )
-    req = StepRequest(phase="decode", tokens=1, context=TEST_PROMPT_TOKENS)
+    req = StepRequest(admission_mode=_PROBE, phase="decode", tokens=1, context=TEST_PROMPT_TOKENS)
     return case, req
 
 
@@ -268,10 +274,12 @@ def test_dual_track_bounds_reuse_calibrated_origin(apply_target_envelope: bool) 
         )
         faster_hardware = replace(hardware, rate_overlay=Slot.of(faster_overlay))
         faster_step = replace(step, evaluated_origin=replace(evaluated, hardware_env=faster_hardware))
-        calibrated = reporting.evaluate_origin(
-            case, step_eval=faster_step, include_dual_track_bounds=True, apply_target_envelope=False,
-            primitive_table=primitive_table,
-        ).bundle.dual_track_bounds.value
+        with pytest.raises(ModelingError, match="origin_evaluation_plan_mismatch"):
+            reporting.evaluate_origin(case, step_eval=faster_step, include_dual_track_bounds=True,
+                                      apply_target_envelope=False, primitive_table=primitive_table)
+        calibrated = summarize_origin_dual_track_bounds(
+            case, req, faster_step.evaluated_origin, primitive_table=primitive_table,
+        )
         assert 0 < calibrated.l_global_ns < bounds.l_global_ns
         assert calibrated.t_sim_ns == bounds.t_sim_ns
 
@@ -691,7 +699,7 @@ def test_slice_never_maps_to_aclnn_clamp_and_situ_eager_recipes_resolve_cleanly(
         entry, _ = kernel_catalog._lookup_probed_abi_entry_with_status("Slice", arch, "shipping")
         assert entry is None
         pad_hit = pred_results._ground_symbol_in_abi_registry("PadV3", arch, backend_stack="aclnn")
-        assert pad_hit is not None and pad_hit[0] == "aclnnConstantPadNd"
+        assert pad_hit is not None and pad_hit[0] == "MemSet"
         gdn_hit = pred_results._ground_symbol_in_abi_registry("ChunkFwdH", arch, backend_stack="aclnn")
         assert gdn_hit is not None and "ChunkGatedDeltaRule" in gdn_hit[0]
 

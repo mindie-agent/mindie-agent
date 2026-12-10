@@ -15,6 +15,7 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Protocol
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.sim.backends.abi_registry import default_abi_registry
 from mindie_agent.sim.ir.total_values import JsonNull, JsonObject, JsonValue
 from mindie_agent.sim.prediction.frontend.mla_attention_contracts import DEFAULT_INTERLEAVE
 from mindie_agent.sim.prediction.frontend.mla_epilog_builders import (
@@ -123,8 +124,15 @@ def _resolve_automatic_mla_preprocess_mode(
     ).strip().lower()
     if not w_dt:
         w_dt = act_dt
+    if (arch == "A3" and is_sparse and quant is not None
+            and all(quant.format_for(role).lower() == "w8a8" for role in ("mla.q_a", "mla.kv_a", "mla.q_b"))):
+        w_dt = "w8a8"
     if not act_dt or not w_dt:
         raise ModelingError("mla_preprocess_dtype_missing")
+    stack_extra = _configuration_record(
+        declared_field(entries, "stack_extra_config").value_or(JsonNull.NULL), "stack_extra_config",
+    )
+    mlapo_enabled = declared_field(entries, "enable_mlapo").value_or(bool(stack_extra.get("enable_mlapo")))
     raw_input_size = declared_field(entries, "fused_qkv_a_input_size").value_or(JsonNull.NULL)
     if is_wire_null(raw_input_size):
         raw_input_size = 0
@@ -179,18 +187,12 @@ def _resolve_automatic_mla_preprocess_mode(
         is_kv_consumer=is_kv_consumer,
         dcp_size=int(eff_dcp),
         pcp_size=int((parallel.pcp if parallel is not None else 1) or 1),
-        enable_mlapo=bool(declared_field(entries, "enable_mlapo").value_or(False)),
+        enable_mlapo=native_fusion_active(runtime, machine) and bool(mlapo_enabled),
         enable_mla_prolog=True,
-        qkv_a_gate_fused=bool(
-            (plan.mla_qkv_a_gate_fused if plan is not None else False)
-            or (plan.mla_output_gate if plan is not None else False)
-        ),
+        qkv_a_gate_fused=plan.mla_qkv_a_gate_fused,
         is_w4a8=("w4a8" in w_dt or "int4" in w_dt or "w4a16" in w_dt),
         is_int8_kv=(str((quant.kv_dtype if quant is not None else "") or "").lower() == "int8"),
         has_kv_scale=bool(declared_field(entries, "has_kv_scale").value_or(True)),
-        has_learned_rope_tail=bool(
-            (plan.mla_use_nope if plan is not None else False) and int(plan.qk_rope_head_dim or 0) > 0
-        ),
         is_strided_kv_cache=bool(declared_field(entries, "is_strided_kv_cache").value_or(False)),
         is_draft_model=(str(plan.scope) == "draft"),
         act_dtype=act_dt,
@@ -250,6 +252,8 @@ def _select_mla_lowerings(
             and not bool(declared_field(entries, "is_strided_kv_cache").value_or(False))):
         prolog = None
     elif prolog is not None and automatic_lowering((runtime.metadata if runtime is not None else ()), "mla_prolog"):
+        if abi_registry is None:
+            abi_registry = default_abi_registry()
         mode_resolved = _resolve_automatic_mla_preprocess_mode(
             runtime=runtime, plan=plan, parallel=parallel, model=model, quant=quant,
             views=views, padded_tokens=padded_tokens, machine=machine,

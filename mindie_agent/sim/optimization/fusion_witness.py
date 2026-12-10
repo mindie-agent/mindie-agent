@@ -41,10 +41,10 @@ from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, TypeVar, runtime
 
 from mindie_agent.contracts.reconciliation import SuperKernelAdmissionEvidence
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir.bindings import ValidatedDomainId, canonical_sha256
+from mindie_agent.sim.ir.bindings import ValidatedDomainId, canonical_sha256, parse_dtype_code
 from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, VectorNormKernelSpec
 from mindie_agent.sim.ir.logical_graph import LogicalNodeKey, SuperKernelRegionSpec
-from mindie_agent.sim.ir.op_semantics import RecurrentSemantics
+from mindie_agent.sim.ir.op_semantics import LinearSemantics, RecurrentSemantics, VectorSemantics
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp, PhysicalKernelPlan
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, Slot
 from mindie_agent.sim.prediction.operators.grouped_moe.leaf import (
@@ -223,7 +223,6 @@ _UB_OVERFLOW_REJECT_REASON = "ub_capacity_overflow"
 _ATTN_REGION_KINDS = frozenset({"softmax_attention", "latent_attention"})
 _LINEAR_ATTN_REGION_KINDS = frozenset({"linear_attention", "speculative_control"})
 _LINEAR_ATTN_DSL_KERNELS = frozenset({FLASH_KDA, MEGA_KDA, COMMIT_KDA})
-_LINEAR_ATTN_AUTO_WY_FLOPS = -1
 _GDN_CHUNK32_FUSED_ABI = "gdn_chunk32"
 _CATLASS_TEMPLATE_PRIORITY: tuple[str, ...] = (
     "catlass.grouped_mx_swiglu_mx_quant",
@@ -872,7 +871,7 @@ def _compile_vector_chain_ub_witness(
             "vector_reduce" if (allow_tilelang and (op.family in _NORM_FAMILIES or op.family in _QUANT_FAMILIES)) else "vector_alu"
         )
         semantic_work.append(SemanticWorkItem(
-            work_id=op.op_id, kind=work_kind, dtype=op.dtype,
+            work_id=op.op_id, kind=work_kind, dtype=parse_dtype_code(op.dtype),
             logical_ops=vec_total, admitted_engines=admitted,
         ))
 
@@ -1457,7 +1456,7 @@ def validate_linear_attn_wy_and_state_equivalence(
     bk: int = LINEAR_DEFAULT_KEY_TILE,
     live_copies: int = _SINGLE_BUFFER_RING_DEPTH,
     persistent: bool = False,
-    wy_transform_flops_accounted: int = _LINEAR_ATTN_AUTO_WY_FLOPS,
+    wy_transform_flops_accounted: int = 0,
     wy_transform_enabled: bool = True,
     is_recover_ssm: bool = False,
     rollback_depth: int = 0,
@@ -1490,7 +1489,7 @@ def validate_linear_attn_wy_and_state_equivalence(
             return _record(False, code, detail)
         required_wy_flops = _wy_total_matrix_flops(wy_work)
         wy_vec_ops = int(wy_work.vector_ops)
-        eff_accounted = required_wy_flops if int(wy_transform_flops_accounted) == _LINEAR_ATTN_AUTO_WY_FLOPS else int(wy_transform_flops_accounted)
+        eff_accounted = int(wy_transform_flops_accounted)
         eff_wy_flops = eff_accounted if (wy_transform_enabled and eff_accounted >= required_wy_flops) else 0
 
     pre = check_linear_attn_physical_feasibility(
@@ -1588,6 +1587,7 @@ class _WyCheckOptions(TypedDict):
 
 def _direct_dsl_wy_check(
     kernel: str, problem: DslProblem, op: OpSpec, region: SemanticRegion, datapath: DatapathCapabilitySpec,
+    members: Sequence[OpSpec],
 ) -> LinearAttnWyStateCheck:
     """Validate WY compute, FP32 UB residency, and RecoverSSM depth for a direct K3 DSL op."""
     recover_slots = tuple(slot for slot in region.state_slots if slot.kind == "recover_ssm_ring")
@@ -1609,7 +1609,9 @@ def _direct_dsl_wy_check(
         bv=min(LINEAR_DEFAULT_VALUE_TILE, dv),
         bk=min(LINEAR_DEFAULT_KEY_TILE, dk),
         live_copies=_SINGLE_BUFFER_RING_DEPTH,
-        wy_transform_flops_accounted=_LINEAR_ATTN_AUTO_WY_FLOPS,
+        wy_transform_flops_accounted=round(sum(
+            member.flops for member in members if member.recipe.rstrip("0123456789") == "wy_transform"
+        )),
         wy_transform_enabled=semantics.wy_transform_enabled if isinstance(semantics, RecurrentSemantics) else True,
         recover_family="kda",
     )
@@ -1802,7 +1804,7 @@ def _declared_dsl_witnesses(
         aic_budget = min(aic, QSLI_MAX_CUBE_WORKERS) if kernel == QSLI else aic
         if kernel in _LINEAR_ATTN_DSL_KERNELS:
             try:
-                wy = _direct_dsl_wy_check(kernel, problem, op, region, datapath)
+                wy = _direct_dsl_wy_check(kernel, problem, op, region, datapath, chain)
             except ModelingError as exc:
                 reason, detail = _error_code_and_detail(exc)
                 rejections.append(WitnessRejection(candidate_id, family, reason, detail, (region.region_id,)))
@@ -1886,17 +1888,13 @@ def _scenario_ops_and_regions(
         active_replica = int(replica)
         selected_map = ops_by_replica.get(active_replica, {})
     elif ops_by_replica:
-        ordered_reps = sorted(ops_by_replica)
-        active_replica = ordered_reps[0]
-        selected_map = {}
-        for rep in ordered_reps:
-            for oid, op in ops_by_replica[rep].items():
-                selected_map.setdefault(oid, op)
+        active_replica = min(ops_by_replica)
+        selected_map = ops_by_replica[active_replica]
     else:
         active_replica = 0
         selected_map = {}
     ops = tuple(selected_map.values())
-    regions = scenario.semantic_regions
+    regions = tuple(region for region in scenario.semantic_regions if region.replica == active_replica)
     if not regions and ops:
         regions = build_semantic_regions(
             ops,
@@ -3690,10 +3688,49 @@ def _physical_cut(kernel: PhysicalKernelOp) -> bool:
     return kernel.spec.kind in {"collective", "moe_dispatch", "aicpu_comm", "host_transfer"} or kernel.hccl_group.present
 
 
-def _vector_region_leaf(kernel: PhysicalKernelOp) -> bool:
-    return isinstance(kernel.spec, VectorNormKernelSpec) and kernel.spec.variant not in {
-        "add_rmsnorm", "add_rmsnorm_quant", "constant_pad_nd", "indexed_gather", "scatter_update", "rejection_sampler",
-    }
+def _vector_region_leaf(kernel: PhysicalKernelOp, op: OpSpec) -> bool:
+    spec = kernel.spec
+    semantics = op.semantics.value if op.semantics.present else None
+    if (not isinstance(spec, VectorNormKernelSpec) or not spec.vector_terms.present
+            or not isinstance(semantics, VectorSemantics) or spec.vector_terms.value != semantics
+            or not semantics.terms or not semantics.outputs
+            or spec.affine_transfer.present or spec.speculative.present):
+        return False
+    if any(term.kind == "indexed_move" or term.source_index.present or term.destination_index.present
+           for term in semantics.terms):
+        return False
+    definitions = {name.value: (port.dtype, port.logical_shape) for name, port in semantics.inputs}
+    for term in semantics.terms:
+        operand_dtype = term.conversion.value.src_dtype.value if term.conversion.present else term.dtype.value
+        for index, operand in enumerate(term.operands):
+            expected = "bool" if term.kind == "select" and index == 0 else operand_dtype
+            if isinstance(operand, str) and definitions[operand][0] != expected:
+                return False
+        definitions[term.result] = term.output_dtype.value, term.output_shape
+    return (
+        all(definitions[name.value] == (port.dtype, port.logical_shape) for name, port in semantics.outputs)
+        and all(not port.quant_already_materialized and not port.scale_bytes
+                for port in (*kernel.input_ports, *kernel.output_ports))
+        and Counter((port.dtype, port.logical_shape) for _, port in semantics.inputs)
+        == Counter((port.dtype, port.logical_shape) for port in kernel.input_ports)
+        and {(port.port_name, port.dtype, port.logical_shape) for _, port in semantics.outputs}
+        == {(port.port_name, port.dtype, port.logical_shape) for port in kernel.output_ports}
+    )
+
+
+def _local_region_buffers(kernel: PhysicalKernelOp, op: OpSpec) -> bool:
+    rewrite = op.execution.rewrite
+    if (op.execution.attention.cache_visible.value_or(False)
+            or (rewrite.present and rewrite.value.state_effect.value_or(False))
+            or op.ports.output_port_aliases or kernel.control_deps
+            or (kernel.stream_overlap.present
+                and (kernel.stream_overlap.value.signal_events or kernel.stream_overlap.value.wait_events))):
+        return False
+    reads = {layout.affine_view.value.alloc_id for layout in kernel.inputs if layout.affine_view.present}
+    writes = [layout.affine_view.value.alloc_id for layout in kernel.outputs if layout.affine_view.present]
+    return (not reads.intersection(writes) and len(writes) == len(set(writes))
+            and all(not layout.affine_view.present or layout.affine_version.present
+                    for layout in (*kernel.inputs, *kernel.outputs)))
 
 
 def _logical_op_for_kernel(specs: Mapping[tuple[int, str], OpSpec], kernel: PhysicalKernelOp) -> OpSpec:
@@ -3715,7 +3752,11 @@ def local_physical_regions(
         op = _logical_op_for_kernel(specs, kernel)
         eligible = (
             kernel.occurrence_key[-1] == op.op_id and not op.link_bytes and not _physical_cut(kernel)
-            and (_vector_region_leaf(kernel) or (mixed and kernel.spec.kind == "matrix"))
+            and _local_region_buffers(kernel, op)
+            and (_vector_region_leaf(kernel, op) or (
+                mixed and kernel.spec.kind == "matrix" and op.semantics.present
+                and isinstance(op.semantics.value, LinearSemantics)
+            ))
         )
         connected = bool(chain) and kernel.capture_mode == chain[-1].capture_mode and (
             kernel.stream_id == chain[-1].stream_id and all(kernel.occurrence_key[i] == chain[-1].occurrence_key[i] for i in range(3))
@@ -3724,13 +3765,13 @@ def local_physical_regions(
         )
         if not eligible or not connected:
             if len(chain) > 1 and (not mixed or any(item.spec.kind == "matrix" for item in chain)
-                                   and any(_vector_region_leaf(item) for item in chain)):
+                                   and any(item.spec.kind == "vector_norm" for item in chain)):
                 yield tuple(chain)
             chain = []
         if eligible:
             chain.append(kernel)
     if len(chain) > 1 and (not mixed or any(item.spec.kind == "matrix" for item in chain)
-                           and any(_vector_region_leaf(item) for item in chain)):
+                           and any(item.spec.kind == "vector_norm" for item in chain)):
         yield tuple(chain)
 
 

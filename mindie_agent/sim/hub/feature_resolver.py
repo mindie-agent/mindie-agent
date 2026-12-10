@@ -19,6 +19,15 @@ from typing import Literal, TypeGuard, TypeVar, get_args
 
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.contracts.ir.capability import CapabilityGap
+from mindie_agent.sim.catalog.expert_slots import (
+    NGP18_REASON,
+    SP_MOE_PIPELINE_REASON,
+    a5_w8a8_dynamic_level3,
+    flashcomm1_pipeline_supported,
+    megamoe_routed_geometry_supported,
+)
+from mindie_agent.sim.catalog.ops import effective_linear_method
+from mindie_agent.sim.catalog.paired_sfa import validate_dspark_cache
 from mindie_agent.sim.feature_mechanisms import (
     extract_model_capabilities,
     resolve_runtime_stack,
@@ -58,6 +67,7 @@ from mindie_agent.sim.ir.feature_plan import (
     SpeculativeExecutionPolicy,
     SpeculativeRecurrentFeatureConfig,
     StreamConcurrencyPolicy,
+    qualified_force_eplb_mode,
 )
 from mindie_agent.sim.ir.hub_contracts import (
     CannAbiSnapshot,
@@ -295,30 +305,16 @@ class ResolvedFeatureMechanisms(ResolvedFeaturePlan):
 
 
 def resolve_force_eplb_mode(
-    *, arch: str, has_moe: bool, sp_enabled: bool, tp: int, dp: int, ep: int, dcp: int,
+    *, arch: str, has_moe: bool, sp_enabled: bool, tp: int, dp: int, ep: int, dcp: int, pcp: int = 1,
+    expert_tp: int = 1,
 ) -> ForceEplbMode:
     """Bind the Force-EPLB caller supported by the expert communicator."""
-    mode = _qualified_eplb_mode(arch, has_moe, sp_enabled, tp, dp, ep, dcp)
+    mode = qualified_force_eplb_mode(arch, has_moe, sp_enabled, tp, dp, ep, dcp, pcp, expert_tp=expert_tp)
     if mode != "off":
         return mode
-    raise ModelingError(f"force_eplb_requires_compatible_communicator:{arch}:tp={tp}:dp={dp}:ep={ep}:dcp={dcp}:sp={sp_enabled}")
-
-
-def _qualified_eplb_mode(
-    arch: str, moe: bool, sp: bool, tp: int, dp: int, ep: int, dcp: int,
-) -> ForceEplbMode:
-    if not moe or min(tp, dp) <= 0 or dcp != 1 or ep < 2 or (tp * dp) % ep:
-        return "off"
-    if arch.upper() == "A3" or (arch.upper() == "A2" and tp == 1 and dp == ep and not sp):
-        return "dp_ep"
-    if arch.upper() == "A5" and ep % tp == 0:
-        if sp and tp > 1:
-            return "sp_mc2"
-        if dp == 1 and ep == tp:
-            return "mc2_tp"
-        if dp > 1:
-            return "dp_ep"
-    return "off"
+    raise ModelingError(
+        f"force_eplb_requires_compatible_communicator:{arch}:tp={tp}:dp={dp}:ep={ep}:dcp={dcp}:sp={sp_enabled}:pcp={pcp}"
+    )
 
 
 def _capture_policy(request: FeatureRequestOptions) -> Override[CaptureBoundaryPolicy]:
@@ -330,7 +326,7 @@ def _capture_policy(request: FeatureRequestOptions) -> Override[CaptureBoundaryP
     mode = raw_mode.upper()
     if mode in {"NONE", "EAGER"}:
         return Override.of(CaptureBoundaryPolicy())
-    if mode.startswith("FULL_DECODE_"):
+    if mode == "DECODE_ONLY_GRAPH_CAPTURE" or mode.startswith("FULL_DECODE_"):
         return Override.of(CaptureBoundaryPolicy(mode_by_phase=(("decode", "full"),)))
     modes: dict[str, CoreCaptureMode] = {
         "FULL": "full", "PIECEWISE": "piecewise", "FULL_AND_PIECEWISE": "mixed", "MIXED": "mixed",
@@ -435,6 +431,8 @@ def _build_explicit_requests(
 ) -> dict[str, Override[bool]]:
     spec, serving = request.speculative, request.serving
     sp_request = _prefer(request.sp, request.env_enable_flashcomm1)
+    if topology.tp == 1 and request.env_enable_flashcomm1.value_or(False):
+        sp_request = Override.of(False)
     mc2_request = _prefer(request.enable_fused_mc2, request.env_enable_fused_mc2)
     explicit = {
         _SP: _prefer(sp_request, _when_enabled(topology.sp)),
@@ -484,7 +482,6 @@ def _capture_active(capture: CaptureBoundaryPolicy) -> bool:
 @dataclass(frozen=True, slots=True)
 class _FeatureFacts:
     capabilities: Mapping[str, bool | int | str]
-    routed_activation: frozenset[str]
     attention_weights: frozenset[str]
 
 
@@ -517,7 +514,7 @@ def _feature_facts(
         caps["has_mla"] = caps["has_mla"] or spec.mla.present or spec.attention == "mla"
         for kind in ("gqa", "gdn", "kda"):
             caps[f"has_{kind}"] = caps[f"has_{kind}"] or spec.attention == kind
-    return _FeatureFacts(caps, frozenset(routed_activation), frozenset(attention_weights))
+    return _FeatureFacts(caps, frozenset(attention_weights))
 
 
 def _initial_states(
@@ -549,35 +546,39 @@ def _enabled(states: Mapping[str, ResolvedFeatureState], feature: str) -> bool:
     return feature in states and states[feature].state == "enabled"
 
 
+def model_uses_sfa_sparse(model: ModelSpec) -> bool:
+    """Identify the uncompressed sparse attention backend from model geometry."""
+    facts = dict(model.catalog_facts)
+    if "index_kpool" in facts or "compress_ratios" in facts or any(
+        layer.index_kpool > 1 or layer.compress_ratio > 0 for layer in model.layer_plans
+    ):
+        return False
+    return "index_topk" in facts or any(
+        layer.indexer and layer.index_topk > 0 and layer.indexer_kind not in {"qsa", "region_csa"}
+        for layer in model.layer_plans
+    )
+
+
 def _mc2_supported(
     mode: Literal[0, 1, 2, 3],
     arch: str,
     ep: int,
     model: Slot[ModelSpec],
-    activation: frozenset[str],
     request: FeatureRequestOptions,
 ) -> bool:
     if request.mc2_comm_alg == "hierarchy" or request.lora or request.direct_reload:
         return False
-    if mode == 1:
-        return arch == "A3" and 1 < ep <= 32
-    if not model.present:
+    if arch not in {"A3", "A5"} or ep <= 1 or not model.present:
         return False
     spec = model.value
-    geometry = (
-        spec.num_experts > 0 and spec.num_experts % ep == 0
-        and 1 <= spec.top_k <= 16 and spec.moe_intermediate_size > 0
-        and spec.hidden_size % 32 == spec.moe_intermediate_size % 32 == 0
-    )
-    if not geometry or not 1 < ep <= 64:
+    if mode == 1:
+        return spec.num_experts > 0 or any(layer.ffn == "moe" for layer in spec.layer_plans)
+    if not megamoe_routed_geometry_supported(spec, ep):
         return False
     if mode == 2:
-        return arch in {"A3", "A5"}
-    mx_mode = (arch == "A3" and "int8" in activation) or (arch == "A5" and bool(activation & _MX_DTYPES))
-    return (
-        mode == 3 and mx_mode and not request.sharded_shared_weights
-        and not _catalog_fact(spec, "latent_moe")
-    )
+        return True
+    method = effective_linear_method(spec.quant.value, "routed_expert") if spec.quant.present else ""
+    return mode == 3 and method in ({"w8a8", "w4a8"} if arch == "A3" else {"mx_fp4", "mx_fp8"})
 
 
 def _apply_constraints(
@@ -605,15 +606,22 @@ def _apply_constraints(
     def on(feature: str) -> bool:
         return feature in active
 
-    def reject(feature: str, reason: str, source: FeatureSourceLayer = "mutual_exclusion") -> None:
+    def reject(
+        feature: str,
+        reason: str,
+        source: FeatureSourceLayer = "mutual_exclusion",
+        *,
+        allow_graceful_disable: bool = False,
+    ) -> None:
         state = states[feature]
         diagnostics.append(FeatureDiagnostic(
             0 if source == "mutual_exclusion" else 1, reason.partition(":")[0],
             feature, state.upstream_ref or stack, reason,
         ))
         if state.state == "enabled":
+            should_reject = _explicitly_enabled(explicit, feature) and not allow_graceful_disable
             states[feature] = replace(
-                state, state="rejected" if _explicitly_enabled(explicit, feature) else "disabled",
+                state, state="rejected" if should_reject else "disabled",
                 reason=reason, source_layer=source,
             )
 
@@ -621,23 +629,61 @@ def _apply_constraints(
     is_sparse = caps["has_mla_indexer"]
     if on(_SP) and on(_QAR):
         reject(_QAR, "MX-02:sp_conflicts_with_quantized_allreduce")
-    if on(_SP) and not (tp >= 2 and pp == 1 and arch in {"A2", "A3", "A5"}):
-        reject(_SP, "MX-03:flashcomm1_topology_or_model")
+    if on(_SP):
+        if not (tp >= 2 and arch in {"A2", "A3", "A5"} and (ep % tp == 0 if is_moe else ep == 1)):
+            reject(_SP, "MX-03:flashcomm1_topology_or_model")
+        elif not flashcomm1_pipeline_supported(
+            pp, bool(is_moe), kda_with_hyper_connections=bool(caps["has_kda"] and caps["has_mhc_sinkhorn"]),
+        ):
+            reject(_SP, SP_MOE_PIPELINE_REASON if is_moe else "MX-03:flashcomm1_topology_or_model")
     if on(_MC2) and on(_MSO):
         reject(_MSO, "MX-04:fused_mc2_conflicts_with_mso")
-    if on(_MC2) and not _mc2_supported(mode, arch, ep, model, facts.routed_activation, request):
-        reject(_MC2, "MX-05:fused_mc2_arch_mode_or_geometry")
+    if on(_MC2):
+        if model.present and model.value.quant.present and a5_w8a8_dynamic_level3(arch, mode, model.value.quant.value.name):
+            reject(_MC2, NGP18_REASON, "hardware_abi_gate")
+        elif not _mc2_supported(mode, arch, ep, model, request):
+            reject(_MC2, "MX-05:fused_mc2_arch_mode_or_geometry")
     if on(_MLAPO):
         a5_dtypes = {"bf16", "bfloat16", "int8", "w8a8", "mxfp8", "mx_fp8", "fp8_e4m3", "fp8_e4m3fn"}
         allowed = (arch == "A5" and facts.attention_weights <= a5_dtypes) or (
             role == "pd_decode" and arch in {"A2", "A3"} and facts.attention_weights <= {"int8", "w8a8"}
         )
+        if (arch == "A3" and model.present and role != "pd_prefill" and pcp == 1
+                and facts.attention_weights <= {"bf16", "bfloat16"}
+                and model.value.activation_dtype.lower() in {"bf16", "bfloat16"}
+                and cann_symbols.MlaPrologV3WeightNz in symbols):
+            from mindie_agent.sim.hub.abi_resolver import resolve_abi_registry
+
+            registry = resolve_abi_registry()
+            layers = tuple(layer for layer in model.value.layer_plans if layer.attention == "mla")
+            allowed = bool(layers) and all(
+                layer.cache_kind == "dense" and not layer.indexer and not layer.mla_use_nope
+                and not layer.mla_output_gate and registry.supports_mla_prolog_v3(
+                    arch, "bf16", input_size=model.value.hidden_size, q_rank=layer.q_lora_rank,
+                    kv_rank=layer.kv_lora_rank, rope_dim=layer.qk_rope_head_dim, nope_dim=layer.qk_nope_head_dim,
+                )
+                for layer in layers
+            )
         unabsorbed = phase != "decode" and model.present and _catalog_fact(model.value, "unabsorbed_mla_prefill")
-        if not (is_mla and allowed and facts.attention_weights and not caps["mla_qkv_a_gate_fused"]
-                and not (is_sparse and dcp > 1) and not unabsorbed
+        rope_dim = caps["qk_rope_head_dim"]
+        has_rope_dim = isinstance(rope_dim, int) and not isinstance(rope_dim, bool) and rope_dim > 0
+        learned_tail_sparse = bool(is_sparse and caps["mla_use_nope"] and has_rope_dim)
+        dcp_prolog_ok = not (is_sparse and dcp > 1) or (learned_tail_sparse and pcp == 1)
+        pcp_prolog_ok = not (learned_tail_sparse and pcp > 1)
+        if not (is_mla and allowed and facts.attention_weights and not unabsorbed and has_rope_dim
+                and not caps["mla_qkv_a_gate_fused"] and dcp_prolog_ok and pcp_prolog_ok
                 and not (model.present and model.value.is_standalone_draft)
                 and symbols & {cann_symbols.MlaPrologV3WeightNz, cann_symbols.MlaPrologV4WeightNz}):
-            reject(_MLAPO, "MX-06:mla_prolog_role_dtype_or_abi", "hardware_abi_gate")
+            # Upstream vllm-ascend (ascend_config.py:420, attention/utils.py:567-577,
+            # attention/mla_v1.py:1067-1073, attention/sfa_v1.py:638-667, dsa_v41.py)
+            # eligibility-gates enable_mlapo=True on MLA models and gracefully disables
+            # MLAPO when role, weight dtype, or layer structure is ineligible.
+            reject(
+                _MLAPO,
+                "MX-06:mla_prolog_role_dtype_or_abi",
+                "hardware_abi_gate",
+                allow_graceful_disable=bool(is_mla),
+            )
     if requested_capture.specified:
         capture = requested_capture.value
     else:
@@ -659,14 +705,18 @@ def _apply_constraints(
     ):
         reject("sparse_kv_offload", "MX-08:sparse_kv_offload_unavailable")
     offload = serving.offload_policy
-    gqa_dcp_ok = model.present and any(
-        plan.num_kv_heads > 0 and tp > plan.num_kv_heads and tp % plan.num_kv_heads == 0
-        and dcp <= tp // plan.num_kv_heads
-        for plan in model.value.layer_plans if plan.attention == "gqa"
-    )
+    recommended_stack = stack_runtime_policy(stack).recommend_config.present
+    if recommended_stack:
+        dcp_attention_ok = bool(is_mla or (model.present and model_uses_sfa_sparse(model.value)))
+    else:
+        gqa_dcp_ok = model.present and any(
+            plan.num_kv_heads > 0 and tp > plan.num_kv_heads and tp % plan.num_kv_heads == 0
+            and dcp <= tp // plan.num_kv_heads
+            for plan in model.value.layer_plans if plan.attention == "gqa"
+        )
+        dcp_attention_ok = bool((is_mla or caps["has_gqa"]) and (not caps["has_gqa"] or gqa_dcp_ok))
     if dcp > 1 and (
-        dcp > tp or (caps["has_gqa"] and not gqa_dcp_ok)
-        or not (caps["has_mla"] or caps["has_gqa"])
+        dcp > tp or not dcp_attention_ok
         or topology.kvpp_group_size > 1 or (model.present and model.value.engram.present)
         or on("dsv41_pcp_c2_ring_gather")
     ):
@@ -682,7 +732,9 @@ def _apply_constraints(
     if on("wy_cube_speculative_verify") and not _enabled(states, _RECOVER):
         reject("wy_cube_speculative_verify", "MX-10:wy_cube_requires_recover_ssm")
     if on("force_eplb"):
-        supported = _qualified_eplb_mode(arch, bool(is_moe), on(_SP), tp, dp, ep, dcp)
+        supported = qualified_force_eplb_mode(
+            arch, bool(is_moe), on(_SP), tp, dp, ep, dcp, pcp, expert_tp=topology.expert_tp,
+        )
         if supported != request.force_eplb_mode:
             reject("force_eplb", "MX-11:force_eplb_requires_aligned_mc2_caller")
     if on("eplb") and (not is_moe or ep <= 1 or offload.engram_cpu_offload or offload.expert_ddr_ratio > 0 or request.elastic_ep):
@@ -714,6 +766,7 @@ def _allreduce_dtype(request: FeatureRequestOptions, arch: str) -> QuantAllReduc
 
 def _build_plan(
     policy: StackBindingPolicy,
+    model: Slot[ModelSpec],
     track: FeatureTrack,
     topology: ParallelTopology,
     arch: str,
@@ -752,10 +805,13 @@ def _build_plan(
     if buckets and not capture.bucket_sets:
         capture = replace(capture, bucket_sets=(CaptureBucketSet("tokens", "tokens", buckets),))
     essence = request.essence.value_or(EngineFeatureEssenceIR())
-    if capture != essence.capture or on(_SP) != essence.sequence_parallel.enabled:
-        essence = replace(
-            essence, capture=capture, sequence_parallel=replace(essence.sequence_parallel, enabled=on(_SP)),
-        )
+    placement = SequenceParallelPolicy.for_ffn_layers(
+        on(_SP), ((layer.ffn, layer.hc_mult) for spec in model.entries for layer in spec.layer_plans),
+    )
+    essence = replace(essence, capture=capture, sequence_parallel=replace(
+        essence.sequence_parallel, enabled=placement.enabled,
+        replicated_sp_dense_ffn=placement.replicated_sp_dense_ffn,
+    ))
     return ResolvedFeatureMechanisms(
         policy.stack_id, track, policy.phase, policy.role, tuple(states.values()),
         GraphCaptureFeatureConfig(
@@ -765,7 +821,7 @@ def _build_plan(
             capture_buckets=buckets, raw_eager_baseline=eager,
         ),
         ParallelShardingFeatureConfig(
-            sp_enabled=on(_SP),
+            sp_enabled=placement.enabled, replicated_sp_dense_ffn=placement.replicated_sp_dense_ffn,
             quantized_allreduce_dtype=qar_dtype if on(_QAR) else "none",
             quantized_allreduce_min_numel=(qar_min or (32 * 1024**2 if qar_dtype == "mxfp8" else 0)) if on(_QAR) else 0,
             **{feature: on(feature) for feature in _PARALLEL_FEATURES},
@@ -896,6 +952,11 @@ class FeatureMechanismResolver(FeatureResolver):
             request, explicit = _bind_typed_request(request, topology, request.essence.value, requested_capture)
         else:
             explicit = _build_explicit_requests(request, topology, requested_capture)
+        if (runtime_policy.recommend_config.present and request.speculative.method == "dspark"
+                and request.speculative.num_speculative_tokens and model.present and model.value.auxiliary.present):
+            draft = model.value.auxiliary.value.dspark
+            if draft.present:
+                validate_dspark_cache(model.value, topology.dcp, draft.value)
         facts = _feature_facts(model, arch, topology, weight_quant, request, _explicitly_enabled(explicit, _SP))
         bindings: tuple[ManifestBinding, ...] = ()
         if runtime_policy.recommend_config.present and not eager:
@@ -904,12 +965,17 @@ class FeatureMechanismResolver(FeatureResolver):
                 track=track, arch=arch, phase=Slot.of(stack_policy.phase), capabilities=facts.capabilities,
             )
         active_bindings = {binding.mechanism_id: binding for binding in reversed(bindings)}
+        if arch == "A5" and not _explicitly_enabled(explicit, _MC2):
+            active_bindings.pop(_MC2, None)
+        if topology.dcp > 1 and not _explicitly_enabled(explicit, _RECOVER):
+            active_bindings.pop(_RECOVER, None)
         states = _initial_states(explicit, active_bindings, request.exclude_optimizations)
         if ("force_eplb" in request.optimizations and request.force_eplb_mode == "off"
                 and runtime_policy.recommend_config.present):
             request = replace(request, force_eplb_mode=resolve_force_eplb_mode(
                 arch=arch, has_moe=bool(facts.capabilities["has_moe"]), sp_enabled=_enabled(states, _SP),
-                tp=topology.tp, dp=topology.dp, ep=topology.ep, dcp=topology.dcp,
+                tp=topology.tp, dp=topology.dp, ep=topology.ep, dcp=topology.dcp, pcp=topology.pcp,
+                expert_tp=topology.expert_tp,
             ))
             explicit["force_eplb"] = Override.of(True)
             states = _initial_states(explicit, active_bindings, request.exclude_optimizations)
@@ -925,5 +991,5 @@ class FeatureMechanismResolver(FeatureResolver):
             FeatureDiagnostic(0, state.reason.partition(":")[0], feature, stack, state.reason)
             for feature, state in states.items() if state.state == "rejected" and feature not in reported
         )
-        return _build_plan(stack_policy, track, topology, arch, request, facts, states, bindings,
+        return _build_plan(stack_policy, model, track, topology, arch, request, facts, states, bindings,
                            capture_mode, eager, mode, tuple(sorted(diagnostics)), bound)

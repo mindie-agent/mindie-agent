@@ -42,6 +42,11 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from mindie_agent.sim.ir import RuntimeEnvSemantics
+from mindie_agent.sim.ir.comm_group_algebra import (
+    dcp_axis_factors,
+    map_groups_to_physical,
+    validate_fine_grained_tp_groups,
+)
 from mindie_agent.sim.ir.op_contracts import EMPTY_OP_SHARDING_CONTRACT, OpShardingContract
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.primitives.schema import PrimitiveCell, PrimitiveTable
@@ -55,7 +60,7 @@ from mindie_agent.sim.schema.hardware_links import (
 )
 from mindie_agent.sim.schema.json_codec import FrozenJsonMapping, FrozenJsonValue
 from mindie_agent.sim.schema.operators import OpSpec
-from mindie_agent.sim.schema.parallel import ParallelSpec, ReplicaLocalRank, ReshardAction
+from mindie_agent.sim.schema.parallel import ParallelSpec, ReshardAction, local_tp_groups
 
 from ..communication import (
     CommunicationWork,
@@ -297,6 +302,10 @@ class Topology(_TopologyPlansMixin):
                  collective_startup_mode: str = "legacy", primitive_table: PrimitiveTable | None = None,
                  runtime_env: RuntimeEnvSemantics | None = None) -> None:
         self.machine, self.parallel = machine, parallel
+        self._rank_lattice = parallel.rank_lattice
+        self._logical_to_physical = tuple(device.rank for device in machine.dies)
+        self._lattice_group_cache: dict[tuple[str, int], tuple[tuple[tuple[int, ...], ...], dict[int, int]]] = {}
+        self._validated_local_tp_widths: set[int] = set()
         self.namespace = namespace
         self.runtime_env = runtime_env
         self._lowered_hops: dict[tuple[str, int, int], LoweredHop] = {}
@@ -1576,10 +1585,43 @@ class Topology(_TopologyPlansMixin):
         return self._package_key(left) == self._package_key(right)
 
     def ranks(self, replica: int, stage: int) -> tuple[int, ...]:
-        p = self.parallel
-        width = p.tp * p.pcp
-        start = (replica * p.pp + stage) * width
-        return tuple(device.rank for device in self.machine.dies[start:start + width])
+        return self._rank_lattice.stage_ranks(replica, stage, self._logical_to_physical)
+
+    def _groups_for_sources(
+        self, axis: str, sources: tuple[int, ...], *, dcp: int = 1,
+    ) -> tuple[tuple[int, ...], ...]:
+        key = axis, dcp
+        cached = self._lattice_group_cache.get(key)
+        if cached is None:
+            lattice = self._rank_lattice
+            if axis == "ep":
+                self.parallel.validate_expert_placement()
+                table = self.parallel.rank_table
+                groups = lattice.ep_groups(self._logical_to_physical, rank_table=table.value if table.present else None)
+            elif axis == "dcp":
+                groups = replace(lattice, dcp=dcp).dcp_groups(self._logical_to_physical)
+            else:
+                groups = map_groups_to_physical(lattice.partition_fibers((axis,)), self._logical_to_physical)
+            indices = {rank: index for index, group in enumerate(groups) for rank in group}
+            cached = groups, indices
+            self._lattice_group_cache[key] = cached
+        groups, indices = cached
+        return tuple(groups[index] for index in sorted({indices[rank] for rank in sources}))
+
+    def _validate_local_tp_group(self, group: tuple[int, ...], width: int, replica: int, stage: int) -> None:
+        if width != len(group):
+            raise ModelingError(f"local_tp_group_width_mismatch:{width}!={len(group)}")
+        lattice = self._rank_lattice
+        if width not in self._validated_local_tp_widths:
+            validate_fine_grained_tp_groups(lattice, width)
+            self._validated_local_tp_widths.add(width)
+        for rank in group:
+            logical = self._rank_device.get(rank)
+            if logical is None or logical >= lattice.world_size:
+                raise ModelingError(f"local_tp_rank_undeclared:{rank}")
+            coords = lattice.logical_rank_to_coord(logical)
+            if coords["pp"] != stage or coords["external_dp"] != replica // lattice.dp:
+                raise ModelingError(f"fine_grained_tp_crosses_pp_stage:stage={stage}:group={group}")
 
     def pipeline_peer_groups(
         self, replica: int, source_stage: int, destination_stage: int,
@@ -1606,6 +1648,8 @@ class Topology(_TopologyPlansMixin):
             group = sharding.group_ranks
             if len(set(group)) != len(group):
                 raise ModelingError("communication_group_rank_duplicate")
+            if axis == "local_tp":
+                self._validate_local_tp_group(group, sharding.local_tp_width.value_or(len(group)), replica, stage)
             return (group,) if any(rank in sources for rank in group) else ()
         if axis in {"ulysses", "ring", "cfg"}:
             width = sharding.comm_group_size.value_or(int(_numeric(declared.get("comm_group_size", 0))))
@@ -1620,8 +1664,6 @@ class Topology(_TopologyPlansMixin):
                 for lane in range(stride)
             )
         if axis == "local_tp":
-            from mindie_agent.sim.schema.parallel import local_tp_groups
-
             width = sharding.local_tp_width.value_or(int(_numeric(declared.get("local_tp_width", 0) or 0)))
             stride = sharding.local_tp_stride.value_or(int(_numeric(declared.get("local_tp_stride", 1) or 1)))
             if width <= 0:
@@ -1637,29 +1679,10 @@ class Topology(_TopologyPlansMixin):
             pcp_w = int(_numeric(declared.get("dcp_pcp_factor") or p.dcp_pcp_factor))
             tp_w = int(_numeric(declared.get("dcp_tp_gather") or p.dcp_tp_gather))
             dp_w = int(_numeric(declared.get("dcp_dp_width") or p.dcp_dp_width))
-            if dp_w > 1:
-                first = (replica // dp_w) * dp_w
-                return tuple(
-                    tuple(
-                        rank
-                        for r in range(first, first + dp_w)
-                        for copy in range(copy0, copy0 + pcp_w)
-                        for rank in self.ranks(r, stage)[copy * p.tp + i:copy * p.tp + i + tp_w]
-                    )
-                    for copy0 in range(0, p.pcp, pcp_w)
-                    for i in range(0, p.tp, tp_w)
-                )
-            if p.pcp > 1:
-                return tuple(
-                    tuple(
-                        sources[copy * p.tp + lane]
-                        for lane in range(i, i + tp_w)
-                        for copy in range(copy0, copy0 + pcp_w)
-                    )
-                    for i in range(0, p.tp, tp_w)
-                    for copy0 in range(0, p.pcp, pcp_w)
-                )
-            return tuple(sources[i:i + tp_w] for i in range(0, len(sources), tp_w))
+            dcp = pcp_w * tp_w * dp_w
+            if min(pcp_w, tp_w, dp_w) < 1 or dcp_axis_factors(dcp, pcp=p.pcp, tp=p.tp) != (pcp_w, tp_w, dp_w):
+                raise ModelingError(f"dcp_group_factors_invalid:pcp={pcp_w}:tp={tp_w}:dp={dp_w}")
+            return self._groups_for_sources("dcp", sources, dcp=dcp)
         if axis == "dcp_tp":
             width = int(_numeric(declared.get("dcp_tp_gather") or p.dcp_tp_gather))
             return tuple(
@@ -1700,55 +1723,18 @@ class Topology(_TopologyPlansMixin):
                 for copy in range(p.pcp)
                 for i in range(0, p.tp, tp_w)
             )
-        if axis == "dp":
-            first = (replica // p.dp) * p.dp
-            return tuple(
-                tuple(self.ranks(r, stage)[idx] for r in range(first, first + p.dp))
-                for idx in range(len(sources))
-            )
         if axis == "etp":
-            from mindie_agent.sim.schema.parallel import expert_tp_groups
-
-            return expert_tp_groups(self, replica=replica, stage=stage)
-        if axis == "pcp":
-            return tuple(sources[i::p.tp] for i in range(p.tp))
-        if axis == "ep":
-            return self._expert_parallel_groups(replica, stage, sources)
-        if axis == "tp":
-            return tuple(sources[i:i + p.tp] for i in range(0, len(sources), p.tp))
+            return self.expert_tp_groups(replica=replica, stage=stage)
+        if axis in {"dp", "pcp", "ep", "tp"}:
+            return self._groups_for_sources(axis, sources)
         if axis == "pp":
             if sharding.destination_stage.present:
                 return self.pipeline_peer_groups(replica, sharding.source_stage.value_or(stage), sharding.destination_stage.value)
             if "destination_stage" in declared:
                 source = int(_numeric(declared.get("source_stage", stage)))
                 return self.pipeline_peer_groups(replica, source, int(_numeric(declared["destination_stage"])))
-            return tuple(tuple(self.ranks(replica, stg)[idx] for stg in range(p.pp)) for idx in range(len(sources)))
+            return self._groups_for_sources(axis, sources)
         raise ModelingError(f"communication_group_axis_unknown:{axis}")
-
-    def _expert_parallel_groups(self, replica: int, stage: int, sources: tuple[int, ...]) -> tuple[tuple[int, ...], ...]:
-        p = self.parallel
-        if p.rank_table.present:
-            members = set(sources)
-            return tuple(tuple(group) for group in p.rank_table.value
-                         if members.intersection(group))
-        rank_cache: dict[tuple[int, int], tuple[int, ...]] = {(replica, stage): sources}
-        seen_groups: set[tuple[int, ...]] = set()
-        groups_out: list[tuple[int, ...]] = []
-        for lane in range(len(sources)):
-            coords = p.ep_group_coords(replica, stage, ReplicaLocalRank(lane))
-            group_ranks: list[int] = []
-            for rep, stg, l_rank in coords:
-                key = (rep, stg)
-                stage_ranks = rank_cache.get(key)
-                if stage_ranks is None:
-                    stage_ranks = self.ranks(rep, stg)
-                    rank_cache[key] = stage_ranks
-                group_ranks.append(stage_ranks[int(l_rank)])
-            group = tuple(group_ranks)
-            if group not in seen_groups:
-                seen_groups.add(group)
-                groups_out.append(group)
-        return tuple(groups_out)
 
     def messages(
         self, op: OpSpec, replica: int, volume: float, *,
@@ -1905,7 +1891,12 @@ class Topology(_TopologyPlansMixin):
         resolved_algo = str(raw_algo).strip() if raw_algo else None
         src_stage = action.source_stage.value_or(stage)
         if action.group_ranks:
-            target_groups: tuple[tuple[int, ...], ...] = (tuple(int(r) for r in action.group_ranks),)
+            group = tuple(int(rank) for rank in action.group_ranks)
+            if axis == "local_tp":
+                if len(set(group)) != len(group):
+                    raise ModelingError("communication_group_rank_duplicate")
+                self._validate_local_tp_group(group, action.group_width, replica, src_stage)
+            target_groups: tuple[tuple[int, ...], ...] = (group,)
         elif kind == "p2p" or axis == "pp":
             dst_stage = action.destination_stage.value_or(src_stage + 1)
             if not (0 <= src_stage < self.parallel.pp and 0 <= dst_stage < self.parallel.pp and dst_stage != src_stage):

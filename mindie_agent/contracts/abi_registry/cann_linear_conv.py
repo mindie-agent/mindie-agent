@@ -8,7 +8,7 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-"""Tensor and scalar ABI templates for CANN linear attention and residual mixing.
+"""Tensor and scalar ABI templates for CANN linear attention, residual mixing and cache transfer.
 
 [Role]
   Describe CANN and vLLM-Ascend convolution, GDN, KDA, and residual mixer ABIs.
@@ -63,6 +63,7 @@ _CHUNK_GDN = AbiSignatureTemplate(
     "aclnnChunkGatedDeltaRule",
     "linear_attention",
     "cann_aclnn",
+    aliases=("aclnnChunkGatedDeltaRuleGetWorkspaceSize",),
     inputs=(
         _input("query", "query"),
         _input("key", "key"),
@@ -74,6 +75,7 @@ _CHUNK_GDN = AbiSignatureTemplate(
     ),
     outputs=(_output("out", "out"), _output("final_state", "finalState", "kv_cache")),
     attrs=(AbiAttrTemplate("scale_value", "float", required=True),),
+    notes="Shipping graph call with query/key/value/beta, initial state, sequence lengths and optional g.",
 )
 
 # ops-transformer/attention/recurrent_gated_delta_rule/op_api/aclnn_recurrent_gated_delta_rule.h:39
@@ -98,11 +100,12 @@ _RECURRENT_GDN = AbiSignatureTemplate(
     notes="State is updated in place through stateRef.",
 )
 
-# The experimental OpDef supplies the common graph signature for the three
-# matrix IDs. Its scale_value attribute has a graph default.
-_CHUNK_GDN_GRAPH = replace(
+# The historical strategy IDs and experimental Fwd use the OpDef's slot
+# spellings and graph-defaulted scale.
+_CHUNK_GDN_FWD = replace(
     _CHUNK_GDN,
-    abi_id="aclnnChunkGatedDeltaRuleArch22",
+    abi_id="aclnnChunkGatedDeltaRuleFwd",
+    aliases=(),
     inputs=(
         *_CHUNK_GDN.inputs[:4],
         _input("initial_state", "initial_state", "kv_cache"),
@@ -128,9 +131,42 @@ _KDA_INPUTS = (
 TEMPLATES: tuple[AbiSignatureTemplate, ...] = (
     _CAUSAL_CONV,
     _CHUNK_GDN,
-    _CHUNK_GDN_GRAPH,
-    replace(_CHUNK_GDN_GRAPH, abi_id="aclnnChunkGatedDeltaRuleArch35"),
-    replace(_CHUNK_GDN_GRAPH, abi_id="aclnnChunkGatedDeltaRuleFwd"),
+    replace(_CHUNK_GDN_FWD, abi_id="aclnnChunkGatedDeltaRuleArch22"),
+    replace(_CHUNK_GDN_FWD, abi_id="aclnnChunkGatedDeltaRuleArch35"),
+    _CHUNK_GDN_FWD,
+    AbiSignatureTemplate(
+        "OffloadSparseCopyOps",
+        "comm_fabric_offload",
+        "ascendc",
+        aliases=("OffloadKVSparseCopyKernel", "OffloadMoeSparseCopyKernel", "memfabric_hybrid.offload.sparse_copy"),
+        inputs=(
+            _input("src_ptrs", "inputs"), _input("dst_ptrs", "outputs"),
+            _input("lengths", "lens"), _input("count", "size"),
+        ),
+        notes="MemFabric v1.3.0 sparse-copy launcher. Both strategies write through the destination pointers.",
+    ),
+    AbiSignatureTemplate(
+        "OffloadKvExchangeOps",
+        "comm_fabric_offload",
+        "ascendc",
+        aliases=("OffloadKVExchangeKernel", "memfabric_hybrid.offload.kv_exchange_copy"),
+        inputs=(_input("metadata", "meta"),),
+        notes="MemFabric v1.3.0 KV exchange launcher. The metadata supplies source and destination addresses.",
+    ),
+    AbiSignatureTemplate(
+        "OffloadEntryGatherOps",
+        "comm_fabric_offload",
+        "ascendc",
+        aliases=("OffloadEntryGatherKernel", "memfabric_hybrid.offload.entry_gather"),
+        inputs=(_input("ids", "ids"), _input("dst", "dst", "kv_cache"), _input("count", "count")),
+        attrs=(
+            AbiAttrTemplate("pool_gva", "int", required=True),
+            AbiAttrTemplate("slot_stride", "int", required=True),
+            AbiAttrTemplate("entry_bytes", "int", required=True),
+            AbiAttrTemplate("rows_per_slot", "int", required=True),
+        ),
+        notes="MemFabric v1.3.0 entry-gather launcher. Writes the gathered bytes to dst.",
+    ),
     _RECURRENT_GDN,
     AbiSignatureTemplate(
         "aclnnTextGatedResidual",

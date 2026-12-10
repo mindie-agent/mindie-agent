@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 from mindie_agent.contracts import wire
 from mindie_agent.contracts.codec import CodecError
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.contracts.vocabulary import AGENT_DIRECTIVE, ONBOARDING_TARGETS, SSOT_OWNER_REPO
 from mindie_agent.core.json_stream import iter_records
 from mindie_agent.core.outcome import Deadline
@@ -51,10 +52,11 @@ def roundtrip(read, write, producer):
 
 
 def test_model_structure_from_real_sim_export():
+    mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
     case = compose_case(
-        "deepseek-v3.2", "a3", tp=4, ep=1, prompt_tokens=64, output_tokens=4, layers=2
+        "deepseek-v3.2", "a3", tp=4, ep=1, prompt_tokens=64, output_tokens=4, layers=2, admission_mode=mode,
     )
-    producer = export_structure(case, phase="prefill", tokens=4)
+    producer = export_structure(case, phase="prefill", tokens=4, admission_mode=mode)
     structure = roundtrip(wire.read_model_structure, wire.write_model_structure, producer)
     assert len(structure.nodes) == len(producer["nodes"])
     assert structure.nodes[0].project()["op_id"] == producer["nodes"][0]["op_id"]
@@ -315,10 +317,11 @@ assert not {'mindie_sim', 'mindie_profiler', 'torch', 'torch_npu'} & sys.modules
 
 
 def test_model_structure_legacy_carriers_require_explicit_migration():
+    mode = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
     case = compose_case(
-        "deepseek-v3.2", "a3", tp=4, ep=1, prompt_tokens=64, output_tokens=4, layers=2
+        "deepseek-v3.2", "a3", tp=4, ep=1, prompt_tokens=64, output_tokens=4, layers=2, admission_mode=mode,
     )
-    current = export_structure(case, phase="prefill", tokens=4)
+    current = export_structure(case, phase="prefill", tokens=4, admission_mode=mode)
     archived = dict(current)
     archived["layers"] = archived.pop("nodes")
     archived["cohorts"] = archived.pop("subgraphs")

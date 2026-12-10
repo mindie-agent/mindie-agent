@@ -96,14 +96,14 @@ def _assert_model(model: ModelSpec) -> None:
 
 
 def test_exact_catalog_inventory_counts() -> None:
-    assert len(set(BUILTIN_MODEL_KEYS)) == len(BUILTIN_MODEL_KEYS) == 56
-    assert len(set(CATALOG_MODEL_KEYS)) == len(CATALOG_MODEL_KEYS) == 52
-    assert len(_CONFIG_FILES) == 46
+    assert len(set(BUILTIN_MODEL_KEYS)) == len(BUILTIN_MODEL_KEYS) == 61
+    assert len(set(CATALOG_MODEL_KEYS)) == len(CATALOG_MODEL_KEYS) == 57
+    assert len(_CONFIG_FILES) == 51
     assert set(CATALOG_MODEL_KEYS) <= set(BUILTIN_MODEL_KEYS)
     models = tuple(load_model(key) for key in BUILTIN_MODEL_KEYS)
-    assert sum(model.vision.present for model in models) == 13
+    assert sum(model.vision.present for model in models) == 15
     assert sum(aux.mtp.present + aux.dspark.present for model in models if not model.is_standalone_draft
-               for aux in model.auxiliary.entries) == 36
+               for aux in model.auxiliary.entries) == 39
     assert sum(model.is_standalone_draft for model in models) == 2
 
 
@@ -374,8 +374,8 @@ def test_resolved_quant_and_legacy_boundary_inputs() -> None:
     model = load_model("llama-3.1-8b")
     quant = ResolvedCheckpointQuant(
         model.name, Slot.of("resolved/test"),
-        (LayerQuantBinding(0, "fp32", "fp32", "bf16", "bf16", "bf16", "hf_config"),),
-        CacheDtypeBinding("bf16", EMPTY_SLOT, EMPTY_SLOT, "fp32", "bf16", False, "ND", "none"),
+        (LayerQuantBinding(0, "fp32", "fp32", "bf16", "bf16", DTypeCode.BF16, "hf_config"),),
+        CacheDtypeBinding(DTypeCode.BF16, EMPTY_SLOT, EMPTY_SLOT, DTypeCode.FP32, DTypeCode.BF16, False, "ND", "none"),
     )
     legacy = StepBoundary("decode", 1, 127, 1, "model", ("logits",))
     ledger = derive_source_ledger(model, quant, legacy, _DEFAULT_REQUEST, legacy)

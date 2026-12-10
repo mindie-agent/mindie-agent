@@ -17,6 +17,8 @@ from dataclasses import asdict, fields, replace
 from hashlib import sha256
 
 import pytest
+from _support.kernel_invocation import probe_admission
+from mindie_agent.contracts.stage_e_admission import CertificationScope, SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.export.trace_exporter import export_msprof_trace
 from mindie_agent.sim.export.trace_projection import (
@@ -59,6 +61,8 @@ from mindie_agent.sim.schema.report import (
 from mindie_agent.sim.schema.step import NS_PER_MS, NS_PER_SECOND
 from test_html_json_brief2_parity import bundle as bundle
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 pytestmark = pytest.mark.tier0
 
 
@@ -83,15 +87,28 @@ def seal_synthetic_bundle(bundle: ExportBundle) -> OriginExportBundle:
         goodput_cluster_tps=cluster_tps, goodput_tps_per_allocated_die=per_die_tps,
         goodput_tps_per_used_die=cluster_tps / kpis.used_dies,
     )
-    case = parse_case(api.compose_case("qwen3-8b", bundle.hardware_sku, options={"tp": kpis.allocated_dies, "layers": 1}))
+    case = parse_case(api.compose_case("qwen3-8b", bundle.hardware_sku, options={"admission_mode": _PROBE, "tp": kpis.allocated_dies, "layers": 1}))
+    hardware = resolve_hardware_env(case.machine)
+    graph_id = canonical_sha256(project_json(bundle.operators))
+    phase = "prefill" if bundle.phase == "prefill" else "decode"
+    width = (bundle.tokens_per_seq, bundle.tokens_per_seq)
+    scope = CertificationScope(
+        f"tp={kpis.allocated_dies}", phase, "eager", (), 1, (bundle.sequences, bundle.sequences),
+        (bundle.context_tokens, bundle.context_tokens), width if phase == "decode" else (0, 0),
+        width if phase == "prefill" else (0, 0),
+    )
+    admission = probe_admission(bundle.model_name, graph_id, hardware.canonical_sku, scope)
     memory = bundle.memory_ledger
     receipt = EvaluatedOriginReceipt(
-        canonical_sha256(project_json(bundle.operators)), resolve_hardware_env(case.machine), "model", (),
+        graph_id, hardware, "model", (),
         MemoryCapacityReceipt(
             memory.die_hbm_capacity_bytes, memory.usable_hbm_bytes, 0, 0, 0, memory.max_stage_hbm_bytes,
             memory.max_stage_hbm_bytes, memory.usable_hbm_bytes - memory.max_stage_hbm_bytes, memory.fits_hbm,
         ),
         summary, Metric.unobserved(),
+        admission_mode=admission.admission_mode, provenance_tier=admission.provenance_tier,
+        five_tuple_key=Slot.of(admission.five_tuple_key), scope_sha256=admission.scope_sha256,
+        ledger_sha256=admission.ledger_sha256,
     )
     kpis = replace(
         kpis, step_latency_ms=Metric.present(span_ns / NS_PER_MS), goodput_cluster_tps=Metric.present(cluster_tps),
@@ -100,7 +117,7 @@ def seal_synthetic_bundle(bundle: ExportBundle) -> OriginExportBundle:
     )
     values = {field.name: getattr(bundle, field.name) for field in fields(ExportBundle)}
     values.update(
-        step_span_ns=span_ns, step_span_us=summary.step_span_us, throughput_tokens_per_s=cluster_tps,
+        graph_id=graph_id, step_span_ns=span_ns, step_span_us=summary.step_span_us, throughput_tokens_per_s=cluster_tps,
         throughput_per_die_tokens_per_s=per_die_tps, kpi_receipt=Slot.of(kpis),
         origin_receipt_sha256=receipt.receipt_sha256, winner_origin_sha256=receipt.receipt_sha256,
         evaluated_origins=(receipt,),
@@ -213,7 +230,7 @@ def test_stream_and_pipe_flows_keep_exact_kind_and_distinct_ids(bundle, tmp_path
              edge(4, "Barrier", b, c))
     bundle = replace(bundle, operators=(a, b, c, observed), stream_sync_edges=edges)
     trace = tmp_path / "trace_view.json"
-    receipt = export_msprof_trace(prepare_trace(bundle), trace)
+    receipt = export_msprof_trace(prepare_trace(seal_synthetic_bundle(bundle)), trace)
     events = json.loads(trace.read_bytes())
     pairs = _flows(events)
     assert receipt.flow_pairs == len(pairs)
@@ -291,7 +308,7 @@ def test_external_ledger_digest_and_atomic_publish(bundle, tmp_path, trace_forma
     record = NonKernelRecord("event_wait", "事件", "window-1", 0, 0, 5, 88, 3, "edge-1", 500, 0, "ambiguous")
     ledger = NonKernelRecordLedger(tuple(replace(record, task_id=i) for i in range(600)))
     bundle = replace(bundle, non_kernel_ledger=Slot.of(ledger))
-    projection = prepare_trace(bundle, trace_format=trace_format)
+    projection = prepare_trace(seal_synthetic_bundle(bundle), trace_format=trace_format)
     output = tmp_path / "trace_view.json"
     receipt = export_msprof_trace(projection, output)
     original = output.read_bytes()
@@ -322,7 +339,7 @@ def test_external_ledger_digest_and_atomic_publish(bundle, tmp_path, trace_forma
 def test_trace_budget_failure_keeps_previous_publish(bundle, tmp_path):
     output = tmp_path / "trace_view.json"
     output.write_bytes(b"[]\n")
-    projection = replace(prepare_trace(bundle), chunks=(b" " * 25_000_000,))
+    projection = replace(prepare_trace(seal_synthetic_bundle(bundle)), chunks=(b" " * 25_000_000,))
     with pytest.raises(ValueError, match="smaller than 25 MB"):
         export_msprof_trace(projection, output)
     assert output.read_bytes() == b"[]\n" and list(tmp_path.iterdir()) == [output]

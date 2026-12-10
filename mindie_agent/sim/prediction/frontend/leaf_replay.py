@@ -14,21 +14,21 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from math import prod
 from typing import TYPE_CHECKING, Protocol
 
 from mindie_agent.sim.catalog.speculative_state import resolve_speculative_proposals
 from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver, load_cann_abi_snapshot
 from mindie_agent.sim.hub.evaluator import leaf_occurrence
-from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
+from mindie_agent.sim.hub.hardware_env import resolve_hardware_env, resolve_runtime_env_semantics
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.lowering import (
-    _VECTOR_VARIANTS,
     _communication_group,
     _compile_rank,
+    _kernel_spec,
     _matrix_precision,
     _rank_inputs,
     logical_nodes,
+    validate_standalone_leaf_family,
 )
 from mindie_agent.sim.hub.quant_resolver import resolve_checkpoint_quant
 from mindie_agent.sim.ir.bindings import (
@@ -36,22 +36,27 @@ from mindie_agent.sim.ir.bindings import (
     LayerQuantBinding,
     ResolvedAbiCapability,
     ResolvedCheckpointQuant,
+    parse_dtype_code,
 )
 from mindie_agent.sim.ir.hub_contracts import StackBindingPolicy
 from mindie_agent.sim.ir.leaf_program import ResourceWorkTerms
 from mindie_agent.sim.ir.leaf_specs import (
     LeafKernelSpec,
     MoeRoutingKernelSpec,
-    VectorNormKernelSpec,
 )
 from mindie_agent.sim.ir.logical_graph import (
     LogicalModelGraph,
     ParallelTopology,
     SpeculativeContract,
 )
+from mindie_agent.sim.ir.op_enums import parse_kernel_family
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
 from mindie_agent.sim.prediction.engine import Engine, Event
+from mindie_agent.sim.prediction.frontend.shared_expert_builders import (
+    shared_swiglu_replay_inputs,
+    swiglu_boundary,
+)
 from mindie_agent.sim.prediction.mechanism import Geometry, OperatorPlan
 from mindie_agent.sim.prediction.program.binding import Recipe, RecipeContext
 from mindie_agent.sim.prediction.program.recipes import (
@@ -117,6 +122,31 @@ class _ReplayLeafProgram:
         return bound.start(engine, name, ready, owner=owner)
 
 
+def _isolate_for_replay(op: OpSpec) -> OpSpec:
+    """Strip graph-local producer links so single-op replay lowers standalone."""
+    ports = op.ports
+    if ports.affine_realizations:
+        ports = replace(ports, affine_realizations=())
+    if any(port.producer.present for port in ports.tensor_inputs):
+        ports = replace(ports, tensor_inputs=tuple(
+            replace(port, producer=EMPTY_SLOT, producer_port=EMPTY_SLOT)
+            if port.producer.present else port
+            for port in ports.tensor_inputs
+        ))
+    execution = op.execution
+    native = execution.lowering.native_implementation
+    if native.present and any(port.producer.present for port in native.value.inputs):
+        stripped = tuple(
+            replace(port, producer=EMPTY_SLOT, producer_port=EMPTY_SLOT)
+            if port.producer.present else port
+            for port in native.value.inputs
+        )
+        execution = replace(execution, lowering=replace(
+            execution.lowering, native_implementation=Slot.of(replace(native.value, inputs=stripped)),
+        ))
+    return replace(op, deps=(), ports=ports, execution=execution)
+
+
 class LeafReplayPrograms:
     """Reuse Track A physical programs inside legacy shared-Engine submission."""
 
@@ -126,20 +156,18 @@ class LeafReplayPrograms:
         self.case = case
         self.model_case = Slot.of(case) if isinstance(case, Case) else EMPTY_SLOT
         self.feature_plan = feature_plan
-        self.hw = resolve_hardware_env(case.machine, usable_hbm_ratio=case.runtime.gpu_memory_utilization)
+        runtime_env = resolve_runtime_env_semantics(case.runtime, case.machine.arch_family)
+        self.hw = resolve_hardware_env(
+            case.machine, usable_hbm_ratio=case.runtime.gpu_memory_utilization, runtime_env=Slot.of(runtime_env),
+        )
         self.quant = Slot.of(resolve_checkpoint_quant(
             case.model, hw=Slot.of(self.hw), parallel=case.runtime.parallel,
             kv_block_size_tokens=Slot.of(case.runtime.kv_block_size),
         )) if isinstance(case, Case) else EMPTY_SLOT
         self.registry = DefaultLeafFamilyRegistry()
-        providers = self.hw.runtime_env.value.installed_providers
-        if (feature_plan.present and feature_plan.value.feature_track == "target"
-                and "cann_megamoe_fusion" in feature_plan.value.enabled_feature_ids):
-            providers = providers | {"cann_ops_transformer"}
-            self.hw = replace(self.hw, runtime_env=Slot.of(replace(
-                self.hw.runtime_env.value, installed_providers=providers,
-            )))
-        self.snapshot = load_cann_abi_snapshot(self.hw.soc_arch, installed_providers=providers)
+        self.snapshot = load_cann_abi_snapshot(
+            self.hw.soc_arch, runtime_env.cann_version, installed_providers=runtime_env.installed_providers,
+        )
         parallel = case.runtime.parallel
         self.topology = Topology(case.machine, parallel)
         self.parallel = ParallelTopology(
@@ -251,9 +279,12 @@ class LeafReplayPrograms:
         if self.model_case.present:
             checkpoint = self.quant.value
         else:
-            dtype = op.dtype
-            standalone_quant = LayerQuantBinding(op.layer, dtype, dtype, dtype, dtype, dtype, "stack_default")
-            cache = CacheDtypeBinding(dtype, EMPTY_SLOT, EMPTY_SLOT, "", "", False, "ND", "none")
+            dtype_code = parse_dtype_code(op.dtype)
+            dtype_text = dtype_code.value
+            standalone_quant = LayerQuantBinding(
+                op.layer, dtype_text, dtype_text, dtype_text, dtype_text, dtype_code, "stack_default",
+            )
+            cache = CacheDtypeBinding(dtype_code, EMPTY_SLOT, EMPTY_SLOT, "", "", False, "ND", "none")
             checkpoint = ResolvedCheckpointQuant("", EMPTY_SLOT, (standalone_quant,), cache)
         graph = LogicalModelGraph(
             checkpoint.model_id, checkpoint, self.parallel, phase, policy.role,
@@ -261,14 +292,26 @@ class LeafReplayPrograms:
         )
         # Replay owns timing for producer events. Bind this occurrence with its
         # declared operands and without placing its producers in the rank plan.
-        isolated = replace(op, deps=())
+        isolated = _isolate_for_replay(op)
+        use_model_compile = (
+            spec is None
+            and self.model_case.present
+            and op.family != "sampling"
+            and op.recipe != "route_normalize"
+        )
+        if spec is None and not use_model_compile:
+            validate_standalone_leaf_family(op)
         nodes = tuple(logical_nodes((isolated,), phase, checkpoint.cache_state_abi))
-        if spec is None and self.model_case.present and op.family != "sampling" and op.recipe != "route_normalize":
+        if use_model_compile:
             entry = RankOps(geometry.replica, (isolated,))
+            prepared = _rank_inputs(entry)
+            if swiglu_boundary(op) == Slot.of("shared_dequant"):
+                affine = replace(prepared.affine, inputs={op.op_id: shared_swiglu_replay_inputs(op)})
+                prepared = replace(prepared, affine=affine)
             physical, = _compile_rank(
                 entry, nodes, self.hw, policy, self.snapshot, self.resolver, graph,
                 self.topology, self.feature_plan, self.model_case.value, requests,
-                prepared=_rank_inputs(entry), prepared_replica=geometry.replica,
+                prepared=prepared, prepared_replica=geometry.replica,
             )
             if geometry.rank is not None:
                 physical = replace(physical, occurrence_key=(geometry.replica, op.stage, geometry.rank, op.op_id))
@@ -277,8 +320,11 @@ class LeafReplayPrograms:
         node, = nodes
         quant = next((entry for entry in checkpoint.layer_bindings if entry.layer_idx == op.layer), None)
         if quant is None:
-            dtype = op.dtype
-            quant = LayerQuantBinding(op.layer, dtype, dtype, dtype, dtype, dtype, "stack_default")
+            dtype_code = parse_dtype_code(op.dtype)
+            dtype_text = dtype_code.value
+            quant = LayerQuantBinding(
+                op.layer, dtype_text, dtype_text, dtype_text, dtype_text, dtype_code, "stack_default",
+            )
         if op.family == "sampling" or op.recipe == "route_normalize":
             implementation = "declared_sampling" if op.family == "sampling" else "route_normalize"
             abi = ResolvedAbiCapability(
@@ -292,34 +338,19 @@ class LeafReplayPrograms:
                 feature_plan=self.feature_plan,
             )
         if spec is None:
-            variant = _VECTOR_VARIANTS.get(op.family, "elementwise_generic")
-            spec = VectorNormKernelSpec(
-                variant=operator_choice(variant, (
-                    "rmsnorm", "add_rmsnorm", "add_rmsnorm_quant", "gemma_rmsnorm", "layernorm", "swiglu",
-                    "swiglu_quant", "silu_mul", "quantize", "dequantize", "cast", "gather_d", "indexed_gather",
-                    "scatter_update", "constant_pad_nd", "topk_sort", "ring_attention_update", "engram_query",
-                    "gdn_gating", "rejection_sampler", "elementwise_generic",
-                )),
-                rows=prod(op.local_shape[:-1]) if op.local_shape else 0,
-                width=op.local_shape[-1] if op.local_shape else 0,
-                input_dtype=op.quant.input_format.text_or(op.dtype),
-                output_dtype=op.quant.output_format.text_or(op.dtype),
-                has_residual_add=op.family.startswith("add_rmsnorm"),
-                has_bias=op.execution.pointwise.norm_has_bias.value_or(False),
-                kv_pointwise_kind=op.kv_pointwise_kind,
-            )
+            spec = _kernel_spec(isolated, graph, abi, (), requests=requests, feature_plan=self.feature_plan)
         if isinstance(spec, MoeRoutingKernelSpec) and not spec.num_experts and self.model_case.present:
             layers = self.model_case.value.model.layer_plans
             if 0 <= op.layer < len(layers):
                 layer = layers[op.layer]
                 spec = replace(spec, num_experts=layer.num_experts, top_k=layer.top_k or spec.top_k)
         rank = geometry.rank if geometry.rank is not None else self.case.machine.dies[0].rank
-        comm_group = (_communication_group(self.topology, geometry.replica, op, self.hw)
+        comm_group = (_communication_group(self.topology, geometry.replica, op, self.hw, owner_rank=rank)
                       if op.family == "mc2_protocol" or op.recipe == "megamoe_arch35" else EMPTY_SLOT)
         matrix_work = tuple((item.dtype.value, item.flops) for item in op.matrix_flops_typed) or op.matrix_flops
         fixpipe = op.quant.fixpipe_bytes.value_or(0.0)
         return leaf_occurrence(PhysicalKernelOp(
-            (geometry.replica, op.stage, rank, op.op_id), (op.op_id,), op.family, abi,
+            (geometry.replica, op.stage, rank, op.op_id), (op.op_id,), parse_kernel_family(op.family), abi,
             (), (), spec, 0, comm_group, 0, "eager", (), (),
             declared_work=ResourceWorkTerms(
                 aic_flops=tuple((_matrix_precision(dtype), work) for dtype, work in matrix_work if work),

@@ -22,6 +22,10 @@ from statistics import median_high
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from mindie_agent.contracts.ir.types import AccuracyTier
+from mindie_agent.sim.catalog.subgraph_obligations import (
+    project_frozen_subgraph_demand,
+    project_subgraph_demand,
+)
 from mindie_agent.sim.ir import OccurrenceKey
 from mindie_agent.sim.ir.bindings import canonical_sha256
 from mindie_agent.sim.ir.hub_contracts import LeafFamilyRegistry
@@ -116,6 +120,19 @@ def reconciliation_plan(plan: PhysicalKernelPlan, rank: int) -> PhysicalKernelPl
     ):
         return plan
     envelope = plan.execution_envelope
+    demand = project_subgraph_demand(plan.subgraph_demand, plan.kernels_by_rank, first_stage)
+    excluded_owners = {
+        (replica, stage, die) for rank, kernels in plan.kernels_by_rank if rank in remaining_ranks
+        for kernel in kernels for replica, stage, die, _ in (kernel.occurrence_key,)
+    }
+    if plan.pre_contraction_demand.present:
+        excluded_owners.update(
+            (entry.replica, entry.pp_stage, entry.die) for entry in plan.pre_contraction_demand.value.entries
+            if entry.pp_stage != 0 or entry.die in remaining_ranks
+        )
+    frozen = project_frozen_subgraph_demand(
+        plan.pre_contraction_demand, plan.kernels_by_rank, first_stage, exclude_owners=frozenset(excluded_owners),
+    )
     graph_sha = plan.logical_graph_sha256
     if envelope.present:
         handoffs = {(op.occurrence_key[0], dep)
@@ -124,11 +141,19 @@ def reconciliation_plan(plan: PhysicalKernelPlan, rank: int) -> PhysicalKernelPl
         roots = tuple(sorted(set(envelope.value.logical_roots) | handoffs))
         payload = canonical_sha256((graph_sha, tuple(sorted(stage_ranks))))
         graph_sha = logical_boundary_sha256(payload, roots)
-        scoped = replace(envelope.value, logical_roots=roots, logical_graph_payload_sha256=payload)
+        scoped = replace(envelope.value, logical_roots=roots, logical_graph_payload_sha256=payload,
+                         subgraph_demand_sha256=demand.value.ledger_sha256 if demand.present else "",
+                         pre_contraction_demand_sha256=frozen.value.ledger_sha256 if frozen.present else "")
         envelope = Slot.of(scoped.with_port_bindings(graph_sha, tuple(
             item for item in envelope.value.admitted_occurrences if item[0] in stage_ranks
         )))
-    return replace(plan, logical_graph_sha256=graph_sha, kernels_by_rank=first_stage, execution_envelope=envelope)
+    return replace(
+        plan, logical_graph_sha256=graph_sha, kernels_by_rank=first_stage, execution_envelope=envelope,
+        subgraph_demand=demand, pre_contraction_demand=frozen,
+        structural_aliases=tuple(
+            item for item in plan.structural_aliases if item.occurrence[2] in stage_ranks
+        ),
+    )
 
 
 def compile_reconciliation_step(

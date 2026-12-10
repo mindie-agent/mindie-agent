@@ -38,6 +38,7 @@ from mindie_agent.sim.ir.op_contracts import (
 )
 from mindie_agent.sim.ir.op_domain_contracts import (
     DeclarationSource,
+    MoeTransportGeometry,
     NativeCallDeclaration,
     StructureMembership,
 )
@@ -55,8 +56,6 @@ from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.operators import OpSpec
-
-from .moe_communication import ascend_moe_arch
 
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.leaf_linkage import RoutingRealizationContract
@@ -87,10 +86,14 @@ _GEMM_SHAPE_RANK = 3
 _DEFAULT_COLLECTIVE: Slot[CollectiveKind] = Slot.of("alltoall")
 FUSED_MC2_ROUTED_MODE = 2
 FUSED_MC2_SHARED_MODE = 3
+_FUSED_MC2_MODE_DISPATCH = 1
+_DISPATCH_FFN_MAX_EP = 32
+_MEGAMOE_MAX_EP = 64
+_MEGAMOE_PROVIDER = "cann_ops_transformer"
 SUPPORTED_FUSED_MC2_MODES = frozenset({0, FUSED_MC2_ROUTED_MODE, FUSED_MC2_SHARED_MODE})
 
 CANN_MEGAMOE_SOURCE = DeclarationSource(
-    name=NATIVE_KIND, repository="cann_ops_transformer", revision="1.0.0",
+    name=NATIVE_KIND, repository=_MEGAMOE_PROVIDER, revision="1.0.0",
     path="cann_ops_transformer/ops/mc2/mega_moe/mega_moe.py",
     sha256="a273a05f54da16dc657a507d1cc8022cc7b2b99cbbfbca235a7f3ca916bee34d",
 )
@@ -112,9 +115,9 @@ OAI_SWIGLU_OPS_PER_ELEM = 8
 SITUGLU_OPS_PER_ELEM = 7
 COMBINE_REDUCE_OPS_PER_ELEM = 2
 
-def _activation_ops(activation: str) -> int:
+def _activation_ops(activation: str, *, clamped: bool = False) -> int:
     act = str(activation or "swiglu").lower()
-    if act == "swigluoai":
+    if act == "swigluoai" or clamped:
         return OAI_SWIGLU_OPS_PER_ELEM + MX_QUANT_OPS_PER_ELEM
     if act in {"situglu", "situ"}:
         return SITUGLU_OPS_PER_ELEM + MX_QUANT_OPS_PER_ELEM
@@ -226,9 +229,14 @@ def make_op(
         (r_rows * (2 * inter) * MSD_MERGE_OPS_PER_ELEM if g1_msd else 0.0)
         + (r_rows * width * MSD_MERGE_OPS_PER_ELEM if g2_msd else 0.0)
     )
+    clamped_act = (
+        semantics.present
+        and isinstance(semantics.value, NormPointwiseSemantics)
+        and semantics.value.activation.clamp_limit.value_or(0.0) > 0.0
+    )
     vec_ops = (
         float(tok * width * MX_QUANT_OPS_PER_ELEM)
-        + (r_rows * gmm2_in + (tok * sh_gmm2_in if sh_inter > 0 else 0.0)) * _activation_ops(act)
+        + (r_rows * gmm2_in + (tok * sh_gmm2_in if sh_inter > 0 else 0.0)) * _activation_ops(act, clamped=clamped_act)
         + float(tok * width * (k_sel * COMBINE_REDUCE_OPS_PER_ELEM + (1 if sh_inter > 0 else 0)))
         + msd_merge_ops
     )
@@ -244,8 +252,10 @@ def make_op(
                 model=Slot.of("uniform_peers"), source_bytes=(combine_link_bytes,) * ep,
             ))
     geometry = FusedExpertTransportGeometry(
-        kind=Slot.of("fused_dispatch_ffn_combine"), logical_rows=Slot.of(tok), width=Slot.of(width),
-        top_k=Slot.of(k_sel), world_size=Slot.of(max(1, ep)), effective_enable_fused_mc2=Slot.of(mc2_mode),
+        base=MoeTransportGeometry(
+            kind=Slot.of("fused_dispatch_ffn_combine"), logical_rows=Slot.of(tok), width=Slot.of(width),
+            top_k=Slot.of(k_sel), world_size=Slot.of(max(1, ep)), effective_enable_fused_mc2=Slot.of(mc2_mode),
+        ),
         intermediate=inter, shared_intermediate=sh_inter, routed_rows=r_rows,
         dispatch_link_bytes=dispatch_link_bytes, combine_link_bytes=combine_link_bytes,
         dispatch_traffic=dispatch_peer_traffic, combine_traffic=combine_peer_traffic,
@@ -326,6 +336,7 @@ def _attach_absorbed_structure_groups(
 ) -> list[OpSpec] | None:
     if not any(item.op_id == target_id for item in ops):
         return None
+    members = tuple(item for item in ops if item.op_id in removed_ids)
     groups: list[StructureMembership] = [
         replace(group, block=Slot.of("ffn"), member_ids=(NodeId(mega_op.op_id),))
         for item in ops if item.op_id in removed_ids
@@ -339,6 +350,13 @@ def _attach_absorbed_structure_groups(
             structure_block=Slot.of("ffn"), structure_role=Slot.of("body"),
         )
         mega_op = mega_op.with_execution(replace(mega_op.execution, lowering=lowering))
+    execution = mega_op.execution
+    mega_op = replace(
+        mega_op, contraction_members=members,
+        execution=replace(execution, fusion=replace(execution.fusion, fusion_semantic_ids=tuple(
+            member.op_id for member in members
+        ))),
+    )
     return [mega_op if item.op_id == target_id else item
             for item in ops if item.op_id == target_id or item.op_id not in removed_ids]
 
@@ -415,7 +433,7 @@ def try_lower_fused_frame(
     runtime: Software | None, prefix: str, tokens: int, width: int, top_k: int,
     received_assignments: float, ep: int, dtype: str, pack: OpSpec, dispatch: OpSpec,
     combine: OpSpec, unpack: OpSpec, pack_quant: OpSpec | None,
-    *, allow_int8_arch22: bool = False,
+    *, allow_int8_arch22: bool = False, experts: int = 0,
 ) -> list[OpSpec] | None:
     """Lower a complete connected MoE dispatch->GMM1->act->GMM2->combine frame."""
     e_up = by_id.get(prefix + ".expert_up")
@@ -441,7 +459,7 @@ def try_lower_fused_frame(
         and e_down.deps == (e_down_quant.op_id,)
     ) if e_up is not None else False
     bf16_eligible = (
-        allow_int8_arch22 and runtime is not None and ascend_moe_arch(runtime.metadata) == "A3"
+        allow_int8_arch22
         and dtype == "bf16" and ep > 1 and direct_act_down and pack_quant is None
         and _matrix_bf16_eligible(up_quant) and _matrix_bf16_eligible(down_quant)
     )
@@ -462,11 +480,21 @@ def try_lower_fused_frame(
         act_kind = "geglu"
     algebra = e_act.semantics.value if e_act.semantics.present else None
     act_limit = algebra.activation.clamp_limit.value_or(0.0) if isinstance(algebra, NormPointwiseSemantics) else 0.0
+    is_standard_clamped = (
+        act_kind in {"swiglu", "silu", "swiglu_clamped"}
+        and isinstance(algebra, NormPointwiseSemantics)
+        and algebra.activation.alpha == 1.0
+        and algebra.activation.beta == 0.0
+    )
     if bf16_eligible and (act_kind not in {"swiglu", "silu"} or act_limit > 0.0):
         return None
     allow_ext = allow_abi_extension(runtime)
-    if (act_limit > 0.0 and not allow_ext) or act_kind not in (ALL_ACTIVATIONS if allow_ext else SUPPORTED_ACTIVATIONS):
+    if not allow_ext and not is_standard_clamped and (act_limit > 0.0 or act_kind not in SUPPORTED_ACTIVATIONS):
         return None
+    if allow_ext and act_kind not in ALL_ACTIVATIONS:
+        return None
+    if is_standard_clamped:
+        act_kind = "swiglu"
     if act_kind in _ELEMENTWISE_ACTIVATIONS:
         if up_n != down_k or up_n < 2 or up_n % 2 != 0:
             return None
@@ -483,11 +511,27 @@ def try_lower_fused_frame(
             f"not '{type(raw_level).__name__}'"
         )
     fused_lvl = int(raw_level)
-    fused_lvl = (
-        FUSED_MC2_SHARED_MODE
-        if (fused_lvl >= FUSED_MC2_SHARED_MODE and not allow_int8_arch22)
-        else FUSED_MC2_ROUTED_MODE
-    )
+    if allow_int8_arch22:
+        fused_lvl = (_FUSED_MC2_MODE_DISPATCH if bf16_eligible else
+                     max(_FUSED_MC2_MODE_DISPATCH, fused_lvl))
+    elif fused_lvl not in {FUSED_MC2_ROUTED_MODE, FUSED_MC2_SHARED_MODE}:
+        return None
+    transport = dispatch.execution.transport
+    dispatch_spec = transport.value.moe_dispatch if transport.present else EMPTY_SLOT
+    if (dispatch_spec.present and dispatch_spec.value.has_lora) or (
+        runtime is not None and bool(declared_field(runtime.metadata, "lora").value_or(False))
+    ):
+        return None
+    if fused_lvl == _FUSED_MC2_MODE_DISPATCH:
+        if not 1 < ep <= _DISPATCH_FFN_MAX_EP or not (bf16_eligible or int8_eligible):
+            return None
+    elif not 1 < ep <= _MEGAMOE_MAX_EP or (
+        runtime is not None and _MEGAMOE_PROVIDER not in runtime.environment_declaration.installed_providers
+    ):
+        return None
+    weight_dtype = up_quant.weight_format.text_or("")
+    if allow_int8_arch22 and not weight_dtype:
+        raise ModelingError(f"fused_mc2_weight_dtype_required:{prefix}")
     w13_b = up_quant.packed_weight_bytes.value_or(0) or max(0.0, e_up.mte2_bytes - received_assignments * width)
     w2_b = down_quant.packed_weight_bytes.value_or(0) or max(0.0, e_down.mte2_bytes - received_assignments * down_k)
     sh_ops = [item for item in ops if item.op_id.startswith(prefix + ".shared.")]
@@ -499,6 +543,10 @@ def try_lower_fused_frame(
         mxfp_eligible
         and _matrix_mxfp_eligible(sh_up_quant)
         and _matrix_mxfp_eligible(sh_down_quant)
+    ) or (
+        int8_eligible
+        and all(quant.weight_format.text_or("") == "int8" and _matrix_int8_eligible(quant)
+                for quant in (up_quant, down_quant, sh_up_quant, sh_down_quant))
     )
     has_latent_moe = (by_id.get(prefix + ".latent_down") is not None or by_id.get(prefix + ".latent_up") is not None)
     fuse_shared, sh_inter = (
@@ -507,9 +555,13 @@ def try_lower_fused_frame(
             unpack_id=unpack.op_id, tokens=int(tokens), width=int(width),
             act_kind=act_kind, shared_precision_compatible=shared_precision_compatible,
         )
-        if (fused_lvl == FUSED_MC2_SHARED_MODE and not has_latent_moe)
+        if (fused_lvl == FUSED_MC2_SHARED_MODE and not has_latent_moe
+            and isinstance(algebra, NormPointwiseSemantics)
+            and any(item.semantics.present and isinstance(item.semantics.value, NormPointwiseSemantics)
+                    and item.semantics.value.activation == algebra.activation for item in sh_ops))
         else (False, 0)
     )
+    fuse_shared = fuse_shared and sh_inter == moe_inter
     sh_w13 = sh_up_quant.packed_weight_bytes.value_or(0) if fuse_shared else 0.0
     sh_w2 = sh_down_quant.packed_weight_bytes.value_or(0) if fuse_shared else 0.0
     removed_ids = {
@@ -538,7 +590,6 @@ def try_lower_fused_frame(
     forward, reverse = dispatch.sharding, combine.sharding
     group_axis = forward.group_axis if forward.group_axis.present else reverse.group_axis
     source_stage = forward.source_stage if forward.source_stage.present else reverse.source_stage
-    transport = dispatch.execution.transport
     peer_volume_basis = transport.value.peer_volume_basis.text_or("") if transport.present else ""
 
     gmm1_dt = _payload_dtype(up_quant)
@@ -559,18 +610,24 @@ def try_lower_fused_frame(
         combine_peer_traffic=reverse.peer_traffic,
         source_stage=source_stage.value if source_stage.present else None,
         peer_volume_basis=peer_volume_basis or None,
-        shared_inter=sh_inter, shared_w13_bytes=sh_w13, shared_w2_bytes=sh_w2,
+        shared_inter=sh_inter if fuse_shared else 0, shared_w13_bytes=sh_w13, shared_w2_bytes=sh_w2,
         shared_compute_dtype=(_payload_dtype(sh_up_quant) if fuse_shared else None),
         shared_gmm2_compute_dtype=(_payload_dtype(sh_down_quant) if fuse_shared else None),
         allow_abi_extension=allow_ext, semantics=e_act.semantics, routing=e_up.execution.moe.routing_realization,
     )
+    if allow_int8_arch22:
+        effective = fused_lvl if fuse_shared or fused_lvl == _FUSED_MC2_MODE_DISPATCH else FUSED_MC2_ROUTED_MODE
+        mega_op = _bind_arch22_fused_mc2_op(mega_op, effective, weight_dtype, experts=experts, ep=ep)
+    else:
+        moe = mega_op.execution.moe
+        mega_op = mega_op.with_execution(replace(
+            mega_op.execution, moe=replace(moe, fused_mc2_level=moe.megamoe_geometry.value.base.effective_enable_fused_mc2),
+        ))
     return _attach_absorbed_structure_groups(ops, removed_ids, target_id, mega_op)
 
 DISPATCH_FFN_COMBINE_ENTRY = "torch_npu.npu_moe_distribute_dispatch_ffn_combine"
 MEGAMOE_ABI = cann_symbols.MegaMoe
 MEGAMOE_ENTRY = "cann_ops_transformer.ops.mega_moe"
-_FUSED_MC2_MODE_DISPATCH = 1
-_FUSED_MC2_MODE_MEGAMOE = 2
 _DISPATCH_FFN_SOURCE = SourceRef(
     repository="vllm-project/vllm-ascend",
     revision="405617bae227fe5b097ff163efaa60bb7f22c698",
@@ -581,12 +638,12 @@ _DISPATCH_FFN_SOURCE = SourceRef(
 
 def _fused_mc2_identity(weight_dtype: str, fused_level: int) -> tuple[str, str, str]:
     level = int(fused_level or _FUSED_MC2_MODE_DISPATCH)
-    if level > _FUSED_MC2_MODE_MEGAMOE:
-        raise ModelingError("arch22_fused_mc2_mode3_requires_arch35")
+    if level == FUSED_MC2_SHARED_MODE and weight_dtype.strip().lower() != "int8":
+        raise ModelingError("arch22_megamoe_shared_requires_int8")
     w_fmt = str(weight_dtype).strip().lower()
     if w_fmt in {"bf16", "bfloat16"}:
         return "dispatch_ffn_combine", DISPATCH_FFN_COMBINE_ENTRY, DISPATCH_FFN_COMBINE_BF16
-    if level == _FUSED_MC2_MODE_MEGAMOE:
+    if level in {FUSED_MC2_ROUTED_MODE, FUSED_MC2_SHARED_MODE}:
         return MEGAMOE_ABI, MEGAMOE_ENTRY, MEGAMOE_ABI
     is_w4 = w_fmt in _INT4_WEIGHT_FORMATS
     public_name = "dispatch_ffn_combine_w4_a8" if is_w4 else "dispatch_ffn_combine"
@@ -605,103 +662,88 @@ def fused_mc2_native_binding(weight_dtype: str = "int8", *, fused_level: int = _
     }
 
 
-def _rebind_fused_mc2_op(
-    ops: Sequence[OpSpec], fused_level: int, weight_dtype: str, *, experts: int = 0, ep: int = 1,
-) -> list[OpSpec]:
-    """Project Arch22 (A3) fused MoE native binding onto the lowered fused MC2 op."""
+def _bind_arch22_fused_mc2_op(
+    item: OpSpec, fused_level: int, weight_dtype: str, *, experts: int, ep: int,
+) -> OpSpec:
+    """Bind the admitted Arch22 identity on the new frame before replacing its members."""
     public_name, entry, symbol = _fused_mc2_identity(weight_dtype, fused_level)
     bf16 = symbol == DISPATCH_FFN_COMBINE_BF16
-    native_source = DeclarationSource(
+    native_source = CANN_MEGAMOE_SOURCE if fused_level >= FUSED_MC2_ROUTED_MODE else DeclarationSource(
         name=public_name, repository=_DISPATCH_FFN_SOURCE.repository,
         path=_DISPATCH_FFN_SOURCE.relative_path, revision=_DISPATCH_FFN_SOURCE.revision,
         sha256=_DISPATCH_FFN_SOURCE.source_sha256,
     )
     is_w4 = str(weight_dtype).strip().lower() in _INT4_WEIGHT_FORMATS
     local_experts = max(1, int(experts) // max(1, int(ep))) if int(experts or 0) > 0 else 1
-    rebuilt = []
-    for item in ops:
-        if item.recipe != "megamoe_arch35":
-            rebuilt.append(item)
-            continue
-        moe = item.execution.moe
-        if not moe.megamoe_geometry.present:
-            raise ModelingError("fused_mc2_requires_megamoe_geometry")
-        geo = moe.megamoe_geometry.value
-        raw_group_rows = item.sharding.group_rows
-        routed_float = max(0.0, geo.routed_rows)
-        if raw_group_rows:
-            group_rows = tuple(max(0, int(round(x))) for x in raw_group_rows)
-            routed_int = sum(group_rows)
-        elif routed_float > 0.0:
-            routed_int = max(1, int(round(routed_float)))
-            q_rows, rem_rows = divmod(routed_int, local_experts)
-            group_rows = tuple(q_rows + (1 if idx < rem_rows else 0) for idx in range(local_experts))
-        else:
-            routed_int = 0
-            group_rows = (0,) * local_experts
-        act = item.execution.pointwise.activation.value_or("swiglu").lower()
-        inter_raw = geo.intermediate
-        op_flops = item.flops
+    moe = item.execution.moe
+    geo = moe.megamoe_geometry.value
+    routed_float = max(0.0, geo.routed_rows)
+    routed_int = max(1, round(routed_float)) if routed_float > 0.0 else 0
+    q_rows, rem_rows = divmod(routed_int, local_experts)
+    group_rows = tuple(q_rows + (1 if idx < rem_rows else 0) for idx in range(local_experts))
+    act = item.execution.pointwise.activation.value_or("swiglu").lower()
+    inter_raw = geo.intermediate
+    op_vector_ops = float(item.vector_ops)
+    g1_msd, g2_msd = geo.gmm1_msd_w4a8, geo.gmm2_msd_w4a8
+    newly_enabled_w4 = is_w4 and not (g1_msd or g2_msd)
+    if newly_enabled_w4:
+        g1_msd = g2_msd = True
+    hidden_dim = geo.base.width.value_or(0)
+    gmm2_in_dim = _gmm2_in_dim(inter_raw, act) if inter_raw > 0 else 0
+    up_cols = gmm2_in_dim if act in _ELEMENTWISE_ACTIVATIONS else 2 * inter_raw
+    routed_dtype = DTypeCode.BF16 if bf16 else DTypeCode.INT8
+    up_work = 2.0 * routed_int * hidden_dim * up_cols
+    down_work = 2.0 * routed_int * hidden_dim * gmm2_in_dim
+    if fused_level == _FUSED_MC2_MODE_DISPATCH:
+        matrix_flops = tuple(
+            DTypeFlops(DTypeCode(dtype), amount) for dtype, amount in _merge_matrix_flops_entries(
+                (DTypeCode.INT4 if g1_msd else routed_dtype, up_work * (1 + g1_msd)),
+                (DTypeCode.INT4 if g2_msd else routed_dtype, down_work * (1 + g2_msd)),
+            ).items()
+        )
+        logical = up_work + down_work
+    else:
         matrix_flops = item.matrix_flops_typed
-        op_vector_ops = float(item.vector_ops)
-        g1_msd = geo.gmm1_msd_w4a8
-        g2_msd = geo.gmm2_msd_w4a8
-        newly_enabled_w4 = is_w4 and not (g1_msd or g2_msd)
         logical = item.execution.token_work.logical_flops.value_or(item.flops)
+    if g1_msd or g2_msd:
+        op_vector_ops += routed_float * MSD_INT4_PASSES * (
+            (hidden_dim if g1_msd else 0) + (gmm2_in_dim if g2_msd else 0)
+        )
         if newly_enabled_w4:
-            g1_msd = g2_msd = True
-            op_flops = logical * MSD_INT4_PASSES
-            matrix_flops = (DTypeFlops(DTypeCode.INT4, op_flops),)
-        hidden_dim = geo.width.value_or(0)
-        gmm2_in_dim = (
-            _gmm2_in_dim(inter_raw, act) if inter_raw > 0 else 0
-        )
-        if g1_msd or g2_msd:
-            split_ops = (
-                (routed_float * hidden_dim * MSD_INT4_PASSES if g1_msd else 0.0)
-                + (routed_float * gmm2_in_dim * MSD_INT4_PASSES if g2_msd else 0.0)
-            )
-            merge_added = (
-                (
-                    routed_float * (MSD_INT4_PASSES * inter_raw) * MSD_MERGE_OPS_PER_ELEM
-                    + routed_float * hidden_dim * MSD_MERGE_OPS_PER_ELEM
-                )
-                if newly_enabled_w4 else 0.0
-            )
-            op_vector_ops += split_ops + merge_added
-        geometry = replace(
-            geo, routed_rows=float(routed_int), physical_rows=Slot.of(routed_int),
-            intermediate=_gmm2_in_dim(inter_raw, act) if act in _ELEMENTWISE_ACTIVATIONS else inter_raw,
-            dispatch_link_bytes=max(0.0, geo.dispatch_link_bytes), combine_link_bytes=max(0.0, geo.combine_link_bytes),
-            gmm1_msd_w4a8=g1_msd, gmm2_msd_w4a8=g2_msd,
-        )
-        lowering = replace(
-            item.execution.lowering, native_kind=Slot.of(SymbolName(public_name)),
-            aclnn_symbol=Slot.of(SymbolName(symbol)), native_source=Slot.of(native_source),
-            native_call=Slot.of(NativeCallDeclaration(
-                abi_id=Slot.of(symbol) if bf16 else EMPTY_SLOT,
-                caller=Slot.of(entry), source=Slot.of(native_source), native_kinds=(public_name,),
-            )),
-        )
-        quant = replace(
-            item.quant, dtype_a=Slot.of(DTypeCode.BF16), dtype_b=Slot.of(DTypeCode.BF16),
-            compute_dtype=Slot.of(DTypeCode.BF16), weight_format=Slot.of("bf16"),
-        ) if bf16 else replace(
-            item.quant, input_format=Slot.of("int8"), dtype_a=Slot.of(DTypeCode.INT8),
-            dtype_b=Slot.of(DTypeCode.INT4 if g1_msd and g2_msd else DTypeCode.INT8),
-            compute_format=Slot.of(op_enums.parse_numeric_format("w4a8" if g1_msd and g2_msd else "int8")),
-        )
-        rebuilt.append(replace(
-            item, recipe="mega_moe", flops=op_flops, matrix_flops_typed=matrix_flops,
-            vector_ops=op_vector_ops, quant=quant,
-            ports=item.ports if bf16 else replace(item.ports, layout_b=Slot.of("FRACTAL_NZ")),
-            sharding=replace(item.sharding, group_rows=group_rows),
-            execution=replace(
-                item.execution, lowering=lowering,
-                moe=replace(moe, fused_mc2_level=Slot.of(_FUSED_MC2_MODE_DISPATCH if bf16 else fused_level),
-                            megamoe_geometry=Slot.of(geometry)),
-                token_work=replace(item.execution.token_work, expected_rows=Slot.of(routed_float),
-                                   logical_flops=Slot.of(logical) if newly_enabled_w4 else item.execution.token_work.logical_flops),
-            ),
-        ))
-    return rebuilt
+            op_vector_ops += routed_float * (MSD_INT4_PASSES * inter_raw + hidden_dim) * MSD_MERGE_OPS_PER_ELEM
+    geometry = replace(
+        geo,
+        base=replace(geo.base, effective_enable_fused_mc2=Slot.of(fused_level), physical_rows=Slot.of(routed_int)),
+        routed_rows=float(routed_int),
+        intermediate=gmm2_in_dim if act in _ELEMENTWISE_ACTIVATIONS else inter_raw,
+        gmm1_msd_w4a8=g1_msd, gmm2_msd_w4a8=g2_msd,
+    )
+    lowering = replace(
+        item.execution.lowering, native_kind=Slot.of(SymbolName(public_name)),
+        aclnn_symbol=Slot.of(SymbolName(symbol)), native_source=Slot.of(native_source),
+        native_call=Slot.of(NativeCallDeclaration(
+            abi_id=Slot.of(symbol) if bf16 else EMPTY_SLOT,
+            caller=Slot.of(entry), source=Slot.of(native_source), native_kinds=(public_name,),
+        )),
+    )
+    quant = replace(
+        item.quant, dtype_a=Slot.of(DTypeCode.BF16), dtype_b=Slot.of(DTypeCode.BF16),
+        compute_dtype=Slot.of(DTypeCode.BF16), weight_format=Slot.of("bf16"),
+    ) if bf16 else replace(
+        item.quant, input_format=Slot.of("int8"), dtype_a=Slot.of(DTypeCode.INT8),
+        dtype_b=Slot.of(DTypeCode.INT4 if is_w4 else DTypeCode.INT8),
+        compute_format=Slot.of(op_enums.parse_numeric_format("int4" if g1_msd and g2_msd else "int8")),
+        linear_method=Slot.of("w4a8") if is_w4 else item.quant.linear_method,
+    )
+    return replace(
+        item, recipe="mega_moe", flops=sum(term.flops for term in matrix_flops), matrix_flops_typed=matrix_flops,
+        vector_ops=op_vector_ops, quant=quant,
+        ports=item.ports if bf16 else replace(item.ports, layout_b=Slot.of("FRACTAL_NZ")),
+        sharding=replace(item.sharding, group_rows=group_rows),
+        execution=replace(
+            item.execution, lowering=lowering,
+            moe=replace(moe, fused_mc2_level=Slot.of(fused_level), megamoe_geometry=Slot.of(geometry)),
+            token_work=replace(item.execution.token_work, expected_rows=Slot.of(float(routed_int)),
+                               logical_flops=Slot.of(logical)),
+        ),
+    )

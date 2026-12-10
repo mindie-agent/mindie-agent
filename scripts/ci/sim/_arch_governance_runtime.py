@@ -1945,6 +1945,7 @@ def verify_ag006_ownership(root: Path | None = None) -> tuple[Violation, ...]:
 
 
 def _check_shipped_case(root: Path, registry: DefaultLeafFamilyRegistry) -> list[Violation]:
+    from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
     from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver
     from mindie_agent.sim.hub.evaluator import leaf_occurrence
     from mindie_agent.sim.hub.spine import CanonicalOriginSpine
@@ -1958,7 +1959,10 @@ def _check_shipped_case(root: Path, registry: DefaultLeafFamilyRegistry) -> list
     resolver = Slot.of(DefaultAbiCapabilityResolver())
     violations = []
     for phase in ("prefill", "decode"):
-        request = StepRequest(phase, tokens=1, context=1024, sequences=1, scope="model")
+        request = StepRequest(
+            phase, tokens=1, context=1024, sequences=1, scope="model",
+            admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
+        )
         try:
             environment = spine.resolve_environment(request)
             invocation = spine.resolve_invocation(request, environment=environment)
@@ -2023,14 +2027,15 @@ def _gdn_decode_probe(registry: DefaultLeafFamilyRegistry):
     nodes = {node.op_id: node for node in logical_nodes(ops, "decode", environment.checkpoint_quant.cache_state_abi)}
     kernels = []
     for op in ops:
-        if op.recipe not in {GATING, CONV, GDN_RECURRENT_RECIPE}:
+        if op.recipe not in {CONV, GDN_RECURRENT_RECIPE}:
             continue
         node = nodes[op.op_id]
         abi = _resolve_probe_abi(environment, node, op.layout)
         spec = _kernel_spec(op, graph, abi, _produced(op, by_id), Slot.of(spine.case),
                             feature_plan=Slot.of(environment.feature_plan))
         kernels.append((op.recipe, _probe_occurrence(op, spec, abi)))
-    return spine, environment, tuple(kernels)
+    external = tuple(op.recipe for op in ops if op.recipe in {GATING, "decode_q_l2norm", "decode_k_l2norm"})
+    return spine, environment, tuple(kernels), external
 
 
 def _resolve_probe_abi(environment: ResolvedStepEnvironment, node, layout):
@@ -2071,14 +2076,12 @@ def _verify_live_dispatch(registry: DefaultLeafFamilyRegistry) -> list[Violation
     from mindie_agent.sim.ir.leaf_program import LeafExecutionProgram
     from mindie_agent.sim.prediction.frontend.recurrent_linear_geometry import (
         CONV,
-        GATING,
         GDN_RECURRENT_RECIPE,
     )
     from mindie_agent.sim.prediction.frontend.sparse_builders import BF16_V2_RECIPE
 
-    spine, environment, kernels = _gdn_decode_probe(registry)
+    spine, environment, kernels, external = _gdn_decode_probe(registry)
     expected = {
-        GATING: ("vector", "fused_gdn_gating_kernel"),
         CONV: ("causal_conv", CONV),
         GDN_RECURRENT_RECIPE: ("linear_attention", "ascend_gdn_decode"),
         BF16_V2_RECIPE: ("sparse_indexer", "aclnnLightningIndexer"),
@@ -2086,6 +2089,11 @@ def _verify_live_dispatch(registry: DefaultLeafFamilyRegistry) -> list[Violation
     indexer = _indexer_occurrence(environment, 1, 1024)
     probes = (*kernels, (BF16_V2_RECIPE, indexer))
     violations = []
+    if external:
+        violations.append(Violation(
+            "AG006", _SPINE_PATH, 1, "AG006:dispatch:gdn_decode_preprocess",
+            f"fused GDN decode must internalize Q/K normalization and gating; observed {external}",
+        ))
     for recipe_id, (family, implementation) in expected.items():
         matches = tuple(op for recipe, op in probes if recipe == recipe_id)
         if len(matches) != 1:
@@ -2097,6 +2105,16 @@ def _verify_live_dispatch(registry: DefaultLeafFamilyRegistry) -> list[Violation
         op, = matches
         abi = op.validate_executable_abi()
         program, modules = _observe_leaf_program(spine, op, environment.hardware)
+        spec = op.spec
+        if recipe_id == GDN_RECURRENT_RECIPE and (
+            spec.kind != "recurrent" or spec.variant != "gdn_decode"
+            or not (spec.fused_qk_l2norm_ops and spec.fused_gdn_gate_ops)
+            or program.total_work.total_aiv_ops < op.declared_work.total_aiv_ops
+        ):
+            violations.append(Violation(
+                "AG006", _SPINE_PATH, 1, "AG006:dispatch:gdn_decode_fusion",
+                "fused GDN decode must account for Q/K normalization and gate work",
+            ))
         if (
             abi.abi_available is not True or type(program) is not LeafExecutionProgram
             or (program.family, program.implementation_id) != (family, implementation)
@@ -2241,7 +2259,7 @@ def verify_ag011_engine_reachability() -> tuple[Violation, ...]:
                 f"registered leaf {family!r} ({module}) failed import: {exc}",
             ))
     try:
-        spine, environment, kernels = _gdn_decode_probe(registry)
+        spine, environment, kernels, _ = _gdn_decode_probe(registry)
         op, = (op for recipe, op in kernels if recipe == GDN_RECURRENT_RECIPE)
         abi = op.validate_executable_abi()
         lowered = spine.lower_kernel(op, environment.hardware)

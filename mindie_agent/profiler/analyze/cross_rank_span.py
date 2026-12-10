@@ -25,19 +25,20 @@ import re
 import statistics
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
-from mindie_agent.core.ascend_communication import (
-    collective_kind,
-    is_launch_child,
-    vendor_operation,
-)
+from mindie_agent.core.ascend_communication import collective_kind
 from mindie_agent.profiler.sources.capture_bundle import capture_root
+from mindie_agent.profiler.sources.comm_normalize import (
+    collective_call_identity,
+    decompose_cross_rank_entry_skew,
+)
 from mindie_agent.profiler.sources.events import Event, Observation
 
 from .accounting import subtract_length, union_length
-from .classify import ALL_BLOCKS
+from .classify import ALL_BLOCKS, collective_event_binding, event_comm_role
 from .cross_rank_clock import (
     _block_ms,
     _block_share,
@@ -66,13 +67,15 @@ def rank_summaries(observations: Sequence[Observation]) -> list[dict]:
         group = by_rank[rank_id]
         usable = [obs for obs in group if obs.accounting.available]
         rank_index = next((obs.rank_index for obs in group if obs.rank_index is not None), None)
-        comparison_complete = bool(projections is not None) and all(
+        comparison_complete = projections is not None and all(
             projections[id(obs)].get("complete", False) for obs in usable
         )
         comparison_unmapped = sum(
             projections[id(obs)].get("unmapped_event_count", 0)
             for obs in usable
         ) if projections is not None else 0
+        event_counts = [obs.accounting.event_count for obs in group]
+        comm_counts = [obs.accounting.comm_event_count for obs in group]
         row = {
             "rank": rank_index if rank_index is not None else rank_id,
             "rank_id": rank_id,
@@ -81,8 +84,8 @@ def rank_summaries(observations: Sequence[Observation]) -> list[dict]:
             "observations_with_data": len(usable),
             "empty_windows": len(group) - len(usable),
             "steps": sorted({obs.window.step for obs in group if obs.window.step is not None}),
-            "event_count": sum(obs.accounting.event_count for obs in group),
-            "comm_event_count": sum(obs.accounting.comm_event_count for obs in group),
+            "event_count": None if None in event_counts else sum(count for count in event_counts if count is not None),
+            "comm_event_count": None if None in comm_counts else sum(count for count in comm_counts if count is not None),
             "clipped_event_count": sum(obs.accounting.clipped_event_count for obs in group),
             "clock_domains": sorted({event.clock.domain for obs in group for event in obs.events}),
             "clock_reference_domains": sorted(
@@ -155,19 +158,6 @@ def slowest_rank(summaries: Sequence[dict]) -> dict | None:
         ),
     }
 
-def _observed_collective_identity(event: Event, *, explicit_rank: bool) -> tuple[str | None, str] | None:
-    operation = vendor_operation(event.name)
-    communicator = event.name.partition("@")[2] or event.locator.get("group_name")
-    group = communicator if isinstance(communicator, str) and communicator else None
-    if operation and (group or explicit_rank):
-        return group, operation
-    if explicit_rank and (event.is_comm or event.block == "Comm") and not is_launch_child(event.name, core=event.core):
-        kind = collective_kind(event.op_type) or collective_kind(event.name)
-        if kind:
-            return group, kind
-    return None
-
-
 def _extract_collective_groups_from_observations(
     observations: Sequence[Observation],
 ) -> list[dict[str, Any]]:
@@ -180,8 +170,6 @@ def _extract_collective_groups_from_observations(
             continue
         match = re.search(r"(?:^|~)(?:dp_?(\d+))[_~]", obs.rank_id)
         if match is not None:
-            if reference is None:
-                continue
             replica = int(match[1])
         elif re.fullmatch(r"rank_\d+", obs.rank_id) and obs.rank_index is not None:
             replica = None
@@ -189,16 +177,22 @@ def _extract_collective_groups_from_observations(
             continue
         root = capture_root(Path(obs.source.path))
         for event in obs.events:
-            identity = _observed_collective_identity(event, explicit_rank=replica is None)
-            if identity is not None:
+            if not event.complete_in(obs.window.start_ns, obs.window.end_ns) or event_comm_role(event) != "physical_comm":
+                continue
+            name, communicator, sequence = collective_event_binding(event)
+            kind = collective_kind(name) or collective_kind(event.op_type)
+            if kind and (identity := collective_call_identity(name, kind, communicator, sequence)) is not None:
                 key = (root, replica, obs.window.step, obs.window.label, identity)
                 by_call[key].append((obs, event))
 
     groups = []
-    for (_, replica, step, label, (communicator, name)), rows in by_call.items():
+    for (_, replica, step, label, (kind, communicator, _, _)), rows in by_call.items():
         if len(rows) < 2 or len({obs.rank_id for obs, _ in rows}) != len(rows):
             continue
         participants = []
+        declared_sizes = {
+            size for _, event in rows if type(size := event.locator.get("rank_size")) is int and size > 0
+        }
         for obs, event in rows:
             projection = _preceding_projection(obs, reference)
             compare_time = projection is not None and projection["preceding_available"]
@@ -206,7 +200,7 @@ def _extract_collective_groups_from_observations(
             local_gap = max(0, event.start_ns - obs.window.start_ns - local_compute)
             # Preserve legacy local values while the time domain gates cross-rank attribution.
             preceding_compute, preceding_gap = local_compute, local_gap
-            if compare_time:
+            if projection is not None and compare_time:
                 mapped = projection["mapped_by_id"]
                 start = mapped[id(event)].start_ns
                 window_start = projection["window"].start_ns
@@ -222,8 +216,10 @@ def _extract_collective_groups_from_observations(
             })
         groups.append({
             "step": step, "window_label": label, "replica": replica,
-            "communicator": communicator, "vendor_operation": name,
-            "collective_op": collective_kind(name), "ranks": participants,
+            "communicator": communicator, "vendor_operation": collective_event_binding(rows[0][1])[0],
+            "collective_op": kind, "ranks": participants,
+            "rank_size": max(declared_sizes) if len(declared_sizes) == 1 else None,
+            "rank_size_conflict": len(declared_sizes) > 1,
         })
     return groups
 
@@ -231,7 +227,7 @@ def _extract_collective_groups_from_observations(
 def _preceding_compute(events: Iterable[Event], window_start: int, call_start: int) -> int:
     return union_length([
         (max(event.start_ns, window_start), min(event.end_ns, call_start))
-        for event in events if not event.is_comm
+        for event in events if not event.is_comm and event_comm_role(event) != "hccl_aicpu_schedule_shadow"
     ])
 
 
@@ -244,10 +240,12 @@ def local_communication_windows(observations: Sequence[Observation]) -> dict[str
         comm, compute, waits = [], [], []
         for event in obs.events:
             interval = (max(event.start_ns, obs.window.start_ns), min(event.end_ns, obs.window.end_ns))
-            child = is_launch_child(event.name, core=event.core)
-            if event.is_comm or child or collective_kind(event.name):
+            role = event_comm_role(event)
+            if role == "hccl_aicpu_schedule_shadow":
+                continue
+            if role == "physical_comm" or event.is_comm:
                 comm.append(interval)
-                if event.wait_ns is not None and not child:
+                if event.wait_ns is not None:
                     waits.append(event.wait_ns)
             else:
                 compute.append(interval)
@@ -260,6 +258,53 @@ def local_communication_windows(observations: Sequence[Observation]) -> dict[str
             "wait_ns_sum": sum(waits) if waits else None,
         })
     return dict(by_rank)
+
+
+def peer_entry_skew(durations_us: Mapping[str, float]) -> dict:
+    """Decompose a matched call using the fastest observed participant."""
+    durations = tuple(durations_us.values())
+    if len(durations) < 2 or any(not isfinite(value) or value <= 0 for value in durations):
+        return {
+            "wire_est_us": None, "entry_skew_us": None, "entry_skew_us_by_rank": None,
+            "entry_skew_unavailable_reason": "insufficient_per_call_peer_durations",
+        }
+    decomposed = {
+        rank: decompose_cross_rank_entry_skew(duration, durations)
+        for rank, duration in durations_us.items()
+    }
+    return {
+        "wire_est_us": next(iter(decomposed.values()))[0],
+        "entry_skew_us": max(skew for _, skew in decomposed.values()),
+        "entry_skew_us_by_rank": {rank: skew for rank, (_, skew) in decomposed.items()},
+        "entry_skew_unavailable_reason": None,
+    }
+
+
+def collective_entry_skew(group: Mapping[str, object]) -> dict:
+    ranks = group.get("ranks")
+    durations_us: dict[str, float] = {}
+    if isinstance(ranks, Sequence):
+        for row in ranks:
+            if not isinstance(row, Mapping):
+                return peer_entry_skew({})
+            rank_id = row.get("rank_id")
+            rank_index = row.get("rank")
+            if rank_id is None and rank_index is None:
+                return peer_entry_skew({})
+            rank = str(rank_id) if rank_id is not None else f"rank_{rank_index}"
+            start = _to_ns(row, "start_ns", "start_us", "start_ms")
+            end = _to_ns(row, "end_ns", "end_us", "end_ms")
+            duration = (
+                end - start if start is not None and end is not None
+                else _to_ns(row, "duration_ns", "duration_us", "duration_ms")
+            )
+            if rank in durations_us or duration is None:
+                return peer_entry_skew({})
+            durations_us[rank] = duration / 1000.0
+    size = group.get("rank_size")
+    if group.get("rank_size_conflict") or (type(size) is int and size > 0 and size != len(durations_us)):
+        return peer_entry_skew({})
+    return peer_entry_skew(durations_us)
 
 
 def _empty_straggler_result() -> dict[str, Any]:

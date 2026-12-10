@@ -12,22 +12,43 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from math import ceil
+from math import ceil, prod
 from typing import TYPE_CHECKING, Protocol
 
 from mindie_agent.sim.catalog.cache_format import CacheFormat, _lookup_region_decl, cache_format
+from mindie_agent.sim.catalog.ops import cache_store_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode
-from mindie_agent.sim.ir.op_contracts import CacheRepresentation
+from mindie_agent.sim.ir.bindings import DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.op_contracts import (
+    CacheRepresentation,
+    ControlEdgeRecord,
+    KvPortGeometry,
+    OpPortContract,
+    OpQuantContract,
+    PortBindingRecord,
+)
+from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry
+from mindie_agent.sim.ir.op_execution_contracts import (
+    OpAttentionContract,
+    OpExecutionContract,
+    OpMemoryContract,
+)
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
+    from mindie_agent.sim.prediction.lowering import BuilderCoordinates
     from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
     from mindie_agent.sim.schema.model_types import QuantSpec
     from mindie_agent.sim.schema.operators import OpSpec
+
+    class _IndexStoreBuilder(Protocol):
+        prefix: str
+        common: BuilderCoordinates
+
+        def add(self, op: OpSpec, /) -> str: ...
 
 
     class _IndexBuilder(Protocol):
@@ -67,9 +88,40 @@ def _plan_format(quant: QuantSpec | None, width: int) -> CacheFormat:
     if not dtype:
         raise ModelingError("indexer_plan_dtype_required")
     scale = str((quant.index_scale_dtype if quant is not None else "") or "none").strip().lower()
-    if scale in {"", "none"}:
+    if dtype in {"bf16", "fp16", "fp32"} or scale in {"", "none"}:
         return CacheFormat(dtype)
     return CacheFormat(dtype, int(width), scale)
+
+
+def index_plane_store(
+    builder: _IndexStoreBuilder, *, name: str, payload: TensorGeometry,
+    cache: CacheRepresentation, kind: op_enums.CacheKind, control: str = "",
+) -> str:
+    rows, *row_shape = payload.shape.value
+    physical_width = prod(row_shape) // cache.packed_elements.value_or(1)
+    slot_dtype = DTypeCode("int64")
+    slot_bytes = rows * dtype_bytes(slot_dtype.value)
+    source = payload.producer.value.value
+    dtype = payload.dtype.value
+    row_bytes = physical_width * dtype_bytes(dtype.value)
+    op = cache_store_op(
+        op_id=f"{builder.prefix}.{name}", deps=(source, control) if control else (source,), recipe=name,
+        kind=kind, rows=rows, row_bytes=row_bytes, dtype=dtype.value, **builder.common,
+        quant_contract=OpQuantContract(slot_dtype=Slot.of(slot_dtype)),
+        ports=OpPortContract(
+            tensor_inputs=(payload,),
+            tensor_outputs=(TensorGeometry(PortName("output"), Slot.of(dtype), Slot.of((rows, physical_width))),),
+            input_bindings=Slot.of((PortBindingRecord(NodeId(source), payload.producer_port.value),)),
+            kv_ports=(KvPortGeometry(PortName("key"), 1, physical_width, dtype),),
+            control_edges=Slot.of((ControlEdgeRecord(NodeId(control)),)) if control else EMPTY_SLOT,
+        ),
+        execution=OpExecutionContract(
+            attention=OpAttentionContract(kv_plane_count=Slot.of(1), valid_store_rows=Slot.of(rows),
+                                          kv_layout=Slot.of("ND"), packed_cache=Slot.of(cache)),
+            memory=OpMemoryContract(cache_row_bytes=Slot.of(row_bytes), slot_table_bytes=Slot.of(slot_bytes)),
+        ),
+    )
+    return builder.add(replace(op, mte2_bytes=op.mte2_bytes + slot_bytes, hbm_bytes=op.hbm_bytes + slot_bytes))
 
 
 def index_representation(
@@ -105,7 +157,12 @@ def index_representation(
         # query/key representation; cache_format's kv fallback is not storage.
         fmt = _plan_format(quant, width)
     producer = next((op for op in reversed(b.ops) if op.op_id == value), None)
-    input_dtype = (producer.quant.output_format.text_or("") if producer is not None else "") or model.activation_dtype
+    output = producer.ports.tensor_outputs[0] if producer is not None and producer.ports.tensor_outputs else None
+    input_dtype = (
+        output.dtype.text_or("") if output is not None and output.dtype.present
+        else producer.quant.output_format.text_or(producer.dtype) if producer is not None
+        else model.activation_dtype
+    )
     if (fmt.dtype == input_dtype and fmt.packed_elements == 1
             and not fmt.group_size):
         return value
@@ -126,9 +183,11 @@ def index_representation(
         if fmt.packed_elements == 2 and scale_count == FP4_SCALE_VALUES_PER_BLOCK:
             # MXFP4 indexer ABI: scales are [.., 2, 2], not [.., 32].
             native_scale_shape = (rows, 2, 2)
+    scaled = bool(fmt.group_size) or compute_dtype not in {"bf16", "fp16", "fp32"}
     quantized = b.vector(
-        name + "_quantize", (value,), elements, INDEX_QUANTIZATION_OPS_PER_VALUE,
-        family="quantize", dtype=compute_dtype, shape=Slot.of((rows, width)),
+        name + ("_quantize" if scaled else "_cast"), (value,), elements,
+        INDEX_QUANTIZATION_OPS_PER_VALUE if scaled else 1,
+        family="quantize" if scaled else "cast", dtype=compute_dtype, shape=Slot.of((rows, width)),
         read_bytes_override=Slot.of(elements * dtype_bytes(input_dtype)),
         write_bytes_override=Slot.of(rows * fmt.row_bytes(width)),
         returns=("index_scales",) if fmt.group_size else (),

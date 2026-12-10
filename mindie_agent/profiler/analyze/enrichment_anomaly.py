@@ -164,6 +164,8 @@ def _mapped_events(observation: Observation) -> tuple[list[KernelEvent], int, li
     mapped: list[KernelEvent] = []
     core_events: list[Event] = []
     for event in observation.events:
+        if event.is_hccl_aicpu_shadow:
+            continue
         clipped = event.clipped(observation.window.start_ns, observation.window.end_ns)
         if clipped is None:
             continue
@@ -488,12 +490,16 @@ def aicpu_summary(observations: Sequence[Observation]) -> dict[str, Any]:
             )
         core_exposed_ms = _duration_ms(accounting.exposed_aicpu_ns)
         core_ratio = accounting.aicpu_exposed_ratio
-        non_aicpu_count = max(0, accounting.event_count - accounting.aicpu_event_count)
         scope = _evidence_scope(observation, core_events)
         scope["time_origin_ns"] = origin_ns
         scope["float_conversion"] = "relative_ns_to_us"
-        supported = core_exposed_ms is not None and core_exposed_ms > 0
-        if supported and non_aicpu_count > 0:
+        event_count = accounting.event_count
+        supported = core_exposed_ms is not None and core_exposed_ms > 0 and event_count is not None
+        has_non_aicpu = (
+            event_count is not None
+            and event_count > accounting.aicpu_schedule_shadow_event_count + accounting.aicpu_event_count
+        )
+        if supported and has_non_aicpu:
             severity = "high" if (core_ratio or 0.0) >= 0.20 else "medium"
             findings.append(
                 _finding(
@@ -538,7 +544,7 @@ def aicpu_summary(observations: Sequence[Observation]) -> dict[str, Any]:
                     "aicpu_exposed_ratio": core_ratio,
                 },
                 "interval_assessment": assessment_payload,
-                "supported_exposure": bool(supported and non_aicpu_count > 0),
+                "supported_exposure": supported and has_non_aicpu,
             }
         )
     return {

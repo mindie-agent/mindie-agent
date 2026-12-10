@@ -32,6 +32,21 @@ from mindie_agent.profiler.bench.subgraph_runtime import OperatorExecutor
 MIB = 1024 * 1024
 
 
+def visible_live_phy_ids(*, min_count: int = 1) -> tuple[int, ...]:
+    """Return assigned physical NPU die IDs from `ASCEND_RT_VISIBLE_DEVICES`, skipping if insufficient."""
+    raw = os.environ.get(abi.VISIBLE_DEVICES_ENV, "").strip()
+    if raw:
+        dies = abi.parse_device_mask(raw)
+        if len(dies) < min_count:
+            pytest.skip(f"Requires >= {min_count} visible Ascend NPU die(s); got {dies!r}")
+        return dies
+    torch, _ = require_live_npu()
+    count = int(torch.npu.device_count())
+    if count < min_count:
+        pytest.skip(f"Requires >= {min_count} visible Ascend NPU die(s); found {count}")
+    return tuple(range(count))
+
+
 def require_live_npu() -> tuple[Any, Any]:
     """Import real `torch` and `torch_npu` and bind local device ordinal 0."""
     from mindie_agent.profiler.bench.operators_common import bootstrap_vllm_ascend_custom_op_env

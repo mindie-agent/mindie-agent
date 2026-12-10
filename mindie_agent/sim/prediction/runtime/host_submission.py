@@ -54,12 +54,13 @@ from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, runtime_checkabl
 from mindie_agent.sim.ir.affine_legalize import is_dense_bits
 from mindie_agent.sim.ir.bindings import DispatchEnvelopeSpec, PrimitiveTableBinding
 from mindie_agent.sim.ir.domain_types import SubmissionScheduleSpec
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonValue, Slot
+from mindie_agent.sim.ir.origin_receipt import ObsWallTiming
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
 from mindie_agent.sim.schema.device_input import StarsSpec
 from mindie_agent.sim.schema.json_codec import FrozenJsonValue
-from mindie_agent.sim.schema.json_wire import JsonTree
+from mindie_agent.sim.schema.json_wire import JsonTree, project_json
 from mindie_agent.sim.schema.operators import OpSpec
 from mindie_agent.sim.schema.workload import RequestView
 
@@ -154,6 +155,17 @@ def submit_runner_transfer(engine: Engine, machine: Hardware, die: Device, name:
     """Transfer through the die's DMA channel and its shared root complex."""
     demand = host_transfer_demand(machine, die, direction, byte_count)
     return engine.submit(name, demand, after=after)
+
+
+def submit_runner_state_snapshot(
+    engine: Engine, machine: Hardware, die: Device, name: str, *,
+    state_bytes: int, dma_startup_ms: float, after: Event,
+) -> Event:
+    """Record the runner event after the version's D2H copy completes."""
+    if state_bytes <= 0 or dma_startup_ms < 0:
+        raise ModelingError("runner_state_snapshot_transfer_invalid")
+    published = engine.submit(f"{name}:publish", after=(after,), latency=dma_startup_ms)
+    return submit_runner_transfer(engine, machine, die, name, "d2h", state_bytes, (published,))
 
 
 def requires_pre_replay_sync(runtime: Software, mode: str, *, draft: bool) -> bool:
@@ -258,6 +270,7 @@ class _HostSubmitTiming(TypedDict):
     replica: int
     stage: int
     start_ms: float | JsonNull
+    start_ns: int | JsonNull
 
 
 class _ScheduledIterationTiming(TypedDict):
@@ -279,6 +292,69 @@ class _ScheduledIterationTiming(TypedDict):
     declared_commit_ms: dict[str, float | JsonNull]
     fallback_commit_ms: dict[str, float | JsonNull]
     offload_release_ms: float | JsonNull
+    obs_wall: JsonObject
+
+
+def clock_ns(time_ms: float) -> int:
+    """Round an absolute engine timestamp once, before subtracting endpoints."""
+    return round(time_ms * NS_PER_MS)
+
+
+def _complete_ns(event: Event) -> int:
+    if event.time is None:
+        raise ModelingError(f"obs_wall_event_unsettled:{event.name}")
+    return clock_ns(event.time)
+
+
+@dataclass(frozen=True, slots=True)
+class DispatchInterval:
+    kind: Literal["host", "stars", "sync", "d2h"]
+    end: Event
+    after: Slot[tuple[Event, ...]] = EMPTY_SLOT
+
+    def bounds_ns(self, release_ns: int) -> tuple[int, int]:
+        stop = _complete_ns(self.end)
+        if self.after.present:
+            return max(release_ns, max(map(_complete_ns, self.after.value), default=release_ns)), stop
+        if self.end.started is None:
+            raise ModelingError(f"obs_wall_event_not_started:{self.end.name}")
+        return clock_ns(self.end.started), stop
+
+
+def settle_obs_wall(
+    start: int, forward_start: int, forward_end: int, end: int,
+    intervals: Iterable[DispatchInterval] = (),
+) -> ObsWallTiming:
+    """Attribute only the wall outside forward, in host, STARS, sync, DMA order."""
+    by_kind: dict[str, list[tuple[int, int]]] = {kind: [] for kind in ("host", "stars", "sync", "d2h")}
+    by_signal: dict[Event, list[tuple[int, int]]] = {}
+    for interval in intervals:
+        lower, upper = interval.bounds_ns(start)
+        if lower < upper:
+            if interval.kind == "sync":
+                by_signal.setdefault(interval.end, []).append((lower, upper))
+            else:
+                by_kind[interval.kind].append((lower, upper))
+    by_kind["sync"].extend(span for spans in by_signal.values() for span in _merge_ns_intervals(spans))
+    complement = ((start, forward_start), (forward_end, end))
+    claimed: list[tuple[int, int]] = []
+    exposed: list[int] = []
+    service: list[int] = []
+    for spans in by_kind.values():
+        service.append(sum(upper - lower for lower, upper in spans))
+        clipped = _merge_ns_intervals(
+            (max(lower, left), min(upper, right))
+            for lower, upper in spans for left, right in complement
+        )
+        exposed.append(_diff_ns_intervals(clipped, claimed))
+        claimed = _merge_ns_intervals((*claimed, *clipped))
+    host, stars, sync, d2h = exposed
+    host_service, stars_service, sync_service, d2h_service = service
+    return ObsWallTiming(
+        start, forward_start, forward_end, end, host, stars, sync, d2h,
+        (forward_start - start) + (end - forward_end) - sum(exposed),
+        host_service, stars_service, sync_service, d2h_service,
+    )
 
 
 @dataclass
@@ -302,6 +378,44 @@ class ScheduledIteration:
     declared_commits: Mapping[str, Event] = field(default_factory=dict)
     fallback_commits: Mapping[str, Event] = field(default_factory=dict)
     offload_release: Slot[Event] = EMPTY_SLOT
+    forward_starts: tuple[Event, ...] = ()
+    dispatch_intervals: tuple[DispatchInterval, ...] = ()
+    priced_forward: Slot[tuple[ObsWallTiming, Event]] = EMPTY_SLOT
+
+    @property
+    def s_ns(self) -> int:
+        return clock_ns(self.start_ms)
+
+    @property
+    def obs_wall(self) -> ObsWallTiming:
+        end = _complete_ns(self.completion)
+        if self.mode == "retire":
+            return settle_obs_wall(self.s_ns, end, end, end, self.dispatch_intervals)
+        if self.priced_forward.present:
+            sealed, forward = self.priced_forward.value
+            if forward.started is None:
+                raise ModelingError(f"obs_wall_event_not_started:{forward.name}")
+            settled = settle_obs_wall(
+                self.s_ns, clock_ns(forward.started), _complete_ns(forward), end, self.dispatch_intervals,
+            )
+            return replace(
+                settled,
+                host_dispatch_work_exposed_ns=settled.host_dispatch_work_exposed_ns + sealed.host_dispatch_work_exposed_ns,
+                stars_uncovered_issue_ns=sealed.stars_uncovered_issue_ns,
+                stream_sync_edges_ns=sealed.stream_sync_edges_ns,
+                d2h_barriers_ns=sealed.d2h_barriers_ns,
+                uncovered_gap_ns=settled.uncovered_gap_ns - (sealed.wall_ns - sealed.forward_ns) + sealed.uncovered_gap_ns,
+                host_dispatch_work_ns=settled.host_dispatch_work_ns + sealed.host_dispatch_work_ns,
+                stars_issue_service_ns=sealed.stars_issue_service_ns,
+                stream_sync_service_ns=sealed.stream_sync_service_ns,
+                d2h_barrier_service_ns=sealed.d2h_barrier_service_ns,
+            )
+        start = self.device_complete.started
+        forward_end = _complete_ns(self.device_complete)
+        forward_start = min(map(_complete_ns, self.forward_starts), default=(
+            clock_ns(start) if start is not None else forward_end
+        ))
+        return settle_obs_wall(self.s_ns, forward_start, forward_end, end, self.dispatch_intervals)
 
     def to_dict(self) -> _ScheduledIterationTiming:
         end_ms = self.completion.time
@@ -320,7 +434,8 @@ class ScheduledIteration:
             ),
             "implementation_selections": list(self.implementation_selections),
             "host_submits": [
-                {"replica": replica, "stage": stage, "start_ms": _wire_time(event)}
+                {"replica": replica, "stage": stage, "start_ms": _wire_time(event),
+                 "start_ns": _complete_ns(event)}
                 for replica, stage, event in self.host_submits],
             "declared_commit_ms": {
                 request: _wire_time(event) for request, event in self.declared_commits.items()},
@@ -328,6 +443,7 @@ class ScheduledIteration:
                 request: _wire_time(event) for request, event in self.fallback_commits.items()},
             "offload_release_ms": (
                 _wire_time(self.offload_release.value) if self.offload_release.present else JsonNull.NULL),
+            "obs_wall": self.obs_wall.wire_fields(project_json),
         }
 
 
@@ -817,7 +933,8 @@ class StarsDescriptorQueue:
             service = max(first_ms, interval_ms) if idle else interval_ms
             dependencies = (admitted, *previous.entries)
 
-            def publish(_event: Event) -> None:
+            def publish(event: Event) -> None:
+                issued.started = event.started
                 engine.resolve(issued)
 
             self._ready_lane_tails[index] = Slot.of(engine.submit(

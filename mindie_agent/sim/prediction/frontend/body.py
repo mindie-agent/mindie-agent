@@ -31,9 +31,10 @@ from mindie_agent.sim.catalog.projection_roles import tag_parameter_op
 from mindie_agent.sim.catalog.qwen4_exp import is_qwen4_exp_ple, lower_ple
 from mindie_agent.sim.catalog.weight_terms import vocab_parallel_rows
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import PortName
+from mindie_agent.sim.ir.bindings import NodeId, PortName
 from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
-from mindie_agent.sim.ir.op_contracts import OpPortContract, OpShardingContract
+from mindie_agent.sim.ir.feature_plan import SequenceParallelPolicy
+from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord, OpPortContract, OpShardingContract
 from mindie_agent.sim.ir.op_domain_contracts import (
     NativeSelection,
     TensorGeometry,
@@ -53,11 +54,10 @@ from mindie_agent.sim.prediction.frontend.body_spec import (
 from mindie_agent.sim.prediction.frontend.body_spec import (
     norm as _norm,
 )
-from mindie_agent.sim.prediction.frontend.collective_builders import (
-    vocab_collective,
-    vocab_local_rows,
-    vocab_pad_rows,
+from mindie_agent.sim.prediction.frontend.body_spec import (
+    pad_draft_attention_ports as _pad_draft_attention_ports,
 )
+from mindie_agent.sim.prediction.frontend.collective_builders import vocab_collective
 from mindie_agent.sim.prediction.frontend.context_parallel_builders import pcp_uniform_peer_rows
 from mindie_agent.sim.prediction.frontend.features import FINAL_LAYER
 from mindie_agent.sim.prediction.frontend.moe_builders import (
@@ -71,7 +71,11 @@ from mindie_agent.sim.prediction.frontend.sparse_builders import before_forward 
 from mindie_agent.sim.prediction.lowering import is_raw_eager
 from mindie_agent.sim.prediction.operators.recurrent.leaf import is_recover_ssm_intent
 from mindie_agent.sim.prediction.sharding import sequence_parallel
-from mindie_agent.sim.prediction.sharding.local_tp import vocab_tp_width
+from mindie_agent.sim.prediction.sharding.local_tp import (
+    publish_logits,
+    vocab_pad_rows,
+    vocab_tp_width,
+)
 from mindie_agent.sim.prediction.sharding.routing import (
     _balanced_ep_owner,
 )
@@ -470,7 +474,7 @@ def _mhc_stream_collapse_ops(
         op_id=prefix + "hc_head_sigmoid", deps=(proj.op_id,), stage=stage,
         layer=FINAL_LAYER, requests=requests,
         elements=tokens * hc_mult, ops_per_element=_HC_COLLAPSE_SIGMOID_OPS,
-        dtype="fp32", family="mhc", phase=mode, recipe="hc_final_collapse_sigmoid",
+        dtype="fp32", family="sigmoid", phase=mode, recipe="hc_final_collapse_sigmoid",
         shape=Slot.of((tokens, hc_mult)),
     )
     mix = vector_op(
@@ -550,7 +554,7 @@ def _emit_layer_scalar(
 def _scope(ops: Iterable[OpSpec], block: str, role: str = "body") -> list[OpSpec]:
     """The composing builder owns scope; operator names do not identify it."""
     return [
-        tag_parameter_op(op.with_execution(replace(
+        tag_parameter_op(_fused_parameter_views(op).with_execution(replace(
             op.execution,
             lowering=replace(
                 op.execution.lowering, structure_block=Slot.of(op_enums.parse_structure_block(block)), structure_role=Slot.of(op_enums.parse_structure_role(role)),
@@ -558,6 +562,19 @@ def _scope(ops: Iterable[OpSpec], block: str, role: str = "body") -> list[OpSpec
         )))
         for op in ops
     ]
+
+
+def _fused_parameter_views(op: OpSpec) -> OpSpec:
+    """Carry absorbed parameter operands into the logical graph's source views."""
+    mega = op.execution.moe.megamoe_geometry
+    if mega.present and mega.value.shared_intermediate > 0 and op.op_id.endswith(".join"):
+        operands = tuple(TensorGeometry(PortName(name)) for name in ("shared_gate", "shared_up", "shared_down"))
+        return op.with_ports(replace(op.ports, source_views=(*op.ports.source_views, *operands)))
+    call = op.execution.lowering.native_call
+    attention = op.execution.attention.attention_contract
+    if call.present and attention.present and attention.value.geometry.prolog.present:
+        return op.with_ports(replace(op.ports, source_views=(*op.ports.source_views, *call.value.inputs)))
+    return op
 
 
 def _strip_recover_intents(ops: Iterable[OpSpec]) -> tuple[OpSpec, ...]:
@@ -595,37 +612,6 @@ def _strip_recover_intents(ops: Iterable[OpSpec]) -> tuple[OpSpec, ...]:
 def _verify_query_len(view: RequestView) -> int:
     """Expand decode query length by proposal count ONCE without double-counting."""
     return view.verify_query_len
-
-
-def _pad_draft_attention_ports(ops: Iterable[OpSpec], physical_rows: int) -> list[OpSpec]:
-    """Bind the padded TND allocations while preserving active FIA sequences."""
-    result = []
-    for op in ops:
-        attention = op.execution.attention
-        view = attention.attention_tensor_view
-        if (op.family == "attention" and view.present
-                and (attention.attention_contract.present or view.value.kind.text_or("") == "paged_gqa")
-                and view.value.query.present and view.value.output.present):
-            query, output = view.value.query.value, view.value.output.value
-            q_shape, o_shape = query.shape.value_or(()), output.shape.value_or(())
-            if q_shape and o_shape and q_shape[0] < physical_rows:
-                query_shape = Slot.of((physical_rows, *q_shape[1:]))
-                output_shape = Slot.of((physical_rows, *o_shape[1:]))
-                padded_view = replace(
-                    view.value,
-                    query=Slot.of(replace(query, shape=query_shape)),
-                    output=Slot.of(replace(output, shape=output_shape)),
-                )
-                op = replace(
-                    op,
-                    execution=replace(op.execution, attention=replace(
-                        attention, attention_tensor_view=Slot.of(padded_view),
-                        physical_query_rows=Slot.of(physical_rows),
-                    )),
-                    ports=replace(op.ports, output_shape=output_shape),
-                )
-        result.append(op)
-    return result
 
 
 def _expand_target_cohort_views(
@@ -831,6 +817,7 @@ class _FrontendBody:
         physical_rank: int | None, explicit_physical_rank: bool, machine: Hardware | None,
         replica: int | None = None, gbsa_metadata_cache: _GbsaCache | None = None,
     ) -> tuple[str, str, str | None]:
+        """[Cohesive-Pipeline] Lower the residual, attention and context-parallel edges for one body layer."""
         saved = None
         if tokens:
             if attn_state is not None:
@@ -909,9 +896,10 @@ class _FrontendBody:
                     machine=machine, replica=replica, physical_rank=physical_rank)
                 replace_ops: _ReplaceAttentionOps = replace
                 attention = replace_ops(attention, ops=attention_ops, last=attention_last)
-            if (mode == "draft" and layer.attention == "gqa" and p.cp == 1
-                    and tokens > sum(view.q_len for view in views)):
-                attention = replace(attention, ops=_pad_draft_attention_ports(attention.ops, tokens))
+            attention_rows = sp_attn.attention_tokens if sp_attn else tokens
+            if (mode == "draft" and layer.attention in {"gqa", "mla", "kda"} and p.cp == 1
+                    and attention_rows > sum(view.q_len for view in views)):
+                attention = replace(attention, ops=_pad_draft_attention_ports(attention.ops, attention_rows))
             ops.extend(_scope(attention.ops, "attention"))
             for mapping, result in ((caches, attention.cache_store_id), (indices, attention.index_store_id),
                                     (topks, attention.topk_id), (candidates, attention.candidate_id)):
@@ -989,6 +977,7 @@ class _FrontendBody:
         common: _BodyContext, name: str, layer: LayerPlan, stage: int, index: int,
         model: ModelSpec, runtime: Software, views: _Views, mode: str, tokens: int,
         requests: tuple[str, ...], p: ParallelSpec, sp: SequenceParallelPlan | None,
+        sequence_policy: SequenceParallelPolicy,
         attn_state: _AttnResState | None, residual: _ResidualBuilder,
         routing_global_tokens: int | None, global_tokens: int | None, routing_views: _Views | None,
         rank_ledger: RankLedger | None, physical_rank: int | None, replica: int,
@@ -1019,7 +1008,11 @@ class _FrontendBody:
                 explicit_physical_rank=bool(explicit_physical_rank), machine=machine)
                 if layer.ffn == "moe" else None)
             ffn_tokens = tokens
-            if sp_dense and layer.ffn == "dense":
+            replicated_sp_dense = bool(
+                sp_dense and layer.ffn == "dense"
+                and sequence_policy.replicated_sp_dense_ffn
+            )
+            if sp_dense and layer.ffn == "dense" and not replicated_sp_dense:
                 gathered = sequence_parallel.allgather(
                     plan=sp_dense, op_id=name + ".ffn.sp_gather", deps=(hidden,),
                     stage=stage, layer=index, requests=requests, phase=mode,
@@ -1051,12 +1044,14 @@ class _FrontendBody:
             )
             ffn_ops, previous = self.ffn[layer.ffn](
                 **ffn_context,
-                deps=hidden, parallel=p, global_tokens=global_tokens,
+                deps=hidden, parallel=(replace(p, tp=1) if replicated_sp_dense else p),
+                global_tokens=global_tokens,
                 routing=self.routing, routing_realization=realization,
                 moe_recipe="alltoall" if caller is not None else runtime.moe_recipe,
                 mc2_chunks=runtime.mc2_chunks, caller=caller,
                 overlap_shared=bool(runtime.multistream_overlap_shared_expert),
-                runtime=ffn_runtime, sequence_plan=(sp_moe if layer.ffn == "moe" else sp_dense),
+                runtime=ffn_runtime,
+                sequence_plan=(sp_moe if layer.ffn == "moe" else (None if replicated_sp_dense else sp_dense)),
                 ep_owner=resolved_ep_owner,
                 tp_lane=resolved_tp_lane, pre_ffn_residual=saved,
                 price_owner=(rank_ledger.owner if rank_ledger is not None else
@@ -1068,7 +1063,7 @@ class _FrontendBody:
                 ffn_ops, previous = restore_expert_tp_output(
                     ffn_ops, previous, prefix=name, tokens=ffn_tokens, top_k=layer.top_k,
                 )
-            if sp_dense and layer.ffn == "dense":
+            if sp_dense and layer.ffn == "dense" and not replicated_sp_dense:
                 ffn_ops, previous = sequence_parallel.close_output(
                     ffn_ops, previous, plan=sp_dense, width=model.hidden_size,
                     dtype=model.activation_dtype,
@@ -1220,6 +1215,7 @@ class _FrontendBody:
         layer_limit: int | None = None, topk_scope: _LayerIds | None = None,
         reuse_index_selection: bool = False, rank_ledger: RankLedger | None = None,
         hc_collapse_before_sp_gather: bool = False,
+        draft_attention_indices: str = "",
     ) -> tuple[list[OpSpec] | tuple[OpSpec, ...], str]:
         """[Cohesive-Pipeline] Lower the full model layer body DAG with coupled residual, CP, and routing state."""
         p = runtime.parallel
@@ -1273,6 +1269,11 @@ class _FrontendBody:
             runtime, model, views, tokens=tokens,
             global_tokens=global_tokens, rank_ledger=rank_ledger,
             cohort_valid=cohort_valid, mode=mode,
+        )
+        sequence_policy = (
+            runtime.engine_feature_essence.value.sequence_parallel
+            if runtime.engine_feature_essence.present
+            else SequenceParallelPolicy()
         )
         sp_entry = sp if sp and sp.stage_entry_active else None
         if sp_entry:
@@ -1347,7 +1348,7 @@ class _FrontendBody:
             previous = self._lower_body_ffn(
                 ops, previous, hidden, saved, common=common, name=name, layer=layer,
                 stage=stage, index=index, model=model, runtime=runtime, views=views,
-                mode=mode, tokens=tokens, requests=requests, p=p, sp=sp,
+                mode=mode, tokens=tokens, requests=requests, p=p, sp=sp, sequence_policy=sequence_policy,
                 attn_state=attn_state, residual=residual, routing_global_tokens=routing_global_tokens,
                 global_tokens=global_tokens, routing_views=routing_views, rank_ledger=rank_ledger,
                 physical_rank=physical_rank, replica=replica, query_position=query_position,
@@ -1406,6 +1407,16 @@ class _FrontendBody:
                 rows=pp_tokens, width=pp_width, dtype=model.activation_dtype,
                 tp=1 if closed_sp else p.tp,
             )
+        if draft_attention_indices:
+            for index, op in enumerate(ops):
+                if op.family == "attention":
+                    ops[index] = replace(
+                        op, deps=(*op.deps, draft_attention_indices),
+                        ports=replace(op.ports, control_edges=Slot.of((
+                            *op.ports.control_edges.value_or(()),
+                            ControlEdgeRecord(NodeId(draft_attention_indices)),
+                        ))),
+                    )
         forward_ops: list[OpSpec] = before_forward([tag_parameter_op(op) for op in ops], ready)
         if not include_recover_commits:
             return _strip_recover_intents(forward_ops), previous
@@ -1449,7 +1460,7 @@ class _FrontendBody:
     ) -> tuple[list[OpSpec], str]:
         p = runtime.parallel
         stage = p.pp - 1 if stage is None else stage
-        sampled = tuple(view for view in views if view.samples)
+        sampled = tuple(view for view in views if view.samples and not view.padding)
         rows = (
             int(selected_logit_rows)
             if selected_logit_rows is not None
@@ -1467,8 +1478,9 @@ class _FrontendBody:
             )
             ops.extend(finals)
         vocab_tp = vocab_tp_width(runtime, scope="lmhead")
-        if not rows and (vocab_tp <= 1 or not lmhead_pad_rows):
+        if not rows and vocab_tp <= 1 and p.linear_sharding.width("logits") <= 1:
             return ops, last
+        no_sample_ready = last
         if rows != input_tokens:
             hc_mult, collapse_mode = _resolve_hc_final_collapse(model)
             has_lowrank = any(plan.hc_lowrank > 0 for plan in model.layer_plans)
@@ -1489,7 +1501,7 @@ class _FrontendBody:
             )
             ops.append(select)
             last = select.op_id
-        if not normalized and runtime.final_norm_scope == "selected":
+        if rows and not normalized and runtime.final_norm_scope == "selected":
             finals, last = self.final_mixer(
                 model, last, prefix=prefix, mode=mode,
                 stage=stage, tokens=rows, requests=requests,
@@ -1499,15 +1511,15 @@ class _FrontendBody:
         head_rows = max(rows, int(lmhead_pad_rows or 0))
         head_tp = vocab_tp if vocab_tp > 1 else p.tp
         matrix_rows = head_rows
+        if head_rows > rows:
+            pad = vocab_pad_rows(
+                op_id=prefix + "logits_hidden_pad", deps=(last,), stage=stage, requests=requests,
+                phase=mode, dtype=model.activation_dtype, rows=rows, padded_rows=head_rows,
+                width=model.hidden_size,
+            )
+            ops.append(pad)
+            last = pad.op_id
         if vocab_tp > 1:
-            if head_rows > rows:
-                pad = vocab_pad_rows(
-                    op_id=prefix + "logits_hidden_pad", deps=(last,), stage=stage, requests=requests,
-                    phase=mode, dtype=model.activation_dtype, rows=rows, padded_rows=head_rows,
-                    width=model.hidden_size,
-                )
-                ops.append(pad)
-                last = pad.op_id
             gather_hidden = vocab_collective(
                 op_id=prefix + "logits_hidden_gather", deps=(last,), stage=stage, requests=requests,
                 phase=mode, dtype=model.activation_dtype, ranks=vocab_tp, rows=head_rows,
@@ -1529,6 +1541,7 @@ class _FrontendBody:
             category="lm_head", phase=mode, family="logits", recipe="vocab_logits",
             execution=OpExecutionContract(
                 token_work=OpTokenWorkContract(
+                    vocab_size=Slot.of(model.vocab_size),
                     vocab_padded_size=Slot.of(eff_vocab),
                     vocab_cols_per_rank=Slot.of(cols_per_rank),
                     selected_token_rows=Slot.of(float(rows)),
@@ -1538,20 +1551,14 @@ class _FrontendBody:
         logits = tag_parameter_op(logits, category="lm_head")
         if vocab_tp > 1:
             logits = logits.with_sharding(replace(logits.sharding, local_tp_applied=Slot.of(True)))
-        ops.append(logits)
-        last = logits.op_id
-        if vocab_tp > 1:
-            gathered = vocab_collective(
-                op_id=prefix + "logits_vocab_gather", deps=(last,), stage=stage, requests=requests,
-                phase=mode, dtype=model.activation_dtype, ranks=vocab_tp, rows=matrix_rows,
-                width=cols_per_rank, family="allgather", stride=p.tp, columns=True,
+            restored = vocab_collective(
+                op_id=prefix + "logits_vocab_gather", deps=(logits.op_id,), stage=stage, requests=requests,
+                phase=mode, dtype=logits.quant.output_format.value, ranks=vocab_tp, rows=head_rows,
+                width=cols_per_rank, family="alltoall", stride=p.tp,
             )
-            local = vocab_local_rows(gathered, op_id=prefix + "logits_local_rows", rows=rows, width=eff_vocab)
-            ops.extend((gathered, local))
-            last = local.op_id
         elif head_tp > 1:
-            gather = comm_op(
-                op_id=prefix + "logits_gather", deps=(last,), stage=stage, layer=-1, requests=requests,
+            restored = comm_op(
+                op_id=prefix + "logits_gather", deps=(logits.op_id,), stage=stage, layer=-1, requests=requests,
                 family="allgather", phase=mode, recipe="ring_allgather",
                 dtype=model.activation_dtype,
                 link_bytes=_derive_tp_allgather_link_bytes(
@@ -1564,8 +1571,16 @@ class _FrontendBody:
                     steps=Slot.of(head_tp - 1),
                 ),
             )
-            ops.append(gather)
-            last = gather.op_id
+        else:
+            restored = logits
+        if head_tp > 1:
+            ops.append(logits)
+        restored = publish_logits(restored, rows=rows, vocab=model.vocab_size,
+                                  storage_rows=head_rows, storage_vocab=eff_vocab)
+        ops.append(restored)
+        last = restored.op_id
+        if not rows and mode in {"draft", "draft_prefill"}:
+            return ops, no_sample_ready
         if not sample or not rows:
             return ops, last
         sample_op = vector_op(
@@ -1581,7 +1596,7 @@ class _FrontendBody:
         model: ModelSpec, views: _Views, ready: str, *, prefix: str = "", mode: str = "decode",
         stage: int = 0, selected_rows: int | None = None, width: int | None = None,
     ) -> OpSpec:
-        sampled = tuple(view for view in views if view.samples)
+        sampled = tuple(view for view in views if view.samples and not view.padding)
         rows = (
             int(selected_rows)
             if selected_rows is not None

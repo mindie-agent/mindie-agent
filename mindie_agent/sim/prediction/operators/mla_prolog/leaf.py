@@ -37,7 +37,7 @@ from mindie_agent.sim.ir.leaf_program import (
     ParallelBranchSpec,
     ResourceWorkTerms,
 )
-from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec
+from mindie_agent.sim.ir.leaf_specs import AttentionKernelSpec, grouped_cache_conversion_work
 from mindie_agent.sim.ir.physical_plan import PhysicalKernelOp
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
 from mindie_agent.sim.prediction.runtime.memory_physics import AddressRun
@@ -368,7 +368,8 @@ class _ChunkGraph:
             kv_port = _operand_port(self.output_ports, "kv_cache_out", "kv_cache", "kv_cache_ref", "key", "kv")
             kr_port = _operand_port(self.output_ports, "kr_cache_out", "kr_cache", "kr_cache_ref", "key_rope", "kr")
         if name == "kv_cache" and (self.separate_cache_planes or kr_port.present):
-            rope_bytes = self.contract.qk_rope_head_dim * BF16_BYTES
+            packed_cache = self.contract.kv_cache_quant_mode == KV_QUANT_PER_TILE
+            rope_bytes = 0 if packed_cache else self.contract.qk_rope_head_dim * BF16_BYTES
             paged = self.separate_cache_planes and self.contract.cache_mode in PAGED_CACHE_MODES
             return self.add(name + "_mte3_gm", (compute,), (
                 _repeat_demand(_transfer_operands(
@@ -434,14 +435,18 @@ class _ChunkGraph:
         cq_bytes, ckv_bytes, qcqr_bytes = (MATMUL_OUTPUT_BYTES[p[-1]] for p in (mm1, mm2, mm3))
         cq = self.matrix(mm1)
         ckv = self.matrix(mm2)
+        cache_quant_ops = (
+            grouped_cache_conversion_work(1, latent, c.tile_size)
+            if c.kv_cache_quant_mode == KV_QUANT_PER_TILE
+            else C8_QUANT_OPS_PER_ELEM * latent if c.kv_cache_quant_mode else 0
+        )
         self.vector(
             "kv_cache", (ckv,), read_rows=mm2[1] * ckv_bytes
             + (FP32_BYTES if per_token else 0)
             + (rope_tables if dequant_opt else 0)
             + (SLOT_INDEX_BYTES if c.cache_mode in PAGED_CACHE_MODES else 0),
             params=latent * BF16_BYTES + ((latent + rope) * FP32_BYTES if per_token else 0),
-            ops=latent * RMSNORM_OPS_PER_ELEM + rope_ops
-            + (C8_QUANT_OPS_PER_ELEM * latent if c.kv_cache_quant_mode else 0),
+            ops=latent * RMSNORM_OPS_PER_ELEM + rope_ops + cache_quant_ops,
             write_rows=c.kv_row_bytes, rmsnorm_width=latent,
             read_ports=(
                 *((rope_tables // 2, port) for port in rope_ports if dequant_opt),
@@ -529,7 +534,8 @@ def _physical_prolog(op: PhysicalKernelOp, spec: AttentionKernelSpec, *, arch35:
     if weight == WEIGHT_QUANT_BF16 and spec.query_dtype not in {"bf16", "bfloat16"}:
         raise ValueError(f"mla_prolog_unsupported_unquantized_dtype:{spec.query_dtype}")
     mode = {"paged": spec.kv_layout if spec.kv_layout in PAGED_CACHE_MODES else "PA_BSND",
-            "contiguous": "TND" if p.batch_seq_fused else "BSND", "packed_latent": "PA_BLK_NZ"}[p.cache_mode]
+            "contiguous": "TND" if p.batch_seq_fused else "BSND",
+            "packed_latent": "PA_BSND" if arch35 else "PA_BLK_NZ"}[p.cache_mode]
     if p.draft_cache_contiguous:
         mode = "TND"
     contract = PrologContract(
@@ -638,10 +644,8 @@ class MlaPrologLeaf:
         fixpipe_cut = total.fixpipe_bytes * 1e6 / arch.chip_pipe_rate("fixpipe") if total.fixpipe_bytes else 0.0
         compute_cut = max(cube_cut, vector_cut, fixpipe_cut)
         abi = op.abi_binding
-        # V3 operates on persistent device tensors, including the paged cache
-        # and slot indices supplied by the decode graph's metadata builder.
         capture = op.capture_eligibility.value_or(CaptureEligibility(
-            arch35 and spec.phase == "decode" and abi.aclnn_symbol in V3_ABIS,
+            arch35 and spec.phase == "decode" and (abi.aclnn_symbol in V3_ABIS or abi.aclnn_symbol == ABI_V4_NZ),
             op.capture_mode, "device_kernel",
         ))
         lineage = CaptureAndCalibrationLineage(

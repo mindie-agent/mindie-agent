@@ -17,9 +17,10 @@ from pathlib import Path
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.roofline import _bus_times, dram_service, kernel_roofline, step_roofline
-from mindie_agent.sim.ir import ResolvedAbiCapability
+from mindie_agent.sim.ir import DTypeCode, ResolvedAbiCapability
 from mindie_agent.sim.ir.leaf_linkage import (
     RoutingRealizationContract,
     TensorPortContract,
@@ -44,6 +45,8 @@ from mindie_agent.sim.prediction.operators.mx_quant_matrix import MX_QUANT_MATRI
 from mindie_agent.sim.public import sdk
 from mindie_agent.sim.reconciliation.ruler import evaluate_capture_case
 from mindie_agent.sim.schema.step import StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 
 def _write_capture(path, rows):
@@ -165,8 +168,8 @@ def _single_kernel_step(op, hw, leaf, duration_us):
 def test_grouped_quant_matmul_step_uses_compulsory_traffic_and_guards_zero_floor():
     hw = resolve_hardware_env("Ascend910_9382")
     spec = MatrixKernelSpec(
-        variant="grouped_gemm", m=128, n=4096, k=4096, dtype_a="int8", dtype_b="int8",
-        compute_dtype="int8", transpose_b=True, grouped=Slot.of(GroupedMatrixParams(group_rows=(64, 64))),
+        variant="grouped_gemm", m=128, n=4096, k=4096, dtype_a=DTypeCode.INT8, dtype_b=DTypeCode.INT8,
+        compute_dtype=DTypeCode.INT8, transpose_b=True, grouped=Slot.of(GroupedMatrixParams(group_rows=(64, 64))),
     )
     op = _grouped_op(spec, "mx_quant_matrix", symbols.QuantMatmulV4, implementation=symbols.QuantMatmulV4)
     leaf = MX_QUANT_MATRIX_DESCRIPTOR.kernel.build_program(op, hw)
@@ -190,7 +193,7 @@ def test_grouped_quant_matmul_step_uses_compulsory_traffic_and_guards_zero_floor
 def test_dequant_swiglu_floor_reads_int32_accumulator():
     hw = resolve_hardware_env("Ascend910B4")
     spec = MatrixKernelSpec(
-        variant="dequant_swiglu_quant", m=512, n=3072, k=0, dtype_a="int32", output_dtype="int8",
+        variant="dequant_swiglu_quant", m=512, n=3072, k=0, dtype_a=DTypeCode.INT32, output_dtype=DTypeCode.INT8,
         grouped=Slot.of(GroupedMatrixParams(group_list_type="none")),
     )
     op = _grouped_op(spec, "dequant_swiglu_quant", symbols.DequantSwigluQuant,
@@ -204,7 +207,7 @@ def test_a3_grouped_floor_can_fit_one_bank_for_one_assignment_per_token():
     group = GroupedMatrixParams(group_list_type="none", routing_valid_tokens=16)
     spec = MatrixKernelSpec(variant="grouped_gemm", m=16, n=1536, k=2048, grouped=Slot.of(group))
     size = 32 * spec.n * spec.k * 2
-    weight = TensorPortContract("weight", "ND", "bf16", (16, spec.n, spec.k), (32, spec.n, spec.k),
+    weight = TensorPortContract("weight", "ND", DTypeCode.BF16, (16, spec.n, spec.k), (32, spec.n, spec.k),
                                 size // 2, size)
     op = replace(_grouped_op(spec), input_ports=(weight,))
     rows, minimum = _groups(op, spec, group)
@@ -219,10 +222,11 @@ def test_a3_grouped_floor_can_fit_one_bank_for_one_assignment_per_token():
 ))
 def test_qwen_natural_decode_bound_and_prediction(hardware, tp, ep, dp, seq, graph, limits, prediction_range):
     case = sdk.compose_case("qwen3-30b-a3b", hardware, options={
+        "admission_mode": _PROBE,
         "tp": tp, "ep": ep, "dp": dp, "layers": 1, "graph_capture_mode": graph,
         "prompt_tokens": 244, "output_tokens": 20, "concurrency": seq,
     })
-    result = sdk.evaluate_step(case, StepRequest("decode", 1, 244, seq, scope="model"))
+    result = sdk.evaluate_step(case, StepRequest("decode", 1, 244, seq, scope="model", admission_mode=_PROBE))
     plan = result.physical_plan
     up, down = (
         next(k for k in result.evaluated_origin.kernels
@@ -309,7 +313,7 @@ def test_no_group_list_occupancy_is_monotone_and_respects_top_k(experts):
         group = GroupedMatrixParams(group_list_type="none", routing_valid_tokens=tokens)
         physical = (experts, spec.n, spec.k)
         logical = (min(experts, rows), spec.n, spec.k)
-        weight = TensorPortContract("weight", "ND", "bf16", logical, physical,
+        weight = TensorPortContract("weight", "ND", DTypeCode.BF16, logical, physical,
                                     2 * logical[0] * spec.n * spec.k, 2 * experts * spec.n * spec.k)
         op = replace(_grouped_op(spec), input_ports=(weight,))
         counts, minimum = _groups(op, spec, group)
@@ -323,12 +327,13 @@ def test_no_group_list_occupancy_is_monotone_and_respects_top_k(experts):
 
 def test_a3_ep4_expert_up_is_smooth_across_rounded_bank_saturation():
     case = sdk.compose_case("qwen3-30b-a3b", "Ascend910_9362", options={
+        "admission_mode": _PROBE,
         "tp": 2, "ep": 4, "dp": 2, "layers": 1, "graph_capture_mode": "decode_only_graph_capture",
     })
     durations = []
     banks = []
     for seq in (20, 22):
-        result = sdk.evaluate_step(case, StepRequest("decode", 1, 244, seq, scope="model"))
+        result = sdk.evaluate_step(case, StepRequest("decode", 1, 244, seq, scope="model", admission_mode=_PROBE))
         up = next(k for k in result.evaluated_origin.kernels if k.occurrence_key[2:] == (0, "s0.l0.expert_up"))
         op = next(k for _, kernels in result.physical_plan.kernels_by_rank for k in kernels
                   if k.occurrence_key == up.occurrence_key)
@@ -347,8 +352,8 @@ def test_forced_eplb_uses_balanced_runtime_rows_on_supported_topology():
     }
     first_grouped = []
     for forced in (False, True):
-        case = sdk.compose_case("qwen3-30b-a3b", "Ascend910B4", options={**options, "enable_force_eplb": forced})
-        result = sdk.evaluate_step(case, StepRequest("decode", 1, 244, 4, scope="model"))
+        case = sdk.compose_case("qwen3-30b-a3b", "Ascend910B4", options={"admission_mode": _PROBE, **options, "enable_force_eplb": forced})
+        result = sdk.evaluate_step(case, StepRequest("decode", 1, 244, 4, scope="model", admission_mode=_PROBE))
         row = next(k for k in result.evaluated_origin.kernels if k.family == "grouped_gemm")
         assert 0 <= row.l_star_us <= row.duration_us
         first_grouped.append(row)

@@ -17,18 +17,18 @@ from functools import cache
 from pathlib import Path
 from typing import Literal, TypedDict, TypeVar
 
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.catalog.checkpoint_reader import resolve_checkpoint_tensor_tag
 from mindie_agent.sim.feature_mechanisms import read_stack_manifest
 from mindie_agent.sim.ir.stack_protocol import ServingStackAdapter as ServingStackAdapter
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.schema.checkpoint import CheckpointQuantMap, ModelScope, TensorQuantRule
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_wire import wire_array
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.stack import (
     STACK_TRACKS,
-    WORKLOAD_DOMAINS,
     WORK_UNIT_KINDS,
+    WORKLOAD_DOMAINS,
     CaptureBucketRule,
     CaptureMode,
     IterationSchedulerState,
@@ -178,8 +178,8 @@ def ready_requests_by_priority(state: IterationSchedulerState) -> list[str]:
     priorities = dict(state.request_priorities)
 
     def key(request_id: str) -> tuple[int, str]:
-        priority = priorities[request_id] if request_id in priorities else 0
-        return -priority, request_id
+        priority = priorities.get(request_id)
+        return -(0 if priority is None else priority), request_id
 
     return sorted(state.ready_request_ids, key=key)
 
@@ -249,22 +249,25 @@ def resolve_stack_tensor_quant(
         for path in probe_paths:
             if (tag := checkpoint.resolve_exception_or_ignored(path, **coordinates)).found:
                 return tag.value, EMPTY_SLOT
+    index = checkpoint.rule_index
     for path in probe_paths:
         if not probe_weight_alias and (tag := checkpoint.resolve_exception_or_ignored(path, **coordinates)).found:
             return tag.value, EMPTY_SLOT
-        for rule in checkpoint.rules:
-            if rule.matches(path, **coordinates):
-                return rule.raw_tag, Slot.of(rule)
+        match = index.resolve_rule(path, **coordinates)
+        if match.found:
+            return match.value.raw_tag, Slot.of(match.value)
     if checkpoint.source_format == "unquantized_native":
         return "FLOAT", EMPTY_SLOT
     if checkpoint.source_format == "hf_quantization_config":
-        parts = set(mod_path.lower().split("."))
-        if "experts" in parts:
-            for rule in checkpoint.rules:
-                if rule.pattern == "*.experts.*":
+        # The HF fallback selects literal patterns regardless of rule presence.
+        if "experts" in mod_path.lower().split("."):
+            for positions, patterns in index.rules_wc.get(3) or ():
+                if positions == (1,) and (bucket := patterns.get(("experts",))) is not None:
+                    rule = bucket.first[1]
                     return rule.raw_tag, Slot.of(rule)
-        for rule in checkpoint.rules:
-            if rule.pattern == "*":
+        for positions, patterns in index.rules_wc.get(1) or ():
+            if not positions and (bucket := patterns.get(())) is not None:
+                rule = bucket.first[1]
                 return rule.raw_tag, Slot.of(rule)
     if infer_tensor_coordinates:
         for path in probe_paths if probe_weight_alias else (tensor_path,):

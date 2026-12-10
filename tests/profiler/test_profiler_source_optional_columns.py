@@ -28,4 +28,4 @@ def test_optional_block_columns_preserve_interval_accounting(tmp_path, columns):
             connection.execute(f"ALTER TABLE COMPUTE_TASK_INFO DROP COLUMN {column}")
     report = analyze_profile(source, windows=[STEP4])
     assert report["window_accounting"][0]["device_busy_union_ms"] == 0.04
-    assert report["window_accounting"][0]["device_activity_sum_ms"] == 0.061
+    assert report["window_accounting"][0]["device_activity_sum_ms"] == 0.048

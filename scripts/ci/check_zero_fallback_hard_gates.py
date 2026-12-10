@@ -61,12 +61,16 @@ from __future__ import annotations
 
 import argparse
 import ast
+import io
 import json
 import re
 import subprocess
 import sys
-from collections import Counter
+import tokenize
+from collections import Counter, defaultdict
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Final
 
@@ -77,6 +81,7 @@ RULES: Final[dict[str, tuple[str, str]]] = {
     "ZH002": ("P0", "ABI matrix abi_id vs symbol_or_kernel version lie or missing abi_signatures coverage"),
     "ZH003": ("P0", "OpSpec(...) constructor missing precision_abi or non-empty dtype (Spine starvation)"),
     "ZH004": ("P0", "Silent fallback helper, constant, dict .get() default, or 'or <literal>' substitution"),
+    "ZH004_DIFF_GET_DEFAULT": ("P0", "New dict .get() default silently substitutes a missing field"),
     "ZH005": ("P0", "Broad except handler silently returning/assigning fallback value instead of raising"),
     "ZH006": ("P1", "Mock/Fake/Stub/monkeypatch contamination in tests (monotonic anti-mock ratchet)"),
     "ZH007": ("P0", "Incomplete silicon primitive calibration table (empty P18 bands or null P15 floor)"),
@@ -136,6 +141,15 @@ _SIM_PROF_PREFIXES: Final[tuple[str, ...]] = (
     "mindie_agent/sim/",
     "mindie_agent/profiler/",
 )
+_GET_DEFAULT_RULE = "ZH004_DIFF_GET_DEFAULT"
+_DEV_PREFIX = "scripts/dev/"
+_GET_DEFAULT_PREFIXES = (*_SIM_PROF_PREFIXES, "mindie_agent/contracts/", "mindie_agent/integrations/", _DEV_PREFIX)
+_FORBIDDEN_JSON_BOUNDARIES = tuple(f"mindie_agent/sim/{part}/" for part in ("prediction", "hub", "ir", "stacks"))
+_JSON_BOUNDARY = "# JSON_INGRESS_BOUNDARY:"
+_ADJACENCY_NAMES = frozenset({
+    "adj", "adjacency", "adjacency_list", "dependencies", "predecessors", "successors", "neighbors",
+})
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 
 _BANNED_FALLBACK_IDENTIFIERS: Final[frozenset[str]] = frozenset({
     "DEFAULT_FALLBACK_DTYPE",
@@ -284,6 +298,8 @@ class HardGateFinding:
     symbol: str
     snippet: str
     message: str
+    canonical_call: str = ""
+    end_line: int = 0
 
 
 def _snippet(lines: list[str], lineno: int) -> str:
@@ -619,6 +635,8 @@ def _scan_zh004_hidden_fallbacks(rel: str, tree: ast.AST, lines: list[str]) -> l
                         message=(
                             f"Hidden dict `.get({key!r}, {default_label})` silently substitutes missing upstream contract field."
                         ),
+                        canonical_call=ast.dump(node),
+                        end_line=node.end_lineno or node.lineno,
                     )
                 )
 
@@ -684,6 +702,127 @@ def _scan_zh004_hidden_fallbacks(rel: str, tree: ast.AST, lines: list[str]) -> l
             _walk(child, owner)
 
     _walk(tree, "")
+    return findings
+
+
+def _is_accumulator(call: ast.Call, parents: dict[ast.AST, ast.AST]) -> bool:
+    expr = parents.get(call)
+    default = call.args[1]
+    arithmetic = (
+        isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub))
+        and isinstance(default, ast.Constant) and type(default.value) in (int, float) and default.value == 0
+    )
+    extremum = (
+        isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name)
+        and expr.func.id in {"min", "max"} and call in expr.args and len(expr.args) >= 2
+    )
+    if not (arithmetic or extremum):
+        return False
+    assignment = parents.get(expr)
+    if isinstance(assignment, ast.Assign):
+        targets = assignment.targets
+    elif isinstance(assignment, ast.AnnAssign):
+        targets = [assignment.target]
+    else:
+        return False
+    return any(
+        isinstance(target, ast.Subscript)
+        and ast.unparse(target.value) == ast.unparse(call.func.value)
+        and ast.unparse(target.slice) == ast.unparse(call.args[0])
+        for target in targets
+    )
+
+
+def _is_adjacency_read(call: ast.Call) -> bool:
+    default = call.args[1]
+    return (
+        isinstance(default, (ast.Tuple, ast.List)) and not default.elts
+        and _extract_attr_or_name(call.func.value).lstrip("_") in _ADJACENCY_NAMES
+    )
+
+
+def _scope_nodes(body: list[ast.stmt]) -> Iterator[ast.AST]:
+    pending: list[ast.AST] = list(reversed(body))
+    while pending:
+        node = pending.pop()
+        yield node
+        if not isinstance(node, (*_FUNCTIONS, ast.ClassDef, ast.Lambda)):
+            pending.extend(reversed(list(ast.iter_child_nodes(node))))
+
+
+def _validated_read(
+    call: ast.Call, function: ast.FunctionDef | ast.AsyncFunctionDef, parents: dict[ast.AST, ast.AST],
+) -> bool:
+    read = ast.unparse(call)
+    assignment = parents.get(call)
+    names = {read}
+    if isinstance(assignment, ast.Assign):
+        names.update(ast.unparse(target) for target in assignment.targets if isinstance(target, ast.Name))
+    elif isinstance(assignment, ast.AnnAssign) and isinstance(assignment.target, ast.Name):
+        names.add(assignment.target.id)
+    for guard in _scope_nodes(function.body):
+        if not isinstance(guard, (ast.If, ast.Assert)) or guard.lineno < call.lineno:
+            continue
+        if (
+            (isinstance(guard, ast.Assert) or isinstance(guard, ast.If)
+             and any(isinstance(node, ast.Raise) for node in (*guard.body, *guard.orelse)))
+            and any(isinstance(node, (ast.Name, ast.Call)) and ast.unparse(node) in names
+                    for node in ast.walk(guard.test))
+        ):
+            return True
+    return False
+
+
+def _json_markers(source: str) -> dict[int, tuple[int, str]]:
+    markers: dict[int, tuple[int, str]] = {}
+    if _JSON_BOUNDARY in source:
+        for token in tokenize.generate_tokens(io.StringIO(source).readline):
+            if token.type == tokenize.COMMENT and token.string.startswith(_JSON_BOUNDARY):
+                line, col = token.start
+                markers[line] = (col, token.string.removeprefix(_JSON_BOUNDARY).strip())
+    return markers
+
+
+def _forbidden_markers(rel: str, lines: list[str], markers: dict[int, tuple[int, str]]) -> list[HardGateFinding]:
+    return [
+        HardGateFinding(_GET_DEFAULT_RULE, "P0", rel, line, "JSON_INGRESS_BOUNDARY", _snippet(lines, line),
+                        "JSON ingress boundary markers are forbidden in this simulator subtree.")
+        for line in markers
+    ]
+
+
+def _scan_get_defaults(rel: str, tree: ast.AST, source: str, lines: list[str]) -> list[HardGateFinding]:
+    if not rel.startswith(_GET_DEFAULT_PREFIXES):
+        return []
+    markers = _json_markers(source)
+    forbidden = rel.startswith(_FORBIDDEN_JSON_BOUNDARIES)
+    findings = _forbidden_markers(rel, lines, markers) if forbidden else []
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    functions = {
+        node for node in parents if isinstance(node, _FUNCTIONS)
+        and (markers.get(node.lineno, (0, ""))[1] or (
+            (marker := markers.get(node.lineno - 1)) is not None and marker[0] == node.col_offset and marker[1]
+            and lines[node.lineno - 2].lstrip().startswith(_JSON_BOUNDARY)
+        ))
+    } if not forbidden else set()
+    for call in ast.walk(tree):
+        if not (
+            isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "get"
+            and len(call.args) == 2 and not any(isinstance(arg, ast.Starred) for arg in call.args)
+        ):
+            continue
+        if _is_accumulator(call, parents) or _is_adjacency_read(call):
+            continue
+        scope = parents.get(call)
+        while scope is not None and not isinstance(scope, (*_FUNCTIONS, ast.Lambda, ast.ClassDef)):
+            scope = parents.get(scope)
+        if isinstance(scope, _FUNCTIONS) and scope in functions and _validated_read(call, scope, parents):
+            continue
+        findings.append(HardGateFinding(
+            _GET_DEFAULT_RULE, "P0", rel, call.lineno, scope.name if isinstance(scope, _FUNCTIONS) else "<module>",
+            ast.unparse(call), "Dict .get() default silently substitutes a missing field; validate the field at ingress.",
+            ast.dump(call), call.end_lineno or call.lineno,
+        ))
     return findings
 
 
@@ -839,7 +978,7 @@ def _scan_zh006_mocks(rel: str, tree: ast.AST, lines: list[str]) -> list[HardGat
                         message=f"Mock constructor/decorator `{node.func.id}` banned under anti-mock ratchet.",
                     )
                 )
-        elif isinstance(node, ast.ClassDef) and node.name.startswith(_FAKE_CLASS_PREFIXES):
+        elif isinstance(node, ast.ClassDef) and node.name.lstrip("_").startswith(_FAKE_CLASS_PREFIXES):
             findings.append(
                 HardGateFinding(
                     rule="ZH006",
@@ -1117,6 +1256,7 @@ def scan_file_content(rel: str, text: str, *, root: Path = ROOT) -> list[HardGat
         lines = text.splitlines()
         findings.extend(_scan_zh003_opspec(rel, tree, lines))
         findings.extend(_scan_zh004_hidden_fallbacks(rel, tree, lines))
+        findings.extend(_scan_get_defaults(rel, tree, text, lines))
         findings.extend(_scan_zh005_except_fallback(rel, tree, lines))
         findings.extend(_scan_zh006_mocks(rel, tree, lines))
         findings.extend(_scan_zh008_physics_export_guards(rel, text, tree, lines))
@@ -1125,7 +1265,9 @@ def scan_file_content(rel: str, text: str, *, root: Path = ROOT) -> list[HardGat
 
 
 def _iter_repo_files(root: Path, paths: list[str]) -> list[str]:
-    targets = [root / p for p in paths] if paths else [root / "mindie_agent", root / "corpora", root / "tests"]
+    targets = [root / p for p in paths] if paths else [
+        root / "mindie_agent", root / "corpora", root / "tests", root / "scripts/dev",
+    ]
     rels: list[str] = []
     for tgt in targets:
         if tgt.is_file():
@@ -1215,6 +1357,7 @@ def scan_diff_ratchet(
     same diff (legitimate feature deletion).
     """
     deleted_prod_markers: set[str] = set()
+    dev_files = {rel for rel in _iter_repo_files(effective_root, ["scripts/dev"]) if rel.endswith(".py")}
     for rel in changed:
         if not (rel.startswith("mindie_agent/") and rel.endswith(".py")):
             continue
@@ -1249,7 +1392,14 @@ def scan_diff_ratchet(
         return bool(deleted_prod_markers) and any(marker in text for marker in deleted_prod_markers)
 
     added: list[HardGateFinding] = []
-    for rel in changed:
+    if allowed_rules is None or _GET_DEFAULT_RULE in allowed_rules:
+        untouched = set(_iter_repo_files(effective_root, list(_FORBIDDEN_JSON_BOUNDARIES))) - set(changed)
+        for rel in sorted(path for path in untouched if path.endswith(".py")):
+            source = (effective_root / rel).read_text(encoding="utf-8", errors="replace")
+            markers = _json_markers(source)
+            if markers:
+                added.extend(_forbidden_markers(rel, source.splitlines(), markers))
+    for rel in sorted(set(changed) | dev_files):
         if not rel.endswith((".py", ".json", ".md")):
             continue
         cur_file = effective_root / rel
@@ -1319,18 +1469,54 @@ def scan_diff_ratchet(
         if not cur_items:
             continue
 
-        base_counter = Counter((x.rule, x.symbol, x.snippet) for x in base_items)
-
+        call_allowances: dict[tuple[str, str, str], list[tuple[int, int]]] = defaultdict(list)
+        base_counter = Counter((x.rule, x.symbol, x.snippet) for x in base_items if not x.canonical_call)
+        for item in base_items:
+            if item.canonical_call:
+                call_allowances[item.rule, item.symbol, item.canonical_call].append((item.line, item.end_line))
+        old_spans = _old_line_spans(base_text, cur_text) if call_allowances and base_text is not None else {}
         for item in cur_items:
-            if item.rule in ("ZH001", "ZH008"):
+            if item.rule in ("ZH001", "ZH008") or (
+                item.rule == _GET_DEFAULT_RULE and (rel in dev_files or item.symbol == "JSON_INGRESS_BOUNDARY")
+            ):
                 added.append(item)
                 continue
             key = (item.rule, item.symbol, item.snippet)
-            if base_counter[key] > 0:
+            if item.canonical_call:
+                allowances = call_allowances[item.rule, item.symbol, item.canonical_call]
+                if not _match_call_span(item, allowances, old_spans):
+                    added.append(item)
+            elif base_counter[key] > 0:
                 base_counter[key] -= 1
             else:
                 added.append(item)
     return added
+
+
+def _old_line_spans(previous: str, current: str) -> dict[int, tuple[int, int]]:
+    """Map current lines to equal lines or replaced spans on the base side."""
+    spans: dict[int, tuple[int, int]] = {}
+    matcher = SequenceMatcher(None, previous.splitlines(), current.splitlines(), autojunk=False)
+    for op, old_start, old_end, new_start, new_end in matcher.get_opcodes():
+        if op == "equal":
+            for old, new in zip(range(old_start + 1, old_end + 1), range(new_start + 1, new_end + 1), strict=True):
+                spans[new] = (old, old)
+        elif op == "replace":
+            for new in range(new_start + 1, new_end + 1):
+                spans[new] = (old_start + 1, old_end)
+    return spans
+
+
+def _match_call_span(
+    item: HardGateFinding, allowances: list[tuple[int, int]], old_spans: dict[int, tuple[int, int]],
+) -> bool:
+    lines = (old_spans[line] for line in range(item.line, item.end_line + 1) if line in old_spans)
+    for start, end in lines:
+        for index, (allowed_start, allowed_end) in enumerate(allowances):
+            if start <= allowed_end and end >= allowed_start:
+                allowances.pop(index)
+                return True
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1376,7 +1562,10 @@ def main(argv: list[str] | None = None) -> int:
                     "scanned_files": scanned_count,
                     "total_findings": len(findings),
                     "by_rule": dict(sorted(by_rule.items())),
-                    "findings": [asdict(f) for f in findings],
+                    "findings": [
+                        {key: value for key, value in asdict(f).items() if key not in {"canonical_call", "end_line"}}
+                        for f in findings
+                    ],
                 },
                 ensure_ascii=False,
                 indent=2,

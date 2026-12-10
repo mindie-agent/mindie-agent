@@ -88,7 +88,9 @@ class _IndexedCacheDeclaration(_CacheDeclaration):
 
 # --- A5 V4.1 packed cache ABI -------------------------------------------------
 DECLARATION_PHASE = "declaration"
+A3_ARCH = "a3"
 A5_ARCH = "a5"
+A3_SPARSE_FLASH_MLA_HEADS = frozenset({16, 32, 64})
 ASCEND_BACKEND = "ascend"
 BF16_ACTIVATION = "bf16"
 V41_ROPE_DIM = 64
@@ -265,8 +267,10 @@ def resolve_packed_indexed_mla_cache(model: ModelSpec) -> ModelSpec:
     return with_packed_mla_cache(model, rope)
 
 
-def local_heads_supported(layer_plans: _LayerPlans, tp: int) -> bool:
+def local_heads_supported(layer_plans: _LayerPlans, tp: int, *, arch: str = A5_ARCH) -> bool:
     degree = max(int(tp), 1)
+    if str(arch).lower() == A3_ARCH:
+        return all((plan.num_heads // degree) in A3_SPARSE_FLASH_MLA_HEADS for plan in layer_plans)
     return all(mqsmla_heads_supported(plan.num_heads // degree)
                for plan in layer_plans)
 
@@ -292,11 +296,13 @@ def mqsmla_decode_policy() -> _CaseRecord:
     }
 
 
-def automatic_mqsmla_reason(*, tp: int, cp: int, layer_plans: _LayerPlans) -> str | None:
+def automatic_mqsmla_reason(
+    *, tp: int, cp: int, layer_plans: _LayerPlans, arch: str = A5_ARCH,
+) -> str | None:
     """Static admissibility of an automatically installed MQSMLA decode policy."""
     if int(cp) != UNIT_CONTEXT_PARALLEL:
         return CP_REASON
-    if not local_heads_supported(layer_plans, tp):
+    if not local_heads_supported(layer_plans, tp, arch=arch):
         return TP_REASON
     if not output_groups_supported(layer_plans, tp):
         return GROUPS_REASON
@@ -437,25 +443,44 @@ def _verify_mqsmla_decode_abi(
     *, soc_arch: str, sku_id: str | None, quant_mode: int | None, heads: int, compressed_cache: bool,
     topk: int, page_size: int, pr_track: str, track_spec: StackTrackSpec | None,
     manifest_bindings: tuple[ManifestBinding, ...],
+    explicit_providers: frozenset[str] | None = None,
 ) -> AbiSupportVerdict:
     """Probe the sealed registry at the single-row geometry used for defaults."""
     original, compressed = _mqsmla_cache_ports(quant_mode, page_size)
     query_shape = (MIN_ACTIVE_DECODE_TOKENS, heads, V41_HEAD_DIM)
-    ports = [_abi_port("q", "bf16", query_shape, mode="dense"), original]
-    if compressed_cache:
-        ports.append(compressed)
-        if topk:
-            ports.append(_abi_port("cmp_sparse_indices", "int32", (1, 1, topk)))
-    ports.append(_abi_port("ori_block_table", "int32", (1, 1)))
-    if compressed_cache:
-        ports.append(_abi_port("cmp_block_table", "int32", (1, 1)))
-    ports.extend((_abi_port("cu_seqlens_q", "int32", (2,)),
-                  _abi_port("seqused_ori_kv", "int32", (1,))))
-    if compressed_cache:
-        ports.append(_abi_port("seqused_cmp_kv", "int32", (1,)))
-    ports.extend((_abi_port("sinks", "fp32", (heads,), mode="dense"),
-                  _abi_port("metadata", "int32", (_MQSMLA_METADATA_ELEMENTS,))))
+    bf16_sparse = quant_mode == KV_QUANT_BF16
+    if bf16_sparse:
+        kv_shape = (1, page_size, 1, V41_HEAD_DIM)
+        ports = [
+            _abi_port("q", "bf16", query_shape, mode="dense"),
+            _abi_port("ori_kv", "bf16", kv_shape, mode="dense"),
+        ]
+        if compressed_cache:
+            ports.append(_abi_port("cmp_kv", "bf16", kv_shape, mode="dense"))
+    else:
+        ports = [_abi_port("q", "bf16", query_shape, mode="dense"), original]
+        if compressed_cache:
+            ports.append(compressed)
+            if topk:
+                ports.append(_abi_port("cmp_sparse_indices", "int32", (1, 1, topk)))
+        ports.append(_abi_port("ori_block_table", "int32", (1, 1)))
+        if compressed_cache:
+            ports.append(_abi_port("cmp_block_table", "int32", (1, 1)))
+        ports.extend((_abi_port("cu_seqlens_q", "int32", (2,)),
+                      _abi_port("seqused_ori_kv", "int32", (1,))))
+        if compressed_cache:
+            ports.append(_abi_port("seqused_cmp_kv", "int32", (1,)))
+        ports.extend((_abi_port("sinks", "fp32", (heads,), mode="dense"),
+                      _abi_port("metadata", "int32", (_MQSMLA_METADATA_ELEMENTS,))))
     dsl = quant_mode is None
+    abi_id = (
+        cann_symbols.SparseFlashMla if bf16_sparse
+        else MQSMLA_DSL_NATIVE if dsl else MQSMLA_NATIVE
+    )
+    graph_motif = (
+        "sparse_flash_mla" if bf16_sparse
+        else "mixed_quant_sparse_flash_mla_dsl" if dsl else "mixed_quant_sparse_flash_mla"
+    )
     registry = resolve_abi_registry()
     snapshot = registry.get_snapshot(soc_arch)
     query_track = next((value for value in STACK_TRACKS if value == pr_track), None)
@@ -463,8 +488,8 @@ def _verify_mqsmla_decode_abi(
         raise ModelingError(f"abi_query_invalid_pr_track:{pr_track!r}")
     key = AbiQueryKey.create(
         soc_arch=snapshot.device_arch, sku_id=sku_id or _MQSMLA_DEFAULT_SKUS.get(snapshot.device_arch, snapshot.sku_id),
-        abi_id=MQSMLA_DSL_NATIVE if dsl else MQSMLA_NATIVE,
-        graph_motif="mixed_quant_sparse_flash_mla_dsl" if dsl else "mixed_quant_sparse_flash_mla",
+        abi_id=abi_id,
+        graph_motif=graph_motif,
         model_scope="target", draft_quant_mode="none", pr_track=query_track,
         operands=tuple(ports), outputs=(_abi_port("attn_out", "bf16", query_shape, mode="dense"),),
         rank_placement="local", world_size=1, comm_group_id="none", comm_domain_width=1,
@@ -475,7 +500,11 @@ def _verify_mqsmla_decode_abi(
         dcp_size=1, is_act_and_mul=False, enabled_stack_passes=frozenset(),
         stack_or_cann_version=snapshot.stack_or_cann_version,
     )
-    providers = frozenset({"tilelang"}) if dsl else frozenset()
+    providers = (
+        explicit_providers
+        if explicit_providers is not None
+        else (frozenset({"tilelang"}) if dsl else frozenset())
+    )
     return registry.verify(
         key, track_spec=Slot.of(track_spec) if track_spec is not None else EMPTY_SLOT, manifest_bindings=manifest_bindings,
         installed_providers=providers,
@@ -501,6 +530,18 @@ def mqsmla_abi_admission_reason(
     eff_page_size = max(1, int(page_size or MQSMLA_DEFAULT_PAGE_SIZE))
     if quant_mode is None and eff_page_size > MQSMLA_DSL_MAX_PAGE_SIZE:
         return f"mqsmla_dsl_page_size_exceeds_limit:{eff_page_size}>{MQSMLA_DSL_MAX_PAGE_SIZE}"
+    fields = dict(runtime_metadata or ())
+    explicit_providers: frozenset[str] | None = None
+    if "installed_providers_declared" in fields and bool(fields["installed_providers_declared"]):
+        if "installed_providers" in fields:
+            raw_providers = fields["installed_providers"]
+            explicit_providers = frozenset(
+                str(item).strip()
+                for item in (_iter_values(raw_providers) if isinstance(raw_providers, (list, tuple, set, frozenset)) else ())
+                if str(item).strip()
+            )
+        else:
+            explicit_providers = frozenset()
     verdict = _verify_mqsmla_decode_abi(
         soc_arch=soc_arch,
         sku_id=resolved_sku,
@@ -512,6 +553,7 @@ def mqsmla_abi_admission_reason(
         pr_track=pr_track,
         track_spec=track_spec,
         manifest_bindings=bindings,
+        explicit_providers=explicit_providers,
     )
     if verdict.status not in _MQSMLA_ADMITTED_STATUSES:
         return f"mqsmla_abi_not_admitted:{verdict.status}:{verdict.rejection_reason}"
@@ -519,16 +561,21 @@ def mqsmla_abi_admission_reason(
 
 
 def static_mqsmla_reason(*, arch: str, cp: int, tp: int, layer_plans: _LayerPlans, model: ModelSpec) -> str | None:
-    """Full static preflight for a default-installed MQSMLA decode policy."""
-    if str(arch).lower() != A5_ARCH:
+    """Full static preflight for a default-installed MQSMLA/SparseFlashMla decode policy."""
+    arch_lower = str(arch).lower()
+    if arch_lower not in {A3_ARCH, A5_ARCH}:
         return ARCH_REASON
     if model.activation_dtype != BF16_ACTIVATION:
         return ACTIVATION_REASON
     if not all(plan.num_kv_heads == 1 and plan.head_dim == V41_HEAD_DIM
                and plan.qk_rope_head_dim == V41_ROPE_DIM for plan in layer_plans):
         return GEOMETRY_REASON
-    reason = automatic_mqsmla_reason(tp=tp, cp=cp, layer_plans=layer_plans)
-    return reason or packed_cache_reason(model)
+    reason = automatic_mqsmla_reason(tp=tp, cp=cp, layer_plans=layer_plans, arch=arch_lower)
+    if reason is not None:
+        return reason
+    if arch_lower == A3_ARCH:
+        return None if mqsmla_quant_mode_of(model, V41_HEAD_DIM) == KV_QUANT_BF16 else CACHE_REASON_PREFIX + "window"
+    return packed_cache_reason(model)
 
 
 def _effective_binding_name(entry: _MetadataValue) -> str | None:
@@ -584,9 +631,11 @@ def apply_compose_v41_a5_defaults(
     if not _is_mutable_mapping(model_fields):
         raise TypeError("model metadata must be a mutable mapping")
     declared = normalize_regions(model_fields.get("cache_representations"))
+    kv_dtype_val = model_dict.get("kv_dtype")
+    bf16_kv = isinstance(kv_dtype_val, str) and kv_dtype_val.strip().lower() in {"bf16", "bfloat16"}
     override = (declared is not None
                 and declared != normalize_regions(V41_A5_CACHE_FORMATS))
-    if declared is None:
+    if declared is None and not bf16_kv:
         regions = deepcopy(V41_A5_CACHE_FORMATS)
         if not _is_cache_region_table(regions):
             raise ModelingError("invalid_v41_cache_region_declaration")
@@ -618,7 +667,7 @@ def apply_compose_v41_a5_defaults(
             notes.append(_selected_note(MQSMLA_FAMILY, eff_mqsmla, eff_mqsmla,
                                        "explicit_declaration_preserved"))
         return notes
-    if override:
+    if override or (declared is None and bf16_kv):
         notes.append(_analytical_selection_note(MQSMLA_FAMILY, CACHE_OVERRIDE_REASON))
         return notes
     reason = automatic_mqsmla_reason(tp=tp, cp=cp, layer_plans=layer_plans)

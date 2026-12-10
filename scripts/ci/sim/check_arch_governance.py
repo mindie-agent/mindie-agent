@@ -57,6 +57,7 @@ if __package__:
     from ..check_sim_decouple import audit_ag021
     from ._arch_governance_ag012 import check_ag012
     from ._arch_governance_ag015 import check_ag015
+    from ._arch_governance_ratchet import check_ratchet_gates
     from ._arch_governance_runtime import (
         _LEGACY_UPWARD_IMPORTS,
         AG002_NODE_TYPES,
@@ -100,6 +101,7 @@ else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     from _arch_governance_ag012 import check_ag012
     from _arch_governance_ag015 import check_ag015
+    from _arch_governance_ratchet import check_ratchet_gates
     from _arch_governance_runtime import (  # noqa: F401
         _LEGACY_UPWARD_IMPORTS,
         AG002_NODE_TYPES,
@@ -223,6 +225,8 @@ CANONICAL_CONCEPT_OWNERS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "DSparkPreparePlan": ("mindie_agent/sim/catalog/draft_spec.py",),
     "DraftStepSchedule": ("mindie_agent/sim/catalog/draft_spec.py",),
     "SpeculativeExecutionContract": ("mindie_agent/sim/catalog/draft_spec.py",),
+    "SemanticWorkItem": ("mindie_agent/sim/ir/subgraph_conservation.py",),
+    "SubgraphConservationReceipt": ("mindie_agent/sim/ir/subgraph_conservation.py",),
     "UbAdmissionReceipt": ("mindie_agent/sim/templates/contracts.py",),
     "TierLoweringOutcome": ("mindie_agent/sim/templates/contracts.py",),
     "DualTierLoweringReceipt": ("mindie_agent/sim/templates/contracts.py",),
@@ -1766,6 +1770,7 @@ _AG020_STR_TRANSFORMS: frozenset[str] = frozenset({
 _AG020_RE_METHODS: frozenset[str] = frozenset({"search", "match", "fullmatch"})
 _ZERO_ALLOWLIST_RULES: frozenset[str] = frozenset({
     "AG014", "AG016", "AG017", "AG018", "AG019", "AG020",
+    "AG021-INH", "AG022", "AG023", "AG024", "AG025",
 })
 
 
@@ -2316,7 +2321,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             active = filter_allowlisted(all_current)
         decouple = ()
         if args.strict:
-            active += scan_runtime(root) + tuple(check_ag012(root))
+            active += scan_runtime(root) + tuple(check_ag012(root)) + tuple(check_ratchet_gates(root))
             decouple = audit_ag021(root)
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)

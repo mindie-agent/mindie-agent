@@ -61,7 +61,9 @@ if TYPE_CHECKING:
     class _ProjectionTensors(Protocol):
         def result(self, producer: str, shape: tuple[int, ...], /) -> TensorValue: ...
 
-        def contiguous(self, value: TensorValue, name: str, /, *, reason: str) -> TensorValue: ...
+        def contiguous(
+            self, value: TensorValue, name: str, /, *, reason: str, materialize_as_strided: bool = False,
+        ) -> TensorValue: ...
 
         def materialize(
             self, value: TensorValue, name: str, /, *, reason: str, dtype: str,
@@ -259,7 +261,7 @@ def lower(
     raw_gate_start = len(builder_state.ops)
     raw_gate = tensors.reshape(raw_gate, (1, tokens, heads, dk), name='kda_decay_reshape')
     raw_gate = tensors.contiguous(raw_gate, 'kda_decay_contiguous',
-                                  reason='packed_BFG_raw_gate_contiguous')
+                                  reason='packed_BFG_raw_gate_contiguous', materialize_as_strided=True)
     if beta_preprocessed and len(builder_state.ops) > raw_gate_start:
         # Preserve kda_bfg FIFO order so the stream join waits for both beta and raw_gate.
         _placement(b, raw_gate_start, stream='kda_bfg', after=(beta,))

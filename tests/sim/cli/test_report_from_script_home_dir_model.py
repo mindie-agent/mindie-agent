@@ -22,6 +22,7 @@ from mindie_agent.sim.schema.json_wire import json_payload
 from mindie_agent.sim.schema.stack import redact_launch_value
 
 _REPORT_ARGS = (
+    "--admission-mode", "uncertified_structural_probe",
     "--hardware", "a5", "--tp", "1", "--dp", "1", "--concurrency", "1",
     "--deployment-mode", "colocated", "--prompt-tokens", "512", "--output-tokens", "64",
     "--tpot-ms", "50", "--ttft-ms", "5000", "--json",
@@ -42,7 +43,7 @@ def _write_model(model_dir: Path) -> None:
         "head_dim": 128,
         "vocab_size": 151936,
         "max_position_embeddings": 32768,
-        "torch_dtype": "bfloat16",
+        "torch_dtype": "bfloat16", "qkv_bias": False,
     }
     (model_dir / "config.json").write_text(json.dumps(config), encoding="utf-8")
 

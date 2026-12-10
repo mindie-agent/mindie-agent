@@ -235,15 +235,22 @@ def test_skew_moves_half_of_one_peer_allotment():
     assert sum(skewed) == 100
 
 
+def _has_two_visible_dies() -> bool:
+    raw = os.environ.get("ASCEND_RT_VISIBLE_DEVICES", "").strip()
+    return len([tok for tok in raw.split(",") if tok.strip()]) >= 2
+
+
 _TWO_DIES = pytest.mark.skipif(
-    os.environ.get("ASCEND_RT_VISIBLE_DEVICES") != "5,6",
-    reason="HCCL rank tests require live A5 dies 5 and 6",
+    not _has_two_visible_dies(),
+    reason="HCCL rank tests require >= 2 visible Ascend NPU dies in ASCEND_RT_VISIBLE_DEVICES",
 )
 
 
 @pytest.fixture
 def live_torch():
-    assert os.environ["ASCEND_RT_VISIBLE_DEVICES"] in {"5", "5,6"}
+    from tests.profiler.live_npu_bench_support import visible_live_phy_ids
+
+    visible_live_phy_ids(min_count=1)
     torch = pytest.importorskip("torch")
     pytest.importorskip("torch_npu")
     torch.npu.set_device(0)
@@ -277,7 +284,10 @@ def test_emitted_script_places_local_rank_bind_before_collectives():
 @pytest.mark.live_npu
 @_TWO_DIES
 def test_script_never_probes_device_count_and_binds_local_rank_first():
-    plan = _two_rank_plan(allowed_phy_ids=[5, 6], duration_s=40)
+    from tests.profiler.live_npu_bench_support import visible_live_phy_ids
+
+    dies = visible_live_phy_ids(min_count=2)[:2]
+    plan = _two_rank_plan(allowed_phy_ids=list(dies), duration_s=40)
     run, results, workspace = run_ranks(plan, live=True, timeout=70)
     try:
         assert run.errors == {}
@@ -289,7 +299,7 @@ def test_script_never_probes_device_count_and_binds_local_rank_first():
             header = records[0]
             assert header["rank"] == rank
             assert header["local_rank"] == rank
-            assert header["physical_die"] == {"physical_id": 5 + rank, "allowed": True}
+            assert header["physical_die"] == {"physical_id": dies[rank], "allowed": True}
             assert any(x.get("op") == "all_reduce" and x.get("validated") for x in records[1:])
     finally:
         release_temp_workspace(workspace)

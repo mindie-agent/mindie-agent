@@ -2780,6 +2780,10 @@ def compile_applied_origin(
     bind_residual_norm: _BindResidualNorm,
 ) -> tuple[PhysicalKernelPlan, tuple[FusedPipelineDescriptor, ...]]:
     """Bind the applied executable once, preserving the original semantic and workload identity."""
+    from mindie_agent.sim.catalog.subgraph_obligations import (
+        project_frozen_subgraph_demand,
+        project_subgraph_demand,
+    )
     from mindie_agent.sim.ir.bindings import canonical_sha256
 
     original.validate_executable_abis()
@@ -2810,10 +2814,19 @@ def compile_applied_origin(
     kernels_by_rank, pipelines = _applied_origin_lineage(applied_plan, applied, region_aliases)
     kernels_by_rank, capture = CanonicalOriginSpine.project_capture_regions(kernels_by_rank, rewritten.executable)
     buffers = {buffer.buffer_id: buffer for buffer in (*original.persistent_buffers, *applied_plan.persistent_buffers)}
+    demand = project_subgraph_demand(applied_plan.subgraph_demand, applied_plan.kernels_by_rank, kernels_by_rank)
+    frozen = project_frozen_subgraph_demand(original.pre_contraction_demand, original.kernels_by_rank, kernels_by_rank)
+    envelope = replace(
+        applied_plan.execution_envelope.value,
+        subgraph_demand_sha256=demand.value.ledger_sha256 if demand.present else "",
+        pre_contraction_demand_sha256=frozen.value.ledger_sha256 if frozen.present else "",
+    )
     plan = replace(
         original, kernels_by_rank=kernels_by_rank, semantic_regions=applied_plan.semantic_regions,
+        subgraph_demand=demand, pre_contraction_demand=frozen,
+        structural_aliases=applied_plan.structural_aliases,
         persistent_buffers=tuple(buffers.values()), capture_segments=capture,
-        execution_envelope=applied_plan.execution_envelope,
+        execution_envelope=Slot.of(envelope),
         rewrite_plan_digest=applied.plan_sha256,
         memory_bindings_sha256=canonical_sha256((original.memory_bindings_sha256, tuple(buffers.values()))),
     )

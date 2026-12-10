@@ -289,6 +289,8 @@ class LogicalOpAttributes:
     megamoe_geometry_eligible: Slot[bool] = EMPTY_SLOT
     projection_role: Slot[OpFamilyId] = EMPTY_SLOT
     selection_index_read_bytes: Slot[float] = EMPTY_SLOT
+    vocab_size: Slot[int] = EMPTY_SLOT
+    attention_local_pairs: Slot[int] = EMPTY_SLOT
     abi: Slot[LogicalAbiDeclaration] = EMPTY_SLOT
 
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
@@ -352,6 +354,8 @@ class LogicalOpAttributes:
             "matrix_geometry": encode(self.matrix_geometry), "source_views": encode(self.source_views),
             "input_names": encode(self.input_names), "commit_versions": encode(self.commit_versions),
             "root_storage_shape": encode(self.root_storage_shape),
+            "vocab_size": encode(self.vocab_size),
+            "attention_local_pairs": encode(self.attention_local_pairs),
         }
 
     def canonical_slots(self, wire: CanonicalBytesEncoder) -> tuple[bytes, ...]:
@@ -376,7 +380,8 @@ class LogicalOpAttributes:
             wire(self.norm_caller_weight_offset), wire(self.norm_weight_offset), wire(self.comm_dtype), wire(self.norm_weight_dtype),
             wire(self.prefill_kv_handoff_dtype), wire(self.weight_dtype), wire(self.speculative_role), wire(self.kv_pointwise_kind),
             wire(self.source), wire(self.declared_contract), wire(self.matrix_geometry), wire(self.source_views), wire(self.input_names),
-            wire(self.commit_versions), wire(self.root_storage_shape),
+            wire(self.commit_versions), wire(self.root_storage_shape), wire(self.vocab_size),
+            wire(self.attention_local_pairs),
         )
 
 

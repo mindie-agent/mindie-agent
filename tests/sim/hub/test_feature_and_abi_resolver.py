@@ -19,14 +19,21 @@ from math import inf, nextafter
 from pathlib import Path
 
 import pytest
+from mindie_agent.contracts.cann_abi import parse_cann_version
 from mindie_agent.contracts.ir.types import MeshAxis
 from mindie_agent.sim.backends.abi_registry import default_sku_for_arch, load_abi_snapshots
 from mindie_agent.sim.feature_mechanisms import load_runtime_stack_manifest
-from mindie_agent.sim.hub.abi_resolver import DefaultAbiCapabilityResolver, load_cann_abi_snapshot
+from mindie_agent.sim.hub.abi_resolver import (
+    DefaultAbiCapabilityResolver,
+    load_cann_abi_snapshot,
+    mqsmla_heads_supported,
+    resolve_abi_registry,
+)
 from mindie_agent.sim.hub.feature_resolver import FeatureMechanismResolver, FeatureRequestOptions
 from mindie_agent.sim.hub.lowering import _ordered_edges
 from mindie_agent.sim.ir import ResolvedWeightQuant, cache_abi, linear_sharding
-from mindie_agent.sim.ir.domain_types import AbiPinBinding, KernelId
+from mindie_agent.sim.ir.bindings import DTypeCode, RuntimeEnvSemantics
+from mindie_agent.sim.ir.domain_types import AbiPinBinding, KernelId, StackBindingEntry
 from mindie_agent.sim.ir.feature_plan import ServingAndOffloadFeatureConfig
 from mindie_agent.sim.ir.hub_contracts import (
     LayerQuantBinding,
@@ -37,6 +44,10 @@ from mindie_agent.sim.ir.hub_contracts import (
 from mindie_agent.sim.ir.linear_sharding import LinearShardingPlan
 from mindie_agent.sim.ir.logical_graph import LogicalOpNode, ParallelTopology
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Metric, Slot
+from mindie_agent.sim.prediction.frontend.mqsmla_abi_declaration import (
+    KV_QUANT_FP8,
+    build_mqsmla_abi_query,
+)
 from mindie_agent.sim.prediction.runtime.contracts import (
     EngineObserver,
     MsimObsRecord,
@@ -98,7 +109,7 @@ def _hardware(arch):
                                PrimitiveTableBinding("disabled", sku, "", (), ()))
 
 
-_QUANT = LayerQuantBinding(0, "int8", "int8", "int8", "bf16", "int8", "stack_default")
+_QUANT = LayerQuantBinding(0, "int8", "int8", "int8", "bf16", DTypeCode.INT8, "stack_default")
 _MODEL = ModelSpec("example", 1, 4096, 32, 128, 8192, 32768, num_experts=128, top_k=8, moe_intermediate_size=2048)
 
 
@@ -121,6 +132,93 @@ def test_typed_feature_precedence_and_prefix_alignment():
     with pytest.raises(ModelingError, match="conflicting_feature_request:sequence_parallel"):
         _features(replace(request, sp=Override.of(True), exclude_optimizations=frozenset({"sequence_parallel"})), topology=topology)
     assert load_vllm_ascend_manifest()["manifest_revision"].startswith("0744daa")
+
+
+@pytest.mark.parametrize("ep", [4, 8])
+def test_flashcomm1_tp1_does_not_request_sequence_parallel(ep):
+    request = FeatureRequestOptions(env_enable_flashcomm1=Override.of(True))
+    plan = _features(request, topology=ParallelTopology(1, ep, ep, 1, False))
+    assert not plan.parallel.sp_enabled
+    assert not plan.essence.sequence_parallel.enabled
+    assert not plan.rejected_features
+
+
+@pytest.mark.parametrize(("ep", "pp"), [(2, 1), (2, 2)])
+def test_flashcomm1_rejects_invalid_tp_mesh(ep, pp):
+    request = FeatureRequestOptions(env_enable_flashcomm1=Override.of(True))
+    with pytest.raises(ModelingError, match="MX-03"):
+        _features(request, topology=ParallelTopology(4, 1, ep, pp, False))
+
+
+@pytest.mark.parametrize(("tp", "admitted"), [(4, False), (2, True), (1, True)])
+def test_a5_mqsmla_ngp15_local_head_domain(tp, admitted):
+    heads = 128 // tp
+    assert mqsmla_heads_supported(heads) is admitted
+    query = build_mqsmla_abi_query(
+        quant_mode=KV_QUANT_FP8, active_q=1, heads=heads, batch=1,
+        compressed_cache=True, topk_present=True, topk=128,
+    )
+    verdict = resolve_abi_registry().verify(query)
+    assert (verdict.status == "admitted_shipping") is admitted
+    if not admitted:
+        assert "mqsmla_local_q_heads=32:requires_n1_ge_64" in verdict.rejection_reason
+
+
+@pytest.mark.parametrize(("arch", "symbol"), [
+    ("A5", "KvCompressEpilogV2"),
+    ("A5", "SwigluGroupQuant"),
+    ("A5", "GroupedMatmulSituQuant"),
+    ("A5", "SituMxQuant"),
+    ("A5", "aclnnRmsNormDynamicMxQuant"),
+    ("A3", "MlaPreprocess"),
+    ("A3", "aclnnMoeGatingTopKHash"),
+    ("A5", "aclnnMoeGatingTopKHash"),
+    ("A5", "_scatter_k_scale_kernel"),
+    ("A5", "fused_gdn_prepare_kernel"),
+    ("A5", "fused_qkvzba_split_reshape_cat_kernel"),
+    ("A5", "ScatterNdUpdateSk"),
+])
+def test_wave_b_c_u65_catalog_seals(arch, symbol):
+    registry = resolve_abi_registry()
+    (row,) = registry.lookup(symbol, arch)
+    assert row.dtype_tuple and len(row.dtype_tuple) == len(row.allowed_output_tuples)
+    assert row.probe_signature_sha256 and row.source_ref.source_sha256
+    assert row.symbol_or_kernel in load_cann_abi_snapshot(arch).available_symbols
+
+
+def test_kv_compressor_abi_pin_precedence():
+    source = build_mqsmla_abi_query(
+        quant_mode=KV_QUANT_FP8, active_q=1, heads=64, batch=1,
+        compressed_cache=True, topk_present=True, topk=128,
+    )
+    cache = OperandPortSig.create("cache", "uint8", "ND", False, (1, 128, 1, 584), "none", (), "none", ())
+    values = OperandPortSig.create("x", "bf16", "ND", False, (1, 512), "dense", (), "none", ())
+    slots = OperandPortSig.create("slot_mapping", "int32", "ND", False, (1,), "none", (), "none", ())
+    v1, v2 = "aclnnKvCompressEpilog", "KvCompressEpilogV2"
+    query = replace(source, abi_id=v2, operands=(cache, values, slots), outputs=(cache,),
+                    graph_motif="kv_compress_epilog", has_kpool_indexer=False)
+    op = LogicalOpNode("s0.l0.compress", "kv_compress", 0, "decode", (), (), (), (), "kv_compress_epilog")
+    policy = StackBindingPolicy("vllm-ascend", "decode", "colocated")
+
+    def bind(*, stack_pin="", caller_pin=""):
+        return DefaultAbiCapabilityResolver().resolve_abi(
+            logical_op=op, hw=_hardware("A5"), cann_abi_snapshot=load_cann_abi_snapshot("A5"),
+            stack_policy=replace(
+                policy,
+                stack_bindings=(StackBindingEntry(op.op_id, KernelId(stack_pin)),) if stack_pin else (),
+                caller_pins=(AbiPinBinding(op.op_id, KernelId(caller_pin)),) if caller_pin else (),
+            ),
+            quant_binding=_QUANT, requested_layout="ND", abi_query=Slot.of(query),
+        )
+
+    automatic = bind()
+    stack = bind(stack_pin=v1)
+    caller = bind(stack_pin=v1, caller_pin=v2)
+    assert (automatic.abi_id, automatic.binding_origin) == (v2, "auto_default")
+    assert (stack.abi_id, stack.binding_origin) == (v1, "stack_policy")
+    assert (caller.abi_id, caller.binding_origin) == (v2, "caller")
+    with pytest.raises(UnmodeledCapabilityError, match="caller_abi_unavailable"):
+        bind(stack_pin=v1, caller_pin="unavailable")
 
 
 def test_v2_stack_manifest_binding_reaches_both_feature_paths():
@@ -203,9 +301,13 @@ def test_qfa_joint_io_and_release_provider():
     op = LogicalOpNode("attn", "attention", 0, "decode", (), (), (), (), "attention",
                        (("fa_quant_mode", "mxfp8_qfa"), ("local_gqa_ratio", 8), ("max_query_tokens", 8)))
 
-    def bind(invocation, release="26.2.rc1", providers=provider, caller_pins=()):
+    def bind(invocation, release="26.2.rc1", providers=provider, caller_pins=(), snapshot_providers=None):
+        runtime_env = RuntimeEnvSemantics(parse_cann_version(release), installed_providers=providers)
         return DefaultAbiCapabilityResolver().resolve_abi(
-            logical_op=op, hw=hw, cann_abi_snapshot=load_cann_abi_snapshot("A5", release, installed_providers=providers),
+            logical_op=op, hw=replace(hw, runtime_env=Slot.of(runtime_env)),
+            cann_abi_snapshot=load_cann_abi_snapshot(
+                "A5", release, installed_providers=providers if snapshot_providers is None else snapshot_providers,
+            ),
             stack_policy=StackBindingPolicy("vllm-ascend", "decode", "colocated",
                                             tuple(AbiPinBinding(selector, KernelId(pin)) for selector, pin in caller_pins)), quant_binding=_QUANT,
             requested_layout="PA_NZ", abi_query=EMPTY_SLOT if invocation is None else Slot.of(invocation),
@@ -223,6 +325,8 @@ def test_qfa_joint_io_and_release_provider():
         bind(replace(query, outputs=(replace(output, dtype="fp32"),)))
     with pytest.raises(UnmodeledCapabilityError, match="executable_abi_unavailable"):
         bind(query, providers=frozenset())
+    with pytest.raises(UnmodeledCapabilityError, match="executable_abi_unavailable"):
+        bind(query, providers=frozenset(), snapshot_providers=provider)
     with pytest.raises(UnmodeledCapabilityError, match="executable_abi_unavailable"):
         bind(query, release="9.2")
     pins = (("attn", abi_id),)

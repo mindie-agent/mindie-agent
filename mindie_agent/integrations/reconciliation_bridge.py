@@ -21,6 +21,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Generic, Literal, Protocol, TypeVar, cast
 
+from mindie_agent.contracts.diagnostic import OnboardingGapLedger
 from mindie_agent.contracts.ir.types import AccuracyTier
 from mindie_agent.contracts.reconciliation import (
     RECONCILIATION_REPORT_SCHEMA_V2,
@@ -40,6 +41,7 @@ from mindie_agent.contracts.reconciliation import (
     ReconciliationScope,
     execution_slice_for_capture_mode,
 )
+from mindie_agent.contracts.stage_e_admission import ProvenanceTier, SimulationAdmissionMode
 from mindie_agent.core.cli_kit import InputPayloadError
 from mindie_agent.core.io import sha256_file
 
@@ -53,6 +55,12 @@ DvfsReplayMode = Literal["auto", "piecewise", "scalar_callback"]
 
 _ExpectedPlanClockReplay = Callable[[ExpectedStepPlan, DvfsEstimate], ExpectedStepPlan]
 _INLINE_LEDGER_BUDGET_BYTES = 25_000_000
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
+
+def _reject_diagnostic(*values: object) -> None:
+    if any(isinstance(value, OnboardingGapLedger) or value == ProvenanceTier.DIAGNOSTIC_UNSEALED for value in values):
+        raise ValueError("diagnostic_unsealed_execution_forbidden")
 
 
 def _physical_expected_plan(
@@ -64,9 +72,13 @@ def _physical_expected_plan(
     from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
     from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
 
+    _reject_diagnostic(receipt, plan)
     if not isinstance(receipt, EvaluatedOriginReceipt) or not isinstance(plan, PhysicalKernelPlan):
         raise TypeError("reconciliation_receipt_or_plan_invalid")
 
+    _reject_diagnostic(receipt.provenance_tier)
+    if plan.execution_envelope.present:
+        _reject_diagnostic(plan.execution_envelope.value.provenance_tier)
     expected = project_expected_step_plan(
         receipt, plan, rank=rank, scope=scope, subgraph_ids=subgraph_ids, fit_capture_uris=fit_capture_uris,
     )
@@ -137,11 +149,13 @@ def compile_expected_step_plan(
     case: object, request: object, capture: object, *,
     scope: ReconciliationScope, subgraph_ids: tuple[str, ...] = (), fit_capture_uris: tuple[str, ...] = (),
 ) -> tuple[ExpectedStepPlan, _ExpectedPlanClockReplay]:
+    from mindie_agent.sim.public.sdk import _reject_diagnostic as reject_diagnostic_case
     from mindie_agent.sim.reconciliation.contracts import ProfilerCapture
     from mindie_agent.sim.reconciliation.ruler import compile_reconciliation_step
     from mindie_agent.sim.schema.case import Case
     from mindie_agent.sim.schema.step import StepRequest
 
+    reject_diagnostic_case(case, request, capture)
     if not isinstance(case, Case) or not isinstance(request, StepRequest) or not isinstance(capture, ProfilerCapture):
         raise TypeError("reconciliation_case_request_or_capture_invalid")
     plan, receipt, replay = compile_reconciliation_step(case, request, capture)
@@ -177,6 +191,7 @@ def reconcile_sim_capture(
     from mindie_agent.sim.ir.physical_plan import PhysicalKernelPlan
     from mindie_agent.sim.reconciliation.contracts import CapturePair, ProfilerCapture
 
+    _reject_diagnostic(receipt, plan, capture, paired_captures)
     original_plan = plan
     if not isinstance(receipt, EvaluatedOriginReceipt) or not isinstance(plan, PhysicalKernelPlan):
         raise TypeError("reconciliation_receipt_or_plan_invalid")
@@ -406,6 +421,7 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
         capture = _load_capture(args, metadata)
         request = StepRequest(
             phase=args.phase, tokens=args.tokens, context=args.context, sequences=args.sequences, scope=args.scope,
+            admission_mode=_PROBE,
         )
         case = parse_case(_load_cli_json(args.case_option or args.case))
         observed = project_observed_step_bundle(capture)
@@ -462,7 +478,9 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
 
         return NonKernelRecordLedger(tuple(
             NonKernelRecord(
-                row.record_kind, row.op_or_event_name, row.capture_window_id, row.rank, row.device_id,
+                # The legacy ledger groups HCCL scheduling rows with wrappers.
+                "hccl_wrapper" if row.record_kind == "hccl_aicpu_schedule" else row.record_kind,
+                row.op_or_event_name, row.capture_window_id, row.rank, row.device_id,
                 row.stream_id, row.task_id, row.event_gen, row.parent_edge_id, row.start_ns,
                 row.duration_ns, row.join_status,
             )
@@ -651,7 +669,7 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
             width, remainder = divmod(queries, batch)
             if remainder:
                 return None, "missing_profiled_row_geometry_evidence"
-            request = StepRequest("prefill", width, context, batch, scope="model")
+            request = StepRequest("prefill", width, context, batch, scope="model", admission_mode=_PROBE)
         elif selection.ragged_row_geometry is not None:
             try:
                 geometry = _capture_row_geometry(selection, capture_mode)
@@ -676,7 +694,7 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
             )
             request = StepRequest(
                 "decode", max(geometry.live_widths), context, batch, scope="model",
-                requests=views, padded_tokens=queries,
+                requests=views, padded_tokens=queries, admission_mode=_PROBE,
             )
         else:
             # A declared witness must bind to this CSV, rank and step before replay.
@@ -688,7 +706,7 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
                 and queries % batch == 0
                 and queries // batch >= expected_width
             ):
-                request = StepRequest("decode", queries // batch, context, batch, scope="model")
+                request = StepRequest("decode", queries // batch, context, batch, scope="model", admission_mode=_PROBE)
             elif (
                 capture_mode in {"aclgraph_full_decode", "aclgraph_piecewise"}
                 and not profile.has_explicit_active_batch_size
@@ -706,7 +724,7 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
                 ]
                 request = StepRequest(
                     "decode", expected_width, context, batch, scope="model",
-                    requests=views, padded_tokens=queries,
+                    requests=views, padded_tokens=queries, admission_mode=_PROBE,
                 )
             else:
                 return None, "missing_profiled_row_geometry_evidence"
@@ -726,7 +744,7 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
         options: dict[str, CaptureOption] = {
             "dp": metadata.dp, "tp": metadata.tp, "ep": metadata.ep, "pp": metadata.pp, "sp": metadata.sp,
             "pcp": metadata.pcp, "dcp": metadata.dcp, "prompt_tokens": prompt, "output_tokens": output,
-            "concurrency": batch, "graph_capture_mode": graph_mode[capture_mode],
+            "concurrency": batch, "graph_capture_mode": graph_mode[capture_mode], "admission_mode": _PROBE,
         }
         optional = {
             "layers": metadata.num_layers,
@@ -776,7 +794,10 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
                         model_input = {**model_input, "layers": metadata.num_layers}
             # The public composer accepts a catalog declaration with structural overrides.
             compose = cast(_ComposeCaptureModel, prediction_api.compose_case)
+            from mindie_agent.sim.public.sdk import _reject_diagnostic as reject_diagnostic_case
+
             case = compose(model_input, metadata.hardware, options=options)
+            reject_diagnostic_case(case)
             if capture_mode == "aclgraph_full_decode" and (
                 geometry is not None
                 or padded_decode_batch is not None
@@ -793,6 +814,7 @@ def install_reconciliation_runtime() -> Callable[[Namespace], dict[str, object]]
             elif capture_mode == "aclgraph_piecewise" and (geometry is not None or padded_decode_batch is not None):
                 case = replace(case, runtime=replace(case.runtime, piecewise_capture_keys=(queries,)))
             evaluation = prediction_api.evaluate_step(case, request)
+            reject_diagnostic_case(evaluation)
             table = evaluation.primitive_table.value if evaluation.primitive_table.present else None
             return _reconcile_legacy_capture(
                 evaluation.evaluated_origin, evaluation.physical_plan, capture, scope="model",

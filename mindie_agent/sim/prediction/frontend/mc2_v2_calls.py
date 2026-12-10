@@ -18,10 +18,14 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.bindings import DTypeCode, parse_dtype_code
 from mindie_agent.sim.ir.domain_types import AxisName, NodeId, PortName, SymbolName
 from mindie_agent.sim.ir.op_contracts import PortBindingRecord
-from mindie_agent.sim.ir.op_domain_contracts import DeclarationSource, TensorGeometry
+from mindie_agent.sim.ir.op_domain_contracts import (
+    DeclarationSource,
+    TensorGeometry,
+    TensorLayoutDeclaration,
+)
 from mindie_agent.sim.ir.op_extended_contracts import (
     MatrixExecutionDeclaration,
     Mc2RoutingDeclaration,
@@ -29,7 +33,9 @@ from mindie_agent.sim.ir.op_extended_contracts import (
     TransportExecutionDeclaration,
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
+from mindie_agent.sim.prediction.ssa_builder import MatmulParams, infer_outputs
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.tensors import TensorLayout, TensorValue
 
 if TYPE_CHECKING:
     from mindie_agent.sim.schema.case import Software
@@ -75,6 +81,11 @@ _COMBINE_SOURCE = DeclarationSource(
 )
 
 
+def receive_capacity(global_bs: int, tokens: int, ep: int, experts: int, top_k: int) -> int:
+    """Return the expanded tensor extent from the DispatchV2 InferShape."""
+    return (global_bs or tokens * ep) * min(experts // ep, top_k)
+
+
 def _typed_expert(gate: OpSpec, dispatch_id: str, width: int, rows: float, capacity: int) -> OpSpec:
     quant = gate.quant
     if (gate.deps != (dispatch_id,) or gate.local_shape[-1] != width
@@ -87,13 +98,21 @@ def _typed_expert(gate: OpSpec, dispatch_id: str, width: int, rows: float, capac
     producer = Slot.of(NodeId(dispatch_id))
     execution = gate.execution
     matrix = execution.matrix.value_or(MatrixExecutionDeclaration())
-    input_capacity = Slot.of((capacity, width))
-    output_capacity = Slot.of((capacity, gate.local_shape[1]))
+    in_val = TensorValue(dispatch_id, DTypeCode.INT8, TensorLayout.contiguous((capacity, width)))
+    (inferred_out,) = infer_outputs(
+        (in_val,),
+        MatmulParams(
+            (gate.local_shape[1], width),
+            output_dtype=Slot.of(parse_dtype_code(gate.quant.output_format.text_or(gate.dtype))),
+        ),
+    )
+    input_capacity = Slot.of(in_val.layout.shape)
+    output_capacity = Slot.of(inferred_out.shape)
     return replace(
         gate,
         ports=replace(
             gate.ports, activation_producer=producer, payload_producer=producer,
-            input_shape=input_capacity, output_shape=output_capacity,
+            output_layout=Slot.of(TensorLayoutDeclaration(shape=output_capacity)),
         ),
         execution=replace(
             execution, moe=replace(execution.moe, moe_transport_kind=Slot.of("arch22_v2_per_token_int8")),
@@ -146,7 +165,7 @@ def lower_v2(
     if valid_tokens is not None:
         valid_source_tokens = valid_tokens
     global_bs = selected.get("global_bs", 0) or tokens * ep
-    capacity = global_bs * min(experts // ep, top_k)
+    capacity = receive_capacity(global_bs, tokens, ep, experts, top_k)
     if received_assignments > capacity:
         raise ModelingError("arch22_v2_received_rows_exceed_capacity_declare_global_bs")
     gate, down = by_id.get(prefix + ".expert_up"), by_id.get(prefix + ".expert_down")
@@ -161,6 +180,8 @@ def lower_v2(
         out_format = down.quant.output_format
         if out_format != Slot.of(dtype):
             raise ModelingError("arch22_v2_requires_float_expert_return")
+    activation = by_id.get(prefix + ".expert_act")
+    full_activation = activation is not None and activation.local_shape[0] == capacity
     for name in (".expert_up", ".expert_act", ".expert_down"):
         op = by_id.get(prefix + name)
         if op is not None:
@@ -170,21 +191,36 @@ def lower_v2(
             output_width = width if name == ".expert_down" else (
                 op.local_shape[1] if name == ".expert_up" else op.local_shape[-1]
             )
-            # Expert-up shares the dispatch buffer's capacity. Its consumers
-            # publish the active rows they process.
+            input_capacity = (
+                Slot.of((capacity, width)) if name == ".expert_up" else
+                Slot.of((capacity, op.local_shape[-1])) if name == ".expert_down" and full_activation else
+                EMPTY_SLOT
+            )
+            if input_capacity.present:
+                in_rows, in_cols = input_capacity.value
+                op_abi = op.precision_abi.value if op.precision_abi.present else None
+                in_dtype = parse_dtype_code(op.quant.input_format.text_or(op_abi.input_dtype if op_abi else op.dtype))
+                out_dtype_code = parse_dtype_code(
+                    op.quant.output_format.text_or(op_abi.output_dtype if op_abi else op.dtype),
+                )
+                in_val = TensorValue("", in_dtype, TensorLayout.contiguous((in_rows, in_cols)))
+                (inferred_out,) = infer_outputs(
+                    (in_val,), MatmulParams((output_width, in_cols), output_dtype=Slot.of(out_dtype_code)),
+                )
+                op_ports = replace(
+                    op.ports, output_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(inferred_out.shape))),
+                )
+            else:
+                op_ports = op.ports
             by_id[op.op_id] = replace(
                 op,
-                ports=replace(
-                    op.ports,
-                    input_shape=Slot.of((capacity, width)) if name == ".expert_up" else op.ports.input_shape,
-                    output_shape=Slot.of((capacity, output_width)) if name == ".expert_up" else op.ports.output_shape,
-                ),
+                ports=op_ports,
                 execution=replace(
                     op.execution, moe=replace(op.execution.moe, moe_transport_kind=Slot.of("arch22_mc2_v2")),
                     matrix=Slot.of(replace(
                         matrix, matrix_output_capacity_shape=Slot.of((capacity, output_width)),
-                        matrix_input_capacity_shape=Slot.of((capacity, width))
-                        if name == ".expert_up" else matrix.matrix_input_capacity_shape,
+                        matrix_input_capacity_shape=input_capacity
+                        if input_capacity.present else matrix.matrix_input_capacity_shape,
                     )),
                 ),
             )
@@ -246,8 +282,8 @@ def _make_native_protocol_builder(
         dispatching = kind == "dispatch"
         kernel = "MoeDistributeDispatchV2" if dispatching else "MoeDistributeCombineV2"
         rows = math.ceil(received)
-        output_shape = (rows, width) if dispatching else (tokens, width)
-        outputs: tuple[TensorGeometry, ...] = abi_outputs if dispatching else (tensor("output", output_shape, dtype),)
+        out_dims = (rows, width) if dispatching else (tokens, width)
+        outputs: tuple[TensorGeometry, ...] = abi_outputs if dispatching else (tensor("output", out_dims, dtype),)
         returns = tuple(output.port.value for output in outputs[1:])
         effects = (("moe_dispatch",) if dispatching else
                    ("moe_fused_combine", "moe_reverse_transport", "moe_weighted_unpermute"))
@@ -291,7 +327,7 @@ def _make_native_protocol_builder(
             matrix=Slot.of(replace(
                 execution.matrix.value_or(MatrixExecutionDeclaration()),
                 matrix_input_capacity_shape=Slot.of((tokens if dispatching else capacity, width)),
-                matrix_output_capacity_shape=Slot.of((capacity, width) if dispatching else output_shape),
+                matrix_output_capacity_shape=Slot.of((capacity, width) if dispatching else out_dims),
             )),
             token_work=replace(execution.token_work, expected_rows=Slot.of(received)),
             moe=replace(execution.moe, moe_transport_kind=Slot.of("arch22_mc2_v2")),
@@ -316,7 +352,11 @@ def _make_native_protocol_builder(
             comm_axis=Slot.of(AxisName("ep")), comm_group_size=Slot.of(ep),
             reverse_of_collective=Slot(), reverse_of_collective_parts=(),
         )
-        ports = replace(original.ports, output_shape=Slot.of(output_shape), tensor_outputs=outputs)
+        ports = replace(
+            original.ports,
+            output_layout=Slot.of(TensorLayoutDeclaration(shape=Slot.of(out_dims))),
+            tensor_outputs=outputs,
+        )
         if not dispatching:
             ports = replace(ports, input_bindings=Slot.of((
                 *ports.input_bindings.value_or(()),

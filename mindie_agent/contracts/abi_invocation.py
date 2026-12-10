@@ -39,6 +39,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Literal, TypeAlias, TypeVar, cast
 
 from .cann_op_taxonomy import CannOpFamily, classify_cann_op
@@ -73,6 +74,17 @@ ABI_ECOSYSTEMS: tuple[AbiEcosystem, ...] = (
     "hccl",
     "ascendc",
 )
+
+
+class L1BackendKind(StrEnum):
+    CANN_ACLNN = "cann_aclnn"
+    CUSTOM_CSRC = ABI_ECOSYSTEMS[2]
+    TRITON_ASCEND = "triton_ascend"
+    TILELANG_PTO = "tilelang_pto"
+    COMM_FABRIC_OFFLOAD = "comm_fabric_offload"
+
+
+L1_BACKEND_KINDS: frozenset[L1BackendKind] = frozenset(L1BackendKind)
 
 AbiSourceOrigin = Literal[
     "modeled_sim",
@@ -687,6 +699,8 @@ __all__ = [
     "AbiTensorArg",
     "AbiTensorState",
     "AbiValueProvenance",
+    "L1_BACKEND_KINDS",
+    "L1BackendKind",
     "normalize_abi_dtype",
     "validate_attr_value",
 ]

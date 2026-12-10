@@ -11,20 +11,24 @@
 """Track A descriptor for rotary kernels."""
 
 from mindie_agent.sim.ir.hub_contracts import LeafKernelDescriptor
+from mindie_agent.sim.prediction.operators.triton import TRITON_BUFFER_FEATURE_FLAGS
 
 from .common import (
     ABI_IMPLEMENTATION,
     IMPLEMENTATION,
     PARTIAL_SOURCES,
     ROTARY_LEAF_ABIS,
+    ROTARY_TRITON_IDS,
     SOURCES,
     RotaryPhysics,
 )
 
 ROTARY_DESCRIPTOR = LeafKernelDescriptor(
     "rotary", frozenset({"vector_norm"}),
-    ROTARY_LEAF_ABIS | {IMPLEMENTATION, ABI_IMPLEMENTATION},
+    ROTARY_LEAF_ABIS | ROTARY_TRITON_IDS | {IMPLEMENTATION, ABI_IMPLEMENTATION},
     RotaryPhysics(),
+    declared_feature_flags=TRITON_BUFFER_FEATURE_FLAGS,
+    supports_periodic_waves=True,
     upstream_sources=tuple(source.relative_path for source in (*SOURCES, *PARTIAL_SOURCES)),
 )
 

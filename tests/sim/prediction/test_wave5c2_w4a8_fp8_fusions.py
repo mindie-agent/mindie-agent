@@ -12,10 +12,14 @@
 
 import pytest
 from mindie_agent.contracts.abi_registry import symbols
+from mindie_agent.contracts.stage_e_admission import SimulationAdmissionMode
 from mindie_agent.sim import api
 from mindie_agent.sim.compose.structure_subgraphs import subgraph_contract
 from mindie_agent.sim.ir.leaf_specs import SparseIndexerKernelSpec
+from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.step import OriginStepEvaluation, StepRequest
+
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
 
 pytestmark = pytest.mark.tier1
 
@@ -33,9 +37,10 @@ def test_indexed_float_cache_binds_sparse_attention(
     sku, model, quant, index_dtype, indexer_symbol, weight_dtype,
 ):
     case = api.compose_case(model, sku, options={
+        "admission_mode": _PROBE,
         "layers": 4, "tp": 8, "ep": 8, "quant": quant, "indexer_kv_dtype": index_dtype,
     })
-    result = api.evaluate_step(case, StepRequest("decode", 1, 512, 1, scope="model"))
+    result = api.evaluate_step(case, StepRequest("decode", 1, 512, 1, scope="model", admission_mode=_PROBE))
     assert isinstance(result, OriginStepEvaluation)
     result.physical_plan.validate_executable_abis()
     for _, kernels in result.physical_plan.kernels_by_rank:
@@ -54,12 +59,16 @@ def test_indexed_float_cache_binds_sparse_attention(
 
 
 def test_weight_only_kimi_uses_floating_absorption_and_expansion():
-    case = api.compose_case("kimi-k2.6", A5, options={
-        "layers": 16, "quant": "w4a16", "dp": 1, "tp": 8, "ep": 8, "pp": 1,
+    options = {
+        "admission_mode": _PROBE,
+        "layers": 16, "dp": 1, "tp": 8, "ep": 8, "pp": 1,
         "prompt_tokens": 512, "output_tokens": 48, "concurrency": 1,
-        "graph_capture_mode": "decode_only_graph_capture",
-    })
-    result = api.evaluate_step(case, StepRequest("decode", 1, 512, 1, scope="model"))
+        "graph_capture_mode": "decode_only_graph_capture", "exclude_optimizations": ("mla_prolog_fusion",),
+    }
+    with pytest.raises(ModelingError, match=r"model_(quant_method|effective_quant)_unsupported:w4a16"):
+        api.compose_case("kimi-k2.6", A5, options={**options, "quant": "w4a16"})
+    case = api.compose_case("kimi-k2.6", A5, options={**options, "quant": "mxfp4_routed_only"})
+    result = api.evaluate_step(case, StepRequest("decode", 1, 512, 1, scope="model", admission_mode=_PROBE))
     assert isinstance(result, OriginStepEvaluation)
     result.physical_plan.validate_executable_abis()
     for _, kernels in result.physical_plan.kernels_by_rank:
@@ -77,10 +86,11 @@ def test_weight_only_kimi_uses_floating_absorption_and_expansion():
 ])
 def test_sealed_grouped_fusions_keep_one_kernel_boundary(sku, quant, symbol):
     case = api.compose_case("deepseek-v3.2", sku, options={
+        "admission_mode": _PROBE,
         "layers": 4, "tp": 1, "dp": 4, "ep": 4, "num_devices": 4,
         "quant": quant, "moe_comm_mode": "mc2", "enable_force_eplb": True,
     })
-    result = api.evaluate_step(case, StepRequest("decode", 1, 256, (4,) * 4, scope="model"))
+    result = api.evaluate_step(case, StepRequest("decode", 1, 256, (4,) * 4, scope="model", admission_mode=_PROBE))
     assert isinstance(result, OriginStepEvaluation)
     result.physical_plan.validate_executable_abis()
     for _, kernels in result.physical_plan.kernels_by_rank:

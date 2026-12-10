@@ -44,6 +44,7 @@ from mindie_agent.contracts.reconciliation import (
     SuperKernelAdmissionEvidence,
     effective_ape_pct,
 )
+from mindie_agent.contracts.stage_e_admission import ProvenanceTier, SimulationAdmissionMode
 from mindie_agent.profiler.reconcile.dvfs import (
     _waterfall_bins,
     apply_piecewise_dvfs,
@@ -60,6 +61,11 @@ from mindie_agent.sim.catalog.checkpoint_reader import read_modelslim_descriptio
 from mindie_agent.sim.catalog.fleet import catalog_reduction_inventory, catalog_stage_word
 from mindie_agent.sim.catalog.obligation_deriver import verify_catalog_reduction
 from mindie_agent.sim.compose import _resolve_model_spec
+from mindie_agent.sim.export.ooxml import Worksheet
+from mindie_agent.sim.export.xlsx_summary import (
+    TamperedSurfaceProjectionError,
+    populate_summary_sheet,
+)
 from mindie_agent.sim.hub import spine as spine_mod
 from mindie_agent.sim.hub.evaluator import _bind_l2_reads, _residency_access
 from mindie_agent.sim.hub.feature_resolver import (
@@ -91,6 +97,7 @@ from mindie_agent.sim.ir.bindings import (
     HBM,
     HOST_DRAM,
     SSD_NVME,
+    DTypeCode,
     FabricPortKey,
     PhysicalRouteKey,
     ResourceKey,
@@ -122,11 +129,13 @@ from mindie_agent.sim.ir.op_semantics import (
     LinearSemantics,
     NormPointwiseSemantics,
 )
+from mindie_agent.sim.ir.origin_receipt import EvaluatedOriginReceipt
 from mindie_agent.sim.ir.physical_plan import (
     HcclCommGroup,
     PhysicalKernelOp,
     PhysicalKernelPlan,
     PhysicalTensorLayout,
+    SealedExecutionEnvelope,
     TensorPortContract,
 )
 from mindie_agent.sim.ir.provenance import OpaqueProvenance
@@ -168,6 +177,7 @@ from mindie_agent.sim.prediction.sharding.routing import (
 )
 from mindie_agent.sim.prediction.structure import parse_case
 from mindie_agent.sim.primitives.loader import CalibratedRateOverlay, load_primitives
+from mindie_agent.sim.public import reporting, sdk
 from mindie_agent.sim.public.sdk import compose_case
 from mindie_agent.sim.reconciliation.contracts import ProfilerCapture
 from mindie_agent.sim.reconciliation.projection import project_observed_step_bundle
@@ -199,9 +209,9 @@ from mindie_agent.sim.sweep.pd import (
 from tests.profiler.test_wave5c2_dvfs_sk_bridge import _CLOCK, _HARDWARE, _estimate, _kernel
 from tests.sim._support.hardware import hardware_case
 from tests.sim.hub.test_wave5r1_red_examples_and_admission import (
+    _project_sealed_winner,
     assert_global_bound_contracts,
     assert_single_receipt_static,
-    assert_surface_rejects_tampering,
 )
 from tests.sim.offload.test_wave5c2_khop_and_lag import _attempt
 from tests.sim.optimization.test_wave5c2_fusion_witness import _memory_case
@@ -260,6 +270,8 @@ from tests.sim.stacks.test_wave5c2_force_eplb_qwen4exp_catalog import (
     routing_receipts as routing_receipts,
 )
 
+_PROBE = SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE
+
 _MANIFEST_PATH = Path(__file__).resolve().with_name("closure_manifest.json")
 
 
@@ -299,7 +311,7 @@ def test_inv_scale_span() -> None:
     assert oracle_global_scale_groups(5, 5, 4) == 0
 
     qfmt = QuantFormatSpec(
-        "int8", 8, 8, scale_dtype="FP8_E4M3", scale_elem_bits=8,
+        "int8", 8, 8, scale_dtype=DTypeCode.FP8_E4M3, scale_elem_bits=8,
         group_shape=(1, 4), group_axis="k", scale_domain="global_pre_shard",
     )
     src_s = TensorShardingSpec("x", (1, 12), (AxisPartition(1, "tp", 4, per_rank_extents=(3, 4, 1, 4)),), (0, 1, 2, 3))
@@ -456,7 +468,7 @@ def test_inv_l2_identity() -> None:
     hw = replace(hw, microarch=Slot.of(arch))
 
     def port(name, size, producer):
-        return TensorPortContract(name, "ND", "int8", (size,), (size,), size, size,
+        return TensorPortContract(name, "ND", DTypeCode.INT8, (size,), (size,), size, size,
                                   producer_op_id=producer, producer_port_name="out")
 
     def read(name, size):
@@ -503,11 +515,12 @@ def test_inv_l2_identity() -> None:
     _assert_ratchet("INV-L2-IDENTITY", observed, expected)
 
 
-_MODEL_STEP = StepRequest("decode", tokens=1, context=128, sequences=1, scope="model")
+_MODEL_STEP = StepRequest("decode", tokens=1, context=128, sequences=1, scope="model", admission_mode=_PROBE)
 
 
 def _qwen_spine(*, layers: int = 1, tp: int = 2, pp: int = 1):
     case = compose_case("qwen3-32b", "Ascend950DT_9582", options={
+        "admission_mode": _PROBE,
         "tp": tp, "pp": pp, "layers": layers, "quant": "bf16", "runtime_stack": "vllm_ascend",
     })
     return spine_mod.CanonicalOriginSpine(case)
@@ -606,7 +619,14 @@ def decode_plan_fixture(payload: bytes) -> PhysicalKernelPlan:
             assert module.startswith("mindie_agent.")
             cls = getattr(import_module(module), name)
             members = dict(value["fields"])
-            return cls(**{field.name: decode(members[field.name]) for field in fields(cls) if field.init})
+            decoded = {field.name: decode(members[field.name]) for field in fields(cls) if field.init}
+            if cls in (SealedExecutionEnvelope, EvaluatedOriginReceipt):
+                decoded["admission_mode"] = SimulationAdmissionMode(decoded["admission_mode"])
+                decoded["provenance_tier"] = ProvenanceTier(decoded["provenance_tier"])
+                assert isinstance(decoded["five_tuple_key"], Slot)
+                assert isinstance(decoded["scope_sha256"], str)
+                assert isinstance(decoded["ledger_sha256"], str)
+            return cls(**decoded)
         if "$enum" in value:
             module, name, member = value["$enum"].rsplit(".", 2)
             assert module.startswith("mindie_agent.")
@@ -667,13 +687,11 @@ def test_inv_single_receipt_surface(qwen_step) -> None:
     spine_ns = round(canonical.summary.step_span_us * 1000)
     assert spine_ns > 0
     try:
-        sdk = sim.analyze_network_efficiency(
-            spine.case, phase=step.phase, tokens=step.tokens, context=step.context, sequences=step.sequences, scope=step.scope,
-        )
+        public_step = sdk.evaluate_step(spine.case, step)
     except ModelingError as exc:
         observed = {"sdk_outcome": f"ModelingError:{exc}", "sdk_minus_spine_ns": -1}
     else:
-        sdk_ns = round(sdk["graph_duration_ms"] * 1_000_000)
+        sdk_ns = round(public_step.span_ms * 1_000_000)
         assert sdk_ns > 0
         observed = {"sdk_outcome": "ok", "sdk_minus_spine_ns": sdk_ns - spine_ns}
     _assert_ratchet("INV-SINGLE-RECEIPT-SURFACE", observed, oracle_single_receipt_surface(canonical.summary.step_span_us))
@@ -682,6 +700,7 @@ def test_inv_single_receipt_surface(qwen_step) -> None:
 
 def test_inv_obs_invariance() -> None:
     case = compose_case("deepseek-v3.2", "Ascend910B4", options={
+        "admission_mode": _PROBE,
         "tp": 2, "dcp": 2, "layers": 1, "quant": "bf16", "runtime_stack": "vllm_ascend",
         "enable_sfa_dcp_sharded_indexer": True,
     })
@@ -734,11 +753,13 @@ def test_inv_comm_algebra() -> None:
                               link_semantics=tier.semantics, effective_rank_peak_gbps=tier.aggregate_physical_peak_gbps(count))
         abi = ResolvedAbiCapability(kind, {"allreduce": "HcclAllReduce", "alltoall": "HcclAlltoAll"}[kind],
                                     True, Slot(), "hccl", "caller", Slot(), hccl_expansion_mode=Slot.of("CCU_SCHED"))
-        src = PhysicalTensorLayout("src", (32,), (32,), "ND", "bf16", 64, 64, 0)
+        src = PhysicalTensorLayout("src", (32,), (32,), "ND", DTypeCode.BF16, 64, 64, 0)
         dst = replace(src, name="dst")
         op = PhysicalKernelOp(
             (0, 0, 0, kind), (kind,), kind, abi, (src,), (dst,),
-            CollectiveKernelSpec(collective=kind, payload_bytes=64, dtype="bf16", payload_matrix_bytes=matrix),
+            CollectiveKernelSpec(
+                collective=kind, payload_bytes=64, dtype=DTypeCode.BF16, payload_matrix_bytes=matrix,
+            ),
             0, Slot.of(group), 0, "aclgraph_full", (), (),
             capture_eligibility=Slot.of(CaptureEligibility(True, "aclgraph_full", "device_kernel")),
         )
@@ -766,12 +787,13 @@ def _pd_case(*, tp=1, dp=1):
 
 def _qwen_pd_case(dp=1):
     return compose_case("qwen3-8b", "a5", options={
+        "admission_mode": _PROBE,
         "tp": 1, "dp": dp, "num_devices": dp, "layers": 1, "prompt_tokens": 4095, "output_tokens": 35,
     })
 
 
 def _full_decode_origin(case, view):
-    step = StepRequest("decode", view.q_len, view.context, scope="model", requests=(view,))
+    step = StepRequest("decode", view.q_len, view.context, scope="model", requests=(view,), admission_mode=_PROBE)
     return spine_mod.CanonicalOriginSpine._evaluate_sla_step(case, step)
 
 
@@ -1020,9 +1042,9 @@ def test_inv_affine_bit_legalization() -> None:
     view = OpSpec("strided_view", "slice_view", "decode", 0, 0, (), shape, shape, shape, shape, dtype="bf16",
                   layout="strided")
     zero_kernel = is_zero_kernel_view(view)
-    layout = BitAffineLayout("buffer", end, alignment, base, shape, (stride,), elem, "bf16")
+    layout = BitAffineLayout("buffer", end, alignment, base, shape, (stride,), elem, DTypeCode.BF16)
     auth = AuthorizedBitRegion("producer", "output", 0, start, end)
-    consumer = ConsumerPortContract("consumer", "x", "bf16", alignment)
+    consumer = ConsumerPortContract("consumer", "x", DTypeCode.BF16, alignment)
     observed = {
         "is_dense": zero_kernel and is_dense_bit_affine_map(index),
         "requires_slice": not zero_kernel and isinstance(legalize_affine_edge(layout, auth, consumer),
@@ -1035,9 +1057,9 @@ def test_inv_affine_bit_legalization() -> None:
                     oracle_affine_bit_legalization(extent, stride, elem, base, start, end, alignment))
 
     assert oracle_affine_bit_legalization(2, 24, 16, 0, 0, 64, 16)["aligned"] is False
-    unaligned = BitAffineLayout("buffer", 64, 16, 0, (2,), (24,), 16, "bf16")
+    unaligned = BitAffineLayout("buffer", 64, 16, 0, (2,), (24,), 16, DTypeCode.BF16)
     assert check_alignment_bits(unaligned, 16) is False
-    empty = BitAffineLayout("buffer", 0, 16, 0, (0, 2), (8, 0), 16, "bf16")
+    empty = BitAffineLayout("buffer", 0, 16, 0, (0, 2), (8, 0), 16, DTypeCode.BF16)
     assert check_write_injective(empty) is True
     assert check_alignment_bits(empty, 16) is True
     assert check_alignment_bits(replace(empty, offset_bits=8), 16) is False
@@ -1056,8 +1078,8 @@ def test_inv_affine_bit_legalization() -> None:
         "out_of_authorized_bit_region",
     )
 
-    int4 = replace(layout, offset_bits=4, strides_bits=(4,), elem_bits=4, dtype="int4")
-    verdict = legalize_affine_edge(int4, auth, replace(consumer, required_dtype="int4", required_align_bits=8))
+    int4 = replace(layout, offset_bits=4, strides_bits=(4,), elem_bits=4, dtype=DTypeCode.INT4)
+    verdict = legalize_affine_edge(int4, auth, replace(consumer, required_dtype=DTypeCode.INT4, required_align_bits=8))
     assert isinstance(verdict, MaterializeGlueOpWitness) and verdict.kind == "ContiguousTensorMove"
     assert legalize_affine_edge(replace(layout, strides_bits=(0,)), auth, replace(consumer, writable=True)) == (
         ExplicitCapabilityGap("non_injective_write_broadcast")
@@ -1161,9 +1183,40 @@ def test_inv_total_structural_eq() -> None:
     }, oracle_total_structural_eq())
 
 
+def _assert_surface_rejects_tampering(spine, plan, request):
+    faster = spine.evaluate(plan, request.scope)
+    kernel = plan.kernels_by_rank[0][1][0]
+    program = spine.lower_kernel(kernel, plan.hardware_env).source
+    delayed = replace(program, floor=replace(program.floor, minimum_ms=2 * faster.summary.step_span_us / 1000))
+    slow_plan = replace(plan, sealed_leaf_programs=((kernel.occurrence_key, delayed),))
+    slower = spine.evaluate(slow_plan, request.scope)
+    assert slower.summary.step_span_ns > faster.summary.step_span_ns > 0
+    bundle = _project_sealed_winner(faster, plan, request)
+    bundle = replace(bundle, evaluated_origins=(slower, faster))
+    kpis = bundle.kpi_receipt.value
+    forged = (
+        (replace(bundle, kpi_receipt=Slot.of(replace(
+            kpis, goodput_cluster_tps=Metric.present(kpis.goodput_cluster_tps.value + 1),
+        ))), "goodput_cluster_tps"),
+        (replace(bundle, throughput_per_die_tokens_per_s=bundle.throughput_per_die_tokens_per_s + 1),
+         "throughput_per_die_tokens_per_s"),
+        (replace(bundle, winner_origin_sha256=slower.receipt_sha256), "winner_origin_sha256"),
+        (replace(bundle, origin_receipt_sha256=slower.receipt_sha256, winner_origin_sha256=slower.receipt_sha256),
+         "origin_receipt_sha256"),
+    )
+    assert reporting.build_export_bundle(bundle) is bundle
+    populate_summary_sheet(Worksheet("Summary"), bundle)
+    for wrong, field in forged:
+        with pytest.raises(TamperedSurfaceProjectionError, match=field):
+            reporting.build_export_bundle(wrong)
+        with pytest.raises(TamperedSurfaceProjectionError, match=field):
+            populate_summary_sheet(Worksheet("Summary"), wrong)
+    return faster, slower
+
+
 def test_inv_sound_global_bound_and_surface(qwen_step) -> None:
     spine, plan = qwen_step
-    faster, slower = assert_surface_rejects_tampering(spine, plan, _MODEL_STEP)
+    faster, slower = _assert_surface_rejects_tampering(spine, plan, _MODEL_STEP)
     global_ns = assert_global_bound_contracts()
     feasible_costs = (10, 6)
     assert_single_receipt_static()
@@ -1178,8 +1231,8 @@ def test_inv_sound_global_bound_and_surface(qwen_step) -> None:
 
 
 def test_inv_struct_feature_comp() -> None:
-    case = compose_case("qwen3-30b-a3b", "Ascend910_9362", options={"layers": 1})
-    env = spine_mod.CanonicalOriginSpine(case).resolve_environment(StepRequest("decode", context=16))
+    case = compose_case("qwen3-30b-a3b", "Ascend910_9362", options={"admission_mode": _PROBE, "layers": 1})
+    env = spine_mod.CanonicalOriginSpine(case).resolve_environment(StepRequest("decode", context=16, admission_mode=_PROBE))
     predecessors = (FeaturePredecessor(0, 1, "data"), FeaturePredecessor(1, 0, "credit", 1))
     deliveries = ((0, 0, 0, 1), (0, 1, 0, 1))
     witness = FeatureCompositionWitness(
@@ -1386,7 +1439,7 @@ def test_inv_dvfs_causal_waterfall() -> None:
 
 def test_inv_force_eplb_and_spec_commit() -> None:
     case = compose_case("qwen3-30b-a3b", "Ascend910_9362",
-                        options={"dp": 2, "ep": 2, "enable_force_eplb": True, "raw_eager": True})
+                        options={"admission_mode": _PROBE, "dp": 2, "ep": 2, "enable_force_eplb": True, "raw_eager": True})
     layer = replace(case.model.layer_plans[0], num_experts=4, top_k=1)
     active = SpeculativeTreeCommit(_SCOPE, "activeCommit", (_ROOT_B.ref, _CHILD.ref), (_ROOT_A.ref,))
     forest = tuple((slot.scope, slot.ref.slot_id) for slot in _FOREST)

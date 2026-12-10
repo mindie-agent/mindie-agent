@@ -16,15 +16,31 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.catalog.attention_common import store_dcp_degree
 from mindie_agent.sim.catalog.cache import completed_rows, packed_region_row_bytes
 from mindie_agent.sim.catalog.cache_format import cache_format
-from mindie_agent.sim.catalog.ops import comm_op, gemm_op, vector_op
+from mindie_agent.sim.catalog.ops import barrier_op, comm_op, gemm_op, vector_op
 from mindie_agent.sim.ir import op_enums
-from mindie_agent.sim.ir.bindings import DTypeCode
+from mindie_agent.sim.ir.affine_legalize import (
+    BITS_PER_BYTE,
+    AffinePortRealization,
+    AffinePortReference,
+    BitAffineLayout,
+)
+from mindie_agent.sim.ir.bindings import BitAffineIndexMap, DTypeCode, NodeId, PortName
+from mindie_agent.sim.ir.cache_abi import CacheStateABI
 from mindie_agent.sim.ir.domain_types import AxisName, SymbolName
-from mindie_agent.sim.ir.op_contracts import OpQuantContract, OpShardingContract
-from mindie_agent.sim.ir.op_domain_contracts import DeclarationSource
+from mindie_agent.sim.ir.leaf_specs import CompressionPoolParams
+from mindie_agent.sim.ir.op_contracts import (
+    CacheRepresentation,
+    ControlEdgeRecord,
+    OpPortContract,
+    OpQuantContract,
+    OpShardingContract,
+    PortBindingRecord,
+)
+from mindie_agent.sim.ir.op_domain_contracts import DeclarationSource, TensorGeometry
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpAttentionContract,
     OpExecutionContract,
@@ -32,6 +48,7 @@ from mindie_agent.sim.ir.op_execution_contracts import (
     OpPointwiseContract,
     OpTokenWorkContract,
 )
+from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
 from mindie_agent.sim.prediction.cache_representation import store as representation_store
 from mindie_agent.sim.prediction.frontend.context_parallel_builders import (
@@ -49,13 +66,15 @@ from mindie_agent.sim.prediction.frontend.mla_attention_contracts import (
 )
 from mindie_agent.sim.prediction.frontend.mla_compression_builders import compressor
 from mindie_agent.sim.prediction.frontend.mla_epilog_builders import (
-    _resolve_arch,
-    emit_ai_cpu_metadata_op,
     kv_cache_epilog,
     native_cache_store,
 )
 from mindie_agent.sim.prediction.frontend.mla_projection_builders import _store_rows
 from mindie_agent.sim.prediction.frontend.mla_view_geometry import owned_completed_rows
+from mindie_agent.sim.prediction.frontend.mla_window_dispatch import (
+    build_window_compressed_scatter,
+    uses_v41_partial_rotary,
+)
 from mindie_agent.sim.prediction.frontend.software_bindings import select
 from mindie_agent.sim.prediction.frontend.sparse_offload_memory import SparseOffloadConfig
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
@@ -65,11 +84,8 @@ from mindie_agent.sim.schema.json_codec import declared_field
 if TYPE_CHECKING:
     from mindie_agent.sim.ir.total_values import JsonObject, JsonValue
     from mindie_agent.sim.prediction.frontend.mla_head_builders import HeadPadding
-    from mindie_agent.sim.prediction.frontend.mla_projection_builders import (
-        _BuilderContext,
-    )
     from mindie_agent.sim.prediction.frontend.software_bindings import Selection
-    from mindie_agent.sim.prediction.lowering import Builder
+    from mindie_agent.sim.prediction.lowering import Builder, BuilderCoordinates
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.hardware import Hardware
     from mindie_agent.sim.schema.model import ModelSpec
@@ -100,8 +116,118 @@ if TYPE_CHECKING:
         ) -> str: ...
 
 
-def _cache_builder_context(b: Builder) -> _BuilderContext:
+def _cache_builder_context(b: Builder) -> BuilderCoordinates:
     return b.common
+
+
+def _paired_mla_cache_layouts(
+    abi: CacheStateABI,
+) -> tuple[BitAffineLayout, BitAffineLayout, Slot[BitAffineLayout]]:
+    """Project a paired MLA backing and its NoPE and RoPE operand layouts."""
+    if abi.component_role != "mla_latent" or not abi.kv_pool_num_blocks.present or not abi.pool_region.present:
+        raise ModelingError(f"paired_mla_cache_pool_required:{abi.producer_key}")
+    region = abi.pool_region.value
+    blocks = abi.kv_pool_num_blocks.value
+    pages, page_size = abi.physical_key_view_pages(blocks), abi.effective_kernel_block_size
+    payload = next(plane for plane in abi.planes if plane.plane_kind == "payload")
+    dtype = payload.dtype
+    width_bits = int(dtype_bytes(dtype) * BITS_PER_BYTE)
+    row_bits = region.block_stride_bytes * BITS_PER_BYTE // abi.kv_block_size
+    shape = (pages, page_size, 1, row_bits // width_bits)
+    offset_bits = region.offset_bytes_per_pool_block * blocks * BITS_PER_BYTE
+    allocation_bits = region.slab_bytes_per_pool_block * blocks * BITS_PER_BYTE
+    backing = BitAffineLayout(
+        region.backing_id, allocation_bits, width_bits, offset_bits, shape,
+        BitAffineIndexMap.dense_strides(shape, width_bits), width_bits, dtype,
+    )
+    if payload.layout == "packed_row":
+        return backing, backing, EMPTY_SLOT
+    rotary = next(plane for plane in abi.planes if plane.plane_kind == "suffix")
+    nope_width, rope_width = payload.physical_shape[-1], rotary.physical_shape[-1]
+    nope = (pages, page_size, 1, nope_width)
+    rope = (pages, page_size, 1, rope_width)
+    nope_strides = BitAffineIndexMap.dense_strides(nope, width_bits)
+    rope_strides = BitAffineIndexMap.dense_strides(rope, width_bits)
+    key = replace(backing, shape=nope, strides_bits=(backing.strides_bits[0], *nope_strides[1:]))
+    key_rope = replace(
+        backing, offset_bits=offset_bits + page_size * nope_width * width_bits, shape=rope,
+        strides_bits=(backing.strides_bits[0], *rope_strides[1:]),
+    )
+    return backing, key, Slot.of(key_rope)
+
+
+def paired_mla_pool_writer(op: OpSpec) -> bool:
+    return (
+        op.phase == "decode" and op.recipe == "kv_store" and op.local_shape[0] > 0
+        and any(dep.endswith(".kv_a") for dep in op.deps)
+    )
+
+
+def paired_mla_pool_operands(
+    op: OpSpec, abi: CacheStateABI, *, arch: str, flat_slab: bool, version: int,
+) -> tuple[OpSpec, ...]:
+    """Bind the writer and the three formal cache reads to the same physical pool."""
+    writer = paired_mla_pool_writer(op)
+    kernels = op.execution.kernels.value_or(KernelExecutionDeclarations())
+    if not (writer or kernels.paired_float_sfa.value_or(False)) or not abi.kv_pool_num_blocks.value_or(0):
+        return (op,)
+    backing, key, rotary = _paired_mla_cache_layouts(abi)
+    if not rotary.present:
+        return (op,)
+    backing_id = op.op_id + ".pool"
+    extent = (backing.alloc_bits // backing.elem_bits,)
+    writers = tuple(dep for dep in op.deps if dep.endswith(".kv_store"))
+    pool = replace(
+        barrier_op(
+            op_id=backing_id, deps=writers, stage=op.stage, layer=op.layer,
+            requests=op.requests, phase=op.phase, recipe="paired_mla_pool_input",
+            shape=extent,
+            ports=OpPortContract(
+                alias_of=Slot.of(NodeId(backing.alloc_id)),
+                control_edges=Slot.of(tuple(ControlEdgeRecord(NodeId(dep)) for dep in writers)),
+                tensor_outputs=(TensorGeometry(
+                    PortName("pool"), Slot.of(backing.dtype), Slot.of(extent),
+                    data_version=Slot.of(version),
+                ),),
+            ),
+            execution=OpExecutionContract(),
+            semantics=EMPTY_SLOT,
+            capture=op.capture,
+            sharding=op.sharding,
+            provenance=op.provenance,
+            notes=op.notes,
+        ),
+        dtype=backing.dtype.value,
+        stream=op.stream,
+    )
+    binding_planes = (
+        (("k_cache", rotary.value), ("ckv_cache", key))
+        if writer else (("key", key), ("value", key), ("key_rope", rotary.value))
+    )
+    bindings = []
+    for name, view in binding_planes:
+        index = Slot.of(BitAffineIndexMap(view.shape, view.offset_bits, view.strides_bits, view.elem_bits))
+        bindings.append(AffinePortRealization(
+            name, index, destination=index if writer else EMPTY_SLOT,
+            required_dtype=view.dtype, operand_port="pool", accepts_strided=writer and arch == "A5",
+            intent="view_write" if writer else "auto",
+            write_target=Slot.of(AffinePortReference(backing_id, "pool")) if writer else EMPTY_SLOT,
+            materialize_as_strided=not writer and flat_slab and name != "key_rope",
+        ))
+    if writer:
+        op = op.with_execution(replace(
+            op.execution, lowering=replace(
+                op.execution.lowering, native_kind=Slot.of(SymbolName(cann_symbols.KvRmsNormRopeCacheV2)),
+            ),
+        ))
+    return pool, replace(
+        op, deps=(*op.deps, backing_id),
+        ports=replace(
+            op.ports, affine_realizations=(*op.ports.affine_realizations, *bindings),
+            input_bindings=Slot.of((*op.ports.input_bindings.value_or(()),
+                                   PortBindingRecord(NodeId(backing_id), PortName("pool")))),
+        ),
+    )
 
 
 def _apply_mla_dcp_prefill_kv_gather(
@@ -233,17 +359,43 @@ def _apply_mla_sparse_offload_and_selected(
             b, views=views, plan=plan, parallel=parallel, quant=quant,
             deps=(attn_topk or deps,), padded_tokens=q, stage_of=stage_of,
             **metadata_source.options)
-    elif (
-        (
-            (plan.mla_variant == "latent_mqa" and plan.cache_kind == "window_compressed")
-            or int((plan.index_kpool if plan is not None else 0) or 0) > 0
+    if mixed_quant is not None and metadata_ready is not None:
+        representations = tuple(
+            CacheRepresentation(
+                region, DTypeCode(fmt.dtype),
+                group_size=Slot.of(fmt.group_size), packed_elements=Slot.of(fmt.packed_elements),
+                scale_dtype=Slot.of(DTypeCode(fmt.scale_dtype)) if fmt.group_size else EMPTY_SLOT,
+                suffix_elements=Slot.of(fmt.suffix_elements),
+                suffix_dtype=Slot.of(DTypeCode(fmt.suffix_dtype)) if fmt.suffix_elements else EMPTY_SLOT,
+            )
+            for region in ("window", "compressed_kv") for fmt in (cache_format(model, region),)
         )
-        and plan.index_topk > 0
-        and any(int(v.q_len) > 0 for v in views)
-    ):
-        metadata_ready = emit_ai_cpu_metadata_op(
-            b, kind="SparseFlashMlaMetadata", deps=(attn_topk or deps,),
-            rows=max(1, q), arch=_resolve_arch(runtime, machine),
+        cache_inputs = tuple(
+            TensorGeometry(
+                PortName(role), dtype=Slot.of(DTypeCode(cache_format(model, region).dtype)),
+                shape=Slot.of((rows, plan.num_kv_heads, plan.cache_row_elements)),
+                producer=Slot.of(NodeId(producer)) if producer is not None else EMPTY_SLOT,
+            )
+            for role, region, rows, producer in (
+                ("ori_kv", "window", sum(min(plan.window, view.kv_len) for view in views), store),
+                ("cmp_kv", "compressed_kv",
+                 sum(completed_rows(view.kv_len, max(1, plan.compress_ratio)) for view in views), long_store),
+            )
+            if role == "ori_kv" or plan.compress_ratio > 0
+        )
+        if attn_topk is not None:
+            cache_inputs += (TensorGeometry(
+                PortName("cmp_sparse_indices"), dtype=Slot.of(DTypeCode.INT32),
+                shape=Slot.of((sum(view.q_len for view in views), plan.num_kv_heads, plan.index_topk)),
+                producer=Slot.of(NodeId(attn_topk)),
+            ),)
+        metadata_index = next(index for index, op in enumerate(b.ops) if op.op_id == metadata_ready)
+        metadata_op = b.ops[metadata_index]
+        b.ops[metadata_index] = replace(
+            metadata_op, ports=replace(metadata_op.ports, tensor_inputs=cache_inputs),
+            execution=replace(metadata_op.execution, attention=replace(
+                metadata_op.execution.attention, cache_representations=representations,
+            )),
         )
     if selected:
         sel_heads = dcp_heads if decode_dcp else heads
@@ -284,8 +436,6 @@ def _emit_v41_pcp_c2_pool_stage(
         COMPRESSION_FP32_RECIPE,
         FP32_BYTES,
         KV_SCORE_PAIR_STREAMS,
-        POOL_VECTOR_OPS_PER_ELEMENT,
-        ZERO_FILL_VECTOR_OPS_PER_ELEMENT,
     )
     from mindie_agent.sim.prediction.graph import GraphPolicy
     ops: list[OpSpec] = b.ops
@@ -331,18 +481,18 @@ def _emit_v41_pcp_c2_pool_stage(
         if local_comp_rows > 0 else 0
     )
     pool_write_bytes = (valid + local_comp_rows) * width * act_bytes
-    pool_vec_ops = (
-        valid * width * ZERO_FILL_VECTOR_OPS_PER_ELEMENT
-        + local_comp_rows * ratio * expansion * width * POOL_VECTOR_OPS_PER_ELEMENT
-    )
+    pool = CompressionPoolParams(local_comp_rows, ratio, width, expansion, valid)
+    pool_vec_ops = pool.arithmetic()
     pooled = b.add(vector_op(
-        op_id=f"{prefix}.compress_pool", deps=pool_deps, elements=pool_vec_ops, ops_per_element=1,
+        op_id=f"{prefix}.compress_pool", deps=pool_deps, elements=valid * width, ops_per_element=0,
         family="elementwise", recipe="compress_pool", dtype=act_dtype,
+        shape=Slot.of((valid, width)), vector_ops_override=Slot.of(pool_vec_ops),
         read_bytes_override=Slot.of(pool_read_bytes),
         write_bytes_override=Slot.of(pool_write_bytes),
         quant_contract=OpQuantContract(state_dtype=Slot.of(DTypeCode.FP32)),
         execution=OpExecutionContract(
-            attention=OpAttentionContract(valid_store_rows=Slot.of(local_comp_rows)),
+            attention=OpAttentionContract(valid_store_rows=Slot.of(local_comp_rows), compress_ratio=Slot.of(ratio)),
+            kernels=Slot.of(KernelExecutionDeclarations(compression_pool=Slot.of(pool))),
             token_work=OpTokenWorkContract(token_aligned_rows=Slot.of(valid)),
             lowering=OpLoweringContract(
                 kernel=Slot.of(SymbolName("_pool_kernel")),
@@ -366,6 +516,7 @@ def _emit_v41_pcp_c2_pool_stage(
 def _produce_v41_pcp_long_cache(
     b: Builder, views: tuple[RequestView, ...], deps: str, valid: int, q: int,
     parallel: ParallelSpec, native_cache_epilogs: bool, runtime: Software | None,
+    *, arch: str = "",
 ) -> tuple[str | None, str]:
     """Exact ``dsa_v41_cp.py:662-743`` pre-pool C2 ring gather -> pool -> latent gather -> store."""
     from mindie_agent.sim.prediction.frontend.mla_compression_builders import (
@@ -453,18 +604,29 @@ def _produce_v41_pcp_long_cache(
         dep=gathered, global_rows=global_latent_rows,
         row_bytes=latent_row_b, dtype=act_dtype)
     rotated = restored_latent
+    partial_rotary = (
+        select(runtime.kernels["lowerings"], "v41_rotary")
+        if runtime is not None and "lowerings" in runtime.kernels and uses_v41_partial_rotary(runtime, plan, model)
+        else None
+    )
     if plan.mla_do_rope and (ratio == 2 or global_comp_rows > 0):
         rope_dim = plan.qk_rope_head_dim
         rotary_rows = global_latent_rows if ratio == 2 else global_comp_rows
-        rotated = b.add(vector_op(
-            op_id=f"{prefix}.compress_rotary", deps=(restored_latent,), elements=rotary_rows * rope_dim,
-            ops_per_element=ROTARY_VECTOR_OPS_PER_ELEMENT, family="rotary", recipe="compress_rotary", dtype=act_dtype,
-            shape=Slot.of((rotary_rows, width)),
-            read_bytes_override=Slot.of(rotary_rows * (
-                rope_dim * act_bytes + rope_dim * FP32_BYTES * ROPE_TRIG_TABLES)),
-            write_bytes_override=Slot.of(rotary_rows * rope_dim * act_bytes),
-            **b.common,
-        ))
+        if partial_rotary is not None:
+            rotated = partial_rotary.module.declare(
+                b, name="compress_rotary", deps=(restored_latent,), tokens=rotary_rows,
+                heads=1, head_dim=width, rotary_width=rope_dim,
+            )
+        else:
+            rotated = b.add(vector_op(
+                op_id=f"{prefix}.compress_rotary", deps=(restored_latent,), elements=rotary_rows * rope_dim,
+                ops_per_element=ROTARY_VECTOR_OPS_PER_ELEMENT, family="rotary", recipe="compress_rotary", dtype=act_dtype,
+                shape=Slot.of((rotary_rows, width)),
+                read_bytes_override=Slot.of(rotary_rows * (
+                    rope_dim * act_bytes + rope_dim * FP32_BYTES * ROPE_TRIG_TABLES)),
+                write_bytes_override=Slot.of(rotary_rows * rope_dim * act_bytes),
+                **b.common,
+            ))
     if global_comp_rows <= 0:
         return None, restored_latent
     store_deps = (rotated, ring_write_dep) if ring_write_dep else (rotated,)
@@ -475,11 +637,17 @@ def _produce_v41_pcp_long_cache(
         compressed_fmt = cache_format(model, "compressed_kv")
         for position, item in enumerate(ops):
             if item.op_id == long_store:
-                written = kv_cache_epilog(
-                    item, compressed_fmt, "compressed_kv",
-                    native=native_cache_epilogs)
-                ops[position] = native_cache_store(
-                    written, native=native_cache_epilogs)
+                if (native_cache_epilogs and not compressed_fmt.group_size
+                        and compressed_fmt.dtype in {"bf16", "fp16"}):
+                    ops[position] = build_window_compressed_scatter(
+                        item, rows=global_comp_rows, width=plan.cache_row_elements, arch=arch,
+                    )
+                else:
+                    written = kv_cache_epilog(
+                        item, compressed_fmt, "compressed_kv",
+                        native=native_cache_epilogs, arch=arch)
+                    ops[position] = native_cache_store(
+                        written, native=native_cache_epilogs)
                 long_store = ops[position].op_id
                 break
     return long_store, restored_latent
@@ -524,37 +692,51 @@ def _produce_long_cache(
         if plan.owns_long_kv:
             if is_v41 and pcp_prefill and int(parallel.pcp) > 1:
                 return _produce_v41_pcp_long_cache(
-                    b, views, deps, valid, q, parallel, native_cache_epilogs, runtime)
+                    b, views, deps, valid, q, parallel, native_cache_epilogs, runtime, arch=arch)
             new_rows = sum(compressed_rows)
+            partial_rotary = (
+                select(runtime.kernels["lowerings"], "v41_rotary")
+                if runtime is not None and "lowerings" in runtime.kernels and uses_v41_partial_rotary(runtime, plan, model)
+                else None
+            )
             compression: tuple[str, str] = compressor(
                 b, name="compress", source=deps, tokens=valid, padded_tokens=q,
                 valid_rows=new_rows, width=plan.head_dim, plan=plan, model=model,
                 return_latent=True, fused=native_fusion, arch=arch,
                 shipping_available=shipping_available,
-                tokens_by_view=[v.q_len for v in views])
+                tokens_by_view=[v.q_len for v in views],
+                partial_rotary=partial_rotary)
             compressed_latent, rotated = compression
             storage_degrees = [
                 min(store_dcp_degree(parallel, view.phase), max(1, int(layer_dcp)))
                 for view in views
             ]
-            long_store = representation_store(
-                b, "compressed_store", (rotated,),
+            store_row_count = (
                 _store_rows(
                     [view.q_len for view in views], views, parallel, own_block,
                     rank_candidates=store_rank_candidates,
                     storage_degrees=storage_degrees, ratio=ratio,
-                ) if new_rows else 0,
+                ) if new_rows else 0
+            )
+            long_store = representation_store(
+                b, "compressed_store", (rotated,), store_row_count,
                 plan.cache_row_elements, "compressed_kv")
             if long_store is not None:
                 compressed_fmt = cache_format(model, "compressed_kv")
                 ops: list[OpSpec] = b.ops
                 for position, item in enumerate(ops):
                     if item.op_id == long_store:
-                        written = kv_cache_epilog(
-                            item, compressed_fmt, "compressed_kv",
-                            native=native_cache_epilogs)
-                        ops[position] = native_cache_store(
-                            written, native=native_cache_epilogs)
+                        if (native_cache_epilogs and not compressed_fmt.group_size
+                                and compressed_fmt.dtype in {"bf16", "fp16"}):
+                            ops[position] = build_window_compressed_scatter(
+                                item, rows=store_row_count, width=plan.cache_row_elements, arch=arch,
+                            )
+                        else:
+                            written = kv_cache_epilog(
+                                item, compressed_fmt, "compressed_kv",
+                                native=native_cache_epilogs, arch=arch)
+                            ops[position] = native_cache_store(
+                                written, native=native_cache_epilogs)
                         long_store = ops[position].op_id
                         break
             if pcp_prefill:

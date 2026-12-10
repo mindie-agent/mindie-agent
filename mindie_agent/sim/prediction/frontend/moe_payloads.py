@@ -438,7 +438,7 @@ def plain_dispatch(
             rx,
             returns=(*rx.returns, "activation_scales"),
             quant=replace(rx.quant, activation_scale_format=Slot.of(op_enums.parse_scale_format(scale_dtype)),
-                          activation_scale_shape=Slot.of(scale_shape)),
+                          activation_scale_shape=Slot.of(scale_shape), activation_scale_bytes=Slot.of(scale_bytes)),
         )
     dispatch_source = received_value_contract(rx)
     overlap_options: dict[str, float | str] = {

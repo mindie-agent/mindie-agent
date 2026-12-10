@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.catalog.hf_config import canonical_kv_dtype
 from mindie_agent.sim.catalog.ops import vector_op
+from mindie_agent.sim.ir import op_enums
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName
 from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.op_contracts import KvPortGeometry, OpPortContract, OpQuantContract
@@ -30,7 +31,6 @@ from mindie_agent.sim.ir.op_execution_contracts import (
 )
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, Slot
 from mindie_agent.sim.prediction.frontend.indexer_call_geometry import (
-    is_block_msa_indexer,
     is_region_csa_indexer,
 )
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
@@ -59,9 +59,6 @@ REGION_SUMMARY_RECIPE = "region_summary_cache_update"
 
 
 REGION_SUMMARY_MODE = "region_summary_update"
-
-
-QKNORM_ROPE_CACHE_KERNEL = "_minimax_qknorm_rope_cache_kernel"
 
 
 INDEXER_QUANT_CACHE_FAMILY = "indexer_quant_cache"
@@ -241,7 +238,6 @@ def emit_index_cache_write(
         return OpLoweringContract(
             native_source=Slot.of(source),
             native_kind=Slot.of(SymbolName(kind)) if kind else EMPTY_SLOT,
-            kernel=Slot.of(SymbolName(QKNORM_ROPE_CACHE_KERNEL)) if is_block_msa_indexer(plan) else EMPTY_SLOT,
         )
 
     def plane(port: str, heads: int, width: int, dtype: str, size: float) -> KvPortGeometry:
@@ -371,6 +367,11 @@ def emit_index_cache_write(
             elements=total_rows * head_count * width, ops_per_element=float(SSMAX_OPS_PER_ELEMENT),
             read_bytes_override=Slot.of(read_bytes) if read_bytes is not None else EMPTY_SLOT, write_bytes_override=Slot.of(write_bytes) if write_bytes is not None else EMPTY_SLOT,
             shape=Slot.of((max(total_rows, summary_rows), head_count, width)),
+            quant_contract=OpQuantContract(
+                input_format=Slot.of(op_enums.parse_numeric_format(resolved_in_dtype)),
+                payload_dtype=Slot.of(DTypeCode(resolved_cache_dtype)),
+                scale_dtype=Slot.of(DTypeCode(resolved_scale_dtype)) if resolved_scale_dtype != "none" else EMPTY_SLOT,
+            ),
             execution=OpExecutionContract(
                 attention=OpAttentionContract(
                     kv_block_size=Slot.of(region), valid_store_rows=Slot.of(summary_rows), tail_rows=Slot.of(tail_rows),
@@ -384,7 +385,8 @@ def emit_index_cache_write(
         group = max(1, int(group_size or width))
         groups = max(1, math.ceil(width / group))
         per_row = float(row_bytes) if row_bytes is not None else head_count * (width * out_elem + groups * scale_bytes)
-        slot_bytes, payload = float(written_rows) * slot_elem_bytes, written_rows * head_count * width
+        slot_bytes = float(written_rows) * dtype_bytes("int32")
+        payload = written_rows * head_count * width
         return [vector_op(
             op_id=resolved_op_id, deps=deps, stage=stage, layer=layer, requests=requests, phase=phase,
             family=INDEXER_QUANT_CACHE_FAMILY, recipe=C8_INDEXER_CACHE_RECIPE, dtype=resolved_cache_dtype,
@@ -393,8 +395,10 @@ def emit_index_cache_write(
             write_bytes_override=Slot.of(float(written_rows) * per_row), shape=Slot.of((written_rows, head_count, width)),
             ports=OpPortContract(kv_ports=(plane("key", head_count, width, resolved_cache_dtype, per_row),)),
             quant_contract=OpQuantContract(
+                input_format=Slot.of(op_enums.parse_numeric_format(resolved_in_dtype)),
                 payload_dtype=Slot.of(DTypeCode(canonical_format(resolved_cache_dtype))), group_size=Slot.of(group),
                 scale_dtype=Slot.of(DTypeCode(canonical_format(resolved_scale_dtype))) if resolved_scale_dtype != "none" else EMPTY_SLOT,
+                slot_dtype=Slot.of(DTypeCode.INT32),
             ),
             execution=OpExecutionContract(
                 attention=OpAttentionContract(kv_plane_count=Slot.of(1)),

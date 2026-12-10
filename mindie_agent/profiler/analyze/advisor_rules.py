@@ -58,7 +58,6 @@ from .advisor_rules_scanners import (
     _AdvisorKernel,
     _canon_op_token,
     _coerce_kernels,
-    _is_hccl_schedule_aicpu_name,
     _ms,
 )
 from .anomaly_discovery import KernelEvent
@@ -130,19 +129,17 @@ def scan_aicpu_fallbacks(
                 "double_dtype_fallback_count": 0, "cast_transdata_storm_count": 0,
                 "cast_transdata_total_ms": 0.0, "matches": [], "findings": []}
 
-    total_compute_ns = sum(k.duration_ns for k in kernels if not k.is_comm)
+    total_compute_ns = sum(k.duration_ns for k in kernels if not k.is_comm and not k.is_hccl_aicpu_shadow)
     raw_comm_by_scope: dict[tuple[str, int | None], list[tuple[int, int]]] = {}
     raw_comm_by_rank: dict[str, list[tuple[int, int]]] = {}
     aicpu_kernels: list[_AdvisorKernel] = []
     for k in kernels:
-        # A collective envelope can have a scheduler-shaped name on the COMMUNICATION engine.
-        is_aicpu = k.is_aicpu and k.core.strip().upper() != "COMMUNICATION"
-        if is_aicpu:
-            aicpu_kernels.append(k)
-        if k.is_comm and not (is_aicpu and _is_hccl_schedule_aicpu_name(k.op_type, k.name)):
+        if k.is_comm:
             span = (k.start_ns, k.end_ns)
             raw_comm_by_scope.setdefault((k.rank_id, k.step), []).append(span)
             raw_comm_by_rank.setdefault(k.rank_id, []).append(span)
+        elif k.is_aicpu:
+            aicpu_kernels.append(k)
     comm_by_scope = {key: _merge_intervals(val) for key, val in raw_comm_by_scope.items()}
     comm_by_rank = {key: _merge_intervals(val) for key, val in raw_comm_by_rank.items()}
 
@@ -161,10 +158,8 @@ def scan_aicpu_fallbacks(
     double_dtype_count = 0
 
     for k in aicpu_kernels:
-        if _is_hccl_schedule_aicpu_name(k.op_type, k.name):
-            explicit_schedule = any(name.strip().lower().startswith(("hcom_", "hccl_"))
-                                    for name in (k.name, k.op_type))
-            if explicit_schedule or _co_scheduled_with_comm(k):
+        if k.is_hccl_aicpu_shadow:
+            if _co_scheduled_with_comm(k):
                 hccl_schedule_kernels.append(k)
                 grouped_hccl_schedule.setdefault(k.op_type or k.name, []).append(k)
             else:
@@ -185,7 +180,7 @@ def scan_aicpu_fallbacks(
         grouped_aicpu.setdefault((matched_code, k.op_type or k.name), []).append(k)
 
     for k in kernels:
-        if not k.is_aicpu and (set(_parse_dtypes(k.input_dtypes)) & DOUBLE_DTYPES):
+        if not (k.is_aicpu or k.is_comm) and (set(_parse_dtypes(k.input_dtypes)) & DOUBLE_DTYPES):
             double_dtype_count += 1
             grouped_aicpu.setdefault(("aicpu_double_dtype_fallback", k.op_type or k.name), []).append(k)
 
@@ -244,7 +239,10 @@ def scan_aicpu_fallbacks(
                          "summary": f"{op_label} triggered {code} ({len(group)}x, {_ms(dur_ns):.3f} ms); replace via {api}.",
                          "impact_ms": _ms(dur_ns), "mutation_hint": guide, "evidence_ref": code, "evidence_scope": scopes[0]})
 
-    cast_trans_kernels = [k for k in kernels if not k.is_comm and _canon_op_token(k.op_type, k.name) in {"Cast", "TransData", "Transpose"}]
+    cast_trans_kernels = [
+        k for k in kernels if not (k.is_comm or k.is_hccl_aicpu_shadow)
+        and _canon_op_token(k.op_type, k.name) in {"Cast", "TransData", "Transpose"}
+    ]
     cast_trans_ns = sum(k.duration_ns for k in cast_trans_kernels)
     cast_share = (cast_trans_ns / total_compute_ns) if total_compute_ns > 0 else 0.0
     storm_detected = len(cast_trans_kernels) >= cast_storm_min_count or (len(cast_trans_kernels) >= 2 and cast_share >= cast_storm_share_threshold)
@@ -296,6 +294,8 @@ def scan_alignment_and_mte_contention(
     findings: list[dict[str, Any]] = []
 
     for k in kernels:
+        if k.is_hccl_aicpu_shadow:
+            continue
         shapes = _parse_tensor_shapes(k.input_shapes)
         dtypes = _parse_dtypes(k.input_dtypes)
         tensor_bytes: list[int | None] = (
@@ -516,7 +516,8 @@ def scan_host_sync_and_gc_freezes(
 
     by_group: dict[tuple[str, int | None], list[_AdvisorKernel]] = {}
     for k in kernels:
-        by_group.setdefault((k.rank_id, k.step), []).append(k)
+        if not k.is_hccl_aicpu_shadow:
+            by_group.setdefault((k.rank_id, k.step), []).append(k)
 
     for (rank_id, step), group in sorted(by_group.items(), key=lambda x: (x[0][0], x[0][1] or -1)):
         intervals = sorted((k.start_ns, k.end_ns) for k in group if k.end_ns > k.start_ns)
@@ -595,7 +596,8 @@ def scan_fusible_operator_sequences(
 
     by_stream: dict[tuple[str, int | None, str], list[_AdvisorKernel]] = {}
     for k in kernels:
-        by_stream.setdefault((k.rank_id, k.step, k.stream_id or "default"), []).append(k)
+        if not k.is_hccl_aicpu_shadow:
+            by_stream.setdefault((k.rank_id, k.step, k.stream_id or "default"), []).append(k)
 
     by_pattern: dict[str, dict[str, Any]] = {}
     for (rank_id, step, stream_id), stream_kernels in sorted(by_stream.items(), key=lambda x: (x[0][0], x[0][1] or -1, x[0][2])):

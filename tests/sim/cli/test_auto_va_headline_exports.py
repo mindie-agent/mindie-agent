@@ -31,7 +31,7 @@ from mindie_agent.cli import main
 def test_auto_va_headline_export(capsys, model, hardware, tp, ep):
     args = [
         "sim", "export", "--model", model, "--hardware", hardware,
-        "--weight-quant", "auto_va", "--stdout-only", "--json",
+        "--admission-mode", "uncertified_structural_probe", "--weight-quant", "auto_va", "--stdout-only", "--json",
         "--tp", str(tp), "--dp", "1",
     ]
     if ep is not None:

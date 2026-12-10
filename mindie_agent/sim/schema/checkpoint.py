@@ -19,8 +19,8 @@
   (``layer_exceptions`` -> ``ignored_modules`` -> ``rules``), never guesses
   unknown float dtypes, and never embeds runtime-specific prefix rewrites or
   fallback defaults.
-[Timeouts & Locks] Pure in-memory validation and deterministic SHA-256 hashing;
-  no I/O or locks.
+[Timeouts & Locks] In-memory validation and deterministic SHA-256 hashing.
+  A short lock protects publication of compiled lookup indexes.
 [Side-Effect Policy] Strictly immutable dataclasses; zero mutation of inputs.
 """
 from __future__ import annotations
@@ -30,7 +30,8 @@ import re
 from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Literal
+from threading import Lock
+from typing import Literal, TypeAlias
 
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, LookupResult, Slot
 
@@ -174,7 +175,55 @@ def _parts_match(parts: list[str], non_star: tuple[tuple[int, str], ...]) -> boo
     return all(parts[idx] == tok for idx, tok in non_star)
 
 
-class _CompiledQuantMapIndex:
+_RankedRule: TypeAlias = tuple[int, "TensorQuantRule"]
+_RuleCoordinate: TypeAlias = tuple[ModelScope | None, int | None, int | None]
+
+
+class _RuleBucket:
+    __slots__ = ("first", "presence", "by_coordinate")
+
+    def __init__(self, rules: list[_RankedRule]) -> None:
+        self.first = rules[0]
+        self.presence: Slot[_CompiledPresence] = EMPTY_SLOT
+        self.by_coordinate: dict[_RuleCoordinate, _RankedRule] = {}
+        domain = self.first[1].presence
+        if not domain.present:
+            return
+        if len(rules) == 1:
+            self.presence = Slot.of(_CompiledPresence(
+                domain.value.scope, frozenset(domain.value.layer_indices), frozenset(domain.value.expert_indices),
+            ))
+            return
+        for ranked in rules:
+            presence = ranked[1].presence
+            if not presence.present:
+                self.by_coordinate.setdefault((None, None, None), ranked)
+                break
+            item = presence.value
+            layers = item.layer_indices or (None,)
+            experts = item.expert_indices or (None,)
+            for layer in layers:
+                for expert in experts:
+                    self.by_coordinate.setdefault((item.scope, layer, expert), ranked)
+
+    def match(self, scope: ModelScope, layer: Slot[int], expert: Slot[int]) -> _RankedRule | None:
+        if not self.by_coordinate:
+            return self.first if _presence_matches(self.presence, scope, layer, expert) else None
+        layer_id = layer.value if layer.present else None
+        expert_id = expert.value if expert.present else None
+        candidates = (
+            (scope, layer_id, expert_id), (scope, layer_id, None),
+            (scope, None, expert_id), (scope, None, None), (None, None, None),
+        )
+        best: _RankedRule | None = None
+        for coordinate in candidates:
+            match = self.by_coordinate.get(coordinate)
+            if match is not None and (best is None or match[0] < best[0]):
+                best = match
+        return best
+
+
+class QuantRuleIndex:
     """Immutable O(1)-bucketed lookup index & lazy digest memo for a CheckpointQuantMap."""
 
     __slots__ = (
@@ -185,6 +234,7 @@ class _CompiledQuantMapIndex:
         "ignored_regexes",
         "rules_exact",
         "rules_wc",
+        "all_rule_tags",
         "digest_hex",
     )
 
@@ -222,58 +272,68 @@ class _CompiledQuantMapIndex:
         self.ignored_wildcards = tuple(ign_wc)
         self.ignored_regexes = tuple(ign_re)
 
-        exact_buckets: dict[
-            str,
-            list[tuple[int, Slot[_CompiledPresence], str]],
-        ] = {}
-        wc_buckets: dict[
-            tuple[int, str],
-            list[
-                tuple[
-                    int,
-                    tuple[tuple[int, str], ...],
-                    Slot[_CompiledPresence],
-                    str,
-                ]
-            ],
-        ] = {}
+        exact_buckets: dict[str, list[_RankedRule]] = {}
+        wc_buckets: dict[int, dict[tuple[int, ...], dict[tuple[str, ...], list[_RankedRule]]]] = {}
         for order_idx, rule in enumerate(qmap.rules):
-            compiled_presence: Slot[_CompiledPresence] = EMPTY_SLOT
-            if rule.presence.present:
-                domain = rule.presence.value
-                compiled_presence = Slot.of(_CompiledPresence(
-                    domain.scope, frozenset(domain.layer_indices), frozenset(domain.expert_indices),
-                ))
-            if "*" not in rule.pattern:
-                exact_buckets.setdefault(rule.pattern, []).append(
-                    (order_idx, compiled_presence, rule.raw_tag)
-                )
-            else:
-                pat_parts = rule.pattern.split(".")
-                non_star = tuple((i, tok) for i, tok in enumerate(pat_parts) if tok != "*")
-                wc_buckets.setdefault((len(pat_parts), pat_parts[-1]), []).append(
-                    (order_idx, non_star, compiled_presence, rule.raw_tag)
-                )
-        self.rules_exact = {k: tuple(v) for k, v in exact_buckets.items()}
-        self.rules_wc = {k: tuple(v) for k, v in wc_buckets.items()}
+            parts = rule.pattern.split(".")
+            if "*" not in parts:
+                exact_buckets.setdefault(rule.pattern, []).append((order_idx, rule))
+                continue
+            positions = tuple(i for i, part in enumerate(parts) if part != "*")
+            fields = tuple(parts[i] for i in positions)
+            patterns = wc_buckets.setdefault(len(parts), {}).setdefault(positions, {})
+            patterns.setdefault(fields, []).append((order_idx, rule))
+        self.rules_exact = {path: _RuleBucket(rules) for path, rules in exact_buckets.items()}
+        self.rules_wc = {
+            depth: tuple((positions, {fields: _RuleBucket(rules) for fields, rules in patterns.items()})
+                         for positions, patterns in masks.items())
+            for depth, masks in wc_buckets.items()
+        }
+        self.all_rule_tags = frozenset(rule.raw_tag for rule in qmap.rules).union(
+            exception.raw_tag for exception in qmap.layer_exceptions
+        )
         self.digest_hex: Slot[str] = EMPTY_SLOT
 
+    def resolve_rule(
+        self, tensor_path: str, *, scope: ModelScope = "target", source_native_layer_id: Slot[int] = EMPTY_SLOT,
+        expert_id: Slot[int] = EMPTY_SLOT,
+    ) -> LookupResult[TensorQuantRule]:
+        """Return the first matching base rule and its declared precision fields."""
+        if scope not in MODEL_SCOPES:
+            raise ModelingError(f"checkpoint_lookup_scope_invalid:{scope!r}")
+        exact = self.rules_exact.get(tensor_path)
+        best = exact.match(scope, source_native_layer_id, expert_id) if exact is not None else None
+        if self.rules_wc:
+            parts = tensor_path.split(".")
+            masks = self.rules_wc.get(len(parts))
+            for positions, patterns in masks or ():
+                bucket = patterns.get(tuple(parts[i] for i in positions))
+                if bucket is not None:
+                    match = bucket.match(scope, source_native_layer_id, expert_id)
+                    if match is not None and (best is None or match[0] < best[0]):
+                        best = match
+        return LookupResult.hit(best[1]) if best is not None else LookupResult.miss()
 
-_QUANT_MAP_INDEX_CACHE: OrderedDict[int, tuple[CheckpointQuantMap, _CompiledQuantMapIndex]] = (
+
+_QUANT_MAP_INDEX_CACHE: OrderedDict[int, tuple[CheckpointQuantMap, QuantRuleIndex]] = (
     OrderedDict()
 )
+_QUANT_MAP_INDEX_LOCK = Lock()
 
 
-def _get_quant_map_index(qmap: CheckpointQuantMap) -> _CompiledQuantMapIndex:
+def _get_quant_map_index(qmap: CheckpointQuantMap) -> QuantRuleIndex:
     key = id(qmap)
     cached = _QUANT_MAP_INDEX_CACHE.get(key)
     if cached is not None and cached[0] is qmap:
         return cached[1]
-    compiled = _CompiledQuantMapIndex(qmap)
-    _QUANT_MAP_INDEX_CACHE[key] = (qmap, compiled)
-    _QUANT_MAP_INDEX_CACHE.move_to_end(key)
-    while len(_QUANT_MAP_INDEX_CACHE) > QUANT_MAP_INDEX_CACHE_MAX:
-        _QUANT_MAP_INDEX_CACHE.popitem(last=False)
+    compiled = QuantRuleIndex(qmap)
+    with _QUANT_MAP_INDEX_LOCK:
+        cached = _QUANT_MAP_INDEX_CACHE.get(key)
+        if cached is not None and cached[0] is qmap:
+            return cached[1]
+        _QUANT_MAP_INDEX_CACHE[key] = (qmap, compiled)
+        if len(_QUANT_MAP_INDEX_CACHE) > QUANT_MAP_INDEX_CACHE_MAX:
+            _QUANT_MAP_INDEX_CACHE.popitem(last=False)
     return compiled
 
 
@@ -677,6 +737,12 @@ class CacheQuantRule(_CacheQuantRuleFields):
         )
 
 
+    @property
+    def declared_tags(self) -> tuple[str, ...]:
+        scoped = (*self.layer_scoped_kv, *self.layer_scoped_index,
+                  *self.draft_layer_scoped_kv, *self.draft_layer_scoped_index)
+        return self.kv_tag, self.index_tag, *(tag for _, tag in scoped)
+
     def kv_tag_for_layer(
         self,
         source_native_layer_id: Slot[int],
@@ -866,6 +932,15 @@ class CheckpointQuantMap(_CheckpointQuantMapFields):
     def source_format(self) -> CheckpointFormat:
         return self.provenance.source_format
 
+    @property
+    def rule_index(self) -> QuantRuleIndex:
+        return _get_quant_map_index(self)
+
+    @property
+    def all_rule_tags(self) -> frozenset[str]:
+        """Raw tags across base rules and exceptions, including shadowed rules."""
+        return self.rule_index.all_rule_tags
+
     def resolve_exception_or_ignored(
         self,
         tensor_path: str,
@@ -877,7 +952,7 @@ class CheckpointQuantMap(_CheckpointQuantMapFields):
         """Exact lossless lookup over (1) layer_exceptions -> (2) ignored_modules only."""
         if scope not in MODEL_SCOPES:
             raise ModelingError(f"checkpoint_lookup_scope_invalid:{scope!r}")
-        idx = _get_quant_map_index(self)
+        idx = self.rule_index
         layer = source_native_layer_id
         expert = expert_id
         if idx.has_exceptions and layer.present:
@@ -930,6 +1005,16 @@ class CheckpointQuantMap(_CheckpointQuantMapFields):
         expert_id: Slot[int] = EMPTY_SLOT,
     ) -> LookupResult[str]:
         """Exact lossless lookup: (1) layer_exceptions -> (2) ignored_modules -> (3) rules."""
+        match = self.resolve_tag_and_rule(
+            tensor_path, scope=scope, source_native_layer_id=source_native_layer_id, expert_id=expert_id,
+        )
+        return LookupResult.hit(match.value[0]) if match.found else LookupResult.miss()
+
+    def resolve_tag_and_rule(
+        self, tensor_path: str, *, scope: ModelScope = "target", source_native_layer_id: Slot[int] = EMPTY_SLOT,
+        expert_id: Slot[int] = EMPTY_SLOT,
+    ) -> LookupResult[tuple[str, Slot[TensorQuantRule]]]:
+        """Return the effective raw tag and its matching rule, if it came from a base rule."""
         exc_or_ignored = self.resolve_exception_or_ignored(
             tensor_path,
             scope=scope,
@@ -937,35 +1022,11 @@ class CheckpointQuantMap(_CheckpointQuantMapFields):
             expert_id=expert_id,
         )
         if exc_or_ignored.found:
-            return exc_or_ignored
-        idx = _get_quant_map_index(self)
-        best: Slot[tuple[int, str]] = EMPTY_SLOT
-        layer = source_native_layer_id
-        expert = expert_id
-        exact_bucket = idx.rules_exact.get(tensor_path)
-        if exact_bucket:
-            for order_idx, presence, raw_tag in exact_bucket:
-                if _presence_matches(presence, scope, layer, expert):
-                    best = Slot.of((order_idx, raw_tag))
-                    break
-        if idx.rules_wc:
-            parts = tensor_path.split(".")
-            n_parts = len(parts)
-            tail = parts[-1]
-            wc_keys = ((n_parts, tail), (n_parts, "*")) if tail != "*" else ((n_parts, "*"),)
-            for bkey in wc_keys:
-                bucket = idx.rules_wc.get(bkey)
-                if not bucket:
-                    continue
-                for order_idx, non_star, presence, raw_tag in bucket:
-                    if best.present and order_idx >= best.value[0]:
-                        break
-                    if not _presence_matches(presence, scope, layer, expert):
-                        continue
-                    if _parts_match(parts, non_star):
-                        best = Slot.of((order_idx, raw_tag))
-                        break
-        return LookupResult.hit(best.value[1]) if best.present else LookupResult.miss()
+            return LookupResult.hit((exc_or_ignored.value, EMPTY_SLOT))
+        rule = self.rule_index.resolve_rule(
+            tensor_path, scope=scope, source_native_layer_id=source_native_layer_id, expert_id=expert_id,
+        )
+        return LookupResult.hit((rule.value.raw_tag, Slot.of(rule.value))) if rule.found else LookupResult.miss()
 
     def to_dict(self) -> JsonObject:
         result: JsonObject = {
@@ -986,7 +1047,7 @@ class CheckpointQuantMap(_CheckpointQuantMapFields):
 
     def digest(self) -> str:
         """Deterministic SHA-256 hex digest of this checkpoint quant map."""
-        idx = _get_quant_map_index(self)
+        idx = self.rule_index
         if not idx.digest_hex.present:
             payload = encode_json(self.to_dict(), ensure_ascii=True)
             idx.digest_hex = Slot.of(hashlib.sha256(payload.encode("utf-8")).hexdigest())
@@ -1025,6 +1086,7 @@ __all__ = [
     "CheckpointQuantMap",
     "LayerQuantException",
     "ModelScope",
+    "QuantRuleIndex",
     "TensorPresenceDomain",
     "TensorQuantRule",
 ]

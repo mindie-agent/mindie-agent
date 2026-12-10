@@ -63,17 +63,23 @@ from mindie_agent.sim.prediction.frontend.mla_cp_geometry import owned_store_row
 from mindie_agent.sim.prediction.frontend.mla_epilog_builders import (
     _fuse_index_projections,
     _fused_projection,
-    _reconcile_kv_store_format,
     _resolve_arch,
     _set_norm_contract,
     _sparse_qkv_a_quant,
     _uses_fused_sparse_projections,
-    block_quant_epilog,
-    kv_cache_epilog,
-    native_cache_store,
+    attach_mla_slice_realization,
+    bind_restored_sparse_decode,
+    finalize_mla_kv_store,
+    restore_sparse_decode_query,
+    split_mla_q_views,
 )
 from mindie_agent.sim.prediction.frontend.mla_epilog_builders import (
     _unabsorbed_kv_b_input as _unabsorbed_kv_b_input,
+)
+from mindie_agent.sim.prediction.frontend.mla_index_operand_builders import (
+    bind_flash_attention_gate,
+    fold_prescaled_hadamard_basis,
+    fuse_triton_int8_indexer_quant_cache,
 )
 from mindie_agent.sim.prediction.frontend.mla_preprocess_builders import (
     _resolve_automatic_mla_preprocess_mode,
@@ -84,6 +90,10 @@ from mindie_agent.sim.prediction.frontend.mla_tensor_declarations import (
 )
 from mindie_agent.sim.prediction.frontend.mla_view_preparation import (
     _is_unabsorbed_dense_prefill_view,
+)
+from mindie_agent.sim.prediction.frontend.mla_window_dispatch import (
+    attach_control_predecessor,
+    emit_inverse_rotary_neg_sin,
 )
 from mindie_agent.sim.prediction.implementation_selection import is_caller_pinned_binding
 from mindie_agent.sim.prediction.projections import mla_input_projections
@@ -99,6 +109,7 @@ if TYPE_CHECKING:
     from mindie_agent.sim.prediction.frontend.mla_head_builders import HeadPadding
     from mindie_agent.sim.prediction.frontend.mla_tensor_declarations import _MlaBuilder as Builder
     from mindie_agent.sim.prediction.frontend.software_bindings import Selection
+    from mindie_agent.sim.prediction.lowering import BuilderCoordinates
     from mindie_agent.sim.schema.case import Software
     from mindie_agent.sim.schema.hardware import Hardware
     from mindie_agent.sim.schema.model import ModelSpec
@@ -106,12 +117,6 @@ if TYPE_CHECKING:
     from mindie_agent.sim.schema.operators import OpSpec
     from mindie_agent.sim.schema.parallel import ParallelSpec
     from mindie_agent.sim.schema.workload import RequestView
-
-    class _BuilderContext(TypedDict):
-        stage: int
-        layer: int
-        requests: tuple[str, ...]
-        phase: str
 
     class _CacheStore(Protocol):
         def __call__(
@@ -142,15 +147,11 @@ class _MlaAbsorptionContext(_MlaPlacementContext):
     @property
     def quant(self) -> QuantSpec:
         quant = super().quant
-        if quant.linear_method("mla_absorb") in {"w4a8", "w4a16"}:
+        if quant.linear_method("mla_absorb") in {"w4a8", "w4a16", "mx_fp4"}:
             # vLLM-Ascend SFA splits dense kv_b_proj into W_UK_T and W_UV at model load.
             dtype = self.model.activation_dtype
             return QuantSpec(name=dtype, weight_format=dtype, activation_format=dtype, native_format=dtype)
         return quant
-
-
-def _builder_context(b: Builder) -> _BuilderContext:
-    return b.common
 
 
 def _store_rows(
@@ -209,11 +210,11 @@ def _produce_mla_cache(
     b: Builder, views: tuple[RequestView, ...], parallel: ParallelSpec, own_block: int, rotary: str,
     kv: str, kv_a: str, do_rope: bool, prolog: Selection | None, native_cache_epilogs: bool,
     pcp_prefill: bool, *, is_v41: bool = False, padded_tokens: int = 0, layer_dcp: int = 1,
-    store_rank_candidates: Sequence[int] | None = None,
+    store_rank_candidates: Sequence[int] | None = None, arch: str = "",
 ) -> tuple[str | None, str | None]:
     ops: list[OpSpec] = b.ops
     prefix: str = b.prefix
-    common = _builder_context(b)
+    common: BuilderCoordinates = b.common
     plan: LayerPlan = b.plan
     model: ModelSpec = b.model
     cache_deps = ((rotary,) if do_rope else (kv, kv_a))
@@ -253,47 +254,16 @@ def _produce_mla_cache(
     if prolog:
         cache_store: _CacheStore = prolog.module.cache_store
         packed_store = cache_store(b, deps=cache_deps, rows=store_rows, plan=plan, **prolog.options)
-    store = packed_store or (representation_store(
+    store: str | None = packed_store or (representation_store(
         b, "kv_store", cache_deps, store_rows, plan.cache_row_elements,
         cache_region))
-    if store is not None and packed_store is None:
-        store_phase = common["phase"]
-        cache_fmt = cache_format(model, cache_region, plan=Slot.of(plan), phase=store_phase)
-        expected_row_b = packed_region_row_bytes(
-            model, cache_region, plan.cache_row_elements, plan=Slot.of(plan), phase=store_phase)
-        for position, item in enumerate(ops):
-            if item.op_id != store:
-                continue
-            item = _reconcile_kv_store_format(
-                item, model=model, cache_fmt=cache_fmt, cache_region=cache_region,
-                rows=store_rows, width=plan.cache_row_elements, row_bytes=expected_row_b,
-            )
-            written: OpSpec = kv_cache_epilog(item, cache_fmt, cache_region,
-                                      native=native_cache_epilogs, row_bytes=expected_row_b)
-            if not do_rope and not cache_fmt.group_size and plan.qk_rope_head_dim:
-                # The cache writer receives normalized latent K and the
-                # positional slice of the original KV-A projection.
-                written = replace(written, ports=replace(
-                    written.ports, tensor_inputs=(
-                        *written.ports.tensor_inputs,
-                        TensorGeometry(PortName("key"), shape=Slot.of((store_rows, plan.kv_lora_rank))),
-                        TensorGeometry(PortName("value"), shape=Slot.of((store_rows, plan.qk_rope_head_dim))),
-                    ),
-                ))
-            if plan.qk_rope_head_dim == 0:
-                written = block_quant_epilog(
-                    written, cache_fmt, cache_region, native=native_cache_epilogs,
-                    width=plan.cache_row_elements, row_bytes=expected_row_b)
-            ops[position] = written
-            store = written.op_id
-            break
-    if store is not None and native_cache_epilogs:
-        for position, item in enumerate(ops):
-            if item.op_id != store:
-                continue
-            native_store: OpSpec = native_cache_store(item, native=True)
-            ops[position], store = native_store, native_store.op_id
-            break
+    store = finalize_mla_kv_store(
+        ops, store=store, packed_store=packed_store, prefix=b.prefix,
+        model=model, plan=plan, cache_region=cache_region, store_rows=store_rows,
+        do_rope=do_rope, native_cache_epilogs=native_cache_epilogs,
+        stage=common["stage"], layer=common["layer"],
+        requests=common["requests"], phase=common["phase"], arch=arch,
+    )
     produced = store
     if pcp_prefill and produced is not None and not v41_pre_store_gather:
         prefill_views = tuple(view for view in views if view.phase == "prefill")
@@ -334,7 +304,7 @@ def _prepare_mla_pcp_hidden_gathers(
 ) -> tuple[_PoolGather | None, bool, tuple[RequestView, ...], int, str]:
     ops: list[OpSpec] = b.ops
     prefix: str = b.prefix
-    common = _builder_context(b)
+    common: BuilderCoordinates = b.common
     kpool_gathered = None
     if pcp_prefill and plan.owns_index_k and plan.index_kpool > 1 and int(parallel.pcp) > 1:
         kpool_views = tuple(
@@ -412,7 +382,7 @@ def _declare_mla_prolog_or_semantic(
         reason = "unabsorbed_mla_prefill"
     elif track == "eager":
         reason = "eager_unfused_mla_prolog"
-    elif preprocess_mode == "mlapo":
+    elif preprocess_mode == "mlapo" and _resolve_arch(runtime) == "A3":
         reason = "mlapo_selected"
     elif preprocess_mode == "strided_kv_adapter":
         reason = "strided_kv_adapter_selected"
@@ -439,7 +409,7 @@ def _emit_unabsorbed_kv_b(
 ) -> str:
     """Emit dense BF16 ``kv_b_proj`` and contiguous K_nope/V split copies (mla_v1.py:1301,3219)."""
     prefix: str = b.prefix
-    common = _builder_context(b)
+    common: BuilderCoordinates = b.common
     act_dtype = model.activation_dtype
     out_width = heads * (plan.qk_nope_head_dim + plan.v_head_dim)
     dense_quant = QuantSpec(name=act_dtype, weight_format=act_dtype,
@@ -485,7 +455,7 @@ def _project_mla_inputs(
 ]:
     ops: list[OpSpec] = b.ops
     prefix: str = b.prefix
-    common = _builder_context(b)
+    common: BuilderCoordinates = b.common
     plan: LayerPlan = b.plan
     model: ModelSpec = b.model
     q_replicate_active = bool(q_replicate and tp_gather > 1 and layer_dcp_degree(plan, parallel) > 1)
@@ -518,8 +488,9 @@ def _project_mla_inputs(
                 b, plan=plan, tokens=q, hidden=h, kv_width=kv_width, deps=deps,
                 packed=prolog is None)
             q_a, kv_a = projected["q_a"], projected["kv_a"]
+        q_a_in = attach_mla_slice_realization(b, q_a, "q_a", plan.q_lora_rank, wrap_view=True)
         q_norm: str = b.vector(
-            "q_norm", (q_a,), q * plan.q_lora_rank, RMSNORM_OPS_PER_ELEM,
+            "q_norm", (q_a_in,), q * plan.q_lora_rank, RMSNORM_OPS_PER_ELEM,
             family="rmsnorm", shape=Slot.of((q, plan.q_lora_rank)),
             read_bytes_override=Slot.of(q * plan.q_lora_rank * norm_bytes
                                 + plan.q_lora_rank * norm_bytes),
@@ -561,6 +532,7 @@ def _project_mla_inputs(
         b, width=plan.kv_lora_rank, epsilon=model.norm_eps, weight_dtype=norm_dtype,
         weight_bytes=plan.kv_lora_rank * norm_bytes,
     )
+    attach_mla_slice_realization(b, kv_a, "kv_a", plan.kv_lora_rank)
     rotary: str
     if not do_rope:
         rotary = kv
@@ -581,14 +553,14 @@ def _project_mla_inputs(
                           rotary_rows * rotary_width, ROPE_OPS)
         op = b.ops[-1]
         b.ops[-1] = replace(op, execution=replace(op.execution, attention=replace(
-            op.execution.attention, prefill_rotary_shape=Slot.of(rotary_shape),
+            op.execution.attention, prefill_rotary_shape=Slot.of(rotary_shape), rotary_dim=Slot.of(rotary_width),
         )))
     valid = sum(view.q_len for view in views)
     store, produced = _produce_mla_cache(
         b, cache_views, parallel, own_block, rotary, kv, kv_a, do_rope, prolog,
         native_cache_epilogs, pcp_prefill and not v4_hidden_gathered,
         is_v41=is_v41, padded_tokens=q, layer_dcp=layer_dcp,
-        store_rank_candidates=store_rank_candidates)
+        store_rank_candidates=store_rank_candidates, arch=_resolve_arch(runtime, machine))
     q_unabsorbed = q_ready
     unabsorbed_views = (
         tuple(v for v in views if _is_unabsorbed_dense_prefill_view(v) and int(v.q_len) > 0)
@@ -603,8 +575,15 @@ def _project_mla_inputs(
     )
     if latent and (absorbed_rows > 0 or prolog is not None):
         abs_m = q if prolog is not None else absorbed_rows
+        q_absorb_in = q_ready
+        if prolog is None and plan.qk_rope_head_dim > 0:
+            q_absorb_in, rotary = split_mla_q_views(
+                b, q_ready, rotary, tokens=q, abs_m=abs_m, proj_heads=proj_heads,
+                post_q_heads=post_q_heads, width=width, nope_dim=plan.qk_nope_head_dim,
+                rope_dim=plan.qk_rope_head_dim, do_rope=do_rope,
+            )
         q_ready = absorption_matrix(
-            _MlaAbsorptionContext(b), "q_absorb", (q_ready,), tokens=abs_m, heads=post_q_heads,
+            _MlaAbsorptionContext(b), "q_absorb", (q_absorb_in,), tokens=abs_m, heads=post_q_heads,
             input_width=plan.qk_nope_head_dim, output_width=plan.kv_lora_rank,
             role="key_absorption",
         )
@@ -642,7 +621,8 @@ def _project_mla_inputs(
             pcp_factor=pcp_factor,
         )
         if not q_replicate:
-            q_dcp, rotary_dcp = gathered, gathered
+            q_dcp = rotary_dcp = restore_sparse_decode_query(
+                b, gathered, runtime=runtime, head_gather=tp_gather, row_gather=dp_width, sparse=is_sparse)
     return (q_local, q_unabsorbed, rotary_local, q_dcp, rotary_dcp, q_norm, valid, pcp_prefill,
             store, dcp_heads, cache_hidden, cache_views, cache_q, v4_hidden_gathered,
             kpool_gathered, kv, post_q_heads)
@@ -658,13 +638,18 @@ def _project_mla_output(
     """[Cohesive-Pipeline] Lower MLA output projection (wo_a/wo_b or O-proj) with TP/OTP sharding."""
     if _uses_fused_sparse_projections(plan, runtime):
         _fuse_index_projections(b, deps, plan)
+        fold_prescaled_hadamard_basis(b.ops)
+        fuse_triton_int8_indexer_quant_cache(
+            b.ops, plan=plan, arch=_resolve_arch(runtime), pcp=int(parallel.pcp or 1),
+        )
     ops: list[OpSpec] = b.ops
     prefix: str = b.prefix
-    common = _builder_context(b)
+    common: BuilderCoordinates = b.common
     if not (is_caller_pinned_binding(runtime, "families", "attention")
             or any(is_caller_pinned_binding(runtime, "recipes", recipe)
                    for recipe in ("latent_attention0", "latent_attention_batch"))):
         bind_float_sparse_attention(ops, outputs, model=model, plan=plan, views=views, runtime=runtime)
+        bind_restored_sparse_decode(ops, plan, views)
     heads = logical_heads
     unabsorbed_set = set(unabsorbed_outputs)
     unabsorbed_list = [op_id for op_id in outputs if op_id in unabsorbed_set]
@@ -703,6 +688,7 @@ def _project_mla_output(
             _MlaAbsorptionContext(b), "v_expand", absorbed_list, tokens=v_expand_rows, heads=heads,
             input_width=plan.kv_lora_rank, output_width=plan.v_head_dim,
             role="value_expansion",
+            output_layout=padding_view,
         )
         op = b.ops[-1]
         execution = op.execution
@@ -717,7 +703,7 @@ def _project_mla_output(
             execution = replace(execution, operands=Slot.of(replace(
                 execution.operands.value_or(OperandExecutionDeclaration()), activation_concat_axis=Slot.of(1),
             )))
-        b.ops[-1] = replace(op, execution=execution, ports=replace(op.ports, output_layout=padding_view))
+        b.ops[-1] = replace(op, execution=execution)
         outputs = [*unabsorbed_list, expanded]
     output_width = heads * (plan.v_head_dim if latent else plan.head_dim)
     if plan.mla_output_gate and latent:
@@ -727,6 +713,10 @@ def _project_mla_output(
         gated: str = b.vector("gated_output", (*outputs, gate), q * output_width,
                             GATE_APPLY_OPS_PER_ELEMENT, shape=Slot.of((q, output_width)),
                             read_bytes_override=Slot.of(2 * q * output_width * dtype_bytes(model.activation_dtype)))
+        b.ops[-1] = bind_flash_attention_gate(
+            b.ops[-1], projected_id=outputs[0] if len(outputs) == 1 else "",
+            gate_id=gate, rows=q, width=output_width, act_dtype=model.activation_dtype,
+        )
         if has_unabsorbed_prefill and len(outputs) > 1:
             active = sum(view.logical_q_len for view in views)
             op = b.ops[-1]
@@ -737,10 +727,17 @@ def _project_mla_output(
             ))))
         outputs = [gated]
     if partial_rotary and plan.mla_do_rope:
+        neg_sin: str | None = (
+            emit_inverse_rotary_neg_sin(b, deps=tuple(outputs), tokens=q, rope_dim=plan.qk_rope_head_dim)
+            if q > 0 and plan.qk_rope_head_dim > 0 and _resolve_arch(runtime) == "A5" else None
+        )
         declare_rotary: _DeclareRotary = partial_rotary.module.declare
-        outputs = [declare_rotary(
+        rotated_out = declare_rotary(
             b, name="output_inverse_rotary", deps=outputs, tokens=q, heads=heads,
-            head_dim=plan.head_dim, rotary_width=plan.qk_rope_head_dim, inverse=True)]
+            head_dim=plan.head_dim, rotary_width=plan.qk_rope_head_dim, inverse=True)
+        if neg_sin is not None:
+            b.ops[-1] = attach_control_predecessor(b.ops[-1], neg_sin)
+        outputs = [rotated_out]
     elif (plan.mla_variant == "latent_mqa"
             and plan.cache_kind == "window_compressed"
             and plan.mla_do_rope and plan.qk_rope_head_dim > 0):

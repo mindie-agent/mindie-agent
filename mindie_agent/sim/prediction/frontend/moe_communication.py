@@ -18,13 +18,14 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict
 
 from mindie_agent.sim.ir.stack_protocol import stack_wire_codec
-from mindie_agent.sim.ir.total_values import JsonNull
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, Slot
 from mindie_agent.sim.prediction.runtime.contracts import JsonField
 from mindie_agent.sim.schema.common import ModelingError
 from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.stack import StackPairs, StackValue
 
 if TYPE_CHECKING:
+    from mindie_agent.sim.ir.feature_plan import ResolvedMoeComm
     from mindie_agent.sim.schema.json_codec import FrozenJsonValue
 
 
@@ -44,6 +45,7 @@ class MoeSelectionFeatures:
     declarations: tuple[JsonField, ...]
     graph_buckets: Sequence[int]
     tp: int
+    resolved_moe_comm: Slot[ResolvedMoeComm] = EMPTY_SLOT
 
 
 ALLGATHER = "allgather"
@@ -63,7 +65,6 @@ _DENSITY_MC2_MIN_WORLD_SIZE = 16
 _FUSED_OR_CAPACITY_MAX_FUSED_WORLD_SIZE = 32
 _FUSED_OR_CAPACITY_MAX_MEGAMOE_WORLD_SIZE = 64
 _FUSED_MC2_MODE_MEGAMOE_ROUTED = 2
-_FUSED_MC2_MODE_MEGAMOE_SHARED = 3
 _DEFAULT_DYNAMIC_MAX_NUM_SEQS = 256
 NO_DRAFT_TOKENS = 0
 BASE_DECODE_QUERY_LEN = 1
@@ -280,9 +281,10 @@ class MoeCommConfig:
             return ALLTOALL
         if self.policy == CAPACITY_AND_WORLD_SIZE:
             if (self.enable_fused_mc2 and self.mega_moe_supported
+                    and self.world_size <= _FUSED_OR_CAPACITY_MAX_MEGAMOE_WORLD_SIZE
                     and not (self.is_draft_model and not self.draft_quant_supported)):
                 return FUSED_MC2
-            if num_tokens <= self.capacity and self.world_size > 1:
+            if num_tokens <= self.capacity:
                 return MC2
             if self.world_size <= self.top_k:
                 return ALLGATHER
@@ -362,21 +364,24 @@ class MoeCommConfig:
         declarations = tuple((field.name, field.to_wire()) for field in features.declarations)
         deployment = dict(declarations)
         additional = _additional(deployment)
-        raw_level = _fused_level(deployment)
-        if raw_level is None:
-            raw_level = additional.get("enable_fused_mc2")
-        raw_fused = _comm_int(raw_level or 0)
+        resolved = features.resolved_moe_comm
+        raw_fused: int
+        if resolved.present:
+            raw_fused = resolved.value.enable_fused_mc2
+        else:
+            raw_level = _fused_level(deployment)
+            if raw_level is None:
+                raw_level = additional.get("enable_fused_mc2")
+            raw_fused = _comm_int(raw_level or 0)
         enable_fused = bool(raw_fused)
         declared_mode = str(deployment.get("moe_comm_mode", "") or "").strip().lower()
         if not mode and declared_mode == ALLTOALL:
             return None
         arch = ascend_moe_arch(declarations)
-        # Mode 3 (shared-expert MegaMoE) requires A5; on A3 clamp effective fused level to mode 2 if mega supported.
-        effective_fused_level = raw_fused
-        if arch != "A5" and effective_fused_level >= _FUSED_MC2_MODE_MEGAMOE_SHARED:
-            effective_fused_level = _FUSED_MC2_MODE_MEGAMOE_ROUTED
         explicit_mega = deployment.get("moe_mega_moe_supported")
-        if explicit_mega is not None and not bool(_comm_int(explicit_mega or 0)):
+        if resolved.present:
+            mega = raw_fused >= _FUSED_MC2_MODE_MEGAMOE_ROUTED and resolved.value.mega_moe_supported
+        elif explicit_mega is not None and not bool(_comm_int(explicit_mega or 0)):
             mega = False
         else:
             mega = bool(_comm_int(
@@ -386,7 +391,7 @@ class MoeCommConfig:
         if not mode and declared_mode in {DYNAMIC, ALWAYS_MC2}:
             mode = declared_mode
         if not mode and (arch in {"A2", "A3", "A5"} and int(ep) > 1
-                and has_runtime_moe_comm(deployment)):
+                and (raw_fused or has_runtime_moe_comm(deployment))):
             mode = DYNAMIC
         if not mode:
             return None
@@ -439,7 +444,7 @@ class MoeCommConfig:
             mode=mode, policy=policy, capacity=capacity, world_size=world,
             tp=tp, top_k=max(1, int(top_k)), experts_per_device=max(1, int(experts) // world),
             enable_fused_mc2=enable_fused,
-            fused_mc2_level=effective_fused_level,
+            fused_mc2_level=raw_fused,
             arch_family=arch,
             mega_moe_supported=mega,
             enable_prefill_mc2=enable_prefill,

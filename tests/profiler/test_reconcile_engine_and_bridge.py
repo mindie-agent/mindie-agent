@@ -234,41 +234,67 @@ def test_product_routes_emit_v3(adapter, prefix, command, options, tmp_path, cap
     assert (report["scorecard_3d"] is None) == ("--no-scorecard" in options)
 
 
-def test_sim_describes_replay_options_and_reports_syntax_errors(capsys, monkeypatch) -> None:
-    def unexpected_install():
-        pytest.fail("descriptions and invalid syntax must leave reconciliation unbound")
+def test_sim_describes_replay_options_and_reports_syntax_errors(capsys) -> None:
+    from mindie_agent.sim.reconciliation import ruler
 
-    monkeypatch.setattr(reconciliation_bridge, "install_reconciliation_runtime", unexpected_install)
-    for flag in ("--help", "--schema"):
-        assert sim_adapter.run_cli(("reconcile", flag)) == 0
-        result = capsys.readouterr()
-        assert "--dvfs-mode" in result.out
-        assert "--no-scorecard" in result.out
-        assert result.err == ""
+    with ruler.use_reconciliation_runtime(None):
+        for flag in ("--help", "--schema"):
+            assert sim_adapter.run_cli(("reconcile", flag)) == 0
+            result = capsys.readouterr()
+            assert "--dvfs-mode" in result.out
+            assert "--no-scorecard" in result.out
+            assert result.err == ""
+            with pytest.raises(RuntimeError, match=r"reconciliation_bridge\.install_reconciliation_runtime\(\)"):
+                ruler.require_reconciliation_runtime()
 
-    for arguments in (("--dvfs-mode", "unsupported"), ("--context", "invalid")):
-        assert sim_adapter.run_cli(("reconcile", *_ARGS, *arguments, "--json")) == 2
-        receipt = json.loads(capsys.readouterr().out)
-        assert receipt["schema"] == "mindie.result/1"
-        assert receipt["error_code"] == "INVALID_ARGUMENTS"
+        for arguments in (("--dvfs-mode", "unsupported"), ("--context", "invalid")):
+            assert sim_adapter.run_cli(("reconcile", *_ARGS, *arguments, "--json")) == 2
+            receipt = json.loads(capsys.readouterr().out)
+            assert receipt["schema"] == "mindie.result/1"
+            assert receipt["error_code"] == "INVALID_ARGUMENTS"
+            with pytest.raises(RuntimeError, match=r"reconciliation_bridge\.install_reconciliation_runtime\(\)"):
+                ruler.require_reconciliation_runtime()
 
-    assert sim_adapter.run_cli(("catalog", "--hardware", "--json")) == 0
-    assert json.loads(capsys.readouterr().out)["payload"]["hardware"]
+        assert sim_adapter.run_cli(("catalog", "--hardware", "--json")) == 0
+        assert json.loads(capsys.readouterr().out)["payload"]["hardware"]
+        with pytest.raises(RuntimeError, match=r"reconciliation_bridge\.install_reconciliation_runtime\(\)"):
+            ruler.require_reconciliation_runtime()
 
 
-def test_placed_sim_reconcile_forwards_replay_options(monkeypatch) -> None:
+def test_placed_sim_reconcile_forwards_replay_options(capsys) -> None:
+    from mindie_agent.sim.cli import _main
     from mindie_agent.sim.reconciliation.ruler import use_reconciliation_runtime
 
+    observed: list[tuple[tuple[str, ...], str, bool, bool]] = []
+
     def run_placed(argv, host, *, force_local, as_json):
-        assert argv == ("reconcile", *_ARGS, "--dvfs-mode", "scalar_callback", "--no-scorecard")
-        assert (host, force_local, as_json) == ("runner.example", False, False)
+        observed.append((argv, host, force_local, as_json))
         return 0
 
-    monkeypatch.setattr(sim_adapter, "run_placed_cli", run_placed)
     with use_reconciliation_runtime(None):
-        assert sim_adapter.run_cli((
-            "--target", "runner.example", "reconcile", *_ARGS, "--dvfs-mode", "scalar_callback", "--no-scorecard",
-        )) == 0
+        rc = _main(
+            ("--target", "runner.example", "reconcile", *_ARGS, "--dvfs-mode", "scalar_callback", "--no-scorecard"),
+            preflight=sim_adapter._preflight_cli,
+            run_placed=run_placed,
+            execute=sim_adapter._execute_cli,
+        )
+        # Also verify the public sim_adapter.run_cli entry point routes --target to placement (fails closed on unregistered host).
+        pub_rc = sim_adapter.run_cli((
+            "--target", "runner.example", "reconcile", *_ARGS, "--dvfs-mode", "scalar_callback", "--no-scorecard", "--json",
+        ))
+    assert rc == 0
+    assert observed == [(
+        ("reconcile", *_ARGS, "--dvfs-mode", "scalar_callback", "--no-scorecard"),
+        "runner.example",
+        False,
+        False,
+    )]
+    assert pub_rc == 10
+    pub_receipt = json.loads(capsys.readouterr().out)
+    assert pub_receipt["schema"] == "mindie.result/1"
+    assert pub_receipt["is_error"] is True
+    assert pub_receipt["error_code"] == "TARGET_CAPACITY_UNAVAILABLE"
+    assert "runner.example" in pub_receipt["message"]
 
 
 def _expected_step() -> ExpectedStepPlan:
@@ -377,7 +403,7 @@ def test_bridge_reports_scalar_replay_hashes() -> None:
         reconcile_four_layer,
         use_reconciliation_runtime,
     )
-    from mindie_agent.sim.schema.step import StepRequest
+    from mindie_agent.sim.schema.step import SimulationAdmissionMode, StepRequest
 
     context_tokens = 32
     observed_clock_mhz = 1000
@@ -385,7 +411,10 @@ def test_bridge_reports_scalar_replay_hashes() -> None:
     case = parse_case(compose_case(
         "qwen3-8b", "Ascend910_9392", options={"tp": 1, "layers": 1, "feature_track": "eager"},
     ))
-    request = StepRequest("decode", tokens=1, context=context_tokens, scope="model")
+    request = StepRequest(
+        "decode", tokens=1, context=context_tokens, scope="model",
+        admission_mode=SimulationAdmissionMode.UNCERTIFIED_STRUCTURAL_PROBE,
+    )
     capture = ProfilerCapture(
         capture_uri="capture://decode", capture_sha256="capture", scope="model", rank=0, capture_mode="eager",
         kernels=(ObservedKernel(

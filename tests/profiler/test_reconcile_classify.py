@@ -17,7 +17,10 @@ from pathlib import Path
 
 import pytest
 from mindie_agent import profiler
+from mindie_agent.contracts.abi_signatures import DEFAULT_ABI_REGISTRY
 from mindie_agent.contracts.reconciliation import ObservedKernelPMU, ObservedKernelRecord
+from mindie_agent.core.trace_structure import StructureEvent, detect_structure
+from mindie_agent.profiler.analyze.classify import classify_event
 from mindie_agent.profiler.reconcile import classify
 from mindie_agent.profiler.reconcile.classify import (
     DEFAULT_HCCL_SHADOW_TOLERANCE_NS,
@@ -28,6 +31,7 @@ from mindie_agent.profiler.reconcile.classify import (
     union_ns,
     with_observed_signature,
 )
+from mindie_agent.profiler.reconcile.ingest import structure_event_for_kernel
 
 pytestmark = pytest.mark.tier0
 
@@ -81,6 +85,7 @@ def test_profiler_exports_classifiers():
         ("aclnnMatmul_MatMulV3_0_MatMul", "AI_CORE", ("matrix", None)),
         ("aclnnFusedInferAttentionScoreV2", "AI_CORE", ("attention", None)),
         ("SparseFlashMla", "AI_CORE", ("mla", None)),
+        ("SparseFlashMlaVllm", "AI_CORE", ("mla", None)),
         ("aclnnMlaPrologV2", "AI_CORE", ("mla_prolog", None)),
         ("MixedQuantSparseFlashMla", "AI_CORE", ("paged_mla", None)),
         ("MqsMlaMetadataKernel", "AI_CORE", ("mqsmla", None)),
@@ -111,6 +116,33 @@ def test_profiler_exports_classifiers():
 )
 def test_observed_kernel_signature_parity(name, kernel_type, expected):
     assert classify_observed_kernel_signature(name, kernel_type) == expected
+
+
+def test_sparse_flash_mla_vllm_uses_the_original_attention_abi():
+    alias = "SparseFlashMlaVllm"
+    assert DEFAULT_ABI_REGISTRY.resolve(name=alias) is DEFAULT_ABI_REGISTRY.get("SparseFlashMla")
+    assert classify_event(name=alias) == classify_event(name="SparseFlashMla")
+    row = ObservedKernelRecord(alias, alias, "MIX_AIC", 0, 1.0)
+    assert structure_event_for_kernel(0, row).role == "attention"
+
+
+def test_kda_subops_share_one_markerless_layer():
+    names = ("FusedKdaGating", "FusedRecurrentKda", "aclnnChunkKdaFwdV2", "ChunkKdaFwdFinalize")
+    mixers = [
+        structure_event_for_kernel(
+            index, ObservedKernelRecord(name, "AI_VECTOR_CORE", "AI_VECTOR_CORE", index, 0.001, device_id=0),
+        )
+        for index, name in enumerate(names, 1)
+    ]
+    assert [event.role for event in mixers] == ["auxiliary", "kda", "kda", "kda"]
+    result = detect_structure([
+        StructureEvent(0, 0, 1, "Embedding", "embedding", device_id="0", output_width=4096, vocab_width=32000),
+        *mixers,
+        StructureEvent(5, 5, 6, "SwiGlu", "ffn", device_id="0"),
+        StructureEvent(6, 6, 7, "MatMul", "matrix", device_id="0",
+                       input_width=4096, output_width=32000, weight=(4096, 32000)),
+    ])
+    assert result.layer_count == result.complete_forward_count == 1
 
 
 @pytest.mark.parametrize(

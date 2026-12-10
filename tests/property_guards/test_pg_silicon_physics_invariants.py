@@ -20,7 +20,7 @@ from mindie_agent.sim.hub.evaluator import evaluate_plan
 from mindie_agent.sim.hub.hardware_env import resolve_hardware_env
 from mindie_agent.sim.hub.leaf_registry import DefaultLeafFamilyRegistry
 from mindie_agent.sim.hub.spine import CanonicalOriginSpine
-from mindie_agent.sim.ir import ResolvedAbiCapability
+from mindie_agent.sim.ir import DTypeCode, ResolvedAbiCapability
 from mindie_agent.sim.ir.leaf_linkage import ScalePlane, TensorPortContract
 from mindie_agent.sim.ir.leaf_specs import CollectiveKernelSpec, MatrixKernelSpec
 from mindie_agent.sim.ir.physical_plan import HcclCommGroup, PhysicalKernelOp
@@ -52,8 +52,8 @@ def test_pg07_cold_matrix_physics():
     kernel = MATRIX_DESCRIPTOR.kernel
     for m in (1, 2, 4, 8):
         bandwidth = {}
-        for dtype, size in (("bf16", 2), ("w8a8", 1)):
-            spec = replace(base, m=m, dtype_a=dtype, dtype_b=dtype, compute_dtype=dtype)
+        for dtype, dtype_code, size in (("bf16", DTypeCode.BF16, 2), ("w8a8", DTypeCode.INT8, 1)):
+            spec = replace(base, m=m, dtype_a=dtype_code, dtype_b=dtype_code, compute_dtype=dtype_code)
             assert spec.n * spec.k * size >= 2 * hw.microarch.value.l2_bytes
             ports = ()
             if dtype == "w8a8":
@@ -62,12 +62,12 @@ def test_pg07_cold_matrix_physics():
                 activation_bytes, weight_bytes = m * spec.k, spec.n * spec.k
                 ports = (
                     TensorPortContract(
-                        "activation", "ND", dtype, activation, activation, activation_bytes, activation_bytes,
-                        ScalePlane("per_token_fp32", "fp32", "ND", (m,), 4 * m, 0),
+                        "activation", "ND", DTypeCode.INT8, activation, activation, activation_bytes, activation_bytes,
+                        ScalePlane("per_token_fp32", DTypeCode.FP32, "ND", (m,), 4 * m, 0),
                     ),
                     TensorPortContract(
-                        "weight", "NZ", dtype, weights, (spec.k // 32, spec.n // 16, 16, 32), weight_bytes,
-                        weight_bytes, ScalePlane("per_channel_fp32", "fp32", "ND", (spec.n,), 4 * spec.n, 0),
+                        "weight", "NZ", DTypeCode.INT8, weights, (spec.k // 32, spec.n // 16, 16, 32), weight_bytes,
+                        weight_bytes, ScalePlane("per_channel_fp32", DTypeCode.FP32, "ND", (spec.n,), 4 * spec.n, 0),
                     ),
                 )
             program = kernel.build_program(replace(op, spec=spec, input_ports=ports), hw)

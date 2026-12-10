@@ -40,14 +40,17 @@ from __future__ import annotations
 
 import json
 import math
+import pickle
 import re
 import time
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
+from copy import copy
 from dataclasses import replace
 from functools import wraps
 from pathlib import Path
+from tempfile import TemporaryFile
 from typing import Any
 
 from mindie_agent.contracts.capture_evidence import CaptureModeProvenance, DvfsEvidence
@@ -60,6 +63,11 @@ from mindie_agent.profiler.capture.offline_export import DEFAULT_EXPORT_TIMEOUT_
 from mindie_agent.profiler.sources import _dfx_trace
 from mindie_agent.profiler.sources.camodel import declares_simulated_trace
 from mindie_agent.profiler.sources.capture_bundle import read_capture_evidence
+from mindie_agent.profiler.sources.comm_normalize import (
+    DEFAULT_HCCL_SHADOW_TOLERANCE_NS,
+    match_hccl_wrapper_event_pairs,
+    parse_hccl_wrapper_identity,
+)
 from mindie_agent.profiler.sources.events import (
     Event,
     Observation,
@@ -216,6 +224,104 @@ def _source_ref(
     )
 
 
+def _merge_hccl_events(wrapper: Event, child: Event) -> Event:
+    """Keep the AIV occurrence and retain the original bindings of both rows."""
+    group, seq = parse_hccl_wrapper_identity(wrapper.name)
+    locator = {
+        **child.locator,
+        "hccl_wrapper": {"event_id": wrapper.event_id, "name": wrapper.name, "locator": wrapper.locator},
+        "hccl_aiv_child": {"event_id": child.event_id, "locator": child.locator},
+    }
+    for field in ("group_name", "rank_size", "count", "algorithm", "data_type", "transport", "op_id"):
+        value = wrapper.locator.get(field)
+        if locator.get(field) in (None, "") and value not in (None, ""):
+            locator[field] = value
+    if not locator.get("hccl_group_name") and group:
+        locator["hccl_group_name"] = group
+    if locator.get("hccl_op_seq") is None and seq is not None:
+        locator["hccl_op_seq"] = seq
+    wait = wrapper if child.wait_ns in (None, 0) and wrapper.wait_ns is not None else child
+    return replace(
+        child, locator=locator,
+        op_type=child.op_type or wrapper.op_type,
+        abi_invocation=child.abi_invocation or wrapper.abi_invocation,
+        wait_ns=wait.wait_ns, wait_status=wait.wait_status, wait_source=wait.wait_source,
+        wait_provenance=wait.wait_provenance,
+    )
+
+
+def _hccl_replacements(events: Sequence[Event]) -> dict[int, Event | None]:
+    pairs, _ = match_hccl_wrapper_event_pairs(events)
+    replacements: dict[int, Event | None] = {}
+    for wrapper, child in pairs.items():
+        first, second = sorted((wrapper, child))
+        replacements[first] = _merge_hccl_events(events[wrapper], events[child])
+        replacements[second] = None
+    return replacements
+
+
+def _hccl_candidate_role(name: str, op_type: str) -> str | None:
+    name = name.casefold()
+    if name == "aivkernel" and op_type.casefold().startswith(("hcom", "hccl")):
+        return "child"
+    if name.startswith("hcom") and "_aicpukernel" not in name:
+        return "wrapper"
+    return None
+
+
+def _replaced_hccl_events(
+    events: Sequence[Event], replacements: Mapping[int, Event | None],
+) -> Iterator[Event | None]:
+    for index, event in enumerate(events):
+        if index in replacements:
+            yield replacements[index]
+        else:
+            yield event
+
+
+def _normalize_hccl_stream(events: Iterable[Event]) -> Iterator[Event]:
+    """Match across exporter order while keeping unrelated rows out of memory."""
+    stream = iter(events)
+    for event in stream:
+        if _hccl_candidate_role(event.name, event.op_type):
+            break
+        yield event
+    else:
+        return
+    # CSV and Chrome rows can arrive out of timestamp order. Replay the suffix
+    # from a private spool once candidate uniqueness is known.
+    with TemporaryFile() as spool:
+        candidates = [event]
+        for event in stream:
+            candidate = _hccl_candidate_role(event.name, event.op_type)
+            pickle.dump(None if candidate else event, spool, protocol=pickle.HIGHEST_PROTOCOL)
+            if candidate:
+                candidates.append(event)
+        replacements = _hccl_replacements(candidates)
+        spool_end = spool.tell()
+        spool.seek(0)
+        for normalized in _replaced_hccl_events(candidates, replacements):
+            if normalized is not None:
+                yield normalized
+            while spool.tell() < spool_end:
+                saved = pickle.load(spool)
+                if saved is None:
+                    break
+                yield saved
+
+
+def _hccl_fetch_window(window: Window) -> Window:
+    if window.end_ns <= 0:
+        return window
+    # A competing wrapper can be one tolerance beyond the child of an in-window wrapper.
+    margin = 2 * DEFAULT_HCCL_SHADOW_TOLERANCE_NS
+    return replace(
+        window,
+        start_ns=max(0, window.start_ns - margin),
+        end_ns=min(2**63 - 1, window.end_ns + margin),
+    )
+
+
 def _observations_for_rank(
     item: RankSource,
     windows: list[Window],
@@ -268,20 +374,20 @@ def _observations_for_rank(
 
     if item.kind == "db":
         probe_started = time.perf_counter()
-        schema = probe_db(source_path, timeout_s=query_timeout_s)
+        db_schema = probe_db(source_path, timeout_s=query_timeout_s)
         probe_ms = round((time.perf_counter() - probe_started) * 1000.0, 6)
         query_timings.append(
-            {"rank_id": rank_id, "phase": "schema_probe", "elapsed_ms": probe_ms, "schema_version": schema.schema_version}
+            {"rank_id": rank_id, "phase": "schema_probe", "elapsed_ms": probe_ms, "schema_version": db_schema.schema_version}
         )
         source = _source_ref(
             item,
-            schema_version=schema.exporter_schema_version,
-            schema_variant=schema.schema_variant,
+            schema_version=db_schema.exporter_schema_version,
+            schema_variant=db_schema.schema_variant,
             sha256=digest,
-            size_bytes=schema.size_bytes,
-            optional_missing=schema.optional_missing,
+            size_bytes=db_schema.size_bytes,
+            optional_missing=db_schema.optional_missing,
         )
-        db_source = DbSource(schema)
+        db_source = DbSource(db_schema)
         if full_range:
             span = db_source.capture_range_ns(timeout_s=query_timeout_s)
             if span is None or span[1] <= span[0]:
@@ -293,20 +399,29 @@ def _observations_for_rank(
         observations: list[Observation] = []
         for window in query_windows:
             events, stats = db_source.iter_window(
-                window, max_rows=max_rows, timeout_s=query_timeout_s
+                window if full_range else _hccl_fetch_window(window), max_rows=max_rows, timeout_s=query_timeout_s
             )
             for event in events:
                 event.rank_id = rank_id
                 event.rank_index = item.rank_index
+            replacements = _hccl_replacements(events)
+            if replacements or not full_range:
+                events = [
+                    row for row in _replaced_hccl_events(events, replacements)
+                    if row is not None and row.clipped(window.start_ns, window.end_ns) is not None
+                ]
+            if replacements:
+                events.sort(key=lambda event: (event.start_ns, event.end_ns, event.table, event.task_id))
+            stats.rows_selected = len(events)
             classify_events(events)
             detector = make_detector(window)
             for index, event in enumerate(events):
-                if event.complete_in(window.start_ns, window.end_ns) and event.duration_ns:
+                if not event.is_hccl_aicpu_shadow and event.complete_in(window.start_ns, window.end_ns) and event.duration_ns:
                     detector.add(structure_event(
                         event, index,
                         block="FFN" if event.in_ffn_pattern else model_block(event.block),
                     ))
-            accounting = account_window(events, window, request_wall_ns=request_wall_ns)
+            window_accounting = account_window(events, window, request_wall_ns=request_wall_ns)
             stats.rank_id = rank_id
             stats.window_label = window.label or str(window.step)
             observations.append(
@@ -314,7 +429,7 @@ def _observations_for_rank(
                     rank_id=rank_id,
                     rank_index=item.rank_index,
                     window=window,
-                    accounting=accounting,
+                    accounting=window_accounting,
                     events=events,
                     source=source,
                     stats=stats,
@@ -341,20 +456,20 @@ def _observations_for_rank(
                 "rank_id": rank_id,
                 "kind": "db",
                 "basename": source.basename,
-                "schema_version": schema.schema_version,
-                "schema_variant": schema.schema_variant,
-                "tables": list(schema.tables),
-                "optional_missing": list(schema.optional_missing),
-                "block_column": schema.block_column,
-                "mix_block_column": schema.mix_block_column,
-                "shape_columns": list(schema.shape_columns),
-                "has_wait_ns": schema.has_wait_ns,
-                "size_bytes": schema.size_bytes,
+                "schema_version": db_schema.schema_version,
+                "schema_variant": db_schema.schema_variant,
+                "tables": list(db_schema.tables),
+                "optional_missing": list(db_schema.optional_missing),
+                "block_column": db_schema.block_column,
+                "mix_block_column": db_schema.mix_block_column,
+                "shape_columns": list(db_schema.shape_columns),
+                "has_wait_ns": db_schema.has_wait_ns,
+                "size_bytes": db_schema.size_bytes,
             }
         )
-        if schema.schema_version == "unversioned":
+        if db_schema.schema_version == "unversioned":
             _add(limitations, "schema_unversioned", rank_id, "META_DATA.SCHEMA_VERSION missing; verified columns were matched instead", "medium")
-        if len(schema.shape_columns) < 3:
+        if len(db_schema.shape_columns) < 3:
             _add(
                 limitations,
                 "shape_columns_absent",
@@ -362,12 +477,12 @@ def _observations_for_rank(
                 "DB lacks some Input Shapes/Data Types/Formats columns; hotspot alignment reports an explicit unmodeled_reason.",
                 "medium",
             )
-        if schema.optional_missing:
+        if db_schema.optional_missing:
             _add(
                 limitations,
                 "optional_table_absent",
                 rank_id,
-                "DB lacks optional tables: " + ", ".join(schema.optional_missing) + "; accounting uses the available COMPUTE_TASK_INFO/COMMUNICATION_OP rows",
+                "DB lacks optional tables: " + ", ".join(db_schema.optional_missing) + "; accounting uses the available COMPUTE_TASK_INFO/COMMUNICATION_OP rows",
                 "low",
             )
         if any(obs.stats.unresolved_string_ids for obs in observations):
@@ -400,6 +515,7 @@ def _observations_for_rank(
     samples: list[list[Event]] = [[] for _ in query_windows]
     detectors = [make_detector(window) for window in query_windows] if capture_structure is None else []
     structure_rows = [0 for _ in query_windows]
+    shadow_bounds: list[tuple[int, int] | None] = [None for _ in query_windows]
     hotspots = [HotspotAccounting(window, group_limit=group_limit) for window in query_windows]
     with ExitStack() as resources:
         accounting = [WindowAccounting(window, resources) for window in query_windows]
@@ -414,7 +530,13 @@ def _observations_for_rank(
             if occurrence is None:
                 return
             duration, complete = occurrence
-            if detectors and complete:
+            if event.is_hccl_aicpu_shadow and accounting[index].window.source == "full_range":
+                previous = shadow_bounds[index]
+                shadow_bounds[index] = (
+                    (event.start_ns, event.end_ns) if previous is None else
+                    (min(previous[0], event.start_ns), max(previous[1], event.end_ns))
+                )
+            if detectors and csv_source is None and complete and not event.is_hccl_aicpu_shadow:
                 detectors[index].add(structure_event(
                     event, structure_rows[index],
                     block="FFN" if event.in_ffn_pattern else model_block(event.block),
@@ -427,33 +549,41 @@ def _observations_for_rank(
                 samples[index].append(event)
 
         if csv_source is not None:
-            transform: Any = classify_ordered
-            if comm_facts is not None:
-                from .collective_readiness import collect_csv_comm_event
+            from .collective_readiness import collect_csv_comm_event
 
-                source_basename = Path(source_path).name
+            source_basename = Path(source_path).name
 
-                def _classify_and_tap_comm(raw_events: Any) -> Any:
-                    for ev in classify_ordered(raw_events):
-                        if not comm_facts.invalid:
-                            try:
-                                collect_csv_comm_event(
-                                    comm_facts,
-                                    ev,
-                                    physical_device=item.physical_device,
-                                    source_name=source_basename,
-                                    windows=comm_windows,
-                                    record_operations=True,
-                                )
-                            except ProfilerSchemaError:
-                                comm_facts.invalid = True
-                        yield ev
+            def scan_structure(raw_events: Iterable[Event]) -> Iterator[Event]:
+                # Forward membership uses the source rows before physical HCCL normalization.
+                for event in classify_ordered(raw_events):
+                    for window, detector in zip(query_windows, detectors, strict=True):
+                        if event.complete_in(window.start_ns, window.end_ns):
+                            detector.add(structure_event(
+                                event, 0, block="FFN" if event.in_ffn_pattern else model_block(event.block),
+                            ))
+                    yield copy(event)
 
-                transform = _classify_and_tap_comm
+            def transform(raw_events: Iterable[Event]) -> Iterator[Event]:
+                if detectors:
+                    raw_events = scan_structure(raw_events)
+                for ev in classify_ordered(_normalize_hccl_stream(raw_events)):
+                    if comm_facts is not None and not comm_facts.invalid:
+                        try:
+                            collect_csv_comm_event(
+                                comm_facts,
+                                ev,
+                                physical_device=item.physical_device,
+                                source_name=source_basename,
+                                windows=comm_windows,
+                            )
+                        except ProfilerSchemaError:
+                            comm_facts.invalid = True
+                    yield ev
+
             stats_rows = csv_source.scan_windows(
                 query_windows, consume, max_rows=max_rows, timeout_s=csv_timeout_s,
                 transform=transform,
-                retain_evidence=(lambda: len(samples[0]) < sample_limit) if full_range else None,
+                fetch_windows=None if full_range else [_hccl_fetch_window(window) for window in query_windows],
             )
         else:
             stats_rows, simulated = _scan_chrome(
@@ -462,10 +592,14 @@ def _observations_for_rank(
         for index, window in enumerate(query_windows):
             accumulator = accounting[index]
             if window.source == "full_range":
-                if accumulator.first_ns is None or accumulator.last_ns is None:
+                bounds = (
+                    (accumulator.first_ns, accumulator.last_ns)
+                    if accumulator.first_ns is not None and accumulator.last_ns is not None else shadow_bounds[index]
+                )
+                if bounds is None:
                     _record_empty_source(limitations, rank_id)
                     continue
-                window = replace(window, start_ns=accumulator.first_ns, end_ns=accumulator.last_ns)
+                window = replace(window, start_ns=bounds[0], end_ns=bounds[1])
                 accumulator.window = window
             stats = stats_rows[index]
             events = sorted(samples[index], key=lambda event: (event.start_ns, event.end_ns, event.task_id))
@@ -567,9 +701,15 @@ def _scan_chrome(item, windows, consume, *, max_rows, timeout_s):
             event = chrome_event(item, index, row)
             if event is not None:
                 event.source_row = index + 1
+                wait_ns = args.get("wait_ns") if isinstance(args, Mapping) else None
+                if type(wait_ns) is int and wait_ns >= 0:
+                    event.wait_ns = wait_ns
+                    event.wait_status = "bound"
+                    event.wait_source = "traceEvents.args.wait_ns"
+                    event.wait_provenance = {"row_index": index, "raw_wait_ns": wait_ns}
                 yield event
 
-    for event in classify_ordered(device_events()):
+    for event in classify_ordered(_normalize_hccl_stream(device_events())):
         for index, window in enumerate(windows):
             if event.clipped(window.start_ns, window.end_ns) is not None:
                 consume(index, event)
@@ -618,9 +758,13 @@ def _aggregate_observation(item, digest, limitations):
     raw_sample = payload.get("sample_events")
     sample_events: list[Event] = []
     op_block_ns: dict[int, dict[str, int]] = {}
+    sample_counts: Counter[int] = Counter()
+    wrapper_counts: Counter[int] = Counter()
+    wrapper_ns: Counter[int] = Counter()
+    normalized_samples: list[Event] = []
     if isinstance(raw_sample, list) and raw_sample:
-        raw_objs: list[tuple[int, Event]] = []
-        for idx, entry in enumerate(raw_sample[:512]):
+        raw_objs: list[Event] = []
+        for idx, entry in enumerate(raw_sample):
             if not isinstance(entry, list) or len(entry) < 3:
                 continue
             op_idx, rel_s, dur_ev = entry[0], entry[1], entry[2]
@@ -639,27 +783,53 @@ def _aggregate_observation(item, digest, limitations):
                 core="hccl" if is_comm_row else "aicore",
                 stream_id="0", task_id=str(idx), device_id="0",
                 start_ns=rel_s, end_ns=rel_s + dur_ev, source_kind="aggregate",
+                source_row=idx + 1,
+                locator={"source": item.path, "row_index": idx, "operator_index": op_idx},
             )
-            raw_objs.append((op_idx, ev))
-        classified_list = list(classify_ordered([ev for _, ev in raw_objs]))
-        for (op_idx, _), ev in zip(raw_objs, classified_list, strict=True):
-            sample_events.append(ev)
+            raw_objs.append(ev)
+            sample_counts[op_idx] += 1
+        for ev in classify_ordered(_normalize_hccl_stream(raw_objs)):
+            normalized_samples.append(ev)
+            wrapper = ev.locator.get("hccl_wrapper")
+            if wrapper is not None:
+                wrapper_index = wrapper["locator"]["row_index"]
+                wrapper_op, _, wrapper_duration = raw_sample[wrapper_index][:3]
+                wrapper_counts[wrapper_op] += 1
+                wrapper_ns[wrapper_op] += wrapper_duration
+            if ev.is_hccl_aicpu_shadow:
+                continue
+            op_idx = ev.locator["operator_index"]
             lbl = "FFN" if ev.in_ffn_pattern else ev.block
             bucket = op_block_ns.setdefault(op_idx, {})
             bucket[lbl] = bucket.get(lbl, 0) + max(0, ev.end_ns - ev.start_ns)
-        if sample_events:
-            max_end = max(ev.end_ns for ev in sample_events)
+        sample_events = normalized_samples[:_AGGREGATE_SAMPLE_LIMIT]
+        if normalized_samples:
+            max_end = max(ev.end_ns for ev in normalized_samples)
             window = Window(0, max(window.end_ns, max_end), label="capture_aggregate", source="aggregate_only")
 
     hotspots = []
+    hccl_roles: set[str] = set()
+    comm_count = 0
+    complete_intervals = bool(normalized_samples) and sum(sample_counts.values()) == totals.event_count
     for op_idx, row in enumerate(operators):
         name = str(row.get("name") or row.get("comm_name") or row.get("op_type") or "<missing>")
         op_type = str(row.get("op_type") or "")
         duration = counter(row, "total_ns")
         count = counter(row, "count")
+        max_duration = counter(row, "max_ns")
+        complete_intervals &= count == sample_counts[op_idx]
         match = classify_event(name=name, op_type=op_type,
                                table="COMMUNICATION_OP" if row.get("kind") in {"hccl", "comm"} else "")
-        totals.comm_event_count += count if match.is_comm else 0
+        if match.is_hccl_aicpu_shadow:
+            totals.aicpu_schedule_shadow_event_count += count
+            continue
+        if count and match.is_comm and (role := _hccl_candidate_role(name, op_type)):
+            hccl_roles.add(role)
+        count = max(0, count - wrapper_counts[op_idx])
+        duration = max(0, duration - wrapper_ns[op_idx])
+        if not count:
+            continue
+        comm_count += count if match.is_comm else 0
         totals.aicpu_event_count += count if match.is_aicpu else 0
         sample_dist = op_block_ns.get(op_idx)
         dominant_block = match.block
@@ -685,25 +855,45 @@ def _aggregate_observation(item, digest, limitations):
         hotspots.append({
             "rank_id": item.rank_id, "semantic_block": dominant_block, "kernel_name": name,
             "input_shapes": "", "input_dtypes": "", "input_formats": "", "duration_ns": duration,
-            "count": count, "durations": [], "duration_max": counter(row, "max_ns"), "complete_count": count,
+            "count": count, "durations": [], "duration_max": max_duration, "complete_count": count,
             "clipped_event_count": 0, "execution_engines": {match.execution_engine}, "bound_families": {"unknown"},
             "op_type": op_type, "locators": [], "aggregate_only": True,
         })
+    totals.comm_event_count = comm_count
     totals.device_activity_sum_ns = sum(totals.block_duration_ns.values())
     totals.total_cost_ns = totals.device_activity_sum_ns + uncovered
     source = _source_ref(item, schema_version="mspti-worker-aggregate/1", schema_variant="worker_summary",
                          sha256=digest, size_bytes=size)
     _add(limitations, "aggregate_only", item.rank_id,
          "Worker summary provides whole-capture interval totals and operator aggregates. Step timing, per-call quantiles, layer cadence and event-level evidence are unavailable.", "high")
-    if (payload.get("interval_overflow") or payload.get("operator_table_overflow")
-            or payload.get("operator_records_dropped") or payload.get("mspti_records_dropped")):
+    dropped = (payload.get("interval_overflow") or payload.get("operator_table_overflow")
+               or payload.get("operator_records_dropped") or payload.get("mspti_records_dropped")
+               or payload.get("incomplete"))
+    if dropped:
         _add(limitations, "capture_records_dropped", item.rank_id,
              "The worker reported dropped records or overflow. Aggregate totals may be incomplete.", "high")
+    possible_wrapper_pair = hccl_roles == {"wrapper", "child"}
+    if complete_intervals and not dropped:
+        totals = account_window(normalized_samples, window)
+    elif totals.aicpu_schedule_shadow_event_count or possible_wrapper_pair:
+        totals.event_count = None
+        totals.observed_event_span_ns = totals.busy_union_ns = totals.exposed_comm_ns = None
+        totals.device_uncovered_ns = totals.total_cost_ns = totals.underfeed_ratio = None
+        if possible_wrapper_pair:
+            totals.comm_event_count = totals.device_activity_sum_ns = None
+            totals.block_event_count.pop("Comm", None)
+            totals.block_duration_ns.pop("Comm", None)
+            hotspots = [row for row in hotspots if row["semantic_block"] != "Comm"]
+        _add(limitations, "aggregate_comm_normalization_incomplete", item.rank_id,
+             "Worker intervals are partial; HCCL wrapper pairing or scheduler shadow exclusion "
+             "cannot be verified for the full capture. Affected device accounting is unavailable.",
+             "high")
     return source, [Observation(item.rank_id, item.rank_index, window, totals, sample_events, source,
-                                QueryStats(item.rank_id, window.label, rows_read=len(operators), rows_selected=len(operators)),
+                                QueryStats(item.rank_id, "capture_aggregate", rows_read=len(operators), rows_selected=len(operators)),
                                 hotspot_rows=hotspots)]
 
 
+_AGGREGATE_SAMPLE_LIMIT = 512
 _DEPLOYMENT_STATUS_ANCESTORS = 6
 _MAX_STATUS_JSON_BYTES = 4 * 1024 * 1024
 _CAPTURE_SUBDIR_RE = re.compile(
@@ -980,6 +1170,8 @@ def analyze_profile(
     if not root_path.exists():
         raise ProfilerUsageError(f"profiling root not found: {root_path}")
     selected_windows = _normalize_windows(windows)
+    if ranks is not None:
+        ranks = tuple(ranks)
     default_auto_step = auto_step is None
     if auto_step is None:
         auto_step = not (selected_windows or windows_by_rank or full_range)
@@ -1281,6 +1473,7 @@ def analyze_profile(
             resolved_sources=sources,
             jobs=jobs,
             precomputed_csv_comm=precomputed_csv_comm or None,
+            observations=[obs for obs in observations if not requested_steps or obs.window.step is not None],
         )
     except ProfilerError as exc:
         _add(
@@ -1392,7 +1585,10 @@ def analyze_profile(
         from .sim_structure_ingress import apply_structure_ingress
 
         apply_structure_ingress(
-            report, observations, structure=structure, sim_case=sim_case,
+            report, [
+                replace(obs, events=[event for event in obs.events if not event.is_hccl_aicpu_shadow])
+                for obs in observations
+            ], structure=structure, sim_case=sim_case,
             phase=(scene or {}).get("phase"), tokens=structure_tokens,
             sequences=structure_sequences, context=structure_context,
             bindings=structure_bindings, correlations=structure_correlations,
@@ -1411,6 +1607,7 @@ def analyze_profile(
     reasons = [item for item in report["limitations"] if item.get("code") in {
         "empty_source", "empty_window", "collective_readiness_failed", "capture_records_dropped", "host_events_query_timeout", "host_events_query_failed",
         "partial_window_coverage", "unresolved_string_ids", "auto_step_unscoped_full_range",
+        "aggregate_comm_normalization_incomplete",
     }]
     report["degraded"] = bool(reasons)
     report["degradation_reasons"] = reasons

@@ -202,6 +202,11 @@ class _LayerPlanFields:
     router_noaux_tc: bool = False
     k_eq_v: bool = False
     kda_batch_chunk_norm: bool = False
+    #: Upstream KDA caller contracts (orthogonal to ``kda_gate_lower_bound``):
+    #: ``kda_beta_in_kernel`` defers beta sigmoid into ``RecurrentKda``;
+    #: ``kda_output_writeback`` copies valid pure-decode rows via ``_write_output``.
+    kda_beta_in_kernel: bool = False
+    kda_output_writeback: bool = False
     zero_expert_num: int = 0
     #: Structural norm/attention/linear-attention traits replacing model-name checks (AG014).
     has_sandwich_norm: bool = False
@@ -326,6 +331,8 @@ class LayerPlan(_LayerPlanFields):
         router_noaux_tc: bool = False,
         k_eq_v: bool = False,
         kda_batch_chunk_norm: bool = False,
+        kda_beta_in_kernel: bool = False,
+        kda_output_writeback: bool = False,
         zero_expert_num: int = 0,
         has_sandwich_norm: bool = False,
         norm_unit_offset: bool = False,
@@ -469,6 +476,8 @@ class LayerPlan(_LayerPlanFields):
             router_noaux_tc=router_noaux_tc,
             k_eq_v=k_eq_v,
             kda_batch_chunk_norm=kda_batch_chunk_norm,
+            kda_beta_in_kernel=kda_beta_in_kernel,
+            kda_output_writeback=kda_output_writeback,
             zero_expert_num=zero_expert_num,
             has_sandwich_norm=has_sandwich_norm,
             norm_unit_offset=norm_unit_offset,
@@ -578,7 +587,9 @@ class LayerPlan(_LayerPlanFields):
             "intermediate_size": encode(self.intermediate_size),
             "k_eq_v": encode(self.k_eq_v),
             "kda_batch_chunk_norm": encode(self.kda_batch_chunk_norm),
+            "kda_beta_in_kernel": encode(self.kda_beta_in_kernel),
             "kda_gate_lower_bound": encode(self.kda_gate_lower_bound),
+            "kda_output_writeback": encode(self.kda_output_writeback),
             "kv_cache_elements": encode(self.kv_cache_elements),
             "kv_lora_rank": encode(self.kv_lora_rank),
             "kv_owner_layer_id": encode(self.kv_owner_layer_id),
@@ -986,6 +997,10 @@ class DFlashScorer:
     conv_group_size: int = 0
     conv_kernel_size: int = 0
 
+    def __post_init__(self) -> None:
+        if self.candidate_topk <= 0 or self.rank <= 0 or self.layers <= 0:
+            raise ModelingError("catalog_draft_block_scorer_geometry_invalid")
+
     @classmethod
     def from_mapping(cls, raw: JsonObject) -> DFlashScorer:
         selected = raw.get("variant")
@@ -1090,6 +1105,17 @@ class _DraftSpecFields:
     notes: tuple[str, ...] = ()
 
     block_scorer: Slot[DFlashScorer] = EMPTY_SLOT
+    architecture: str = ""
+    sliding_window_non_causal: bool = False
+    sample_from_anchor: Slot[bool] = EMPTY_SLOT
+    markov_head_type: str = ""
+    confidence_head_with_markov: Slot[bool] = EMPTY_SLOT
+    aux_hidden_state_layer_ids: tuple[int, ...] = ()
+    kv_dtype: str = ""
+    feature_projection_replicated: bool = False
+    embedding_owned_on_pp: bool = False
+    checkpoint_repo: str = ""
+    target_hidden_size: int = 0
 
 
 @dataclass(frozen=True, slots=True, init=False, weakref_slot=True)
@@ -1164,6 +1190,17 @@ class DraftSpec(_DraftSpecFields):
         source: tuple[tuple[str, str], ...] = (),
         notes: tuple[str, ...] = (),
         block_scorer: Slot[DFlashScorer] = EMPTY_SLOT,
+        architecture: str = "",
+        sliding_window_non_causal: bool = False,
+        sample_from_anchor: Slot[bool] = EMPTY_SLOT,
+        markov_head_type: str = "",
+        confidence_head_with_markov: Slot[bool] = EMPTY_SLOT,
+        aux_hidden_state_layer_ids: tuple[int, ...] = (),
+        kv_dtype: str | None = None,
+        feature_projection_replicated: bool | None = None,
+        embedding_owned_on_pp: bool | None = None,
+        checkpoint_repo: str | None = None,
+        target_hidden_size: int = 0,
     ) -> None:
         """[Cohesive-Pipeline] Validate draft provenance and bind the frozen draft geometry."""
         if not isinstance(is_synthetic, bool):
@@ -1187,6 +1224,9 @@ class DraftSpec(_DraftSpecFields):
             raise ModelingError("catalog_draft_synthetic_source_requires_synthetic_flag")
         if attention_kind == "gqa" and not kv_cache_elements and num_kv_heads > 0 and head_dim > 0 and independent_context:
             kv_cache_elements = 2 * num_kv_heads * head_dim
+        legacy = dict(source_entries)
+        if context_projection_mode == "none" and "context_projection_mode" in legacy:
+            context_projection_mode = legacy["context_projection_mode"]
         _DraftSpecFields.__init__(
             self,
             kind=kind,
@@ -1255,8 +1295,52 @@ class DraftSpec(_DraftSpecFields):
             source=source_entries,
             notes=tuple(str(note) for note in notes),
             block_scorer=block_scorer,
+            architecture=architecture,
+            sliding_window_non_causal=sliding_window_non_causal,
+            sample_from_anchor=sample_from_anchor,
+            markov_head_type=markov_head_type,
+            confidence_head_with_markov=confidence_head_with_markov,
+            aux_hidden_state_layer_ids=tuple(aux_hidden_state_layer_ids),
+            kv_dtype=(legacy.get("kv_dtype") or "") if kv_dtype is None else kv_dtype,
+            feature_projection_replicated=(
+                legacy.get("feature_projection") == "replicated"
+                if feature_projection_replicated is None else feature_projection_replicated
+            ),
+            embedding_owned_on_pp=(
+                legacy.get("embedding_owned_on_pp") == "true" if embedding_owned_on_pp is None else embedding_owned_on_pp
+            ),
+            checkpoint_repo=(legacy.get("checkpoint_repo") or "") if checkpoint_repo is None else checkpoint_repo,
+            target_hidden_size=target_hidden_size,
         )
 
+    @property
+    def causal(self) -> bool:
+        return not (self.noncausal_query_block or self.sliding_window_non_causal)
+
+    @property
+    def enable_confidence_head(self) -> bool:
+        return self.confidence_enabled
+
+    @property
+    def scorer_variant(self) -> str:
+        return self.block_scorer.value.variant if self.block_scorer.present else ""
+
+    def _companion_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
+        return {
+            **({"architecture": encode(self.architecture)} if self.architecture else {}),
+            **({"sliding_window_non_causal": True} if self.sliding_window_non_causal else {}),
+            **({"sample_from_anchor": encode(self.sample_from_anchor)} if self.sample_from_anchor.present else {}),
+            **({"markov_head_type": encode(self.markov_head_type)} if self.markov_head_type else {}),
+            **({"confidence_head_with_markov": encode(self.confidence_head_with_markov)}
+               if self.confidence_head_with_markov.present else {}),
+            **({"aux_hidden_state_layer_ids": encode(self.aux_hidden_state_layer_ids)}
+               if self.aux_hidden_state_layer_ids else {}),
+            **({"kv_dtype": encode(self.kv_dtype)} if self.kv_dtype else {}),
+            **({"feature_projection_replicated": True} if self.feature_projection_replicated else {}),
+            **({"embedding_owned_on_pp": True} if self.embedding_owned_on_pp else {}),
+            **({"checkpoint_repo": encode(self.checkpoint_repo)} if self.checkpoint_repo else {}),
+            **({"target_hidden_size": encode(self.target_hidden_size)} if self.target_hidden_size else {}),
+        }
 
     @property
     def input_width(self) -> int:
@@ -1268,7 +1352,7 @@ class DraftSpec(_DraftSpecFields):
                 or self.execution_mode == "block_dspark"
             )
         ):
-            return int(len(self.target_layer_ids) * self.hidden_size)
+            return len(self.target_layer_ids) * (self.target_hidden_size or self.hidden_size)
         return int(2 * self.hidden_size)
 
     @property
@@ -1280,6 +1364,8 @@ class DraftSpec(_DraftSpecFields):
         return int(self.block_size if self.kind in {"dspark", "mtp_dspark", "standalone_draft"} else 1)
 
     def validate(self) -> None:
+        if self.sliding_window < 0 or self.target_hidden_size < 0:
+            raise ModelingError("catalog_draft_context_geometry_invalid")
         for name, value in (
             ("layers", self.layers),
             ("hidden_size", self.hidden_size),
@@ -1323,6 +1409,7 @@ class DraftSpec(_DraftSpecFields):
 
     def to_dict(self) -> JsonObject:
         return {
+            **self._companion_fields(project_json),
             "kind": self.kind,
             "layers": self.layers,
             "hidden_size": self.hidden_size,
@@ -1399,12 +1486,16 @@ class DraftSpec(_DraftSpecFields):
     def canonical_fields(self, encode: CanonicalValueEncoder) -> JsonObject:
         return {
             "activation_dtype": encode(self.activation_dtype),
+            "architecture": encode(self.architecture),
             "attention_kind": encode(self.attention_kind),
+            "aux_hidden_state_layer_ids": encode(self.aux_hidden_state_layer_ids),
             "base_logits": encode(self.base_logits),
             "block_scorer": encode(self.block_scorer),
             "block_size": encode(self.block_size),
+            "checkpoint_repo": encode(self.checkpoint_repo),
             "confidence_enabled": encode(self.confidence_enabled),
             "confidence_executes": encode(self.confidence_executes),
+            "confidence_head_with_markov": encode(self.confidence_head_with_markov),
             "confidence_input_width": encode(self.confidence_input_width),
             "context_projection_mode": encode(self.context_projection_mode),
             "dcp_sharded": encode(self.dcp_sharded),
@@ -1412,8 +1503,10 @@ class DraftSpec(_DraftSpecFields):
             "draft_provenance": encode(self.draft_provenance),
             "embedding_count": encode(self.embedding_count),
             "embedding_owned": encode(self.embedding_owned),
+            "embedding_owned_on_pp": encode(self.embedding_owned_on_pp),
             "execution_mode": encode(self.execution_mode),
             "expert_intermediate_size": encode(self.expert_intermediate_size),
+            "feature_projection_replicated": encode(self.feature_projection_replicated),
             "head_dim": encode(self.head_dim),
             "hidden_size": encode(self.hidden_size),
             "independent_context": encode(self.independent_context),
@@ -1426,10 +1519,12 @@ class DraftSpec(_DraftSpecFields):
             "is_synthetic": encode(self.is_synthetic),
             "kind": encode(self.kind),
             "kv_cache_elements": encode(self.kv_cache_elements),
+            "kv_dtype": encode(self.kv_dtype),
             "kv_lora_rank": encode(self.kv_lora_rank),
             "kv_width": encode(self.kv_width),
             "layer_plans": encode(self.layer_plans.layers),
             "layers": encode(self.layers),
+            "markov_head_type": encode(self.markov_head_type),
             "markov_rank": encode(self.markov_rank),
             "markov_replicated": encode(self.markov_replicated),
             "max_position_embeddings": encode(self.max_position_embeddings),
@@ -1455,8 +1550,11 @@ class DraftSpec(_DraftSpecFields):
             "qk_nope_head_dim": encode(self.qk_nope_head_dim),
             "qk_norm": encode(self.qk_norm),
             "qk_rope_head_dim": encode(self.qk_rope_head_dim),
+            "sample_from_anchor": encode(self.sample_from_anchor),
             "sliding_window": encode(self.sliding_window),
+            "sliding_window_non_causal": encode(self.sliding_window_non_causal),
             "source": encode(self.source),
+            "target_hidden_size": encode(self.target_hidden_size),
             "target_layer_ids": encode(self.target_layer_ids),
             "target_shared_embedding": encode(self.target_shared_embedding),
             "target_shared_lm_head": encode(self.target_shared_lm_head),

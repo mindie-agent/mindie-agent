@@ -36,7 +36,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, SupportsFloat, SupportsIndex, TypeVar
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
 from mindie_agent.sim.ir.bindings import DTypeCode, PortName
+from mindie_agent.sim.ir.domain_types import SymbolName
 from mindie_agent.sim.ir.op_domain_contracts import TensorGeometry, TensorLayoutDeclaration
 from mindie_agent.sim.ir.op_extended_contracts import OperandExecutionDeclaration, PortByteCount
 from mindie_agent.sim.ir.op_semantics import NormPointwiseSemantics
@@ -64,6 +66,8 @@ if TYPE_CHECKING:
     _KernelField = JsonValue | tuple["_KernelField", ...] | Mapping[str, "_KernelField"]
 
 _OWNED_FUSION_ROLES = ("mla_prolog", "compressor")
+_OPAQUE_ATTENTION_ROTARY_RECIPE = "output_inverse_rotary"
+_OPAQUE_ATTENTION_ROTARY_SYMBOL = Slot.of(SymbolName(cann_symbols.InplacePartialRotaryMul))
 _BINARY_RESIDUAL_INPUTS = 2
 _ASCEND_NATIVE_NORM_IMPL = "ascend_native_norm"
 _Unvalidated = TypeVar("_Unvalidated")
@@ -197,7 +201,12 @@ def _access_read(values: Sequence[LoweringValue], fallback: float) -> float:
 def _users(ops: Sequence[OpSpec]) -> defaultdict[str, list[str]]:
     users: defaultdict[str, list[str]] = defaultdict(list)
     for op in ops:
-        for dep in op.deps:
+        producers: dict[str, bool] = dict.fromkeys((
+            *op.deps,
+            *(binding.producer.value for binding in op.ports.input_bindings.value_or(())),
+            *(producer.value for producer in op.ports.activation_producer.entries),
+        ), False)
+        for dep in producers:
             users[dep].append(op.op_id)
     return users
 
@@ -206,6 +215,23 @@ def _declared_fusion_owns(op: OpSpec) -> bool:
     return any(
         membership.key.rsplit(".", 1)[-1] in _OWNED_FUSION_ROLES
         for membership in op.execution.lowering.structure_subgraph_memberships
+    )
+
+
+def _opaque_custom_attention_layers(ops: Sequence[OpSpec]) -> frozenset[tuple[int, int]]:
+    """Identify layers whose attention block executes inside an opaque custom op.
+
+    Upstream ``DeepseekV41Attention.forward`` (``deepseek_v41/model.py:338-340``)
+    isolates ``q_a``/``q_norm``/``q_b`` inside ``torch.ops.vllm.dsa_v41_forward``,
+    preventing Inductor's ``RMSNormDynamicMXQuantPattern`` from fusing attention
+    norms with MXFP quantization.  Its structural signature is the layer's
+    ``output_inverse_rotary`` using ``aclnnInplacePartialRotaryMul``.
+    """
+    return frozenset(
+        (op.stage, op.layer)
+        for op in ops
+        if op.recipe == _OPAQUE_ATTENTION_ROTARY_RECIPE
+        and op.execution.lowering.aclnn_symbol == _OPAQUE_ATTENTION_ROTARY_SYMBOL
     )
 
 
@@ -323,6 +349,7 @@ def norm_quant(
     if external_output not in _NORM_QUANT_EXTERNAL_MODES:
         raise ModelingError("norm_quant_external_output_mode_unknown")
     by_id, users = {op.op_id: op for op in ops}, _users(ops)
+    opaque_attention_layers = _opaque_custom_attention_layers(ops)
     positions = {op.op_id: idx for idx, op in enumerate(ops)}
     values_by_id = _value_map(ops)
     replacements: dict[str, OpSpec] = {}
@@ -338,6 +365,9 @@ def norm_quant(
                 or norm.local_shape != op.local_shape
                 or norm.stage != op.stage or norm.stream != op.stream
                 or _declared_fusion_owns(norm) or _declared_fusion_owns(op)
+                or ((op.stage, op.layer) in opaque_attention_layers
+                    and (op.execution.lowering.structure_block.text_or("") == "attention"
+                         or norm.execution.lowering.structure_block.text_or("") == "attention"))
                 or op.op_id not in users[norm.op_id]):
             continue
         external = [user for user in users[norm.op_id] if user != op.op_id]

@@ -16,18 +16,30 @@ import hashlib
 import json
 import math
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Literal, TypeVar
+from typing import Literal, TypeVar, get_args
 
-from mindie_agent.contracts.ir.types import MeshAxisName
+from mindie_agent.contracts.ir.types import DeploymentRole, MeshAxisName
 from mindie_agent.sim.ir.bindings import CanonicalValueEncoder
 
 from .bindings import CacheDtypeBinding as CacheDtypeBinding
+from .bindings import (
+    CachePoolRegion,
+    DTypeCode,
+    ModelingError,
+    parse_dtype_code,
+    parse_optional_dtype_code,
+)
 from .bindings import CacheStorageBinding as CacheStorageBinding
-from .bindings import ModelingError
+from .leaf_linkage import StorageFormat
+from .op_enums import ExecutionPhase
 from .total_values import JsonNull, JsonObject, JsonValue, Slot
 
+CachePlaneLayout = StorageFormat | Literal["PA_NZ_SCALE", "packed_row"]
+CACHE_PLANE_LAYOUTS: tuple[CachePlaneLayout, ...] = (*get_args(StorageFormat), "PA_NZ_SCALE", "packed_row")
+
+PAIRED_SFA_FLOAT_RECIPE = "paired_mla_attention_analytic"
 KvPointwiseKind = Literal["mul_inverse_scale", "add_offset", "round", "clamp", "cast_int8"]
 _WireLabel = TypeVar("_WireLabel", bound=str)
 
@@ -63,7 +75,7 @@ class KvChannelQuantization:
     """Persistent affine coefficients and compute format for one K or V plane."""
 
     parameter_shape: tuple[int, ...]
-    compute_dtype: str
+    compute_dtype: DTypeCode
     recipe: Literal["affine_round_clamp_cast"] = "affine_round_clamp_cast"
 
     @classmethod
@@ -73,18 +85,18 @@ class KvChannelQuantization:
             raise ModelingError("kv_quant_recipe_invalid")
         return cls(
             tuple(_wire_int(dim, "parameter_shape") for dim in shape),
-            _wire_text(row["compute_dtype"], "compute_dtype").lower(),
+            parse_dtype_code(_wire_text(row["compute_dtype"], "compute_dtype")),
         )
 
     def __post_init__(self) -> None:
         _int_tuple(self.parameter_shape, "kv_quant_parameter_shape_invalid", minimum=1)
-        if self.compute_dtype != _req_str(self.compute_dtype, "kv_quant_compute_dtype_required").lower():
-            raise ModelingError("cache_compute_dtype_not_normalized")
+        if not isinstance(self.compute_dtype, DTypeCode):
+            raise ModelingError(f"kv_quant_compute_dtype_requires_dtype_code:{self.compute_dtype!r}")
 
     def to_dict(self) -> JsonObject:
         return {
             "parameter_shape": list(self.parameter_shape),
-            "compute_dtype": self.compute_dtype,
+            "compute_dtype": self.compute_dtype.value,
             "recipe": self.recipe,
         }
 
@@ -154,7 +166,7 @@ TOKEN_OWNERSHIP_AXES = frozenset({"replicated", "cp_striped", "cp_contiguous", "
 
 
 _DTYPE_BYTES = MappingProxyType({
-    "fp32": 4.0, "float32": 4.0, "bf16": 2.0, "bfloat16": 2.0, "fp16": 2.0,
+    "fp32": 4.0, "float32": 4.0, "hf32": 4.0, "bf16": 2.0, "bfloat16": 2.0, "fp16": 2.0,
     "float16": 2.0, "fp8": 1.0, "fp8_e4m3": 1.0, "fp8_e5m2": 1.0,
     "int8": 1.0, "uint8": 1.0, "w8a8": 1.0, "int4": 0.5, "w4a8": 0.5, "fp4": 0.5,
     "fp4_e2m1": 0.5, "int32": 4.0, "int64": 8.0,
@@ -217,16 +229,16 @@ class CachePlaneABI:
     logical_axes: tuple[str, ...]
     logical_shape: tuple[int, ...]
     physical_shape: tuple[int, ...]
-    dtype: str
+    dtype: DTypeCode
     packed_elements: int = 1
-    layout: str = "ND"
+    layout: CachePlaneLayout = "ND"
     byte_strides: tuple[int, ...] = ()
     group_axes: tuple[int, ...] = ()
     group_extents: tuple[int, ...] = ()
-    scale_dtype: str = ""
-    offset_dtype: str = ""
+    scale_dtype: DTypeCode | Literal[""] = ""
+    offset_dtype: DTypeCode | Literal[""] = ""
     suffix_shape: tuple[int, ...] = field(default_factory=tuple)
-    suffix_dtype: str = ""
+    suffix_dtype: DTypeCode | Literal[""] = ""
     offset_in_page: int = 0
     alignment: int = 1
     page_pitch: int = 0
@@ -254,16 +266,22 @@ class CachePlaneABI:
             logical_axes=tuple(_wire_text(axis, "logical_axes") for axis in _wire_array(row["logical_axes"], "logical_axes")),
             logical_shape=dimensions("logical_shape"),
             physical_shape=dimensions("physical_shape"),
-            dtype=_wire_text(row["dtype"], "dtype").lower(),
+            dtype=parse_dtype_code(_wire_text(row["dtype"], "dtype")),
             packed_elements=_wire_int(row.get("packed_elements", 1), "packed_elements"),
-            layout=_wire_text(row.get("layout", "ND"), "layout"),
+            layout=_wire_label(row.get("layout", "ND"), "layout", CACHE_PLANE_LAYOUTS),
             byte_strides=dimensions("byte_strides"),
             group_axes=dimensions("group_axes"),
             group_extents=dimensions("group_extents"),
-            scale_dtype=_wire_text(row.get("scale_dtype", ""), "scale_dtype"),
-            offset_dtype=_wire_text(row.get("offset_dtype", ""), "offset_dtype"),
+            scale_dtype=parse_optional_dtype_code(
+                _wire_text(row["scale_dtype"], "scale_dtype") if "scale_dtype" in row else ""
+            ),
+            offset_dtype=parse_optional_dtype_code(
+                _wire_text(row["offset_dtype"], "offset_dtype") if "offset_dtype" in row else ""
+            ),
             suffix_shape=dimensions("suffix_shape"),
-            suffix_dtype=_wire_text(row.get("suffix_dtype", ""), "suffix_dtype"),
+            suffix_dtype=parse_optional_dtype_code(
+                _wire_text(row["suffix_dtype"], "suffix_dtype") if "suffix_dtype" in row else ""
+            ),
             offset_in_page=_wire_int(row.get("offset_in_page", 0), "offset_in_page"),
             alignment=_wire_int(row.get("alignment", 1), "alignment"),
             page_pitch=_wire_int(row.get("page_pitch", 0), "page_pitch"),
@@ -291,8 +309,15 @@ class CachePlaneABI:
         gext = _int_tuple(self.group_extents, "cache_plane_group_extents_invalid", minimum=1)
         if len(gaxes) != len(gext):
             raise ModelingError(f"cache_plane_group_mismatch:{self.plane_id}")
-        if self.dtype != _req_str(self.dtype, "cache_plane_dtype_required").lower():
-            raise ModelingError("cache_dtype_not_normalized")
+        if not isinstance(self.dtype, DTypeCode):
+            raise ModelingError(f"cache_plane_dtype_requires_dtype_code:{self.dtype!r}")
+        for field_name, opt_dtype in (
+            ("scale_dtype", self.scale_dtype),
+            ("offset_dtype", self.offset_dtype),
+            ("suffix_dtype", self.suffix_dtype),
+        ):
+            if not (isinstance(opt_dtype, DTypeCode) or (type(opt_dtype) is str and opt_dtype == "")):
+                raise ModelingError(f"cache_plane_{field_name}_requires_optional_dtype_code:{opt_dtype!r}")
         _pos_int(self.packed_elements, "cache_plane_packed_invalid")
         if self.layout != _req_str(self.layout, "cache_plane_layout_required"):
             raise ModelingError("cache_layout_not_normalized")
@@ -335,16 +360,16 @@ class CachePlaneABI:
             "logical_axes": list(self.logical_axes),
             "logical_shape": list(self.logical_shape),
             "physical_shape": list(self.physical_shape),
-            "dtype": self.dtype,
+            "dtype": self.dtype.value,
             "packed_elements": self.packed_elements,
             "layout": self.layout,
             "byte_strides": list(self.byte_strides),
             "group_axes": list(self.group_axes),
             "group_extents": list(self.group_extents),
-            "scale_dtype": self.scale_dtype,
-            "offset_dtype": self.offset_dtype,
+            "scale_dtype": self.scale_dtype.value if isinstance(self.scale_dtype, DTypeCode) else "",
+            "offset_dtype": self.offset_dtype.value if isinstance(self.offset_dtype, DTypeCode) else "",
             "suffix_shape": list(self.suffix_shape),
-            "suffix_dtype": self.suffix_dtype,
+            "suffix_dtype": self.suffix_dtype.value if isinstance(self.suffix_dtype, DTypeCode) else "",
             "offset_in_page": self.offset_in_page,
             "alignment": self.alignment,
             "page_pitch": self.page_pitch,
@@ -449,8 +474,8 @@ class CacheStateABI:
     producer_key: str
     planes: tuple[CachePlaneABI, ...]
     consumer_keys: tuple[str, ...] = ()
-    phase: str = "decode"
-    deployment_role: str = "colocated"
+    phase: ExecutionPhase = "decode"
+    deployment_role: DeploymentRole = "colocated"
     checkpoint_digest: str = ""
     recipe_abi_id: str = ""
     source_revision: str = ""
@@ -466,11 +491,13 @@ class CacheStateABI:
     rollback_slots: int = 0
     checkpoint_slots: int = 0
     record_shape: tuple[int, ...] = field(default_factory=tuple)
-    record_dtype: str = ""
+    record_dtype: DTypeCode | Literal[""] = ""
     page_group: str = ""
     overlay_region: str = ""
     alias_of: str = ""
     placement: CachePlacementRule = field(default_factory=CachePlacementRule)
+    kv_pool_num_blocks: Slot[int] = Slot()
+    pool_region: Slot[CachePoolRegion] = Slot()
 
     def __post_init__(self) -> None:
         if self.scope not in CACHE_SCOPES:
@@ -489,6 +516,10 @@ class CacheStateABI:
             raise ModelingError("cache_state_consumer_key_not_normalized")
         _nonneg_int(self.kv_block_size, "cache_state_kv_block_invalid")
         _nonneg_int(self.kernel_block_size, "cache_state_kernel_block_invalid")
+        if self.pool_region.present != self.kv_pool_num_blocks.present:
+            raise ModelingError("cache_state_incomplete_pool_binding")
+        if self.kv_pool_num_blocks.present:
+            _nonneg_int(self.kv_pool_num_blocks.value, "cache_state_manager_blocks_invalid")
         if (
             self.kv_block_size > 0
             and self.kernel_block_size > 0
@@ -509,6 +540,8 @@ class CacheStateABI:
         _nonneg_int(self.rollback_slots, "cache_state_rollback_invalid")
         _nonneg_int(self.checkpoint_slots, "cache_state_checkpoint_slots_invalid")
         _int_tuple(self.record_shape, "cache_state_record_shape_invalid")
+        if not (isinstance(self.record_dtype, DTypeCode) or (type(self.record_dtype) is str and self.record_dtype == "")):
+            raise ModelingError(f"cache_state_record_dtype_requires_optional_dtype_code:{self.record_dtype!r}")
 
     def total_plane_bytes(self, *, include_padding: bool = True) -> int:
         """Exact integer bytes summed across declared planes."""
@@ -554,6 +587,22 @@ class CacheStateABI:
         blocks = _nonneg_int(manager_blocks, "cache_state_manager_blocks_invalid")
         return blocks * self.pages_per_manager_block
 
+    def manager_page_bytes(self) -> int:
+        """Bytes occupied by page and token planes in one manager block."""
+        return sum(
+            plane.exact_bytes() * (
+                self.kv_block_size if plane.allocation_frequency == "token"
+                else self.pages_per_manager_block if plane.allocation_frequency == "page"
+                else 0
+            )
+            for plane in self.planes
+        )
+
+    def with_pool_region(self, region: CachePoolRegion, blocks: int) -> CacheStateABI:
+        if region.producer_key != self.producer_key:
+            raise ModelingError("cache_state_pool_owner_mismatch")
+        return replace(self, kv_pool_num_blocks=Slot.of(blocks), pool_region=Slot.of(region))
+
     def to_dict(self) -> JsonObject:
         return {
             "scope": self.scope,
@@ -579,11 +628,13 @@ class CacheStateABI:
             "rollback_slots": self.rollback_slots,
             "checkpoint_slots": self.checkpoint_slots,
             "record_shape": list(self.record_shape),
-            "record_dtype": self.record_dtype,
+            "record_dtype": self.record_dtype.value if isinstance(self.record_dtype, DTypeCode) else "",
             "page_group": self.page_group,
             "overlay_region": self.overlay_region,
             "alias_of": self.alias_of,
             "placement": self.placement.to_dict(),
+            **({"kv_pool_num_blocks": self.kv_pool_num_blocks.value,
+                "pool_region": self.pool_region.value.to_dict()} if self.pool_region.present else {}),
         }
 
     def digest(self) -> str:
@@ -619,6 +670,8 @@ class CacheStateABI:
             "source_revision": encode(self.source_revision),
             "tail_slots": encode(self.tail_slots),
             "window": encode(self.window),
+            "kv_pool_num_blocks": encode(self.kv_pool_num_blocks),
+            "pool_region": encode(self.pool_region),
         }
 
 

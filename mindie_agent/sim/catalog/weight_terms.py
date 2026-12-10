@@ -467,7 +467,7 @@ def _physical_weight_bytes(
         packed_scales += _ceil_div(zero_groups * fmt.zero_point_bits, 8)
     if fmt.transform.op == "flatquant_kronecker" and not transform:
         transform = int(sum(math.prod(shape) for shape in fmt.transform.kronecker_factor_shapes)
-                        * dtype_bytes(fmt.transform.transform_dtype.lower()))
+                        * dtype_bytes(fmt.transform.transform_dtype.value))
     return physical, payload * count, packed_scales * count, transform, (packed_payload - payload) * count
 
 

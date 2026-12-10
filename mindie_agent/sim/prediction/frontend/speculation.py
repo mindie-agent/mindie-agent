@@ -27,6 +27,7 @@ import logging
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
+from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Literal,
@@ -36,10 +37,16 @@ from typing import (
     runtime_checkable,
 )
 
+from mindie_agent.contracts.abi_registry import symbols as cann_symbols
+from mindie_agent.contracts.ir.types import MeshAxisName
 from mindie_agent.sim.catalog import draft_spec as _draft_spec_mod
 from mindie_agent.sim.catalog import implementation_evidence as evidence
 from mindie_agent.sim.catalog.attention_common import comm_op
-from mindie_agent.sim.catalog.draft import draft_quant, optional_draft_spec
+from mindie_agent.sim.catalog.draft import (
+    FLOAT_WEIGHT_FORMATS,
+    draft_quant,
+    optional_draft_spec,
+)
 from mindie_agent.sim.catalog.draft_geometry import (  # noqa: F401
     _draft_layer_plan,
     _reference_attention_plan,
@@ -47,23 +54,44 @@ from mindie_agent.sim.catalog.draft_geometry import (  # noqa: F401
 )
 from mindie_agent.sim.catalog.draft_weights import draft_feature_projection_shard
 from mindie_agent.sim.catalog.ops import compute_dtype_for, gemm_op, vector_op
-from mindie_agent.sim.ir.bindings import DTypeCode, NodeId
-from mindie_agent.sim.ir.domain_types import AxisName
-from mindie_agent.sim.ir.op_contracts import ControlEdgeRecord, OpPortContract, OpShardingContract
-from mindie_agent.sim.ir.op_domain_contracts import RequestTokenCount
+from mindie_agent.sim.ir.bindings import (
+    DTypeCode,
+    NodeId,
+    PortName,
+    parse_dtype_code,
+)
+from mindie_agent.sim.ir.domain_types import AxisName, OpFamilyId, SymbolName
+from mindie_agent.sim.ir.graph_rewriter import rewire_port_contract
+from mindie_agent.sim.ir.leaf_specs import vector_cast
+from mindie_agent.sim.ir.logical_graph import LogicalRole
+from mindie_agent.sim.ir.op_contracts import (
+    ControlEdgeRecord,
+    OpPortContract,
+    OpShardingContract,
+    PortBindingRecord,
+)
+from mindie_agent.sim.ir.op_domain_contracts import (
+    NativeCallDeclaration,
+    RequestTokenCount,
+    TensorGeometry,
+    TensorLayoutDeclaration,
+)
 from mindie_agent.sim.ir.op_execution_contracts import (
     OpAttentionContract,
     OpExecutionContract,
     OpLoweringContract,
     OpMemoryContract,
+    OpPointwiseContract,
     OpSpeculationContract,
 )
-from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonObject, JsonValue, Slot
+from mindie_agent.sim.ir.op_semantics import VectorTermBinding
+from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonNull, JsonObject, JsonValue, Slot
 from mindie_agent.sim.prediction.frontend.body import _verify_query_len
 from mindie_agent.sim.prediction.frontend.context_parallel_builders import pcp_uniform_peer_rows
 from mindie_agent.sim.prediction.frontend.draft_builders import (
     _ASCEND_PROLOG_ARCHS,
     _layer_owned_rows,
+    emit_context_query_ready,
     owned_scatter_rows,
 )
 from mindie_agent.sim.prediction.frontend.draft_builders import (
@@ -75,21 +103,29 @@ from mindie_agent.sim.prediction.frontend.draft_builders import (
 from mindie_agent.sim.prediction.frontend.draft_builders import (
     prepare as prepare_draft_context,
 )
+from mindie_agent.sim.prediction.frontend.draft_gqa_builders import (
+    build_dspark_swa_indices,
+    uses_dspark_swa_indices,
+)
+from mindie_agent.sim.prediction.frontend.native_norm_builders import rms_terms
 from mindie_agent.sim.prediction.implementation_selection import (
     LoweringRegion,
     SelectionRecord,
     resolve,
 )
+from mindie_agent.sim.prediction.lowering import is_raw_eager
 from mindie_agent.sim.prediction.operators.mla_prolog.leaf import (
     DEFAULT_KV_LORA_RANK,
     DEFAULT_QK_ROPE_DIM,
     NATIVE_SUPPORTED_NOPE_DIMS,
     NATIVE_SUPPORTED_Q_LORA_RANKS,
 )
+from mindie_agent.sim.prediction.ssa_builder import LogicalGraphBuilder
 from mindie_agent.sim.prediction.structure import stage_map
 from mindie_agent.sim.prediction.transforms import insert_representations
 from mindie_agent.sim.schema.case import Software
 from mindie_agent.sim.schema.common import ModelingError, dtype_bytes
+from mindie_agent.sim.schema.datapath import SourceRef
 from mindie_agent.sim.schema.json_codec import declared_field
 from mindie_agent.sim.schema.model import LayerPlan, ModelSpec
 from mindie_agent.sim.schema.model_types import LayerSequence
@@ -114,6 +150,7 @@ if TYPE_CHECKING:
             global_tokens: int, replica: int, machine: Hardware | None,
             topk_scope: dict[int, str] | None = ..., reuse_index_selection: bool = ...,
             hc_collapse_before_sp_gather: bool = ...,
+            draft_attention_indices: str = ...,
         ) -> tuple[Sequence[OpSpec], str]: ...
 
         def logits(
@@ -154,7 +191,7 @@ class _DraftEnvironmentReplace(Protocol):
     ) -> Software: ...
 
     @overload
-    def __call__(self, parallel: ParallelSpec, /, *, cp: Slot[int]) -> ParallelSpec: ...
+    def __call__(self, parallel: ParallelSpec, /, *, cp: Slot[int], cp_plan: str) -> ParallelSpec: ...
 
 
 # Native runtime declarations retain tuples, and ParallelSpec accepts a Slot
@@ -184,6 +221,52 @@ _DRAFT_SAMPLING_OPS_PER_ELEMENT = 5
 _DRAFT_ROPE_OPS_PER_ELEMENT = 4
 _DRAFT_D2T_SCATTER_OPS_PER_ELEMENT = 1
 _DRAFT_FP32_BYTES = 4
+_DUAL_STREAM_FACTOR = 2
+_DEFAULT_NORM_EPS = 1e-6
+_LOGICAL_ROLE_BY_PHASE: Mapping[str, LogicalRole] = MappingProxyType({
+    "prefill": "prefill",
+    "decode": "decode",
+    "mixed": "mixed",
+    "denoise": "denoise",
+    "text_encode": "text_encode",
+    "vae_decode": "vae_decode",
+    "vision_encode": "vision_encode",
+    "draft": "draft",
+    "draft_prefill": "draft",
+    "verify": "verify",
+})
+_MESH_AXIS_BY_NAME: Mapping[str, MeshAxisName] = MappingProxyType({
+    "world": "world",
+    "external_dp": "external_dp",
+    "dp": "dp",
+    "pp": "pp",
+    "cp": "cp",
+    "pcp": "pcp",
+    "dcp": "dcp",
+    "tp": "tp",
+    "ep": "ep",
+    "local_tp": "local_tp",
+    "expert_tp": "expert_tp",
+    "expert_dp": "expert_dp",
+    "replicated": "replicated",
+    "custom_subgroup": "custom_subgroup",
+})
+_FUSED_EH_NORM_KERNEL = "_fused_eh_norm_kernel"
+_FUSED_EH_NORM_CALLER = "torch.ops.vllm.glm5next_mtp_eh_norm"
+_ADD_RMS_NORM_BIAS_KIND = "AddRmsNormBias"
+_FUSED_EH_NORM_SOURCE = SourceRef(
+    repository="vllm-project/vllm-ascend",
+    revision="0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+    relative_path="vllm_ascend/ops/triton/linearnorm/fused_eh_norm.py",
+    source_sha256="",
+).to_declaration(_FUSED_EH_NORM_KERNEL)
+_MTP_SP_CLOSE_SOURCE = SourceRef(
+    repository="vllm-project/vllm-ascend",
+    revision="0c99d3fc5ef471224a2109ebb6b6ab848a7e66bb",
+    relative_path="vllm_ascend/models/glm5next/model.py",
+    source_sha256="",
+).to_declaration("Glm5NextDecoderLayer.forward")
+_MTP_SP_RESIDUAL_DEPS = 2
 ORG_VOCAB_PADDING_SIZE = 64
 QSA_INDEX_GROUP_TOKENS = 4
 QSA_INDEX_COMPRESSED_GROUPS = 512
@@ -192,7 +275,8 @@ QSA_INDEX_BUFFER_COLS = QSA_INDEX_COMPRESSED_GROUPS * QSA_INDEX_GROUP_TOKENS + Q
 KPOOL_TAIL_ALIGNMENT = 128
 MLA_C8_SCALE_GROUP_SIZE = 128
 _NON_NEURAL_SPEC_METHODS = frozenset({"ngram", "ngram_gpu"})
-_DSPARK_SPEC_METHODS = frozenset({"dspark", "dflash"})
+_DFLASH_SPEC_METHODS = frozenset({"dflash", "dflash2"})
+_DSPARK_SPEC_METHODS = frozenset({"dspark", *_DFLASH_SPEC_METHODS})
 _DSPARK_CONTEXT_SLOT_KEYS = frozenset({
     "dspark_layer_slot_mappings", "dspark_valid_slot_rows_by_layer",
     "dspark_slot_mapping", "dspark_valid_slot_rows",
@@ -216,9 +300,65 @@ def _last_ready(ready: str | Sequence[str]) -> str:
     return deps[-1] if deps else ""
 
 
+def _logical_role(phase: str) -> LogicalRole:
+    if phase in _LOGICAL_ROLE_BY_PHASE:
+        return _LOGICAL_ROLE_BY_PHASE[phase]
+    raise ModelingError(f"unsupported_speculation_phase:{phase!r}")
+
+
+def _gather_mesh_axis(gather_op: OpSpec) -> MeshAxisName:
+    raw = (
+        gather_op.sharding.group_axis.value.value
+        if gather_op.sharding.group_axis.present
+        else (
+            gather_op.sharding.sequence_parallel.value.axis.value.value
+            if gather_op.sharding.sequence_parallel.present
+            and gather_op.sharding.sequence_parallel.value.axis.present
+            else "tp"
+        )
+    )
+    if raw in _MESH_AXIS_BY_NAME:
+        return _MESH_AXIS_BY_NAME[raw]
+    raise ModelingError(f"unsupported_sp_gather_mesh_axis:{raw!r}")
+
+
+def _explicit_spec_method(runtime: Software) -> str:
+    if runtime.engine_feature_essence.present:
+        spec = runtime.engine_feature_essence.value.speculative
+        if spec.draft_mode == "none":
+            return "none"
+        if spec.method != "none":
+            return spec.method
+    return str(next(iter(declared_field(runtime.metadata, "spec_method").entries), None) or "").strip().lower()
+
+
+def _declared_draft_mode(runtime: Software) -> Slot[JsonValue]:
+    if runtime.engine_feature_essence.present:
+        draft_mode = runtime.engine_feature_essence.value.speculative.draft_mode
+        if draft_mode:
+            return Slot.of(draft_mode)
+    return declared_field(runtime.metadata, "draft_mode")
+
+
 def _spec_method(runtime: Software) -> str:
+    explicit = _explicit_spec_method(runtime)
+    if explicit:
+        return explicit
+    return str(next(iter(_declared_draft_mode(runtime).entries), None) or "").strip().lower()
+
+
+def _configured_draft_proposal_tokens(runtime: Software) -> int:
+    if runtime.engine_feature_essence.present:
+        spec = runtime.engine_feature_essence.value.speculative
+        if spec.draft_mode == "none":
+            return 0
+        if spec.num_speculative_tokens > 0:
+            return spec.num_speculative_tokens
     fields = runtime.metadata
-    return str(next(iter(declared_field(fields, 'spec_method').entries), None) or next(iter(declared_field(fields, 'draft_mode').entries), None) or "").strip().lower()
+    raw = declared_field(fields, "draft_proposal_tokens").value_or(
+        declared_field(fields, "num_speculative_tokens").value_or(0)
+    )
+    return _declared_int(raw or 0)
 
 
 def _tag_draft_ops(
@@ -437,8 +577,8 @@ def _cyclic_draft_model(model: ModelSpec, plans: Sequence[LayerPlan], step: int)
 def _resolve_draft_c8_arch(runtime: Software | None, machine: Hardware | None) -> str:
     if machine is not None:
         m_arch = str(machine.arch_family or "").strip().lower()
-        if m_arch in {"a2", "a3", "a5"}:
-            return m_arch
+        if m_arch:
+            return m_arch if m_arch in {"a2", "a3", "a5"} else ""
     runtime_fields = runtime.metadata if runtime is not None else ()
     raw_arch = str(next(iter(declared_field(runtime_fields, 'arch_family').entries), None) or next(iter(declared_field(runtime_fields, 'device_arch').entries), None) or "").strip().lower()
     if raw_arch in {"a2", "a3", "a5"}:
@@ -455,13 +595,16 @@ def _draft_cache_model(
 ) -> tuple[ModelSpec, bool]:
     draft_kv_dtype = draft_model.quant.value.kv_dtype
     dtype_bytes(draft_kv_dtype)
-    runtime_fields = runtime.metadata if runtime is not None else ()
     c8_mla_active = (
         draft.attention_kind == "mla"
         and draft.kind in {"dspark", "mtp_dspark"}
-        and bool(declared_field(runtime_fields, 'latent_moe_dspark_c8_mla').value_or(False))
-        and not bool(declared_field(runtime_fields, 'raw_eager').value_or(False))
+        and not draft.kv_dtype
+        and not is_raw_eager(runtime)
         and (not isinstance(draft, _DraftQuantOverride) or draft.quant is None)
+        and bool(
+            runtime is not None
+            and declared_field(runtime.metadata, "latent_moe_dspark_c8_mla").value_or(False)
+        )
     )
     if draft.attention_kind == "mla":
         arch = _resolve_draft_c8_arch(runtime, machine)
@@ -683,12 +826,12 @@ def _dspark_sample_from_anchor(draft: DraftSpec, runtime: Software, spec_method:
     fields = runtime.metadata
     if declared_field(fields, 'sample_from_anchor').present:
         val = bool(declared_field(fields, 'sample_from_anchor').value)
-        if spec_method == "dflash" and val:
+        if spec_method in _DFLASH_SPEC_METHODS and val:
             raise ModelingError("dflash_rejects_sample_from_anchor")
         return val
-    if spec_method == "dflash":
+    if spec_method in _DFLASH_SPEC_METHODS:
         return False
-    return bool(draft.kind in {"dspark", "mtp_dspark"})
+    return draft.sample_from_anchor.value_or(draft.kind in {"dspark", "mtp_dspark"})
 
 
 def _hc_collapse_before_sp_gather(draft: DraftSpec, runtime: Software) -> bool:
@@ -707,11 +850,27 @@ def _hc_collapse_before_sp_gather(draft: DraftSpec, runtime: Software) -> bool:
 def _draft_sp_enabled(runtime: Software, draft: DraftSpec, *, is_dspark: bool) -> bool:
     if not is_dspark or int(runtime.parallel.tp or 1) <= 1:
         return False
+    if (draft.attention_kind == "mla" and not draft.num_experts
+            and not any(layer.ffn == "moe" for layer in draft.layer_plans)):
+        return False
     if "sequence_parallel" in (runtime.kernels or {}):
         return True
+    if runtime.engine_feature_essence.present and runtime.engine_feature_essence.value.sequence_parallel.enabled:
+        return True
     fields = runtime.metadata
-    sp_decl = next(iter(declared_field(fields, 'sequence_parallel').entries), None)
+    sp_decl = next(iter(declared_field(fields, "sequence_parallel").entries), None)
     return isinstance(sp_decl, dict) and bool(sp_decl.get("implementation"))
+
+
+def _swa_body_views(draft: DraftSpec, views: tuple[RequestView, ...]) -> tuple[RequestView, ...]:
+    if draft.architecture != "swa" or draft.sliding_window <= 0:
+        return views
+    from .draft_attention_geometry import _cap_draft_views
+
+    return tuple(
+        replace(view, padded_seq_len=min(view.padded_seq_len, draft.sliding_window))
+        for view in _cap_draft_views(views, draft.sliding_window)
+    )
 
 
 def _draft_capture_bucket(runtime: Software, logical_rows: int) -> int:
@@ -815,19 +974,18 @@ def _draft_features(
             shape=Slot.of((rows, draft.hidden_size)))
         ops.append(projection)
     elif rows and draft.input_mode == "normalized_concat":
-        norm_ids = []
-        for component in ("enorm", "hnorm"):
-            norm_op = vector_op(
-                op_id=prefix + component, deps=tuple(feature_deps), stage=stage,
-                layer=-1, requests=requests, elements=rows * draft.hidden_size,
-                ops_per_element=_DRAFT_RMSNORM_OPS_PER_ELEMENT,
-                dtype=draft.activation_dtype, family="rmsnorm",
-                phase=phase, recipe="draft_input_norm",
-                shape=Slot.of((rows, draft.hidden_size)),
-            )
-            ops.append(norm_op)
-            norm_ids.append(norm_op.op_id)
-        projection = replace(projection, deps=tuple(norm_ids))
+        fused_eh = _build_fused_eh_norm_op(
+            op_id=prefix + "eh_norm",
+            deps=tuple(feature_deps),
+            stage=stage,
+            requests=requests,
+            rows=rows,
+            hidden_size=draft.hidden_size,
+            dtype=draft.activation_dtype,
+            phase=phase,
+        )
+        ops.append(fused_eh)
+        projection = replace(projection, deps=(fused_eh.op_id,))
         ops.append(projection)
         if tp > 1 and not replicated_fc:
             gathered = replace(comm_op(
@@ -999,9 +1157,7 @@ def lower_dspark_context_kv(
     )
     ops.append(main_norm)
     ctx_ready = main_norm.op_id
-    ctx_mode = str(draft.context_projection_mode or "none")
-    if ctx_mode == "none":
-        ctx_mode = str(declared_field(draft.source, "context_projection_mode").value_or("none"))
+    ctx_mode = draft.context_projection_mode
     if ctx_mode == "shared_compressed_kv" or not external_context:
         ctx_ready = _lower_dspark_shared_kv_layers(
             ops, model, draft, draft_model, runtime, ctx_ready=ctx_ready,
@@ -1009,13 +1165,16 @@ def lower_dspark_context_kv(
             phase=phase, slot_mapping_none=slot_mapping_none,
         )
         return ops, ctx_ready
-    if slot_mapping_none:
-        return ops, ctx_ready
     per_layer_valid: list[int | tuple[bool, ...] | None] = [
         _dspark_layer_slot_spec(runtime, lyr, feature_rows=feature_rows, global_none=slot_mapping_none)
         for lyr in range(int(draft.layers))
     ]
-    if all(v is None for v in per_layer_valid):
+    if slot_mapping_none or all(v is None for v in per_layer_valid):
+        if query_rows:
+            ctx_ready = emit_context_query_ready(
+                ops, deps=(ctx_ready,), rows=feature_rows, query_rows=query_rows, prefix=prefix,
+                draft=draft, common={"stage": stage, "layer": -1, "requests": requests, "phase": phase},
+            )
         return ops, ctx_ready
     has_explicit_slots = any(
         v is None
@@ -1102,14 +1261,15 @@ def _reconcile_dspark_context_kv_c8(
 
 
 def _lmhead_tp_pad_rows(runtime: Software, valid_rows: int, *, max_k: int) -> int:
-    fields = runtime.metadata
-    enabled = bool(
-        declared_field(fields, 'lm_head_tp_enabled').value_or(False)
-        or runtime.parallel.linear_sharding.width("logits") > 1
-    )
-    if not enabled or max_k <= 0:
+    if max_k <= 0:
         return valid_rows
-    max_seqs = _declared_int(runtime.max_num_seqs or declared_field(fields, 'max_num_seqs').value_or(0) or 0)
+    fields = runtime.metadata
+    enabled = runtime.parallel.linear_sharding.width("logits") > 1 or bool(
+        declared_field(fields, "lm_head_tp_enabled").value_or(False)
+    )
+    if not enabled:
+        return valid_rows
+    max_seqs = runtime.max_num_seqs or _declared_int_field(fields, "max_num_seqs")
     return max(valid_rows, max_seqs * max_k) if max_seqs > 0 else valid_rows
 
 
@@ -1135,6 +1295,7 @@ def _append_dspark_decode_head(
     phase: str = "draft",
     base_rows_override: int | None = None,
     per_req_ks: Sequence[int] | None = None,
+    sample_proposals: bool = True,
 ) -> str:
     batch_seqs = max(1, len(proposal_views))
     req_ks = tuple(int(k) for k in per_req_ks) if per_req_ks is not None else (int(k_steps),) * batch_seqs
@@ -1153,18 +1314,28 @@ def _append_dspark_decode_head(
     )
     heads, base_logits_id = head_result
     ops.extend(heads)
-    if not base_rows:
+    if not base_rows or not sample_proposals:
         return base_logits_id
     draft_vocab = int(draft.vocab_size or draft_model.vocab_size)
     target_vocab = int(model.vocab_size)
     fields = runtime.metadata
-    sample_method = str(declared_field(fields, 'draft_sample_method').value_or('greedy') or "greedy").strip().lower()
+    config = _declared_record(declared_field(fields, "speculative_config").value_or(JsonNull.NULL))
+    default_sample = declared_field(tuple(config.items()), "draft_sample_method").value_or("greedy")
+    sample_method = str(declared_field(fields, "draft_sample_method").value_or(default_sample)).strip().lower()
     probabilistic = sample_method == "probabilistic"
+    if draft.scorer_variant == "dflash2":
+        return _append_block_scorer(
+            ops, draft, draft_model, body_ready=previous, logits_ready=base_logits_id,
+            rows=base_rows, steps=k_steps, probabilistic=probabilistic,
+            prefix=prefix, stage=stage, requests=requests, phase=phase,
+        )
     run_confidence = bool(draft.confidence_executes or (runtime.dspark.present and runtime.dspark.value.confidence))
-    if draft.markov_rank > 0 and spec_method != "dflash":
+    if draft.markov_rank > 0 and spec_method not in _DFLASH_SPEC_METHODS:
         prev_sample = None
         for m_step in range(k_steps):
-            step_seqs = sum(1 for rk in req_ks if rk > m_step)
+            step_seqs = len(proposal_views) if spec_method in _DSPARK_SPEC_METHODS else sum(
+                1 for width in req_ks if width > m_step
+            )
             if step_seqs <= 0:
                 continue
             step_deps = (base_logits_id,) if prev_sample is None else (base_logits_id, prev_sample)
@@ -1172,7 +1343,7 @@ def _append_dspark_decode_head(
                 op_id=f"{prefix}markov_lookup_{m_step}", deps=step_deps, stage=stage, layer=-1,
                 requests=requests, elements=step_seqs * draft.markov_rank, ops_per_element=1,
                 dtype=draft.activation_dtype, family="embedding", phase=phase,
-                recipe="markov_embedding",
+                recipe="markov_embedding", shape=Slot.of((step_seqs, draft.markov_rank)),
             ),
                          sharding=OpShardingContract(replicated=Slot.of(True)),
                      )
@@ -1206,7 +1377,9 @@ def _append_dspark_decode_head(
                 ops.append(scatter)
                 cur = scatter.op_id
             if run_confidence:
-                conf_width = int(draft.confidence_input_width or (draft.hidden_size + draft.markov_rank))
+                conf_width = draft.confidence_input_width or (
+                    draft.hidden_size + draft.markov_rank * draft.confidence_head_with_markov.value_or(True)
+                )
                 conf = vector_op(
                     op_id=f"{prefix}confidence_{m_step}", deps=(cur,), stage=stage, layer=-1,
                     requests=requests, elements=step_seqs * conf_width,
@@ -1238,7 +1411,108 @@ def _append_dspark_decode_head(
         ),
     )
     ops.append(sample)
+    if draft.kind == "dflash" and probabilistic:
+        scatter = _draft_candidate_scatter(
+            prefix, base_logits_id, sample.op_id, rows=base_rows, width=draft_vocab,
+            stage=stage, requests=requests, phase=phase,
+        )
+        ops.append(scatter)
+        return scatter.op_id
     return sample.op_id
+
+
+def _draft_candidate_scatter(
+    prefix: str, *deps: str, rows: int, width: int, stage: int, requests: tuple[str, ...], phase: str,
+) -> OpSpec:
+    return vector_op(
+        op_id=prefix + "logits_scatter", deps=deps, stage=stage, layer=-1, requests=requests,
+        elements=rows * width, ops_per_element=1, dtype="fp32", family="elementwise", phase=phase,
+        recipe="draft_logits_scatter", shape=Slot.of((rows, width)),
+    )
+
+
+def _append_block_scorer(
+    ops: list[OpSpec], draft: DraftSpec, model: ModelSpec, *, body_ready: str, logits_ready: str,
+    rows: int, steps: int, probabilistic: bool, prefix: str, stage: int, requests: tuple[str, ...], phase: str,
+) -> str:
+    scorer = draft.block_scorer.value
+    topk = min(scorer.candidate_topk, model.vocab_size)
+    candidate_shape = (rows, topk)
+    candidate_ids = PortName("indices")
+    candidate_scores = PortName("values")
+    realized_scores = PortName("realized_scores")
+    sampled_tokens = PortName("tokens")
+    candidates = vector_op(
+        op_id=prefix + "candidate_topk", deps=(logits_ready,), stage=stage, layer=-1, requests=requests,
+        elements=rows * model.vocab_size, ops_per_element=max(1, (topk - 1).bit_length()),
+        dtype=draft.activation_dtype, family="topk", phase=phase, recipe="draft_candidate_topk",
+        shape=Slot.of(candidate_shape),
+        write_bytes_override=Slot.of(rows * topk * (dtype_bytes("int64") + dtype_bytes(draft.activation_dtype))),
+        ports=OpPortContract(
+            primary_output=Slot.of(candidate_ids),
+            tensor_outputs=(
+                TensorGeometry(candidate_scores, dtype=Slot.of(DTypeCode(draft.activation_dtype)),
+                               shape=Slot.of(candidate_shape)),
+                TensorGeometry(candidate_ids, dtype=Slot.of(DTypeCode.INT64), shape=Slot.of(candidate_shape)),
+            ),
+        ),
+    )
+    hidden = gemm_op(
+        op_id=prefix + "selector_hidden_projection", deps=(body_ready,), stage=stage, layer=-1, requests=requests,
+        m=rows, n=scorer.rank, k=draft.hidden_size, quant=_draft_gemm_quant(model),
+        category="linear_param_bf16", phase=phase, recipe="draft_selector_hidden_projection",
+        sharding=OpShardingContract(replicated=Slot.of(True)),
+    )
+    anchors = min(rows, len(requests))
+    edge_count = (rows - anchors) * topk * topk + anchors * topk
+    scores = vector_op(
+        op_id=prefix + "selector_scores", deps=(candidates.op_id, hidden.op_id),
+        stage=stage, layer=-1, requests=requests, elements=edge_count,
+        ops_per_element=2 * scorer.rank, dtype="fp32", family="elementwise", phase=phase,
+        recipe="draft_selector_scores", shape=Slot.of((rows, topk, topk)),
+        ports=OpPortContract(input_bindings=Slot.of((
+            PortBindingRecord(NodeId(candidates.op_id), candidate_ids),
+            PortBindingRecord(NodeId(candidates.op_id), candidate_scores),
+        )), tensor_outputs=(
+            TensorGeometry(PortName("scores"), dtype=Slot.of(DTypeCode.FP32), shape=Slot.of((rows, topk, topk))),
+        )),
+    )
+    walk = vector_op(
+        op_id=prefix + "selector_walk", deps=(scores.op_id, candidates.op_id),
+        stage=stage, layer=-1, requests=requests, elements=rows * topk,
+        ops_per_element=_DRAFT_SAMPLING_OPS_PER_ELEMENT, dtype="fp32", family="sampling", phase=phase,
+        recipe="draft_selector_walk", shape=Slot.of(candidate_shape),
+        read_bytes_override=Slot.of(rows * topk * (dtype_bytes("int64") + dtype_bytes("fp32"))),
+        write_bytes_override=Slot.of(rows * (dtype_bytes("int64") + topk * dtype_bytes("fp32"))),
+        ports=OpPortContract(tensor_outputs=(
+            TensorGeometry(sampled_tokens, dtype=Slot.of(DTypeCode.INT64), shape=Slot.of((rows,))),
+            TensorGeometry(realized_scores, dtype=Slot.of(DTypeCode.FP32), shape=Slot.of(candidate_shape)),
+        )),
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(native_kind=Slot.of(SymbolName("_selector_walk_kernel_ascend"))),
+            speculation=OpSpeculationContract(
+                draft_proposal_tokens=Slot.of(steps), consumes_rng=Slot.of(probabilistic),
+            ),
+        ),
+    )
+    ops.extend((candidates, hidden, scores, walk))
+    if not probabilistic:
+        return walk.op_id
+    scatter = _draft_candidate_scatter(
+        prefix, walk.op_id, candidates.op_id, rows=rows, width=topk, stage=stage, requests=requests, phase=phase,
+    )
+    scatter = replace(scatter, ports=OpPortContract(
+        input_bindings=Slot.of((
+            PortBindingRecord(NodeId(walk.op_id), realized_scores),
+            PortBindingRecord(NodeId(candidates.op_id), candidate_ids),
+        )),
+        tensor_outputs=(
+            TensorGeometry(sampled_tokens, dtype=Slot.of(DTypeCode.INT64), shape=Slot.of((rows,)),
+                           producer=Slot.of(NodeId(walk.op_id)), producer_port=Slot.of(sampled_tokens)),
+        ),
+    ))
+    ops.append(scatter)
+    return scatter.op_id
 
 
 def _append_ar_decode_head(
@@ -1403,21 +1677,47 @@ def _draft_step_runtime(
     elif cap_mode != str(selected_runtime.graph_capture_mode or "none").lower():
         selected_runtime = replace(selected_runtime, graph_capture_mode=cap_mode)
     if external_context and not draft.dcp_sharded and selected_runtime.parallel.cp > 1:
+        parallel = selected_runtime.parallel
         selected_runtime = replace(
             selected_runtime,
-            parallel=_replace_draft_environment(selected_runtime.parallel, cp=Slot.of(1)),
+            parallel=_replace_draft_environment(
+                parallel, cp=Slot.of(1), cp_plan="pcp" if parallel.pcp > 1 else "none",
+            ),
         )
     target_only = {"force_eplb_source"}
     if not keep_draft_sp:
         target_only.add("sequence_parallel")
-    if target_only & selected_runtime.kernels.keys():
+    has_essence_sp = (
+        not keep_draft_sp
+        and selected_runtime.engine_feature_essence.present
+        and selected_runtime.engine_feature_essence.value.sequence_parallel.enabled
+    )
+    selected_fields = selected_runtime.metadata
+    if (
+        target_only & selected_runtime.kernels.keys()
+        or has_essence_sp
+        or (not keep_draft_sp and declared_field(selected_fields, "sequence_parallel").present)
+    ):
+        updated_essence = (
+            Slot.of(replace(
+                selected_runtime.engine_feature_essence.value,
+                sequence_parallel=replace(
+                    selected_runtime.engine_feature_essence.value.sequence_parallel,
+                    enabled=False,
+                ),
+            ))
+            if has_essence_sp
+            else selected_runtime.engine_feature_essence
+        )
         selected_runtime = replace(
             selected_runtime,
             kernels={k: v for k, v in selected_runtime.kernels.items() if k not in target_only},
             metadata=tuple(
-                (key, value) for key, value in selected_runtime.metadata
+                (key, value) for key, value in selected_fields
                 if key not in {"force_eplb_mode", "force_eplb_transport", "enable_force_eplb"}
+                and (keep_draft_sp or key != "sequence_parallel")
             ),
+            engine_feature_essence=updated_essence,
         )
     return selected_runtime, selections, eff_scope
 
@@ -1558,14 +1858,19 @@ def _append_dspark_prefill_propose(
         draft_model=draft_model, keep_draft_sp=False, step=0, decode_query_len=b_valid,
     )
     b_prefix = "draft_prefill_propose."
+    indices = (
+        build_dspark_swa_indices(draft, b_proposals, prefix=b_prefix, stage=stage, rows=b_valid)
+        if uses_dspark_swa_indices(draft, runtime.parallel.cp) else None
+    )
     bootstrap_body: tuple[Sequence[OpSpec], str] = frontend.body(
-        draft_model, b_rt, b_proposals, prefix=b_prefix,
+        draft_model, b_rt, _swa_body_views(draft, b_proposals), prefix=b_prefix,
         ready=previous, tokens=b_valid, mode="draft",
         stages=(stage,) * draft_model.layers, global_tokens=b_valid,
         replica=replica, machine=machine,
+        draft_attention_indices=indices.op_id if indices is not None else "",
     )
     b_ops_raw, previous = bootstrap_body
-    b_ops = list(b_ops_raw)
+    b_ops = ([indices] if indices is not None else []) + list(b_ops_raw)
     previous = _append_dspark_decode_head(
         b_ops, frontend, model, draft, draft_model, draft_model,
         runtime, b_rt, b_proposals, previous,
@@ -1670,9 +1975,9 @@ def _lower_dspark_draft_program(
 ) -> _DraftProgramResult:
     """[Cohesive-Pipeline] Lower the Dspark draft program from request geometry through proposal replay."""
     stage = runtime.parallel.pp - 1
-    draft_cap = int(_draft_spec_mod.effective_draft_context_cap(draft, runtime.metadata))
-    eager_draft = _draft_enforce_eager(runtime)
     fields = runtime.metadata
+    draft_cap = int(_draft_spec_mod.effective_draft_context_cap(draft, fields))
+    eager_draft = _draft_enforce_eager(runtime)
     slot_mapping_none = bool(declared_field(fields, 'dspark_context_slot_mapping_none').value_or(False))
     widths = dict(next_proposal_widths or {})
     sample_from_anchor = _dspark_sample_from_anchor(draft, runtime, spec_method)
@@ -1692,8 +1997,9 @@ def _lower_dspark_draft_program(
     if k_steps <= 0:
         return [], _last_ready(ready), None
     k_steps = _draft_spec_mod.validate_fia_speculative_tokens(k_steps)
-    def _req_k(v: RequestView) -> int:
-        return int(widths.get(str(v.request_id), 0) or v.draft_proposal_tokens)
+    def _req_k(view: RequestView) -> int:
+        width = widths.get(str(view.request_id))
+        return view.draft_proposal_tokens if width is None else int(width)
     dflash = draft.kind == "dflash"
     proposal_views = tuple(
         _proposal_view(v, prefill=False, serial=False, step=0, draft_cap=draft_cap,
@@ -1733,6 +2039,7 @@ def _lower_dspark_draft_program(
         for v in active
     )
     schedule = dspark_contract.build_step_schedule(schedule_views, capture_bucket=b_cap)
+    body_rows = max(q_valid, b_cap)
     q_phys = (
         schedule.physical_draft_sp_rows[0]
         if (use_draft_sp and schedule.physical_draft_sp_rows and schedule.body_q_len_per_step == (q_valid,))
@@ -1762,30 +2069,62 @@ def _lower_dspark_draft_program(
     context_ops, body_ready = lower_dspark_context_kv(
         model, draft, draft_model, selected_runtime,
         previous=ready, prefix=prefix, stage=stage,
-        requests=requests, feature_rows=feature_rows, query_rows=q_valid,
+        requests=requests, feature_rows=feature_rows, query_rows=0 if dflash else body_rows,
         proposal_views=active, prefill=False,
         external_context=external_context, context_prolog_v3=context_prolog_v3,
         eager_draft=eager_draft, slot_mapping_none=slot_mapping_none,
         machine=machine,
     )
     ops.extend(context_ops)
-    if dflash and q_valid:
+    has_query_embedding = any(
+        op.op_id == body_ready and op.family == "embedding" for op in context_ops
+    )
+    if draft.kind in {"dflash", "dspark"} and body_rows and not has_query_embedding:
+        embed_deps = _ready_deps(body_ready)
         embedding = vector_op(
-            op_id=prefix + "embedding", deps=(body_ready,), stage=stage, layer=-1,
-            requests=requests, elements=q_phys * draft.hidden_size, ops_per_element=1,
+            op_id=prefix + "embedding", deps=embed_deps, stage=stage, layer=-1,
+            requests=requests, elements=body_rows * draft.hidden_size, ops_per_element=1,
             dtype=draft.activation_dtype, family="embedding", phase="draft", recipe="embedding",
-            shape=Slot.of((q_phys, draft.hidden_size)),
-            read_bytes_override=Slot.of(q_phys * (dtype_bytes("int32") + draft.hidden_size * dtype_bytes(draft.activation_dtype))),
+            shape=Slot.of((body_rows, draft.hidden_size)),
+            read_bytes_override=Slot.of(body_rows * (dtype_bytes("int32") + draft.hidden_size * dtype_bytes(draft.activation_dtype))),
+            ports=OpPortContract(
+                control_edges=Slot.of(tuple(ControlEdgeRecord(NodeId(dep)) for dep in embed_deps)),
+            ),
         )
         ops.append(embedding)
         body_ready = embedding.op_id
+        if tp > 1:
+            reduction = replace(
+                comm_op(
+                    op_id=prefix + "embedding_allreduce", deps=(body_ready,), stage=stage, layer=-1,
+                    requests=requests, family="allreduce", phase="draft", recipe="ring_allreduce",
+                    link_bytes=(
+                        2 * (tp - 1) / tp * body_rows * draft.hidden_size
+                        * dtype_bytes(draft.activation_dtype)
+                    ),
+                    shape=(body_rows, draft.hidden_size),
+                    dtype=draft.activation_dtype,
+                ),
+                sharding=OpShardingContract(
+                    group_axis=Slot.of(AxisName("tp")), steps=Slot.of(2 * (tp - 1)),
+                ),
+            )
+            ops.append(reduction)
+            body_ready = reduction.op_id
+    indices = (
+        build_dspark_swa_indices(draft, proposal_views, prefix=prefix, stage=stage, rows=body_rows)
+        if body_rows and uses_dspark_swa_indices(draft, runtime.parallel.cp) else None
+    )
+    if indices is not None:
+        ops.append(indices)
     global_tokens = sum(v.q_len for v in global_proposals)
     body_result: tuple[Sequence[OpSpec], str] = frontend.body(
-        draft_model, selected_runtime, proposal_views, prefix=prefix,
-        ready=body_ready, tokens=q_phys, mode="draft",
-        stages=(stage,) * draft_model.layers, global_tokens=max(global_tokens, q_phys),
+        draft_model, selected_runtime, _swa_body_views(draft, proposal_views), prefix=prefix,
+        ready=body_ready, tokens=body_rows, mode="draft",
+        stages=(stage,) * draft_model.layers, global_tokens=max(global_tokens, body_rows),
         replica=replica, machine=machine,
         hc_collapse_before_sp_gather=hc_collapse_before,
+        draft_attention_indices=indices.op_id if indices is not None else "",
     )
     body, previous = body_result
     ops.extend(body)
@@ -1797,9 +2136,10 @@ def _lower_dspark_draft_program(
         ops, frontend, model, draft, draft_model, draft_model,
         runtime, selected_runtime, proposal_views, previous,
         prefix=prefix, stage=stage, requests=requests,
-        body_input_rows=q_phys, k_steps=k_steps,
+        body_input_rows=body_rows, k_steps=k_steps,
         spec_method=spec_method, hc_collapsed=did_early_hc_collapse,
         base_rows_override=sum(per_req_ks), per_req_ks=per_req_ks,
+        sample_proposals=assembly != "model" or not dflash,
     )
     region = _draft_region(
         ops, proposal_views, selected_runtime, draft_model.activation_dtype, q_phys, selections,
@@ -1999,6 +2339,486 @@ def _append_prefill_bootstrap(
     return previous, last_active
 
 
+def _build_fused_eh_norm_op(
+    *,
+    op_id: str,
+    deps: tuple[str, ...],
+    stage: int,
+    requests: tuple[str, ...],
+    rows: int,
+    hidden_size: int,
+    dtype: str,
+    phase: str,
+) -> OpSpec:
+    """Build single fused Triton ``_fused_eh_norm_kernel`` via SSA ``LogicalGraphBuilder``."""
+    act_code = parse_dtype_code(dtype)
+    concat_width = _DUAL_STREAM_FACTOR * hidden_size
+    row_shape = (rows, hidden_size)
+    out_shape = (rows, concat_width)
+    weight_shape = (hidden_size,)
+    pos_shape = (rows,)
+    builder = LogicalGraphBuilder(
+        prefix="", layer_idx=-1, role=_logical_role(phase), stage=stage, requests=requests,
+    )
+    pos_in = builder.input("pos_ptr", pos_shape, DTypeCode.INT32)
+    embeds_in = builder.input(
+        "embeds_ptr", row_shape, act_code,
+        producer=NodeId(deps[0]) if deps else None,
+    )
+    prev_in = builder.input(
+        "prev_ptr", row_shape, act_code,
+        producer=NodeId(deps[-1]) if len(deps) >= _MTP_SP_RESIDUAL_DEPS else None,
+    )
+    enorm_w = builder.input("enorm_w_ptr", weight_shape, act_code)
+    hnorm_w = builder.input("hnorm_w_ptr", weight_shape, act_code)
+    terms = (
+        vector_cast("embeds32", "embeds_ptr", row_shape, act_code, DTypeCode.FP32),
+        vector_cast("prev32", "prev_ptr", row_shape, act_code, DTypeCode.FP32),
+        vector_cast("enorm_w32", "enorm_w_ptr", weight_shape, act_code, DTypeCode.FP32),
+        vector_cast("hnorm_w32", "hnorm_w_ptr", weight_shape, act_code, DTypeCode.FP32),
+        VectorTermBinding(
+            "pos_zero", "compare", "eq", ("pos_ptr", 0), pos_shape, DTypeCode.INT32,
+            result_dtype=Slot.of(DTypeCode.BOOL),
+        ),
+        VectorTermBinding("pos_mask", "broadcast", "expand", ("pos_zero",), row_shape, DTypeCode.BOOL),
+        VectorTermBinding(
+            "embeds_masked", "select", "where", ("pos_mask", 0.0, "embeds32"),
+            row_shape, DTypeCode.FP32,
+        ),
+        *rms_terms("enorm", "embeds_masked", "enorm_w32", row_shape, _DEFAULT_NORM_EPS),
+        *rms_terms("hnorm", "prev32", "hnorm_w32", row_shape, _DEFAULT_NORM_EPS),
+        vector_cast("enorm_out", "enorm", row_shape, DTypeCode.FP32, act_code),
+        vector_cast("hnorm_out", "hnorm", row_shape, DTypeCode.FP32, act_code),
+        VectorTermBinding(
+            "out_ptr", "indexed_move", "pad", ("enorm_out", "hnorm_out"),
+            row_shape, act_code, result_shape=Slot.of(out_shape),
+        ),
+    )
+    builder.vector_ssa(
+        terms,
+        (
+            (PortName("pos_ptr"), pos_in),
+            (PortName("embeds_ptr"), embeds_in),
+            (PortName("prev_ptr"), prev_in),
+            (PortName("enorm_w_ptr"), enorm_w),
+            (PortName("hnorm_w_ptr"), hnorm_w),
+        ),
+        output_bindings=((PortName("out_ptr"), PortName("out_ptr")),),
+        independent_rows=rows,
+        name=op_id,
+        recipe="draft_eh_norm",
+        family=OpFamilyId("rmsnorm"),
+    )
+    (bridged,) = builder.emit_op_spec_bridge()
+    out_layout = TensorLayoutDeclaration(shape=Slot.of(out_shape), storage_shape=Slot.of(out_shape))
+    ports = replace(bridged.ports, output_layout=Slot.of(out_layout))
+    native_call = NativeCallDeclaration(
+        abi_id=Slot.of(_FUSED_EH_NORM_KERNEL),
+        caller=Slot.of(_FUSED_EH_NORM_CALLER),
+        source=Slot.of(_FUSED_EH_NORM_SOURCE),
+        inputs=ports.tensor_inputs,
+        outputs=ports.tensor_outputs,
+        native_kinds=(_FUSED_EH_NORM_KERNEL,),
+    )
+    symbol = SymbolName(_FUSED_EH_NORM_KERNEL)
+    return replace(
+        bridged,
+        deps=deps,
+        phase=phase,
+        ports=ports,
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(
+                native_kind=Slot.of(symbol),
+                implementation=Slot.of(_FUSED_EH_NORM_KERNEL),
+                native_kinds=(symbol,),
+                native_source=Slot.of(_FUSED_EH_NORM_SOURCE),
+                native_call=Slot.of(native_call),
+                native_implementation=Slot.of(native_call),
+            ),
+            pointwise=OpPointwiseContract(
+                hidden_size=Slot.of(concat_width),
+                reduction_width=Slot.of(concat_width),
+                norm_has_weight=Slot.of(True),
+                norm_has_bias=Slot.of(False),
+            ),
+        ),
+    )
+
+
+def _draft_model_quant(
+    model: ModelSpec,
+    draft: DraftSpec,
+    *,
+    external_context: bool,
+) -> QuantSpec:
+    """Resolve draft model quantization using orthogonal structural traits.
+
+    Non-independent normalized-concat MTP blocks with a dedicated BF16 input
+    projection (``eh_proj``) execute their attention/MoE layer in the target
+    checkpoint's quantization while retaining BF16 on ``eh_proj``, router,
+    indexer, ``kv_b_proj``, and declared draft KV cache format.
+    """
+    resolved = draft_quant(model, draft)
+    if (
+        external_context
+        or draft.kind != "mtp"
+        or draft.input_mode != "normalized_concat"
+        or draft.input_projection_category != "linear_param_bf16"
+        or not model.quant.present
+        or not draft.weight_category
+    ):
+        return resolved
+    target = model.quant.value
+    if (
+        target.weight_format in FLOAT_WEIGHT_FORMATS
+        and target.expert_weight_format in FLOAT_WEIGHT_FORMATS
+    ):
+        return resolved
+    exclusions = tuple(item for item in target.exclusions if item != draft.weight_category)
+    return replace(
+        target,
+        exclusions=exclusions,
+        kv_dtype=resolved.kv_dtype,
+        layer_quant_overrides=(),
+    )
+
+
+def _keep_ar_draft_sp(
+    draft: DraftSpec,
+    runtime: Software,
+    *,
+    rows: int,
+    prefill: bool,
+) -> bool:
+    """True when normalized-concat MoE MTP executes under target sequence parallelism."""
+    if (
+        prefill
+        or rows <= 0
+        or draft.kind != "mtp"
+        or draft.input_mode != "normalized_concat"
+        or draft.num_experts <= 0
+    ):
+        return False
+    parallel = runtime.parallel
+    if (
+        parallel.tp <= 1
+        or parallel.pp != 1
+        or parallel.ep < parallel.tp
+        or parallel.ep % parallel.tp != 0
+    ):
+        return False
+    if "sequence_parallel" not in runtime.kernels:
+        return False
+    decl = runtime.kernels["sequence_parallel"]
+    if not isinstance(decl, Mapping):
+        return False
+    sp_scope = str(decl["sp_scope"]) if "sp_scope" in decl else "stage_entry_all_layers"
+    if sp_scope != "stage_entry_all_layers":
+        return False
+    sp_padding = str(decl["padding"]) if "padding" in decl else "none"
+    return sp_padding == "right_to_tp" or (rows % parallel.tp == 0)
+
+
+def _merge_rewired_gather_ports(
+    bridged_ports: OpPortContract,
+    rewired_ports: OpPortContract,
+    *,
+    shape: tuple[int, int],
+) -> OpPortContract:
+    """Overlay non-shape rewired SP gather metadata onto SSA-derived collective ports."""
+    out_layout = TensorLayoutDeclaration(shape=Slot.of(shape), storage_shape=Slot.of(shape))
+    return replace(
+        bridged_ports,
+        control_edges=rewired_ports.control_edges if rewired_ports.control_edges.present else bridged_ports.control_edges,
+        materialized=rewired_ports.materialized if rewired_ports.materialized.present else bridged_ports.materialized,
+        component_exit=rewired_ports.component_exit if rewired_ports.component_exit.present else bridged_ports.component_exit,
+        published_call_output=(
+            rewired_ports.published_call_output
+            if rewired_ports.published_call_output.present
+            else bridged_ports.published_call_output
+        ),
+        materialization=(
+            rewired_ports.materialization
+            if rewired_ports.materialization.present
+            else bridged_ports.materialization
+        ),
+        materialization_reason=(
+            rewired_ports.materialization_reason
+            if rewired_ports.materialization_reason.present
+            else bridged_ports.materialization_reason
+        ),
+        output_layout=Slot.of(out_layout),
+    )
+
+
+def _match_mtp_sp_exit_tail(
+    body_ops: Sequence[OpSpec],
+    previous: str,
+    *,
+    rows: int,
+    hidden_size: int,
+) -> tuple[list[OpSpec], OpSpec, OpSpec, OpSpec | None, int, int] | None:
+    """Validate and pop the trailing SP residual + allgather (+ optional view trim) motif."""
+    ops = list(body_ops)
+    if not ops:
+        return None
+    trim_op: OpSpec | None = None
+    if (
+        ops[-1].op_id == previous
+        and ops[-1].family == "tensor_view"
+        and len(ops[-1].deps) == 1
+    ):
+        trim_op = ops.pop()
+    if len(ops) < _MTP_SP_RESIDUAL_DEPS:
+        return None
+    gather_op = ops[-1]
+    if (
+        gather_op.family != "allgather"
+        or not gather_op.sharding.sequence_parallel.present
+        or len(gather_op.deps) != 1
+        or (trim_op is not None and trim_op.deps[0] != gather_op.op_id)
+        or (trim_op is None and gather_op.op_id != previous)
+    ):
+        return None
+    residual_op = ops[-_MTP_SP_RESIDUAL_DEPS]
+    if (
+        residual_op.op_id != gather_op.deps[0]
+        or residual_op.family not in {"add", "elementwise"}
+        or len(residual_op.deps) != _MTP_SP_RESIDUAL_DEPS
+        or residual_op.execution.lowering.structure_block != Slot.of("ffn")
+        or residual_op.execution.lowering.structure_role != Slot.of("residual")
+    ):
+        return None
+    in_shape = gather_op.ports.input_shape.value_or(
+        gather_op.ports.tensor_inputs[0].shape.value_or(())
+        if gather_op.ports.tensor_inputs else ()
+    )
+    out_shape = gather_op.ports.output_shape.value_or(
+        gather_op.ports.output_layout.value.shape.value_or(())
+        if gather_op.ports.output_layout.present else gather_op.local_shape
+    )
+    if len(in_shape) != _MTP_SP_RESIDUAL_DEPS or len(out_shape) != _MTP_SP_RESIDUAL_DEPS:
+        return None
+    local_rows, in_width = in_shape
+    global_rows, out_width = out_shape
+    if (
+        in_width != hidden_size
+        or out_width != hidden_size
+        or local_rows <= 0
+        or global_rows <= 0
+        or global_rows % local_rows != 0
+        or rows <= 0
+        or rows > global_rows
+    ):
+        return None
+    ops.pop()  # gather_op
+    ops.pop()  # residual_op
+    return ops, residual_op, gather_op, trim_op, local_rows, global_rows
+
+
+def _build_mtp_sp_exit_ssa(
+    *,
+    residual_op: OpSpec,
+    gather_op: OpSpec,
+    trim_op: OpSpec | None,
+    prefix: str,
+    stage: int,
+    requests: tuple[str, ...],
+    rows: int,
+    local_rows: int,
+    global_rows: int,
+    hidden_size: int,
+    dtype: str,
+    phase: str,
+) -> tuple[OpSpec, OpSpec, OpSpec]:
+    """Emit SSA ConcatD -> AllGather(2H) -> affine Slice x2 -> AddRmsNormBias ops."""
+    ffn_out_id, residual_src_id = residual_op.deps
+    binding_by_prod = {
+        binding.producer.value: binding.port
+        for binding in residual_op.ports.input_bindings.value_or(())
+    }
+    ffn_port = binding_by_prod[ffn_out_id] if ffn_out_id in binding_by_prod else PortName("output")
+    res_port = binding_by_prod[residual_src_id] if residual_src_id in binding_by_prod else PortName("output")
+    act_code = parse_dtype_code(dtype)
+    concat_width = _DUAL_STREAM_FACTOR * hidden_size
+    local_half_shape = (local_rows, hidden_size)
+    local_concat_shape = (local_rows, concat_width)
+    builder = LogicalGraphBuilder(
+        prefix="", layer_idx=-1, role=_logical_role(phase),
+        stage=stage, requests=requests,
+    )
+    ffn_in = builder.input("x", local_half_shape, act_code, producer=NodeId(ffn_out_id), port=ffn_port)
+    res_in = builder.input("z", local_half_shape, act_code, producer=NodeId(residual_src_id), port=res_port)
+    concat_call = NativeCallDeclaration(
+        abi_id=Slot.of(cann_symbols.Cat),
+        source=Slot.of(_MTP_SP_CLOSE_SOURCE),
+        inputs=(
+            TensorGeometry(
+                PortName("x"), dtype=Slot.of(act_code), shape=Slot.of(local_half_shape),
+                producer=Slot.of(NodeId(ffn_out_id)),
+            ),
+            TensorGeometry(
+                PortName("z"), dtype=Slot.of(act_code), shape=Slot.of(local_half_shape),
+                producer=Slot.of(NodeId(residual_src_id)),
+            ),
+        ),
+        outputs=(TensorGeometry(PortName("y"), dtype=Slot.of(act_code), shape=Slot.of(local_concat_shape)),),
+        native_kinds=("ConcatD",),
+    )
+    concat_val = builder.vector_ssa(
+        (VectorTermBinding(
+            "y", "indexed_move", "pad", ("x", "z"),
+            local_half_shape, act_code, result_shape=Slot.of(local_concat_shape),
+        ),),
+        ((PortName("x"), ffn_in), (PortName("z"), res_in)),
+        output_bindings=((PortName("y"), PortName("y")),),
+        independent_rows=local_rows,
+        name=prefix + "sp_residual_concat",
+        recipe="tensor_concat",
+        family=OpFamilyId("tensor_materialization"),
+        native_call=Slot.of(concat_call),
+    )
+    gathered_val = builder.collective(
+        concat_val,
+        kind="allgather",
+        axis=_gather_mesh_axis(gather_op),
+        group_size=global_rows // local_rows,
+        dim=0,
+        name=gather_op.op_id,
+        recipe=gather_op.recipe,
+    )
+    split_src = (
+        builder.narrow(gathered_val, axis=0, start=0, length=rows)
+        if trim_op is not None or rows < global_rows
+        else gathered_val
+    )
+    hidden_view = builder.narrow(
+        split_src, axis=1, start=0, length=hidden_size,
+        shared_temporary=prefix + "sp_hidden_split",
+    )
+    residual_view = builder.narrow(
+        split_src, axis=1, start=hidden_size, length=hidden_size,
+        shared_temporary=prefix + "sp_residual_split",
+    )
+    builder.norm(
+        hidden_view,
+        kind="add_rmsnorm_bias",
+        residual=residual_view,
+        eps=Slot.of(_DEFAULT_NORM_EPS),
+        gamma_offset=0.0,
+        has_weight=True,
+        has_norm_bias=False,
+        name=prefix + "final_norm",
+        recipe="add_rmsnorm",
+    )
+    bridged_concat, bridged_gather, bridged_final_norm = builder.emit_op_spec_bridge()
+    return bridged_concat, bridged_gather, bridged_final_norm
+
+
+def _rewrite_mtp_sp_exit(
+    body_ops: Sequence[OpSpec],
+    previous: str,
+    *,
+    prefix: str,
+    stage: int,
+    requests: tuple[str, ...],
+    rows: int,
+    hidden_size: int,
+    dtype: str,
+    phase: str,
+) -> tuple[list[OpSpec], str, bool]:
+    """Rewrite SP MTP tail via SSA ``ConcatD -> sp_all_gather(2H) -> affine Slice x2 -> AddRmsNormBias``."""
+    matched = _match_mtp_sp_exit_tail(body_ops, previous, rows=rows, hidden_size=hidden_size)
+    if matched is None:
+        return list(body_ops), previous, False
+    ops, residual_op, gather_op, trim_op, local_rows, global_rows = matched
+    bridged_concat, bridged_gather, bridged_final_norm = _build_mtp_sp_exit_ssa(
+        residual_op=residual_op, gather_op=gather_op, trim_op=trim_op,
+        prefix=prefix, stage=stage, requests=requests, rows=rows,
+        local_rows=local_rows, global_rows=global_rows,
+        hidden_size=hidden_size, dtype=dtype, phase=phase,
+    )
+    act_code = parse_dtype_code(dtype)
+    concat_width = _DUAL_STREAM_FACTOR * hidden_size
+    local_concat_shape = (local_rows, concat_width)
+    global_concat_shape = (global_rows, concat_width)
+    norm_shape = (rows, hidden_size)
+    concat_layout = TensorLayoutDeclaration(
+        shape=Slot.of(local_concat_shape), storage_shape=Slot.of(local_concat_shape),
+    )
+    concat_op = replace(
+        bridged_concat,
+        phase=phase,
+        ports=replace(bridged_concat.ports, output_layout=Slot.of(concat_layout)),
+    )
+    rewired_gather_ports = rewire_port_contract(
+        gather_op.ports, {NodeId(residual_op.op_id): NodeId(concat_op.op_id)},
+    )
+    gathered = replace(
+        bridged_gather,
+        layer=gather_op.layer,
+        phase=phase,
+        ports=_merge_rewired_gather_ports(
+            bridged_gather.ports, rewired_gather_ports, shape=global_concat_shape,
+        ),
+        sharding=gather_op.sharding,
+        execution=gather_op.execution,
+        notes=gather_op.notes,
+        stream=gather_op.stream,
+        capture=gather_op.capture,
+    )
+    slice_realizations = tuple(
+        replace(realization, intent="slice")
+        for realization in bridged_final_norm.ports.affine_realizations
+    )
+    norm_layout = TensorLayoutDeclaration(shape=Slot.of(norm_shape), storage_shape=Slot.of(norm_shape))
+    rstd_layout = TensorLayoutDeclaration(shape=Slot.of((rows,)), storage_shape=Slot.of((rows,)))
+    norm_outputs = (
+        TensorGeometry(PortName("norm"), dtype=Slot.of(act_code), shape=Slot.of(norm_shape), layout=Slot.of(norm_layout)),
+        TensorGeometry(PortName("residual"), dtype=Slot.of(act_code), shape=Slot.of(norm_shape), layout=Slot.of(norm_layout)),
+        TensorGeometry(PortName("rstd"), dtype=Slot.of(DTypeCode.FP32), shape=Slot.of((rows,)), layout=Slot.of(rstd_layout)),
+    )
+    final_controls = bridged_final_norm.ports.control_edges
+    if trim_op is not None:
+        rewired_trim_ports = rewire_port_contract(
+            trim_op.ports, {NodeId(gather_op.op_id): NodeId(gathered.op_id)},
+        )
+        if rewired_trim_ports.control_edges.present:
+            merged_controls = tuple(dict.fromkeys((
+                *rewired_trim_ports.control_edges.value,
+                *final_controls.value_or(()),
+            )))
+            final_controls = Slot.of(merged_controls)
+    final_norm = replace(
+        bridged_final_norm,
+        phase=phase,
+        returns=("residual", "rstd"),
+        ports=replace(
+            bridged_final_norm.ports,
+            control_edges=final_controls,
+            primary_output=Slot.of(PortName("norm")),
+            output_layout=Slot.of(norm_layout),
+            tensor_outputs=norm_outputs,
+            affine_realizations=slice_realizations,
+        ),
+        execution=OpExecutionContract(
+            lowering=OpLoweringContract(
+                native_kind=Slot.of(SymbolName(_ADD_RMS_NORM_BIAS_KIND)),
+                api=Slot.of(_ADD_RMS_NORM_BIAS_KIND),
+                native_source=Slot.of(_MTP_SP_CLOSE_SOURCE),
+            ),
+            pointwise=OpPointwiseContract(
+                hidden_size=Slot.of(hidden_size),
+                reduction_width=Slot.of(hidden_size),
+                norm_has_weight=Slot.of(True),
+                norm_has_bias=Slot.of(False),
+            ),
+        ),
+    )
+    ops.extend((concat_op, gathered, final_norm))
+    return ops, final_norm.op_id, True
+
+
 def _build_draft_model(
     model: ModelSpec,
     draft: DraftSpec,
@@ -2014,7 +2834,8 @@ def _build_draft_model(
         intermediate_size=draft.intermediate_size, layer_plans=LayerSequence.from_layers(plans), auxiliary=EMPTY_SLOT,
         expert_routing=(), num_experts=draft.num_experts, top_k=draft.top_k,
         vocab_size=draft.vocab_size or model.vocab_size,
-        quant=Slot.of(draft_quant(model, draft)), activation_dtype=draft.activation_dtype,
+        quant=Slot.of(_draft_model_quant(model, draft, external_context=external_context)),
+        activation_dtype=draft.activation_dtype,
         compute_dtype=draft.activation_dtype,
     )
     context_prolog_v3 = True
@@ -2101,7 +2922,7 @@ def _lower_ar_draft_steps(
             (int(widths.get(str(v.request_id), 0) or v.draft_proposal_tokens) for v in all_active),
             default=1,
         )
-    configured_k = _declared_int(declared_field(fields, 'draft_proposal_tokens').value_or(declared_field(fields, 'num_speculative_tokens').value_or(0)) or 0)
+    configured_k = _configured_draft_proposal_tokens(runtime)
     if configured_k <= 0:
         configured_k = steps
     if not prefill and steps > 0:
@@ -2120,11 +2941,19 @@ def _lower_ar_draft_steps(
     )
     mtp_topks: dict[int, str] = {}
     tp = runtime.parallel.tp
-    draft_cap = int(_draft_spec_mod.effective_draft_context_cap(draft, runtime.metadata))
+    draft_cap = int(_draft_spec_mod.effective_draft_context_cap(draft, fields))
     last_active = None
+    per_request_steps = not prefill and draft.kind == "eagle3"
+
+    def participates(view: RequestView, step: int) -> bool:
+        width = widths.get(str(view.request_id))
+        return (view.draft_proposal_tokens if width is None else width) > step
+
     for step in range(steps):
-        # V2 AR runs ALL K steps across the full proposing batch (never dropping requests on p_i <= step).
-        selected = active
+        selected = tuple(view for view in active if participates(view, step)) if per_request_steps else active
+        global_selected = (
+            tuple(view for view in all_active if participates(view, step)) if per_request_steps else all_active
+        )
         proposal_views = tuple(
             _proposal_view(v, prefill=prefill, serial=not prefill, step=step, draft_cap=draft_cap,
                            multi_module=multi_module)
@@ -2133,7 +2962,7 @@ def _lower_ar_draft_steps(
         global_proposals = tuple(
             _proposal_view(v, prefill=prefill, serial=not prefill, step=step, draft_cap=draft_cap,
                            multi_module=multi_module)
-            for v in all_active
+            for v in global_selected
         )
         active_rows = sum(v.q_len for v in proposal_views)
         rows = active_rows
@@ -2146,10 +2975,11 @@ def _lower_ar_draft_steps(
             else:
                 rows = _draft_capture_bucket(runtime, rows) or rows
         decode_q_len = max((v.q_len for v in proposal_views), default=1)
+        keep_draft_sp = _keep_ar_draft_sp(draft, runtime, rows=rows, prefill=prefill)
         selected_runtime, selections, eff_scope = _draft_step_runtime(
             runtime, draft, proposal_views, global_proposals, rows,
             replay_scope=replay_scope, external_context=external_context,
-            draft_model=draft_model, keep_draft_sp=False, step=step, decode_query_len=decode_q_len,
+            draft_model=draft_model, keep_draft_sp=keep_draft_sp, step=step, decode_query_len=decode_q_len,
         )
         step_model = (
             _cyclic_draft_model(draft_model, plans, step)
@@ -2217,15 +3047,93 @@ def _lower_ar_draft_steps(
             share_selection and not prefill and step > 0
             and all(p.index in mtp_topks for p in step_model.layer_plans if p.indexer)
         )
+        body_step_model = step_model
+        shared_kpool_layers = tuple(
+            p.index
+            for p in step_model.layer_plans
+            if can_reuse_topk and p.owns_index_k and p.index_kpool_compress and p.index_share_for_mtp_iteration
+        )
+        carry_by_layer: dict[int, OpSpec] = {}
+        if shared_kpool_layers:
+            body_step_model = replace(
+                step_model,
+                layer_plans=LayerSequence.from_layers(
+                    replace(p, owns_index_k=False)
+                    if p.index in shared_kpool_layers
+                    else p
+                    for p in step_model.layer_plans
+                ),
+            )
+            carry_dep = _last_ready(body_ready)
+            carry_edges = (
+                Slot.of((ControlEdgeRecord(NodeId(carry_dep)),))
+                if carry_dep else EMPTY_SLOT
+            )
+            for shared_layer in shared_kpool_layers:
+                kpool_carry = vector_op(
+                    op_id=f"{prefix}s{stage}.l{shared_layer}.keypool_state_carry",
+                    deps=(carry_dep,) if carry_dep else (),
+                    stage=stage,
+                    layer=shared_layer,
+                    requests=requests,
+                    elements=0,
+                    ops_per_element=0,
+                    dtype=draft.activation_dtype,
+                    family="cache_store",
+                    phase=phase_name,
+                    recipe="cann_keypool_cache_write",
+                    shape=Slot.of((0,)),
+                    ports=OpPortContract(
+                        control_edges=carry_edges,
+                        materialized=Slot.of(False),
+                    ),
+                    execution=OpExecutionContract(
+                        lowering=OpLoweringContract(launch_count=Slot.of(0)),
+                    ),
+                )
+                ops.append(kpool_carry)
+                carry_by_layer[shared_layer] = kpool_carry
         body_result: tuple[Sequence[OpSpec], str] = frontend.body(
-            step_model, selected_runtime, proposal_views, prefix=prefix,
+            body_step_model, selected_runtime, proposal_views, prefix=prefix,
             ready=_last_ready(body_ready), tokens=rows, mode=phase_name,
-            stages=(stage,) * step_model.layers, global_tokens=max(global_tokens, rows),
+            stages=(stage,) * body_step_model.layers, global_tokens=max(global_tokens, rows),
             replica=replica, machine=machine,
             topk_scope=mtp_topks if (share_selection and not prefill) else None,
             reuse_index_selection=can_reuse_topk,
         )
         body, previous = body_result
+        if carry_by_layer:
+            patched_body: list[OpSpec] = []
+            wired_layers: set[int] = set()
+            for item in body:
+                if (
+                    item.layer in carry_by_layer
+                    and item.layer not in wired_layers
+                    and item.family == "attention"
+                ):
+                    carry_op = carry_by_layer[item.layer]
+                    existing_edges = item.ports.control_edges.value_or(())
+                    item = replace(
+                        item,
+                        deps=(*item.deps, carry_op.op_id),
+                        ports=replace(
+                            item.ports,
+                            control_edges=Slot.of((
+                                *existing_edges,
+                                ControlEdgeRecord(NodeId(carry_op.op_id)),
+                            )),
+                        ),
+                    )
+                    wired_layers.add(item.layer)
+                patched_body.append(item)
+            body = patched_body
+        mtp_sp_normalized = False
+        if keep_draft_sp and not prefill and rows:
+            body, previous, mtp_sp_normalized = _rewrite_mtp_sp_exit(
+                body, previous, prefix=prefix, stage=stage, requests=requests,
+                rows=rows, hidden_size=draft.hidden_size,
+                dtype=draft.activation_dtype, phase=phase_name,
+            )
         ops.extend(body)
         body_output_rows, pcp_normalized = rows, False
         if pcp_prefill:
@@ -2244,7 +3152,7 @@ def _lower_ar_draft_steps(
             if assembly == "service":
                 bootstrap_k = max(
                     (int(widths.get(str(v.request_id), 0) or 0) for v in all_active if v.samples),
-                    default=_declared_int_field(fields, "draft_proposal_tokens"),
+                    default=_configured_draft_proposal_tokens(runtime),
                 )
                 if bootstrap_k > 0:
                     previous, last_active = _append_prefill_bootstrap(
@@ -2266,6 +3174,7 @@ def _lower_ar_draft_steps(
             ops, frontend, model, draft, step_model, draft_model,
             selected_runtime, proposal_views, previous, prefix=prefix,
             stage=stage, requests=requests, body_input_rows=rows, phase="draft",
+            normalized=mtp_sp_normalized,
         )
         regions.append(_draft_region(
             ops, proposal_views, selected_runtime, draft_model.activation_dtype, rows, selections,
@@ -2328,10 +3237,7 @@ def _enforce_draft_execution_contracts(
         eff_method = draft_kind
     else:
         eff_method = "mtp"
-    cfg_k = max(
-        _declared_int(declared_field(runtime_fields, 'draft_proposal_tokens').value_or(declared_field(runtime_fields, 'num_speculative_tokens').value_or(0)) or 0),
-        int(max_k or 0),
-    )
+    cfg_k = max(_configured_draft_proposal_tokens(runtime), int(max_k or 0))
     draft_tp = _resolve_draft_tp(runtime, draft)
     use_synth_opt_in = bool(is_synth and opt_mode == "modeling" and allow_synth)
     provenance: _draft_spec_mod.SpeculativeDraftProvenance = (
@@ -2353,7 +3259,7 @@ def _enforce_draft_execution_contracts(
 
 def _draft_catalog_kind(model: ModelSpec, value: JsonValue) -> str:
     if isinstance(value, str):
-        return value
+        return "dspark" if value in _DFLASH_SPEC_METHODS else value
     if model.auxiliary.present:
         # The catalog checks set membership once an auxiliary draft is present.
         hash(value)
@@ -2377,8 +3283,7 @@ def lower_draft_regions(
     physical_rank: int | None = None,
 ) -> _DraftProgramResult:
     """Lower draft regions without emitting the PP proposal transfer yet."""
-    runtime_fields = runtime.metadata
-    explicit_method = str(next(iter(declared_field(runtime_fields, 'spec_method').entries), None) or "").strip().lower()
+    explicit_method = _explicit_spec_method(runtime)
     if explicit_method == "none":
         return [], _last_ready(ready), None
     if explicit_method == "medusa":
@@ -2388,7 +3293,8 @@ def lower_draft_regions(
     spec_method = _spec_method(runtime)
     if spec_method in _NON_NEURAL_SPEC_METHODS:
         return [], _last_ready(ready), None
-    kind = _draft_catalog_kind(model, declared_field(runtime_fields, 'draft_mode').value_or(spec_method or 'mtp'))
+    typed_mode: JsonValue = _declared_draft_mode(runtime).value_or(spec_method or "mtp")
+    kind = _draft_catalog_kind(model, typed_mode)
     lookup_draft: Callable[[ModelSpec, str], DraftSpec | None] = optional_draft_spec
     draft = lookup_draft(model, kind)
     if draft is None:
@@ -2398,8 +3304,14 @@ def lower_draft_regions(
     if explicit_method:
         _validate_method_draft_compatibility(explicit_method, draft)
     widths = dict(next_proposal_widths or {})
+    if not prefill:
+        for view in (*views, *(global_views or ())):
+            if view.next_draft_proposal_tokens.present:
+                widths.setdefault(str(view.request_id), view.next_draft_proposal_tokens.value)
 
     def selected_view(view: RequestView) -> bool:
+        if view.padding:
+            return False
         if prefill:
             return view.phase == "prefill"
         return int(widths.get(str(view.request_id), view.draft_proposal_tokens) or 0) > 0
@@ -2422,6 +3334,8 @@ def lower_draft_regions(
         model, draft, plans, runtime, machine, external_context=external_context,
     )
     if _is_dspark_block_draft(draft, spec_method):
+        if draft.scorer_variant == "dflash2":
+            spec_method = "dflash2"
         return _lower_dspark_draft_program(
             frontend, model, draft, draft_model, runtime, active, all_active, ready,
             prefill=prefill, external_context=external_context,

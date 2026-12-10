@@ -15,13 +15,16 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from mindie_agent.sim.ir.leaf_specs import PagedAttentionParams
+from mindie_agent.sim.ir.domain_types import DTypeFlops, dtype_flop_entries
+from mindie_agent.sim.ir.leaf_specs import PagedAttentionParams, visible_sequence_pairs
 from mindie_agent.sim.ir.op_contracts import (
     AttentionTrafficPlan,
     RequestShapeRecord,
     SequenceLengthPair,
 )
 from mindie_agent.sim.ir.op_domain_contracts import AttentionIndexGeometry, TensorGeometry
+from mindie_agent.sim.ir.op_execution_contracts import NativeAttentionContract
+from mindie_agent.sim.ir.op_extended_contracts import KernelExecutionDeclarations
 from mindie_agent.sim.ir.total_values import EMPTY_SLOT, JsonValue, Slot
 from mindie_agent.sim.prediction.frontend.mla_epilog_builders import raw_eager_requested
 from mindie_agent.sim.prediction.frontend.mla_kv_reuse import (
@@ -79,6 +82,101 @@ def _extend_attention_view(first: OpSpec, rows: int) -> OpAttentionContract:
     )))
 
 
+def _member_local_pairs(attention: OpAttentionContract) -> Slot[int]:
+    if attention.local_pairs.present:
+        return attention.local_pairs
+    if attention.attention_traffic_plan.present and attention.attention_traffic_plan.value.local_pairs.present:
+        return attention.attention_traffic_plan.value.local_pairs
+    if attention.attention_contract.present:
+        pairs = attention.attention_contract.value.geometry.visible_pairs()
+        if pairs is not None:
+            return Slot.of(pairs)
+    if attention.attention_score_pairs.present:
+        return attention.attention_score_pairs
+    if attention.sequences:
+        top_k = attention.sel_topk.value_or(0)
+        if attention.indexed_attention_geometry.present:
+            top_k = attention.indexed_attention_geometry.value.top_k.value_or(top_k)
+        return Slot.of(sum(visible_sequence_pairs(
+            seq.query, seq.context, min(seq.context, top_k or seq.context),
+            causal=not attention.noncausal.value_or(False),
+        ) for seq in attention.sequences))
+    return EMPTY_SLOT
+
+
+def _batch_local_pairs(attentions: tuple[OpAttentionContract, ...]) -> Slot[int]:
+    members = tuple(_member_local_pairs(attention) for attention in attentions)
+    return Slot.of(sum(member.value for member in members)) if all(member.present for member in members) else EMPTY_SLOT
+
+
+def _batch_matrix_terms(members: Sequence[OpSpec]) -> tuple[DTypeFlops, ...]:
+    totals: dict[str, float] = {}
+    for member in members:
+        for term in member.matrix_flops_typed:
+            dtype = term.dtype.value
+            totals[dtype] = (totals.get(dtype) or 0.0) + term.flops
+    return dtype_flop_entries(tuple(sorted(totals.items())))
+
+
+def _batch_kernel_spans(members: Sequence[OpSpec]) -> Slot[KernelExecutionDeclarations]:
+    all_kernels = tuple(member.execution.kernels.value_or(KernelExecutionDeclarations()) for member in members)
+    paired = all(
+        kernels.q_lens.present and len(kernels.q_lens.value) == len(member.execution.attention.kv_lens)
+        for kernels, member in zip(all_kernels, members, strict=True)
+    )
+    q_lens = Slot.of(tuple(query for kernels in all_kernels for query in kernels.q_lens.value)) if paired else EMPTY_SLOT
+    return Slot.of(replace(all_kernels[0], q_lens=q_lens))
+
+
+def _batch_native_call(attentions: tuple[OpAttentionContract, ...]) -> Slot[NativeAttentionContract]:
+    if not all(attention.attention_contract.present for attention in attentions):
+        return EMPTY_SLOT
+    calls = tuple(attention.attention_contract.value for attention in attentions)
+    first = calls[0]
+    geometry = first.geometry
+    members = tuple(call.geometry for call in calls)
+    if any(
+        call.abi != first.abi or member.variant != geometry.variant
+        or member.arithmetic_widths() != geometry.arithmetic_widths()
+        or member.num_q_heads != geometry.num_q_heads or member.num_kv_heads != geometry.num_kv_heads
+        or member.query_dtype != geometry.query_dtype or member.kv_dtype != geometry.kv_dtype
+        or member.window_size != geometry.window_size or member.causal != geometry.causal
+        or member.paged.present != geometry.paged.present
+        for call, member in zip(calls, members, strict=True)
+    ):
+        return EMPTY_SLOT
+    rows = sum(member.query_tokens for member in members)
+    sequences = tuple(span for member in members for span in member.sequences) if all(
+        member.sequences or not member.query_tokens for member in members
+    ) else ()
+    paged = geometry.paged
+    if paged.present and all(member.paged.present for member in members):
+        pages = tuple(member.paged.value for member in members)
+        if any(page.ori_bank_tokens != paged.value.ori_bank_tokens or page.cmp_bank_tokens != paged.value.cmp_bank_tokens
+               or page.selected_tokens != paged.value.selected_tokens for page in pages):
+            return EMPTY_SLOT
+        paged = Slot.of(replace(
+            paged.value, selection_lists=tuple(selection for page in pages for selection in page.selection_lists),
+            block_table=tuple(blocks for page in pages for blocks in page.block_table),
+            page_touches=tuple(touches for page in pages for touches in page.page_touches),
+            page_counts=tuple(count for page in pages for count in page.page_counts),
+            bank_page_map=tuple(bank for page in pages for bank in page.bank_page_map),
+            block_table_cols=max(page.block_table_cols for page in pages),
+        ))
+    cp = geometry.cp
+    if cp.present:
+        cp = Slot.of(replace(cp.value, pcp_rank_q_lens=tuple(query for query, _ in sequences),
+                             pcp_rank_kv_lens=tuple(keys for _, keys in sequences)))
+    return Slot.of(replace(
+        first, geometry=replace(geometry, query_tokens=rows, sequences=sequences, paged=paged, cp=cp,
+                                batch_size=sum(member.batch_size for member in members)),
+        sequence_query_spans=tuple(span for call in calls for span in call.sequence_query_spans),
+        kv_tensor_id=first.kv_tensor_id if all(call.kv_tensor_id == first.kv_tensor_id for call in calls) else EMPTY_SLOT,
+        kv_version=first.kv_version if all(call.kv_version == first.kv_version for call in calls) else EMPTY_SLOT,
+        panel_plan=EMPTY_SLOT,
+    ))
+
+
 def batch_ops(
     ops: list[OpSpec], outputs: list[str], *, runtime: Software | None,
     views: Sequence[RequestView], prefix: str,
@@ -108,6 +206,9 @@ def batch_ops(
     ids = {op.op_id for op in members}
     attentions = tuple(op.execution.attention for op in members)
     if any(not attn.latent_attention_schedule.present for attn in attentions):
+        return outputs
+    native_call = _batch_native_call(attentions)
+    if any(attention.attention_contract.present for attention in attentions) and not native_call.present:
         return outputs
     schedules = tuple(attn.latent_attention_schedule.value for attn in attentions)
     first_op = members[0]
@@ -166,6 +267,9 @@ def batch_ops(
     attention = replace(
         _extend_attention_view(first_op, query_rows),
         attention_batch=Slot.of(len(sequences)), cert_kv_hbm_read_bytes=Slot.of(cert),
+        query_rows=Slot.of(query_rows), physical_query_rows=Slot.of(query_rows), sequences=schedule.sequences,
+        attention_contract=native_call, local_pairs=_batch_local_pairs(attentions),
+        logical_pairs=EMPTY_SLOT, attention_score_pairs=EMPTY_SLOT, kv_lens=tuple(keys for _, keys in sequences),
         latent_attention_schedule=Slot.of(schedule), attention_traffic_plan=Slot.of(schedule),
     )
     non_kv_hbm = sum(
@@ -181,10 +285,11 @@ def batch_ops(
         deps=tuple({dep: None for op in members for dep in op.deps}),
         semantic_shape=shape, local_shape=shape, padded_shape=shape, launch_shape=shape,
         flops=sum(op.flops for op in members), vector_ops=sum(op.vector_ops for op in members),
+        matrix_flops_typed=_batch_matrix_terms(members),
         hbm_bytes=batched_hbm,
         mte2_bytes=sum(op.mte2_bytes for op in members),
         mte3_bytes=sum(op.mte3_bytes for op in members),
-        execution=replace(first_op.execution, attention=attention),
+        execution=replace(first_op.execution, attention=attention, kernels=_batch_kernel_spans(members)),
         provenance=first_op.provenance.with_entry("latent_batch_boundary", "generic_single_invocation_private_query_owners"),
     )
     first = next(i for i, op in enumerate(ops) if op.op_id in ids)
@@ -231,6 +336,9 @@ def batch_general_mla_ops(
     deps = tuple({dep: None for op in members for dep in op.deps})
     first_op = members[0]
     attentions = tuple(op.execution.attention for op in members)
+    native_call = _batch_native_call(attentions)
+    if any(attention.attention_contract.present for attention in attentions) and not native_call.present:
+        return outputs
     sequences = tuple(seq for attention in attentions for seq in attention.sequences)
     first_shape = members[0].semantic_shape
     total_q = sum(int(op.semantic_shape[0]) for op in members)
@@ -240,15 +348,18 @@ def batch_general_mla_ops(
         geometry = Slot.of(replace(
             geometries[0].value,
             query_rows=Slot.of(total_q),
+            context_rows=Slot.of(max(item.value.context_rows.value_or(0) for item in geometries)),
             kv_lengths=tuple(length for item in geometries for length in item.value.kv_lengths),
         ))
     plans = tuple(attention.attention_traffic_plan for attention in attentions)
+    local_pairs = _batch_local_pairs(attentions)
     plan: Slot[AttentionTrafficPlan] = EMPTY_SLOT
     if all(item.present for item in plans):
         plan = Slot.of(AttentionTrafficPlan(
             sequences=sequences,
-            logical_pairs=Slot.of(sum(item.value.logical_pairs.value_or(0) for item in plans)),
-            local_pairs=Slot.of(sum(item.value.local_pairs.value_or(0) for item in plans)),
+            logical_pairs=Slot.of(sum(item.value.logical_pairs.value for item in plans))
+            if all(item.value.logical_pairs.present for item in plans) else EMPTY_SLOT,
+            local_pairs=local_pairs,
             query_bytes=Slot.of(sum(item.value.query_bytes.value_or(0.0) for item in plans)),
             output_bytes=Slot.of(sum(item.value.output_bytes.value_or(0.0) for item in plans)),
             cache_read_bytes=Slot.of(sum(item.value.cache_read_bytes.value_or(0.0) for item in plans)),
@@ -260,9 +371,13 @@ def batch_general_mla_ops(
     loc_shape = (total_q, loc_kv, *members[0].local_shape[2:])
     attention = replace(
         _extend_attention_view(first_op, total_q),
-        query_rows=Slot.of(total_q),
+        query_rows=Slot.of(total_q), physical_query_rows=Slot.of(total_q),
         attention_batch=Slot.of(len(members)), sequences=sequences, indexed_attention_geometry=geometry,
-        logical_pairs=Slot.of(sum(item.logical_pairs.value_or(0.0) for item in attentions)),
+        logical_pairs=Slot.of(sum(item.logical_pairs.value for item in attentions))
+        if all(item.logical_pairs.present for item in attentions) else EMPTY_SLOT,
+        local_pairs=local_pairs, attention_score_pairs=EMPTY_SLOT,
+        attention_contract=native_call, latent_attention_schedule=EMPTY_SLOT,
+        kv_lens=tuple(length for item in attentions for length in item.kv_lens),
         selection_index_read_bytes=Slot.of(sum(item.selection_index_read_bytes.value_or(0.0) for item in attentions))
         if geometry.present else EMPTY_SLOT,
         kv_sweeps=Slot.of(sum(item.kv_sweeps.value_or(0) for item in attentions)),
@@ -274,14 +389,14 @@ def batch_general_mla_ops(
         recipe="latent_attention0", requests=reqs, deps=deps,
         semantic_shape=sem_shape, local_shape=loc_shape,
         padded_shape=sem_shape, launch_shape=sem_shape,
-        flops=sum(op.flops for op in members),
+        flops=sum(op.flops for op in members), matrix_flops_typed=_batch_matrix_terms(members),
         vector_ops=sum(op.vector_ops for op in members),
         hbm_bytes=sum(op.hbm_bytes for op in members),
         mte2_bytes=sum(op.mte2_bytes for op in members),
         mte3_bytes=sum(op.mte3_bytes for op in members),
-        execution=replace(first_op.execution, attention=attention),
+        execution=replace(first_op.execution, attention=attention, kernels=_batch_kernel_spans(members)),
         ports=replace(first_op.ports, request_shapes=tuple(
-            RequestShapeRecord(view.request_id, (view.q_len, view.context)) for view in views
+            RequestShapeRecord(view.request_id, (view.q_len, view.context)) for view in views if view.request_id in reqs
         )),
     )
     first_idx = next(i for i, op in enumerate(ops) if op.op_id in ids)
